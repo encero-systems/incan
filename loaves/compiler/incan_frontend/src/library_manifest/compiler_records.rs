@@ -94,12 +94,11 @@ pub enum RecordFamily {
     TypeScope,
     /// The checked interface installed before a consumer asks for any individual layout.
     InstallRecord,
-    RustAbi,
 }
 
 impl RecordFamily {
     /// Families selected by a published compiler record directory.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 30] = [
         Self::Metadata,
         Self::Alias,
         Self::Partial,
@@ -130,7 +129,6 @@ impl RecordFamily {
         Self::EnumVariant,
         Self::TypeScope,
         Self::InstallRecord,
-        Self::RustAbi,
     ];
 
     /// The family's spelling in record keys.
@@ -166,7 +164,6 @@ impl RecordFamily {
             Self::EnumVariant => "enum-variant",
             Self::TypeScope => "type-scope",
             Self::InstallRecord => "install-record",
-            Self::RustAbi => "rust-abi",
         }
     }
 
@@ -189,7 +186,7 @@ impl RecordFamily {
 pub fn read_registry_metadata(
     path: &std::path::Path,
 ) -> Result<Option<crate::registry_metadata::CheckedRegistryMetadataPackage>, LibraryManifestError> {
-    let (mut set, marker) = super::fact_set::PublishedFactSet::from_marker(path)?;
+    let (mut set, marker) = super::fact_set::PublishedFactSet::from_publication(path)?;
     let key = format!(
         "{}/00000000/{}",
         RecordFamily::ContractMetadata.as_str(),
@@ -325,9 +322,18 @@ struct PreparedNamedRecords {
 }
 
 impl LibraryManifest {
+    /// Encode the checked Rust declarations that travel with this Loaf's Incan declarations.
+    pub fn prepare_native_records(&mut self) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
+        self.rust_abi
+            .as_mut()
+            .map(super::prepare_mixed_records)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
     /// Publish a checked interface for tooling without claiming native code was emitted.
     pub fn write_checked_interface(&self, path: &std::path::Path) -> Result<(), LibraryManifestError> {
-        let marker = self.encode_publication_marker()?;
+        let marker = self.publication_header()?;
         let facts = self.prepare_loaf_facts(&marker, None)?;
         Self::write_prepared_interface(path, &marker, &facts)
     }
@@ -338,9 +344,8 @@ impl LibraryManifest {
         path: &std::path::Path,
         declarations: Vec<CompilerRecord>,
     ) -> Result<(), LibraryManifestError> {
-        let version = crate::rust_abi_cache::RUST_ABI_CACHE_VERSION.to_le_bytes();
-        let marker = self.marker_with_native_cache_header(Some(hex::encode(version)))?;
-        let digest = sha256_hex(marker.as_bytes());
+        let marker = self.publication_header()?;
+        let digest = sha256_hex(&marker);
         let records = self.compiler_records_with_named_install(&digest, None, None, declarations, None)?;
         let facts = seal_loaf_facts(records, digest)?;
         Self::write_prepared_interface(path, &marker, &facts)
@@ -349,7 +354,7 @@ impl LibraryManifest {
     /// Publish the selected records and their byte proof before the marker an opener reads.
     fn write_prepared_interface(
         path: &std::path::Path,
-        marker: &str,
+        marker: &[u8],
         facts: &PreparedLoafFacts,
     ) -> Result<(), LibraryManifestError> {
         let write = |path: &std::path::Path, value: &[u8]| {
@@ -363,7 +368,7 @@ impl LibraryManifest {
             &facts.records,
         )?;
         write(&path.with_extension("incnfacts"), &facts.receipt)?;
-        write(path, marker.as_bytes())
+        write(path, marker)
     }
 
     /// Round-trip checked facts through the same file reader used by a documentation consumer.
@@ -438,7 +443,7 @@ impl LibraryManifest {
     pub(crate) fn write_test_loaf_facts(
         &self,
         path: &std::path::Path,
-        encoded: &str,
+        encoded: &[u8],
         install: Option<PreparedInstallRecord>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let facts = self.prepare_loaf_facts(encoded, install)?;
@@ -450,16 +455,16 @@ impl LibraryManifest {
     /// Prepare the Loaf's existing publication receipt and the exact records it attests in one projection.
     pub fn prepare_loaf_facts(
         &self,
-        encoded: &str,
+        encoded: &[u8],
         install: Option<PreparedInstallRecord>,
     ) -> Result<PreparedLoafFacts, LibraryManifestError> {
-        self.prepare_loaf_publication_facts(encoded, install, None, None)
+        self.prepare_loaf_publication_facts(encoded, install, None, None, Vec::new())
     }
 
     /// Prepare a compiled Loaf's checked records and the exact executable range receipts in the same publication.
     pub fn prepare_loaf_publication_facts(
         &self,
-        encoded: &str,
+        encoded: &[u8],
         install: Option<PreparedInstallRecord>,
         surface: Option<&[u8]>,
         reached: Option<
@@ -468,8 +473,9 @@ impl LibraryManifest {
                 incan_semantics_core::executable_representation::ExecutableDeclarationFacts,
             >,
         >,
+        mut native: Vec<CompilerRecord>,
     ) -> Result<PreparedLoafFacts, LibraryManifestError> {
-        let manifest_digest = sha256_hex(encoded.as_bytes());
+        let manifest_digest = sha256_hex(encoded);
         let (record, named) = install
             .map(|install| (Some(install.record), Some(install.named)))
             .unwrap_or_default();
@@ -478,7 +484,8 @@ impl LibraryManifest {
             .transpose()
             .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?
             .unwrap_or_default();
-        let set = self.compiler_records_with_named_install(&manifest_digest, record, named, transport, reached)?;
+        native.extend(transport);
+        let set = self.compiler_records_with_named_install(&manifest_digest, record, named, native, reached)?;
         seal_loaf_facts(set, manifest_digest)
     }
 
@@ -549,15 +556,6 @@ impl LibraryManifest {
         );
         records.extend(executable);
         records.extend(transport);
-        if let Some(rust_abi) = &self.rust_abi {
-            // The legacy ABI is one aggregate. Keep its existing codec until it becomes keyed declarations.
-            records.push(CompilerRecord {
-                family: RecordFamily::RustAbi,
-                index: 0,
-                name: self.name.clone(),
-                value: super::retained::encode_value(rust_abi).map_err(LibraryManifestError::Serialize)?,
-            });
-        }
         let metadata = self.metadata_value(manifest_digest);
         records.insert(
             0,
@@ -1095,11 +1093,6 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
             let (schema, hash) =
                 library_declaration_hash(kind, &key, &record.value, true).map_err(LibraryManifestError::Parse)?;
             semantic.push([key, hex::encode(schema), hex::encode(hash)]);
-            continue;
-        }
-        // The retained Rust ABI holds signatures and type facts without Incan source positions.
-        if record.family == RecordFamily::RustAbi {
-            semantic.push(semantic_entry(record, &record.value));
             continue;
         }
         semantic.push(semantic_entry(record, &canonical_value(record.family, &record.value)?));

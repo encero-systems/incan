@@ -1,0 +1,16 @@
+# behavior: A Loaf re-exports a Rust constant, type alias, and function with their declared types (#1346)
+# expect-stdout:
+#   63.admitted
+#   42
+
+"""Use native declarations published by an Incan Loaf."""
+
+from pub::surface import ADMITTED_NOTE, Count, twice_count
+
+
+def main() -> None:
+    """Use each native declaration through its compiled alias."""
+    label: str = "63" + ADMITTED_NOTE
+    count: Count = twice_count(21)
+    println(label)
+    println(count)

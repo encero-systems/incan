@@ -11,17 +11,20 @@ use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
     encode_library_declaration,
 };
+use internal_models_native::library_fact_values::{read_embedded, restore, restore_projected};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::compiler_records::{CompilerRecord, REACHABLE_DECLARATION_ORDINAL, RecordFamily, record_address};
-use super::{LibraryManifest, LibraryManifestError, fact_set::PublishedFactSet, fact_value};
+use super::{LibraryManifest, LibraryManifestError, LibraryRustAbi, fact_set::PublishedFactSet, fact_value};
 use crate::rust_abi_cache::{
     NativeDeclaration, NativeFacts, NativeLookup, RustPublicRoot, RustTypeAlias, RustTypeAliasLookup, RustTypeIdentity,
     RustTypeNames,
 };
 
-const PATH_INDEX: &str = "native-paths/2";
+const PATH_INDEX: &str = "native-paths/3";
+/// Digest prefix that selects a native record directory within a mixed Loaf.
+pub(crate) const NATIVE_RECORD_REVISION: &str = "crumb:sha256:";
 const TYPE_INDEX: &str = "native-type-names";
 const SYNTHETIC_ORDINAL: usize = REACHABLE_DECLARATION_ORDINAL + 1;
 
@@ -60,6 +63,11 @@ struct NativePathIndex<P, M, T = NativeTypeIndex> {
     declarations: P,
     metadata: M,
     type_index: Option<T>,
+    /// Definition owners carried by the containing set when their native facet has no separate publication.
+    embedded_owners: Vec<String>,
+    embedded_home: Option<String>,
+    /// Complete set of native row revisions for a mixed Loaf, bound by the library's publication digest.
+    revisions: Vec<(String, String)>,
 }
 
 /// Exact name routes shared by every library published from one rustc extraction.
@@ -69,14 +77,22 @@ struct NativeTypeIndex {
     revision: String,
 }
 
-type StoredPathIndex = NativePathIndex<Vec<(String, LibraryDeclarationKey)>, Vec<(String, Option<RustTypeAlias>)>>;
+type StoredPathIndex =
+    NativePathIndex<Vec<(String, LibraryDeclarationKind, Option<String>)>, Vec<(String, Option<RustTypeAlias>)>>;
 type OwnedPathIndex = NativePathIndex<BTreeMap<String, LibraryDeclarationKey>, BTreeMap<String, Option<RustTypeAlias>>>;
 
 /// Restore the typed address table. Rust source paths are values and can include namespace separators.
 fn decode_paths(value: &[u8]) -> Result<OwnedPathIndex, LibraryManifestError> {
     let paths: StoredPathIndex = fact_value::decode(value)?;
     let count = paths.declarations.len();
-    let declarations: BTreeMap<_, _> = paths.declarations.into_iter().collect();
+    let declarations: BTreeMap<_, _> = paths
+        .declarations
+        .into_iter()
+        .map(|(path, kind, identity)| {
+            let identity = identity.unwrap_or_else(|| path.clone());
+            (path, LibraryDeclarationKey { kind, identity })
+        })
+        .collect();
     let metadata_count = paths.metadata.len();
     let metadata: BTreeMap<_, _> = paths.metadata.into_iter().collect();
     if declarations.len() != count || metadata.len() != metadata_count {
@@ -86,7 +102,37 @@ fn decode_paths(value: &[u8]) -> Result<OwnedPathIndex, LibraryManifestError> {
         declarations,
         metadata,
         type_index: paths.type_index,
+        embedded_owners: paths.embedded_owners,
+        embedded_home: paths.embedded_home,
+        revisions: paths.revisions,
     })
+}
+
+/// Prepare the native facet ranges of a mixed Loaf and the authenticated index revision that selects them.
+pub(crate) fn prepare_mixed_records(abi: &mut LibraryRustAbi) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
+    let mut library = NativeLibrary::default();
+    let mut embedded = BTreeSet::new();
+    for item in &abi.items {
+        let path = item.canonical_path.as_str();
+        let Some(declaration) = abi.declarations.get(path) else {
+            library.metadata.insert(path, item);
+            continue;
+        };
+        embedded.insert(declaration.defining_library.clone());
+        library.insert_definition(declaration, item);
+        if let Some(alias) = &declaration.alias {
+            library.aliases.insert(alias, Definition { declaration, item });
+            library.paths.insert(path, alias);
+        } else {
+            library.paths.insert(path, &declaration.definition);
+        }
+    }
+    let records = library.into_records(None, embedded.into_iter().collect(), None, true)?;
+    let index = records
+        .last()
+        .ok_or_else(|| invalid("missing mixed Loaf native index"))?;
+    abi.cache_digest = Some(format!("{NATIVE_RECORD_REVISION}{:x}", Sha256::digest(&index.value)));
+    Ok(records)
 }
 
 /// Write one admitted record set for each requested library, from a single complete rustc extraction.
@@ -96,17 +142,19 @@ pub fn write_rust_library_records(
     requested: &BTreeSet<String>,
     facts: &NativeFacts,
 ) -> Result<(), LibraryManifestError> {
-    let libraries = collect_libraries(requested, facts);
+    let standard = requested.iter().map(String::as_str).eq(["alloc", "core", "std"]);
+    let (libraries, embedded) = collect_libraries(requested, facts, standard)?;
     let (type_index, mut type_names) = publish_type_index(&libraries, &facts.type_names)?
         .map(|(index, record)| (Some(index), Some(record)))
         .unwrap_or_default();
     create_directory(output)?;
+    let embedded_home = standard.then(|| "std".to_owned());
     for (name, library) in libraries {
         let stem = incan_loaf_names::artifact_stem(name);
         let directory = output.join(&stem);
         create_directory(&directory)?;
         let manifest = LibraryManifest::new(name, incan_lang::version::INCAN_VERSION);
-        let mut records = library.into_records(type_index.as_ref())?;
+        let mut records = library.into_records(type_index.as_ref(), embedded.clone(), embedded_home.clone(), false)?;
         if type_index.as_ref().is_some_and(|index| index.library == name) {
             records.extend(type_names.take());
         }
@@ -152,26 +200,30 @@ pub fn select_rust_declaration(
 fn collect_libraries<'a>(
     requested: &'a BTreeSet<String>,
     facts: &'a NativeFacts,
-) -> BTreeMap<&'a str, NativeLibrary<'a>> {
+    standard: bool,
+) -> Result<(BTreeMap<&'a str, NativeLibrary<'a>>, Vec<String>), LibraryManifestError> {
     let mut libraries = requested
         .iter()
         .map(|name| (name.as_str(), NativeLibrary::default()))
         .collect::<BTreeMap<_, _>>();
+    let mut embedded = BTreeSet::new();
     for (path, declaration) in &facts.declarations {
         let Some(item) = facts.items.get(path) else { continue };
-        let owner = libraries.entry(declaration.defining_library.as_str()).or_default();
-        let selected = Definition { declaration, item };
-        let definition = owner
-            .definitions
-            .entry(&declaration.definition)
-            .or_insert_with(|| Definition { declaration, item });
-        if preferred(&selected, definition) {
-            *definition = selected;
-        }
+        let defined = declaration.defining_library.as_str();
+        let physical = if standard && !requested.contains(defined) {
+            embedded.insert(defined.to_owned());
+            "std"
+        } else {
+            defined
+        };
+        let owner = libraries.entry(physical).or_default();
+        owner.insert_definition(declaration, item);
         if let Some((alias, exporter)) = declaration.alias.as_ref().zip(declaration.exporting_library.as_deref()) {
-            let library = libraries.entry(exporter).or_default();
-            library.aliases.insert(alias, Definition { declaration, item });
-            library.paths.insert(path, alias);
+            if !standard || requested.contains(exporter) {
+                let library = libraries.entry(exporter).or_default();
+                library.aliases.insert(alias, Definition { declaration, item });
+                library.paths.insert(path, alias);
+            }
         } else {
             owner.paths.insert(path, &declaration.definition);
         }
@@ -191,7 +243,7 @@ fn collect_libraries<'a>(
             library.metadata.insert(path, item);
         }
     }
-    libraries
+    Ok((libraries, embedded.into_iter().collect()))
 }
 
 /// Prefer a declared signature over its auxiliary thread-safety projection and a direct binding over an alias.
@@ -206,24 +258,33 @@ fn preferred(candidate: &Definition<'_>, existing: &Definition<'_>) -> bool {
     rank(candidate) > rank(existing)
 }
 
-impl NativeLibrary<'_> {
+impl<'a> NativeLibrary<'a> {
+    /// Keep a single defining row when rustc describes the same item through multiple paths.
+    fn insert_definition(&mut self, declaration: &'a NativeDeclaration, item: &'a RustItemMetadata) {
+        let selected = Definition { declaration, item };
+        let definition = self
+            .definitions
+            .entry(&declaration.definition)
+            .or_insert_with(|| Definition { declaration, item });
+        if preferred(&selected, definition) {
+            *definition = selected;
+        }
+    }
+
     /// Encode each defining declaration and re-export once, with a separate index for source spellings.
-    fn into_records(self, type_index: Option<&NativeTypeIndex>) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
+    fn into_records(
+        self,
+        type_index: Option<&NativeTypeIndex>,
+        embedded_owners: Vec<String>,
+        embedded_home: Option<String>,
+        seal: bool,
+    ) -> Result<Vec<CompilerRecord>, LibraryManifestError> {
         let mut records = Vec::with_capacity(self.definitions.len() + self.aliases.len() + 1);
-        records.push(CompilerRecord {
-            family: RecordFamily::ContractMetadata,
-            index: REACHABLE_DECLARATION_ORDINAL,
-            name: PATH_INDEX.into(),
-            value: fact_value::encode(&NativePathIndex {
-                declarations: self.paths.into_iter().collect::<Vec<_>>(),
-                metadata: self
-                    .metadata
-                    .iter()
-                    .map(|(path, item)| (path, RustTypeAliasLookup::from_item(item).into_alias()))
-                    .collect::<Vec<_>>(),
-                type_index,
-            })?,
-        });
+        let metadata = self
+            .metadata
+            .iter()
+            .map(|(path, item)| (*path, RustTypeAliasLookup::from_item(item).into_alias()))
+            .collect::<Vec<_>>();
         for (path, item) in self.metadata {
             records.push(CompilerRecord {
                 family: RecordFamily::ContractMetadata,
@@ -238,6 +299,33 @@ impl NativeLibrary<'_> {
         for (key, binding) in self.aliases {
             records.push(native_record(key, binding.alias_row()?)?);
         }
+        let revisions = if seal {
+            let mut revisions: Vec<_> = records
+                .iter()
+                .map(|row| (row.key(), format!("{:x}", Sha256::digest(&row.value))))
+                .collect();
+            revisions.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+            revisions
+        } else {
+            Vec::new()
+        };
+        records.push(CompilerRecord {
+            family: RecordFamily::ContractMetadata,
+            index: REACHABLE_DECLARATION_ORDINAL,
+            name: PATH_INDEX.into(),
+            value: fact_value::encode(&NativePathIndex {
+                declarations: self
+                    .paths
+                    .into_iter()
+                    .map(|(path, key)| (path, key.kind, (path != key.identity).then_some(key.identity.as_str())))
+                    .collect::<Vec<_>>(),
+                metadata,
+                type_index,
+                embedded_owners,
+                embedded_home,
+                revisions,
+            })?,
+        });
         Ok(records)
     }
 }
@@ -253,17 +341,17 @@ impl Definition<'_> {
             let alias = RustTypeAliasLookup::from_item(self.item)
                 .into_alias()
                 .ok_or_else(|| invalid("native type alias is missing its checked target"))?;
-            Some(fact_value::encode(&alias)?)
+            Some(fact_value::encode_embedded(&alias)?)
         } else {
             (!self.declaration.fields.is_empty())
-                .then(|| fact_value::encode(&self.declaration.fields))
+                .then(|| fact_value::encode_embedded(&self.declaration.fields))
                 .transpose()?
         };
         Ok(LibraryDeclarationRow {
             language: "rust".into(),
             library: self.declaration.defining_library.clone(),
             exported: self.item.visibility == RustVisibility::Public,
-            signature: fact_value::encode(&signature)?,
+            signature: fact_value::encode_embedded(&signature)?,
             signature_positions: None,
             references: self.declaration.references.clone(),
             storage,
@@ -282,7 +370,7 @@ impl Definition<'_> {
             language: "rust".into(),
             library: owner.clone(),
             exported: self.item.visibility == RustVisibility::Public,
-            signature: fact_value::encode(&self.item.definition_path)?,
+            signature: fact_value::encode_embedded(&self.item.definition_path)?,
             signature_positions: None,
             references: vec![self.declaration.definition.clone()],
             storage: None,
@@ -381,11 +469,26 @@ static RETAINED_TYPE_NAMES: OnceLock<RetainedTypeNames> = OnceLock::new();
 impl NativeLibraryReader {
     /// Admit the archive's byte ranges and the source spelling index without decoding any declarations.
     pub(crate) fn open(path: &Path) -> Result<Self, LibraryManifestError> {
-        let (mut records, marker) = PublishedFactSet::from_marker(path)?;
-        let paths = required_value(
-            &mut records,
-            &metadata_address(PATH_INDEX, REACHABLE_DECLARATION_ORDINAL),
-        )?;
+        Self::open_selected(path, None)
+    }
+
+    /// Admit a mixed facet only when the library's publication names its exact native directory revision.
+    pub(crate) fn open_mixed(path: &Path, expected: &str) -> Result<Self, LibraryManifestError> {
+        let digest = expected
+            .strip_prefix(NATIVE_RECORD_REVISION)
+            .ok_or_else(|| invalid("compiled Rust facet has an unrecognized publication revision"))?;
+        Self::open_selected(path, Some(digest))
+    }
+
+    /// Select either the installed Rust crate directory or a mixed Loaf's authenticated range index.
+    fn open_selected(path: &Path, revision: Option<&str>) -> Result<Self, LibraryManifestError> {
+        let (mut records, marker) = PublishedFactSet::from_publication(path)?;
+        let address = metadata_address(PATH_INDEX, REACHABLE_DECLARATION_ORDINAL);
+        let slot = records
+            .selected_slot(&address, revision)
+            .map_err(|error| invalid(error.to_string()))?
+            .ok_or_else(|| invalid("missing native path index in the selected publication"))?;
+        let paths = records.read_slot(slot).map_err(|error| invalid(error.to_string()))?;
         Ok(Self {
             path: path.to_path_buf(),
             name: marker.name,
@@ -439,12 +542,12 @@ impl NativeLibraryReader {
                 .records
                 .lock()
                 .map_err(|_| invalid("native record set is unavailable"))?;
-            let value = required_value(&mut records, &metadata_address(path, SYNTHETIC_ORDINAL))?;
+            let value = self.read_native_value(&mut records, &metadata_address(path, SYNTHETIC_ORDINAL))?;
             return Ok(Some(NativeLookup::from(fact_value::decode::<RustItemMetadata>(
                 &value,
             )?)));
         };
-        let binding = self.read_definition(&self.name, key)?;
+        let binding = self.read_definition(defining_library(key)?, key)?;
         let exported = binding.exported;
         if key.kind != LibraryDeclarationKind::Alias {
             return restore_native(path, key.clone(), binding, exported, None, project, keep_signature).map(Some);
@@ -452,7 +555,7 @@ impl NativeLibraryReader {
         let alias = NativeAliasBinding {
             key: key.clone(),
             library: binding.library,
-            definition_path: fact_value::decode(&binding.signature)?,
+            definition_path: fact_value::decode_embedded(binding.signature)?,
         };
         let target = alias_target(binding.references)?;
         let definition = self.read_definition(defining_library(&target)?, &target)?;
@@ -470,7 +573,7 @@ impl NativeLibraryReader {
         };
         let target;
         let key = if key.kind == LibraryDeclarationKind::Alias {
-            let alias = self.read_definition(&self.name, key)?;
+            let alias = self.read_definition(defining_library(key)?, key)?;
             target = alias_target(alias.references)?;
             &target
         } else {
@@ -483,7 +586,7 @@ impl NativeLibraryReader {
         let value = row
             .storage
             .ok_or_else(|| invalid("native type alias has no target payload"))?;
-        let alias: RustTypeAlias = fact_value::decode(&value)?;
+        let alias: RustTypeAlias = fact_value::decode_embedded(value)?;
         Ok(Some(RustTypeAliasLookup::Alias(alias)))
     }
 
@@ -525,7 +628,12 @@ impl NativeLibraryReader {
             REACHABLE_DECLARATION_ORDINAL,
             &key.identity,
         );
-        let value = self.with_set(library, |records| required_value(records, &address))?;
+        let physical = if self.paths.embedded_owners.iter().any(|owner| owner == library) {
+            self.paths.embedded_home.as_deref().unwrap_or(&self.name)
+        } else {
+            library
+        };
+        let value = self.with_set(physical, |records| self.read_native_value(records, &address))?;
         let row = decode_library_declaration(key, &value).map_err(invalid)?;
         if row.library != library || row.language != "rust" {
             return Err(invalid(format!(
@@ -534,6 +642,26 @@ impl NativeLibraryReader {
             )));
         }
         Ok(row)
+    }
+
+    /// Verify the selected range against the native index authenticated by the mixed Loaf's metadata.
+    fn read_native_value(
+        &self,
+        records: &mut PublishedFactSet,
+        address: &str,
+    ) -> Result<Vec<u8>, LibraryManifestError> {
+        if self.paths.revisions.is_empty() {
+            return required_value(records, address);
+        }
+        let slot = self
+            .paths
+            .revisions
+            .binary_search_by(|(key, _)| key.as_str().cmp(address))
+            .map_err(|_| invalid("native directory omitted its selected declaration revision"))?;
+        records
+            .read_at_revision(address, &self.paths.revisions[slot].1)
+            .map_err(|error| invalid(error.to_string()))?
+            .ok_or_else(|| invalid("missing native declaration range"))
     }
 
     /// Keep a lease on the opened publication while reading one selected byte range from it.
@@ -569,7 +697,7 @@ impl NativeLibraryReader {
             .and_then(Path::parent)
             .ok_or_else(|| invalid("native publication has no library root"))?;
         let stem = incan_loaf_names::artifact_stem(name);
-        let (records, marker) = PublishedFactSet::from_marker(&root.join(&stem).join(format!("{stem}.incnlib")))?;
+        let (records, marker) = PublishedFactSet::from_publication(&root.join(&stem).join(format!("{stem}.incnlib")))?;
         if marker.name != name {
             return Err(invalid(format!(
                 "native publication names `{}` instead of `{name}`",
@@ -636,13 +764,15 @@ fn restore_native(
         changed.set(changed.get() || changed_text.is_some());
         changed_text
     };
-    let signature: NativeSignature<Option<String>, RustItemKind> = if project.is_some() {
-        internal_models_native::library_fact_values::decode_projected(&row.signature, &display).map_err(invalid)?
-    } else {
-        fact_value::decode(&row.signature)?
-    };
+    let metadata = read_embedded(row.signature).map_err(invalid)?;
+    // The defining form is needed only for a checked publication that also projects consumer-visible names.
+    let defining = (keep_signature && project.is_some()).then(|| metadata.clone());
+    let signature: NativeSignature<Option<String>, RustItemKind> =
+        restore_projected(metadata, &display).map_err(invalid)?;
     let defining_kind = if keep_signature && changed.get() {
-        let defining: NativeSignature<Option<String>, RustItemKind> = fact_value::decode(&row.signature)?;
+        let defining: NativeSignature<Option<String>, RustItemKind> =
+            restore(defining.ok_or_else(|| invalid("native signature projection lost its defining facts"))?)
+                .map_err(invalid)?;
         Some(defining.kind)
     } else {
         None
@@ -651,12 +781,11 @@ fn restore_native(
         Vec::new()
     } else {
         row.storage
-            .as_deref()
             .map(|bytes| {
                 if project.is_some() {
-                    internal_models_native::library_fact_values::decode_projected(bytes, &display).map_err(invalid)
+                    restore_projected(read_embedded(bytes).map_err(invalid)?, &display).map_err(invalid)
                 } else {
-                    fact_value::decode(bytes)
+                    fact_value::decode_embedded(bytes)
                 }
             })
             .transpose()?

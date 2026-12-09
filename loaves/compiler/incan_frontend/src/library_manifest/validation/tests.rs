@@ -1,5 +1,7 @@
 use super::sha256_digest;
-use crate::library_manifest::{LibraryManifest, VocabExports, fact_value};
+use crate::library_manifest::{
+    LibraryManifest, LibraryRustAbi, NATIVE_RECORD_REVISION, RUST_ABI_SCHEMA_VERSION, VocabExports, fact_value,
+};
 use incan_semantics_core::record_identity::RecordPackageIdentity;
 
 /// Digest validation and producer namespace round trips share the canonical lowercase spelling.
@@ -24,6 +26,18 @@ fn digests_accept_only_the_lowercase_form_writers_emit() -> Result<(), Box<dyn s
     );
     assert!(sha256_digest("rust_abi.cache_digest", &lower, true).is_err());
     let mut manifest = LibraryManifest::new("example/catalog", "1.0.0");
+    let mut abi = LibraryRustAbi {
+        schema_version: RUST_ABI_SCHEMA_VERSION,
+        items: Vec::new(),
+        cache_digest: Some(format!("{NATIVE_RECORD_REVISION}{upper}")),
+        binding_paths: Default::default(),
+        declarations: Default::default(),
+    };
+    manifest.rust_abi = Some(abi.clone());
+    assert!(manifest.validate_contract().is_err());
+    abi.cache_digest = Some(format!("{NATIVE_RECORD_REVISION}{lower}"));
+    manifest.rust_abi = Some(abi);
+    manifest.validate_contract()?;
     assert!(
         manifest
             .round_trip_checked_interface()?

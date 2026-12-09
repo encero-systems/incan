@@ -762,7 +762,9 @@ fn decode_manifest(
             activations: decode_values::<SoftKeywordActivation>(&mut families, "soft-keyword", name, dir)?,
         },
         contract_metadata,
-        rust_abi: decode_optional::<LibraryRustAbi>(&mut families, "rust-abi", name, dir)?,
+        rust_abi: metadata
+            .rust_abi_cache_digest
+            .map(|revision| LibraryRustAbi::for_index(revision, metadata.rust_paths)),
         package_internal,
     };
     if let Some((family, _)) = families.first_key_value() {
@@ -1065,21 +1067,6 @@ fn decode_single<T: DeserializeOwned>(
     let value = single_value(families, family, name, dir)?;
     crate::library_manifest::fact_value::decode(&value)
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
-}
-
-/// Decode an optional singleton family while preserving absence independently from a malformed value.
-fn decode_optional<T: DeserializeOwned>(
-    families: &mut RecordFamilies<'_>,
-    family: &str,
-    name: &str,
-    dir: &Path,
-) -> Result<Option<T>, LoafIndexError> {
-    optional_value(families, family, name, dir)?
-        .map(|value| {
-            crate::library_manifest::retained::decode_value(&value)
-                .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
-        })
-        .transpose()
 }
 
 /// Require a JSON array of one exact arity.

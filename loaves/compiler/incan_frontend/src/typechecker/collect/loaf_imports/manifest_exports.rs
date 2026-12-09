@@ -174,7 +174,7 @@ impl TypeChecker {
         }
         let identity_target_path = Self::manifest_identity_target_path(manifest, &export.name);
         let target_path = identity_target_path.unwrap_or(export.target_path.as_slice());
-        if let Some(kind) = Self::symbol_kind_from_manifest_rust_target(manifest, target_path) {
+        if let Some(kind) = Self::rust_reexport_symbol_kind(manifest, target_path) {
             return Some(kind);
         }
         if let Some(target_path) = identity_target_path
@@ -376,17 +376,8 @@ impl TypeChecker {
         kind.filter(|kind| matches!(kind, SymbolKind::Trait(_)))
     }
 
-    /// Reconstruct a checked `rust::` reexport from the ABI metadata shipped beside the public manifest.
-    pub(in crate::typechecker::collect) fn symbol_kind_from_manifest_rust_target(
-        manifest: &LibraryManifest,
-        target_path: &[String],
-    ) -> Option<SymbolKind> {
-        let kind = Self::rust_reexport_symbol_kind(manifest, target_path)?;
-        matches!(&kind, SymbolKind::RustItem(info) if info.metadata.is_some()).then_some(kind)
-    }
-
-    /// The Rust item a provider's public `rust::` reexport names, bound as the provider's own import is. Metadata the
-    /// provider shipped travels with it; otherwise the consumer's checker inspects the item by its path on demand.
+    /// Resolve inline checked metadata from an older publication. A record-only publication leaves the alias open
+    /// so the caller can follow its canonical identity to the selected Rust declaration.
     pub(in crate::typechecker::collect) fn rust_reexport_symbol_kind(
         manifest: &LibraryManifest,
         target_path: &[String],
@@ -402,11 +393,11 @@ impl TypeChecker {
 
     /// Reconstruct a direct Rust re-export using the indexed ABI shipped by its selected Loaf.
     pub(super) fn indexed_rust_reexport_symbol(&self, library: &str, target_path: &[String]) -> Option<SymbolKind> {
-        let kind = Self::rust_reexport_symbol(target_path, |path| self.loaves.indexed_rust_reexport(library, path))?;
-        matches!(&kind, SymbolKind::RustItem(info) if info.metadata.is_some()).then_some(kind)
+        Self::rust_reexport_symbol(target_path, |path| self.loaves.indexed_rust_reexport(library, path))
     }
 
-    /// Bind the same Rust item shape for either manifest or indexed ABI authority.
+    /// Bind a Rust re-export after its checked authority supplies metadata. A path-only placeholder would stop
+    /// alias resolution before the checker reaches the declaration record that supplies the item's type.
     fn rust_reexport_symbol(
         target_path: &[String],
         lookup: impl FnOnce(&str) -> Option<Arc<RustItemMetadata>>,
@@ -414,10 +405,10 @@ impl TypeChecker {
         let (crate_name, path) = Self::rust_reexport_target(target_path)?;
         #[cfg(test)]
         RUST_REEXPORT_BUILDS.with(|builds| builds.set(builds.get() + 1));
-        let metadata = lookup(&path);
+        let metadata = lookup(&path)?;
         Some(SymbolKind::RustItem(RustItemInfo {
             crate_name: crate_name.clone(),
-            metadata,
+            metadata: Some(metadata),
             path,
             binding: RustImportBindingKind::FromImport,
         }))
