@@ -93,7 +93,9 @@ impl TypeChecker {
 
     /// Return the declaration identity of the callable whose body is being checked, if any.
     pub(in crate::typechecker) fn current_body_identity(&self) -> Option<&CanonicalSymbolId> {
-        self.mutation.current.as_ref().map(|body| &body.identity)
+        self.deferred_callable
+            .as_ref()
+            .or_else(|| self.mutation.current.as_ref().map(|body| &body.identity))
     }
 
     /// Detach a validated declaration's mutation frame before its independent body producer is entered. Knowing a

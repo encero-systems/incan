@@ -60,7 +60,7 @@ pub enum Expr {
     DictComp(Box<DictComp>),
     /// Generator expression: `(expr for x in iter if cond)`
     Generator(Box<GeneratorExpr>),
-    /// Closure: `(x, y) => expr` (a lot like python's lambda)
+    /// Closure: `(x, y) => expr`
     Closure(Vec<Spanned<Param>>, Box<Spanned<Expr>>),
     /// Tuple: `(a, b)`
     Tuple(Vec<Spanned<Expr>>),

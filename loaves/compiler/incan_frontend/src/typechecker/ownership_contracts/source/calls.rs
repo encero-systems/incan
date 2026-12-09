@@ -121,10 +121,10 @@ impl Builder<'_> {
                 _ => self.expression(callee, incoming, false)?,
             };
             let called = self.apply_call(None, arguments, span, incoming)?;
-            return Ok(match self.closure_local(callee) {
+            return match self.closure_local(callee) {
                 Some(closure) => self.use_closure_captures(&closure, span, called),
-                None => called,
-            });
+                None => Ok(called),
+            };
         }
         if !matches!(callee.node, Expr::Ident(_)) {
             if self.checked_copy_callable(callee) {
@@ -143,7 +143,7 @@ impl Builder<'_> {
             });
         }
         if let Some(closure) = self.closure_local(callee) {
-            return self.closure_call(&closure, arguments, span, incoming);
+            return self.closure_call(&closure, callee, arguments, span, incoming);
         }
         if self.uses_ordinary_iteration_access(span) {
             return self.ordinary_iteration_call(None, arguments, incoming);

@@ -242,17 +242,30 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let mut capture_locals = Vec::with_capacity(free_names.len());
         let mut saved_bindings: Vec<(String, Option<bir::LocalId>)> = Vec::new();
         let enclosing_identity_bindings = self.identity_bindings.clone();
+        let transfers = self
+            .type_info
+            .closure_transfers(expr_span)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut consumes_environment = false;
         for name in &free_names {
             // A free name that does not resolve to a tracked outer local (for example module storage) is not
             // captured. The closure body resolves that source reference independently from its canonical identity,
             // yielding a global place for a `const`/`static` or an explicit unsupported operand for an identity
             // Body IR cannot represent.
             // A captured local alias has no storage of its own. The closure evaluates its checked field directly.
-            let Some((outer_place, outer_ty, fact, last_use, identity, previous)) =
+            let Some((outer_place, outer_ty, mut fact, mut last_use, identity, previous)) =
                 self.closure_capture(name, expr_span)
             else {
                 continue;
             };
+            if identity.as_ref().is_some_and(|identity| transfers.contains(identity))
+                && let Some(local) = outer_place.local_id()
+            {
+                self.moved_out.insert(local);
+                consumes_environment = true;
+                fact = bir::OwnershipFact::Move;
+                last_use = true;
+            }
             captured_operands.push(bir::Operand::place(outer_place, fact, last_use));
 
             let capture_local = self.declare_new_local(name.clone(), outer_ty, closure_scope, hir_span_value);
@@ -267,11 +280,22 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
         // ---- Bind the closure's own parameters, shadowing any outer binding of the same name ----
         let inputs = self.closure_inputs(params, expr_span);
+        let checked_owner = self
+            .type_info
+            .declarations
+            .nested_declaration_identities
+            .get(&expr_span);
         let mut closure_inputs = Vec::with_capacity(params.len());
         for (param, (ty, access)) in params.iter().zip(inputs) {
             let previous = self.bindings.get(&param.node.name).copied();
             let local = self.declare_new_local(param.node.name.clone(), ty, closure_scope, hir_span(param.span));
             self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
+            if checked_owner.is_some()
+                && let Some(identity) = self.type_info.resolved_write_identity(param.span, &param.node.name)
+            {
+                self.locals[local.index()].identity = Some(Box::new(identity.clone()));
+                self.identity_bindings.insert(identity.clone(), local);
+            }
             closure_inputs.push((local, access));
             saved_bindings.push((param.node.name.clone(), previous));
         }
@@ -296,8 +320,22 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         let mut body_stmts = Vec::new();
         // The deferred frame reads its capture locals. It cannot access the enclosing body's alias map directly.
-        let saved_input_body = std::mem::replace(&mut self.input_body, Ok(None));
-        let result = self.lower_expr_to_operand(body_expr, closure_scope, &mut body_stmts);
+        let checked_body = checked_owner.map_or(Ok(None), |owner| self.type_info.checked_input_body(owner));
+        if let Ok(Some(proof)) = &checked_body {
+            self.nested_input_requirements
+                .get_or_insert_with(Vec::new)
+                .extend(proof.result_requirements().map(|(span, ty)| {
+                    (
+                        span,
+                        parameter_types::checked_parameter_type(ty, self.type_info, &self.type_parameters),
+                    )
+                }));
+        }
+        let saved_input_body = std::mem::replace(&mut self.input_body, checked_body);
+        let result = match self.input_body {
+            Err(reason) => self.unsupported_operand(reason.into(), closure_scope, hir_span_value, &mut body_stmts),
+            Ok(_) => self.lower_expr_to_operand(body_expr, closure_scope, &mut body_stmts),
+        };
         self.input_body = saved_input_body;
         self.restore_local_bindings(saved_bindings);
         self.identity_bindings = enclosing_identity_bindings;
@@ -309,7 +347,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             native_storage: self.type_info.rust.closure_storage.get(&expr_span).cloned(),
             original_callable: None,
             function_item: false,
-            consumes_environment: takes_zip,
+            consumes_environment: consumes_environment || takes_zip,
             capture_locals,
             stmts: body_stmts,
             result,

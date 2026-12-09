@@ -285,7 +285,9 @@ type LocalValueEnumDeclarations = HashMap<String, bir::ValueEnumDeclaration>;
 /// These facts are collected once from checked source and remain frontend-only: emitted Body IR carries only the
 /// identities and representations a later direct executor needs. Keeping the bundle explicit avoids widening any
 /// individual lowering helper's parameter surface as profiles add one bounded source-local fact at a time.
+#[derive(Clone, Copy)]
 struct BodyIrLoweringFacts<'type_info, 'source> {
+    /// Checked deferred callable bodies enter the same module inventory as named functions.
     /// Canonical provider-owned immutable method signatures available at the checked consumer boundary.
     published_methods: &'source [published_methods::PublishedMethod],
     /// Validated source-local model constant values, without static initialization semantics.
@@ -377,6 +379,8 @@ enum CompoundPlaceRead {
 /// Per-function lowering state: fresh local/scope allocation, current name bindings, and accumulated body-level
 /// facts (runtime requirements, panic facts, which locals have been moved out of their declaring scope).
 struct BodyBuilder<'type_info, 'source> {
+    /// Shared source contracts used when this frame declares a deferred callable.
+    lowering_facts: BodyIrLoweringFacts<'type_info, 'source>,
     /// Owned native payload and iterator-item locals whose exact carrier replaces an opaque pattern placeholder.
     native_enum_payload_bindings: HashSet<bir::LocalId>,
     /// Provider-owned method records; the Incan consumer receives their selected identity rather than names to
@@ -404,6 +408,8 @@ struct BodyBuilder<'type_info, 'source> {
     input_paths_checked: bool,
     /// Actual whole non-Copy Owned initializer assignments retained for staged conditional cleanup.
     input_owned_initializers: Vec<bir::CheckedOwnedInitializer>,
+    /// Proof obligations from lexical callable invocations published with this declaration's executable frame.
+    nested_input_requirements: Option<Vec<(HirSourceSpan, IncanType)>>,
     /// Explicit local bindings, retained on the body so they still require a profile if the profile is lost.
     input_local_bindings: Vec<bir::ExplicitInputBinding>,
     /// The declared view this body returns, once its parameter locals exist.

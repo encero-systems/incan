@@ -207,6 +207,28 @@ pub struct CheckedInputProfile {
     pub owned_initializers: Vec<CheckedOwnedInitializer>,
 }
 
+impl CheckedInputProfile {
+    /// Profiles 5 through 8 retain the same frame rules as 1 through 4 and additionally attest to the
+    /// independently checked executable callable expressions stored in this declaration.
+    pub fn includes_nested_callables(&self) -> bool {
+        matches!(self.version, 5..=8)
+    }
+
+    /// The frame rules shared by profiles with and without nested callable evidence.
+    pub fn frame_version(&self) -> u32 {
+        if self.includes_nested_callables() {
+            self.version - 4
+        } else {
+            self.version
+        }
+    }
+
+    /// Attach the nested callable proof to its containing declaration's existing frame profile.
+    pub fn retain_nested_callables(&mut self) {
+        self.version = self.frame_version() + 4;
+    }
+}
+
 /// An explicit Owned initializer that transferred an existing whole owner. The source checker authenticates this
 /// relationship before lowering; consumers must match one exact whole assignment and both canonical local slots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -404,7 +426,14 @@ impl Body {
         self.input_profile_gap()
             .map(|description| (description, self.span))
             .or_else(|| params_default_representation_gap(&self.params))
-            .or_else(|| statements_representation_gap(&self.block.stmts))
+            .or_else(|| statements_representation_gap(&self.block.stmts, self.has_checked_nested_callables()))
+    }
+
+    /// Whether this declaration's authenticated body admits independently checked nested callable frames.
+    pub fn has_checked_nested_callables(&self) -> bool {
+        self.checked_input_profile
+            .as_ref()
+            .is_some_and(CheckedInputProfile::includes_nested_callables)
     }
 
     /// Missing or mismatched source authority cannot be replaced by parameter ABI inference. The initial profile
@@ -429,10 +458,11 @@ impl Body {
         // Profile 1 is a straight-line body; profile 2 a body with statement-ifs, whose owned initializers record the
         // whole-owner transfers its branches may perform. Profiles 3 and 4 retain these respective shapes with
         // unresolved result obligations that closed native instantiation must discharge.
-        if !matches!(profile.version, 1..=4) || self.canonical.as_ref() != Some(&profile.owner) {
+        let version = profile.frame_version();
+        if !matches!(version, 1..=4) || self.canonical.as_ref() != Some(&profile.owner) {
             return Some("explicit input profile has an unsupported version or different canonical owner");
         }
-        if matches!(profile.version, 3 | 4) != !profile.result_requirements.is_empty() {
+        if matches!(version, 3 | 4) != !profile.result_requirements.is_empty() {
             return Some("generic result profile has missing or unexpected dependency requirements");
         }
         if let Some(view) = &self.returned_view {
@@ -471,7 +501,7 @@ impl Body {
                 return Some("carried returned view disagrees with its structural result component");
             }
         }
-        if matches!(profile.version, 1 | 3) && !profile.owned_initializers.is_empty() {
+        if matches!(version, 1 | 3) && !profile.owned_initializers.is_empty() {
             return Some("straight-line input profile cannot authorize conditional initializer cleanup");
         }
         if !matches!(
@@ -519,34 +549,36 @@ fn params_representation_gap(params: &[CallableParam]) -> Option<(&str, HirSourc
 fn params_default_representation_gap(params: &[CallableParam]) -> Option<(&str, HirSourceSpan)> {
     params.iter().find_map(|param| match &param.default {
         CallableParamDefault::Unsupported { description, span } => Some((description.as_str(), *span)),
-        CallableParamDefault::Source(computation) => statements_representation_gap(&computation.stmts),
+        CallableParamDefault::Source(computation) => statements_representation_gap(&computation.stmts, false),
         CallableParamDefault::Required | CallableParamDefault::PartialPreset { .. } => None,
     })
 }
 
 /// The first gap in a statement sequence; see [`Body::first_representation_gap`].
-fn statements_representation_gap(stmts: &[Statement]) -> Option<(&str, HirSourceSpan)> {
-    stmts.iter().find_map(statement_representation_gap)
+fn statements_representation_gap(stmts: &[Statement], checked_nested: bool) -> Option<(&str, HirSourceSpan)> {
+    stmts
+        .iter()
+        .find_map(|statement| statement_representation_gap(statement, checked_nested))
 }
 
 /// The first gap in one statement, descending into every nested block and rvalue that holds statements.
-fn statement_representation_gap(stmt: &Statement) -> Option<(&str, HirSourceSpan)> {
+fn statement_representation_gap(stmt: &Statement, checked_nested: bool) -> Option<(&str, HirSourceSpan)> {
     match &stmt.kind {
         StatementKind::Unsupported { description } => Some((description.as_str(), stmt.span)),
-        StatementKind::Assign { rvalue, .. } => rvalue_representation_gap(rvalue),
+        StatementKind::Assign { rvalue, .. } => rvalue_representation_gap(rvalue, checked_nested),
         StatementKind::If {
             then_block, else_block, ..
-        } => statements_representation_gap(&then_block.stmts).or_else(|| {
+        } => statements_representation_gap(&then_block.stmts, checked_nested).or_else(|| {
             else_block
                 .as_ref()
-                .and_then(|block| statements_representation_gap(&block.stmts))
+                .and_then(|block| statements_representation_gap(&block.stmts, checked_nested))
         }),
         StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
-            statements_representation_gap(&body.stmts)
+            statements_representation_gap(&body.stmts, checked_nested)
         }
         StatementKind::Race { arms, .. } => arms
             .iter()
-            .find_map(|arm| statements_representation_gap(&arm.body.stmts)),
+            .find_map(|arm| statements_representation_gap(&arm.body.stmts, checked_nested)),
         // Listed rather than matched by a wildcard: a statement kind that gains a nested block must be walked here.
         StatementKind::Call { .. }
         | StatementKind::Drop { .. }
@@ -563,14 +595,35 @@ fn statement_representation_gap(stmt: &Statement) -> Option<(&str, HirSourceSpan
 }
 
 /// The first gap inside an rvalue: closure and generator bodies and `match` arms carry their own statements.
-fn rvalue_representation_gap(rvalue: &Rvalue) -> Option<(&str, HirSourceSpan)> {
+fn rvalue_representation_gap(rvalue: &Rvalue, checked_nested: bool) -> Option<(&str, HirSourceSpan)> {
     match rvalue {
-        Rvalue::Closure { params, body, .. } => {
-            params_representation_gap(params).or_else(|| statements_representation_gap(&body.stmts))
+        Rvalue::Closure {
+            params,
+            captured_operands,
+            body,
+        } if checked_nested
+            || (body.function_item
+                && captured_operands.is_empty()
+                && body.capture_locals.is_empty()
+                && matches!(body.stmts.as_slice(), [Statement {
+                kind: StatementKind::Call {
+                    callee: super::Callee::Function(super::CallableTarget::Named(target)),
+                    ..
+                }, ..
+            }] if target.canonical.is_some())) =>
+        {
+            // The declaration owns checked lexical frames. A function item instead resolves to its existing
+            // declaration's independently checked frame.
+            params_default_representation_gap(params)
+                .or_else(|| statements_representation_gap(&body.stmts, checked_nested))
         }
-        Rvalue::Generator { body, .. } => statements_representation_gap(&body.stmts),
+        Rvalue::Closure { params, body, .. } => {
+            params_representation_gap(params).or_else(|| statements_representation_gap(&body.stmts, checked_nested))
+        }
+        Rvalue::Generator { body, .. } => statements_representation_gap(&body.stmts, false),
         Rvalue::Match { arms, .. } => arms.iter().find_map(|arm| {
-            statements_representation_gap(&arm.guard_stmts).or_else(|| statements_representation_gap(&arm.body_stmts))
+            statements_representation_gap(&arm.guard_stmts, checked_nested)
+                .or_else(|| statements_representation_gap(&arm.body_stmts, checked_nested))
         }),
         // Listed rather than matched by a wildcard, for the same reason as the statement walk.
         Rvalue::Use(_)

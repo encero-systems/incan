@@ -251,7 +251,7 @@ impl TypeChecker {
 }
 
 /// Visit every statement-level site of `body` with the spans of the loops around it, outermost first, until `visit`
-/// returns `true`. A site inside any other expression, such as a lambda, is not visited.
+/// returns `true`. A site inside any other expression, such as a closure, is not visited.
 fn walk_statements<'a>(
     body: &'a [Spanned<Statement>],
     loops: &mut Vec<Span>,

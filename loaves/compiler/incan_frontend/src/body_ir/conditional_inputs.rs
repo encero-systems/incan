@@ -170,7 +170,7 @@ impl BodyBuilder<'_, '_> {
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::CheckedInputProfile> {
         let admitted = self.type_info.executable_function_input(owner, function);
-        self.checked_input_profile(admitted, params, span, out)
+        self.checked_input_profile(owner, admitted, params, span, out)
     }
 
     /// Method frames select their profile as functions do. The receiver occupies slot 0 with its ordinary borrowed
@@ -184,26 +184,33 @@ impl BodyBuilder<'_, '_> {
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::CheckedInputProfile> {
         let admitted = self.type_info.executable_method_input(owner, method);
-        self.checked_input_profile(admitted, params, span, out)
+        self.checked_input_profile(owner, admitted, params, span, out)
     }
 
     /// Publish an admitted profile over the frame's parameters, or report the checker's refusal in the body.
     fn checked_input_profile(
         &mut self,
+        owner: &incan_semantics_core::CanonicalSymbolId,
         admitted: Result<Option<(u32, crate::typechecker::CheckedInputBody<'_>)>, &'static str>,
         params: &[bir::CallableParam],
         span: incan_semantics_core::HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::CheckedInputProfile> {
-        let (version, proof) = match admitted {
-            Ok(proof) => proof?,
+        let admitted = match admitted {
+            Ok(proof) => proof,
             Err(reason) => {
                 self.push_unsupported_stmt(reason.to_owned(), span, out);
                 return None;
             }
         };
-        let result_requirements: Vec<_> = proof
-            .result_requirements()
+        let nested = self.nested_input_requirements.take();
+        if admitted.is_none() && nested.is_none() {
+            return None;
+        }
+        let version = admitted.as_ref().map_or(1, |(version, _)| *version);
+        let mut result_requirements: Vec<_> = admitted
+            .iter()
+            .flat_map(|(_, proof)| proof.result_requirements())
             .map(|(span, ty)| {
                 (
                     span,
@@ -211,14 +218,16 @@ impl BodyBuilder<'_, '_> {
                 )
             })
             .collect();
-        Some(bir::CheckedInputProfile {
+        let checked_nested = nested.is_some();
+        result_requirements.extend(nested.into_iter().flatten());
+        let mut profile = bir::CheckedInputProfile {
             version: if result_requirements.is_empty() {
                 version
             } else {
                 version + 2
             },
             result_requirements,
-            owner: proof.canonical_owner().clone(),
+            owner: owner.clone(),
             owned_initializers: if version == 2 {
                 std::mem::take(&mut self.input_owned_initializers)
             } else {
@@ -232,6 +241,10 @@ impl BodyBuilder<'_, '_> {
                     access: parameter.input_access,
                 })
                 .collect(),
-        })
+        };
+        if checked_nested {
+            profile.retain_nested_callables();
+        }
+        Some(profile)
     }
 }

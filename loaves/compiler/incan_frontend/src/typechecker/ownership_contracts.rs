@@ -15,6 +15,7 @@ mod callable_inputs;
 pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps, OverlapRepair, settled_call_access};
 pub use callable_inputs::CallableInputCheck;
 mod checked;
+mod closure_bodies;
 mod copy;
 pub(super) mod defaults;
 mod dictionary;
@@ -355,7 +356,18 @@ impl TypeChecker {
                 .explicit_local_modes
                 .values()
                 .any(|mode| mode.owner == identity);
+        let checked_environment = body.is_some_and(|body| {
+            self.type_info.protocols.explicit_input_flow.keys().any(|nested| {
+                nested.declaration_span.start >= body.start
+                    && nested.declaration_span.end <= body.end
+                    && crate::closure_body::is_closure(nested)
+                    && self
+                        .closure_captures(nested.declaration_span)
+                        .is_some_and(|captures| captures.iter().any(|capture| !self.input_copy_value(&capture.ty)))
+            })
+        });
         let requires_explicit_flow = requires_declared_flow
+            || checked_environment
             || self.type_info.protocols.explicit_input_calls.values().any(|call| {
                 call.owner.as_ref() == Some(&identity)
                     && ((call.kind == InputCallKind::Explicit

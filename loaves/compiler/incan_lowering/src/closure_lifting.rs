@@ -420,6 +420,12 @@ fn lift_closure(
     let count = plan_index(arguments.len());
     let lifted_parameters = argument_parameters(&arguments, span);
     let mut lifted = lifted_frame(builder, name, &arguments, result.clone(), span);
+    if let Some(owner) = &builder.callable_identity
+        && let Some(index) = builder.program.body_indices.unique(owner)
+        && module.bodies[index].has_checked_nested_callables()
+    {
+        lifted.callable_identity = Some(owner.clone());
+    }
     lifted.consuming_closure_frame = closure.consumes_environment;
     for (index, captured_local) in closure.capture_locals.iter().enumerate().take(captures.len()) {
         let destination = i64::from(captured_local.0) + 1 + count;

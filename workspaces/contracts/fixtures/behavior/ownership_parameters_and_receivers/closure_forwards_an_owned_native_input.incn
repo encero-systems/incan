@@ -1,0 +1,64 @@
+# behavior: A deferred callable can transfer its native owner into a consuming call from a function or a member (#3962).
+# expect-stdout:
+#   false
+#   9
+#   false
+
+from rust::std::sync import Mutex
+
+
+def consume(value: Owned[Mutex[int]]) -> None:
+    """Take ownership of the native input."""
+    pass
+
+
+class Forwarder:
+    """Create the consuming closure inside a member's declaration scope."""
+
+    @staticmethod
+    pub def forward_explicit_input() -> None:
+        """Forward an input using the callback type's written ownership mode."""
+        explicit: (Owned[Mutex[int]]) -> None = (item) => consume(item)
+        explicit(Mutex.new(7))
+
+
+def forward_inferred_input() -> None:
+    """Forward an input using the plain callback type's inferred passing mode."""
+    inferred: (Mutex[int]) -> None = (item) => consume(item)
+    inferred(Mutex.new(9))
+
+
+def consume_both(first: Owned[Mutex[int]], second: Owned[Mutex[int]]) -> None:
+    """Accept both values by ownership."""
+    pass
+
+
+def print_marker(value: Owned[Mutex[int]], marker: int) -> None:
+    """Observe the captured marker after receiving the callback input."""
+    println(marker)
+
+
+def print_poisoned(value: Owned[Mutex[int]]) -> None:
+    """Read the status of the mutex the caller transfers."""
+    println(value.is_poisoned())
+
+
+def main() -> None:
+
+    """Invoke callable values with authored, inferred and captured inputs."""
+    Forwarder.forward_explicit_input()
+    forward_inferred_input()
+
+    observe: (Owned[Mutex[int]]) -> None = (item) => println(item.is_poisoned())
+    observe(Mutex.new(1))
+
+    marker = 9
+    observe_capture: (Owned[Mutex[int]]) -> None = (item) => print_marker(item, marker)
+    observe_capture(Mutex.new(2))
+
+    resource = Mutex.new(3)
+    consume_capture: () -> None = () => print_poisoned(resource)
+    consume_capture()
+
+    mixed: (Owned[Mutex[int]], Mutex[int]) -> None = (first, second) => consume_both(first, second)
+    mixed(Mutex.new(4), Mutex.new(5))

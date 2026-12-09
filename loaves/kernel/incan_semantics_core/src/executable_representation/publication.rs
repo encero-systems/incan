@@ -166,9 +166,8 @@ pub(super) fn project_compiled_frame(
         audit.identity(&mut profile.owner, false)?;
         profile.owned_initializers.clear();
         profile.result_requirements.clear();
-        if matches!(profile.version, 3 | 4) {
-            profile.version -= 2;
-        }
+        let version = profile.frame_version();
+        profile.version = if matches!(version, 3 | 4) { version - 2 } else { version };
     }
     let identity = declaration_id(&canonical)?;
     let mut return_type = source.return_type.clone();
@@ -338,7 +337,7 @@ fn project_body_at(
         || source
             .checked_input_profile
             .as_ref()
-            .is_some_and(|profile| !matches!(profile.version, 1 | 3))
+            .is_some_and(|profile| !matches!(profile.frame_version(), 1 | 3))
     {
         return Err(CoverageReason::UnsupportedConstruct);
     }

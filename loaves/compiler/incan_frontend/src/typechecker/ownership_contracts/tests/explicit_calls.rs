@@ -640,7 +640,7 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
         },
     },
     SourceRow {
-        name: "a_shared_lambda_cannot_keep_an_input_without_clone",
+        name: "a_shared_closure_cannot_keep_an_input_without_clone",
         source: "def use() -> None:\n    hold: (Borrowed[Generator[int]]) -> Generator[int] = (value) => value\n",
         check: |_source, closure| {
             let direct = checked("def keep(value: Borrowed[Generator[int]]) -> Generator[int]:\n    return value\n")?;

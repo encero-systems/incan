@@ -549,6 +549,8 @@ struct CheckingNominalScope {
 pub struct TypeChecker {
     /// Authored modules belonging to the vocabulary producer's public package.
     vocabulary_package: Option<Arc<vocabulary_helpers::VocabularyPackage>>,
+    /// The invocation being checked while a closure's deferred expression has its own declaration.
+    deferred_callable: Option<CanonicalSymbolId>,
     /// The active source package's declared persistent-record namespace; compiler ownership remains separate.
     record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
     /// The project library this unit links, when it is a unit of that library's own package (DD-0007).
