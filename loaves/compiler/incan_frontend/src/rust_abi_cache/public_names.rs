@@ -72,6 +72,9 @@ pub(super) fn append(
 impl RustAbiCache {
     /// Decode the name index once. Readers of raw declarations never demand it.
     pub fn type_names(&self) -> Result<Option<&RustTypeNames>, RustAbiCacheError> {
+        if let Some(reader) = self.published_facts() {
+            return reader.type_names().map_err(RustAbiCacheError::Record);
+        }
         let Some(&location) = self.index.get(TYPE_NAMES) else {
             return Ok(None);
         };

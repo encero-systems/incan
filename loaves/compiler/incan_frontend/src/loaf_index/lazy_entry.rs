@@ -449,12 +449,12 @@ impl IndexedLoaf {
                     }
                     return Ok(surface);
                 }
-                if let Some(surface) =
-                    self.read_path_executable(|values, identity| values.surface(&identity.name, &identity.version))?
-                {
-                    return Ok(Arc::new(surface));
-                }
                 let build = || {
+                    if let Some(surface) =
+                        self.read_path_executable(|values, identity| values.surface(&identity.name, &identity.version))?
+                    {
+                        return Ok(Arc::new(surface));
+                    }
                     let manifest = self.execution_manifest()?;
                     Ok(Arc::new(ExecutableSurface::of(&manifest)))
                 };

@@ -520,6 +520,31 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
     let symbol = definition("symbol").ok_or("symbol dependency missing")?;
     assert!(generic.references.contains(&symbol.definition));
 
+    // The bakery receives the same audited body digests the extractor selected from rustc.
+    let records = root.path().join("records");
+    let requested = BTreeSet::from(["provider_native".to_owned()]);
+    incan_frontend::library_manifest::write_rust_library_records(&records, &requested, &facts)?;
+    let published = records.join("provider_native").join("provider_native.incnlib");
+    let (mut set, marker) = incan_frontend::library_manifest::fact_set::PublishedFactSet::from_marker(&published)?;
+    for (name, body_visible) in [
+        ("generic", true),
+        ("inlined", true),
+        ("compile_time", true),
+        ("plain", false),
+    ] {
+        let address = incan_frontend::library_manifest::select_rust_declaration(&mut set, &marker.name, name)?
+            .ok_or_else(|| format!("published Rust name `{name}` has no declaration key"))?;
+        let value = set.read(&address)?.ok_or("published Rust declaration is absent")?;
+        let selected = definition(name).ok_or("Rust declaration is absent from extraction")?;
+        let row =
+            internal_models_native::library_declaration_rows::decode_library_declaration(&selected.definition, &value)?;
+        assert_eq!(row.language, "rust");
+        assert_eq!(row.library, "provider_native");
+        assert_eq!(row.body_digest, selected.body_digest);
+        assert_eq!(row.body_digest.is_some(), body_visible);
+        assert_eq!(row.references, selected.references);
+    }
+
     let cache = RustAbiCache::decode_owned(encode_native_facts(&facts)?)?;
     for path in ["provider_native::symbol", "provider_native::compile_time_helper"] {
         if let Some(selected) = cache.get_with_origin(path)? {
