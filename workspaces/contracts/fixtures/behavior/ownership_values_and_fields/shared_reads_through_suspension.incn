@@ -1,0 +1,39 @@
+# behavior: Readers retain caller storage when producing lazy items, capturing scalars, propagating results, and awaiting selected work (#1605)
+# expect-stdout:
+#   [4, 5] [3, 5] 8 3
+
+model Reading:
+    steps: list[int]
+    start: int
+
+def results(value: Reading) -> Generator[int]:
+    yield value.start
+    yield value.start + 2
+
+def item(value: Reading) -> Result[int, str]:
+    return Ok(value.start)
+
+def projected(value: Reading) -> Result[list[int], str]:
+    start = item(value)?
+    shift = () => start + 1
+    shift()
+    return Ok(shifted([shift() - 2, shift() - 1]).collect())
+
+def shifted(items: list[int]) -> Generator[int]:
+    return (item + 2 for item in items)
+
+
+pub async def as_task(value: int) -> int:
+    return value
+
+pub async def selected(value: Reading) -> int:
+    first = await as_task(value.start)
+    second = race for result:
+        await as_task(value.start + 2) => result
+        await as_task(value.start + 2) => result
+    return first + second
+
+pub async def main() -> None:
+    reading = Reading(steps=[1, 2], start=3)
+    if let Ok(steps) = projected(reading):
+        println(steps, results(reading).collect(), await selected(reading), reading.start)
