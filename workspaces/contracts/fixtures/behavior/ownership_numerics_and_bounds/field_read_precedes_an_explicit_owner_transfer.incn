@@ -1,0 +1,15 @@
+# behavior: A string field is read before its owner transfers to an explicitly owned argument (#4158).
+# expect-stdout:
+#   before
+#   before
+
+model Item:
+    name: str
+
+def inspect_then_take(observed: str, owner: Owned[Item]) -> None:
+    println(observed)
+    println(owner.name)
+
+def main() -> None:
+    owner = Item(name="before")
+    inspect_then_take(owner.name, owner)
