@@ -16,8 +16,8 @@ from pub::internal_models.namespace_order import checking_basis_key
 from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, RecordRequest, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE
 from compiler_graph_records import (
-    DirectReader, InputReaders, evaluation_keys, evaluation_record_key, namespace_order_key, output_index_key,
-    select_edit_readers, supersede_outputs, witness_request, witnesses_validate,
+    DirectReader, InputReaders, decode_record_key, evaluation_keys, evaluation_record_key, namespace_order_key,
+    output_index_key, select_edit_readers, supersede_outputs, witness_request, witnesses_validate,
 )
 from compiler_graph_rows import read_pointer
 from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
@@ -93,7 +93,8 @@ pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction
     1. Find captured inputs with no current binding.
     2. Keep evaluations whose reads hold in `current`, come from another retained evaluation, or use those inputs.
        An owner's evaluations go together.
-    3. Publish those evaluations and only the captured inputs they read.
+    3. Publish those evaluations and only the captured inputs they read, and retire the readers `current` holds of the
+       outputs they replace.
     """
     # 1. Resolve exact staged keys without copying their payloads.
     positions = {transaction.writes[index].as_ref().key: index for index in range(len(transaction.writes))}
@@ -122,7 +123,31 @@ pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction
                 staged.writes.append(transaction.writes[positions[key]].clone())
                 staged_keys.add(key)
     supersede_outputs(current, staged)?
+    retire_replaced_readers(current, staged, held)?
     return Ok(Some(staged))
+
+
+def retire_replaced_readers(
+    current: Snapshot, mut staged: Transaction, held: Borrowed[list[FreshEvaluation]],
+) -> Result[None, str]:
+    """
+    Retire the readers `current` holds of the outputs the held evaluations replace, except those `staged` writes again.
+    Only part of the request is published, so a reader it evaluated again can be left out: the current page of a module
+    whose function output is replaced would otherwise stay selected while it folds an output its slot no longer names.
+    """
+    mut replaced: list[RecordKey] = []
+    for evaluation in held:
+        index = output_index_key(evaluation.receipt.scope.profile, evaluation.value_key)?
+        if let Some(pointer) = store_result(get(current, index))?:
+            indexed = read_pointer(pointer)?
+            if indexed != evaluation.value_key:
+                replaced.append(decode_record_key(indexed)?)
+    if len(replaced) == 0:
+        return Ok(None)
+    readers = select_edit_readers(current, replaced, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct
+    unkept: set[str] = set()
+    _ = retire_stale_readers(current, staged, readers, unkept, unkept)?
+    return Ok(None)
 
 
 def missing_captured_inputs(
