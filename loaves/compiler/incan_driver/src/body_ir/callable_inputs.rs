@@ -1,13 +1,13 @@
 //! Validate source uses that require a callable's settled input to lend a value.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use incan_frontend::diagnostics::DiagnosticPhase;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::{CallableInputCheck, TypeCheckInfo};
-use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
 
 use crate::diagnostics::{CliDiagnostic, CliDiagnosticFailure};
 
@@ -65,7 +65,13 @@ impl CallableInputChecks {
         };
         for (&index, checks) in &self.required {
             let source = &sources[index];
+            let inferred = inferred_lending_destinations(checks, &bodies[bodies.len() - sources.len() + index]);
             failure.diagnostics.extend(checks.iter().filter_map(|check| {
+                if let Some((site, slot)) = check.inferred_destination()
+                    && !inferred.contains(&(site, slot))
+                {
+                    return None;
+                }
                 let error = check.refusal(frames.get(check.target()).copied().flatten())?;
                 Some(CliDiagnostic {
                     file_path: source.file_path.to_string_lossy().into_owned(),
@@ -114,4 +120,30 @@ impl CallableInputChecks {
         }
         frames
     }
+}
+
+/// Read inferred lending at the checked conversion, so taking slots impose no Clone requirement.
+fn inferred_lending_destinations(
+    checks: &[CallableInputCheck],
+    module: &BodyIrModule,
+) -> HashSet<(HirSourceSpan, usize)> {
+    let candidates = checks
+        .iter()
+        .filter_map(CallableInputCheck::inferred_destination)
+        .collect::<HashSet<_>>();
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+    let mut lending = HashSet::new();
+    for local in module.bodies.iter().flat_map(|body| &body.locals) {
+        if let IncanType::Function { params, .. } = &local.ty {
+            for (slot, parameter) in params.iter().enumerate() {
+                let conversion = (local.span, slot);
+                if parameter.input_access == IncanInputAccess::InferredShared && candidates.contains(&conversion) {
+                    lending.insert(conversion);
+                }
+            }
+        }
+    }
+    lending
 }

@@ -11,6 +11,7 @@ use crate::typechecker::TypeCheckInfo;
 use incan_lang::lang::{builtins::BuiltinFnId, types::collections::CollectionTypeId};
 
 mod call_copies;
+mod callable_slots;
 mod closure_reads;
 mod consumed_reads;
 mod cursor_reads;
@@ -236,6 +237,7 @@ pub(super) fn retain_modules_with_namespaces(
     restored: &[bool],
     type_infos: &[&TypeCheckInfo],
 ) {
+    callable_slots::retain(modules, context, selected, restored);
     let no_candidates = HashSet::new();
     let field_types = FieldTypes::collect(modules, context, type_infos);
     let signatures = collect_signatures(modules, context);

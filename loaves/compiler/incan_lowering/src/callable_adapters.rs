@@ -45,7 +45,7 @@ pub(crate) fn adapt_item(
     if !params.iter().any(|parameter| {
         matches!(
             parameter.input_access,
-            IncanInputAccess::Owned | IncanInputAccess::Shared
+            IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
         )
     }) {
         return Ok(item);
@@ -93,7 +93,7 @@ pub(crate) fn adapt_held(
     if !params.iter().any(|parameter| {
         matches!(
             parameter.input_access,
-            IncanInputAccess::Owned | IncanInputAccess::Shared
+            IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
         )
     }) {
         return Ok(false);
@@ -320,7 +320,7 @@ fn forward_input(
             span,
         );
     }
-    if access == IncanInputAccess::Shared
+    if access.is_shared()
         && source_access.is_inferred()
         && reference_contract(provided).is_ok_and(|(referent, writable)| referent == *required && !writable)
     {

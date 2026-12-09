@@ -29,6 +29,8 @@ struct CallableCloneRequirement<'a> {
     site: Span,
     /// The caller lends a membership probe on every comparison.
     membership: bool,
+    /// The checking obligation applies only if the destination settles as a lending slot.
+    inferred: bool,
 }
 
 /// One source use whose acceptance depends on the selected callable lending an uncopyable input.
@@ -47,6 +49,7 @@ enum InputRequirement {
         value: String,
         borrowed: Option<String>,
         site: Span,
+        inferred: bool,
     },
     Overlap(CallInputOverlap),
 }
@@ -55,6 +58,19 @@ impl CallableInputCheck {
     /// The declaration whose settled input access is required at this use.
     pub fn target(&self) -> &CanonicalSymbolId {
         &self.target
+    }
+
+    /// Locate an inferred conversion in the checked module's function-value storage.
+    pub fn inferred_destination(&self) -> Option<(Span, usize)> {
+        match &self.requirement {
+            InputRequirement::Lend {
+                site,
+                slot,
+                inferred: true,
+                ..
+            } => Some((*site, *slot)),
+            _ => None,
+        }
     }
 
     /// A shared frame satisfies the source requirement. A frame taking ownership needs a copy, and a missing
@@ -69,6 +85,7 @@ impl CallableInputCheck {
             value,
             borrowed,
             site,
+            inferred,
         } = &self.requirement
         else {
             let InputRequirement::Overlap(pair) = &self.requirement else {
@@ -79,6 +96,16 @@ impl CallableInputCheck {
         let target = &self.target.declaration_name;
         let error = match frame.and_then(|frame| frame.params.get(*slot)) {
             Some(parameter) if parameter.input_access.is_shared() => return None,
+            Some(_) if *inferred => crate::diagnostics::CompileError::type_error(
+                format!("Cannot pass consuming callable '{target}' to a lending input"),
+                *site,
+            )
+            .with_stable_code("INCAN-T0123")
+            .with_primary_label(format!("parameter '{parameter}' needs its own value and {value} cannot be cloned"))
+            .with_hint(format!(
+                "Write '{}[T]' on the slot or pass a reader",
+                OwnershipMode::Owned.as_str()
+            )),
             Some(_) => match borrowed {
                 Some(borrowed) => crate::diagnostics::errors::borrowed_value_without_clone(borrowed, value, *site)
                     .with_primary_label(format!("parameter '{parameter}' of '{target}' needs its own value")),
@@ -110,6 +137,7 @@ pub(super) fn function_input_access(mode: OwnershipMode) -> Option<IncanInputAcc
 }
 
 impl TypeChecker {
+
     /// An owning invocation needs whole-body transfer and cleanup proof. A shared-only invocation uses the
     /// ordinary borrow-conflict pass and the reference ABI carried by the callable's input slots.
     pub(super) fn note_held_function_input_modes(&mut self, parameters: &[CallableParam]) -> bool {
@@ -402,20 +430,22 @@ impl TypeChecker {
         None
     }
 
-    /// Collect open clone requirements from contextual named items. Ordinary types and other holders do not need
-    /// to read a settled frame. The declaration type and the contextual callable type are independent checked facts.
+    /// Collect open clone requirements from contextual named items. An ordinary slot's requirement is conditional
+    /// on the settled mode of the checked destination; a written borrowed slot already requires lending.
     fn callable_clone_requirements(&self) -> impl Iterator<Item = CallableCloneRequirement<'_>> {
         self.type_info
             .expressions
-            .body_ir_expr_types
+            .expr_types
             .iter()
-            .flat_map(move |(&site, destination)| {
-                let selected = match (
-                    self.type_info.resolved_identity(site),
-                    self.type_info.expr_type(site),
-                    destination,
-                ) {
-                    (Some(target), Some(ResolvedType::Function(source, _)), ResolvedType::Function(slots, _))
+            .flat_map(move |(&site, actual)| {
+                let destination = self
+                    .type_info
+                    .expressions
+                    .body_ir_expr_types
+                    .get(&site)
+                    .unwrap_or(actual);
+                let selected = match (self.type_info.resolved_identity(site), actual, destination) {
+                    (Some(target), ResolvedType::Function(source, _), ResolvedType::Function(slots, _))
                         if target.kind == SemanticSourceTargetKind::Function && source.len() == slots.len() =>
                     {
                         Some((target, source.iter().zip(slots).enumerate()))
@@ -424,8 +454,12 @@ impl TypeChecker {
                 };
                 selected.into_iter().flat_map(move |(target, parameters)| {
                     parameters.filter_map(move |(slot, (from, to))| {
-                        let (IncanInputAccess::Shared, input) = self.function_input_mode(&to.ty)? else {
-                            return None;
+                        let (input, inferred) = match self.function_input_mode(&to.ty) {
+                            Some((IncanInputAccess::Shared, input)) => (input, false),
+                            None if !to.is_mut && !matches!(to.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) => {
+                                (&to.ty, true)
+                            }
+                            _ => return None,
                         };
                         if self.function_input_mode(&from.ty).is_some()
                             || matches!(from.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_))
@@ -440,6 +474,7 @@ impl TypeChecker {
                             input,
                             site,
                             membership: false,
+                            inferred,
                         })
                     })
                 })
@@ -475,6 +510,7 @@ impl TypeChecker {
                         input,
                         site,
                         membership: true,
+                        inferred: false,
                     })
                 })
             })
@@ -521,6 +557,7 @@ impl TypeChecker {
                     borrowed: (!requirement.membership)
                         .then(|| self.diagnostic_type(&ResolvedType::Ref(Box::new(requirement.input.clone())))),
                     site: requirement.site,
+                    inferred: requirement.inferred,
                 },
             })
             .collect()
