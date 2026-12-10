@@ -5,6 +5,7 @@
 
 mod deserialize;
 mod serialize;
+mod table;
 
 use std::io::Read;
 
@@ -27,12 +28,17 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    /// Body records share their nested checked values within the same independently readable range.
+    fn shares_values(self) -> bool {
+        matches!(self, Self::Declaration | Self::CheckedBody)
+    }
+
     /// Register the selector and model path for each compiler-owned executable value.
     fn model(self) -> (&'static [u8], &'static str) {
         match self {
             Self::Index => (b"exindx\0", "compiler.library.executable-index/1"),
-            Self::Declaration => (b"exdecl\0", "compiler.library.executable-declaration/1"),
-            Self::CheckedBody => (b"exbody\0", "compiler.library.checked-body/1"),
+            Self::Declaration => (b"exdecl\0", "compiler.library.executable-declaration/2"),
+            Self::CheckedBody => (b"exbody\0", "compiler.library.checked-body/2"),
             Self::BodyCatalog => (b"excat_\0", "compiler.library.checked-body-catalog/1"),
             Self::Module => (b"exmodu\0", "compiler.library.checked-module/1"),
         }
@@ -64,6 +70,11 @@ pub(super) fn write<T: ?Sized + Serialize>(kind: Kind, value: &T) -> Result<Vec<
     let projection = value
         .serialize(serialize::Project::<false>)
         .map_err(|error| malformed(error.to_string()))?;
+    let projection = if kind.shares_values() {
+        table::write(projection)?
+    } else {
+        projection
+    };
     encode_executable_publication(&selector.to_vec(), model.to_owned(), &projection)
         .map_err(|error| malformed(format!("{model}: {error}")))
 }
@@ -81,6 +92,11 @@ pub(super) fn read<T: DeserializeOwned>(kind: Kind, bytes: &[u8]) -> Result<T, E
     let (selector, model) = kind.model();
     let projection = decode_executable_publication(&selector.to_vec(), &model.to_owned(), &bytes.to_vec())
         .map_err(|error| malformed(format!("{model}: {error}")))?;
+    let projection = if kind.shares_values() {
+        table::read(projection)?
+    } else {
+        projection
+    };
     T::deserialize(deserialize::Restore(projection)).map_err(|error| malformed(format!("{model}: {error}")))
 }
 
