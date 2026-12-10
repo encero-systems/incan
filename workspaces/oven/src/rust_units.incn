@@ -579,7 +579,8 @@ def unit_outputs(
             println(f"compiled {declared.crate_name} ({facet.domain.value()})")
         local_built[facet.key()] = unit
         library = Some(unit)
-        publish_native_inputs(facet, request, built, search, unit)?
+        if unit.loaf != "" or not Path(unit.directory).joinpath("native.json").is_file():
+            publish_native_inputs(facet, request, built, search, unit)?
     mut programs: list[str] = []
     if facet.project == root.0 and facet.domain == DependencyDomain.Target:
         for binary in declared.binaries:
@@ -657,7 +658,7 @@ pub def compile_rust_library(
     Compile or reuse one Rust facet and return its exact artifact.
 
     1. Reuse a selected installed producer only with a complete current input and output proof.
-    2. Otherwise compile or reuse the graph's local producer.
+    2. Otherwise compile or reuse the graph's local producer and publish the exact selected native bindings with it.
     """
     # 1. An installed native generation is immutable beneath its runtime and standard providers.
     toolchain = selected_toolchain(request)?
@@ -669,6 +670,7 @@ pub def compile_rust_library(
     for _attempt in [1, 2]:
         unit = compile_local_rust_library(facet, declared, output, request, built, search, toolchain)?
         if let Some(selected) = stored_library(unit)?:
+            publish_native_inputs(facet, request, built, search, selected)?
             return Ok(selected)
     return Err(f"the Bakery still lacks the selected library for {declared.crate_name} after rebuilding it")
 
