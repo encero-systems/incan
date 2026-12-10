@@ -186,11 +186,16 @@ fn issue_fixture_module(
     let frames = namespace_nominal_frames(&module);
     let nominal = encode_nominal_frames(&frames)?;
     let scopes = ExecutableScopeRecords::pack("lease", &mut module)?;
-    let declarations = encode_graph_namespace_declarations("lease", &mut module, &scopes.digests, &scopes.slots)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames(module.module_id.path(), Vec::new(), frames, "test".into())?;
-    let executables = CheckedUnitSpool::issue(directory, &layouts, [&module])?
+    let executables = CheckedUnitSpool::issue(directory, &layouts, std::slice::from_mut(&mut module))?
         .ok_or("checked fixture had no selected spool bodies")?;
+    assert!(
+        module.executable_roles().all(|(frame, _)| {
+            frame.block.stmts.is_empty() && frame.scopes.is_empty() && frame.panic_facts.is_empty()
+        })
+    );
+    let declarations = encode_graph_namespace_declarations("lease", &mut module, &scopes.digests, &scopes.slots)?;
     let receipt = CheckedFixtureReceipt {
         declarations,
         scopes: scopes.values,

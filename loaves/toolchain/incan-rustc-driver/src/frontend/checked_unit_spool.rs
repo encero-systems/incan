@@ -5,7 +5,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use incan_lowering::{RecordedLayouts, SpooledExecutables, UnitBodySpool};
+use incan_lowering::{RecordedLayouts, SpooledExecutables, UnitBodySpool, UnitBodySpoolInputs};
 use incan_semantics_core::body_ir::BodyIrModule;
 use serde::{Deserialize, Serialize};
 
@@ -18,16 +18,29 @@ pub(crate) struct CheckedUnitSpool {
 }
 
 impl CheckedUnitSpool {
-    /// Stage only authored bodies whose declaration roster supplies no published executable address.
-    /// The receipt becomes transferable after the complete archive has been written and the writer is released.
-    pub(crate) fn issue<'a>(
+    /// Reserve a source for every authored role before releasing its executable fields.
+    ///
+    /// Published roles keep their existing authority. Any other role joins one immutable archive, and a failed
+    /// write leaves the authored module intact. The caller has already finished checked-body publication.
+    pub(crate) fn issue(
         staging: &Path,
         layouts: &RecordedLayouts,
-        modules: impl IntoIterator<Item = &'a BodyIrModule>,
+        modules: &mut [BodyIrModule],
     ) -> Result<Option<Self>, String> {
-        let Some(selected) = layouts.select_authored_spool(modules)? else {
-            return Ok(None);
-        };
+        let issued = layouts
+            .select_authored_spool(modules.iter())?
+            .map(|selected| Self::write_archive(staging, selected))
+            .transpose()?;
+        for (frame, _) in modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut) {
+            frame.block.stmts = Vec::new();
+            frame.scopes = Vec::new();
+            frame.panic_facts = Vec::new();
+        }
+        Ok(issued)
+    }
+
+    /// Keep a file receipt only after the selected archive has been flushed and its writing handle released.
+    fn write_archive(staging: &Path, selected: UnitBodySpoolInputs<'_>) -> Result<Self, String> {
         let mut pending = tempfile::Builder::new()
             .prefix("checked-")
             .suffix(".incnbody")
@@ -47,7 +60,7 @@ impl CheckedUnitSpool {
         };
         let (file, _) = pending.keep().map_err(|why| why.to_string())?;
         drop(file);
-        Ok(Some(Self { file_name, authority }))
+        Ok(Self { file_name, authority })
     }
 
     /// Reopen the issued archive with the same role-aware reader in either native process placement.

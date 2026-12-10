@@ -43,3 +43,30 @@ fn governed_zip_layouts_are_declared_before_checked_frame_demand() -> Result<(),
     assert_eq!(tables.zip_carriers, placed.zip_carriers);
     Ok(())
 }
+
+/// Refusing to stage an archive leaves the authored checked module available to its original owner.
+#[test]
+fn checked_spool_retains_its_source_on_staging_failure() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_lowering::{RecordedLayouts, namespace_nominal_frames};
+
+    use super::{CheckedUnitSpool, SOURCE, check_fixture};
+
+    let mut module = check_fixture(SOURCE)?;
+    let mut layouts = RecordedLayouts::default();
+    let frames = namespace_nominal_frames(&module);
+    layouts.record_plan_frames(module.module_id.path(), Vec::new(), frames, "fixture".into())?;
+    let authored: Vec<_> = module
+        .executable_roles()
+        .map(|(frame, _)| frame.block.stmts.len())
+        .collect();
+    let directory = tempfile::tempdir()?;
+    let absent = directory.path().join("uncreated");
+    assert!(CheckedUnitSpool::issue(&absent, &layouts, std::slice::from_mut(&mut module)).is_err());
+    assert!(
+        module
+            .executable_roles()
+            .map(|(frame, _)| frame.block.stmts.len())
+            .eq(authored)
+    );
+    Ok(())
+}
