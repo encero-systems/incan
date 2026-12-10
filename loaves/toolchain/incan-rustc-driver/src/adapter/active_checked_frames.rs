@@ -2,11 +2,78 @@
 
 use std::sync::{Arc, Mutex};
 
-use incan_lowering::{NamespaceBodyDemand, PreparedOrdinaryFrames};
-use incan_mir_plan_native::{FunctionSlot, PositionedFunction, fold_native_product};
+use incan_lowering::{NamespaceBodyDemand, OrdinaryDeclarationTables, PreparedOrdinaryFrames};
+use incan_mir_plan_native::{
+    FunctionSlot, Plan, PlanType, PositionedFunction, SourceSpan, fold_native_product, fold_native_type,
+};
 
 use super::NativeBodySource;
-use crate::native_declarations::DeclarationInputs;
+use crate::native_declarations::{CallableHeader, DeclarationInputs};
+
+/// Native declaration tables and the separately owned checked executable provider of one unit.
+pub(super) struct CheckedNativeInputs {
+    /// Placed layout and linkage tables, with no executable products.
+    pub(super) declarations: Plan,
+    /// Placed callable ABI in the same order as the provider's executable addresses.
+    pub(super) callables: Vec<CallableHeader>,
+    /// Checked storage needed for declaration preflight, before executable lowering creates any temporaries.
+    pub(super) locals: Vec<Option<Vec<PlanType>>>,
+    /// The single source of all checked executable demands.
+    pub(super) bodies: CheckedBodyProvider,
+}
+
+impl CheckedNativeInputs {
+    /// Place the checked headers and tables once. A program without a selected entry needs no native session.
+    pub(super) fn prepare(
+        frames: PreparedOrdinaryFrames,
+        tables: OrdinaryDeclarationTables,
+        span: SourceSpan,
+    ) -> Result<Option<Self>, String> {
+        let Some(programs) = tables.programs else {
+            return Ok(None);
+        };
+        let source_enums = tables.source_enums;
+        let count = frames.owners().len();
+        let mut callables = Vec::with_capacity(count);
+        let mut locals = Vec::with_capacity(count);
+        for position in 0..count {
+            callables.push(CallableHeader::try_from((
+                frames.signature(position).map_err(String::from)?,
+                source_enums,
+            ))?);
+            locals.push(
+                frames
+                    .local_types(position)?
+                    .map(|types| {
+                        types
+                            .map(|ty| fold_native_type(ty, source_enums))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()?,
+            );
+        }
+        let declarations = Plan {
+            enums: tables.enums,
+            models: tables.models,
+            functions: Vec::new(),
+            externals: tables.externals,
+            span,
+            statics: tables.statics,
+            zip_carriers: tables.zip_carriers,
+            exports: tables.exports,
+            generic_models: tables.generic_models,
+            generic_enums: tables.generic_enums,
+            tests: tables.tests,
+            programs,
+        };
+        Ok(Some(Self {
+            declarations,
+            callables,
+            locals,
+            bodies: CheckedBodyProvider::new(frames, source_enums),
+        }))
+    }
+}
 
 /// Each checked frame keeps its executable unopened until its native definition claims it.
 pub(super) struct CheckedBodyProvider {

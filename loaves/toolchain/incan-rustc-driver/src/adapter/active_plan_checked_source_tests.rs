@@ -1,7 +1,10 @@
 //! Exercise a checked spool through the stock MIR boundary in the driver's native query harness.
 
 use super::super::{COMPILATION, Callbacks, active_plan, compilation_arguments, external_verification};
-use super::{NativeBodySource, PlanReader, checked_frames::CheckedBodyProvider};
+use super::{
+    NativeBodySource, PlanReader,
+    checked_frames::{CheckedBodyProvider, CheckedNativeInputs},
+};
 use crate::frontend::checked_unit_spool::CheckedUnitSpool;
 use crate::native_declarations::{
     CallableHeader, DeclarationIndexes, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations,
@@ -20,7 +23,7 @@ use incan_lowering::{
     PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, SpooledExecutables, UnitPlanning, namespace_nominal_frames,
     unit_plan,
 };
-use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type, source_span};
+use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, fold_native_frame, source_span};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
@@ -272,44 +275,19 @@ fn prepare_frames(
         ..Default::default()
     };
     let (pending, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, kind)?;
-    let mut declarations = Vec::new();
-    let mut local_types = Vec::new();
-    for position in 0..pending.owners().len() {
-        declarations.push(CallableHeader::try_from((
-            pending.signature(position)?,
-            tables.source_enums,
-        ))?);
-        local_types.push(
-            pending
-                .local_types(position)?
-                .map(|types| {
-                    types
-                        .map(|ty| fold_native_type(ty, tables.source_enums))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .transpose()?,
-        );
-    }
-    let encoded = postcard::to_allocvec(&declarations)?;
-    let mut plan = Plan::new(
-        tables.enums,
-        tables.models,
-        Vec::new(),
-        tables.externals,
-        source_span(file, 1, 1),
-    );
-    plan.statics = tables.statics;
-    plan.zip_carriers = tables.zip_carriers;
-    plan.exports = tables.exports;
-    plan.generic_models = tables.generic_models;
-    plan.generic_enums = tables.generic_enums;
-    plan.tests = tables.tests;
-    plan.programs = tables.programs.ok_or("checked fixture has no program entry")?;
+    let CheckedNativeInputs {
+        declarations: plan,
+        callables,
+        locals: local_types,
+        bodies: native,
+    } = CheckedNativeInputs::prepare(pending, tables, source_span(file, 1, 1))?
+        .ok_or("checked fixture has no program entry")?;
+    let encoded = postcard::to_allocvec(&callables)?;
     Ok((
         plan,
         postcard::from_bytes(&encoded)?,
         Arc::new(CheckedFrames {
-            native: CheckedBodyProvider::new(pending, tables.source_enums),
+            native,
             spool,
             local_types,
             requested: Mutex::new(Vec::new()),
