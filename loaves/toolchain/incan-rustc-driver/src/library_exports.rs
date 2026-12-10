@@ -10,8 +10,9 @@ use thin_vec::ThinVec;
 
 use crate::ast_build::ident;
 use crate::error::PlanError;
-use crate::plan::Plan;
+use crate::native_declarations::{CallableDeclarations, NativeUnitDeclarations};
 use incan_frontend::library_manifest::{LibraryManifest, TypeRef};
+use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanExport};
 use incan_semantics_core::body_ir::loaf_item_path;
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
 
@@ -45,9 +46,33 @@ impl LibraryFacade {
     }
 }
 
+/// The native root declarations consulted for an already checked public alias.
+pub(crate) struct FacadeDeclarations<'a> {
+    functions: CallableDeclarations<'a>,
+    models: &'a [ModelDeclaration],
+    enums: &'a [EnumDeclaration],
+    exports: &'a [PlanExport],
+}
+
+impl<'a> FacadeDeclarations<'a> {
+    /// Borrow the native names and their tables without admitting any executable statements.
+    pub(crate) fn new(
+        unit: NativeUnitDeclarations<'a>,
+        functions: CallableDeclarations<'a>,
+        exports: &'a [PlanExport],
+    ) -> Self {
+        Self {
+            functions,
+            models: unit.models,
+            enums: unit.enums,
+            exports,
+        }
+    }
+}
+
 /// Resolve checked library metadata into the compact aliases rustc needs, releasing the manifest before compilation.
 pub(crate) fn resolve_facades(
-    plan: &Plan,
+    declarations: &FacadeDeclarations<'_>,
     manifest: Option<&LibraryManifest>,
 ) -> Result<Vec<LibraryFacade>, PlanError> {
     let Some(manifest) = manifest else {
@@ -66,7 +91,7 @@ pub(crate) fn resolve_facades(
             SymbolOrigin::RustCrate(path) => format!("::{}", path.join("::")),
             SymbolOrigin::Package { library, .. } if library == &manifest.name => {
                 let encoded = encode_incan_symbol_identity(&canonical);
-                let Some(export) = plan.exports.iter().find(|export| export.name == encoded) else {
+                let Some(export) = declarations.exports.iter().find(|export| export.name == encoded) else {
                     continue;
                 };
                 export.path.clone()
@@ -78,7 +103,7 @@ pub(crate) fn resolve_facades(
                 format!("::{native}")
             }
         };
-        if let Some(existing) = root_target(plan, name) {
+        if let Some(existing) = root_target(declarations, name) {
             if existing.trim_start_matches("::") != path.trim_start_matches("::") {
                 return Err(PlanError::Invalid {
                     function: name.into(),
@@ -196,18 +221,18 @@ fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
 }
 
 /// Resolve an already injected root's retained target so identical checked aliases need no duplicate Rust binding.
-fn root_target(plan: &Plan, name: &str) -> Option<String> {
-    if plan.functions.iter().any(|function| function.name == name) {
+fn root_target(declarations: &FacadeDeclarations<'_>, name: &str) -> Option<String> {
+    if declarations.functions.contains(name) {
         return Some(format!("crate::{name}"));
     }
-    if let Some(model) = plan.models.iter().find(|model| model.name == name) {
+    if let Some(model) = declarations.models.iter().find(|model| model.name == name) {
         return Some(if model.library_item.is_empty() {
             format!("crate::{name}")
         } else {
             format!("::{}", model.library_item)
         });
     }
-    plan.enums.iter().find(|value| value.name == name).map(|value| {
+    declarations.enums.iter().find(|value| value.name == name).map(|value| {
         if value.library_item.is_empty() {
             format!("crate::{name}")
         } else {
@@ -249,11 +274,13 @@ fn export_path(path: &str, span: Span) -> ast::Path {
 
 #[cfg(test)]
 mod tests {
-    use super::{LibraryFacade, public_names};
+    use super::{FacadeDeclarations, LibraryFacade, public_names, resolve_facades};
+    use crate::native_declarations::{CallableDeclarations, CallableHeader, NativeUnitDeclarations};
     use incan_frontend::library_manifest::{
         AliasExport, CanonicalIdentityExport, ExportIdentity, ExportIdentityKind, ExportIdentityProjection,
         LibraryManifest, TypeRef,
     };
+    use incan_mir_plan_native::{PlanType, source_span};
     use incan_semantics_core::{
         CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
     };
@@ -334,6 +361,40 @@ mod tests {
         assert_eq!(public_names(&manifest), BTreeSet::from(["NativeDebug", "Record"]));
         assert_eq!(manifest.exports.aliases.len(), 4);
         assert_eq!(manifest.contract_metadata.identity_graph.exports.len(), 4);
+
+        let unit = || NativeUnitDeclarations {
+            models: &[],
+            enums: &[],
+            externals: &[],
+            zip_carriers: &[],
+        };
+        let declarations = FacadeDeclarations::new(unit(), CallableDeclarations::Headers(&[]), &[]);
+        let facades = resolve_facades(&declarations, Some(&manifest))?;
+        assert_eq!(
+            facades.iter().map(|facade| facade.name.as_str()).collect::<Vec<_>>(),
+            ["NativeDebug", "Record"]
+        );
+        let collision = [CallableHeader {
+            name: "NativeDebug".into(),
+            parameters: Vec::new(),
+            return_type: PlanType::Unit,
+            is_async: false,
+            span: source_span("facade.incn", 1, 1),
+            future_callee: None,
+            injected_call: None,
+            attributes: Vec::new(),
+            signature_lifetimes: Vec::new(),
+            generic_loans: Vec::new(),
+            retained_result_source: -1,
+            leading_slots: [Some(PlanType::Unit), None],
+        }];
+        let declarations = FacadeDeclarations::new(unit(), CallableDeclarations::Headers(&collision), &[]);
+        assert!(matches!(
+            resolve_facades(&declarations, Some(&manifest)),
+            Err(crate::error::PlanError::Invalid { function, reason })
+                if function == "NativeDebug"
+                    && reason == "checked public facade collides with another native root item"
+        ));
         Ok(())
     }
 

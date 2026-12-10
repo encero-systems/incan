@@ -210,6 +210,14 @@ pub(crate) enum CallableDeclarations<'a> {
 }
 
 impl<'a> CallableDeclarations<'a> {
+    /// Check whether an exact native symbol is already declared at the unit root.
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Positioned(functions) => functions.iter().any(|function| function.name == name),
+            Self::Headers(declarations) => declarations.iter().any(|header| header.name == name),
+        }
+    }
+
     /// Number of symbols, including duplicate names whose validation must keep their original order.
     fn len(&self) -> usize {
         match self {
