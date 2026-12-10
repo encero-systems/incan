@@ -1,0 +1,33 @@
+"""Family descriptors bind exact model identities and checked field types."""
+
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.admission import RecordShape
+from std.primitives.crumb.descriptions import Description, DescriptionMode, admit
+from std.primitives.crumb.metadata_read import read_metadata
+from std.primitives.crumb.metadata_values import encode
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.typed_cells import as_crumb
+from std.primitives.crumb.typed_schema import adaptation
+from std.primitives.views import MappedView
+
+
+pub def descriptor_bytes(value: Description, mut budget: Budget) -> Result[bytes, CrumbError]:
+    """Encode the descriptor carried by a family declaration."""
+    return encode(value.metadata, budget)
+
+
+pub def check_descriptor(
+    written: MappedView,
+    expected: Description,
+    mut budget: Budget,
+) -> Result[None, CrumbError]:
+    """Check model identity and match the reader's fields to the committed descriptor by field identity."""
+    metadata = read_metadata(written, 0, budget).map_err(as_crumb)?
+    registry = KindRegistry.create([], budget)?
+    source = admit(Description(metadata=metadata, mode=DescriptionMode.Inline), registry, budget)?
+    reader = admit(expected, registry, budget)?
+    if source.key != reader.key or source.kind != reader.kind:
+        return Err(CrumbError.invalid_input("incompatible family model identity"))
+    goal = RecordShape(nominal=reader.key, fields=[field.shape for field in reader.fields])
+    _ = adaptation(source, goal, budget)?
+    return Ok(None)

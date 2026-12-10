@@ -8,6 +8,7 @@ from crate.primitives.crumb.descriptions import Description, encode_entry
 from crate.primitives.crumb.encoding_buffer import EncodingBuffer
 from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
 from crate.primitives.crumb.encoding_errors import BinaryError
+from crate.primitives.crumb.typed_cells import as_crumb
 from crate.primitives.crumb.errors import CrumbError
 from crate.primitives.crumb.registrations import KindRegistry
 from crate.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, match_model_key, model_key
@@ -47,18 +48,18 @@ pub class TypedRowWriter:
         """Admit caller descriptions before accepting any typed root walker."""
         if sealed:
             return Err(CrumbError.invalid_input("typed row seals are not available"))
-        mut owned_budget = budget.snapshot()
+        mut owned_budget = budget.clone()
         dictionary = admit_dictionary(descriptions, registry, owned_budget)?
         return Ok(
-            TypedRowWriter(dictionary=dictionary, rows=[], budget=owned_budget.snapshot()),
+            TypedRowWriter(dictionary=dictionary, rows=[], budget=owned_budget),
         )
 
     pub def root(self, shape: ShapeInfo) -> Result[TypedCellWriter, CrumbError]:
         """Return a Walker bound to one exact caller-supplied root description."""
-        mut budget = self.budget.snapshot()
+        mut budget = self.budget.clone()
         key = model_key(shape, budget)?
         description = slot(self.dictionary, key, budget)?
-        return Ok(TypedCellWriter.create_root(self.dictionary.entries[description], budget.snapshot()))
+        return Ok(TypedCellWriter.create_root(self.dictionary.entries[description], budget))
 
     pub def append(mut self, writer: TypedCellWriter) -> Result[None, CrumbError]:
         """Retain one completed root walker after rechecking its key against this dictionary."""
@@ -101,7 +102,7 @@ pub class TypedRowReader:
         budget: Budget,
     ) -> Result[Self, CrumbError]:
         """Admit framing, descriptions and every root range before exposing typed sources."""
-        mut owned_budget = budget.snapshot()
+        mut owned_budget = budget.clone()
         mut cursor = EncodingCursor.create(view).map_err(binary_error)?
         magic = copied(cursor.take(4, owned_budget).map_err(binary_error)?, 0, owned_budget).map_err(binary_error)?
         if magic != b"CRMB" or cursor.length(owned_budget).map_err(binary_error)? != 1:
@@ -116,8 +117,7 @@ pub class TypedRowReader:
         cursor.finished().map_err(binary_error)?
         mut body = EncodingCursor.create(payload, origin).map_err(binary_error)?
         dictionary = read_dictionary(body, supplied, registry, owned_budget).map_err(binary_error)?
-        count = body.length(owned_budget).map_err(binary_error)?
-        owned_budget.charge_elements(count)?
+        count = body.bounded_count(owned_budget).map_err(binary_error)?
         mut rows: list[TypedStoredRow] = []
         for _ in range(count):
             description = body.length(owned_budget).map_err(binary_error)?
@@ -127,7 +127,7 @@ pub class TypedRowReader:
             rows.append(TypedStoredRow(description=description, data=raw, origin=body.absolute() - raw.len()))
         body.finished().map_err(binary_error)?
         return Ok(
-            TypedRowReader(dictionary=dictionary, rows=rows, budget=owned_budget.snapshot()),
+            TypedRowReader(dictionary=dictionary, rows=rows, budget=owned_budget),
         )
 
     pub def len(self) -> int:
@@ -139,7 +139,7 @@ pub class TypedRowReader:
         if index < 0 or index >= len(self.rows):
             return Err(CrumbError.invalid_input("typed row index"))
         expected = self.rows[index].description
-        mut budget = self.budget.snapshot()
+        mut budget = self.budget.clone()
         match_model_key(shape, self.dictionary.entries[expected], budget)?
         return Ok(
             TypedCellSource.create_root(
@@ -153,4 +153,4 @@ pub class TypedRowReader:
 
 def binary_error(error: BinaryError) -> CrumbError:
     """Retain a binary refusal message in the typed Crumb failure channel."""
-    return CrumbError.invalid_input(error.message())
+    return as_crumb(error)

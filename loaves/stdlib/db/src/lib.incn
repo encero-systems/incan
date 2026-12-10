@@ -1,0 +1,4 @@
+"""Typed embedded storage."""
+
+import db
+import schema

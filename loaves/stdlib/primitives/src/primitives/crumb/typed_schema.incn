@@ -1,0 +1,49 @@
+"""Checked field descriptions and compatibility plans for typed Crumb readers."""
+
+from crate.primitives.crumb.admission import AdmissionError, FieldPlan, RecordShape, allows_absence, plan_adaptation
+from crate.primitives.crumb.budget import Budget
+from crate.primitives.crumb.descriptions import StoredDescription
+from crate.primitives.crumb.errors import CrumbError
+from crate.primitives.crumb.selectors import parse_type
+from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, TypeNode
+from crate.primitives.reflection import FieldInfo
+from crate.primitives.text import copy_frozen_bytes
+
+
+pub def describe_field(info: FieldInfo, mut budget: Budget) -> Result[FieldShape, CrumbError]:
+    """Build the reader's field contract from checked identity and declared type."""
+    spelling = match info.stored_type:
+        Some(value) => str(value)
+        None => return Err(CrumbError.invalid_input("field has no stored type " + str(info.name)))
+    kind = parse_type(spelling, budget)?
+    mut absent = AbsentPolicy.Required
+    match kind:
+        TypeNode.Container(ContainerKind.Option, _) => absent = AbsentPolicy.NoneValue
+        _ =>
+            if info.default_is_empty and allows_absence(kind, AbsentPolicy.Empty):
+                absent = AbsentPolicy.Empty
+    return Ok(FieldShape(
+        identity=copy_frozen_bytes(info.identity),
+        storage_type=kind,
+        canonical=info.canonical,
+        absent=absent,
+        name=str(info.name),
+        renamed_from=[str(name) for name in info.renamed_from],
+    ))
+
+
+pub def adaptation(
+    written: StoredDescription,
+    requested: RecordShape,
+    mut budget: Budget,
+) -> Result[list[FieldPlan], CrumbError]:
+    """Reuse Crumb's structural rules for two checked record descriptors."""
+    prior = RecordShape(nominal=written.key, fields=[field.shape for field in written.fields])
+    return plan_adaptation(prior, requested, budget).map_err(admission_error)
+
+
+def admission_error(error: AdmissionError) -> CrumbError:
+    """Preserve the typed limit failure and identify the field on schema refusal."""
+    match error.cause:
+        Some(cause) => return cause
+        None => return CrumbError.invalid_input(error.message())

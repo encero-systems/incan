@@ -1,0 +1,583 @@
+"""Typed families, immutable reads and explicit publication over the shared store."""
+
+from rust::std::rc import Rc
+from pub::incan_platform.ipc import session_id
+from pub::incan_platform.store import (
+    EXPECT_ABSENT, EXPECT_ANY, HOME_VIEW, BindingLookup, Lookup, Snapshot as StoreSnapshot,
+    begin_compared, check_format, commit_strict,
+    lookup, lookup_binding, snapshot as snapshot_store, store_identity,
+)
+from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
+from pub::incan_platform.store.disk import root as disk_root
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import StoreError, place_synced
+from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.store.public_views import ensure_view, fork_snapshot
+from std.fs import Path
+from std.primitives.crumb import CrumbError, operation_budget
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.typed_value import decode_view, describe, encode
+from std.primitives.hex import hexlify
+from std.primitives.reflection import Reconstruct
+from std.primitives.views import MappedFile, MappedView
+from crate.schema import check_descriptor, descriptor_bytes
+
+
+const FORMAT_NAME: str = "DB_FORMAT"
+const FORMAT_BYTES: bytes = b"incan.std.db/1\n"
+static memory_serial: int = 0
+
+
+pub enum Placement(str):
+    """Where the store retains its records."""
+
+    Disk = "disk"
+    Memory = "memory"
+
+
+pub enum DbFailure(str):
+    """Stable categories of failures returned by database operations."""
+
+    Closed = "db.closed"
+    Scope = "db.scope"
+    Schema = "db.schema"
+    Format = "db.format"
+    Conflict = "db.conflict"
+    Busy = "db.busy"
+    Corruption = "db.corruption"
+    Unavailable = "db.unavailable"
+    Io = "db.io"
+    Indeterminate = "db.indeterminate"
+    Codec = "db.codec"
+
+
+pub model DbError:
+    """A stable category, its operation and the affected logical object."""
+
+    pub kind: DbFailure
+    pub operation: str
+    pub object: str
+    pub cause: Option[CrumbError] = None
+
+
+pub type OperationError = DbError
+
+
+pub model Family[T]:
+    """A family name in one store and its checked model descriptor."""
+
+    store: str
+    name: str
+    prefix: str
+    descriptor: Description
+
+
+pub model RecordId[T]:
+    """The stable identity of one record, scoped to its originating store and family."""
+
+    store: str
+    family: str
+    key: str
+
+    pub def identity(self) -> str:
+        """Return the record identity within its family."""
+        return self.key
+
+
+pub model RecordVersion[T]:
+    """A typed value and the immutable revision selected by a snapshot."""
+
+    pub record: RecordId[T]
+    pub revision: str
+    pub value: T
+
+
+pub model Tombstone:
+    """The revision that made a record absent from the live family."""
+
+    pub revision: str
+
+
+pub enum RecordState[T]:
+    """A live value, retained deletion or genuinely absent identity."""
+
+    Present(RecordVersion[T])
+    Deleted(Tombstone)
+    Absent
+
+
+pub class Database:
+    """A lazy disk or memory database acquisition."""
+
+    root: StorePath
+    placement: Placement
+
+    pub def acquire(self) -> Result[Store, DbError]:
+        """Open this store and validate its format before admitting operations."""
+        identity = match self.placement:
+            Placement.Disk => open_disk(self.root)?
+            Placement.Memory => self.root.placement
+        return Ok(Store(root=Some(self.root), identity=identity, placement=self.placement))
+
+    pub def read(self, view: str = HOME_VIEW) -> ReadScope:
+        """Select a lazy acquisition of one immutable read snapshot."""
+        return ReadScope(database=self, view=view)
+
+    pub def write(self, view: str = HOME_VIEW) -> WriteScope:
+        """Select a lazy writer with one publication per modifying operation."""
+        return WriteScope(database=self, view=view)
+
+    pub def transaction(self, view: str = HOME_VIEW) -> TransactionScope:
+        """Select a lazy transaction with explicit commit and abort."""
+        return TransactionScope(database=self, view=view)
+
+
+pub def open(path: Path) -> Database:
+    """Describe acquisition of a persistent database directory."""
+    return Database(root=disk_root(path.0), placement=Placement.Disk)
+
+
+pub def memory() -> Database:
+    """Describe an isolated store whose records reside in memory."""
+    return Database(root=memory_root(), placement=Placement.Memory)
+
+
+pub class Store:
+    """An open store. Closing it releases this handle's resources."""
+
+    root: Option[StorePath]
+    identity: str
+    placement: Placement
+
+    pub def format(self) -> str:
+        """Return the database format identity."""
+        return "incan.std.db/1"
+
+    pub def storage(self) -> Placement:
+        """Return this handle's placement."""
+        return self.placement
+
+    pub def close(mut self) -> None:
+        """Release this root handle."""
+        self.root = None
+
+    pub def family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]:
+        """Construct a typed family handle. Declaration is an explicit transaction operation."""
+        _ = self.open_root("family")?
+        return family_for[T](self.identity, name)
+
+    pub def view(self, name: str) -> Result[View, DbError]:
+        """Open a named view, initially empty when it has published nothing."""
+        root = self.open_root("view")?
+        selected = snapshot_store(root, name).map_err((error) => store_error("view", error))?
+        ensure_view(selected).map_err((error) => store_error("view", error))?
+        return Ok(View(root=root, identity=self.identity, placement=self.placement, name=name))
+
+    pub def fork(self, source: Snapshot, name: str) -> Result[View, DbError]:
+        """Create a new view sharing the selected snapshot's immutable pages."""
+        root = self.open_root("fork")?
+        check_store(self.identity, source.identity, "fork", name)?
+        fork_snapshot(source.selected("fork")?, name).map_err((error) => store_error("fork", error))?
+        return Ok(View(root=root, identity=self.identity, placement=self.placement, name=name))
+
+    def open_root(self, operation: str) -> Result[StorePath, DbError]:
+        """Require a live root before acquiring another resource."""
+        match self.root:
+            Some(root) => return Ok(root)
+            None => return Err(failure(DbFailure.Closed, operation, self.identity))
+
+
+pub class View:
+    """A named publication root in a single store."""
+
+    root: StorePath
+    identity: str
+    placement: Placement
+    name: str
+
+    pub def snapshot(self) -> Result[Snapshot, DbError]:
+        """Acquire the immutable selection published for this view."""
+        selected = snapshot_store(self.root, self.name).map_err((error) => store_error("snapshot", error))?
+        return Ok(Snapshot(selection=Some(selected), identity=self.identity))
+
+    pub def begin(self) -> Result[Transaction, DbError]:
+        """Begin a compared transaction on the view's current selection."""
+        return Ok(Transaction(base=self.snapshot()?, placement=self.placement))
+
+
+pub class Snapshot:
+    """One leased selection. Every read uses this selection until it closes."""
+
+    selection: Option[StoreSnapshot]
+    identity: str
+
+    pub def close(mut self) -> None:
+        """Release this snapshot's lease."""
+        self.selection = None
+
+    pub def family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]:
+        """Select a checked family descriptor under this snapshot."""
+        family = family_for[T](self.identity, name)?
+        check_family(self.selected("family")?, family)?
+        return Ok(family)
+
+    pub def record_id[T](self, family: Family[T], identity: str) -> Result[RecordId[T], DbError]:
+        """Bind an opaque record identity to a family in this live store."""
+        _ = self.selected("record identity")?
+        return scoped_id(self.identity, family, identity)
+
+    pub def get[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]:
+        """Read a record and its selected revision under the immutable snapshot."""
+        selected = self.selected("get")?
+        key = checked_key(self.identity, family, record, "get")?
+        check_family(selected, family)?
+        return read_selected(selected, key, record)
+
+    def selected(self, operation: str) -> Result[StoreSnapshot, DbError]:
+        """Borrow the retained snapshot selection for a single operation."""
+        match self.selection:
+            Some(selection) => return Ok(selection)
+            None => return Err(failure(DbFailure.Closed, operation, self.identity))
+
+
+pub class ReadScope:
+    """A lazy request for an immutable read selection."""
+
+    database: Database
+    view: str
+
+    pub def acquire(self) -> Result[Snapshot, DbError]:
+        """Open the database and retain its selected read snapshot."""
+        store = self.database.acquire()?
+        return store.view(self.view)?.snapshot()
+
+
+pub class WriteScope:
+    """A lazy request for independent modifying operations."""
+
+    database: Database
+    view: str
+
+    pub def acquire(self) -> Result[Writer, DbError]:
+        """Open the database and retain the view for future operations."""
+        store = self.database.acquire()?
+        return Ok(Writer(selected=Some(store.view(self.view)?)))
+
+
+pub class TransactionScope:
+    """A lazy request for a grouped read/write transaction."""
+
+    database: Database
+    view: str
+
+    pub def acquire(self) -> Result[Transaction, DbError]:
+        """Begin a transaction on the published view."""
+        store = self.database.acquire()?
+        return store.view(self.view)?.begin()
+
+
+pub class Writer:
+    """A view selector whose successful modifying operations each publish independently."""
+
+    selected: Option[View]
+
+    pub def declare[T with Reconstruct](self, family: Family[T]) -> Result[CommitReceipt, DbError]:
+        """Commit one family declaration."""
+        mut pending = self.begin()?
+        pending.declare(family)?
+        return pending.commit()
+
+    pub def insert[T with Reconstruct](self, family: Family[T], value: T) -> Result[RecordId[T], DbError]:
+        """Publish one new record and return its stable identity."""
+        mut pending = self.begin()?
+        record = pending.insert(family, value)?
+        _ = pending.commit()?
+        return Ok(record)
+
+    pub def put[T with Reconstruct](self, family: Family[T], record: RecordId[T], value: T) -> Result[CommitReceipt, DbError]:
+        """Publish one replacement revision."""
+        mut pending = self.begin()?
+        pending.put(family, record, value)?
+        return pending.commit()
+
+    pub def delete[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[CommitReceipt, DbError]:
+        """Publish one tombstone."""
+        mut pending = self.begin()?
+        pending.delete(family, record)?
+        return pending.commit()
+
+    pub def close(mut self) -> None:
+        """Release the writer and its database acquisition."""
+        self.selected = None
+
+    def begin(self) -> Result[Transaction, DbError]:
+        """Acquire the current base for one operation."""
+        match self.selected:
+            Some(view) => return view.begin()
+            None => return Err(failure(DbFailure.Closed, "write", ""))
+
+
+pub class Transaction:
+    """One staged set of writes against a leased base selection."""
+
+    base: Snapshot
+    placement: Placement
+    pending: dict[str, Rc[Write]] = {}
+
+    pub def family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]:
+        """Construct a family bound to this transaction's store."""
+        _ = self.base.selected("family")?
+        return family_for[T](self.base.identity, name)
+
+    pub def declare[T with Reconstruct](mut self, family: Family[T]) -> Result[None, DbError]:
+        """Stage a descriptor after checking compatibility with the current declaration."""
+        base = self.base.selected("declare")?
+        check_store(self.base.identity, family.store, "declare", family.name)?
+        key = schema_key(family.prefix)
+        budget = operation_budget().map_err((error) => codec_error("declare", family.name, error))?
+        match self.staged(key):
+            Some(prior) => validate_schema(view_bytes(prior.as_ref().value, "declare", family.name)?, family)?
+            None =>
+                match lookup(base, key).map_err((error) => store_error("declare", error))?:
+                    Lookup.Found(value) => validate_schema(value.view, family)?
+                    _ => pass
+        encoded = descriptor_bytes(family.descriptor, budget)
+        value = encoded.map_err((error) => codec_error("declare", family.name, error))?
+        self.stage(key, KIND_VALUE, value, EXPECT_ANY)
+        return Ok(None)
+
+    pub def insert[T with Reconstruct](mut self, family: Family[T], value: T) -> Result[RecordId[T], DbError]:
+        """Stage one new record with an independent logical identity."""
+        identity = fresh_record_id(self.placement)?
+        record = scoped_id(self.base.identity, family, identity)?
+        self.stage_value(family, record, value, EXPECT_ABSENT)?
+        return Ok(record)
+
+    pub def put[T with Reconstruct](mut self, family: Family[T], record: RecordId[T], value: T) -> Result[None, DbError]:
+        """Stage a replacement visible to subsequent reads in this transaction."""
+        return self.stage_value(family, record, value, EXPECT_ANY)
+
+    pub def delete[T with Reconstruct](mut self, family: Family[T], record: RecordId[T]) -> Result[None, DbError]:
+        """Stage a tombstone visible to subsequent reads in this transaction."""
+        self.admit_family(family)?
+        key = checked_key(self.base.identity, family, record, "delete")?
+        self.stage(key, KIND_TOMBSTONE, b"", EXPECT_ANY)
+        return Ok(None)
+
+    pub def get[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]:
+        """Read staged writes or deletions before the selected base revision."""
+        self.admit_family(family)?
+        key = checked_key(self.base.identity, family, record, "get")?
+        if let Some(staged) = self.staged(key):
+            if staged.as_ref().kind == KIND_TOMBSTONE:
+                return Ok(RecordState.Deleted(Tombstone(revision="")))
+            raw = view_bytes(staged.as_ref().value, "get", key)?
+            value = decode_row[T](raw, key)?
+            return Ok(RecordState.Present(RecordVersion(record=record, revision="", value=value)))
+        return read_selected(self.base.selected("get")?, key, record)
+
+    pub def commit(mut self) -> Result[CommitReceipt, DbError]:
+        """Publish every staged operation together if this view's base is still current."""
+        selected = self.base.selected("commit")?
+        mut pending = begin_compared(selected)
+        for key in sorted([key for key in self.pending.keys()]):
+            pending.writes.append(self.pending[key].clone())
+        identity = pending.id
+        self.abort()
+        published = commit_strict(pending).map_err((error) => publication_error(identity, error))?
+        return Ok(CommitReceipt(
+            transaction=identity,
+            base_generation=selected.generation,
+            generation=published.generation,
+            placement=self.placement,
+            selection=Snapshot(selection=Some(published), identity=self.base.identity),
+        ))
+
+    pub def abort(mut self) -> None:
+        """Release the unpublished operations and the base snapshot."""
+        self.pending = {}
+        self.base.close()
+
+    def stage_value[T with Reconstruct](
+        mut self, family: Family[T], record: RecordId[T], value: T, precondition: int,
+    ) -> Result[None, DbError]:
+        """Validate and encode a complete row before changing staged state."""
+        self.admit_family(family)?
+        key = checked_key(self.base.identity, family, record, "put")?
+        budget = operation_budget().map_err((error) => codec_error("put", key, error))?
+        data = encode(value, budget).map_err((error) => codec_error("put", key, error))?
+        self.stage(key, KIND_VALUE, data.bytes(), precondition)
+        return Ok(None)
+
+    def admit_family[T](self, family: Family[T]) -> Result[None, DbError]:
+        """Require a compatible declaration from the staged state or the base snapshot."""
+        base = self.base.selected("family")?
+        check_store(self.base.identity, family.store, "family", family.name)?
+        if let Some(staged) = self.staged(schema_key(family.prefix)):
+            return validate_schema(view_bytes(staged.as_ref().value, "family", family.name)?, family)
+        return check_family(base, family)
+
+    def staged(self, key: str) -> Option[Rc[Write]]:
+        """Return an immutable handle to the latest staged value for an exact key."""
+        if key in self.pending:
+            return Some(self.pending[key].clone())
+        return None
+
+    def stage(mut self, key: str, kind: int, value: bytes, precondition: int) -> None:
+        """Keep exactly one operation per key while preserving an insert's absent precondition."""
+        mut expect = precondition + 0
+        if let Some(prior) = self.staged(key):
+            if prior.as_ref().expect == EXPECT_ABSENT:
+                expect = EXPECT_ABSENT
+        self.pending[key] = Rc.new(Write(key=key, kind=kind, value=value, expect=expect))
+
+
+pub class CommitReceipt:
+    """The identity and prior and successor generations of one publication."""
+
+    pub transaction: str
+    pub base_generation: int
+    pub generation: int
+    pub placement: Placement
+    selection: Snapshot
+
+    pub def snapshot(self) -> Snapshot:
+        """Return the published immutable selection and its retained lease."""
+        return self.selection
+
+
+def open_disk(root: StorePath) -> Result[str, DbError]:
+    """Provision a new directory or validate an already marked database."""
+    marker = root.joinpath(FORMAT_NAME)
+    if root.is_symlink() or marker.is_symlink():
+        return Err(failure(DbFailure.Format, "open", root.value))
+    if not root.exists():
+        root.store_mkdir(false, false).map_err((_) => failure(DbFailure.Io, "create", root.value))?
+        place_synced(marker, FORMAT_BYTES).map_err((error) => store_error("create", error))?
+    if not root.is_directory() or not marker.is_file():
+        return Err(failure(DbFailure.Format, "open", root.value))
+    if marker.store_read_bytes().map_err((_) => failure(DbFailure.Io, "open", root.value))? != FORMAT_BYTES:
+        return Err(failure(DbFailure.Format, "open", root.value))
+    check_format(root).map_err((error) => store_error("open", error))?
+    return store_identity(root).map_err((error) => store_error("open", error))
+
+
+def family_for[T with Reconstruct](identity: str, name: str) -> Result[Family[T], DbError]:
+    """Associate one nonempty name and its checked descriptor with a store."""
+    if name == "":
+        return Err(failure(DbFailure.Scope, "family", name))
+    budget = operation_budget().map_err((error) => codec_error("family", name, error))?
+    descriptor = describe[T](budget).map_err((error) => codec_error("family", name, error))?
+    return Ok(Family[T](store=identity, name=name, prefix=hexlify(name.encode("utf-8")), descriptor=descriptor))
+
+
+def schema_key(prefix: str) -> str:
+    """Return the key of a family's declaration in one selected view."""
+    return "schema:" + prefix
+
+
+def fresh_record_id(placement: Placement) -> Result[str, DbError]:
+    """Mint a durable random or process-local memory record identifier."""
+    match placement:
+        Placement.Disk =>
+            nonce = session_id().map_err((_) => failure(DbFailure.Io, "record identity", ""))?
+            return Ok(hexlify(nonce))
+        Placement.Memory =>
+            memory_serial += 1
+            return Ok(str(memory_serial))
+
+
+def scoped_id[T](identity: str, family: Family[T], key: str) -> Result[RecordId[T], DbError]:
+    """Create a scoped handle for an opaque identity."""
+    check_store(identity, family.store, "record identity", family.name)?
+    if key == "":
+        return Err(failure(DbFailure.Scope, "record identity", family.name))
+    return Ok(RecordId[T](store=identity, family=family.prefix, key=key))
+
+
+def checked_key[T](identity: str, family: Family[T], record: RecordId[T], op: str) -> Result[str, DbError]:
+    """Refuse foreign handles before reading their key or payload."""
+    check_store(identity, family.store, op, family.name)?
+    check_store(identity, record.store, op, family.name)?
+    if record.family != family.prefix:
+        return Err(failure(DbFailure.Scope, op, family.name))
+    return Ok("record:" + family.prefix + ":" + hexlify(record.key.encode("utf-8")))
+
+
+def check_store(expected: str, found: str, op: str, object: str) -> Result[None, DbError]:
+    """Require the handle's store identity to match the acquired resource."""
+    if expected != found:
+        return Err(failure(DbFailure.Scope, op, object))
+    return Ok(None)
+
+
+def check_family[T](selected: StoreSnapshot, family: Family[T]) -> Result[None, DbError]:
+    """Require an explicitly declared family in the selected snapshot."""
+    match lookup(selected, schema_key(family.prefix)).map_err((error) => store_error("family", error))?:
+        Lookup.Found(value) => return validate_schema(value.view, family)
+        _ => return Err(failure(DbFailure.Schema, "family", family.name))
+
+
+def validate_schema[T](data: MappedView, family: Family[T]) -> Result[None, DbError]:
+    """Confirm that the declared model and the requested model are compatible."""
+    budget = operation_budget().map_err((error) => codec_error("family", family.name, error))?
+    return check_descriptor(data, family.descriptor, budget).map_err(
+        (error) => DbError(kind=DbFailure.Schema, operation="family", object=family.name, cause=Some(error)),
+    )
+
+
+def view_bytes(data: bytes, op: str, key: str) -> Result[MappedView, DbError]:
+    """Give independently owned bytes a retained view."""
+    owner = MappedFile.owned(data).map_err((_) => failure(DbFailure.Io, op, key))?
+    match owner.view(0, owner.len()):
+        Some(view) => return Ok(view)
+        None => return Err(failure(DbFailure.Corruption, op, key))
+
+
+def read_selected[T with Reconstruct](
+    selected: StoreSnapshot, key: str, record: RecordId[T],
+) -> Result[RecordState[T], DbError]:
+    """Return the exact committed state at an authenticated binding."""
+    state = lookup_binding(selected, key).map_err((error) => store_error("get", error))?
+    match state:
+        BindingLookup.Absent(_) => return Ok(RecordState.Absent)
+        BindingLookup.Deleted(tombstone) => return Ok(RecordState.Deleted(Tombstone(revision=tombstone.revision)))
+        BindingLookup.Present(found) =>
+            value = decode_row[T](view_bytes(found.value, "get", key)?, key)?
+            return Ok(RecordState.Present(RecordVersion(record=record, revision=found.revision, value=value)))
+
+
+def decode_row[T with Reconstruct](data: MappedView, key: str) -> Result[T, DbError]:
+    """Reconstruct one complete value using the checked model's Crumb codec."""
+    budget = operation_budget().map_err((error) => codec_error("get", key, error))?
+    return decode_view[T](data, budget).map_err((error) => codec_error("get", key, error))
+
+
+def failure(kind: DbFailure, op: str, object: str) -> DbError:
+    """Construct a stable database failure at its operation boundary."""
+    return DbError(kind=kind, operation=op, object=object)
+
+
+def codec_error(op: str, object: str, cause: CrumbError) -> DbError:
+    """Retain the original typed Crumb failure."""
+    return DbError(kind=DbFailure.Codec, operation=op, object=object, cause=Some(cause))
+
+
+def publication_error(transaction: str, error: StoreError) -> DbError:
+    """Preserve the transaction identity if the publication outcome may be unknown."""
+    if error.kind == StoreFailure.Io:
+        return failure(DbFailure.Indeterminate, "commit", transaction)
+    return store_error("commit", error)
+
+
+def store_error(op: str, error: StoreError) -> DbError:
+    """Translate stable substrate failure categories into database failures."""
+    kind = match error.kind:
+        StoreFailure.Integrity => DbFailure.Corruption
+        StoreFailure.Format => DbFailure.Format
+        StoreFailure.Conflict => DbFailure.Conflict
+        StoreFailure.Io => DbFailure.Io
+        StoreFailure.Expired => DbFailure.Unavailable
+        StoreFailure.Busy => DbFailure.Busy
+    return failure(kind, op, error.object)

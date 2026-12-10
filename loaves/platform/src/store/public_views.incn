@@ -1,0 +1,55 @@
+"""Create empty views and fork exact retained selections under the shared publication order."""
+
+from crate.store import Snapshot, ViewRoot, begin, snapshot, switch
+from crate.store.failure_kind import StoreFailure
+from crate.store.files import StoreError, ensure_directory, failure, io_failure
+from crate.store.manifest import check_view_key
+
+
+pub def ensure_view(selected: Snapshot) -> Result[None, StoreError]:
+    """Register a named empty view. Concurrent creation of the same view succeeds once."""
+    if contains_view(selected, selected.view):
+        return Ok(None)
+    locks = selected.root.joinpath("locks")
+    ensure_directory(locks)?
+    held = locks.joinpath("publication").store_lock_exclusive().map_err(
+        (error) => io_failure(locks, error),
+    )?
+    current = snapshot(selected.root, selected.view)?
+    if contains_view(current, current.view):
+        return Ok(None)
+    _ = publish_view(current, current.view, "")?
+    return Ok(None)
+
+
+pub def fork_snapshot(source: Snapshot, name: str) -> Result[None, StoreError]:
+    """Share the exact source's leased root even after the source view has advanced."""
+    check_view_key(name)?
+    if source.index != "" and source.pin is None:
+        return Err(failure(StoreFailure.Expired, source.view, "fork needs a retained source snapshot"))
+    locks = source.root.joinpath("locks")
+    ensure_directory(locks)?
+    held = locks.joinpath("publication").store_lock_exclusive().map_err(
+        (error) => io_failure(locks, error),
+    )?
+    current = snapshot(source.root, source.view)?
+    if contains_view(current, name):
+        return Err(failure(StoreFailure.Conflict, name, "a view of this name already exists"))
+    _ = publish_view(current, name, source.index)?
+    return Ok(None)
+
+
+def contains_view(selected: Snapshot, name: str) -> bool:
+    """Check the selected inventory, including empty registered views."""
+    for entry in selected.views.as_ref():
+        if entry.view == name:
+            return true
+    return false
+
+
+def publish_view(current: Snapshot, name: str, index: str) -> Result[Snapshot, StoreError]:
+    """Add one root to an already authenticated inventory without rewriting any stored records."""
+    mut views = {entry.view: entry.root for entry in current.views.as_ref()}
+    views[name] = index
+    roots = [ViewRoot(view=key, root=views[key]) for key in sorted([key for key in views.keys()])]
+    return switch(current.root, current, roots, begin(current).id)

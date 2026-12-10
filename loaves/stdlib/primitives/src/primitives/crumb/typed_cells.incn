@@ -2,6 +2,7 @@
 
 from rust::std::primitive import str as NativeText
 from std.derives.copying import Clone
+from crate.primitives.crumb.admission import FieldPlan, RecordShape, ValuePlan
 from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.description_dictionary import Dictionary
 from crate.primitives.crumb.descriptions import StoredDescription, StoredField
@@ -15,11 +16,13 @@ from crate.primitives.crumb.identity import closed_selector
 from crate.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell
 from crate.primitives.crumb.scalar_read import typed_integer, typed_boolean, typed_text, typed_bytes, typed_decimal
 from crate.primitives.crumb.selectors import parse_type
-from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
+from crate.primitives.crumb.typed_schema import adaptation, describe_field
+from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, ScalarKind, TypeNode
 from crate.primitives.crumb.values import IntegerValue
 from crate.primitives.reflection import (
     ByteView, DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, TextView, VariantInfo, Walk, Walker,
 )
+from crate.primitives.hex import hexlify
 from crate.primitives.text import copy_frozen_bytes
 from crate.primitives.views import MappedView
 
@@ -437,7 +440,9 @@ pub class TypedCellSource with Source[CrumbError]:
     description: Option[StoredDescription] = None
     record: Option[RecordIndex] = None
     present_outer_option: bool = false
-    field_seen: list[bool] = []
+    fields: dict[str, FieldPlan] = {}
+    seen_fields: set[str] = set()
+    conversion: ValuePlan = ValuePlan.Identity
     column_views: list[MappedView] = []
     column_origins: list[int] = []
     column_present: list[bool] = []
@@ -545,6 +550,16 @@ pub class TypedCellSource with Source[CrumbError]:
 
     def some[V with Reconstruct](mut self) -> Result[Option[V], CrumbError]:
         """Read one optional layer and reconstruct its present child directly."""
+        match self.conversion:
+            ValuePlan.Wrap(steps) =>
+                mut wrapped = TypedCellSource.create(self.node, self.view, self.origin, self.dictionary, self.budget)
+                wrapped.conversion = steps[0]
+                wrapped.present_outer_option = self.present_outer_option
+                return Ok(Some(restore_child[V](wrapped, self.budget)?))
+            _ => pass
+        inner = match self.conversion:
+            ValuePlan.Optional(steps) => steps[0]
+            _ => ValuePlan.Identity
         if self.present_outer_option:
             match self.node:
                 TypeNode.Container(ContainerKind.Option, arguments) =>
@@ -552,7 +567,8 @@ pub class TypedCellSource with Source[CrumbError]:
                         mut child = TypedCellSource.create(
                             arguments[0], self.view, self.origin, self.dictionary, self.budget,
                         )
-                        return Ok(Some(V.__reconstruct__(child)?))
+                        child.conversion = inner
+                        return Ok(Some(restore_child[V](child, self.budget)?))
                 _ => pass
             return Err(CrumbError.invalid_input("typed root optional shape"))
 
@@ -576,7 +592,8 @@ pub class TypedCellSource with Source[CrumbError]:
                     self.dictionary,
                     self.budget,
                 )
-                return Ok(Some(V.__reconstruct__(child)?))
+                child.conversion = inner
+                return Ok(Some(restore_child[V](child, self.budget)?))
             _ => return Err(CrumbError.invalid_input("typed option shape"))
 
     def begin_sequence(mut self, kind: SequenceKind) -> Result[None, CrumbError]:
@@ -605,9 +622,13 @@ pub class TypedCellSource with Source[CrumbError]:
                     return Ok(None)
                 view, origin = selected(admitted, self.position, self.budget).map_err(as_crumb)?
                 node = self.sequence_element(self.position)?
-                self.position += 1
                 mut child = TypedCellSource.create(node, view, origin, self.dictionary, self.budget)
-                return Ok(Some(V.__reconstruct__(child)?))
+                match self.conversion:
+                    ValuePlan.Container(ContainerKind.List, steps) => child.conversion = steps[0]
+                    ValuePlan.Container(ContainerKind.Tuple, steps) => child.conversion = steps[self.position]
+                    _ => pass
+                self.position += 1
+                return Ok(Some(restore_child[V](child, self.budget)?))
 
     def end_sequence(mut self) -> Result[None, CrumbError]:
         """Require complete sequence consumption."""
@@ -676,30 +697,33 @@ pub class TypedCellSource with Source[CrumbError]:
             self.column_present,
         ) != len(description.fields):
             return Err(CrumbError.invalid_input("typed column field count"))
-        self.field_seen = []
-        for _ in description.fields:
-            self.field_seen.append(false)
+        mut requested: list[FieldShape] = []
+        for field in shape.fields:
+            requested.append(describe_field(field, self.budget)?)
+        plans = adaptation(description, RecordShape(nominal=description.key, fields=requested), self.budget)?
+        self.fields = {hexlify(plan.requested.identity): plan for plan in plans}
+        self.seen_fields = set()
         self.model_begun = true
         return Ok(None)
 
     def field[V with Reconstruct](mut self, info: FieldInfo) -> Result[Option[V], CrumbError]:
         """Reconstruct one identity-selected root field directly from its retained cell range."""
         description = self.source_description()?
-        mut selected_field = -1
-        for index in range(len(description.fields)):
-            if copy_frozen_bytes(info.identity) == description.fields[index].shape.identity:
-                selected_field = index
-        if selected_field < 0 or self.field_seen[selected_field]:
+        identity = hexlify(copy_frozen_bytes(info.identity))
+        if identity not in self.fields or identity in self.seen_fields:
             return Err(CrumbError.invalid_input("typed root field identity"))
-        if info.canonical != description.fields[selected_field].shape.canonical:
-            return Err(CrumbError.invalid_input("typed root field contract"))
+        plan = self.fields[identity]
+        self.seen_fields.add(identity)
+        selected_field = match plan.source:
+            Some(position) => position
+            None => return Ok(None)
         field = description.fields[selected_field]
         if len(self.column_views) != 0:
-            self.field_seen[selected_field] = true
             if not self.column_present[selected_field]:
                 return Ok(None)
             return self.read_present_field[V](
                 field,
+                plan.conversion,
                 self.column_views[selected_field],
                 self.column_origins[selected_field],
             )
@@ -709,7 +733,6 @@ pub class TypedCellSource with Source[CrumbError]:
         mut present = true
         if field.shape.absent != AbsentPolicy.Required:
             present = bit(index.bitmap, field.eligible_before, index.bitmap_origin).map_err(as_crumb)?
-        self.field_seen[selected_field] = true
         if not present:
             return Ok(None)
         position = field.required_before + rank(
@@ -719,23 +742,23 @@ pub class TypedCellSource with Source[CrumbError]:
             self.budget,
         ).map_err(as_crumb)?
         raw, origin = selected(index.cells, position, self.budget).map_err(as_crumb)?
-        return self.read_present_field[V](field, raw, origin)
+        return self.read_present_field[V](field, plan.conversion, raw, origin)
 
     def read_present_field[V with Reconstruct](
-        self, field: StoredField, view: MappedView, origin: int,
+        self, field: StoredField, conversion: ValuePlan, view: MappedView, origin: int,
     ) -> Result[Option[V], CrumbError]:
         """Lend a present cell with its full type and the outer option layer recorded by the root frame."""
         mut child = TypedCellSource.create(field.shape.storage_type, view, origin, self.dictionary, self.budget)
         child.present_outer_option = field.shape.absent == AbsentPolicy.NoneValue
-        return Ok(Some(V.__reconstruct__(child)?))
+        child.conversion = conversion
+        return Ok(Some(restore_child[V](child, self.budget)?))
 
     def end_model(mut self) -> Result[None, CrumbError]:
         """Require every declared root field to have been requested exactly once."""
         if not self.model_begun or self.model_finished:
             return Err(CrumbError.invalid_input("typed root model state"))
-        for seen in self.field_seen:
-            if not seen:
-                return Err(CrumbError.invalid_input("typed root unread field"))
+        if len(self.seen_fields) != len(self.fields):
+            return Err(CrumbError.invalid_input("typed root unread field"))
         self.model_finished = true
         return Ok(None)
 
@@ -760,17 +783,9 @@ pub class TypedCellSource with Source[CrumbError]:
         return CrumbError.invalid_input("missing typed field " + str(info.name))
 
     def takes_default(self, info: FieldInfo) -> bool:
-        """Use an empty default only when both the checked field and admitted description permit it."""
-        if not info.default_is_empty:
-            return false
-        identity = copy_frozen_bytes(info.identity)
-        match self.description:
-            Some(description) =>
-                for field in description.fields:
-                    if field.shape.identity == identity:
-                        return field.shape.absent == AbsentPolicy.Empty
-            None => pass
-        return false
+        """Permit only the checked empty-value policy of the reader's field."""
+        identity = hexlify(copy_frozen_bytes(info.identity))
+        return identity in self.fields and self.fields[identity].requested.absent == AbsentPolicy.Empty
 
     def invalid(mut self, error: ValidationError) -> CrumbError:
         """Preserve a validation failure's text in Crumb's typed failure channel."""
@@ -841,6 +856,14 @@ pub class TypedCellSource with Source[CrumbError]:
             None => return Err(CrumbError.invalid_input("typed nested model unavailable"))
 
 
-def as_crumb(error: BinaryError) -> CrumbError:
+def restore_child[V with Reconstruct](mut child: TypedCellSource, mut budget: Budget) -> Result[V, CrumbError]:
+    """Share the enclosing request's depth allowance and balance its depth on either outcome."""
+    budget.enter()?
+    result = V.__reconstruct__(child)
+    budget.leave()?
+    return result
+
+
+pub def as_crumb(error: BinaryError) -> CrumbError:
     """Keep one binary refusal in the typed Crumb failure channel."""
     return CrumbError.invalid_input(error.message())

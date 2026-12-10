@@ -14,6 +14,7 @@ import store.files
 import store.index
 import store.path
 import store.payloads
+import store.public_views
 import store.repair
 import probes
 import file_limits

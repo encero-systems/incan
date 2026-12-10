@@ -279,7 +279,7 @@ pub def standard_build_waves() -> list[list[str]]:
     return [
         ["testing", "async", "system", "web", "observability"],
         ["codecs", "compression", "data"],
-        ["vocab"],
+        ["vocab", "db"],
         ["interop"],
     ]
 

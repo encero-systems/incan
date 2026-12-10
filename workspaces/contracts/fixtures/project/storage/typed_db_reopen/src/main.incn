@@ -1,0 +1,26 @@
+# behavior: fresh processes read the same typed rows after a compatible rename, reorder and optional addition, and transaction abort leaves the published snapshot unchanged
+# fresh-project:
+# cli-commands:
+#   run src/main.incn -- write
+#   run src/main.incn -- read
+# expect-stdout:
+#   typed rows agree
+
+from rust::std::env import args
+from std import db
+from std.fs import Path
+from writer import save
+from reader import load
+
+
+def main() -> Result[None, db.DbError]:
+    """Run each half in its own process against the same directory."""
+    mut arguments = args()
+    _ = arguments.next()
+    database = db.open(Path("rows.db"))
+    if arguments.next() == Some("write"):
+        save(database)?
+    else:
+        load(database)?
+    println("typed rows agree")
+    return Ok(None)

@@ -1,0 +1,31 @@
+from std import db
+from std.fs import Path
+
+
+pub model Invoice:
+    pub customer: str
+    pub amount: int
+
+
+pub def save(database: db.Database) -> Result[None, db.DbError]:
+    """Publish a row, verify a staged edit, then close without publishing it."""
+    # --8<-- [start:write]
+    mut store = database.acquire()?
+    invoices = store.family[Invoice]("invoices")?
+    mut writer = database.write().acquire()?
+    _ = writer.declare(invoices)?
+    record = writer.insert(invoices, Invoice(customer="Ada", amount=37))?
+
+    mut pending = database.transaction().acquire()?
+    pending.put(invoices, record, Invoice(customer="Ada", amount=41))?
+    match pending.get(invoices, record)?:
+        db.RecordState.Present(staged) => assert staged.value.amount == 41
+        _ => assert false
+    pending.abort()
+    writer.close()
+    store.close()
+    # --8<-- [end:write]
+    _ = Path("record-id").write_text(record.identity()).map_err(
+        (_) => db.DbError(kind=db.DbFailure.Io, operation="write fixture identity", object="record-id"),
+    )?
+    return Ok(None)

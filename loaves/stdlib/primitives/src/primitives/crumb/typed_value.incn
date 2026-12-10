@@ -1,0 +1,147 @@
+"""Single typed values encoded as canonical Crumb rows."""
+
+from crate.primitives.crumb.budget import Budget
+from crate.primitives.crumb.descriptions import Description, DescriptionMode
+from crate.primitives.crumb.errors import CrumbError
+from crate.primitives.crumb.hashes import description_hash, value_hash
+from crate.primitives.crumb.registrations import KindRegistry
+from crate.primitives.crumb.row_reader import RowSet, read_rows
+from crate.primitives.crumb.spelling import selector_spelling
+from crate.primitives.crumb.typed_cells import as_crumb, model_key
+from crate.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
+from crate.primitives.crumb.typed_schema import describe_field
+from crate.primitives.crumb.values import Metadata, MetadataEntry, Projection
+from crate.primitives.hex import hexlify
+from crate.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Walk
+from crate.primitives.views import MappedFile, MappedView
+
+
+pub class EncodedCrumb:
+    """One retained canonical row envelope and its written model binding."""
+
+    data: MappedView
+
+    @staticmethod
+    pub def read(data: bytes, mut budget: Budget) -> Result[Self, CrumbError]:
+        """Retain owned input and validate one complete canonical row before exposing it."""
+        budget.charge_bytes(len(data))?
+        mapping = MappedFile.owned(data).map_err((_) => CrumbError.invalid_input("crumb backing"))?
+        match mapping.view(0, mapping.len()):
+            Some(view) =>
+                _ = admitted_row(view, budget)?
+                return Ok(EncodedCrumb(data=view))
+            None => return Err(CrumbError.invalid_input("crumb backing range"))
+
+    pub def bytes(self) -> bytes:
+        """Return an independent copy of the complete row envelope."""
+        return self.data.to_bytes()
+
+    pub def canonical_hash(self, mut budget: Budget) -> Result[str, CrumbError]:
+        """Hash the fields that participate in the written record's canonical projection."""
+        return self.value_hash(Projection.Canonical, budget)
+
+    pub def object_hash(self, mut budget: Budget) -> Result[str, CrumbError]:
+        """Hash all fields of the written record under the crumb1 value profile."""
+        return self.value_hash(Projection.Object, budget)
+
+    def value_hash(self, projection: Projection, mut budget: Budget) -> Result[str, CrumbError]:
+        """Read the exact written shape before hashing its logical value."""
+        rows = admitted_row(self.data, budget)?
+        row = rows.read_record(0, budget).map_err(as_crumb)?
+        digest = value_hash(row.value, projection, budget)?
+        return Ok("crumb1:sha256:" + hexlify(digest.digest))
+
+
+pub def operation_budget() -> Result[Budget, CrumbError]:
+    """Create the standard single-value allowance for local encoding and reconstruction."""
+    return Budget.create(bytes=67108864, elements=1048576, depth=64)
+
+
+pub def encode[T with Walk](value: T, mut budget: Budget) -> Result[EncodedCrumb, CrumbError]:
+    """Encode the checked named value under the caller's single request allowance."""
+    shape = ShapeInfo.of[T]()
+    registry = KindRegistry.create([], budget)?
+    mut writer = TypedRowWriter.create(descriptions(shape, budget)?, registry, false, budget)?
+    mut row = writer.root(shape)?
+    value.__walk__(row)?
+    writer.append(row)?
+    return EncodedCrumb.read(writer.finish()?, budget)
+
+
+pub def decode[T with Reconstruct](crumb: EncodedCrumb, mut budget: Budget) -> Result[T, CrumbError]:
+    """Reconstruct one checked value from a complete retained row and enforce its validation."""
+    return decode_view[T](crumb.data, budget)
+
+
+pub def decode_view[T with Reconstruct](data: MappedView, mut budget: Budget) -> Result[T, CrumbError]:
+    """Decode a retained envelope within the caller's allowance, without taking a copy of the input."""
+    _ = admitted_row(data, budget)?
+    registry = KindRegistry.create([], budget)?
+    reader = TypedRowReader.create(data, [], registry, false, budget)?
+    mut source = reader.source(0, ShapeInfo.of[T]())?
+    return T.__reconstruct__(source)
+
+
+pub def describe[T with Walk](mut budget: Budget) -> Result[Description, CrumbError]:
+    """Derive the complete written model description from the declaration's checked shape."""
+    return model_description(ShapeInfo.of[T](), budget)
+
+
+pub def descriptor_hash(description: Description, mut budget: Budget) -> Result[str, CrumbError]:
+    """Identify exact descriptor metadata for family declarations."""
+    digest = description_hash(description.metadata, budget)?
+    return Ok("sha256:" + hexlify(digest.digest))
+
+
+def admitted_row(data: MappedView, mut budget: Budget) -> Result[RowSet, CrumbError]:
+    """Validate every reachable cell and require exactly one record envelope."""
+    registry = KindRegistry.create([], budget)?
+    rows = read_rows(data, [], registry, false, budget).map_err(as_crumb)?
+    if rows.len() != 1:
+        return Err(CrumbError.invalid_input("single typed row required"))
+    return Ok(rows)
+
+
+def descriptions(shape: ShapeInfo, mut budget: Budget) -> Result[list[Description], CrumbError]:
+    """Describe each dependency once in the closed shape supplied by the value's declaration."""
+    mut result = [model_description(shape, budget)?]
+    root = model_key(shape, budget)?
+    for dependency in shape.declarations:
+        if model_key(dependency, budget)? != root:
+            result.append(model_description(dependency, budget)?)
+    return Ok(result)
+
+
+def model_description(shape: ShapeInfo, mut budget: Budget) -> Result[Description, CrumbError]:
+    """Create record metadata using field identities and declared absence policies."""
+    key = model_key(shape, budget)?
+    mut fields: list[Metadata] = []
+    for field in shape.fields:
+        budget.charge_elements(1)?
+        fields.append(field_metadata(field, budget)?)
+    return Ok(Description(
+        metadata=Metadata.Map([
+            MetadataEntry(key="kind", value=Metadata.Text("Record")),
+            MetadataEntry(key="nominal", value=Metadata.Binary(key)),
+            MetadataEntry(key="path", value=Metadata.Text(str(shape.name))),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+            MetadataEntry(key="fields", value=Metadata.List(fields)),
+        ]),
+        mode=DescriptionMode.Inline,
+    ))
+
+
+def field_metadata(info: FieldInfo, mut budget: Budget) -> Result[Metadata, CrumbError]:
+    """Carry one checked field's type and storage identity into the written description."""
+    field = describe_field(info, budget)?
+    spelling = selector_spelling(field.storage_type, budget)?
+    return Ok(Metadata.Map([
+        MetadataEntry(key="id", value=Metadata.Binary(field.identity)),
+        MetadataEntry(key="name", value=Metadata.Text(field.name)),
+        MetadataEntry(key="type", value=Metadata.Text(spelling)),
+        MetadataEntry(key="canonical", value=Metadata.Boolean(field.canonical)),
+        MetadataEntry(key="absent", value=Metadata.Text(field.absent.value())),
+        MetadataEntry(key="properties", value=Metadata.Map([
+            MetadataEntry(key="renamed_from", value=Metadata.List([Metadata.Text(name) for name in field.renamed_from])),
+        ])),
+    ]))

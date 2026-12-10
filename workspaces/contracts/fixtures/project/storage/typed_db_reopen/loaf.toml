@@ -1,0 +1,4 @@
+[project]
+name = "fixtures/typed-db-reopen"
+version = "0.1.0"
+registry-id = "loaves.pub"

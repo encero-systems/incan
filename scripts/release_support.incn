@@ -47,6 +47,7 @@ pub const STANDARD_PACKAGES: FrozenList[str] = [
     "observability",
     "vocab",
     "interop",
+    "db",
 ]
 # Where each operand of the internal reference worker sits, in the order `reference_worker_arguments` passes them.
 pub const REFERENCE_SOURCE_ARGUMENT: int = 0
