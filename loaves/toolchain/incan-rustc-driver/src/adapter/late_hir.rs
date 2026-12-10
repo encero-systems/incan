@@ -33,6 +33,7 @@ struct Generated {
     name: String,
     function: bool,
     fingerprint: String,
+    callback: Option<LocalDefId>,
 }
 
 impl Bindings {
@@ -81,6 +82,16 @@ impl Bindings {
             );
             let def = feed.def_id();
             feed.visibility(rustc_middle::ty::Visibility::Restricted(self.module.to_def_id()));
+            let callback = if early.is_none() && super::late_closure::signature(function).is_some() {
+                let mut disambiguator = PerParentDisambiguatorState::new(def);
+                Some(
+                    tcx.at(span)
+                        .create_def(def, None, DefKind::Closure, None, &mut disambiguator)
+                        .def_id(),
+                )
+            } else {
+                None
+            };
             let fingerprint = match plan.function_input(&function.name) {
                 Some(input) => input.fingerprint().to_owned(),
                 None => incan_semantics_core::semantic_digest::semantic_digest(&**function)
@@ -92,6 +103,7 @@ impl Bindings {
                     name,
                     function: early.is_none(),
                     fingerprint,
+                    callback,
                 },
             );
             self.inputs.insert(early.unwrap_or(def), def);
@@ -181,7 +193,8 @@ fn late_function_supported(function: &Function) -> bool {
             .parameters
             .iter()
             .all(|parameter| closed_carrier(&parameter.ty))
-        && closed_carrier(&function.return_type)
+        && (closed_carrier(&function.return_type)
+            || super::late_closure::signature(function).is_some_and(|signature| signature.iter().all(closed_carrier)))
 }
 
 /// Carriers that need no source-owned item or lifetime during the private HIR projection.
@@ -190,6 +203,15 @@ fn closed_carrier(ty: &PlanType) -> bool {
         ty,
         PlanType::Unit | PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::String
     )
+}
+
+/// Whether the native signature query supplies a late closure constructor's result type.
+pub(super) fn closure_constructor(def: LocalDefId) -> bool {
+    MIXED.with_borrow(|slot| {
+        slot.as_ref()
+            .and_then(|bindings| bindings.generated.get(&def))
+            .is_some_and(|generated| generated.callback.is_some())
+    })
 }
 
 /// Expose the reserved module's complete contents and each helper as ordinary hashed HIR query results.
@@ -267,15 +289,24 @@ fn function_owner<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, generated: &Generate
     let signature = function.map_or_else(
         || hir::FnDecl::dummy(span),
         |function| {
+            let result = if generated.callback.is_some() {
+                &PlanType::Unit
+            } else {
+                &function.return_type
+            };
             body.signature(
                 function.parameters.iter().map(|parameter| &parameter.ty),
-                &function.return_type,
+                result,
                 hir::ItemLocalId::ZERO,
             )
         },
     );
     let params = function.map_or(&[][..], |function| body.parameters(function));
-    let entry = body.diverge(hir::ItemLocalId::ZERO);
+    let entry = if let (Some(callback), Some(function)) = (generated.callback, function) {
+        super::late_closure::construct(&mut body, callback, function, params)
+    } else {
+        body.diverge(hir::ItemLocalId::ZERO)
+    };
     body.finish(
         &generated.name,
         &generated.fingerprint,

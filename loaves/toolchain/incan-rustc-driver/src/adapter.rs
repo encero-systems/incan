@@ -24,6 +24,7 @@ mod callbacks;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
+mod late_closure;
 mod late_hir;
 mod library_verification;
 mod mixed;

@@ -191,6 +191,24 @@ impl Builder {
     pub fn plan_local(&self, local: LocalId) -> i64 {
         i64::from(local.0) + 1 + self.local_offset
     }
+
+    /// Use checked lexical ancestry to distinguish callback locals from unretained enclosing storage.
+    pub fn scope_within(&self, scope: i64, root: i64) -> bool {
+        let mut current = scope;
+        for _ in 0..=self.scope_parents.len() {
+            if current == root {
+                return true;
+            }
+            let Some((_, parent)) = self.scope_parents.iter().find(|(child, _)| *child == current) else {
+                return false;
+            };
+            if *parent < 0 {
+                return false;
+            }
+            current = *parent;
+        }
+        false
+    }
 }
 
 /// Reserve one typed temporary without assuming it is already initialized.

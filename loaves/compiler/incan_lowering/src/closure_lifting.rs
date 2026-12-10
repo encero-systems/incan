@@ -266,7 +266,7 @@ pub fn lower_closure(
         operands.push(operand);
         capture_types.push(ty);
     }
-    let name = format!("__incan_closure_{}_{}", builder.name, builder.synthesized.len());
+    let name = closure_name(builder);
     let lifted = lift_closure(module, builder, &name, &capture_types, closure, &signature, span)?;
     synthesize(builder, lifted);
     let item = RvalueKind::FunctionItem(Callee {
@@ -296,6 +296,18 @@ pub fn lower_closure(
         flags,
         span,
     )
+}
+
+/// Keep a closure's planned identity independent of other kinds of helpers lifted from the same body.
+fn closure_name(builder: &Builder) -> String {
+    let prefix = format!("__incan_closure_{}_", builder.name);
+    let index = builder
+        .synthesized
+        .iter()
+        .filter_map(|function| function.name.strip_prefix(&prefix))
+        .filter(|suffix| suffix.parse::<usize>().is_ok())
+        .count();
+    format!("{prefix}{index}")
 }
 
 /// Box a capturing closure's environment through its synthesized constructor and bind the owned object.
@@ -420,6 +432,7 @@ fn lift_closure(
     let count = plan_index(arguments.len());
     let lifted_parameters = argument_parameters(&arguments, span);
     let mut lifted = lifted_frame(builder, name, &arguments, result.clone(), span);
+    retain_closure_frame(&mut lifted, closure);
     if let Some(owner) = &builder.callable_identity
         && let Some(index) = builder.program.body_indices.unique(owner)
         && module.bodies[index].has_checked_nested_callables()
@@ -477,6 +490,27 @@ fn lift_closure(
         lifted.blocks,
         span.clone(),
     ))
+}
+
+/// Keep the indexed slots, but omit enclosing storage from this callback's native layout. Any access to the
+/// enclosing frame must use its checked capture slot, which belongs to the closure's own lexical scope.
+fn retain_closure_frame(frame: &mut Builder, closure: &ClosureExpression<'_>) {
+    let Some(capture) = closure.capture_locals.first() else {
+        return;
+    };
+    let capture = frame.plan_local(*capture);
+    let Some((_, root)) = frame.scoped_locals.iter().find(|(local, _)| *local == capture) else {
+        return;
+    };
+    let unavailable: Vec<_> = frame
+        .scoped_locals
+        .iter()
+        .filter_map(|(local, scope)| (!frame.scope_within(*scope, *root)).then_some(*local))
+        .collect();
+    for local in unavailable {
+        frame.locals[table_position(local)].ty = PlanType::Unit;
+        frame.forbidden_reads.push(local);
+    }
 }
 
 /// Find the planned helpers selected as static operations by this closure or its synthesized functions.
