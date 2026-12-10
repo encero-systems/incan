@@ -12,6 +12,7 @@ generation is mixed, so the edit never refuses the lint. `build` refuses the sam
 """
 
 from rust::std::process import Command
+from core_process import capture_compiler
 from std.fs import Path
 from intake import read_project
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets
@@ -163,13 +164,15 @@ def lint_library(
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
     command.env_remove("RUSTC_BOOTSTRAP")
-    match command.output():
+    match capture_compiler(command):
         Err(error) => return Err(f"cannot run {clippy.0}: {error}")
         Ok(result) =>
+            if not result.exited():
+                return Err(f"Clippy interrupted for {declared.crate_name} ({result.terminal.describe()})")
             text = decoded(result.stderr)
             warnings, reported = finding_counts(text)
             mut errors = reported.clone()
-            if not result.status.success() and errors == 0:
+            if not result.terminal.succeeded() and errors == 0:
                 errors = 1
             return Ok(
                 LintReport(

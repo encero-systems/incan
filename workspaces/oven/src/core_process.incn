@@ -2,7 +2,7 @@
 
 from rust::std::env import VarError, current_exe, var as launch_variable
 from rust::std::fs import File
-from rust::std::io import Read
+from rust::std::io import Error, Read
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, ExitStatus, Stdio
 from std.fs import Path
@@ -10,8 +10,30 @@ from std.tempfile import TemporaryDirectory
 from files import open_stream
 from home_paths import home, release_directory
 from request_environment import issuing_executable, temporary_root
-from pub::incan_platform.children import ChildTerminal, OwnedChild, spawn_unmasked
+from pub::incan_platform.children import ChildTerminal, OwnedChild, spawn_unmasked, terminal_from_status
 from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
+
+
+pub model CompilerOutput:
+    """The terminal and captured byte streams of one foreground compiler process."""
+
+    pub terminal: ChildTerminal
+    pub stdout: bytes
+    pub stderr: bytes
+
+    pub def exited(self) -> bool:
+        """Whether the compiler reported an exit code, including an ordinary failure."""
+        match self.terminal:
+            ChildTerminal.Exited(_) => return true
+            _ => return false
+
+
+pub def capture_compiler(mut command: BorrowedMut[Command]) -> Result[CompilerOutput, Error]:
+    """Capture a compiler's streams with its OS terminal, preserving the distinction between an exit and a signal."""
+    output = command.output()?
+    return Ok(
+        CompilerOutput(terminal=terminal_from_status(output.status), stdout=output.stdout, stderr=output.stderr),
+    )
 
 
 pub class Process:
@@ -37,7 +59,7 @@ pub class Process:
         """Reap a finished child and report its success; None means it is still running."""
         match self.child.poll()?:
             None => return Ok(None)
-            Some(terminal) => return Ok(Some(succeeded(terminal)))
+            Some(terminal) => return Ok(Some(terminal.succeeded()))
 
     pub def settle(mut self) -> Result[Option[ChildTerminal], str]:
         """Reap a finished child and return its terminal; None means it is still running."""
@@ -109,7 +131,7 @@ pub def wait_for_command(mut command: BorrowedMut[Command], program: str) -> Res
 
 pub def capture_command(
     mut command: BorrowedMut[Command], program: str,
-) -> Result[tuple[ExitStatus, bytes, bytes], str]:
+) -> Result[CompilerOutput, str]:
     """
     Capture a child's stdout and stderr until that child exits. Regular files let the caller finish even when a
     descendant still owns either stream. Each read is limited to the length observed after the child's exit.
@@ -123,7 +145,13 @@ pub def capture_command(
     command.stdout(Stdio.from(open_stream(stdout.0)?))
     command.stderr(Stdio.from(open_stream(stderr.0)?))
     status = wait_for_command(command, program)?
-    return Ok((status, finished_stream(stdout)?, finished_stream(stderr)?))
+    return Ok(
+        CompilerOutput(
+            terminal=terminal_from_status(status),
+            stdout=finished_stream(stdout)?,
+            stderr=finished_stream(stderr)?,
+        ),
+    )
 
 
 def finished_stream(path: Path) -> Result[bytes, str]:
@@ -186,13 +214,6 @@ pub def running(mut child: Process) -> Result[bool, str]:
 pub def terminate(mut child: Process) -> Result[None, str]:
     """Terminate only the retained child this caller started."""
     return child.terminate()
-
-
-def succeeded(terminal: ChildTerminal) -> bool:
-    """Whether a terminal is the child's own successful exit."""
-    match terminal:
-        ChildTerminal.Exited(code) => return code == 0
-        _ => return false
 
 
 pub def status_code(code: int) -> i32:

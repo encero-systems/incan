@@ -16,6 +16,7 @@ from std.encoding.hex import hexlify
 from bakery_records import FactFile
 from codegen import rust_arguments, unit_metadata
 from driver_command import driver_command
+from core_process import capture_compiler
 from request_directory import compiler_command
 from request_environment import rust_environment
 from git_store import GitStore
@@ -860,14 +861,16 @@ pub def invoke_rustc(
     command.env_remove("RUSTC_BOOTSTRAP")
     if unstable or dual:
         command.env("RUSTC_BOOTSTRAP", "1")
-    match command.output():
+    match capture_compiler(command):
         Err(error) => return Err(f"cannot run {rustc}: {error}")
         Ok(result) =>
-            if result.status.success():
+            if result.terminal.succeeded():
                 return Ok(None)
             trace(f"Rust compile failed: unit={unit}")
             detail = decoded(result.stderr)
             # A read the admitted copy cannot answer says which file the Loaf's facets left out.
             notes = "".join([f"{line}\n" for line in unselected_reads(detail)?])
             diagnostic = GitStore.authored_spelling(detail)? + notes
+            if not result.exited():
+                return Err(f"rustc interrupted for {unit} ({result.terminal.describe()}):\n{diagnostic}")
             return Err(f"rustc failed for {unit}:\n{diagnostic}")

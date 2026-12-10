@@ -39,6 +39,12 @@ pub enum ChildTerminal:
     Cancelled
     Limited(GrantLimit)
 
+    pub def succeeded(self) -> bool:
+        """Whether the child exited with status zero."""
+        match self:
+            ChildTerminal.Exited(code) => return code == 0
+            _ => return false
+
     pub def describe(self) -> str:
         """The terminal as one short phrase for reports, such as `exited 0` or `limit memory`."""
         match self:
@@ -215,6 +221,11 @@ pub def retain_child(child: Child) -> Result[None, str]:
 pub def spawn_unmasked(mut command: BorrowedMut[Command]) -> Result[Child, Error]:
     """Start this child with an empty signal mask even if the calling thread blocks signals."""
     return native_spawn(command)
+
+
+pub def terminal_from_status(status: ExitStatus) -> ChildTerminal:
+    """Settle an OS exit status from a child its owner did not end."""
+    return terminal_of(status, None)
 
 
 def terminal_of(status: ExitStatus, reason: Option[ChildTerminal]) -> ChildTerminal:

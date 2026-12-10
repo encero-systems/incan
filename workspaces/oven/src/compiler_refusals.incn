@@ -26,6 +26,7 @@ from compiler_worker import Completion, captured_resident, observe_plan_module_d
 from files import json_text, open_stream, read_bytes
 from observation import trace
 from core_process import capture_command, status_code
+from pub::incan_platform.children import ChildTerminal
 from publication import publish_binary
 from toolchain import Toolchain
 from unit import UnitDescription
@@ -298,15 +299,15 @@ def cold_completion(toolchain: Toolchain, arguments: list[str]) -> Result[Comple
     for argument in arguments:
         command.arg(argument)
     clock = begin()
-    status, output, error = capture_command(command, toolchain.driver)?
+    captured = capture_command(command, toolchain.driver)?
     record(Operation.DriverSpawn, invocation_key(arguments), clock)
     observe_plan_module_dispatch(arguments, "cold")
-    mut code: i32 = 1
-    mut exited = false
-    if let Some(exited_code) = status.code():
-        code = exited_code
-        exited = true
-    return Ok(Completion(code=code, exited=exited, output=output, error=error))
+    match captured.terminal:
+        ChildTerminal.Exited(code) =>
+            return Ok(
+                Completion(code=status_code(code), exited=true, output=captured.stdout, error=captured.stderr),
+            )
+        _ => return Ok(Completion(code=1, exited=false, output=captured.stdout, error=captured.stderr))
 
 
 def fresh_certificate(store: Path, identity: str, warnings: bool = false) -> Result[Path, str]:

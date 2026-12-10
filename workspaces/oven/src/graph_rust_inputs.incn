@@ -4,6 +4,7 @@ from rust::std::process import Command
 from std.fs import Path
 from bakery import bakery, fact_file, find, lookup
 from driver_command import driver_command
+from core_process import capture_compiler
 from rust_target import decoded
 from files import make_directory, read
 from home import home
@@ -81,12 +82,12 @@ pub def discover(
         command.env(name, environment[name])
     for argument in dependency_arguments(arguments, directory.joinpath("inputs.d")) + ["--sysroot", toolchain.sysroot]:
         command.arg(argument)
-    result = command.output().map_err((error) => str(error))?
-    if result.status.code() is None:
-        return Err(f"Rust graph dependency discovery of {project.0} was interrupted")
-    if len(incan_declarations) > 0 and not result.status.success():
+    result = capture_compiler(command).map_err((error) => str(error))?
+    if not result.exited():
+        return Err(f"Rust graph dependency discovery of {project.0} was interrupted ({result.terminal.describe()})")
+    if len(incan_declarations) > 0 and not result.terminal.succeeded():
         return Err(decoded(result.stderr))
-    return Ok(result.status.success())
+    return Ok(result.terminal.succeeded())
 
 
 pub def portable_dependencies(project: Path, dependencies: Path) -> Result[bool, str]:

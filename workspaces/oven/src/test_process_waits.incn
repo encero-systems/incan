@@ -6,7 +6,7 @@ from rust::std::thread import sleep, spawn
 from rust::std::time import Duration, Instant
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.ipc import Connection
-from core_process import capture_command
+from core_process import capture_command, capture_compiler
 from scratch import scratch_directory
 
 
@@ -67,8 +67,25 @@ pub def test_cold_capture_ends_when_the_compiler_exits_with_inherited_streams() 
     command.current_dir(scratch.path().0)
     command.args(["-c", "(sleep 5; printf late) & printf early; printf error >&2"])
     began = Instant.now()
-    status, stdout, stderr = capture_command(command, "cold compiler fixture")?
-    assert status.success()
-    assert stdout == b"early" and stderr == b"error"
+    captured = capture_command(command, "cold compiler fixture")?
+    assert captured.terminal.succeeded()
+    assert captured.stdout == b"early" and captured.stderr == b"error"
     assert began.elapsed().as_secs() < 5
+    return Ok(None)
+
+
+pub def test_rust_compiler_capture_distinguishes_a_signal_from_an_exit() -> Result[None, str]:
+    """Keep the exact child terminal and both streams, including when a compiler receives a signal."""
+    prefix = "printf output; printf diagnostic >&2; "
+    mut exit_command = Command.new("/bin/sh")
+    exit_command.args(["-c", prefix + "exit 143"])
+    exited = capture_compiler(exit_command).map_err((error) => str(error))?
+    assert exited.exited() and exited.terminal.describe() == "exited 143"
+    assert exited.stdout == b"output" and exited.stderr == b"diagnostic"
+
+    mut signal_command = Command.new("/bin/sh")
+    signal_command.args(["-c", prefix + "kill -TERM $$"])
+    signaled = capture_compiler(signal_command).map_err((error) => str(error))?
+    assert not signaled.exited() and signaled.terminal.describe() == "signal 15"
+    assert signaled.stdout == b"output" and signaled.stderr == b"diagnostic"
     return Ok(None)
