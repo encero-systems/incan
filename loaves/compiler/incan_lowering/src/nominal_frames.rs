@@ -112,28 +112,64 @@ impl<'a> NominalFrame<'a> {
     }
 }
 
-/// Visit runtime calls in the checked straight-line prefix of an ordinary frame.
-///
-/// The prefix is independent of native constant propagation, short circuits and deferred executables. A branch
-/// or transfer can discard a call or change which frame owns it, so it ends this declaration projection.
+/// Visit directly selected runtime calls while checked control flow fixes their order.
 pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize)) {
+    visit_declared_calls(body, |callee, args, span| {
+        for &path in crate::runtime_calls::checked_call_facades(callee, args) {
+            visit(path, span.start);
+        }
+    });
+}
+
+/// Visit checked calls along the frame's statically selected prefix.
+fn visit_declared_calls(
+    body: &Body,
+    mut visit: impl FnMut(&Callee, &[ArgumentElement], &incan_semantics_core::HirSourceSpan),
+) {
+    visit_prefix(body, &body.block.stmts, &mut visit);
+}
+
+/// Continue through literal branches and authorized unsafe regions. Dynamic control flow and deferred executables
+/// end the prefix, so they cannot grant native authority to a statement outside the declared route.
+fn visit_prefix(
+    frame: &Body,
+    statements: &[incan_semantics_core::body_ir::Statement],
+    visit: &mut impl FnMut(&Callee, &[ArgumentElement], &incan_semantics_core::HirSourceSpan),
+) -> bool {
     use incan_semantics_core::body_ir::{Rvalue, StatementKind};
 
-    for statement in &body.block.stmts {
+    for statement in statements {
         match &statement.kind {
-            StatementKind::Call { callee, args, .. } => {
-                for &path in crate::runtime_calls::checked_call_facades(callee, args) {
-                    visit(path, statement.span.start);
+            StatementKind::Call { callee, args, .. } => visit(callee, args, &statement.span),
+            StatementKind::If {
+                cond: Operand::Constant(Constant::Bool(taken)),
+                then_block,
+                else_block,
+            } => {
+                let selected = if *taken { Some(then_block) } else { else_block.as_ref() };
+                if selected.is_some_and(|block| !visit_prefix(frame, &block.stmts, visit)) {
+                    return false;
+                }
+            }
+            StatementKind::UnsafeRegion { acknowledgment, body } => {
+                let Ok(owner) = crate::classes::body_module_identity(frame) else {
+                    return false;
+                };
+                if !acknowledgment.matches_region(&owner, &statement.span, body.scope)
+                    || !visit_prefix(frame, &body.stmts, visit)
+                {
+                    return false;
                 }
             }
             StatementKind::Assign {
                 rvalue: Rvalue::Match { .. } | Rvalue::Closure { .. } | Rvalue::Generator { .. },
                 ..
-            } => break,
+            } => return false,
             StatementKind::Assign { .. } | StatementKind::Drop { .. } | StatementKind::Expr { .. } => {}
-            _ => break,
+            _ => return false,
         }
     }
+    true
 }
 
 /// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.

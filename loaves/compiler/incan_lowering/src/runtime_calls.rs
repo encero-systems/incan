@@ -444,7 +444,7 @@ mod tests {
             vec!["main".into()],
             "compute",
             SemanticSourceTargetKind::Function,
-            HirSourceSpan::new(0, 27),
+            HirSourceSpan::new(0, 59),
         ));
         let args = [0, 4, 1]
             .into_iter()
@@ -474,14 +474,34 @@ mod tests {
                         span: HirSourceSpan::new(26, 27),
                     }],
                 },
-                else_block: None,
+                else_block: Some(Block {
+                    scope: body.block.scope,
+                    stmts: vec![Statement {
+                        kind: StatementKind::Call {
+                            destination: None,
+                            callee: Callee::Helper(HelperOp::ValidationErrorWithCode),
+                            args: vec![
+                                ArgumentElement::One(Operand::Constant(Constant::Str("invalid".into()))),
+                                ArgumentElement::One(Operand::Constant(Constant::Str("code".into()))),
+                            ],
+                            may_panic: false,
+                        },
+                        span: HirSourceSpan::new(40, 45),
+                    }],
+                }),
             },
-            span: HirSourceSpan::new(25, 27),
+            span: HirSourceSpan::new(25, 59),
         });
         entry.bodies.push(body);
         let mut recorded = RecordedLayouts::default();
         let facts = namespace_nominal_frames(&entry);
-        assert_eq!(facts[0].demands.runtime_calls, vec![(VALIDATE_RANGE.into(), 19)]);
+        assert_eq!(
+            facts[0].demands.runtime_calls,
+            vec![
+                (VALIDATE_RANGE.into(), 19),
+                (super::MAKE_CODED_VALIDATION_ERROR.into(), 40)
+            ],
+        );
         recorded.record_plan_frames("main", Vec::new(), facts, "test".into())?;
         entry.bodies[0].block.stmts.clear();
         let mut program = synthetic_program_context(&entry, Arc::default());
@@ -491,16 +511,20 @@ mod tests {
             &entry,
             &program,
             &["main".into()],
-            &["def compute():\n    range(4)\n".into()],
+            &["def compute():\n    range(4)\n    if False: pass\n".into()],
             &["main.incn".into()],
             &no_emitted_frames(),
             "program",
         )?;
         let requirements = ordinary_runtime_requirements(&entry, &program, &uses)?;
-        assert_eq!(requirements.len(), 1);
+        assert_eq!(requirements.len(), 2);
+        assert_eq!(requirements[1].path, super::MAKE_CODED_VALIDATION_ERROR);
         assert_eq!(requirements[0].path, VALIDATE_RANGE);
         assert_eq!(requirements[0].span, source_span("main.incn", 2, 5));
         entry.runtime_binding_scopes[0].1.push(VALIDATE_RANGE.into());
+        entry.runtime_binding_scopes[0]
+            .1
+            .push(super::MAKE_CODED_VALIDATION_ERROR.into());
         assert!(ordinary_runtime_requirements(&entry, &program, &uses)?.is_empty());
         Ok(())
     }
