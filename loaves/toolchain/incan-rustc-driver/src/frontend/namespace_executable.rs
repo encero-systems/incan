@@ -8,6 +8,7 @@ use incan_frontend::checker_records::GraphNamespaceHeader;
 use incan_frontend::typechecker::executable_frames::GraphExecutableBodyRows;
 use incan_lowering::{BodyExecution, NamespaceBodyDemand};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use internal_models::NamespaceReference;
 
@@ -33,6 +34,7 @@ pub(super) struct NamespaceExecutableFrames {
     body_count: usize,
     scope_count: usize,
     owners: BTreeMap<CompilerNodeId, Vec<BodySlot>>,
+    decorators: BTreeMap<CheckedBodyRole, BTreeMap<CompilerNodeId, Vec<BodySlot>>>,
     static_initializers: BTreeMap<CompilerNodeId, usize>,
     witnesses: Arc<[(CompilerNodeId, String)]>,
     rows: OnceLock<Result<GraphExecutableBodyRows, String>>,
@@ -61,13 +63,7 @@ impl NamespaceExecutableFrames {
     ) -> Result<Self, String> {
         let mut owners = BTreeMap::<_, Vec<BodySlot>>::new();
         for (position, body) in roster.bodies.iter().enumerate() {
-            let slots = owners.entry(body.direct_call_id.clone()).or_default();
-            slots.push(BodySlot {
-                position,
-                canonical: body.canonical.clone(),
-                witness: None,
-                template: OnceLock::new(),
-            });
+            add_slot(&mut owners, body, position);
         }
         for (index, (owner, _)) in header.lowering_inputs.iter().enumerate() {
             let Some([slot]) = owners.get_mut(owner).map(Vec::as_mut_slice) else {
@@ -87,6 +83,21 @@ impl NamespaceExecutableFrames {
                 return Err("graph namespace repeats a selected static initializer".into());
             }
         }
+        let mut decorators: BTreeMap<CheckedBodyRole, BTreeMap<CompilerNodeId, Vec<BodySlot>>> = BTreeMap::new();
+        for (position, binding) in roster.decorated_bindings.iter().enumerate() {
+            add_slot(
+                decorators.entry(CheckedBodyRole::OriginalCallable).or_default(),
+                &binding.original_body,
+                position,
+            );
+            if let Some(initializer) = &binding.initializer {
+                add_slot(
+                    decorators.entry(CheckedBodyRole::DecoratorInitializer).or_default(),
+                    initializer,
+                    position,
+                );
+            }
+        }
         Ok(Self {
             reference,
             access,
@@ -95,6 +106,7 @@ impl NamespaceExecutableFrames {
             body_count: roster.bodies.len(),
             scope_count,
             owners,
+            decorators,
             static_initializers,
             witnesses: Arc::clone(&header.lowering_inputs),
             rows: OnceLock::new(),
@@ -102,10 +114,14 @@ impl NamespaceExecutableFrames {
     }
 
     /// Resolve the selected frame with both its direct-call and canonical declaration identities.
-    fn slot(&self, frame: &Body) -> Result<&BodySlot, String> {
-        let mut slots = self
-            .owners
-            .get(&frame.direct_call_id)
+    fn slot(&self, frame: &Body, role: CheckedBodyRole) -> Result<&BodySlot, String> {
+        let owners = if role == CheckedBodyRole::Callable {
+            Some(&self.owners)
+        } else {
+            self.decorators.get(&role)
+        };
+        let mut slots = owners
+            .and_then(|owners| owners.get(&frame.direct_call_id))
             .into_iter()
             .flatten()
             .filter(|slot| slot.canonical == frame.canonical);
@@ -123,7 +139,10 @@ impl NamespaceExecutableFrames {
 
     /// Lend the header's authenticated witness without opening the checked-body row.
     pub(super) fn witness(&self, frame: &Body) -> Result<Option<&str>, String> {
-        Ok(self.slot(frame)?.witness.map(|index| self.witnesses[index].1.as_str()))
+        Ok(self
+            .slot(frame, CheckedBodyRole::Callable)?
+            .witness
+            .map(|index| self.witnesses[index].1.as_str()))
     }
 
     /// Read one exact source frame, keeping only templates that can have multiple independent instance consumers.
@@ -136,18 +155,16 @@ impl NamespaceExecutableFrames {
                 .ok_or("namespace executable omits its selected static initializer")?;
             return self.read_body(position, frame, demand).map(Cow::Owned);
         }
-        let slot = self.slot(frame)?;
+        let slot = self.slot(frame, demand.role())?;
         let read = || self.read_body(slot.position, frame, demand);
-        match demand {
-            NamespaceBodyDemand::OrdinaryFrame { .. } | NamespaceBodyDemand::StaticInitializer => {
-                read().map(Cow::Owned)
-            }
-            NamespaceBodyDemand::GenericInstance => slot
-                .template
+        if demand.shares_template(frame) {
+            slot.template
                 .get_or_init(read)
                 .as_ref()
                 .map(Cow::Borrowed)
-                .map_err(Clone::clone),
+                .map_err(Clone::clone)
+        } else {
+            read().map(Cow::Owned)
         }
     }
 
@@ -168,6 +185,8 @@ impl NamespaceExecutableFrames {
         .entered();
         match demand {
             NamespaceBodyDemand::StaticInitializer => rows.static_initializer(position, frame),
+            NamespaceBodyDemand::DecoratorOriginal => rows.decorator_original(position, frame),
+            NamespaceBodyDemand::DecoratorInitializer => rows.decorator_initializer(position, frame),
             _ => rows.body(position, frame, |digest| self.scopes.resolve(source, digest, reason)),
         }
         .map(BodyExecution::from)
@@ -195,4 +214,14 @@ impl NamespaceExecutableFrames {
             self.scope_count,
         )
     }
+}
+
+/// Retain a selected owner and its checked address without opening the executable row.
+fn add_slot(owners: &mut BTreeMap<CompilerNodeId, Vec<BodySlot>>, body: &Body, position: usize) {
+    owners.entry(body.direct_call_id.clone()).or_default().push(BodySlot {
+        position,
+        canonical: body.canonical.clone(),
+        witness: None,
+        template: OnceLock::new(),
+    });
 }

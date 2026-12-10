@@ -326,12 +326,24 @@ impl RecordedLayouts {
 
     /// Whether this frame owns a yield, from its original statements or their independently checked demand.
     pub(crate) fn is_generator(&self, body: &incan_semantics_core::body_ir::Body) -> Result<bool, String> {
+        self.is_generator_for_role(body, CheckedBodyRole::Callable)
+    }
+
+    /// Resolve the selected role's generator shape from its live body or authenticated layout projection.
+    pub(crate) fn is_generator_for_role(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        role: CheckedBodyRole,
+    ) -> Result<bool, String> {
         if !body.block.stmts.is_empty() {
             return Ok(body.is_generator());
         }
-        Ok(self
-            .namespace_frame(body)?
-            .map_or_else(|| body.is_generator(), |frame| frame.facts.demands.generator))
+        let frame = if role == CheckedBodyRole::Callable {
+            self.namespace_frame(body)?
+        } else {
+            self.namespace_role(body, role)?
+        };
+        Ok(frame.map_or_else(|| body.is_generator(), |frame| frame.facts.demands.generator))
     }
 
     /// The witness recorded for a source model, which carries no type arguments.

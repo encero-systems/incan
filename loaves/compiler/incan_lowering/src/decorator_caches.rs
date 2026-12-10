@@ -6,6 +6,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{BodyIrModule, DecoratedBinding, DecoratedInitialization};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 
 use crate::classes::body_module_identity;
 use crate::frame::{Builder, external_call, literal, read_place, temporary, terminate_call};
@@ -49,14 +50,36 @@ pub fn validate_binding_policy(binding: &DecoratedBinding) -> Result<(), String>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecoratorFrame {
     Normal,
+    /// A module-owned original keeps its source frame name when naming helpers.
+    ModuleOriginal,
     Original,
     Initializer,
+}
+
+impl DecoratorFrame {
+    /// Select the body's archive address independently of its closed specialization.
+    pub(crate) fn checked_role(self) -> CheckedBodyRole {
+        match self {
+            Self::Normal => CheckedBodyRole::Callable,
+            Self::ModuleOriginal | Self::Original => CheckedBodyRole::OriginalCallable,
+            Self::Initializer => CheckedBodyRole::DecoratorInitializer,
+        }
+    }
+
+    /// Bind an executable request to the selected decorator declaration.
+    pub(crate) fn executable_demand(self, ordinary: crate::NamespaceBodyDemand) -> crate::NamespaceBodyDemand {
+        match self {
+            Self::Normal => ordinary,
+            Self::ModuleOriginal | Self::Original => crate::NamespaceBodyDemand::DecoratorOriginal,
+            Self::Initializer => crate::NamespaceBodyDemand::DecoratorInitializer,
+        }
+    }
 }
 
 /// Give authenticated hidden frames distinct symbols while retaining the normal closed instance's key.
 pub fn frame_name(base: String, role: DecoratorFrame) -> String {
     match role {
-        DecoratorFrame::Normal => base,
+        DecoratorFrame::Normal | DecoratorFrame::ModuleOriginal => base,
         DecoratorFrame::Original => format!("{base}__incan_original"),
         DecoratorFrame::Initializer => format!("{base}__incan_initializer"),
     }

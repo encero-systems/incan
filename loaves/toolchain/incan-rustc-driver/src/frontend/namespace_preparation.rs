@@ -16,6 +16,7 @@ use incan_semantics_core::body_ir::{
     Body, BodyIrModule, CallableParamDefault, CallableTarget, Callee, DefaultComputation, Rvalue, Statement,
     StatementKind, constructed_rust_items,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan};
 use internal_models_native::namespace_layout_records::{
     NamespaceCallSite, NamespacePlanningProjection, NamespacePreparationRecord, NamespaceReceiverCall,
@@ -41,8 +42,11 @@ impl NamespaceExecutableSource for SelectedExecutable {
     /// Rejoin the executable statements, panic sites and lexical scope tree to the prepared frame.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let source = self.frames.demand(frame, demand)?;
-        let mut body = source.into_owned().rejoin(frame, has_deferred_declaration(frame));
-        if !matches!(demand, NamespaceBodyDemand::StaticInitializer) {
+        let callable = demand.role() == CheckedBodyRole::Callable;
+        let mut body = source
+            .into_owned()
+            .rejoin(frame, callable && has_deferred_declaration(frame));
+        if callable {
             apply_body_call_rebindings(&mut body, &self.rebindings, true);
         }
         Ok(body)

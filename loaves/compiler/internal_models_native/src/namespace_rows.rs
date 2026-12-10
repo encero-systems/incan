@@ -465,6 +465,7 @@ pub struct ExecutableBodyRows {
     pub body_count: usize,
     read_body: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
     read_static: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+    read_decorator: Box<dyn Fn(usize, &[u8]) -> Result<NamespaceAtom, String> + Send + Sync>,
 }
 
 /// The metadata admitted beside the indexed bodies, in the same immutable namespace frame.
@@ -488,6 +489,16 @@ impl ExecutableBodyRows {
     /// Select only the initializer field of the named static declaration, preserving its typed alternative.
     pub fn static_initializer(&self, position: usize) -> Result<NamespaceAtom, String> {
         (self.read_static)(position)
+    }
+
+    /// Read one decorator's original body field at its checked declaration position.
+    pub fn decorator_original(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.read_decorator)(position, b"\xff\x77\x55\xc9\x33\x4b")
+    }
+
+    /// Read the optional generic initializer of one decorator, independently of its original body.
+    pub fn decorator_initializer(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.read_decorator)(position, b"\xf9\xd7\xa7\x92\xac\x66")
     }
 }
 
@@ -519,7 +530,9 @@ pub fn index_executable_body_rows(
     };
     let rows = Arc::new(rows);
     let static_rows = Arc::clone(&rows);
+    let decorator_rows = Arc::clone(&rows);
     let statics = OnceLock::new();
+    let decorators = OnceLock::new();
     let bodies = ExecutableBodyRows {
         body_count: rows.len(),
         read_body: Box::new(move |position| restore_indexed_cell(rows.read_item(position, bytes, elements, depth))),
@@ -537,6 +550,15 @@ pub fn index_executable_body_rows(
                 elements,
                 depth,
             ))
+        }),
+        read_decorator: Box::new(move |position, field| {
+            let selected = decorators.get_or_init(|| {
+                decorator_rows
+                    .index_sibling(b"\x68\xa7\x53\xa7\x1d\x25", bytes, elements, depth)
+                    .map_err(indexed_row_error)
+            });
+            let selected = selected.as_ref().map_err(Clone::clone)?;
+            restore_indexed_cell(selected.read_item_field(position, field, bytes, elements, depth))
         }),
     };
     Ok((bodies, directory))

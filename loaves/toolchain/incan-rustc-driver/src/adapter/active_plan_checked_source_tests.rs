@@ -721,21 +721,16 @@ fn checked_test_roster_uses_only_declared_entry_signatures() -> Result<(), Box<d
     Ok(())
 }
 
-/// The selected planning roster leaves computed statics in the indexed executable value.
-#[test]
-fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<dyn std::error::Error>> {
-    use incan_frontend::typechecker::executable_frames::{
-        GraphExecutableBodyRows, encode_graph_executable_namespace, encode_namespace_plan_roster,
-        open_namespace_plan_roster,
-    };
-    use incan_semantics_core::body_ir::StaticInitializer;
+/// Publish a fixture's checked namespace with separately addressable executable fields.
+fn graph_fixture_body_view(
+    file: &str,
+    module: &mut BodyIrModule,
+) -> Result<(internal_models::MappedView, ExecutableScopeRecords), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::encode_graph_executable_namespace;
     use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
 
-    let source = "class Counter:\n    pub value: int\n\nstatic FIRST: Counter = Counter(value=2)\n\nstatic SECOND: Counter = Counter(value=3)\n\ndef total() -> int:\n    return FIRST.value + SECOND.value\n";
-    let file = "lease.incn";
-    let mut module = check_fixture(source)?;
-    let scopes = ExecutableScopeRecords::pack(file, &mut module)?;
-    let bytes = encode_graph_executable_namespace(file, &mut module, &scopes.digests, &scopes.slots)?;
+    let scopes = ExecutableScopeRecords::pack(file, module)?;
+    let bytes = encode_graph_executable_namespace(file, module, &scopes.digests, &scopes.slots)?;
     let graph = internal_models::GraphNamespaceValue {
         module: file.into(),
         interface: vec![1],
@@ -748,6 +743,21 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     };
     let encoded = encode_graph_namespace_value(&graph).map_err(|why| format!("{why:?}"))?;
     let backing = decode_owned_namespace_view(&encoded).map_err(|why| format!("{why:?}"))?;
+    Ok((backing.body_ir, scopes))
+}
+
+/// The selected planning roster leaves computed statics in the indexed executable value.
+#[test]
+fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{
+        GraphExecutableBodyRows, encode_namespace_plan_roster, open_namespace_plan_roster,
+    };
+    use incan_semantics_core::body_ir::StaticInitializer;
+
+    let source = "class Counter:\n    pub value: int\n\nstatic FIRST: Counter = Counter(value=2)\n\nstatic SECOND: Counter = Counter(value=3)\n\ndef total() -> int:\n    return FIRST.value + SECOND.value\n";
+    let file = "lease.incn";
+    let mut module = check_fixture(source)?;
+    let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
     let facts = namespace_nominal_frames(&module);
     let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
     let mut layouts = RecordedLayouts::default();
@@ -763,7 +773,7 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     let reader = internal_models::prepare_executable_namespace_reader()?;
     let rows = GraphExecutableBodyRows::open(
         &reader,
-        &backing.body_ir,
+        &body_view,
         file,
         &module.module_id,
         module.bodies.len(),
@@ -790,6 +800,72 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
         );
         assert!(rows.static_initializer(1 - position, declaration).is_err());
     }
+    Ok(())
+}
+
+/// The two checked consumers can separately restore the original and the generic decorator computation.
+#[test]
+fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{
+        GraphExecutableBodyRows, encode_namespace_plan_roster, open_namespace_plan_roster,
+    };
+
+    let source =
+        "def decorate[F](func: F) -> F:\n    return func\n\n@decorate\ndef echo[T](value: T) -> T:\n    return value\n";
+    let file = "lease.incn";
+    let mut module = check_fixture(source)?;
+    let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
+    let facts = namespace_nominal_frames(&module);
+    let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let mut layouts = RecordedLayouts::default();
+    layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
+    let mut archive = Vec::new();
+    let lease = layouts
+        .spool_selected_modules(&mut archive, [&module])?
+        .ok_or("missing checked decorator lease")?;
+    let spool = lease.install(&mut layouts, std::io::Cursor::new(archive))?;
+    let declarations = open_namespace_plan_roster(&planning, file, None, |_, _, _| {
+        Err("decorator placement opened an ordinary declaration scope".into())
+    })?;
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let rows = GraphExecutableBodyRows::open(
+        &reader,
+        &body_view,
+        file,
+        &module.module_id,
+        module.bodies.len(),
+        scopes.slots.len(),
+    )?;
+    let [retained] = module.decorated_bindings.as_slice() else {
+        return Err("missing checked decorator fixture".into());
+    };
+    let [declared] = declarations.decorated_bindings.as_slice() else {
+        return Err("missing checked decorator declarations".into());
+    };
+    let original = &declared.original_body;
+    let initializer = declared
+        .initializer
+        .as_deref()
+        .ok_or("missing checked decorator initializer")?;
+    let expected_initializer = retained
+        .initializer
+        .as_deref()
+        .ok_or("missing executable decorator initializer")?;
+    assert!(initializer.block.stmts.is_empty() && original.block.stmts.is_empty());
+    assert_eq!(rows.decorator_initializer(0, initializer)?, *expected_initializer);
+    assert_eq!(rows.decorator_original(0, original)?, retained.original_body);
+    assert_eq!(
+        spool.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
+        *expected_initializer
+    );
+    assert_eq!(
+        spool.demand(original, NamespaceBodyDemand::DecoratorOriginal)?,
+        retained.original_body
+    );
+    assert_eq!(
+        spool.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
+        *expected_initializer
+    );
     Ok(())
 }
 

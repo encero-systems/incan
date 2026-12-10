@@ -313,7 +313,14 @@ fn item_signature(
         return Err("invalid Body IR function-item parameter count".into());
     }
     let mut signature = Vec::with_capacity(parameters.len() + 1);
-    let generator = builder.program.recorded.is_generator(template)?;
+    let generator = if selected_name.is_some() {
+        builder.program.recorded.is_generator_for_role(
+            template,
+            incan_semantics_core::executable_representation::CheckedBodyRole::OriginalCallable,
+        )?
+    } else {
+        builder.program.recorded.is_generator(template)?
+    };
     for (index, parameter) in parameters.iter().enumerate() {
         let declared = &body.params[index];
         if parameter.input_access != declared.input_access {

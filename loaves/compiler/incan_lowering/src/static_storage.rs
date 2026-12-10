@@ -94,7 +94,7 @@ pub fn lower_computed_statics(
                     &sources.files[owner_index],
                     intrinsics,
                     &[],
-                    DecoratorFrame::Normal,
+                    DecoratorFrame::ModuleOriginal,
                 )?;
                 original.name = format!("{}__incan_original", original.name);
                 if !named_functions(&mut names, &inventories.functions, &original.name).is_empty() {

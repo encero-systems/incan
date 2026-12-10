@@ -30,6 +30,10 @@ pub enum NamespaceBodyDemand {
     GenericInstance,
     /// A guarded storage declaration selected its checked initializer body.
     StaticInitializer,
+    /// A decorated callable's original, independently of its visible wrapper.
+    DecoratorOriginal,
+    /// The checked computation that publishes the replacement for a particular generic instance.
+    DecoratorInitializer,
 }
 
 impl NamespaceBodyDemand {
@@ -39,6 +43,27 @@ impl NamespaceBodyDemand {
             Self::OrdinaryFrame { page_miss } => page_miss,
             Self::GenericInstance => "new generic instance",
             Self::StaticInitializer => "computed static initializer",
+            Self::DecoratorOriginal => "decorated original callable",
+            Self::DecoratorInitializer => "generic decorator initializer",
+        }
+    }
+
+    /// The exact role that authenticates a demand at the executable source.
+    pub fn role(self) -> CheckedBodyRole {
+        match self {
+            Self::OrdinaryFrame { .. } | Self::GenericInstance => CheckedBodyRole::Callable,
+            Self::StaticInitializer => CheckedBodyRole::StaticInitializer,
+            Self::DecoratorOriginal => CheckedBodyRole::OriginalCallable,
+            Self::DecoratorInitializer => CheckedBodyRole::DecoratorInitializer,
+        }
+    }
+
+    /// Keep a decoded executable only when independent closed instantiations can read it again.
+    pub fn shares_template(self, frame: &Body) -> bool {
+        match self {
+            Self::GenericInstance | Self::DecoratorInitializer => true,
+            Self::DecoratorOriginal => !frame.type_parameters.is_empty(),
+            Self::OrdinaryFrame { .. } | Self::StaticInitializer => false,
         }
     }
 }
@@ -130,7 +155,7 @@ impl BodyExecution {
 /// One transferred checked archive, admitted against the unit's independently issued authority.
 pub struct SpooledExecutables<R> {
     spool: CheckedBodySpool<R>,
-    templates: Mutex<BTreeMap<CanonicalSymbolId, Result<BodyExecution, String>>>,
+    templates: Mutex<BTreeMap<CheckedBodyRole, BTreeMap<CanonicalSymbolId, Result<BodyExecution, String>>>>,
 }
 
 impl<R> fmt::Debug for SpooledExecutables<R> {
@@ -156,6 +181,22 @@ impl<R: Read + Seek> SpooledExecutables<R> {
             .map_err(|why| why.to_string())?
             .ok_or_else(|| format!("checked spool omits its selected frame {}", frame.direct_call_id))
     }
+
+    /// Admit a non-callable role by its original source identity and a separate archive address.
+    fn select_role<'a>(&'a self, frame: &'a Body, role: CheckedBodyRole) -> Result<SpooledBody<'a, R>, String> {
+        if role == CheckedBodyRole::Callable {
+            return self.select(frame);
+        }
+        self.spool
+            .select_role(frame, role)
+            .map_err(|why| why.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "checked spool omits its selected role {}",
+                    role.record_owner(&frame.direct_call_id)
+                )
+            })
+    }
 }
 
 impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> {
@@ -170,37 +211,31 @@ impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> 
         frame: &Body,
         role: CheckedBodyRole,
     ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
-        let selector = self.spool.select_role(frame, role).map_err(|why| why.to_string())?;
-        let selected = selector.ok_or("checked spool omits its selected role")?;
-        Ok(Some(CheckedExecutableIdentity::Spool(*selected.digest())))
+        Ok(Some(CheckedExecutableIdentity::Spool(
+            *self.select_role(frame, role)?.digest(),
+        )))
     }
 
     /// Restore the selected executable against the prepared declaration. Repeated generic instance consumers
     /// share the decoded template; an ordinary frame retains no checked executable after lowering.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
-        let selected = match demand {
-            NamespaceBodyDemand::StaticInitializer => self
-                .spool
-                .select_role(frame, CheckedBodyRole::StaticInitializer)
-                .map_err(|why| why.to_string())?
-                .ok_or("checked spool omits its selected initializer")?,
-            _ => self.select(frame)?,
-        };
+        let role = demand.role();
+        let selected = self.select_role(frame, role)?;
         let read = || selected.read().map(BodyExecution::from).map_err(|why| why.to_string());
-        let executable = match demand {
-            NamespaceBodyDemand::OrdinaryFrame { .. } | NamespaceBodyDemand::StaticInitializer => read()?,
-            NamespaceBodyDemand::GenericInstance => {
-                let owner = frame
-                    .canonical
-                    .as_ref()
-                    .ok_or("checked spool template has no canonical owner")?;
-                let mut templates = self.templates.lock().map_err(|why| why.to_string())?;
-                if let Some(executable) = templates.get(owner) {
-                    executable.clone()?
-                } else {
-                    templates.entry(owner.clone()).or_insert_with(read).clone()?
-                }
+        let executable = if demand.shares_template(frame) {
+            let owner = frame
+                .canonical
+                .as_ref()
+                .ok_or("checked spool template has no canonical owner")?;
+            let mut templates = self.templates.lock().map_err(|why| why.to_string())?;
+            let templates = templates.entry(role).or_default();
+            if let Some(executable) = templates.get(owner) {
+                executable.clone()?
+            } else {
+                templates.entry(owner.clone()).or_insert_with(read).clone()?
             }
+        } else {
+            read()?
         };
         Ok(executable.rejoin(frame, false))
     }
@@ -273,22 +308,15 @@ impl RecordedLayouts {
         self.spool_roles(writer, bodies.into_iter().map(|body| (body, CheckedBodyRole::Callable)))
     }
 
-    /// Issue the unit's authored callable and computed-storage bodies under the same checked module selection.
+    /// Issue the unit's authored callable, decorator, and computed storage bodies under the same module selection.
     pub fn spool_selected_modules<'a>(
         &self,
         writer: impl Write,
         modules: impl IntoIterator<Item = &'a BodyIrModule>,
     ) -> Result<Option<UnitBodySpool>, String> {
-        let roles = modules.into_iter().flat_map(|module| {
-            module
-                .bodies
-                .iter()
-                .map(|body| (body, CheckedBodyRole::Callable))
-                .chain(
-                    crate::nominal_frames::computed_static_frames(module)
-                        .map(|body| (body, CheckedBodyRole::StaticInitializer)),
-                )
-        });
+        let roles = modules
+            .into_iter()
+            .flat_map(crate::nominal_frames::checked_executable_roles);
         self.spool_roles(writer, roles)
     }
 

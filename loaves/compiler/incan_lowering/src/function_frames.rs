@@ -122,6 +122,21 @@ pub fn lower_function(
     type_arguments: &[IncanType],
     role: DecoratorFrame,
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
+    if role != DecoratorFrame::Normal {
+        return FrameSelection {
+            module,
+            program,
+            body,
+            unions,
+            source,
+            file,
+            type_arguments,
+            role,
+        }
+        .prepare(intrinsics)
+        .open(NamespaceBodyDemand::GenericInstance)?
+        .lower();
+    }
     let declaration = prepare_frame_declaration(
         module,
         program,
@@ -251,6 +266,7 @@ impl<'a> PreparedFrame<'a> {
 
     /// Open exactly the selected checked frame. Admission keeps its existing priority over an ABI refusal.
     pub(crate) fn open(self, demand: NamespaceBodyDemand) -> Result<OpenFrame<'a>, String> {
+        let demand = self.frame.role.executable_demand(demand);
         let executable = self.frame.program.recorded.executable(self.frame.body, demand)?;
         Ok(OpenFrame {
             prepared: self,
@@ -290,7 +306,7 @@ fn prepare_selected_frame_declaration(
     type_arguments: &[IncanType],
     role: DecoratorFrame,
 ) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
-    let generator = program.recorded.is_generator(body)?;
+    let generator = program.recorded.is_generator_for_role(body, role.checked_role())?;
     prepare_frame_declaration(
         module,
         program,

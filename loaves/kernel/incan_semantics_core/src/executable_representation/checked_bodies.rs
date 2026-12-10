@@ -45,7 +45,7 @@ impl PublishedBodyRange {
 }
 
 /// A checked owner's executable role within an invocation. A decorator's roles share the source identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CheckedBodyRole {
     /// A declaration's ordinary callable or visible decorated wrapper.
     Callable,

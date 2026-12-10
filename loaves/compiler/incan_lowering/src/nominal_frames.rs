@@ -133,9 +133,7 @@ pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize
 /// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.
 pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts> {
     let mut owners = BTreeMap::new();
-    let callables = module.bodies.iter().map(|body| (body, CheckedBodyRole::Callable));
-    let statics = computed_static_frames(module).map(|body| (body, CheckedBodyRole::StaticInitializer));
-    for (body, role) in callables.chain(statics) {
+    for (body, role) in checked_executable_roles(module) {
         if records_nominal_frame(body) {
             owners
                 .entry(role.record_owner(&body.direct_call_id))
@@ -316,6 +314,22 @@ pub(crate) fn computed_static_frames(module: &BodyIrModule) -> impl Iterator<Ite
             StaticInitializer::Computed(body) => Some(body.as_ref()),
             _ => None,
         })
+}
+
+/// Lend each callable and independently owned initializer under its checked role in the selected source module.
+pub(crate) fn checked_executable_roles(module: &BodyIrModule) -> impl Iterator<Item = (&Body, CheckedBodyRole)> {
+    let callables = module.bodies.iter().map(|body| (body, CheckedBodyRole::Callable));
+    let statics = computed_static_frames(module).map(|body| (body, CheckedBodyRole::StaticInitializer));
+    let decorated = module.decorated_bindings.iter().flat_map(|binding| {
+        std::iter::once((&binding.original_body, CheckedBodyRole::OriginalCallable)).chain(
+            binding
+                .initializer
+                .as_deref()
+                .into_iter()
+                .map(|body| (body, CheckedBodyRole::DecoratorInitializer)),
+        )
+    });
+    callables.chain(statics).chain(decorated)
 }
 
 /// Prepare only newly closed callable frames. Complete scheduling before the caller consumes the layout inputs.

@@ -534,6 +534,22 @@ impl GraphExecutableBodyRows {
         Ok(*body)
     }
 
+    /// Restore the exact decorated original without reading its wrapper or initializer.
+    pub fn decorator_original(&self, position: usize, frame: &Body) -> Result<Body, String> {
+        let body = Body::restore(to_cell(self.rows.decorator_original(position)?)?)?;
+        Self::verify_owner(&body, frame)?;
+        Ok(body)
+    }
+
+    /// Restore the independently addressed generic decorator computation.
+    pub fn decorator_initializer(&self, position: usize, frame: &Body) -> Result<Body, String> {
+        let row = self.rows.decorator_initializer(position)?;
+        let body = Option::<Box<Body>>::restore(to_cell(row)?)?
+            .ok_or("selected checked decorator has no per-instance initializer")?;
+        Self::verify_owner(&body, frame)?;
+        Ok(*body)
+    }
+
     /// Bind an opened executable to the same canonical and direct-call authority that selected its address.
     fn verify_owner(body: &Body, frame: &Body) -> Result<(), String> {
         if body.direct_call_id != frame.direct_call_id || body.canonical != frame.canonical {
