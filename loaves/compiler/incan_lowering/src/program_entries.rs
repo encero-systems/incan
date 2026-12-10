@@ -13,7 +13,6 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, IncanType, SymbolOrigin, canonical_module_identity, encode_incan_symbol_identity,
 };
-use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
 use crate::async_::{AsyncEvaluator, BoxedFutureDeclaration, async_test_name, declare_async_entry, evaluator_name};
 use crate::body_positions::indexed_body_positions;
@@ -30,7 +29,7 @@ use crate::instance_products::{encode_requests, restore_requests};
 use crate::lowering::Inventories;
 use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
-use crate::nominal_records::{plan_frame_witness, product_nominal_table, retain_named_scalar, sync_carriers};
+use crate::nominal_records::{PositionedPlanFrames, product_nominal_table, retain_named_scalar, sync_carriers};
 use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions};
 use crate::plan_product_inputs::{
     ProductInputs, linked_crates, ordinary_product_inputs, producer_generation, recorded_meaning,
@@ -318,8 +317,8 @@ pub struct FrameSource<'a> {
     pub file: &'a str,
     /// Shared line offsets for both replayed positions and freshly lowered frames.
     locations: SourcePositions<'a>,
-    /// Positioned frame facts from this exact selected namespace.
-    witnesses: &'a [PlanFrameWitness],
+    /// Positioned frame facts from the graph and the current authored spool.
+    witnesses: PositionedPlanFrames<'a>,
 }
 
 /// One located frame and the checked facts the selected function can use to restore its positions.
@@ -332,7 +331,7 @@ struct FramePlacement<'a> {
 impl FrameSource<'_> {
     /// Prefer the independently selected positions. A source without a stored projection supplies its live frame.
     fn placement(&self, body: &Body, lines: &[i64], deferred: bool) -> Result<FramePlacement<'_>, String> {
-        if let Some(recorded) = plan_frame_witness(self.witnesses, &body.direct_call_id) {
+        if let Some(recorded) = self.witnesses.get(&body.direct_call_id) {
             return Ok(FramePlacement {
                 span: source_span(self.file, recorded.line, recorded.column),
                 nodes: (!lines.is_empty()).then_some(Cow::Borrowed(recorded.positions.as_slice())),

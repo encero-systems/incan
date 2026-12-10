@@ -15,7 +15,7 @@ use crate::checked_values::SourcePositions;
 use crate::frame_instances::{ExternalIndex, FunctionNames, merge_indexed, named_functions};
 use crate::instance_products::restore_requests;
 use crate::lowering::Inventories;
-use crate::nominal_records::sync_carriers;
+use crate::nominal_records::{PositionedPlanFrames, sync_carriers};
 use crate::plan_modules::{
     AdmittedProduct, ModulePage, PlanAdmissions, SettledMembers, admitted_page, report_admitted, settle_members,
 };
@@ -532,9 +532,9 @@ impl OrdinaryModule<'_> {
             file: self.file,
             locations: SourcePositions::new(self.source),
             witnesses: if page.events.is_empty() {
-                &[]
+                PositionedPlanFrames::default()
             } else {
-                program.recorded.plan_frames(self.owner)?
+                program.recorded.positioned_plan_frames(self.owner)?
             },
         };
         let retained = if positioned {

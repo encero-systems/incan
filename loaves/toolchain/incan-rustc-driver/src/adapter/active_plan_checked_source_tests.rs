@@ -5,6 +5,7 @@ use super::{
     NativeBodySource, PlanReader,
     checked_frames::{CheckedBodyProvider, CheckedNativeInputs},
 };
+use crate::frontend::checked_declaration_archive::CheckedDeclarationArchive;
 use crate::frontend::checked_unit_spool::CheckedUnitSpool;
 use crate::native_declarations::{
     CallableHeader, DeclarationIndexes, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations,
@@ -12,11 +13,8 @@ use crate::native_declarations::{
 use crate::native_requirements::NativeRequirements;
 use incan_driver::unit::UnitKind;
 use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
-use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
-use incan_frontend::typechecker::executable_frames::{
-    ExecutableScopeRecords, encode_graph_namespace_declarations, open_graph_executable_scope,
-    restore_graph_namespace_declarations,
-};
+use incan_frontend::typechecker::executable_frames::ExecutableScopeRecords;
+use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
     CheckedExecutableIdentity, ClosureConstructor, NamespaceBodyDemand, NamespaceExecutableSource, PlanAdmissions,
@@ -58,9 +56,7 @@ mod program_tests;
 /// Test transport of existing declaration records and the checked archive's independently issued receipt.
 #[derive(Serialize, Deserialize)]
 struct CheckedFixtureReceipt {
-    declarations: Vec<u8>,
-    scopes: BTreeMap<String, Vec<u8>>,
-    nominal: Vec<u8>,
+    declarations: CheckedDeclarationArchive,
     executables: CheckedUnitSpool,
 }
 
@@ -202,21 +198,18 @@ fn issue_fixture_module(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let frames = namespace_nominal_frames(&module);
     let nominal = encode_nominal_frames(&frames)?;
-    let scopes = ExecutableScopeRecords::pack("lease", &mut module)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames(module.module_id.path(), Vec::new(), frames, "test".into())?;
-    let executables = CheckedUnitSpool::issue(directory, &layouts, std::slice::from_mut(&mut module))?
+    let executables = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
         .ok_or("checked fixture had no selected spool bodies")?;
     assert!(
         module.executable_roles().all(|(frame, _)| {
             frame.block.stmts.is_empty() && frame.scopes.is_empty() && frame.panic_facts.is_empty()
         })
     );
-    let declarations = encode_graph_namespace_declarations("lease", &mut module, &scopes.digests, &scopes.slots)?;
+    let declarations = CheckedDeclarationArchive::stage(directory, "lease", module, &nominal)?;
     let receipt = CheckedFixtureReceipt {
         declarations,
-        scopes: scopes.values,
-        nominal,
         executables,
     };
     std::fs::write(directory.join("lease.incn"), source)?;
@@ -254,16 +247,12 @@ fn prepare_frames(
 ) -> Result<(Plan, Vec<CallableHeader>, Arc<CheckedFrames>), Box<dyn std::error::Error>> {
     let receipt = std::fs::read(directory.join("receipt"))?;
     let receipt: CheckedFixtureReceipt = postcard::from_bytes(&receipt)?;
-    let namespace = internal_models::decode_executable_namespace_frame(&receipt.declarations)?;
-    let module = restore_graph_namespace_declarations(namespace, "lease", |digest| {
-        let scope = receipt.scopes.get(digest).ok_or("checked fixture scope is missing")?;
-        open_graph_executable_scope(scope, "lease", digest).map_err(|why| why.to_string())
-    })?;
+    let (module, nominal) = receipt.declarations.open(directory)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames(
         module.module_id.path(),
         Vec::new(),
-        decode_nominal_frames(&receipt.nominal)?,
+        nominal,
         "test".into(),
     )?;
     let mut admitted = layouts.clone();

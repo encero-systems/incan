@@ -73,7 +73,7 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
         ))))),
         Default::default(),
     )?;
-    let required = |frame, records| {
+    let required = |frame, records, positioned| {
         ordinary_product_inputs(
             &module,
             frame,
@@ -82,7 +82,7 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
             false,
             Some("products"),
             &admitted,
-            true,
+            positioned,
             Some("profile"),
             None,
             records,
@@ -90,14 +90,53 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
         .ok_or_else(|| "body has no keyed Plan input".to_owned())
     };
     let produced = RecordedLayouts::default();
-    let direct = required(&body, &produced)?;
+    let direct = required(&body, &produced, true)?;
     let mut declaration = body.clone();
     declaration.block.stmts.clear();
-    let restored = required(&declaration, &recorded)?;
+    let restored = required(&declaration, &recorded, true)?;
     assert!(matches!(restored.positions, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.key, restored.key);
     assert_eq!(direct.span, restored.span);
     assert_eq!(direct.positions, restored.positions);
-    assert_eq!(required(&declaration, &recorded)?.key, restored.key);
+    assert_eq!(required(&declaration, &recorded, true)?.key, restored.key);
+
+    for positioned in [false, true] {
+        let direct = required(&body, &produced, positioned)?;
+        let mut staged = RecordedLayouts::default();
+        staged.admit_authored_frames(&producer);
+        staged.admit_authored_products(&producer, text, &[&body.direct_call_id].into(), positioned)?;
+        let selected = staged
+            .select_authored_spool(std::iter::once(&producer))?
+            .ok_or("the authored frame has no executable spool input")?;
+        let mut bytes = Vec::new();
+        let lease = selected.write(&mut bytes)?;
+        lease.install(&mut staged, std::io::Cursor::new(bytes))?;
+        let read = ordinary_product_inputs(
+            &module,
+            &declaration,
+            text,
+            "src/main.incn",
+            false,
+            Some("products"),
+            &admitted,
+            positioned,
+            Some("profile"),
+            None,
+            &staged,
+        )?
+        .ok_or("the spooled body has no keyed Plan input")?;
+        assert_eq!(read.key, direct.key);
+        assert_eq!(read.span, direct.span);
+        assert_eq!(read.positions, direct.positions);
+        let owner = crate::classes::body_module_identity(&declaration)?;
+        let frames = staged.positioned_plan_frames(&owner)?;
+        let positioned_input = frames.get(&declaration.direct_call_id);
+        assert!(staged.plan_frame(&owner, &declaration.direct_call_id)?.is_none());
+        assert_eq!(positioned_input.is_some(), positioned);
+        if let Some(frame) = positioned_input {
+            assert_eq!(frame.positions, direct.positions.as_ref());
+            assert_eq!((frame.line, frame.column), (direct.span.line, direct.span.column));
+        }
+    }
     Ok(())
 }

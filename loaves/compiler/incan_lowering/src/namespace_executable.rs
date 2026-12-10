@@ -185,6 +185,14 @@ impl<R: Read + Seek> SpooledExecutables<R> {
             .ok_or_else(|| format!("checked spool omits its selected frame {}", frame.direct_call_id))
     }
 
+    /// Read the verified original encoding of one compiled callable for the Loaf archive.
+    pub fn encoded_callable(
+        &self,
+        frame: &Body,
+    ) -> Result<Option<Vec<u8>>, incan_semantics_core::executable_representation::ExecutableRepresentationError> {
+        self.spool.select(frame)?.map(|selected| selected.encoded()).transpose()
+    }
+
     /// Admit a non-callable role by its original source identity and a separate archive address.
     fn select_role<'a>(&'a self, frame: &'a Body, role: CheckedBodyRole) -> Result<SpooledBody<'a, R>, String> {
         if role == CheckedBodyRole::Callable {

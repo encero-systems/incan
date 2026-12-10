@@ -6,7 +6,8 @@ use incan_mir_plan_native::{
     describe_nominals, encode_checked_layout, product_nominals, unit_nominals,
 };
 use incan_semantics_core::body_ir::{
-    EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration, StaticInitializer,
+    BodyIrModule, EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration,
+    StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
@@ -79,6 +80,8 @@ pub struct RecordedLayouts {
     models: HashMap<CanonicalSymbolId, (String, String)>,
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
+    authored_positions: HashMap<String, Arc<[PlanFrameWitness]>>,
+    authored_scalars: HashMap<CompilerNodeId, Arc<crate::plan_product_inputs::AuthoredScalarInput>>,
     pub(crate) executables: HashMap<String, crate::namespace_executable::NamespaceExecutableSources>,
     pub(crate) spool_installed: bool,
     dependencies: Option<Arc<dyn PlanDependencySource>>,
@@ -113,7 +116,7 @@ enum RecordedPlanFrames {
     Produced {
         frames: Vec<PlanFrameWitness>,
         nominals: Vec<NominalFrameFacts>,
-        revision: String,
+        revision: Option<String>,
     },
     Selected {
         source: Arc<dyn PlanFrameSource>,
@@ -193,6 +196,67 @@ impl RecordedLayouts {
         self.frames.contains_key(module)
     }
 
+    /// Admit the declaration facts for a fresh authored module that has no graph companion.
+    /// When a graph reader already admitted the module, its declaration authority stays selected.
+    pub fn admit_authored_frames(&mut self, module: &BodyIrModule) {
+        let owner = module.module_id.path();
+        if !self.has_source_roster(owner) {
+            self.frames.insert(
+                owner.to_owned(),
+                Arc::new(RecordedPlanFrames::Produced {
+                    frames: Vec::new(),
+                    nominals: crate::namespace_nominal_frames(module),
+                    revision: None,
+                }),
+            );
+        }
+    }
+
+    /// Keep a spooled body's existing product lookup inputs while its authored statements are still present.
+    /// Graph witnesses keep precedence. Only bodies with a checked lowering witness need an independent input.
+    pub fn admit_authored_products(
+        &mut self,
+        module: &BodyIrModule,
+        source: &str,
+        admitted: &std::collections::BTreeSet<&CompilerNodeId>,
+        positioned: bool,
+    ) -> Result<(), String> {
+        if positioned {
+            let owner = module.module_id.path();
+            let graph_frames = self.selected_plan_frames(owner)?;
+            let needed = module
+                .bodies
+                .iter()
+                .map(|body| &body.direct_call_id)
+                .filter(|id| admitted.contains(id) && plan_frame_witness(graph_frames, id).is_none())
+                .collect();
+            let frames = crate::namespace_plan_frames(module, source, &needed);
+            if !frames.is_empty() {
+                self.authored_positions.insert(owner.to_owned(), frames.into());
+            }
+        } else {
+            let mut lines = None;
+            for body in &module.bodies {
+                if admitted.contains(&body.direct_call_id) {
+                    let starts = lines.get_or_insert_with(|| crate::checked_values::line_starts(source));
+                    if let Some(input) = crate::plan_product_inputs::AuthoredScalarInput::capture(body, starts) {
+                        self.authored_scalars
+                            .insert(body.direct_call_id.clone(), Arc::new(input));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lend the original scalar digest's preimage coordinates and exact checked-body hash.
+    pub(crate) fn authored_scalar(
+        &self,
+        id: &CompilerNodeId,
+    ) -> Option<&crate::plan_product_inputs::AuthoredScalarInput> {
+        self.authored_scalars.get(id).map(Arc::as_ref)
+    }
+
     /// Record the layout witness, its specialization and version digests, of the model declared at `canonical`.
     pub fn record_model(&mut self, canonical: CanonicalSymbolId, witness: (String, String)) {
         self.models.insert(canonical, witness);
@@ -219,7 +283,7 @@ impl RecordedLayouts {
             RecordedPlanFrames::Produced {
                 frames,
                 nominals,
-                revision,
+                revision: Some(revision),
             },
         )
     }
@@ -272,11 +336,19 @@ impl RecordedLayouts {
 
     /// Borrow the already authenticated input of one declaration in the selected source graph.
     pub(crate) fn plan_frame(&self, module: &str, id: &CompilerNodeId) -> Result<Option<&PlanFrameWitness>, String> {
-        Ok(plan_frame_witness(self.plan_frames(module)?, id))
+        Ok(plan_frame_witness(self.selected_plan_frames(module)?, id))
     }
 
-    /// Lend the positioned roster once for all of a module's product lookups.
-    pub(crate) fn plan_frames(&self, module: &str) -> Result<&[PlanFrameWitness], String> {
+    /// Lend the positioned inputs used by ordinary lookups and page replay for every body in the module.
+    pub(crate) fn positioned_plan_frames(&self, module: &str) -> Result<PositionedPlanFrames<'_>, String> {
+        Ok(PositionedPlanFrames {
+            selected: self.selected_plan_frames(module)?,
+            authored: self.authored_positions.get(module).map(Arc::as_ref).unwrap_or_default(),
+        })
+    }
+
+    /// Lend the graph's positioned roster. Its rows establish authority for named generic templates.
+    fn selected_plan_frames(&self, module: &str) -> Result<&[PlanFrameWitness], String> {
         match self.frames.get(module) {
             Some(frames) => frames.frames(),
             None => Ok(&[]),
@@ -289,7 +361,7 @@ impl RecordedLayouts {
         module: &str,
     ) -> Option<(&str, Option<&BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>)> {
         match self.frames.get(module)?.as_ref() {
-            RecordedPlanFrames::Produced { revision, .. } => Some((revision, None)),
+            RecordedPlanFrames::Produced { revision, .. } => Some((revision.as_deref()?, None)),
             RecordedPlanFrames::Selected {
                 source, rebound_calls, ..
             } => Some((
@@ -366,6 +438,20 @@ impl RecordedLayouts {
             return None;
         }
         self.enums.get(&declaration.canonical).cloned()
+    }
+}
+
+/// Borrow one module's positioned inputs without copying or joining its sorted witness rows.
+#[derive(Default)]
+pub(crate) struct PositionedPlanFrames<'a> {
+    selected: &'a [PlanFrameWitness],
+    authored: &'a [PlanFrameWitness],
+}
+
+impl<'a> PositionedPlanFrames<'a> {
+    /// Prefer the graph's admitted frame, then use the exact authored inputs captured before spooling.
+    pub(crate) fn get(&self, id: &CompilerNodeId) -> Option<&'a PlanFrameWitness> {
+        plan_frame_witness(self.selected, id).or_else(|| plan_frame_witness(self.authored, id))
     }
 }
 

@@ -44,8 +44,8 @@ pub use namespace_codec::{executable_owner_scopes, executable_scope_directory};
 pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
 pub use surface_build::{
-    ExecutableDeclarationFacts, LinkedLayoutProducer, PreparedSurface, PublicationRefusal, SurfaceFragments,
-    build_surface, prepare_surface, prepare_surface_fragments,
+    CompiledSurfaceBodies, ExecutableDeclarationFacts, LinkedLayoutProducer, PreparedSurface, PublicationRefusal,
+    SurfaceFragments, build_surface, prepare_surface, prepare_surface_fragments,
 };
 pub use surface_reading::read_surface_index;
 

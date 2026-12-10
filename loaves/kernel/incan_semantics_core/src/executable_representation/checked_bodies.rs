@@ -283,6 +283,16 @@ impl<R: Read + Seek> SpooledBody<'_, R> {
 
     /// Read and decode just this frame. Its canonical identity and direct-call owner must both match.
     pub fn read(self) -> Result<Body, ExecutableRepresentationError> {
+        let bytes = self.encoded()?;
+        let body: Body = crumb_projection::read(Kind::CheckedBody, &bytes)?;
+        if body.canonical.as_ref() != Some(self.identity) || body.direct_call_id != self.entry.owner {
+            return Err(malformed("checked body spool frame differs from its selected owner"));
+        }
+        Ok(body)
+    }
+
+    /// Lend the same checked frame encoding to a publisher that needs the original bytes of this leased owner.
+    pub fn encoded(&self) -> Result<Vec<u8>, ExecutableRepresentationError> {
         let bytes = {
             let mut file = self.backing.lock().map_err(|why| malformed(why.to_string()))?;
             file.seek(SeekFrom::Start(self.entry.range.offset))
@@ -292,11 +302,7 @@ impl<R: Read + Seek> SpooledBody<'_, R> {
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.entry.range.digest {
             return Err(malformed("checked body spool frame differs from its selected range"));
         }
-        let body: Body = crumb_projection::read(Kind::CheckedBody, &bytes)?;
-        if body.canonical.as_ref() != Some(self.identity) || body.direct_call_id != self.entry.owner {
-            return Err(malformed("checked body spool frame differs from its selected owner"));
-        }
-        Ok(body)
+        Ok(bytes)
     }
 }
 
@@ -406,7 +412,10 @@ impl<'a> CheckedBodies<'a> {
 
     /// Finish the callable inventory, adding the checked frames without an instantiation projection.
     /// The catalog is a footer so a reader can open an authenticated range without loading the inventory.
-    pub(super) fn finish(mut self) -> Result<Vec<u8>, ExecutableRepresentationError> {
+    pub(super) fn finish(
+        mut self,
+        archived: impl Fn(&Body) -> Result<Option<Vec<u8>>, ExecutableRepresentationError>,
+    ) -> Result<Vec<u8>, ExecutableRepresentationError> {
         let bodies = std::mem::take(&mut self.bodies);
         if bodies.is_empty() && self.projected.is_empty() {
             return Ok(Vec::new());
@@ -415,7 +424,13 @@ impl<'a> CheckedBodies<'a> {
         for (identity, body) in bodies {
             let (range, projected) = match self.projected.remove(identity) {
                 Some(range) => (range, true),
-                None => (self.archive.append_body(body)?, false),
+                None => {
+                    let range = match archived(body)? {
+                        Some(bytes) => self.archive.append(&bytes)?,
+                        None => self.archive.append_body(body)?,
+                    };
+                    (range, false)
+                }
             };
             catalog.insert(identity, (range, projected));
         }

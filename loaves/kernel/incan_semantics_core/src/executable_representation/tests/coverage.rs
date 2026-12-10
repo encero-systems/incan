@@ -908,7 +908,7 @@ fn portable_body_coordinates_round_trip_in_its_selected_range() -> Result<(), Bo
         &public,
         None,
         &sources,
-        Some(&modules),
+        Some(super::super::CompiledSurfaceBodies::from_modules(&modules)),
     )?;
     let reader = SurfaceReader::open(&prepared.bytes)?;
     let ExecutableDeclaration::CheckedCallable(_, range) = reader.fragment(&public_id)? else {

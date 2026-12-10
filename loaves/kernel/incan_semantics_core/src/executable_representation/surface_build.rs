@@ -83,6 +83,24 @@ pub struct SurfaceFragments {
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
 }
 
+/// Checked source declarations for the compiled archive, with an optional reader for already encoded bodies.
+pub struct CompiledSurfaceBodies<'a> {
+    /// The authored callable inventory, in its checked declaration scope.
+    pub modules: &'a [BodyIrModule],
+    /// Read the original checked encoding when a declaration has already released its body to an archive.
+    pub archived: &'a dyn Fn(&Body) -> Result<Option<Vec<u8>>, ExecutableRepresentationError>,
+}
+
+impl<'a> CompiledSurfaceBodies<'a> {
+    /// Publish from checked bodies that are still held by the authored modules.
+    pub fn from_modules(modules: &'a [BodyIrModule]) -> Self {
+        Self {
+            modules,
+            archived: &|_| Ok(None),
+        }
+    }
+}
+
 impl SurfaceFragments {
     /// Encode checked fragments once, attaching identities of layouts the native plan actually publishes.
     pub fn encode(
@@ -92,17 +110,17 @@ impl SurfaceFragments {
         public: &BTreeSet<CanonicalSymbolId>,
         linked_layout: Option<LinkedLayoutProducer<'_>>,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
-        compiled_modules: Option<&[BodyIrModule]>,
+        compiled: Option<CompiledSurfaceBodies<'_>>,
     ) -> Result<PreparedSurface, ExecutableRepresentationError> {
-        let mut bodies = compiled_modules
-            .map(|modules| CheckedBodies::collect(modules, library))
+        let mut bodies = compiled
+            .map(|compiled| CheckedBodies::collect(compiled.modules, library).map(|bodies| (bodies, compiled.archived)))
             .transpose()?;
         let declaration_facts = if bodies.is_some() {
             declaration_facts(&mut self.admitted)?
         } else {
             BTreeMap::new()
         };
-        if let Some(bodies) = &mut bodies {
+        if let Some((bodies, _)) = &mut bodies {
             address_implementations(bodies, &mut self.admitted, &mut self.receivers, sources)?;
         }
         let (bytes, uncovered) = encode_surface(
@@ -136,7 +154,10 @@ impl SurfaceFragments {
             )?
             .0
         };
-        let checked_bodies = bodies.map(CheckedBodies::finish).transpose()?.unwrap_or_default();
+        let checked_bodies = bodies
+            .map(|(bodies, archived)| bodies.finish(archived))
+            .transpose()?
+            .unwrap_or_default();
         Ok(PreparedSurface {
             bytes,
             receiver_bytes,
@@ -198,7 +219,7 @@ pub fn prepare_surface(
         public,
         linked_layout,
         &BTreeMap::new(),
-        native_storage.then_some(modules),
+        native_storage.then(|| CompiledSurfaceBodies::from_modules(modules)),
     )
 }
 

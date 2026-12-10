@@ -8,6 +8,7 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault};
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
+use incan_semantics_core::wire_digest::WireDigest;
 use incan_semantics_core::{
     CompilerNodeId, IncanCallableParam, SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity,
 };
@@ -45,6 +46,28 @@ impl<'a> ProductInputs<'a> {
         let mut key = record_scalar_inputs(meaning, name, &span, overflow_checks, witness, positions.len());
         key.push(generation.to_owned());
         Self { key, span, positions }
+    }
+}
+
+/// A pre-report scalar product uses the exact serialized body and its declaration's physical location.
+#[derive(Debug)]
+pub(crate) struct AuthoredScalarInput {
+    exact: String,
+    line: i64,
+    column: i64,
+}
+
+impl AuthoredScalarInput {
+    /// Hash the same bytes as the live scalar lookup before staging removes the checked executable fields.
+    pub(crate) fn capture(body: &Body, lines: &[i64]) -> Option<Self> {
+        let writer = WireDigest::new(std::io::sink());
+        let (_, digest) = postcard::to_io(body, writer).ok()?.finish();
+        let span = indexed_location(lines, &body.span, "");
+        Some(Self {
+            exact: format!("sha256:{}", hex::encode(digest)),
+            line: span.line,
+            column: span.column,
+        })
     }
 }
 
@@ -161,7 +184,11 @@ pub fn ordinary_product_inputs<'a>(
         let Some(profile) = generation else {
             return Ok(None);
         };
-        if let Some(frame) = recorded_frame(recorded, body)? {
+        if body.canonical.is_some()
+            && let Some(frame) = recorded
+                .positioned_plan_frames(&body_module_identity(body)?)?
+                .get(&body.direct_call_id)
+        {
             let meaning = recorded_meaning(frame, body)?;
             return Ok(Some(ProductInputs::recorded(
                 &meaning,
@@ -192,7 +219,14 @@ pub fn ordinary_product_inputs<'a>(
         )));
     }
     if recorded.is_deferred(body)? {
-        return Ok(None);
+        return Ok(recorded.authored_scalar(&body.direct_call_id).map(|input| {
+            let span = source_span(file, input.line, input.column);
+            ProductInputs {
+                key: scalar_inputs(&input.exact, &name, &span, overflow_checks, witness),
+                span,
+                positions: Cow::Borrowed(&[]),
+            }
+        }));
     }
     // The cold scalar witness includes all checked fields and physical positions; only its digest enters the graph.
     let Ok(encoded) = postcard::to_allocvec(body) else {
