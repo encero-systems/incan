@@ -46,6 +46,9 @@ const FRESH_FIXTURE: &str = "INCAN_CHECKED_MIR_TEST_FIXTURE";
 #[path = "active_plan_checked_runtime_layout_tests.rs"]
 mod runtime_layout_tests;
 
+#[path = "active_plan_checked_session_tests.rs"]
+mod session_tests;
+
 /// Test transport of existing declaration records and the checked archive's independently issued receipt.
 #[derive(Serialize, Deserialize)]
 struct CheckedFixtureReceipt {
