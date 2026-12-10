@@ -324,13 +324,23 @@ impl Body {
     /// ordinary. Consumers must check this relationship after canonical call resolution: a missing persisted caller
     /// profile cannot be detected from its ordinary parameter ABI alone.
     pub fn input_call_profile_gap(&self, callee: &Body) -> Option<&'static str> {
+        self.input_call_profile_gap_using(callee, None)
+    }
+
+    /// Validate an explicit call when the callee's closed declaration lends its independently known generator shape.
+    pub fn input_call_profile_gap_for_frame(&self, callee: &Body, generator: bool) -> Option<&'static str> {
+        self.input_call_profile_gap_using(callee, Some(generator))
+    }
+
+    /// Validate both sides of the call, using the callee's executable shape only when its profile requires it.
+    fn input_call_profile_gap_using(&self, callee: &Body, generator: Option<bool>) -> Option<&'static str> {
         if callee.returned_view.is_some()
             || callee
                 .params
                 .iter()
                 .any(|parameter| !parameter.input_access.is_inferred())
         {
-            if let Some(gap) = callee.input_profile_gap() {
+            if let Some(gap) = callee.input_profile_gap_using(generator) {
                 return Some(gap);
             }
         } else if self.explicit_input_bindings.is_empty() {
@@ -478,6 +488,11 @@ impl Body {
     /// source defaults, with a method's receiver keeping its ordinary borrowed slot; deferred and native boundaries
     /// remain staged.
     pub fn input_profile_gap(&self) -> Option<&'static str> {
+        self.input_profile_gap_using(None)
+    }
+
+    /// Validate the profile against either an admitted declaration shape or this body's live definition.
+    fn input_profile_gap_using(&self, generator: Option<bool>) -> Option<&'static str> {
         let explicit = self
             .params
             .iter()
@@ -545,7 +560,7 @@ impl Body {
             profile.owner.kind,
             crate::SemanticSourceTargetKind::Function | crate::SemanticSourceTargetKind::Method
         ) || self.is_async
-            || self.is_generator()
+            || generator.unwrap_or_else(|| self.is_generator())
             || !self.native_attributes.is_empty()
         {
             return Some("explicit input profile does not admit this callable boundary");

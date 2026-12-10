@@ -23,7 +23,7 @@ use crate::explicit_arguments::explicit_place_argument;
 use crate::frame::{Builder, read_place, terminate_call, value_type};
 use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::list_methods::call_destination;
-use crate::method_calls::{instantiated_method_body, method_ordinary_operands, owner_method_index};
+use crate::method_calls::{instantiated_method_declaration, method_ordinary_operands, owner_method_index};
 use crate::models::field_path;
 use crate::nominal_instances::instance_arguments;
 use crate::plan_indices::{plan_index, table_position};
@@ -208,7 +208,7 @@ fn static_sdk_parameter_types(
         let declared = substitute(&delegation.parameters[position], names, closed)?;
         let mut parameter = frame_carrier(builder, &declared)?;
         if let Some(frame) = delegation.declaration_frame() {
-            parameter = call_parameter_type(builder, frame, &frame.params[position])?;
+            parameter = call_parameter_type(builder, frame.into(), &frame.params[position])?;
         }
         parameters.push(parameter.clone());
         ordinary_types.push(parameter);
@@ -331,7 +331,11 @@ pub fn lower_static_method_body(
     }
     let selected = computed_static_type(builder, &read.place, global)?;
     let index = owner_method_index(module, target, &selected, builder)?;
-    let body = instantiated_method_body(module, builder, target, index, arguments, span)?;
+    let body = instantiated_method_declaration(module, builder, target, index, arguments, span)?;
+    let frame = crate::call_arguments::CallFrame {
+        signature: body.as_ref(),
+        template: &module.bodies[index],
+    };
     let receiver = frame_type(
         builder.constructors(),
         builder.nominals(),
@@ -358,7 +362,7 @@ pub fn lower_static_method_body(
     if !static_method_result_type(&result) {
         return Err("unsupported Body IR global method borrowed or unproven result".into());
     }
-    let operands = method_ordinary_operands(module, builder, target, arguments, &body, span)?;
+    let operands = method_ordinary_operands(module, builder, target, arguments, frame, span)?;
     let mut symbol = function_name(module, &body);
     if projected_mutation {
         let (callee, arguments) = prepare_projected_method(
@@ -381,7 +385,7 @@ pub fn lower_static_method_body(
                 Ok(())
             },
         )?;
-        return emit_selected_body_call(module, builder, &body, callee, arguments, destination, span);
+        return emit_selected_body_call(module, builder, frame, callee, arguments, destination, span);
     }
     let owner_module = static_owner(&builder.program.statics[slot]);
     initialize_module_statics(builder, &owner_module, span);
@@ -407,7 +411,7 @@ pub fn lower_static_method_body(
         symbol = wrapper;
     }
     let callee = guarded_static_call(builder, slot, symbol, read.fact == OwnershipFact::MutBorrow)?;
-    emit_selected_body_call(module, builder, &body, callee, operands, destination, span)
+    emit_selected_body_call(module, builder, frame, callee, operands, destination, span)
 }
 
 /// Lend a structural field under the root's shared guard for a read-only method.

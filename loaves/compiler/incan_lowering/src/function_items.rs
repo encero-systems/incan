@@ -224,7 +224,7 @@ fn loaf_item_signature(
                 if parameter.input_access != frame.params[index].input_access {
                     return Err("invalid Body IR Loaf function-item input access contract".into());
                 }
-                input = call_parameter_type(builder, frame, &frame.params[index])?;
+                input = call_parameter_type(builder, frame.into(), &frame.params[index])?;
             }
             None => {
                 if parameter.input_access != IncanInputAccess::Inferred {

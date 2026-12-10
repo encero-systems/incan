@@ -179,7 +179,7 @@ fn library_ordinary_parameter_types(
         let parameter = substitute(&delegation.parameters[index], names, closed)?;
         require_native_union_signature(&parameter, &builder.intrinsics, native_delegation(delegation))?;
         match delegation.declaration_frame() {
-            Some(frame) => ordinary_types.push(call_parameter_type(builder, frame, &frame.params[index])?),
+            Some(frame) => ordinary_types.push(call_parameter_type(builder, frame.into(), &frame.params[index])?),
             None => ordinary_types.push(native_source_type(
                 builder.constructors(),
                 builder.nominals(),

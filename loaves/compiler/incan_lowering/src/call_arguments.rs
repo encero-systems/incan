@@ -41,6 +41,30 @@ use crate::static_storage::computed_static_root;
 use crate::text_plan::owned_literal;
 use crate::validation_errors::validation_error_reference;
 
+/// Lend a callable's closed signature and the original declaration that owns its deferred-execution shape.
+#[derive(Clone, Copy)]
+pub(crate) struct CallFrame<'a> {
+    pub(crate) signature: &'a Body,
+    pub(crate) template: &'a Body,
+}
+
+impl<'a> From<&'a Body> for CallFrame<'a> {
+    /// Use the same body as the signature and its declaration when no generic substitution is needed.
+    fn from(body: &'a Body) -> Self {
+        Self {
+            signature: body,
+            template: body,
+        }
+    }
+}
+
+impl CallFrame<'_> {
+    /// Use the checked generator fact for the template without requiring its blocks at a call site.
+    pub(crate) fn is_generator(self, recorded: &crate::RecordedLayouts) -> Result<bool, String> {
+        recorded.is_generator(self.template)
+    }
+}
+
 /// A deferred producer owns its value parameters; ordinary frames retain the shared collection ABI.
 ///
 /// Call materialization, frame locals and constructor signatures use this same storage decision so an escaping
@@ -152,7 +176,12 @@ pub fn owned_collection(ty: &PlanType) -> bool {
 /// `mut` text, models and enums take an exclusive reference to the caller's value; a `mut` scalar is the callee's own
 /// copy. Rest parameters consume their checked owned packs. A `mut` tuple borrows its complete layout; an iterator
 /// without retained exclusive storage stays refused.
-pub fn call_parameter_type(builder: &Builder, body: &Body, parameter: &CallableParam) -> Result<PlanType, String> {
+pub(crate) fn call_parameter_type(
+    builder: &Builder,
+    frame: CallFrame<'_>,
+    parameter: &CallableParam,
+) -> Result<PlanType, String> {
+    let body = frame.signature;
     let declared = native_source_type(
         builder.constructors(),
         builder.nominals(),
@@ -166,7 +195,7 @@ pub fn call_parameter_type(builder: &Builder, body: &Body, parameter: &CallableP
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
     }
-    stored_parameter_type_for_frame(body, parameter, ty, builder.program.recorded.is_generator(body)?)
+    stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&builder.program.recorded)?)
 }
 
 /// Report whether a resolved call leaves at least one declared slot to its default.

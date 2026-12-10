@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use crate::assignments::assignment_place;
 use crate::async_::construct_future;
 use crate::builtin_methods::lower_builtin_method;
-use crate::call_arguments::{SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
+use crate::call_arguments::{CallFrame, SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::{checked_type_arguments, emit_selected_body_call};
 use crate::checked_values::scalar_place;
 use crate::classes::{frame_type, function_name, receiver_mode};
@@ -47,7 +47,7 @@ use crate::sequence_builtins::argument_type;
 use crate::static_methods::{StaticCall, lower_static_method_body, lower_static_sdk_method};
 use crate::static_storage::computed_static_type;
 use crate::traits::{instantiated_for_adoption, is_lazy_method_body};
-use crate::type_parameters::{instantiate, request_instance};
+use crate::type_parameters::{instantiate_declaration, request_instance};
 use crate::value_enum_methods::{lower_enum_message, lower_value_enum_getter_from, lower_value_enum_method};
 use crate::value_enums::{enum_message_layout, value_getter_owner, value_method_owner};
 
@@ -701,10 +701,14 @@ fn call_method_body(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let typed = instantiated_method_body(module, builder, target, index, arguments, span)?;
-    let body = &typed;
+    let typed = instantiated_method_declaration(module, builder, target, index, arguments, span)?;
+    let body = typed.as_ref();
+    let frame = CallFrame {
+        signature: body,
+        template: &module.bodies[index],
+    };
     retain_method_factory_result(module, builder, target, body, destination, span)?;
-    let ordinary = method_ordinary_operands(module, builder, target, arguments, body, span)?;
+    let ordinary = method_ordinary_operands(module, builder, target, arguments, frame, span)?;
     let mut operands = vec![read_place(reference, true, span)];
     operands.extend(ordinary);
     if body.is_async {
@@ -712,10 +716,10 @@ fn call_method_body(
             return Err("unsupported Body IR async method call without carrier".into());
         };
         let output = scalar_place(builder, place, span)?;
-        return construct_future(module, builder, body, operands, output, span);
+        return construct_future(module, builder, frame, operands, output, span);
     }
     let callee = CalleeKind::Planned(function_name(module, body));
-    emit_selected_body_call(module, builder, body, callee, operands, destination, span)
+    emit_selected_body_call(module, builder, frame, callee, operands, destination, span)
 }
 
 /// Keep a selected SDK default's concrete adapter result through its abstract Iterator interface.
@@ -782,14 +786,15 @@ fn retain_method_factory_result(
 }
 
 /// Bind the ordinary slots once, excluding the method's separately prepared receiver.
-pub fn method_ordinary_operands(
+pub(crate) fn method_ordinary_operands(
     module: &BodyIrModule,
     builder: &mut Builder,
     target: &MethodTarget,
     arguments: &[ArgumentElement],
-    body: &Body,
+    frame: CallFrame<'_>,
     span: &SourceSpan,
 ) -> Result<Vec<Operand>, String> {
+    let body = frame.signature;
     // A selected body with only its receiver proves there are no ordinary slots to bind. Keep every resolved binding
     // on the normal validation path, so malformed slot/default records still refuse.
     if body.params.len() == 1 && arguments.len() == 1 && matches!(target.binding, ArgumentBinding::UnresolvedPositional)
@@ -798,7 +803,7 @@ pub fn method_ordinary_operands(
     }
     let mut types = Vec::with_capacity(body.params.len().saturating_sub(1));
     for parameter in body.params.iter().skip(1) {
-        let declared = call_parameter_type(builder, body, parameter)?;
+        let declared = call_parameter_type(builder, frame, parameter)?;
         types.push(declared);
     }
     if let Some(values) = method_partial_arguments(module, builder, target, arguments, body, &types, span)? {
@@ -877,24 +882,26 @@ pub fn receiver_method_identity(
 }
 
 /// Close only the selected method's retained parameters and queue its exact executable instance.
-pub fn instantiated_method_body(
-    module: &BodyIrModule,
+pub fn instantiated_method_declaration<'a>(
+    module: &'a BodyIrModule,
     builder: &mut Builder,
     target: &MethodTarget,
     index: usize,
     arguments: &[ArgumentElement],
     span: &SourceSpan,
-) -> Result<Body, String> {
+) -> Result<Cow<'a, Body>, String> {
     let body = &module.bodies[index];
     if !body.type_parameters.is_empty() {
         let closed = sdk_forwarded_type_arguments(module, builder, target, body, arguments, span)?;
-        let mut typed = instantiate(body, &closed, &[])?;
+        let typed = instantiate_declaration(body, &closed, &[])?;
         let owned = owned_callable_slots(builder, body, &typed, arguments, &target.binding, 1)?;
-        request_instance(&mut builder.instances, body, closed.clone(), owned.clone(), false);
-        if !owned.is_empty() {
-            typed = instantiate(body, &closed, &owned)?;
-        }
-        return Ok(typed);
+        let typed = if owned.is_empty() {
+            typed
+        } else {
+            instantiate_declaration(body, &closed, &owned)?
+        };
+        request_instance(&mut builder.instances, body, closed, owned, false);
+        return Ok(Cow::Owned(typed));
     }
     if !target.type_args.is_empty() {
         return Err("unsupported Body IR type arguments on a method without type parameters".into());
@@ -902,7 +909,7 @@ pub fn instantiated_method_body(
     if is_lazy_method_body(module, body) {
         request_instance(&mut builder.instances, body, Vec::new(), Vec::new(), false);
     }
-    Ok(body.clone())
+    Ok(Cow::Borrowed(body))
 }
 
 /// Recover a scalar generic forwarding argument omitted by frozen SDK Self-call facts (#1698).
@@ -1198,7 +1205,7 @@ pub(crate) fn method_partial_arguments(
                 Cow::Borrowed(template)
             } else {
                 let arguments = checked_type_arguments(builder, &target.type_args)?;
-                Cow::Owned(instantiate(template, &arguments, &[])?)
+                Cow::Owned(instantiate_declaration(template, &arguments, &[])?)
             };
             // A preset belongs to the declaring class, and its expression cannot read the receiver.
             for (declared, actual) in frame.params.iter().zip(&body.params).skip(1) {

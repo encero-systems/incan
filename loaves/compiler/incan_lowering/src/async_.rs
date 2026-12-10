@@ -9,7 +9,7 @@ use incan_semantics_core::{
     IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
 };
 
-use crate::call_arguments::stored_parameter_type_for_frame;
+use crate::call_arguments::{CallFrame, stored_parameter_type_for_frame};
 use crate::classes::{frame_type, function_name, is_program_entry};
 use crate::entry_frames::AsyncRunner;
 use crate::explicit_arguments::direct_view_access;
@@ -229,14 +229,15 @@ impl BoxedFutureDeclaration {
 }
 
 /// Capture evaluated arguments by value and return a native coroutine with its physical output ABI.
-pub fn construct_future(
+pub(crate) fn construct_future(
     module: &BodyIrModule,
     builder: &mut Builder,
-    body: &Body,
+    frame: CallFrame<'_>,
     arguments: Vec<Operand>,
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let body = frame.signature;
     if is_program_entry(module, body) {
         return Err("unsupported Body IR calling async main".into());
     }
@@ -245,7 +246,7 @@ pub fn construct_future(
         module,
         body,
         &builder.intrinsics,
-        builder.program.recorded.is_generator(body)?,
+        frame.is_generator(&builder.program.recorded)?,
     )?;
     let mut output = native_source_type(
         builder.constructors(),

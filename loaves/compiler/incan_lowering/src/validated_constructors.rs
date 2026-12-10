@@ -57,7 +57,7 @@ pub fn lower_validated_constructor(
             builder.emit(plan_assign(receiver.clone(), RvalueKind::Borrow(value), span));
             let callee = CalleeKind::Planned(function_name(module, &body));
             let operands = vec![read_place(receiver, true, span)];
-            emit_selected_body_call(module, builder, &body, callee, operands, destination, span)?;
+            emit_selected_body_call(module, builder, (&body).into(), callee, operands, destination, span)?;
         }
         None => lower_compiled_validator(module, builder, owner, &contract.validator, value, destination, span)?,
     }
