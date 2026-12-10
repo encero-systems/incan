@@ -13,7 +13,7 @@ use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 
 use crate::assignments::lower_local_assignment;
 use crate::carrier_operands::element_operand;
-use crate::checked_values::{scalar_operand, target_read};
+use crate::checked_values::{line_starts, scalar_operand, target_read};
 use crate::closure_lifting::synthesize;
 use crate::closures::callable_copy_type;
 use crate::collections::{
@@ -188,7 +188,7 @@ fn computed_static_cell(
         program,
         lowered.body,
         unions,
-        source,
+        line_starts(source).into(),
         file,
         intrinsics,
         &[],

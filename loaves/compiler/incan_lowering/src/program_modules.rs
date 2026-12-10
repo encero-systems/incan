@@ -11,7 +11,7 @@ use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
 
-use crate::checked_values::line_starts;
+use crate::checked_values::SourcePositions;
 use crate::frame_instances::{ExternalIndex, FunctionNames, merge_indexed, named_functions};
 use crate::instance_products::restore_requests;
 use crate::lowering::Inventories;
@@ -527,10 +527,10 @@ impl OrdinaryModule<'_> {
                 Err(reason) => reason,
             },
         };
-        let lines = self.placement_lines(&page);
         let frame = FrameSource {
             source: self.source,
             file: self.file,
+            locations: SourcePositions::new(self.source),
             witnesses: if page.events.is_empty() {
                 &[]
             } else {
@@ -543,9 +543,14 @@ impl OrdinaryModule<'_> {
         } else {
             None
         };
+        let lines = if !page.events.is_empty() && page.inspect_placement {
+            frame.locations.lines()
+        } else {
+            &[]
+        };
         let mut admission = ModuleAdmission {
             page: &page,
-            placement_lines: &lines,
+            placement_lines: lines,
             restored: Vec::new(),
             products: Vec::new(),
             seeding: positioned && retained.is_none(),
@@ -685,14 +690,5 @@ impl OrdinaryModule<'_> {
         Ok(Err(
             "complete module no longer fits the current functions or generic requests",
         ))
-    }
-
-    /// Only repositioned products need to translate source coordinates through a line index.
-    fn placement_lines(&self, page: &ModulePage) -> Vec<i64> {
-        if !page.events.is_empty() && page.inspect_placement {
-            line_starts(self.source)
-        } else {
-            Vec::new()
-        }
     }
 }

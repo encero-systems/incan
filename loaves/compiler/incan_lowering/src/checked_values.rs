@@ -1,5 +1,8 @@
 //! Checked source locations, places and operands read into the native frame.
 
+use std::cell::OnceCell;
+use std::sync::Arc;
+
 use incan_lang::numeric_strings::parse_float_string;
 use incan_mir_plan_native::{
     Constant, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
@@ -51,6 +54,37 @@ pub fn location(span: &HirSourceSpan, source: &str, file: &str) -> SourceSpan {
         number += 1;
     }
     source_span(file, number, 1)
+}
+
+/// Lazily share one position index among frames of an exact captured source.
+pub(crate) struct SourcePositions<'a> {
+    source: &'a str,
+    starts: OnceCell<Arc<[i64]>>,
+}
+
+impl<'a> SourcePositions<'a> {
+    /// Hold the source until a frame or positioned product actually needs its offsets.
+    pub(crate) fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            starts: OnceCell::new(),
+        }
+    }
+
+    /// Borrow the offset table for native diagnostics and checked Plan placement.
+    pub(crate) fn lines(&self) -> &[i64] {
+        self.index()
+    }
+
+    /// Share the same table with a frame that can outlive this source loan.
+    pub(crate) fn shared(&self) -> Arc<[i64]> {
+        Arc::clone(self.index())
+    }
+
+    /// Initialize once while the original captured text remains available.
+    fn index(&self) -> &Arc<[i64]> {
+        self.starts.get_or_init(|| line_starts(self.source).into())
+    }
 }
 
 /// Each line's starting byte offset, then the offset just past the last line, as `location` counts them.

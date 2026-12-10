@@ -15,6 +15,7 @@ use incan_semantics_core::{CompilerNodeId, IncanType};
 
 use super::{GeneratedRoot, LibraryDeclarationInputs, LibraryDeclarations, PreparedLowering, prepared_lowering};
 use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
+use crate::checked_values::SourcePositions;
 use crate::computed_statics::{ModuleInitializer, module_initialization_externals, module_static_key, static_owner};
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::DecoratorFrame;
@@ -337,6 +338,7 @@ impl PreparedOrdinaryFrames {
         roots: Vec<GeneratedRoot>,
     ) -> Result<(Vec<StaticCell>, Vec<usize>, Vec<PlanExport>), String> {
         let sources = &inputs.sources;
+        let locations: Vec<_> = sources.iter().map(|text| SourcePositions::new(text)).collect();
         let tests = &inputs.tests;
         let emitted = no_emitted_frames();
         let mut pending = Vec::new();
@@ -364,7 +366,7 @@ impl PreparedOrdinaryFrames {
                 if kind == "library" {
                     selected_bodies.push(position);
                 }
-                let mut declaration = selected.declare(&sources[source], &self.intrinsics);
+                let mut declaration = selected.declare(locations[source].shared(), &self.intrinsics);
                 let prologue = if let Ok(frame) = &mut declaration {
                     selected.declare_inputs(&self.intrinsics, body.role(), frame)?;
                     frame.prologue_externals(&self.context, selected.file)
@@ -458,7 +460,7 @@ impl PreparedOrdinaryFrames {
                 }
             }
         }
-        let statics = self.declare_statics(owners, sources, externals, &mut names, &mut pending)?;
+        let statics = self.declare_statics(owners, &locations, externals, &mut names, &mut pending)?;
         let mut exports = Vec::new();
         if kind == "library" {
             declare_static_accessors(
@@ -485,7 +487,7 @@ impl PreparedOrdinaryFrames {
     fn declare_statics(
         &self,
         owners: &[String],
-        sources: &[String],
+        locations: &[SourcePositions<'_>],
         externals: &mut Vec<ExternalFunction>,
         names: &mut BTreeSet<Arc<str>>,
         pending: &mut Vec<PendingFrame>,
@@ -528,7 +530,7 @@ impl PreparedOrdinaryFrames {
                 "unsupported Body IR computed static without source provenance",
             )?;
             for &position in originals.get(&storage.canonical).into_iter().flatten() {
-                self.declare_module_original(position, source, &sources[source], externals)?
+                self.declare_module_original(position, source, locations[source].shared(), externals)?
                     .admit(names, pending)?;
             }
             let address = FrameAddress::StaticInitializer(slot);
@@ -538,7 +540,7 @@ impl PreparedOrdinaryFrames {
                 selected.program,
                 selected.body,
                 selected.unions,
-                &sources[source],
+                locations[source].shared(),
                 selected.file,
                 &self.intrinsics,
                 &[],
@@ -586,12 +588,12 @@ impl PreparedOrdinaryFrames {
         &self,
         position: usize,
         source: usize,
-        text: &str,
+        starts: Arc<[i64]>,
         externals: &mut Vec<ExternalFunction>,
     ) -> Result<PendingFrame, String> {
         let address = FrameAddress::ModuleOriginal(position);
         let selected = self.frame(address, source)?;
-        let mut declaration = selected.declare(text, &self.intrinsics);
+        let mut declaration = selected.declare(starts, &self.intrinsics);
         let base = match &mut declaration {
             Ok(frame) => {
                 selected.declare_inputs(&self.intrinsics, address.role(), frame)?;

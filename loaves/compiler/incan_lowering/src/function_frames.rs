@@ -148,7 +148,7 @@ pub fn lower_function(
         program,
         body,
         unions,
-        source,
+        line_starts(source).into(),
         file,
         intrinsics,
         type_arguments,
@@ -192,28 +192,38 @@ pub(crate) struct OpenFrame<'a> {
 }
 
 impl<'a> FrameSelection<'a> {
-    /// Prepare the declaration from the checked roster and leave the body lease untouched.
+    /// Prepare a single source frame and leave the body lease untouched.
     pub(crate) fn prepare(self, source: &str, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
-        let declaration = self.declare(source, intrinsics);
+        self.prepare_at(line_starts(source).into(), intrinsics)
+    }
+
+    /// Prepare a checked frame using the position index shared by its source owner.
+    pub(crate) fn prepare_at(self, starts: Arc<[i64]>, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
+        let declaration = self.declare(starts, intrinsics);
         self.with_declaration(intrinsics, declaration)
     }
 
     /// Determine the declaration inputs independently of the executable reader.
     pub(crate) fn declare(
         &self,
-        source: &str,
+        starts: Arc<[i64]>,
         intrinsics: &[EnumDeclaration],
     ) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
-        prepare_selected_frame_declaration(
+        let generator = self
+            .program
+            .recorded
+            .is_generator_for_role(self.body, self.role.checked_role())?;
+        prepare_frame_declaration(
             self.module,
             self.program,
             self.body,
             self.unions,
-            source,
+            starts,
             self.file,
             intrinsics,
             self.type_arguments,
             self.role,
+            generator,
         )
     }
 
@@ -348,35 +358,6 @@ impl OpenFrame<'_> {
     }
 }
 
-/// Prepare the ABI for a selected ordinary or closed frame without opening the checked statements.
-/// The selected planning record authenticates generator ownership for a namespace restored as declarations.
-#[allow(clippy::too_many_arguments)]
-fn prepare_selected_frame_declaration(
-    module: &BodyIrModule,
-    program: &ProgramContext,
-    body: &Body,
-    unions: &[IncanType],
-    source: &str,
-    file: &str,
-    intrinsics: &[EnumDeclaration],
-    type_arguments: &[IncanType],
-    role: DecoratorFrame,
-) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
-    let generator = program.recorded.is_generator_for_role(body, role.checked_role())?;
-    prepare_frame_declaration(
-        module,
-        program,
-        body,
-        unions,
-        source,
-        file,
-        intrinsics,
-        type_arguments,
-        role,
-        generator,
-    )
-}
-
 impl FrameDeclaration {
     /// Lend the native owner symbol, using a generator's declared producer when it has one.
     pub(crate) fn native_owner(&self) -> &str {
@@ -491,7 +472,7 @@ pub(crate) fn prepare_frame_declaration(
     program: &ProgramContext,
     body: &Body,
     unions: &[IncanType],
-    source: &str,
+    starts: Arc<[i64]>,
     file: &str,
     intrinsics: &[EnumDeclaration],
     type_arguments: &[IncanType],
@@ -501,7 +482,6 @@ pub(crate) fn prepare_frame_declaration(
     let constructors: &ConstructorIndex = &program.constructors;
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
-    let starts: Arc<[i64]> = line_starts(source).into();
     let span = indexed_location(&starts, &body.span, file);
     let selected_name = frame_name(evaluator_name(module, body), role);
     record_lowering(program.observe_work, body, &selected_name, type_arguments, file);

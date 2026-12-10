@@ -7,7 +7,7 @@ use std::sync::Arc;
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, EnumDeclaration, EventPosition, EventReference, ExternalFunction, Function,
     FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, PlanExport,
-    PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span, unresolved_nominal,
+    SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
@@ -16,9 +16,8 @@ use incan_semantics_core::{
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
 use crate::async_::{AsyncEvaluator, BoxedFutureDeclaration, async_test_name, declare_async_entry, evaluator_name};
-use crate::body_index::BodyIndex;
 use crate::body_positions::indexed_body_positions;
-use crate::checked_values::{indexed_location, location};
+use crate::checked_values::{SourcePositions, indexed_location, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
 use crate::entry_frames::AsyncRunner;
 use crate::frame_instances::{
@@ -32,7 +31,6 @@ use crate::lowering::Inventories;
 use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::nominal_records::{plan_frame_witness, product_nominal_table, retain_named_scalar, sync_carriers};
-use crate::plan_indices::table_position;
 use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions};
 use crate::plan_product_inputs::{
     ProductInputs, linked_crates, ordinary_product_inputs, producer_generation, recorded_meaning,
@@ -318,6 +316,8 @@ pub struct KeyedProducts<'a> {
 pub struct FrameSource<'a> {
     pub source: &'a str,
     pub file: &'a str,
+    /// Shared line offsets for both replayed positions and freshly lowered frames.
+    locations: SourcePositions<'a>,
     /// Positioned frame facts from this exact selected namespace.
     witnesses: &'a [PlanFrameWitness],
 }
@@ -663,7 +663,7 @@ fn lower_fresh_ordinary_frame(
         type_arguments: &[],
         role: crate::decorator_caches::DecoratorFrame::Normal,
     }
-    .prepare(frame.source, intrinsics);
+    .prepare_at(frame.locations.shared(), intrinsics);
     let wrapper_declarations = prepared
         .async_evaluator()
         .map(|evaluator| wrappers.prepare(evaluator, intrinsics));
