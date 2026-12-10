@@ -8,11 +8,9 @@ use std::process::Command;
 use incan_driver::unit::{UnitDescription, UnitKind};
 
 use super::{issue_fixture, prepare_frames};
+use crate::adapter::CompilationSession;
+use crate::adapter::active_plan::checked_frames::CheckedNativeRoster;
 use crate::adapter::tests::{describe_native_fixture, native_fixture_oven};
-use crate::adapter::{CompilationSession, PlanReader};
-use crate::native_declarations::{NativeBodyDeclarations, NativeUnitDeclarations};
-use crate::native_requirements::NativeRequirements;
-use crate::native_timing::Timing;
 
 const FIXTURE: &str = "INCAN_CHECKED_NATIVE_PROGRAM_FIXTURE";
 const CASE: &str = "adapter::active_plan::checked_source_tests::program_tests::checked_native_program_matches_independent_native_sessions";
@@ -52,13 +50,7 @@ fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let unit = UnitDescription::read(&directory.join("unit.json")).map_err(|why| why.message)?;
     let dependencies = crate::frontend::dependencies(&unit, &[])?;
     let (plan, headers, checked) = prepare_frames(directory, "program", &[])?;
-    let requirements = NativeRequirements::from_declarations(
-        NativeUnitDeclarations::from(&plan),
-        headers
-            .iter()
-            .zip(&checked.local_types)
-            .map(|(header, locals)| NativeBodyDeclarations::from_header(header, locals.as_deref())),
-    );
+    let roster = CheckedNativeRoster::new(plan, headers, &checked.local_types)?;
     let output = directory.join(EXECUTABLE);
     let reports = directory.join("native").join("reports");
     let kind = UnitKind::Program;
@@ -87,9 +79,7 @@ fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
         captured_sources: None,
         captured_texts: BTreeMap::new(),
     }
-    .compile(requirements, Vec::new(), Timing::requested(), |injected| {
-        PlanReader::for_checked_unit(plan, headers, checked, injected, kind)
-    })?;
+    .compile_checked(roster, checked)?;
     Ok(())
 }
 

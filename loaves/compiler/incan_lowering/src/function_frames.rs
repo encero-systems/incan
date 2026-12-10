@@ -28,7 +28,7 @@ use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name,
 use crate::entry_frames::IntegerEntry;
 use crate::explicit_arguments::direct_view_access;
 use crate::frame::{Builder, drop_all_owned, literal, read_place, temporary};
-use crate::frame_instances::entry_result;
+use crate::frame_instances::{InstanceAbi, entry_result};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::generators::{generator_shape, producer_frame, producer_name};
@@ -287,6 +287,16 @@ impl<'a> FrameSelection<'a> {
 }
 
 impl<'a> PreparedFrame<'a> {
+    /// Include the checked instance's native loan facts in the ABI before either consumer sees it.
+    pub(crate) fn with_instance_abi(mut self, abi: Option<InstanceAbi>) -> Self {
+        if let Some(abi) = abi
+            && let Ok(declaration) = &mut self.declaration
+        {
+            declaration.include_instance_abi(abi);
+        }
+        self
+    }
+
     /// Lend the prepared native signature without opening this frame's executable role.
     pub(crate) fn signature(&self) -> Result<crate::OrdinaryFrameSignature<'_>, String> {
         self.declaration
@@ -329,6 +339,16 @@ impl OpenFrame<'_> {
 }
 
 impl FrameDeclaration {
+    /// Apply checked generic loan provenance to the exact ABI shared by the declaration and body readers.
+    pub(crate) fn include_instance_abi(&mut self, abi: InstanceAbi) {
+        if let Ok(loans) = &mut self.signature_loans {
+            if !abi.lifetimes.is_empty() {
+                loans.lifetimes = abi.lifetimes;
+            }
+            loans.generic.extend(abi.loans);
+        }
+    }
+
     /// Lend the native owner symbol, using a generator's declared producer when it has one.
     pub(crate) fn native_owner(&self) -> &str {
         self.producer

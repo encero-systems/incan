@@ -36,6 +36,7 @@ use crate::native_type_identity::{
     ConstructorIndex, constructor_index_with_packages as index_constructors, extend_constructor_authority,
     extend_constructor_index, extend_generic_constructor_arities, with_generic_constructor_arities,
 };
+use crate::nominal_frames::ClosedCallable;
 use crate::nominal_instances::{NominalInstance, specialize_nominals_with_instances};
 use crate::options::{ClosedCarrierSignatures, intrinsic_declarations};
 use crate::plan_indices::plan_index;
@@ -504,12 +505,19 @@ struct PreparedLowering {
     program: ProgramContext,
 }
 
+/// Declaration selection can reserve native roots and closed callable applications without opening their bodies.
+#[derive(Default)]
+struct PendingDeclarations {
+    roots: Vec<GeneratedRoot>,
+    callables: Vec<ClosedCallable>,
+}
+
 /// Validate the checked inputs, then prepare their shared contexts, layout tables and plan roots.
 fn prepared_lowering(
     modules: &[BodyIrModule],
     inputs: &UnitInputs<'_>,
     trace: bool,
-    pending: Option<&mut Vec<GeneratedRoot>>,
+    mut pending: Option<&mut PendingDeclarations>,
 ) -> Result<PreparedLowering, String> {
     let _stage = planning_stage("prepare_joined_layouts");
     let source_files = source_file_index(modules, inputs.files)?;
@@ -534,6 +542,7 @@ fn prepared_lowering(
         &modules[entry],
         &empty_templates,
         inputs.recorded_layouts,
+        pending.as_deref_mut().map(|pending| &mut pending.callables),
     )?;
     let context = Arc::new(context);
     let mut closed_carrier_signatures = ClosedCarrierSignatures::default();
@@ -564,7 +573,7 @@ fn prepared_lowering(
         trace,
         &mut inventories,
         inputs.recorded_layouts,
-        pending,
+        pending.map(|pending| &mut pending.roots),
     )?;
     program.recorded = Arc::clone(inputs.recorded_layouts);
     program.member_owners = Arc::clone(inputs.member_owners);
@@ -952,7 +961,7 @@ pub struct PlanContexts {
 
 /// Validate against retained authority and prepare only the current slice's compact specialized contexts.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_contexts(
+pub(crate) fn plan_contexts(
     modules: &[BodyIrModule],
     sources: &[String],
     files: &[String],
@@ -963,6 +972,7 @@ pub fn plan_contexts(
     validation_context: &BodyIrModule,
     retained_templates: &ConstructorIndex,
     recorded: &crate::RecordedLayouts,
+    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT")
         || std::env::var_os("INCAN_NATIVE_TIMING").is_some_and(|mode| mode == "heap");
@@ -981,6 +991,7 @@ pub fn plan_contexts(
         trace,
         &mut nominal_signatures,
         recorded,
+        callables,
     )?;
     Ok(PlanContexts {
         source_context,
@@ -1024,6 +1035,7 @@ fn plan_contexts_parallel(
         trace,
         &mut nominal_signatures,
         recorded,
+        None,
     )?;
     Ok(PlanContexts {
         source_context,
@@ -1046,6 +1058,7 @@ fn specialize_plan_context(
     trace: bool,
     nominal_signatures: &mut crate::signature_lifetimes::NominalSignatures,
     recorded: &crate::RecordedLayouts,
+    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<(BodyIrModule, ConstructorIndex, Vec<NominalInstance>, Vec<String>), String> {
     trace_lowering_footprint(footprint_trace, "joined project");
     // Later generic-instance and publication work reads only source nominal and enum declarations. Retain that
@@ -1065,8 +1078,14 @@ fn specialize_plan_context(
     trace_lowering(trace, "discover enum payload dependencies");
     let enum_layouts = specialized_enum_layouts(context)?;
     trace_lowering(trace, "specialize nominals");
-    let nominal_instances =
-        specialize_nominals_with_instances(&constructors, context, &enum_layouts, nominal_signatures, recorded)?;
+    let nominal_instances = specialize_nominals_with_instances(
+        &constructors,
+        context,
+        &enum_layouts,
+        nominal_signatures,
+        recorded,
+        callables,
+    )?;
     trace_lowering_footprint(footprint_trace, "specialized nominals");
     trace_lowering(trace, "specialize enums");
     specialize_enums(context)?;

@@ -7,13 +7,15 @@ use std::process::Command;
 use incan_driver::unit::{ToolchainAccess, UnitKind};
 
 use super::{check_fixture_for, eager_fixture_plan_for, issue_fixture_module, prepare_frames};
-use crate::adapter::{CompilationSession, PlanReader};
-use crate::native_declarations::{NativeBodyDeclarations, NativeUnitDeclarations};
+use crate::adapter::CompilationSession;
+use crate::adapter::active_plan::checked_frames::CheckedNativeRoster;
 use crate::native_requirements::NativeRequirements;
 use crate::native_shared::InstalledNative;
-use crate::native_timing::Timing;
 
-const SOURCE: &str = "pub def answer(value: int) -> int:\n    return value + 7\n";
+const SOURCE: &str = concat!(
+    "def identity[T](value: T) -> T:\n    return value\n\n",
+    "pub def answer(value: int) -> int:\n    return identity(value + 7)\n",
+);
 const KEY: &str = "INCAN_CHECKED_NATIVE_SESSION_FIXTURE";
 const LIBRARY: &str = "libchecked_session.rlib";
 
@@ -21,13 +23,7 @@ const LIBRARY: &str = "libchecked_session.rlib";
 fn checked_session(directory: &Path, output: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let identity = crate::identity::verify_loaded_test_sysroot()?;
     let (plan, headers, checked) = prepare_frames(directory, "library", &[])?;
-    let requirements = NativeRequirements::from_declarations(
-        NativeUnitDeclarations::from(&plan),
-        headers
-            .iter()
-            .zip(&checked.local_types)
-            .map(|(header, locals)| NativeBodyDeclarations::from_header(header, locals.as_deref())),
-    );
+    let roster = CheckedNativeRoster::new(plan, headers, &checked.local_types)?;
     CompilationSession {
         crate_name: "checked_session",
         output,
@@ -46,10 +42,10 @@ fn checked_session(directory: &Path, output: &Path) -> Result<Vec<u8>, Box<dyn s
         captured_sources: None,
         captured_texts: BTreeMap::new(),
     }
-    .compile(requirements, Vec::new(), Timing::requested(), |injected| {
-        PlanReader::for_checked_unit(plan, headers, checked.clone(), injected, UnitKind::Library)
-    })?;
-    assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[0]);
+    .compile_checked(roster, checked.clone())?;
+    let mut requested = checked.requested.lock().map_err(|why| why.to_string())?.clone();
+    requested.sort_unstable();
+    assert_eq!(requested, [0, 1]);
     assert!(
         checked
             .spool

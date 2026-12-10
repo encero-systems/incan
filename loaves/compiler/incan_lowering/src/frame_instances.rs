@@ -34,7 +34,9 @@ use crate::runtime_calls::{
     GovernedFrames, RuntimeInventories, redirect_runtime_calls, retain_runtime_instances, runtime_redirects,
 };
 use crate::runtime_requirements::RuntimeRetention;
-use crate::signature_lifetimes::{LinkedLoan, SignatureLayouts, generic_loans, stored_signature_lifetimes};
+use crate::signature_lifetimes::{
+    LinkedLoan, SignatureLayouts, SignatureLoans, generic_loans, stored_signature_lifetimes,
+};
 use crate::type_parameters::merge_instance_requests;
 use crate::type_parameters::{
     Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate, instantiate_declaration,
@@ -89,7 +91,7 @@ pub fn lower_instances(
         let body = instantiate_declaration(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let storage_arguments =
             callable_storage_arguments(&request.body, &request.arguments, &request.owned_callable_slots)?;
-        let (lifetimes, linked_loans) = instance_signature(templates, template_constructors, &request)?;
+        let signature = InstanceSignature::new(templates, template_constructors, &request.body, &request.arguments)?;
         let (role, source_index) = prepare_instance_carriers(
             template_constructors,
             context,
@@ -118,8 +120,7 @@ pub fn lower_instances(
             body,
             role,
             storage_arguments: &storage_arguments,
-            lifetimes,
-            linked_loans,
+            signature,
             source: &sources[source_index],
             file: &files[source_index],
         };
@@ -163,22 +164,55 @@ pub fn lower_instances(
     Ok(RuntimeRetention::Complete)
 }
 
-/// Resolve the closed instance's stored argument loans and its template's linked nominal loans.
-fn instance_signature(
-    templates: &BodyIrModule,
-    constructors: &ConstructorIndex,
-    request: &Instance,
-) -> Result<(Vec<Vec<String>>, Vec<LinkedLoan>), String> {
-    let parameters = &request.body.type_parameters;
-    let lifetimes = stored_signature_lifetimes(&request.body, parameters, &request.arguments, templates, constructors)?;
-    let layouts = SignatureLayouts {
-        module: templates,
-        constructors,
-    };
-    Ok((
-        lifetimes,
-        layouts.linked_loans(&request.body, parameters, &request.arguments),
-    ))
+/// A checked instance's source binders and linked nominal loans before their native carriers are placed.
+pub(crate) struct InstanceSignature {
+    lifetimes: SignatureLoans,
+    linked_loans: Vec<LinkedLoan>,
+}
+
+impl InstanceSignature {
+    /// Resolve stored and linked source lifetimes directly from the selected template and checked arguments.
+    pub(crate) fn new(
+        templates: &BodyIrModule,
+        constructors: &ConstructorIndex,
+        body: &Body,
+        arguments: &[IncanType],
+    ) -> Result<Self, String> {
+        let parameters = &body.type_parameters;
+        let lifetimes = stored_signature_lifetimes(body, parameters, arguments, templates, constructors)?;
+        let layouts = SignatureLayouts {
+            module: templates,
+            constructors,
+        };
+        Ok(Self {
+            lifetimes,
+            linked_loans: layouts.linked_loans(body, parameters, arguments),
+        })
+    }
+
+    /// Place the instance's arguments against the retained layout tables without reading its executable.
+    pub(crate) fn place(
+        &mut self,
+        program: &ProgramContext,
+        context: &BodyIrModule,
+        source: (&Body, &[IncanType]),
+        unions: &[IncanType],
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<InstanceAbi, String> {
+        let loans = instance_loans(program, context, source, &self.linked_loans, unions, intrinsics)?;
+        Ok(InstanceAbi {
+            lifetimes: std::mem::take(&mut self.lifetimes),
+            loans,
+        })
+    }
+}
+
+/// The generic part of a native signature, settled against the same layouts as the frame's regular inputs.
+pub(crate) struct InstanceAbi {
+    /// Override the default binders only when the checked template supplies stored signature lifetimes.
+    pub(crate) lifetimes: SignatureLoans,
+    /// Additional loan facts bind original type arguments to the closed native signature.
+    pub(crate) loans: Vec<GenericLoan>,
 }
 
 /// Extend the shared nominal context for a closed frame before either its Plan lookup or its lowering.
@@ -222,8 +256,7 @@ struct InstanceFrame<'a> {
     body: Body,
     role: DecoratorFrame,
     storage_arguments: &'a [IncanType],
-    lifetimes: Vec<Vec<String>>,
-    linked_loans: Vec<LinkedLoan>,
+    signature: InstanceSignature,
     source: &'a str,
     file: &'a str,
 }
@@ -298,6 +331,17 @@ fn lower_instance_frame(
         }
     }
     frame.attach_live_execution(program)?;
+    // Keep an ABI refusal behind the checked body refusal. The ABI itself needs only checked declarations.
+    let (abi, signature_refusal) = match frame.signature.place(
+        program,
+        context,
+        (&frame.request.body, &frame.request.arguments),
+        runtime_unions,
+        intrinsics,
+    ) {
+        Ok(abi) => (Some(abi), None),
+        Err(refusal) => (None, Some(refusal)),
+    };
     let executable = FrameSelection {
         module: context,
         program,
@@ -308,6 +352,7 @@ fn lower_instance_frame(
         role: frame.role,
     }
     .prepare(frame.source, intrinsics)
+    .with_instance_abi(abi)
     .open(NamespaceBodyDemand::GenericInstance)?;
     let (function, runtime, pending, synthesized) = executable.lower().map_err(|refusal| {
         if frame.source.is_empty()
@@ -324,22 +369,13 @@ fn lower_instance_frame(
         }
         refusal.in_frame(&frame.body.name, frame.file)
     })?;
-    let mut retained_function = function;
-    if !frame.lifetimes.is_empty() {
-        retained_function.signature_lifetimes.clone_from(&frame.lifetimes);
+    if let Some(refusal) = signature_refusal {
+        return Err(refusal.into());
     }
-    retained_function.generic_loans.extend(instance_loans(
-        program,
-        context,
-        frame.request,
-        &frame.linked_loans,
-        runtime_unions,
-        intrinsics,
-    )?);
     if let (Some(transport), Some(key)) = (products, &key) {
         sync_carriers(nominals, intrinsics);
         let lowered = (
-            &retained_function,
+            &function,
             runtime.as_slice(),
             synthesized.as_slice(),
             pending.as_slice(),
@@ -353,7 +389,7 @@ fn lower_instance_frame(
             nominals,
         )?;
     }
-    retain_instance(&mut inventories.functions, names, retained_function)?;
+    retain_instance(&mut inventories.functions, names, function)?;
     append_synthesized(&mut inventories.functions, names, synthesized)?;
     append_generator_constructor(
         &program.constructors,
@@ -373,13 +409,13 @@ fn lower_instance_frame(
 fn instance_loans(
     program: &ProgramContext,
     context: &BodyIrModule,
-    request: &Instance,
+    (body, arguments): (&Body, &[IncanType]),
     linked: &[LinkedLoan],
     unions: &[IncanType],
     intrinsics: &[EnumDeclaration],
 ) -> Result<Vec<GenericLoan>, String> {
-    let mut retained = Vec::with_capacity(request.arguments.len());
-    for argument in &request.arguments {
+    let mut retained = Vec::with_capacity(arguments.len());
+    for argument in arguments {
         retained.push(native_source_type(
             &program.constructors,
             &context.nominal_declarations,
@@ -390,7 +426,7 @@ fn instance_loans(
             "",
         )?);
     }
-    let mut loans = generic_loans(&request.body, &retained);
+    let mut loans = generic_loans(body, &retained);
     loans.extend(linked.iter().map(|loan| loan.plan(&retained)));
     Ok(loans)
 }

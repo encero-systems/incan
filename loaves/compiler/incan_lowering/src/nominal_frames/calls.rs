@@ -146,7 +146,7 @@ mod tests {
         let mut module = BodyIrModule::declarations_only(owner);
         module.bodies = vec![main, template];
         let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
-        let frames = instantiated_nominal_frames(&constructors, &module, &recorded)?;
+        let frames = instantiated_nominal_frames(&constructors, &module, &recorded, None)?;
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].result(), &integer);
         Ok(())
@@ -204,7 +204,7 @@ mod tests {
         });
         let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
         let defaults = RecordedLayouts::default();
-        let authored = instantiated_nominal_frames(&constructors, &module, &defaults)?;
+        let authored = instantiated_nominal_frames(&constructors, &module, &defaults, None)?;
         assert_eq!(authored.len(), 1);
         assert_eq!(authored[0].result(), &integer);
         let facts = super::super::namespace_nominal_frames(&module);
@@ -221,7 +221,7 @@ mod tests {
                 .namespace_role(initializer, CheckedBodyRole::StaticInitializer)?
                 .is_some()
         );
-        let projected = instantiated_nominal_frames(&constructors, &module, &recorded)?;
+        let projected = instantiated_nominal_frames(&constructors, &module, &recorded, None)?;
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].result(), &integer);
         Ok(())
@@ -285,7 +285,7 @@ mod tests {
         let mut recorded = RecordedLayouts::default();
         recorded.record_plan_frames("app", Vec::new(), facts, "test".into())?;
         let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
-        let frames = instantiated_nominal_frames(&constructors, &module, &recorded)?;
+        let frames = instantiated_nominal_frames(&constructors, &module, &recorded, None)?;
         assert_eq!(
             frames.iter().map(|frame| frame.result()).collect::<Vec<_>>(),
             [&integer, &integer, &integer, &boolean, &float],

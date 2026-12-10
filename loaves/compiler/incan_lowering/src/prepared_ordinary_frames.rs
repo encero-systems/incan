@@ -13,7 +13,10 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
-use super::{GeneratedRoot, LibraryDeclarationInputs, LibraryDeclarations, PreparedLowering, prepared_lowering};
+use super::{
+    GeneratedRoot, LibraryDeclarationInputs, LibraryDeclarations, PendingDeclarations, PreparedLowering,
+    prepared_lowering,
+};
 use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
 use crate::checked_values::SourcePositions;
 use crate::computed_statics::{ModuleInitializer, module_initialization_externals, static_owner};
@@ -25,6 +28,7 @@ use crate::function_frames::{FrameDeclaration, FrameSelection, LoweredFrame};
 use crate::generators::{GeneratorConstructor, declare_generator_constructor};
 use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
+use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::program_entries::{
@@ -34,7 +38,12 @@ use crate::runtime_calls::module_original_positions;
 use crate::runtime_layouts::runtime_zip_carriers;
 use crate::static_link_exports::{ScalarAccessor, declare_static_accessors};
 use crate::static_storage::{LiteralStatic, declare_computed_cell, static_source_position};
+use crate::type_parameters::Instance;
 use crate::{LoweringError, SourceInputs};
+
+#[path = "prepared_closed_instances.rs"]
+mod closed_instances;
+use closed_instances::{ClosedInstanceFrame, DeclaredInstances};
 
 /// A checked frame's declaration inputs, lent without granting executable reads.
 pub struct OrdinaryFrameSignature<'a> {
@@ -100,6 +109,7 @@ pub struct PreparedOrdinaryFrames {
     unions: Vec<IncanType>,
     files: Vec<String>,
     checked_witnesses: BTreeMap<CompilerNodeId, String>,
+    instances: DeclaredInstances,
     pending: Vec<PendingFrame>,
 }
 
@@ -121,6 +131,7 @@ struct PendingFrame {
 /// One selected checked body or an independent wrapper generated entirely from its declaration.
 enum OrdinaryRecipe {
     Checked(FrameAddress, Result<FrameDeclaration, FrameRefusal>),
+    Instance(Box<ClosedInstanceFrame>),
     Generated(GeneratedRoot),
     BoxedFuture(BoxedFutureDeclaration),
     AsyncRunner(AsyncRunner),
@@ -191,7 +202,7 @@ impl OrdinaryRecipe {
                 constructor.as_ref().map_err(Clone::clone)?,
                 overflow_checks,
             )),
-            Self::Checked(_, _) => return Ok(None),
+            Self::Checked(_, _) | Self::Instance(_) => return Ok(None),
             Self::Generated(root) => return root.input(overflow_checks).map(Some),
         };
         digest.map(Some).map_err(|why| why.to_string())
@@ -225,7 +236,7 @@ impl PreparedOrdinaryFrames {
             return Err(format!("unsupported unit kind {kind}").into());
         }
         let selected = inputs.unit(entry, kind);
-        let mut roots = Vec::new();
+        let mut pending = PendingDeclarations::default();
         let PreparedLowering {
             entry,
             context,
@@ -239,7 +250,7 @@ impl PreparedOrdinaryFrames {
             owners,
             mut inventories,
             ..
-        } = prepared_lowering(modules, &selected, false, Some(&mut roots))?;
+        } = prepared_lowering(modules, &selected, false, Some(&mut pending))?;
         let source_enum_count = inventories.enums.len();
         let source_enums = plan_index(source_enum_count);
         program.dependency_diagnostics = Arc::clone(&inputs.dependency_diagnostics);
@@ -250,6 +261,7 @@ impl PreparedOrdinaryFrames {
             unions,
             files: std::mem::take(&mut inputs.files),
             checked_witnesses: std::mem::take(&mut inputs.scalar_bodies).into_iter().collect(),
+            instances: DeclaredInstances::default(),
             pending: Vec::new(),
         };
         let DeclaredFrames {
@@ -257,7 +269,15 @@ impl PreparedOrdinaryFrames {
             statics,
             library_bodies,
             static_exports,
-        } = prepared.declare(&owners, entry, kind, &inputs, &mut inventories.externals, roots)?;
+        } = prepared.declare(
+            &owners,
+            entry,
+            kind,
+            &inputs,
+            &mut inventories.externals,
+            pending,
+            (&source_context, &template_constructors),
+        )?;
         let mut library = if kind == "library" {
             publish_local_layouts(&mut inventories.models, &mut inventories.enums);
             LibraryDeclarationInputs {
@@ -339,6 +359,7 @@ impl PreparedOrdinaryFrames {
     }
 
     /// Bind an ordinary owner once using its canonical module order and checked native frame name.
+    #[allow(clippy::too_many_arguments)] // The ordered source and template inventories have distinct owners.
     fn declare(
         &mut self,
         owners: &[String],
@@ -346,7 +367,8 @@ impl PreparedOrdinaryFrames {
         kind: &str,
         inputs: &SourceInputs,
         externals: &mut Vec<ExternalFunction>,
-        roots: Vec<GeneratedRoot>,
+        declarations: PendingDeclarations,
+        templates: (&BodyIrModule, &ConstructorIndex),
     ) -> Result<DeclaredFrames, String> {
         let sources = &inputs.sources;
         let locations: Vec<_> = sources.iter().map(|text| SourcePositions::new(text)).collect();
@@ -355,7 +377,7 @@ impl PreparedOrdinaryFrames {
         let mut pending = Vec::new();
         let mut selected_bodies = Vec::new();
         let mut frame_positions = BTreeMap::new();
-        for root in roots {
+        for root in declarations.roots {
             PendingFrame {
                 name: Arc::from(root.signature().name),
                 source: entry_source,
@@ -472,6 +494,16 @@ impl PreparedOrdinaryFrames {
             }
         }
         let statics = self.declare_statics(owners, &locations, externals, &mut frame_positions, &mut pending)?;
+        self.declare_instances(
+            declarations.callables,
+            owners,
+            &locations,
+            sources,
+            templates,
+            externals,
+            &mut frame_positions,
+            &mut pending,
+        )?;
         let mut exports = Vec::new();
         if kind == "library" {
             declare_static_accessors(
@@ -664,6 +696,7 @@ impl PreparedOrdinaryFrames {
                 Ok(signature)
             }
             OrdinaryRecipe::Generated(root) => Ok(root.signature()),
+            OrdinaryRecipe::Instance(instance) => Ok(instance.declaration.ordinary_signature()?),
             OrdinaryRecipe::GeneratorConstructor(constructor) => {
                 Ok(constructor.as_ref().map_err(Clone::clone)?.signature())
             }
@@ -685,6 +718,7 @@ impl PreparedOrdinaryFrames {
         Ok(
             match frame.declaration.as_ref().ok_or("ordinary frame was already claimed")? {
                 OrdinaryRecipe::Checked(_, Ok(declaration)) => declaration.local_types(),
+                OrdinaryRecipe::Instance(instance) => instance.declaration.local_types(),
                 _ => None,
             },
         )
@@ -702,6 +736,9 @@ impl PreparedOrdinaryFrames {
             .ok_or("ordinary frame was already claimed")?;
         if let Some(digest) = recipe.generated_input(&self.context, &self.program)? {
             return Ok(Some(digest));
+        }
+        if let OrdinaryRecipe::Instance(instance) = recipe {
+            return instance.input(self, selected.source);
         }
         let OrdinaryRecipe::Checked(address, _) = recipe else {
             return Err("missing generated ordinary frame input".into());
@@ -725,6 +762,13 @@ impl PreparedOrdinaryFrames {
         Ok(Some(digest))
     }
 
+    /// Require every newly evaluated generic call to select an already declared checked instance.
+    pub fn admits_instances(&self, requests: &[Instance]) -> bool {
+        requests
+            .iter()
+            .all(|request| self.instances.contains(&self.context, &self.program, request))
+    }
+
     /// Consume the selected frame and return its product and requests. The body lease ends before the caller
     /// converts or publishes the native product.
     pub fn lower(&mut self, position: usize, demand: NamespaceBodyDemand) -> Result<LoweredFrame, LoweringError> {
@@ -739,8 +783,12 @@ impl PreparedOrdinaryFrames {
         let declaration = declaration
             .take()
             .ok_or_else(|| format!("ordinary frame {name} was already claimed"))?;
+        let source = *source;
         let (body, declaration) = match declaration {
             OrdinaryRecipe::Checked(address, declaration) => (address, declaration),
+            OrdinaryRecipe::Instance(instance) => {
+                return instance.lower(self, source);
+            }
             OrdinaryRecipe::Generated(root) => {
                 return root
                     .lower(&self.program.constructors, &self.context, &self.intrinsics)
@@ -772,7 +820,6 @@ impl PreparedOrdinaryFrames {
             }
         };
         let name = Arc::clone(name);
-        let source = *source;
         let frame = self.frame(body, source)?;
         let authored = frame.body.name.as_str();
         let file = frame.file;
