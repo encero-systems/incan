@@ -8,7 +8,7 @@ from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
 from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
 from crate.primitives.crumb.encoding_errors import BinaryError
 from crate.primitives.crumb.encoding_index import CellIndex, RecordIndex, bit, rank, read_index, read_record_index, selected
-from crate.primitives.crumb.errors import CrumbError
+from crate.primitives.crumb.errors import CrumbError, CrumbFailure
 from crate.primitives.crumb.framing import frame
 from crate.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell
 from crate.primitives.crumb.scalar_read import typed_integer, typed_boolean, typed_text, typed_bytes, typed_decimal
@@ -17,6 +17,32 @@ from crate.primitives.crumb.values import IntegerValue
 from crate.primitives.reflection import DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, VariantInfo, Walk, Walker
 from crate.primitives.text import copy_frozen_bytes, encode_utf8
 from crate.primitives.views import MappedView
+
+
+pub def model_key(shape: Borrowed[ShapeInfo]) -> Result[bytes, CrumbError]:
+    """Require the closed selector of a model before looking up or matching its stored description."""
+    key = copy_frozen_bytes(shape.identity)
+    if len(key) == 0:
+        return Err(
+            CrumbError(
+                kind=CrumbFailure.MissingModelIdentity,
+                detail="records require a scoped package name and a registry-id"
+                + " when this toolchain has no default registry identity",
+            ),
+        )
+    return Ok(key)
+
+
+pub def match_model_key(shape: Borrowed[ShapeInfo], written: Borrowed[StoredDescription]) -> Result[None, CrumbError]:
+    """Require the written and requested closed selectors to identify the same model."""
+    if model_key(shape)? != written.key:
+        return Err(
+            CrumbError(
+                kind=CrumbFailure.ModelIdentityMismatch,
+                detail="requested selector differs from stored selector",
+            ),
+        )
+    return Ok(None)
 
 
 pub model TypedRootCell:
@@ -266,8 +292,9 @@ pub class TypedCellWriter with Walker[CrumbError]:
     def begin_model(mut self, shape: ShapeInfo) -> Result[None, CrumbError]:
         """Bind a root model walk to the caller's exact admitted description."""
         description = self.writer_description()?
-        if description.kind != NominalKind.Record or copy_frozen_bytes(shape.identity) != description.key or self.model_begun:
+        if description.kind != NominalKind.Record or self.model_begun:
             return Err(CrumbError.invalid_input("typed root model shape"))
+        match_model_key(shape, description)?
         self.model_begun = true
         self.field_cells = []
         self.field_present = []
@@ -597,8 +624,9 @@ pub class TypedCellSource with Source[CrumbError]:
     def begin_model(mut self, shape: ShapeInfo) -> Result[None, CrumbError]:
         """Bind a root model reconstruction to the caller's exact admitted description."""
         description = self.source_description()?
-        if description.kind != NominalKind.Record or copy_frozen_bytes(shape.identity) != description.key or self.model_begun:
+        if description.kind != NominalKind.Record or self.model_begun:
             return Err(CrumbError.invalid_input("typed root model shape"))
+        match_model_key(shape, description)?
         if len(self.column_views) == 0:
             mut cursor = EncodingCursor.create(self.view, self.origin).map_err(as_crumb)?
             self.record = Some(read_record_index(description.fields, cursor, self.budget).map_err(as_crumb)?)

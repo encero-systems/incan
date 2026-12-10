@@ -72,7 +72,7 @@ pub def primitive(error: CrumbError, offset: int, fallback: BinaryFailure = Bina
         CrumbFailure.Truncated => kind = BinaryFailure.Truncated
         CrumbFailure.Nonminimal => kind = BinaryFailure.NoncanonicalInteger
         CrumbFailure.Overflow => kind = BinaryFailure.IntegerOverflow
-        CrumbFailure.InvalidInput => pass
+        CrumbFailure.InvalidInput | CrumbFailure.MissingModelIdentity | CrumbFailure.ModelIdentityMismatch => pass
     return BinaryError(kind=kind, offset=offset, cause=Some(error))
 
 

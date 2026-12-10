@@ -1,0 +1,113 @@
+"""Compiler-generated stored selectors from canonical producer identities."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from scratch import scratch_directory
+
+
+const REGISTRY: str = "sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0"
+const OTHER_REGISTRY: str = "sha256:0073f8c44b82ef7f3f0fd95558bfe9261e8500a2de9e214bc1983cad43c57a67"
+const CUSTOMER: str = "pub model Customer:\n    pub name: Option[str] = None\n"
+const PROBE: str = """
+model Envelope:
+    pub customer: Customer
+
+def main() -> None:
+    match Envelope.__fields__()[0].stored_type:
+        Some(selector) => println(selector)
+        None => println("no selector")
+"""
+
+
+pub def test_stored_selectors_use_the_producer_scope_and_registry() -> Result[None, str]:
+    """
+    Reflect one model from packages with different scopes and registry IDs.
+    Import the original producer under two dependency keys and retain its selector.
+    """
+    temporary = scratch_directory()?
+    root = temporary.path()
+    original = root.joinpath("original")
+    renamed_key = root.joinpath("renamed_key")
+    write_producer(original, "example/crm", Some(REGISTRY))?
+    write_consumer(original, "catalog", "producer")?
+    write_consumer(renamed_key, "customer_data", "../original/producer")?
+    first = run_probe(original, "src/main.incn")?
+    assert first == "record@c336563362db", first
+    assert run_probe(renamed_key, "src/main.incn")? == first
+
+    other_scope = root.joinpath("other_scope")
+    write_producer(other_scope, "other/crm", Some(REGISTRY))?
+    write_consumer(other_scope, "catalog", "producer")?
+    second = run_probe(other_scope, "src/main.incn")?
+    assert second == "record@bf083ce57d47", second
+
+    other_registry = root.joinpath("other_registry")
+    write_producer(other_registry, "example/crm", Some(OTHER_REGISTRY))?
+    write_consumer(other_registry, "catalog", "producer")?
+    third = run_probe(other_registry, "src/main.incn")?
+    assert third == "record@29b4bc8dbddd", third
+    return Ok(None)
+
+
+pub def test_incomplete_package_identities_have_no_stored_selector() -> Result[None, str]:
+    """Keep ordinary field inspection for an unscoped package, a missing registry, and a standalone script."""
+    temporary = scratch_directory()?
+    root = temporary.path()
+    for package_case in [
+        ("bare", "crm", Some(REGISTRY)),
+        ("default_registry", "example/crm", None),
+    ]:
+        directory, package, registry = package_case
+        app = root.joinpath(directory)
+        make_directory(app.joinpath("src"))?
+        manifest = project(package, registry) + "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+        write(app.joinpath("loaf.toml"), manifest)?
+        write(app.joinpath("src/main.incn"), CUSTOMER + PROBE)?
+        assert run_probe(app, "src/main.incn")? == "no selector"
+    script = root.joinpath("standalone.incn")
+    write(script, CUSTOMER + PROBE)?
+    assert run_probe(root, "standalone.incn")? == "no selector"
+    return Ok(None)
+
+
+def write_producer(app: Path, package: str, registry: Option[str]) -> Result[None, str]:
+    """Write the same customers module under the chosen producer identity."""
+    producer = app.joinpath("producer")
+    make_directory(producer.joinpath("src"))?
+    write(producer.joinpath("loaf.toml"), project(package, registry))?
+    write(producer.joinpath("src/lib.incn"), "pub from crate.customers import Customer\n")?
+    return write(producer.joinpath("src/customers.incn"), CUSTOMER)
+
+
+def write_consumer(app: Path, key: str, producer: str) -> Result[None, str]:
+    """Read the producer's reflected selector using a caller-selected dependency key."""
+    make_directory(app.joinpath("src"))?
+    manifest = project("client", None) + "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(app.joinpath("loaf.toml"), manifest + f"\n[dependencies]\n{key} = {{ path = \"{producer}\" }}\n")?
+    return write(app.joinpath("src/main.incn"), f"from pub::{key}.customers import Customer\n" + PROBE)
+
+
+def project(package: str, registry: Option[str]) -> str:
+    """Write the canonical registry id only when the producer declares one."""
+    manifest = f"[project]\nname = \"{package}\"\nversion = \"0.1.0\"\n"
+    match registry:
+        Some(id) => return manifest + f"registry-id = \"{id}\"\n"
+        None => return manifest
+
+
+def run_probe(directory: Path, entry: str) -> Result[str, str]:
+    """Run the test's compiler entry point and return the reflected field selector."""
+    home = get_or("INCAN_HOME", "")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{home}/bin/incan")
+    output = Command
+        .new(binary)
+        .args(["run", entry, "--profile", "release"])
+        .current_dir(directory.0)
+        .output()
+        .map_err((error) => str(error))?
+    if not output.status.success():
+        return Err(str(from_utf8(output.stderr).map_err((error) => str(error))?))
+    return Ok(str(from_utf8(output.stdout).map_err((error) => str(error))?).strip())

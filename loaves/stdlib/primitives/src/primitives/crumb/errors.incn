@@ -9,6 +9,8 @@ pub enum CrumbFailure(str):
     Nonminimal = "nonminimal Crumb integer at byte "
     Overflow = "Crumb length exceeds u64 at byte "
     Limit = "Crumb request limit exceeded: "
+    MissingModelIdentity = "missing Crumb model identity: "
+    ModelIdentityMismatch = "Crumb model identity mismatch: "
 
 
 pub model CrumbError:

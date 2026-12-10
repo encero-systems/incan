@@ -57,7 +57,13 @@ Each overload declares its result type. A symbol alias such as `safe_cast = alia
 
 The typed `Walk` and `Reconstruct` protocols let a library use the adopter's own code to visit or restore its stored representation. They are distinct from public-field inspection. Importing the protocols does not generate those members or make scalars and containers adopt them. Automatic adoption and complete stored-field generation are separate compiler work. The public [protocol reference](../reference/stdlib/reflection.md#handwritten-typed-value-protocols) lists the handwritten API.
 
-The primitive protocol uses the Incan-owned `FieldInfo` declaration. The compiler does not yet produce its proposed `stored_type`, `default_is_empty`, `position` and `renamed_from_lifecycle` extensions; a consumer must not invent those facts. A handwritten shape must describe the representation it actually visits, not claim that generated metadata already exists. DecimalValue preserves exact coefficient and declared scale; automatic decimal adaptation likewise belongs to that later compiler work.
+The compiler supplies checked `FieldInfo` for public field inspection. A nominal field's `stored_type` includes the referenced model or enum's selector when its package declares a scoped name and a registry identity. Scripts and packages without a canonical identity have no such nominal selector. A handwritten shape describes the representation its callbacks visit. `DecimalValue` preserves the exact coefficient and declared scale.
+
+## Authorizing restored records
+
+An `Account` restored from Crumb might have `name = "Ana"` and a private stored field `is_admin = true`. Reconstruction checks the account's stored state, including private fields. Checking that state can establish that it is a valid account. The application separately decides whether the writer was allowed to grant administrator privileges.
+
+Before using a restored account to make an access decision, verify its provenance using a signature from a trusted writer, a digest held in a trusted location, or the store's own records. Then check that the authenticated writer had authority to grant the role. The model selector identifies the expected stored type and can be copied into other bytes. For an incoming request to create an account, accept a request model with the allowed fields, such as `name`, and apply the application's authorization policy when producing stored account state.
 
 ## Metadata ownership
 

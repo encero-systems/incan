@@ -54,6 +54,8 @@ Successful reads advance the cursor. Every failed read preserves its original cu
 | `CrumbFailure.Nonminimal` | Decimal byte offset | A base-128 value beginning at the reported offset uses redundant groups. |
 | `CrumbFailure.Overflow` | Decimal byte offset | A length beginning at the reported offset exceeds unsigned 64 bits. |
 | `CrumbFailure.Limit` | Resource name | The named request allowance or host payload-length representation cannot accommodate the operation. |
+| `CrumbFailure.MissingModelIdentity` | Package identity requirements | A typed record operation received a shape with an empty closed selector. |
+| `CrumbFailure.ModelIdentityMismatch` | Selector comparison | The requested and written model selectors differ. |
 
 ## Type descriptions and spellings
 
@@ -378,3 +380,7 @@ A failed finite admission returns no partial set or unchecked selection. This su
 | `TypedColumnReader.create(view, supplied, registry, require_sealed, budget) -> Result[TypedColumnReader, CrumbError]` | Admits the descriptions, group directories and every indexed block before exposing a source; another profile is refused with `typed column profile`. |
 | `reader.len() -> int` | The number of roots. |
 | `reader.source(index: int, shape: ShapeInfo) -> Result[TypedCellSource, CrumbError]` | A typed source for the root at `index`. |
+
+`writer.root` and `reader.source` return `MissingModelIdentity` for an empty `shape.identity`. `reader.source` returns `ModelIdentityMismatch` when the selected root's closed selector differs from the requested one. The typed cell writer and source also compare the selector at `begin_model`.
+
+For application-level checks on restored data, see [Authorizing restored records](../../explanation/reflection.md#authorizing-restored-records).
