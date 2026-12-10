@@ -108,7 +108,7 @@ pub use rust_interop_facts::{
 };
 pub(crate) use semantic_artifacts::{BodyIrEmptyCollectionRequirement, BodyIrOpenCall, BodyIrOpenValue};
 pub use semantic_artifacts::{
-    ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
+    BoundMethodValue, ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
 };
 use semantic_facts::callable_param_needs_boundary_snapshot;
 pub(in crate::typechecker) use semantic_facts::semantic_callable_param_from_resolved;

@@ -217,6 +217,17 @@ pub struct ExpressionArtifacts {
     ///
     /// Lowering evaluates the target's receiver once, when the partial is built, and calls this method on it.
     pub local_partial_method_targets: HashMap<crate::ast::Span, String>,
+    /// Methods read from already evaluated nominal values, with the receiver access their declaration requires.
+    pub bound_method_values: HashMap<crate::ast::Span, BoundMethodValue>,
+}
+
+/// An instance method selected at a value read. Its resolved identity is retained at the same expression span.
+#[derive(Debug, Clone)]
+pub struct BoundMethodValue {
+    /// Declaration name after a source method alias is resolved.
+    pub method: String,
+    /// Whether reading the method lends its receiver exclusively until the value's last use.
+    pub mutable: bool,
 }
 
 /// One accepted source call's independent inference scope; unresolved and conflicting groups grant no storage.

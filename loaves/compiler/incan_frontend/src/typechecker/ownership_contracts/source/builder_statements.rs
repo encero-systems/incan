@@ -345,7 +345,7 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, bool), Unavailable> {
         // A new local initialized by a closure holds the closure's captured borrow, if it has one.
-        if matches!(assignment.value.node, Expr::Closure(..)) {
+        if matches!(assignment.value.node, Expr::Closure(..)) || self.bound_method_value(&assignment.value) {
             let incoming = self.bind_closure(root.clone(), &assignment.value, incoming)?;
             return Ok((incoming, true));
         }
@@ -1121,7 +1121,7 @@ impl Builder<'_> {
                 while let Expr::Paren(inner) = &expression.node {
                     expression = inner;
                 }
-                if matches!(expression.node, Expr::Closure(..)) {
+                if matches!(expression.node, Expr::Closure(..)) || self.bound_method_value(expression) {
                     self.return_closure(expression, incoming)?;
                 } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
                     self.escape_retained_result(result, value.span)?;

@@ -391,6 +391,15 @@ impl Liveness<'_> {
             }
         }
         if let Some(read) = local_callable_operand(kind) {
+            if self.apply
+                && read.fact == bir::OwnershipFact::MutBorrow
+                && let Some(local) = read.place.local_id()
+                && !live.contains(&local)
+                && self.transfers_owner(local, &read.place)
+            {
+                // Invocation still borrows the environment, but a proven final call can release its captures.
+                read.last_use = true;
+            }
             self.read_place_operand(read, live, &Live::new());
         }
     }

@@ -42,7 +42,7 @@ impl TypeChecker {
         }
     }
 
-    /// The values a stored callable keeps alive: captured locals or the adopter.
+    /// The values a stored callable keeps alive: captured locals, the receiver of a bound method, or the adopter.
     fn stored_callable_owned_values(
         &self,
         expression: &Spanned<Expr>,
@@ -58,6 +58,16 @@ impl TypeChecker {
                 .filter(|capture| !matches!(capture.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)))
                 .map(|capture| (capture.name.clone(), capture.ty.clone()))
                 .collect();
+        }
+        if let Expr::Field(base, member) = &expression.node
+            && self
+                .type_info
+                .expressions
+                .bound_method_values
+                .contains_key(&expression.span)
+            && let Some(receiver) = self.type_info.expr_type(base.span)
+        {
+            return vec![(member.clone(), receiver.clone())];
         }
         if actual.stored_callable_signature().is_none()
             && matches!(actual, ResolvedType::Named(_) | ResolvedType::Generic(..))

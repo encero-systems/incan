@@ -5,6 +5,16 @@ use super::{
     Span, Spanned, SymbolKind, TypeChecker, TypeInfo, calls, errors, substitute_resolved_type,
     type_param_subst_map_call_site,
 };
+use crate::symbols::MethodInfo;
+use crate::typechecker::type_info::BoundMethodValue;
+
+/// One source method declaration and the owner binders its receiver may close.
+struct MethodValueTarget {
+    method: String,
+    info: MethodInfo,
+    owner_parameters: Vec<String>,
+    overloaded: bool,
+}
 
 impl TypeChecker {
     /// Type-check a local partial expression and return its projected callable type.
@@ -283,43 +293,12 @@ impl TypeChecker {
             ResolvedType::Generic(name, args) => (name.clone(), args.clone()),
             _ => return Ok(None),
         };
-        let Some((type_params, method, info, overloaded)) =
-            self.lookup_semantic_type_info(&type_name).and_then(|type_info| {
-                let (type_params, aliases, methods, overloads) = match type_info {
-                    TypeInfo::Model(model) => (
-                        &model.type_params,
-                        Some(&model.method_aliases),
-                        &model.methods,
-                        &model.method_overloads,
-                    ),
-                    TypeInfo::Class(class) => (
-                        &class.type_params,
-                        Some(&class.method_aliases),
-                        &class.methods,
-                        &class.method_overloads,
-                    ),
-                    TypeInfo::Newtype(newtype) => (
-                        &newtype.type_params,
-                        Some(&newtype.method_aliases),
-                        &newtype.methods,
-                        &newtype.method_overloads,
-                    ),
-                    TypeInfo::Enum(enum_info) => (
-                        &enum_info.type_params,
-                        None,
-                        &enum_info.methods,
-                        &enum_info.method_overloads,
-                    ),
-                    TypeInfo::Builtin | TypeInfo::TypeAlias => return None,
-                };
-                let method = aliases
-                    .and_then(|aliases| aliases.get(member))
-                    .cloned()
-                    .unwrap_or_else(|| member.clone());
-                let info = methods.get(&method)?.clone();
-                let overloaded = overloads.get(&method).is_some_and(|overloads| overloads.len() > 1);
-                Some((type_params.clone(), method, info, overloaded))
-            })
+        let Some(MethodValueTarget {
+            method,
+            info,
+            owner_parameters,
+            overloaded,
+        }) = self.method_value_target(&type_name, member)
         else {
             return Ok(None);
         };
@@ -343,23 +322,7 @@ impl TypeChecker {
         if info.receiver.is_none() {
             return Ok(None);
         }
-        let bindings = type_param_subst_map_call_site(&type_params, &receiver_args);
-        let params = info
-            .params
-            .iter()
-            .map(|param| CallableParam {
-                ty: substitute_resolved_type(
-                    &self.substitute_self_in_resolved_type(param.ty.clone(), &receiver_ty),
-                    &bindings,
-                ),
-                ..param.clone()
-            })
-            .collect::<Vec<_>>();
-        let ret = substitute_resolved_type(
-            &self.substitute_self_in_resolved_type(info.return_type.clone(), &receiver_ty),
-            &bindings,
-        );
-        let method_ty = ResolvedType::Function(params, Box::new(ret));
+        let method_ty = self.method_value_type(&receiver_ty, &receiver_args, &owner_parameters, &info);
         if let Some(identity) = info.identity {
             self.record_nominal_member_identity(&type_name, target.span, identity);
         }
@@ -369,6 +332,120 @@ impl TypeChecker {
             .insert(target.span, method);
         self.record_expr_type(target.span, method_ty.clone());
         Ok(Some(method_ty))
+    }
+
+    /// Read one unambiguous method from an existing value. The receiver supplies its own place and access,
+    /// so only the method's ordinary parameters remain in the callable's signature.
+    pub(super) fn check_bound_method_value(
+        &mut self,
+        base: &Spanned<Expr>,
+        receiver: &ResolvedType,
+        member: &str,
+        span: Span,
+    ) -> Option<ResolvedType> {
+        if !self.partial_receiver_is_a_value_place(base) {
+            return None;
+        }
+        let (owner, arguments) = match receiver {
+            ResolvedType::Named(owner) => (owner.as_str(), &[][..]),
+            ResolvedType::Generic(owner, arguments) => (owner.as_str(), arguments.as_slice()),
+            _ => return None,
+        };
+        let target = self.method_value_target(owner, member)?;
+        let mode = target.info.receiver?;
+        if target.overloaded || !target.info.type_params.is_empty() || target.info.is_async {
+            return None;
+        }
+        let signature = self.method_value_type(receiver, arguments, &target.owner_parameters, &target.info);
+        let identity = target.info.identity.clone()?;
+        let mutable = mode == Receiver::Mutable;
+        self.refuse_inaccessible_method(&target.method, &target.info, receiver, span);
+        if mutable {
+            self.refuse_write_through_read_only_binding(base, span);
+        }
+        self.note_native_borrow_body();
+        self.record_nominal_member_identity(owner, span, identity);
+        self.type_info.expressions.bound_method_values.insert(
+            span,
+            BoundMethodValue {
+                method: target.method,
+                mutable,
+            },
+        );
+        if mutable {
+            return Some(ResolvedType::Generic(
+                incan_semantics_core::MUTABLE_CALLABLE_STORAGE.to_owned(),
+                vec![signature],
+            ));
+        }
+        Some(signature)
+    }
+
+    /// Look up the declared member and distinguish a unique declaration from a name with overloads.
+    fn method_value_target(&self, owner: &str, member: &str) -> Option<MethodValueTarget> {
+        let (owner_parameters, aliases, methods, overloads) = match self.lookup_semantic_type_info(owner)? {
+            TypeInfo::Model(model) => (
+                &model.type_params,
+                Some(&model.method_aliases),
+                &model.methods,
+                &model.method_overloads,
+            ),
+            TypeInfo::Class(class) => (
+                &class.type_params,
+                Some(&class.method_aliases),
+                &class.methods,
+                &class.method_overloads,
+            ),
+            TypeInfo::Newtype(newtype) => (
+                &newtype.type_params,
+                Some(&newtype.method_aliases),
+                &newtype.methods,
+                &newtype.method_overloads,
+            ),
+            TypeInfo::Enum(enum_info) => (
+                &enum_info.type_params,
+                None,
+                &enum_info.methods,
+                &enum_info.method_overloads,
+            ),
+            TypeInfo::Builtin | TypeInfo::TypeAlias => return None,
+        };
+        let method = aliases
+            .and_then(|aliases| aliases.get(member))
+            .map_or(member, String::as_str);
+        Some(MethodValueTarget {
+            method: method.to_owned(),
+            info: methods.get(method)?.clone(),
+            overloaded: overloads.get(method).is_some_and(|overloads| overloads.len() > 1),
+            owner_parameters: owner_parameters.clone(),
+        })
+    }
+
+    /// Close the caller-facing method signature against its bound receiver.
+    fn method_value_type(
+        &self,
+        receiver_ty: &ResolvedType,
+        receiver_args: &[ResolvedType],
+        type_params: &[String],
+        info: &MethodInfo,
+    ) -> ResolvedType {
+        let bindings = type_param_subst_map_call_site(type_params, receiver_args);
+        let params = info
+            .params
+            .iter()
+            .map(|param| CallableParam {
+                ty: substitute_resolved_type(
+                    &self.substitute_self_in_resolved_type(param.ty.clone(), receiver_ty),
+                    &bindings,
+                ),
+                ..param.clone()
+            })
+            .collect::<Vec<_>>();
+        let ret = substitute_resolved_type(
+            &self.substitute_self_in_resolved_type(info.return_type.clone(), receiver_ty),
+            &bindings,
+        );
+        ResolvedType::Function(params, Box::new(ret))
     }
 
     /// Return whether a local partial's target base names a value the partial can hold: a local, `self`, or a field

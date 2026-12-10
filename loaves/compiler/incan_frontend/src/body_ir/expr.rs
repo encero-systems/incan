@@ -571,6 +571,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let ty = self.resolve_ty(expr.span);
             return self.source_place_operand(place, &ty, span);
         }
+        if let Some(value) = self.lower_bound_method_value(expr, base, scope, span, out) {
+            return value;
+        }
         if self
             .type_info
             .expressions

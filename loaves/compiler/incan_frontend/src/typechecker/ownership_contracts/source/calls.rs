@@ -107,6 +107,9 @@ impl Builder<'_> {
         if self.checker.type_info.resolved_collection_constructor(span).is_some() {
             return self.collection_construction(arguments, incoming);
         }
+        if let Some(closure) = self.bound_method_local(callee) {
+            return self.closure_call(&closure, callee, arguments, span, incoming);
+        }
         if self.selected_callable_bound_input(span) {
             if let Some(access) = self
                 .checker

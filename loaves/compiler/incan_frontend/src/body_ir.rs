@@ -603,6 +603,7 @@ mod newtype_ingress;
 mod newtype_sum;
 mod validation_errors;
 
+mod bound_method_values;
 mod closures;
 mod conditional_inputs;
 mod input_access;
