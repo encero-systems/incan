@@ -1,15 +1,15 @@
 //! Rvalue result validation, closure constructors, arrays, and binary and shift results.
 
 use super::{
-    BinaryOp, Callee, CalleeKind, Constant, Function, Leaf, Numeric, Operand, OperandKind, Place, Plan, PlanError,
-    PlanType, Projection, RvalueKind, Scalar, TerminatorKind, UnaryOp, Unwind, enum_declaration, hashable_enum,
-    hashed_model_layout, integer, invalid, local, model, operand, place, range_field_types, require, scalar,
-    scalar_referent, shared_reference, signature, sized_integer, sized_numeric, validate_frozen_values,
+    BinaryOp, Callee, CalleeKind, Constant, DeclarationInputs, Function, Leaf, Numeric, Operand, OperandKind, Place,
+    PlanError, PlanType, Projection, RvalueKind, Scalar, TerminatorKind, UnaryOp, Unwind, enum_declaration,
+    hashable_enum, hashed_model_layout, integer, invalid, local, model, operand, place, range_field_types, require,
+    scalar, scalar_referent, shared_reference, signature, sized_integer, sized_numeric, validate_frozen_values,
 };
 
 /// Validate scalar and aggregate rvalues against their exact destination layout.
 pub(super) fn rvalue(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     value: &RvalueKind,
     expected: Scalar,
@@ -101,7 +101,7 @@ pub(super) fn rvalue(
 }
 
 /// Select the receiver type for a reference to the callable object owned by the box.
-fn closure_receiver(plan: &Plan, function: &Function, value: &Place) -> Result<Scalar, PlanError> {
+fn closure_receiver(plan: &DeclarationInputs<'_>, function: &Function, value: &Place) -> Result<Scalar, PlanError> {
     match place(plan, function, value)? {
         Scalar::Closure(signature) => Ok(Scalar::ClosureRef(signature)),
         Scalar::BorrowingClosure(signature) => Ok(Scalar::BorrowingClosureRef(signature)),
@@ -115,7 +115,7 @@ fn closure_receiver(plan: &Plan, function: &Function, value: &Place) -> Result<S
 
 /// A native alias reads its declared source type and writes exactly its declared target type.
 fn native_alias_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     value: &Operand,
     source: &PlanType,
@@ -145,7 +145,7 @@ fn frozen_bytes_result(function: &Function, values: &[i64]) -> Result<Scalar, Pl
 
 /// A pointer offset moves a raw pointer by a native signed offset and keeps the pointer's type.
 fn pointer_offset_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     pointer: &Operand,
     offset: &Operand,
@@ -161,7 +161,11 @@ fn pointer_offset_result(
 }
 
 /// Require a static text literal before checking its string-reference carrier; dynamic text remains a refusal.
-pub(super) fn frozen_text_result(plan: &Plan, function: &Function, value: &Operand) -> Result<Scalar, PlanError> {
+pub(super) fn frozen_text_result(
+    plan: &DeclarationInputs<'_>,
+    function: &Function,
+    value: &Operand,
+) -> Result<Scalar, PlanError> {
     if !matches!(value.kind, OperandKind::Literal(Constant::Text(_))) {
         return Err(invalid(function, "FrozenStr construction requires static literal text"));
     }
@@ -175,7 +179,11 @@ pub(super) fn frozen_text_result(plan: &Plan, function: &Function, value: &Opera
 }
 
 /// Resolve a retained planned or external function declaration and append its result to the callable carrier.
-pub(super) fn function_item_result(plan: &Plan, function: &Function, callee: &Callee) -> Result<Scalar, PlanError> {
+pub(super) fn function_item_result(
+    plan: &DeclarationInputs<'_>,
+    function: &Function,
+    callee: &Callee,
+) -> Result<Scalar, PlanError> {
     let name = match &callee.kind {
         CalleeKind::Planned(name) | CalleeKind::External(name) => name,
         _ => return Err(invalid(function, "function item requires a retained declaration")),
@@ -187,7 +195,7 @@ pub(super) fn function_item_result(plan: &Plan, function: &Function, callee: &Ca
 
 /// Check a fixed scalar conversion's exact input carrier before returning its declared output carrier.
 pub(super) fn converted_scalar_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     value: &Operand,
     source: Scalar,
@@ -199,13 +207,15 @@ pub(super) fn converted_scalar_result(
 }
 
 /// Resolve an executor callback by its retained name and require its exact no-argument, unit-returning signature.
-pub(super) fn unit_function_result(plan: &Plan, function: &Function, name: &str) -> Result<Scalar, PlanError> {
+pub(super) fn unit_function_result(
+    plan: &DeclarationInputs<'_>,
+    function: &Function,
+    name: &str,
+) -> Result<Scalar, PlanError> {
     let callback = plan
-        .functions
-        .iter()
-        .find(|value| value.name == name)
+        .function(name)
         .ok_or_else(|| PlanError::UnknownCallee(name.to_string()))?;
-    if !callback.parameters.is_empty() || scalar(&callback.return_type) != Scalar::Unit {
+    if !callback.parameters.is_empty() || scalar(callback.return_type) != Scalar::Unit {
         return Err(invalid(
             function,
             "executor callback must take no arguments and return unit",
@@ -216,7 +226,7 @@ pub(super) fn unit_function_result(plan: &Plan, function: &Function, name: &str)
 
 /// Check the operand against its declared source carrier before admitting a numeric source and target pair.
 pub(super) fn numeric_cast_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     value: &Operand,
     source: &PlanType,
@@ -239,7 +249,7 @@ pub(super) fn numeric_cast_result(
 
 /// Prove that the tested place is an enum and that its declaration owns the requested variant before returning bool.
 pub(super) fn variant_test_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     value: &Place,
     variant: i64,
@@ -247,7 +257,7 @@ pub(super) fn variant_test_result(
     let Scalar::Enum(owner) = place(plan, function, value)? else {
         return Err(invalid(function, "variant test requires an enum"));
     };
-    let declaration = enum_declaration(plan, owner).ok_or_else(|| invalid(function, "unknown tested enum"))?;
+    let declaration = enum_declaration(plan.enums, owner).ok_or_else(|| invalid(function, "unknown tested enum"))?;
     if usize::try_from(variant)
         .ok()
         .and_then(|index| declaration.variants.get(index))
@@ -261,7 +271,7 @@ pub(super) fn variant_test_result(
 /// Check the destination enum first, then variant arity and payloads in declaration order. The owned expected carrier
 /// returns unchanged after every payload has been checked against the same retained plan declaration.
 pub(super) fn enum_aggregate_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     owner: i64,
     variant: i64,
@@ -274,7 +284,8 @@ pub(super) fn enum_aggregate_result(
         Scalar::Enum(owner),
         "enum aggregate destination",
     )?;
-    let declaration = enum_declaration(plan, owner).ok_or_else(|| invalid(function, "unknown constructed enum"))?;
+    let declaration =
+        enum_declaration(plan.enums, owner).ok_or_else(|| invalid(function, "unknown constructed enum"))?;
     let variant = usize::try_from(variant)
         .ok()
         .and_then(|index| declaration.variants.get(index))
@@ -295,7 +306,7 @@ pub(super) fn enum_aggregate_result(
 
 /// Admit a unary operation only for its existing scalar carriers after resolving the operand's exact plan type.
 pub(super) fn unary_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     op: &UnaryOp,
     value: &Operand,
@@ -325,7 +336,7 @@ pub(super) fn unary_result(
 
 /// Resolve binary operands left to right. Shifts retain their distinct count rule before ordinary same-carrier checks.
 pub(super) fn binary_rvalue_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     op: &BinaryOp,
     left: &Operand,
@@ -343,7 +354,7 @@ pub(super) fn binary_rvalue_result(
 
 /// Require a tuple destination and its exact arity before checking fields in source order; preserve its owned carrier.
 pub(super) fn tuple_aggregate_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     elements: &[Operand],
     expected: Scalar,
@@ -367,7 +378,7 @@ pub(super) fn tuple_aggregate_result(
 
 /// Check the range destination and complete field count before comparing each operand with the plan's range layout.
 pub(super) fn range_aggregate_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     elements: &[Operand],
     expected: Scalar,
@@ -390,7 +401,7 @@ pub(super) fn range_aggregate_result(
 
 /// Check the retained aggregate declaration's destination, arity and fields without copying its field inventory.
 pub(super) fn model_aggregate_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     index: i64,
     elements: &[Operand],
@@ -425,7 +436,7 @@ pub(super) fn model_aggregate_result(
 
 /// Preserve pointer mutability and the single-pointee requirement, checking the operand before the target carrier.
 pub(super) fn pointer_cast_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     value: &Operand,
     target: &PlanType,
@@ -448,7 +459,7 @@ pub(super) fn pointer_cast_result(
 /// Admit a trait-object conversion only from the operand's own reference type to an object reference of the same
 /// mutability. Whether the referent implements the object is rustc's to prove when it builds the conversion.
 pub(super) fn trait_object_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     value: &Operand,
     source: &PlanType,
@@ -478,7 +489,11 @@ pub(super) fn trait_object_result(
 }
 
 /// Admit address observation only for a thin raw pointer, retaining the existing refusal for unsized pointees.
-pub(super) fn pointer_address_result(plan: &Plan, function: &Function, pointer: &Operand) -> Result<Scalar, PlanError> {
+pub(super) fn pointer_address_result(
+    plan: &DeclarationInputs<'_>,
+    function: &Function,
+    pointer: &Operand,
+) -> Result<Scalar, PlanError> {
     let Scalar::RawPointer(_, elements) = operand(plan, function, pointer)? else {
         return Err(invalid(function, "address observation requires a raw pointer"));
     };
@@ -495,7 +510,7 @@ pub(super) fn pointer_address_result(plan: &Plan, function: &Function, pointer: 
 
 /// Form the exact borrowed carrier, rejecting mutable reborrows through a shared owner before native MIR construction.
 pub(super) fn borrow_result(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     value: &Place,
     mutable: bool,
@@ -682,7 +697,11 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
 /// Hash implementations are verified against native callee bounds before MIR. Enum payload derivation keeps the
 /// stricter [`hashable_model`] and [`hashable_enum`] authority. Lowering separately refuses keyed dictionary lookups
 /// whose runtime also bounds Display.
-pub(super) fn validate_array_length(plan: &Plan, function: &Function, ty: Scalar) -> Result<(), PlanError> {
+pub(super) fn validate_array_length(
+    plan: &DeclarationInputs<'_>,
+    function: &Function,
+    ty: Scalar,
+) -> Result<(), PlanError> {
     match ty {
         Scalar::Generator(_, depth)
         | Scalar::GeneratorMutRef(_, depth)
@@ -779,7 +798,7 @@ pub(super) fn validate_array_length(plan: &Plan, function: &Function, ty: Scalar
 
 /// Check a formatting array's exact length and each element against its declared destination type.
 pub(super) fn validate_array(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     values: &[Operand],
     expected: &Scalar,

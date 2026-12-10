@@ -134,7 +134,7 @@ pub(super) fn has_opaque_return_abi(tcx: TyCtxt<'_>, output: rustc_middle::ty::T
 /// refused, while the layout's other fields stay usable. No refinement is needed when every planned type matches.
 pub(super) fn verify_library_layouts(
     tcx: TyCtxt<'_>,
-    plan: &Plan,
+    plan: &super::PlanReader,
     verification: &mut super::VerifiedExternals,
 ) -> Result<Option<Plan>, PlanError> {
     let mut opaque = Vec::new();
@@ -150,7 +150,7 @@ pub(super) fn verify_library_layouts(
     if opaque.is_empty() {
         return Ok(None);
     }
-    let mut refined = plan.clone();
+    let mut refined = (**plan).clone();
     for (owner, slot) in opaque {
         let model = &mut refined.models[owner];
         let index = i64::try_from(slot).map_err(|_| PlanError::Unsupported {
@@ -161,7 +161,7 @@ pub(super) fn verify_library_layouts(
         model.unavailable_native_fields.push(index);
     }
     // The unit's entry was checked before the session began; every declaration and body contract is checked again.
-    validation::validate(&refined, true)?;
+    validation::validate(&plan.declarations_for(&refined), &refined.functions, true)?;
     Ok(Some(refined))
 }
 
@@ -344,8 +344,12 @@ pub(super) fn enum_items(
 }
 
 /// Give each generic external declared without type arguments its own inferred ones. Its call keeps the admitted
-/// lookup key and resolves this same refined record for both verification and MIR construction.
-pub(super) fn instantiate_generic_externals(tcx: TyCtxt<'_>, plan: &Plan) -> Result<Option<Plan>, PlanError> {
+/// lookup key and resolves this same refined record for both verification and MIR construction. Return the positions
+/// in declaration order so the reader can preserve the original keys without retaining the old plan.
+pub(super) fn instantiate_generic_externals(
+    tcx: TyCtxt<'_>,
+    plan: &Plan,
+) -> Result<Option<(Plan, Vec<usize>)>, PlanError> {
     let mut inferred = Vec::new();
     for (index, external) in plan.externals.iter().enumerate() {
         if !external.type_arguments.is_empty() {
@@ -364,10 +368,14 @@ pub(super) fn instantiate_generic_externals(tcx: TyCtxt<'_>, plan: &Plan) -> Res
         return Ok(None);
     }
     let mut instantiated = plan.clone();
-    for (index, types) in inferred {
-        instantiated.externals[index].type_arguments = types;
-    }
-    Ok(Some(instantiated))
+    let positions = inferred
+        .into_iter()
+        .map(|(index, types)| {
+            instantiated.externals[index].type_arguments = types;
+            index
+        })
+        .collect();
+    Ok(Some((instantiated, positions)))
 }
 
 /// Check every foreign alias's arity and parameter kinds before any native type query can expand an alias.
@@ -398,7 +406,7 @@ pub(super) fn verify_library_argument_profiles(
             });
         }
     }
-    for index in validation::library_model_order(plan)? {
+    for index in validation::library_model_order(&plan.models, &plan.enums)? {
         let model = &plan.models[index];
         if model.library_item.is_empty() {
             continue;

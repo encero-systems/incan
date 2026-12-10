@@ -60,6 +60,7 @@ mod model_debug;
 mod model_emit;
 mod native_attributes;
 mod native_crates;
+mod native_declarations;
 mod native_loans;
 mod native_plan_report;
 mod native_search;

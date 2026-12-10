@@ -172,6 +172,8 @@ fn slice_input_plans_pass_validation() -> Result<(), Box<dyn std::error::Error>>
     else {
         return Err("missing slice input plan".into());
     };
-    super::validate(&plan, true)?;
+    let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
+    let declarations = crate::native_declarations::DeclarationInputs::from_plan(&plan, &indexes);
+    super::validate(&declarations, &plan.functions, true)?;
     Ok(())
 }

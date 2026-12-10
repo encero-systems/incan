@@ -3,6 +3,7 @@
 use crate::error::PlanError;
 use crate::identity::DriverIdentity;
 use crate::native_crates::native_roots;
+use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
 use crate::plan::{CalleeKind, Carrier, Plan, PlanType, TerminatorKind};
 use crate::spans::Sources;
 use crate::{bodies, callees, declarations, types, union_debug, validation, value_enum_serde};
@@ -143,7 +144,8 @@ pub fn compile(
     let features = declared_features(access)?;
 
     // ---- Validated source plan ----
-    validate_compile_plan(&plan, kind, crate_name)?;
+    let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
+    validate_compile_plan(&plan, &indexes, kind, crate_name)?;
     timing.mark("validated_plan");
 
     // ---- Optional shared native dependencies ----
@@ -170,6 +172,7 @@ pub fn compile(
         crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
     let mut reader = PlanReader::for_unit(
         Arc::new(plan),
+        indexes,
         plan_record_report,
         compact_definitions,
         kind == UnitKind::Program,
@@ -246,9 +249,15 @@ pub fn compile(
 }
 
 /// Admit the plan and the crate name before acquiring native compilation state.
-fn validate_compile_plan(plan: &Plan, kind: UnitKind, crate_name: &str) -> Result<(), DriverError> {
-    write_validation_report(plan, kind)?;
-    validation::validate(plan, kind != UnitKind::Program)?;
+fn validate_compile_plan(
+    plan: &Plan,
+    indexes: &DeclarationIndexes,
+    kind: UnitKind,
+    crate_name: &str,
+) -> Result<(), DriverError> {
+    let declarations = DeclarationInputs::from_plan(plan, indexes);
+    write_validation_report(&declarations, &plan.functions, kind)?;
+    validation::validate(&declarations, &plan.functions, kind != UnitKind::Program)?;
     if crate_name.is_empty() || !crate_name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
         return Err(DriverError::Invocation("crate name must be a Rust identifier".into()));
     }
@@ -276,10 +285,14 @@ fn publish_loader_witness(
 }
 
 /// Keep the optional first-refusal report ahead of the normal validation result.
-fn write_validation_report(plan: &Plan, kind: UnitKind) -> Result<(), DriverError> {
+fn write_validation_report(
+    declarations: &DeclarationInputs<'_>,
+    bodies: &[incan_mir_plan_native::FunctionSlot],
+    kind: UnitKind,
+) -> Result<(), DriverError> {
     if let Some(path) = incan_driver::invocation_inputs::setting("INCAN_DIRECT_VALIDATION_REPORT") {
         let mut report = String::new();
-        for refusal in validation::refusals(plan, kind != UnitKind::Program) {
+        for refusal in validation::refusals(declarations, bodies, kind != UnitKind::Program) {
             report.push_str(&refusal.to_string().replace('\n', " "));
             report.push('\n');
         }

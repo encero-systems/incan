@@ -1,9 +1,9 @@
 //! Function body validation: locals, places, field projections, operands and control-flow edges.
 
 use super::{
-    BTreeSet, BorrowedAliasInventory, CalleeKind, Constant, DeriveId, Function, Operand, OperandKind, Place, Plan,
-    PlanError, PlanType, Projection, Scalar, StatementKind, TerminatorKind, Unwind, carried_output, derives,
-    enum_declaration, external_signature_type, identifier, invalid, model, range_field_types, rvalue, scalar,
+    BTreeSet, BorrowedAliasInventory, CalleeKind, Constant, DeclarationInputs, DeriveId, Function, Operand,
+    OperandKind, Place, PlanError, PlanType, Projection, Scalar, StatementKind, TerminatorKind, Unwind, carried_output,
+    derives, enum_declaration, external_signature_type, identifier, invalid, model, range_field_types, rvalue, scalar,
     sized_numeric, source_parameter_type, source_return_type, span, terminator, validate_array_length,
     validate_model_type,
 };
@@ -13,12 +13,12 @@ use super::{
 /// result needs its own retained relationship. Validated future boxing frames also admit the exact native inputs
 /// whose loans their constructor lifetime retains.
 pub(super) fn validate_function(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     borrowed_aliases: &BorrowedAliasInventory,
 ) -> Result<(), PlanError> {
     span(&function.span)?;
-    let outputs = match carried_output(plan, function) {
+    let outputs = match carried_output(plan.enums, &function.return_type, &function.signature_lifetimes) {
         Some(carrier) => crate::declarations::standard_carrier(carrier).1,
         None => vec![function.return_type.clone()],
     };
@@ -117,7 +117,7 @@ pub(super) fn validate_function(
 }
 
 /// A boxing shim retains an exact parameter frame and a proven source coroutine or canonical native callee.
-pub(super) fn validate_future_constructor(plan: &Plan, function: &Function) -> Result<(), PlanError> {
+pub(super) fn validate_future_constructor(plan: &DeclarationInputs<'_>, function: &Function) -> Result<(), PlanError> {
     let Some(callee) = &function.future_callee else {
         return Ok(());
     };
@@ -138,12 +138,10 @@ pub(super) fn validate_future_constructor(plan: &Plan, function: &Function) -> R
     match &callee.kind {
         CalleeKind::Planned(name) => {
             let target = plan
-                .functions
-                .iter()
-                .find(|target| target.name == *name)
+                .function(name)
                 .ok_or_else(|| invalid(function, "unsupported missing future source declaration"))?;
             if !target.is_async
-                || target.return_type != *output
+                || target.return_type != output
                 || target.parameters.len() != function.parameters.len()
                 || target
                     .parameters
@@ -233,7 +231,7 @@ pub(super) fn field_owner(function: &Function, ty: Scalar, dereference: bool) ->
 
 /// Validate one field against its retained tuple or nominal layout before allowing another path step.
 pub(super) fn projected_field(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     owner: Scalar,
     slot: i64,
@@ -274,7 +272,7 @@ pub(super) fn projected_field(
 
 /// Validate each enum downcast against the exact owner, active variant slot, and retained payload field type.
 pub(super) fn projected_variant_field(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     owner: Scalar,
     variant: i64,
@@ -285,7 +283,7 @@ pub(super) fn projected_variant_field(
     let Scalar::Enum(owner) = owner else {
         return Err(invalid(function, "variant projection requires an enum owner"));
     };
-    let declaration = enum_declaration(plan, owner).ok_or_else(|| invalid(function, "unknown enum owner"))?;
+    let declaration = enum_declaration(plan.enums, owner).ok_or_else(|| invalid(function, "unknown enum owner"))?;
     let field = usize::try_from(variant)
         .ok()
         .and_then(|index| declaration.variants.get(index))
@@ -297,7 +295,7 @@ pub(super) fn projected_variant_field(
 
 /// Resolve checked arithmetic, list dereferences, and nominal projections, verifying reference shape and canonical
 /// pointee or field type.
-pub(super) fn place(plan: &Plan, function: &Function, value: &Place) -> Result<Scalar, PlanError> {
+pub(super) fn place(plan: &DeclarationInputs<'_>, function: &Function, value: &Place) -> Result<Scalar, PlanError> {
     span(&value.span)?;
     let ty = local(function, value.local)?;
     match &value.projection {
@@ -307,7 +305,8 @@ pub(super) fn place(plan: &Plan, function: &Function, value: &Place) -> Result<S
             let Scalar::Enum(owner) = ty else {
                 return Err(invalid(function, "variant projection requires an enum owner"));
             };
-            let declaration = enum_declaration(plan, owner).ok_or_else(|| invalid(function, "unknown enum owner"))?;
+            let declaration =
+                enum_declaration(plan.enums, owner).ok_or_else(|| invalid(function, "unknown enum owner"))?;
             let field = usize::try_from(*variant)
                 .ok()
                 .and_then(|index| declaration.variants.get(index))
@@ -426,7 +425,7 @@ pub(super) fn unwind(function: &Function, action: &Unwind, cleanup: bool) -> Res
 }
 
 /// Infer a source operand's exact scalar representation.
-pub(super) fn operand(plan: &Plan, function: &Function, value: &Operand) -> Result<Scalar, PlanError> {
+pub(super) fn operand(plan: &DeclarationInputs<'_>, function: &Function, value: &Operand) -> Result<Scalar, PlanError> {
     span(&value.span)?;
     match &value.kind {
         OperandKind::Copy(value) => {
@@ -444,7 +443,7 @@ pub(super) fn operand(plan: &Plan, function: &Function, value: &Operand) -> Resu
             {
                 return Ok(ty);
             }
-            if matches!(ty, Scalar::Enum(index) if enum_declaration(plan, index).is_none_or(|value| {
+            if matches!(ty, Scalar::Enum(index) if enum_declaration(plan.enums, index).is_none_or(|value| {
                 !value
                     .derives
                     .iter()

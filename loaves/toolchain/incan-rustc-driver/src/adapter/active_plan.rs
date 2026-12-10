@@ -2,6 +2,7 @@
 
 use super::query_inputs::{ExternalSite, QueryInputs};
 use super::{Arc, DriverError, Path, Plan, TyCtxt};
+use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
 use incan_mir_plan_native::AdmittedDefinition;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
@@ -50,37 +51,35 @@ impl DefinitionInput {
 /// ineligible for native incremental reuse.
 pub(crate) struct PlanReader {
     plan: Arc<Plan>,
-    original: Option<Arc<Plan>>,
-    by_name: HashMap<String, usize>,
-    function_inputs: HashMap<String, DefinitionInput>,
-    alias_inputs: HashMap<String, DefinitionInput>,
+    /// External positions whose original checked type arguments were empty before native inference.
+    inferred_externals: Option<Arc<[usize]>>,
+    indexes: Arc<DeclarationIndexes>,
+    function_inputs: Arc<HashMap<String, DefinitionInput>>,
+    alias_inputs: Arc<HashMap<String, DefinitionInput>>,
     named_items: OnceLock<HashMap<String, DefId>>,
     partition: bool,
     pub(super) query_inputs: Arc<QueryInputs>,
 }
 
 impl PlanReader {
-    /// Open the unit's records and retain its declaration namespace across metadata refinement.
+    /// Authenticate per-function products and retain the unit's indexed declarations across metadata refinement.
     pub(super) fn for_unit(
         plan: Arc<Plan>,
+        indexes: DeclarationIndexes,
         report: Option<&Path>,
         compact: Vec<AdmittedDefinition>,
         partition: bool,
     ) -> Result<Self, String> {
-        let mut reader = Self::new(plan, report, compact)?;
-        reader.partition = partition;
-        Ok(reader)
-    }
-
-    /// Issue independent HIR input owners for a request with an incremental session.
-    pub(super) fn issue_query_inputs(&mut self) -> Result<(), String> {
-        self.query_inputs = Arc::new(QueryInputs::issued(self)?);
-        Ok(())
-    }
-
-    /// Authenticate the native-interface and every per-function product before exposing query answers.
-    fn new(plan: Arc<Plan>, report: Option<&Path>, compact: Vec<AdmittedDefinition>) -> Result<Self, String> {
-        let mut reader = Self::with_inputs(plan, HashMap::new(), HashMap::new());
+        let mut reader = Self {
+            plan,
+            inferred_externals: None,
+            indexes: Arc::new(indexes),
+            function_inputs: Arc::default(),
+            alias_inputs: Arc::default(),
+            named_items: OnceLock::new(),
+            partition,
+            query_inputs: Arc::default(),
+        };
         let compact = reader.index_compact_definitions(compact)?;
         let strict = !compact.is_empty();
         let Some(report) = report else {
@@ -96,13 +95,13 @@ impl PlanReader {
                 if interface.plan.is_empty() {
                     return Err("native-interface record has no encoded plan".into());
                 }
-                reader.function_inputs = reader.read_function_inputs(report, compact)?;
+                reader.function_inputs = Arc::new(reader.read_function_inputs(report, compact)?);
             }
             // Without the whole-unit interface, the report's events and definitions must name every active function;
             // otherwise the unit stays an ordinary compilation, ineligible for native incremental reuse.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 match reader.read_function_inputs(report, compact) {
-                    Ok(inputs) => reader.function_inputs = inputs,
+                    Ok(inputs) => reader.function_inputs = Arc::new(inputs),
                     Err(reason) if strict => return Err(reason),
                     Err(reason) => {
                         tracing::debug!(target: "incan::invocation", %reason, "native incremental reuse unavailable");
@@ -112,30 +111,14 @@ impl PlanReader {
             }
             Err(error) => return Err(format!("cannot read native-interface record: {error}")),
         }
-        reader.alias_inputs = Self::layout_inputs(&reader.plan)?;
+        reader.alias_inputs = Arc::new(Self::layout_inputs(&reader.plan)?);
         Ok(reader)
     }
 
-    /// Index the plan's functions by name, the first position winning, beside the given function and layout inputs.
-    fn with_inputs(
-        plan: Arc<Plan>,
-        function_inputs: HashMap<String, DefinitionInput>,
-        alias_inputs: HashMap<String, DefinitionInput>,
-    ) -> Self {
-        let mut by_name = HashMap::new();
-        for (position, function) in plan.functions.iter().enumerate() {
-            by_name.entry(function.name.to_string()).or_insert(position);
-        }
-        Self {
-            plan,
-            original: None,
-            by_name,
-            function_inputs,
-            alias_inputs,
-            named_items: OnceLock::new(),
-            partition: false,
-            query_inputs: Arc::default(),
-        }
+    /// Issue independent HIR input owners for a request with an incremental session.
+    pub(super) fn issue_query_inputs(&mut self) -> Result<(), String> {
+        self.query_inputs = Arc::new(QueryInputs::issued(self)?);
+        Ok(())
     }
 
     /// Whether every active function's authenticated record input was read, so native incremental reuse is sound.
@@ -143,13 +126,25 @@ impl PlanReader {
         !self.function_inputs.is_empty()
     }
 
+    /// Validate refined declaration values at the same indexed positions as the input unit.
+    pub(super) fn declarations_for<'a>(&'a self, refined: &'a Plan) -> DeclarationInputs<'a> {
+        DeclarationInputs::from_plan(refined, &self.indexes)
+    }
+
     /// Keep authenticated definition inputs when native metadata refines only invocation-local plan facts.
-    pub(super) fn with_plan(&self, plan: Arc<Plan>) -> Self {
-        let mut reader = Self::with_inputs(plan, self.function_inputs.clone(), self.alias_inputs.clone());
-        reader.original = Some(Arc::clone(self.original.as_ref().unwrap_or(&self.plan)));
-        reader.partition = self.partition;
-        reader.query_inputs = Arc::clone(&self.query_inputs);
-        reader
+    pub(super) fn with_plan(&self, plan: Arc<Plan>, inferred_externals: Option<Vec<usize>>) -> Self {
+        Self {
+            plan,
+            inferred_externals: inferred_externals
+                .map(Arc::from)
+                .or_else(|| self.inferred_externals.clone()),
+            indexes: Arc::clone(&self.indexes),
+            function_inputs: Arc::clone(&self.function_inputs),
+            alias_inputs: Arc::clone(&self.alias_inputs),
+            named_items: OnceLock::new(),
+            partition: self.partition,
+            query_inputs: Arc::clone(&self.query_inputs),
+        }
     }
 
     /// Validate each authenticated compact definition against the existing indexed active plan exactly once.
@@ -313,7 +308,7 @@ impl PlanReader {
     fn contains_active_function(&self, name: &str) -> bool {
         #[cfg(test)]
         tests::record_active_function_probe();
-        self.by_name.contains_key(name)
+        self.indexes.function(name).is_some()
     }
 
     /// Fingerprint the inputs read by the native alias query. Rustc tracks ordinary declarations and layout
@@ -367,7 +362,9 @@ impl PlanReader {
 
     /// Find one active function by its indexed name and borrow the existing slot's value.
     pub(super) fn function(&self, name: &str) -> Option<&crate::plan::Function> {
-        self.by_name.get(name).map(|position| &*self.plan.functions[*position])
+        self.indexes
+            .function(name)
+            .map(|position| &*self.plan.functions[position])
     }
 
     /// Select the checked external signature used for disambiguation or a call site's const-argument equation.
@@ -379,14 +376,23 @@ impl PlanReader {
         types: &[crate::plan::PlanType],
         site: ExternalSite<'_>,
     ) -> Result<&crate::plan::ExternalFunction, super::PlanError> {
-        let original = self.original.as_deref().unwrap_or(&self.plan);
-        let (index, _) = original
-            .externals
+        let index = self
+            .indexes
+            .externals(path)
             .iter()
-            .enumerate()
-            .find(|(_, external)| {
-                external.path == path
-                    && external.type_arguments == types
+            .copied()
+            .find(|&index| {
+                let external = &self.externals[index];
+                let inferred = self
+                    .inferred_externals
+                    .as_deref()
+                    .is_some_and(|indices| indices.binary_search(&index).is_ok());
+                let checked_types = if inferred {
+                    &[]
+                } else {
+                    external.type_arguments.as_slice()
+                };
+                checked_types == types
                     && match site {
                         ExternalSite::Signature => true,
                         ExternalSite::Call(span) => external.span == *span,
@@ -458,7 +464,7 @@ impl PlanReader {
                         continue;
                     };
                     let name = symbol.as_str();
-                    if self.by_name.contains_key(name) && self.function_at(tcx, item.owner_id.def_id).is_none() {
+                    if self.indexes.function(name).is_some() && self.function_at(tcx, item.owner_id.def_id).is_none() {
                         continue;
                     }
                     items.entry(name.to_owned()).or_insert(definition);
@@ -555,6 +561,16 @@ mod tests {
         Plan::new(Vec::new(), Vec::new(), functions, Vec::new(), span)
     }
 
+    /// Open the fixture with the same declaration lookup as an ordinary compilation.
+    fn fixture_reader(
+        plan: Plan,
+        report: &std::path::Path,
+        compact: Vec<AdmittedDefinition>,
+    ) -> Result<PlanReader, String> {
+        let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
+        PlanReader::for_unit(Arc::new(plan), indexes, Some(report), compact, false)
+    }
+
     fn definitions(names: &[&str]) -> Result<Vec<u8>, String> {
         let listed: Vec<AdmittedDefinition> = names
             .iter()
@@ -578,7 +594,7 @@ mod tests {
         let names = ["main", "__incan_closure_main_0"];
         std::fs::write(report.path().join(NATIVE_DEFINITIONS), definitions(&names)?)?;
         ACTIVE_FUNCTION_PROBES.set(0);
-        let reader = PlanReader::new(Arc::new(plan(&names)), Some(report.path()), Vec::new())?;
+        let reader = fixture_reader(plan(&names), report.path(), Vec::new())?;
         assert_eq!(
             ACTIVE_FUNCTION_PROBES.replace(0),
             names.len(),
@@ -587,7 +603,7 @@ mod tests {
         assert!(reader.has_record_inputs());
         assert!(names.iter().all(|name| reader.function_input(name).is_some()));
         std::fs::write(report.path().join(NATIVE_DEFINITIONS), definitions(&names[..1])?)?;
-        let partial = PlanReader::new(Arc::new(plan(&names)), Some(report.path()), Vec::new())?;
+        let partial = fixture_reader(plan(&names), report.path(), Vec::new())?;
         assert!(!partial.has_record_inputs());
         Ok(())
     }
@@ -643,7 +659,7 @@ mod tests {
                 std::fs::write(report.path().join(native_interface_filename()), &interface)?;
             }
             ACTIVE_FUNCTION_PROBES.set(0);
-            let read = |compact| PlanReader::new(Arc::new(plan.clone()), Some(report.path()), compact);
+            let read = |compact| fixture_reader(plan.clone(), report.path(), compact);
             let reader = read(vec![compact.clone()])?;
             let names = ["__incan_probe_helper", "probe_run"];
             let covered = names

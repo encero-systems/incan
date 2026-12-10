@@ -1,9 +1,10 @@
 //! Generic and concrete model, enum and static layouts, and library argument models.
 
 use super::{
-    BTreeSet, Carrier, ConstructorId, Function, GenericLayoutType, Numeric, Plan, PlanError, PlanType, Scalar,
-    checked_list_leaf_type, constructors, external_signature_type, identifier, invalid, scalar, source_signature_type,
-    span, tuple_element_type, valid_library_item, valid_nominal_derives, valid_serde_names, validate_model_type,
+    BTreeSet, Carrier, ConstructorId, DeclarationInputs, GenericLayoutType, Numeric, PlanError, PlanType, Scalar,
+    checked_list_leaf_type, constructors, external_signature_type, identifier, invalid_declaration, scalar,
+    source_signature_type, span, tuple_element_type, valid_library_item, valid_nominal_derives, valid_serde_names,
+    validate_model_type,
 };
 use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::derives::{self, DeriveId};
@@ -11,15 +12,14 @@ use std::collections::BTreeMap;
 
 /// Admit generic ADT binders and field types before AST injection, rejecting collisions with concrete layouts and
 /// functions. Native layout verification separately validates every concrete alias against its instantiated ADT.
-pub(super) fn validate_generic_models(plan: &Plan) -> Result<(), PlanError> {
+pub(super) fn validate_generic_models(plan: &DeclarationInputs<'_>) -> Result<(), PlanError> {
     let mut names: BTreeSet<_> = plan
-        .functions
-        .iter()
-        .map(|value| value.name.as_str())
+        .functions()
+        .map(|value| value.name)
         .chain(plan.models.iter().map(|value| value.name.as_str()))
         .chain(plan.enums.iter().map(|value| value.name.as_str()))
         .collect();
-    for model in &plan.generic_models {
+    for model in plan.generic_models {
         span(&model.span)?;
         let parameters = model.parameters.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let mut fields = BTreeSet::new();
@@ -61,16 +61,15 @@ pub(super) fn validate_generic_models(plan: &Plan) -> Result<(), PlanError> {
 }
 
 /// Admit generic enum templates independently of closed aliases; their variants remain source ordered and exact.
-pub(super) fn validate_generic_enums(plan: &Plan) -> Result<(), PlanError> {
+pub(super) fn validate_generic_enums(plan: &DeclarationInputs<'_>) -> Result<(), PlanError> {
     let mut names: BTreeSet<_> = plan
-        .functions
-        .iter()
-        .map(|value| value.name.as_str())
+        .functions()
+        .map(|value| value.name)
         .chain(plan.models.iter().map(|value| value.name.as_str()))
         .chain(plan.enums.iter().map(|value| value.name.as_str()))
         .chain(plan.generic_models.iter().map(|value| value.name.as_str()))
         .collect();
-    for value in &plan.generic_enums {
+    for value in plan.generic_enums {
         span(&value.span)?;
         let parameters = value.parameters.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let mut variants = BTreeSet::new();
@@ -143,9 +142,12 @@ pub(super) fn generic_field_type(ty: &GenericLayoutType, parameters: &BTreeSet<&
 /// Validate model and newtype metadata before declaration injection; size cycles are checked separately.
 /// Function-pointer fields keep Copy storage, while reusable captured callables own their environments. Borrowed
 /// and consuming callable fields require separate lifetime and invocation contracts and remain refused.
-pub(super) fn validate_models(plan: &Plan, borrowed_aliases: &BorrowedAliasInventory) -> Result<(), PlanError> {
-    let mut names: BTreeSet<_> = plan.functions.iter().map(|function| function.name.clone()).collect();
-    for declaration in &plan.models {
+pub(super) fn validate_models(
+    plan: &DeclarationInputs<'_>,
+    borrowed_aliases: &BorrowedAliasInventory,
+) -> Result<(), PlanError> {
+    let mut names: BTreeSet<_> = plan.functions().map(|function| function.name.to_owned()).collect();
+    for declaration in plan.models {
         span(&declaration.span)?;
         let tuple = declaration.fields.len() == 1 && declaration.fields[0].name == "0";
         // A native Copy capability is verified against the linked type; no derives are synthesized on its alias.
@@ -259,19 +261,23 @@ pub(super) fn opaque_native_fields_valid(declaration: &crate::plan::ModelDeclara
 
 /// Order native aliases after their argument dependencies, including referents, before metadata type queries run.
 /// Local loans still require native MIR checking; aliases introduce no source lifetime binders.
-pub(crate) fn library_model_order(plan: &Plan) -> Result<Vec<usize>, PlanError> {
+pub(crate) fn library_model_order(
+    models: &[crate::plan::ModelDeclaration],
+    enums: &[crate::plan::EnumDeclaration],
+) -> Result<Vec<usize>, PlanError> {
     let mut visiting = BTreeSet::new();
     let mut complete = BTreeSet::new();
     let mut ordered = Vec::new();
-    for index in 0..plan.models.len() {
-        visit_library_arguments(plan, index, &mut visiting, &mut complete, &mut ordered)?;
+    for index in 0..models.len() {
+        visit_library_arguments(models, enums, index, &mut visiting, &mut complete, &mut ordered)?;
     }
     Ok(ordered)
 }
 
 /// Resolve only declared argument edges before querying an alias's native type or evaluating its bounds.
-pub(super) fn visit_library_arguments(
-    plan: &Plan,
+fn visit_library_arguments(
+    models: &[crate::plan::ModelDeclaration],
+    enums: &[crate::plan::EnumDeclaration],
     index: usize,
     visiting: &mut BTreeSet<usize>,
     complete: &mut BTreeSet<usize>,
@@ -280,7 +286,7 @@ pub(super) fn visit_library_arguments(
     if complete.contains(&index) {
         return Ok(());
     }
-    let declaration = plan.models.get(index).ok_or_else(|| PlanError::Unsupported {
+    let declaration = models.get(index).ok_or_else(|| PlanError::Unsupported {
         function: "stdlib layout argument".into(),
         reason: "argument names no retained model".into(),
     })?;
@@ -292,10 +298,10 @@ pub(super) fn visit_library_arguments(
     }
     let mut dependencies = BTreeSet::new();
     for argument in &declaration.library_type_arguments {
-        library_argument_models(plan, argument, &mut BTreeSet::new(), &mut dependencies)?;
+        library_argument_models(enums, argument, &mut BTreeSet::new(), &mut dependencies)?;
     }
     for dependency in dependencies {
-        visit_library_arguments(plan, dependency, visiting, complete, ordered)?;
+        visit_library_arguments(models, enums, dependency, visiting, complete, ordered)?;
     }
     visiting.remove(&index);
     complete.insert(index);
@@ -334,22 +340,27 @@ pub(super) fn integer(ty: &Scalar) -> bool {
 }
 
 /// Resolve a source enum layout by its validated plan index.
-pub(super) fn enum_declaration(plan: &Plan, index: i64) -> Option<&crate::plan::EnumDeclaration> {
-    usize::try_from(index).ok().and_then(|index| plan.enums.get(index))
+pub(super) fn enum_declaration(
+    enums: &[crate::plan::EnumDeclaration],
+    index: i64,
+) -> Option<&crate::plan::EnumDeclaration> {
+    usize::try_from(index).ok().and_then(|index| enums.get(index))
 }
 
 /// Reject malformed enum layouts and unsupported derives; validate exact forward references before size-cycle checks.
 /// Native Option/Result carriers and library enums retain their checked borrowed payloads; source-owned enum fields
 /// remain limited to source signature types. Library Copy and Clone markers are capabilities verified against rustc,
 /// not requests to synthesize derive implementations on the native alias.
-pub(super) fn validate_enums(plan: &Plan, borrowed_aliases: &BorrowedAliasInventory) -> Result<(), PlanError> {
+pub(super) fn validate_enums(
+    plan: &DeclarationInputs<'_>,
+    borrowed_aliases: &BorrowedAliasInventory,
+) -> Result<(), PlanError> {
     let mut names: BTreeSet<_> = plan
-        .functions
-        .iter()
-        .map(|value| &value.name)
-        .chain(plan.models.iter().map(|value| &value.name))
+        .functions()
+        .map(|value| value.name)
+        .chain(plan.models.iter().map(|value| value.name.as_str()))
         .collect();
-    for declaration in &plan.enums {
+    for declaration in plan.enums {
         span(&declaration.span)?;
         let error = || PlanError::Invalid {
             function: declaration.name.clone(),
@@ -381,7 +392,7 @@ pub(super) fn validate_enums(plan: &Plan, borrowed_aliases: &BorrowedAliasInvent
         if (declaration.member_debug && !member_debug_layout(declaration))
             || (!declaration.raw_kind.is_empty() && !raw_value_layout(declaration))
             || !identifier(&declaration.name)
-            || !names.insert(&declaration.name)
+            || !names.insert(declaration.name.as_str())
             || declaration.variants.is_empty()
             || !valid_library_item(&declaration.library_item)
             || (declaration.library_item.is_empty() && !declaration.library_type_arguments.is_empty())
@@ -483,18 +494,16 @@ pub(super) fn member_debug_layout(declaration: &crate::plan::EnumDeclaration) ->
 
 /// Require each computed static cell to own a distinct slot and to name a planned initializer that takes no
 /// parameters and returns exactly the cell's value type.
-pub(super) fn validate_statics(plan: &Plan) -> Result<(), PlanError> {
+pub(super) fn validate_statics(plan: &DeclarationInputs<'_>) -> Result<(), PlanError> {
     let mut slots = BTreeSet::new();
-    for cell in &plan.statics {
+    for cell in plan.statics {
         span(&cell.span)?;
         let initializer = plan
-            .functions
-            .iter()
-            .find(|function| function.name == cell.initializer)
+            .function(&cell.initializer)
             .ok_or_else(|| PlanError::UnknownCallee(cell.initializer.clone()))?;
-        if !slots.insert(cell.slot) || !initializer.parameters.is_empty() || initializer.return_type != cell.ty {
-            return Err(invalid(
-                initializer,
+        if !slots.insert(cell.slot) || !initializer.parameters.is_empty() || initializer.return_type != &cell.ty {
+            return Err(invalid_declaration(
+                initializer.name,
                 "static cell slot or initializer signature is invalid",
             ));
         }
@@ -519,7 +528,7 @@ pub(super) fn raw_value_layout(declaration: &crate::plan::EnumDeclaration) -> bo
 }
 
 /// Reject infinitely sized by-value nominal/enum layouts while allowing cycles behind collections and references.
-pub(super) fn validate_value_layouts(plan: &Plan) -> Result<(), PlanError> {
+pub(super) fn validate_value_layouts(plan: &DeclarationInputs<'_>) -> Result<(), PlanError> {
     let mut visiting = BTreeSet::new();
     let mut complete = BTreeSet::new();
     for (index, declaration) in plan.models.iter().enumerate() {
@@ -533,7 +542,7 @@ pub(super) fn validate_value_layouts(plan: &Plan) -> Result<(), PlanError> {
 
 /// Walk only direct ownership edges; collection leaves are validated separately and do not affect native size.
 pub(super) fn visit_value_layout(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     is_enum: bool,
     index: usize,
     name: &str,
@@ -578,8 +587,8 @@ pub(super) fn visit_value_layout(
 
 /// Collect model aliases required by an argument before AST materialization. A native enum alias depends on its type
 /// arguments, not its payload fields; a Box-linked native enum must not become an invented alias dependency cycle.
-pub(super) fn library_argument_models(
-    plan: &Plan,
+fn library_argument_models(
+    declarations: &[crate::plan::EnumDeclaration],
     ty: &PlanType,
     enums: &mut BTreeSet<i64>,
     models: &mut BTreeSet<usize>,
@@ -593,15 +602,15 @@ pub(super) fn library_argument_models(
         }
         PlanType::Enum(index, _) | PlanType::EnumRef(index, _) | PlanType::EnumMutRef(index, _) => {
             if enums.insert(*index) {
-                if let Some(declaration) = enum_declaration(plan, *index) {
+                if let Some(declaration) = enum_declaration(declarations, *index) {
                     if !declaration.library_item.is_empty() {
                         for argument in &declaration.library_type_arguments {
-                            library_argument_models(plan, argument, enums, models)?;
+                            library_argument_models(declarations, argument, enums, models)?;
                         }
                         return Ok(());
                     }
                     for field in declaration.variants.iter().flat_map(|variant| &variant.fields) {
-                        library_argument_models(plan, field, enums, models)?;
+                        library_argument_models(declarations, field, enums, models)?;
                     }
                 }
             }
@@ -614,19 +623,19 @@ pub(super) fn library_argument_models(
         | PlanType::SetMutRef(leaf)
         | PlanType::Generator(leaf, _)
         | PlanType::GeneratorYield(leaf, _) => {
-            library_argument_models(plan, &checked_list_leaf_type(leaf)?, enums, models)?;
+            library_argument_models(declarations, &checked_list_leaf_type(leaf)?, enums, models)?;
         }
         PlanType::Dict(left, right) | PlanType::DictRef(left, right) | PlanType::DictMutRef(left, right) => {
-            library_argument_models(plan, &checked_list_leaf_type(left)?, enums, models)?;
-            library_argument_models(plan, &checked_list_leaf_type(right)?, enums, models)?;
+            library_argument_models(declarations, &checked_list_leaf_type(left)?, enums, models)?;
+            library_argument_models(declarations, &checked_list_leaf_type(right)?, enums, models)?;
         }
         PlanType::ZipIterator(left, right) => {
-            library_argument_models(plan, &tuple_element_type(&left), enums, models)?;
-            library_argument_models(plan, &tuple_element_type(&right), enums, models)?;
+            library_argument_models(declarations, &tuple_element_type(&left), enums, models)?;
+            library_argument_models(declarations, &tuple_element_type(&right), enums, models)?;
         }
         PlanType::Tuple(elements) => {
             for element in elements {
-                library_argument_models(plan, &tuple_element_type(&element), enums, models)?;
+                library_argument_models(declarations, &tuple_element_type(&element), enums, models)?;
             }
         }
         PlanType::CallableArguments(signature)
@@ -652,7 +661,7 @@ pub(super) fn library_argument_models(
         | PlanType::FunctionPointer(signature)
         | PlanType::FunctionItem(_, signature) => {
             for component in signature {
-                library_argument_models(plan, component, enums, models)?;
+                library_argument_models(declarations, component, enums, models)?;
             }
         }
         _ => {}
@@ -666,16 +675,17 @@ pub(super) fn library_argument_models(
 /// payload reference; validation then checks the payloads instead of the alias. Without a retained contract the
 /// carrier stays an alias whose erased loan has no binder, and is refused.
 pub(crate) fn carried_output<'plan>(
-    plan: &'plan Plan,
-    function: &Function,
+    enums: &'plan [crate::plan::EnumDeclaration],
+    return_type: &PlanType,
+    signature_lifetimes: &[Vec<String>],
 ) -> Option<&'plan crate::plan::EnumDeclaration> {
-    if function.signature_lifetimes.is_empty() {
+    if signature_lifetimes.is_empty() {
         return None;
     }
-    let PlanType::Enum(index, _) = &function.return_type else {
+    let PlanType::Enum(index, _) = return_type else {
         return None;
     };
-    let carrier = enum_declaration(plan, *index)?;
+    let carrier = enum_declaration(enums, *index)?;
     if carrier.carrier == Carrier::Declared {
         return None;
     }
@@ -694,7 +704,7 @@ pub(super) struct BorrowedAliasInventory {
 
 impl BorrowedAliasInventory {
     /// Build the transitive borrowed-layout set from direct native loans and nominal storage edges.
-    pub(super) fn collect(plan: &Plan) -> Self {
+    pub(super) fn collect(plan: &DeclarationInputs<'_>) -> Self {
         let mut borrowed = BTreeSet::new();
         let mut reverse: BTreeMap<(bool, i64), BTreeSet<(bool, i64)>> = BTreeMap::new();
         for (index, declaration) in plan.models.iter().enumerate() {
@@ -755,7 +765,7 @@ impl BorrowedAliasInventory {
     }
 
     /// Return whether one structural type reaches a borrowed nominal layout or an invalid nominal reference.
-    pub(super) fn type_holds_borrow(&self, plan: &Plan, ty: &PlanType) -> bool {
+    pub(super) fn type_holds_borrow(&self, plan: &DeclarationInputs<'_>, ty: &PlanType) -> bool {
         let mut dependencies = BTreeSet::new();
         borrowed_alias_dependencies(plan, ty, &mut dependencies)
             || dependencies.iter().any(|dependency| self.borrowed.contains(dependency))
@@ -763,7 +773,11 @@ impl BorrowedAliasInventory {
 }
 
 /// Collect nominal storage edges and report a direct or invalid borrowed carrier without traversing the graph.
-fn borrowed_alias_dependencies(plan: &Plan, ty: &PlanType, dependencies: &mut BTreeSet<(bool, i64)>) -> bool {
+fn borrowed_alias_dependencies(
+    plan: &DeclarationInputs<'_>,
+    ty: &PlanType,
+    dependencies: &mut BTreeSet<(bool, i64)>,
+) -> bool {
     match ty {
         PlanType::Model(index, _) | PlanType::ModelRef(index, _) | PlanType::ModelMutRef(index, _) => {
             if usize::try_from(*index)
@@ -777,7 +791,7 @@ fn borrowed_alias_dependencies(plan: &Plan, ty: &PlanType, dependencies: &mut BT
             false
         }
         PlanType::Enum(index, _) | PlanType::EnumRef(index, _) | PlanType::EnumMutRef(index, _) => {
-            if enum_declaration(plan, *index).is_none() {
+            if enum_declaration(plan.enums, *index).is_none() {
                 return true;
             }
             dependencies.insert((true, *index));

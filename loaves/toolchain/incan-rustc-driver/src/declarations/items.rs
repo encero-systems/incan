@@ -36,7 +36,8 @@ pub fn function(
         crate::closures::constructor_return_type(function, span)
             .or_else(|| crate::futures::constructor_return_type(function, span))
             .or_else(|| {
-                crate::validation::carried_output(plan, function).map(|carrier| carried_output_ty(carrier, span))
+                crate::validation::carried_output(&plan.enums, &function.return_type, &function.signature_lifetimes)
+                    .map(|carrier| carried_output_ty(carrier, span))
             })
             .unwrap_or_else(|| return_ty(&function.return_type, span)),
     );

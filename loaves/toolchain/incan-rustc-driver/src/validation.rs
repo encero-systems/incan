@@ -7,10 +7,11 @@ use incan_mir_plan_native::record_types::{CanonicalSymbolId, DeclarationKind, Sy
 use std::collections::BTreeSet;
 
 use crate::error::PlanError;
+use crate::native_declarations::DeclarationInputs;
 use crate::plan::{
     BinaryOp, Callee, CalleeKind, Carrier, Constant, Function, GenericLayoutType, ListLeaf, Operand, OperandKind,
-    Place, Plan, PlanType, Projection, RvalueKind, SizedNumeric, SourceSpan, StatementKind, TerminatorKind, UnaryOp,
-    Unwind, list_leaf_type, range_field_types, tuple_element_type,
+    Place, PlanType, Projection, RvalueKind, SizedNumeric, SourceSpan, StatementKind, TerminatorKind, UnaryOp, Unwind,
+    list_leaf_type, range_field_types, tuple_element_type,
 };
 
 mod calls_and_terminators;
@@ -381,8 +382,13 @@ fn tuple_scalars(elements: &[crate::plan::TupleElement]) -> Vec<Scalar> {
 
 /// Describe a refusal in the containing source function.
 fn invalid(function: &Function, reason: impl Into<String>) -> PlanError {
+    invalid_declaration(&function.name, reason)
+}
+
+/// Describe a refusal using the declaration's name alone.
+fn invalid_declaration(name: &str, reason: impl Into<String>) -> PlanError {
     PlanError::Invalid {
-        function: function.name.clone(),
+        function: name.to_owned(),
         reason: reason.into(),
     }
 }
@@ -391,10 +397,14 @@ fn invalid(function: &Function, reason: impl Into<String>) -> PlanError {
 ///
 /// This pass checks references, signatures, scalar expression types, and cleanup edges. It is not an ownership
 /// checker: stage 3c must only submit checked bodies, and rustc's borrow checker remains a backstop.
-pub fn validate(plan: &Plan, library: bool) -> Result<(), PlanError> {
+pub(crate) fn validate(
+    plan: &DeclarationInputs<'_>,
+    bodies: &[incan_mir_plan_native::FunctionSlot],
+    library: bool,
+) -> Result<(), PlanError> {
     let borrowed_aliases = BorrowedAliasInventory::collect(plan);
     validate_declarations(plan, library, &borrowed_aliases)?;
-    for function in &plan.functions {
+    for function in bodies {
         validate_callable(plan, function, &borrowed_aliases)?;
     }
     Ok(())
@@ -402,12 +412,16 @@ pub fn validate(plan: &Plan, library: bool) -> Result<(), PlanError> {
 
 /// Collect each function's first adapter refusal after the shared declaration context has passed validation.
 /// A declaration failure is returned alone because individual function checks require that context.
-pub(crate) fn refusals(plan: &Plan, library: bool) -> Vec<PlanError> {
+pub(crate) fn refusals(
+    plan: &DeclarationInputs<'_>,
+    bodies: &[incan_mir_plan_native::FunctionSlot],
+    library: bool,
+) -> Vec<PlanError> {
     let borrowed_aliases = BorrowedAliasInventory::collect(plan);
     if let Err(error) = validate_declarations(plan, library, &borrowed_aliases) {
         return vec![error];
     }
-    plan.functions
+    bodies
         .iter()
         .filter_map(|function| match validate_callable(plan, function, &borrowed_aliases) {
             Ok(()) => None,
@@ -419,28 +433,31 @@ pub(crate) fn refusals(plan: &Plan, library: bool) -> Vec<PlanError> {
 
 /// Validate names, declarations, extern signatures and the entrypoint before any callable body is inspected.
 fn validate_declarations(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     library: bool,
     borrowed_aliases: &BorrowedAliasInventory,
 ) -> Result<(), PlanError> {
-    span(&plan.span)?;
+    span(plan.span)?;
     let mut names = BTreeSet::new();
-    for function in &plan.functions {
-        if !identifier(&function.name) || !names.insert(&function.name) {
-            return Err(invalid(function, "function name is invalid or duplicated"));
+    for function in plan.functions() {
+        if !identifier(function.name) || !names.insert(function.name) {
+            return Err(invalid_declaration(
+                function.name,
+                "function name is invalid or duplicated",
+            ));
         }
     }
     validate_models(plan, borrowed_aliases)?;
     validate_enums(plan, borrowed_aliases)?;
     validate_generic_models(plan)?;
     validate_generic_enums(plan)?;
-    library_model_order(plan)?;
+    library_model_order(plan.models, plan.enums)?;
     crate::checked_json::validate_roots(plan)?;
     crate::checked_json::validate_source_roots(plan)?;
     validate_value_layouts(plan)?;
     validate_statics(plan)?;
     let mut paths = Vec::new();
-    for external in &plan.externals {
+    for external in plan.externals {
         span(&external.span)?;
         for ty in external
             .parameters
@@ -484,30 +501,26 @@ fn validate_declarations(
     // A library unit has no entry point; an executable must have exactly the binary main Rust accepts.
     if !library && plan.programs.is_empty() {
         let main = plan
-            .functions
-            .iter()
-            .find(|function| function.name == "main")
+            .function("main")
             .ok_or_else(|| PlanError::UnknownCallee("main".into()))?;
         if !main.parameters.is_empty()
-            || (scalar(&main.return_type) != Scalar::Unit && !entry_result(plan, &main.return_type))
+            || (scalar(main.return_type) != Scalar::Unit && !entry_result(plan, main.return_type))
         {
-            return Err(invalid(
-                main,
+            return Err(invalid_declaration(
+                main.name,
                 "native binary main must take no parameters and return unit or a unit Result",
             ));
         }
     }
-    for name in &plan.programs {
+    for name in plan.programs {
         let entry = plan
-            .functions
-            .iter()
-            .find(|function| function.name == *name)
+            .function(name)
             .ok_or_else(|| PlanError::UnknownCallee(name.clone()))?;
         if !entry.parameters.is_empty()
-            || (scalar(&entry.return_type) != Scalar::Unit && !entry_result(plan, &entry.return_type))
+            || (scalar(entry.return_type) != Scalar::Unit && !entry_result(plan, entry.return_type))
         {
-            return Err(invalid(
-                entry,
+            return Err(invalid_declaration(
+                entry.name,
                 "selected program entry must take no parameters and return unit or a unit Result",
             ));
         }
@@ -517,7 +530,7 @@ fn validate_declarations(
 
 /// Apply the same closure, callable-storage and body checks in ordinary compilation and diagnostic enumeration.
 fn validate_callable(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     borrowed_aliases: &BorrowedAliasInventory,
 ) -> Result<(), PlanError> {
@@ -530,11 +543,11 @@ fn validate_callable(
 ///
 /// Rust's entry point reports such a result itself, printing an error through its `Debug` and failing the exit code,
 /// which is what legacy's generated main relies on; both admitted error kinds implement `Debug`.
-fn entry_result(plan: &Plan, ty: &PlanType) -> bool {
+fn entry_result(plan: &DeclarationInputs<'_>, ty: &PlanType) -> bool {
     let PlanType::Enum(index, _) = ty else {
         return false;
     };
-    let Some(declaration) = enum_declaration(plan, *index) else {
+    let Some(declaration) = enum_declaration(plan.enums, *index) else {
         return false;
     };
     let [success, failure] = declaration.variants.as_slice() else {
@@ -547,7 +560,7 @@ fn entry_result(plan: &Plan, ty: &PlanType) -> bool {
             [PlanType::String] => true,
             [PlanType::Model(index, _)] => model(plan, *index).is_some_and(|model| !model.library_item.is_empty()),
             [PlanType::Enum(index, _)] => {
-                enum_declaration(plan, *index).is_some_and(|value| !value.library_item.is_empty())
+                enum_declaration(plan.enums, *index).is_some_and(|value| !value.library_item.is_empty())
             }
             _ => false,
         }

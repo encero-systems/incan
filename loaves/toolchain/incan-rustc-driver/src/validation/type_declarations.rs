@@ -3,20 +3,20 @@
 use crate::plan::FrozenValue;
 
 use super::{
-    BTreeSet, Carrier, CollectionTypeId, Constant, DeclarationKind, DeriveId, Function, ListLeaf, Plan, PlanError,
-    PlanType, Scalar, SizedNumeric, SymbolNamespace, SymbolOrigin, callable_object_signature, collections, derives,
-    enum_declaration, identifier, invalid, list_leaf_type, native_payload_type, scalar, scalar_referent, sized_numeric,
-    source_signature_type, tuple_element_type,
+    BTreeSet, Carrier, CollectionTypeId, Constant, DeclarationInputs, DeclarationKind, DeriveId, Function, ListLeaf,
+    PlanError, PlanType, Scalar, SizedNumeric, SymbolNamespace, SymbolOrigin, callable_object_signature, collections,
+    derives, enum_declaration, identifier, invalid, list_leaf_type, native_payload_type, scalar, scalar_referent,
+    sized_numeric, source_signature_type, tuple_element_type,
 };
 
 /// Resolve a checked nominal index without signed conversions or ambient name lookup.
-pub(super) fn model(plan: &Plan, index: i64) -> Option<&crate::plan::ModelDeclaration> {
+pub(super) fn model<'a>(plan: &DeclarationInputs<'a>, index: i64) -> Option<&'a crate::plan::ModelDeclaration> {
     usize::try_from(index).ok().and_then(|index| plan.models.get(index))
 }
 
 /// Require local Hash and Eq witnesses, or defer a linked type's implementations to native callee-bound checks.
 /// A library alias never synthesizes implementations; its owning rlib is the authority, as for native comparison.
-pub(super) fn hashable_model(plan: &Plan, index: i64) -> bool {
+pub(super) fn hashable_model(plan: &DeclarationInputs<'_>, index: i64) -> bool {
     model(plan, index).is_some_and(|declaration| {
         !declaration.library_item.is_empty()
             || (declaration
@@ -32,7 +32,7 @@ pub(super) fn hashable_model(plan: &Plan, index: i64) -> bool {
 }
 
 /// Admit a local Hash layout or a linked layout without inventing traits; native callee bounds remain required.
-pub(super) fn hashed_model_layout(plan: &Plan, index: i64) -> bool {
+pub(super) fn hashed_model_layout(plan: &DeclarationInputs<'_>, index: i64) -> bool {
     model(plan, index).is_some_and(|declaration| {
         !declaration.library_item.is_empty()
             || declaration
@@ -47,8 +47,8 @@ pub(super) fn hashed_model_layout(plan: &Plan, index: i64) -> bool {
 /// A source enum must derive Eq and Hash. An `Option` or `Result` carrier aliases the standard type, which hashes when
 /// every payload does; a payload enum must precede its carrier, as nested carriers are planned first, so the check
 /// always terminates. A stdlib enum's derives belong to its compiled crate and never qualify.
-pub(super) fn hashable_enum(plan: &Plan, index: i64) -> bool {
-    let Some(declaration) = enum_declaration(plan, index) else {
+pub(super) fn hashable_enum(plan: &DeclarationInputs<'_>, index: i64) -> bool {
+    let Some(declaration) = enum_declaration(plan.enums, index) else {
         return false;
     };
     if !declaration.library_item.is_empty() {
@@ -72,7 +72,7 @@ pub(super) fn hashable_enum(plan: &Plan, index: i64) -> bool {
 
 /// Admit hashing for uninhabited payloads, supported scalars or text, tuples of those, and nominal carriers with
 /// hash authority.
-pub(super) fn hashable_payload(plan: &Plan, ty: &Scalar, carrier: i64) -> bool {
+pub(super) fn hashable_payload(plan: &DeclarationInputs<'_>, ty: &Scalar, carrier: i64) -> bool {
     match ty {
         Scalar::Int
         | Scalar::Bool
@@ -130,7 +130,7 @@ pub(super) fn native_sequence_element(element: &Scalar) -> bool {
 
 /// Validate retained nominal identities and the exact shape of nested and borrowed native carriers before MIR
 /// construction.
-pub(super) fn validate_model_type(plan: &Plan, ty: &PlanType) -> Result<(), PlanError> {
+pub(super) fn validate_model_type(plan: &DeclarationInputs<'_>, ty: &PlanType) -> Result<(), PlanError> {
     if let PlanType::RawPointer(_, elements) = ty {
         let [pointee] = elements.as_slice() else {
             return Err(PlanError::Invalid {
@@ -184,7 +184,7 @@ pub(super) fn validate_model_type(plan: &Plan, ty: &PlanType) -> Result<(), Plan
 
 /// Validate nested carriers before the enclosing nominal or callable declaration. Element traversal retains source
 /// order and exact borrowed/owned forms; leaf conversion follows the plan's existing arity validation.
-pub(super) fn validate_nested_carrier_components(plan: &Plan, ty: &PlanType) -> Result<(), PlanError> {
+pub(super) fn validate_nested_carrier_components(plan: &DeclarationInputs<'_>, ty: &PlanType) -> Result<(), PlanError> {
     match ty {
         PlanType::NativeArray(elements, length)
         | PlanType::NativeArrayRef(elements, length)
@@ -295,7 +295,11 @@ pub(super) fn validate_nested_carrier_components(plan: &Plan, ty: &PlanType) -> 
 }
 
 /// Require a single admitted element and nonnegative length before recursively validating a native array's carrier.
-pub(super) fn validate_native_array_type(plan: &Plan, elements: &[PlanType], length: i64) -> Result<(), PlanError> {
+pub(super) fn validate_native_array_type(
+    plan: &DeclarationInputs<'_>,
+    elements: &[PlanType],
+    length: i64,
+) -> Result<(), PlanError> {
     if length < 0 || elements.len() != 1 {
         return Err(PlanError::Invalid {
             function: "native array".into(),
@@ -315,7 +319,7 @@ pub(super) fn validate_native_array_type(plan: &Plan, elements: &[PlanType], len
 }
 
 /// Check native slice arity and payload admission before recursively validating its retained element type.
-pub(super) fn validate_native_slice_type(plan: &Plan, elements: &[PlanType]) -> Result<(), PlanError> {
+pub(super) fn validate_native_slice_type(plan: &DeclarationInputs<'_>, elements: &[PlanType]) -> Result<(), PlanError> {
     let [element] = elements else {
         return Err(PlanError::Invalid {
             function: "native slice".into(),
@@ -333,7 +337,7 @@ pub(super) fn validate_native_slice_type(plan: &Plan, elements: &[PlanType]) -> 
 
 /// Verify the enclosing tuple, nominal or callable declaration after its nested carriers. Callable shape admission
 /// still precedes recursive signature validation, and retained names must agree with their plan declarations.
-pub(super) fn validate_retained_type_declaration(plan: &Plan, ty: &PlanType) -> Result<(), PlanError> {
+pub(super) fn validate_retained_type_declaration(plan: &DeclarationInputs<'_>, ty: &PlanType) -> Result<(), PlanError> {
     if matches!(ty, PlanType::Tuple(_)) && !native_payload_type(&scalar(ty)) {
         return Err(PlanError::Invalid {
             function: "tuple".into(),
@@ -341,7 +345,7 @@ pub(super) fn validate_retained_type_declaration(plan: &Plan, ty: &PlanType) -> 
         });
     }
     if let PlanType::Enum(index, name) | PlanType::EnumRef(index, name) | PlanType::EnumMutRef(index, name) = ty {
-        if enum_declaration(plan, *index).is_none_or(|declaration| declaration.name != *name) {
+        if enum_declaration(plan.enums, *index).is_none_or(|declaration| declaration.name != *name) {
             return Err(PlanError::Invalid {
                 function: name.clone(),
                 reason: "enum type differs from its declaration".into(),
@@ -422,19 +426,21 @@ pub(super) fn validate_retained_type_declaration(plan: &Plan, ty: &PlanType) -> 
 
 /// Read the exact signature of a retained local or compiled function item. External declarations undergo the same
 /// metadata verification as ordinary calls before MIR construction; a missing declaration grants no item type.
-pub(super) fn declared_function_item_signature(plan: &Plan, name: &str) -> Result<Vec<Scalar>, PlanError> {
-    if let Some(function) = plan.functions.iter().find(|function| function.name == name) {
+pub(super) fn declared_function_item_signature(
+    plan: &DeclarationInputs<'_>,
+    name: &str,
+) -> Result<Vec<Scalar>, PlanError> {
+    if let Some(function) = plan.function(name) {
         return Ok(function
             .parameters
             .iter()
             .map(|parameter| scalar(&parameter.ty))
-            .chain(std::iter::once(scalar(&function.return_type)))
+            .chain(std::iter::once(scalar(function.return_type)))
             .collect());
     }
     let external = plan
-        .externals
-        .iter()
-        .find(|external| external.path == name && external.type_arguments.is_empty())
+        .externals_for(name)
+        .find(|external| external.type_arguments.is_empty())
         .ok_or_else(|| PlanError::UnknownCallee(name.into()))?;
     Ok(external
         .parameters
@@ -446,7 +452,7 @@ pub(super) fn declared_function_item_signature(plan: &Plan, name: &str) -> Resul
 
 /// Require static data to match every retained storage argument before native allocation or declaration injection.
 pub(super) fn validate_frozen_values(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     ty: &PlanType,
     values: &[FrozenValue],
@@ -466,7 +472,7 @@ pub(super) fn validate_frozen_values(
 
 /// Match a baked value against the same field type used for ordinary native storage.
 fn validate_frozen_value(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     ty: &PlanType,
     value: &FrozenValue,
@@ -512,7 +518,7 @@ fn validate_frozen_value(
         (PlanType::Enum(index, _), FrozenValue::Collection(carrier, fields))
             if carrier == ty
                 && fields.is_empty()
-                && enum_declaration(plan, *index).is_some_and(|item| item.carrier == Carrier::Option) =>
+                && enum_declaration(plan.enums, *index).is_some_and(|item| item.carrier == Carrier::Option) =>
         {
             Ok(())
         }

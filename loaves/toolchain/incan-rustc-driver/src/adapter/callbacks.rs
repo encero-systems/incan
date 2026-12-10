@@ -10,8 +10,8 @@ use super::{
 };
 
 /// Replace the session's plan with one refined against native metadata; MIR building reads the replacement.
-fn replace_plan(tcx: TyCtxt<'_>, active: &mut Arc<PlanReader>, plan: Plan) {
-    let reader = Arc::new(active.with_plan(Arc::new(plan)));
+fn replace_plan(tcx: TyCtxt<'_>, active: &mut Arc<PlanReader>, plan: Plan, inferred_externals: Option<Vec<usize>>) {
+    let reader = Arc::new(active.with_plan(Arc::new(plan), inferred_externals));
     if let Err(error) = replace_active_plan(active, Arc::clone(&reader)) {
         tcx.dcx().fatal(error.to_string());
     }
@@ -271,12 +271,12 @@ impl rustc_driver::Callbacks for Callbacks {
             refuse(tcx, error);
         }
         match instantiate_generic_externals(tcx, &plan) {
-            Ok(Some(refined)) => replace_plan(tcx, &mut plan, refined),
+            Ok(Some((refined, inferred))) => replace_plan(tcx, &mut plan, refined, Some(inferred)),
             Ok(None) => {}
             Err(error) => refuse(tcx, error),
         }
         match verify_library_layouts(tcx, &plan, &mut self.external_verification) {
-            Ok(Some(refined)) => replace_plan(tcx, &mut plan, refined),
+            Ok(Some(refined)) => replace_plan(tcx, &mut plan, refined, None),
             Ok(None) => {}
             Err(error) => refuse(tcx, error),
         }
