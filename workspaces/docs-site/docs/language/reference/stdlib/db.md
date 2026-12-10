@@ -35,7 +35,9 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 `Family[T]` binds a model and its stored field types to a name within a store. `T` must provide `Reconstruct` and a closed persistent record selector. A compatible description can rename a field using its earliest name, reorder fields, and add an optional field. A missing required field or incompatible written field type returns `db.schema` during family admission. Model and field identities follow the [stored-type selector contract](reflection.md#stored-type-selectors).
 
-`RecordId[T].identity(self) -> str` returns the opaque identifier within its family. Two insertions create independent identities. A record handle is scoped to its originating store and family.
+`Family[T].name(self) -> str` returns the declared name, `store_identity(self) -> str` the store identity, `namespace(self) -> str` the family scope, and `descriptor(self) -> Description` the checked Crumb model descriptor.
+
+`RecordId[T].identity(self) -> str` returns the opaque identifier within its family. `store_identity(self) -> str` and `family_identity(self) -> str` return its originating scope. Two insertions create independent identities. A record handle is scoped to its originating store and family.
 
 | Signature | Contract |
 | --- | --- |
@@ -43,6 +45,7 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 | `Snapshot.record_id[T](self, family: Family[T], identity: str) -> Result[RecordId[T], DbError]` | Bind a nonempty identity to a family in this store. |
 | `Snapshot.get[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the scoped identity from the pinned selection. |
 | `Snapshot.close(mut self) -> None` | Release this reader's selection. |
+| `Snapshot.fork_into(self, store_identity: str, name: str) -> Result[None, DbError]` | Register a new view of this selection under its originating store. |
 
 `RecordState[T]` is `Present(RecordVersion[T])`, `Deleted(Tombstone)`, or `Absent`. `RecordVersion[T]` has `record: RecordId[T]`, `revision: str`, and `value: T`. `Tombstone` has `revision: str`. Revisions in staged read results use the empty string.
 
@@ -80,9 +83,10 @@ The methods below use `T with Reconstruct`.
 | `read_claim[T with Reconstruct](data: bytes, mut budget: Budget) -> Result[ReferenceClaim[T], DbError]` | Parse the claim and check its model selector and canonical framing without following any reference. |
 | `ReferenceClaim[T].identity(self) -> str` | Return the claimed record identity. |
 | `ReferenceClaim[T].revision_identity(self) -> str` | Return the claimed revision. |
-| `reconstruct_grant[T](claim: ReferenceClaim[T], permitted: RevisionRef[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Require the claim's store, family, model, record and revision to match the supplied live grant. A mismatch returns `db.access`. |
+| `RevisionRef[T].reconstruct(self, claim: ReferenceClaim[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Verify a claim against this grant and return the grant on a match. |
+| `reconstruct_grant[T with Reconstruct](claim: ReferenceClaim[T], permitted: RevisionRef[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Require the claim's store, family, model, record and revision to match the supplied live grant. A mismatch returns `db.access`. |
 
-Claim reads and grant reconstruction charge the supplied [Crumb budget](crumb.md#request-budget).
+`ReferenceClaim[T]` holds `selector: bytes`, `store: str`, `family: str`, `record: str`, and `revision: str`. Claim reads and grant reconstruction charge the supplied [Crumb budget](crumb.md#request-budget).
 
 ## Errors
 

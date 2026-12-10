@@ -20,7 +20,17 @@ from crate.primitives.crumb.typed_schema import adaptation, describe_field
 from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, ScalarKind, TypeNode
 from crate.primitives.crumb.values import IntegerValue
 from crate.primitives.reflection import (
-    ByteView, DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, TextView, VariantInfo, Walk, Walker,
+    ByteView,
+    DecimalValue,
+    FieldInfo,
+    Reconstruct,
+    SequenceKind,
+    ShapeInfo,
+    Source,
+    TextView,
+    VariantInfo,
+    Walk,
+    Walker,
 )
 from crate.primitives.hex import hexlify
 from crate.primitives.text import copy_frozen_bytes
@@ -751,10 +761,11 @@ pub class TypedCellSource with Source[CrumbError]:
         self, field: StoredField, conversion: ValuePlan, view: MappedView, origin: int,
     ) -> Result[Option[V], CrumbError]:
         """Lend a present cell with its full type and the outer option layer recorded by the root frame."""
-        mut child = TypedCellSource.create(field.shape.storage_type, view, origin, self.dictionary, self.budget)
+        mut budget = self.budget.clone()
+        mut child = TypedCellSource.create(field.shape.storage_type, view, origin, self.dictionary, budget)
         child.present_outer_option = field.shape.absent == AbsentPolicy.NoneValue
         child.conversion = conversion
-        return Ok(Some(restore_child[V](child, self.budget)?))
+        return Ok(Some(restore_child[V](child, budget)?))
 
     def end_model(mut self) -> Result[None, CrumbError]:
         """Require every declared root field to have been requested exactly once."""

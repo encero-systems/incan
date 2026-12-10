@@ -7,12 +7,12 @@ from crate.primitives.crumb.hashes import description_hash, value_hash
 from crate.primitives.crumb.registrations import KindRegistry
 from crate.primitives.crumb.row_reader import RowSet, read_rows
 from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.crumb.typed_cells import as_crumb, model_key
+from crate.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, as_crumb, model_key
 from crate.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
 from crate.primitives.crumb.typed_schema import describe_field
 from crate.primitives.crumb.values import Metadata, MetadataEntry, Projection
 from crate.primitives.hex import hexlify
-from crate.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Walk
+from crate.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Source, Walk, Walker
 from crate.primitives.views import MappedFile, MappedView
 
 
@@ -31,6 +31,10 @@ pub class EncodedCrumb:
                 _ = admitted_row(view, budget)?
                 return Ok(EncodedCrumb(data=view))
             None => return Err(CrumbError.invalid_input("crumb backing range"))
+
+    pub def reconstruct[T with Reconstruct](self, mut budget: Budget) -> Result[T, CrumbError]:
+        """Restore the selected type from the retained canonical envelope."""
+        return decode_view[T](self.data, budget)
 
     pub def bytes(self) -> bytes:
         """Return an independent copy of the complete row envelope."""
@@ -63,14 +67,14 @@ pub def encode[T with Walk](value: T, mut budget: Budget) -> Result[EncodedCrumb
     registry = KindRegistry.create([], budget)?
     mut writer = TypedRowWriter.create(descriptions(shape, budget)?, registry, false, budget)?
     mut row = writer.root(shape)?
-    value.__walk__(row)?
+    value.__walk__[CrumbError, TypedCellWriter](row)?
     writer.append(row)?
     return EncodedCrumb.read(writer.finish()?, budget)
 
 
 pub def decode[T with Reconstruct](crumb: EncodedCrumb, mut budget: Budget) -> Result[T, CrumbError]:
     """Reconstruct one checked value from a complete retained row and enforce its validation."""
-    return decode_view[T](crumb.data, budget)
+    return crumb.reconstruct[T](budget)
 
 
 pub def decode_view[T with Reconstruct](data: MappedView, mut budget: Budget) -> Result[T, CrumbError]:
@@ -79,7 +83,7 @@ pub def decode_view[T with Reconstruct](data: MappedView, mut budget: Budget) ->
     registry = KindRegistry.create([], budget)?
     reader = TypedRowReader.create(data, [], registry, false, budget)?
     mut source = reader.source(0, ShapeInfo.of[T]())?
-    return T.__reconstruct__(source)
+    return T.__reconstruct__[CrumbError, TypedCellSource](source)
 
 
 pub def describe[T with Walk](mut budget: Budget) -> Result[Description, CrumbError]:
@@ -142,6 +146,8 @@ def field_metadata(info: FieldInfo, mut budget: Budget) -> Result[Metadata, Crum
         MetadataEntry(key="canonical", value=Metadata.Boolean(field.canonical)),
         MetadataEntry(key="absent", value=Metadata.Text(field.absent.value())),
         MetadataEntry(key="properties", value=Metadata.Map([
-            MetadataEntry(key="renamed_from", value=Metadata.List([Metadata.Text(name) for name in field.renamed_from])),
+            MetadataEntry(
+                key="renamed_from", value=Metadata.List([Metadata.Text(name) for name in field.renamed_from]),
+            ),
         ])),
     ]))

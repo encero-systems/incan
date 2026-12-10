@@ -370,7 +370,7 @@ def publish_relink_providers(
     publish_support(context, support)?
     require_unique_runtime_root(context)?
     profiles = standard_profiles(StandardGeneration.SourceClosure)
-    return build_standard_packages(context, source_helper, "relink-bootstrap-", profiles)
+    return build_standard_packages(context, source_helper, "relink-bootstrap-", profiles, bootstrap=true)
 
 
 def compile_relink(

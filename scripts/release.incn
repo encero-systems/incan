@@ -580,7 +580,9 @@ def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> R
     readmit_build_home(context, helper, "source-home-readmit")?
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
-    return build_standard_packages(context, helper, "", standard_profiles(StandardGeneration.SourceClosure))
+    return build_standard_packages(
+        context, helper, "", standard_profiles(StandardGeneration.SourceClosure), bootstrap=true,
+    )
 
 
 def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:

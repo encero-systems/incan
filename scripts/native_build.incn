@@ -208,8 +208,9 @@ pub def build_standard_packages(
     helper: Path,
     phase_prefix: str,
     profiles: list[StandardProfile],
+    bootstrap: bool = false,
 ) -> Result[None, str]:
-    """Build each profile in dependency-ready waves while compiling independent standard packages concurrently."""
+    """Admit standard providers in dependency-ready waves. The seed omits packages introduced by the new driver."""
     standards = context.evidence.joinpath(f"{phase_prefix}standards")
     make_directory(standards)?
     for selected in profiles:
@@ -218,7 +219,9 @@ pub def build_standard_packages(
         write(admitted, "")?
         build_standard_package(context, helper, STANDARD_PACKAGES[0], profile, admitted, phase_prefix)?
         for wave in standard_build_waves():
-            build_standard_wave(context, helper, wave, profile, admitted, phase_prefix)?
+            packages = [package for package in wave if not bootstrap or package != "db"]
+            if len(packages) != 0:
+                build_standard_wave(context, helper, packages, profile, admitted, phase_prefix)?
     return Ok(None)
 
 
