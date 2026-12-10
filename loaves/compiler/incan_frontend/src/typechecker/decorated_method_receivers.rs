@@ -305,9 +305,14 @@ impl TypeChecker {
         let Some(application) = self.type_info.declarations.body_ir_decorator_applications.get_mut(&key) else {
             return;
         };
-        for binding in application.type_bindings.values_mut() {
+        let passing = receiver.with_passing_receiver(input.clone());
+        for binding in application
+            .type_bindings
+            .values_mut()
+            .chain(application.factory_type_args.iter_mut())
+        {
             if binding == input {
-                *binding = receiver.with_passing_receiver(input.clone());
+                *binding = passing.clone();
             }
         }
     }
