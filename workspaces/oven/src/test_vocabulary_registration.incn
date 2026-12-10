@@ -56,7 +56,8 @@ pub def test_unattended_description_keeps_the_refusal_and_excludes_the_native_lo
     project = scratch.path().joinpath("consumer")
     store = scratch.path().joinpath("bakery")
     # 1. The fixture's registration refuses if unattended preparation runs it.
-    copy_vocabulary_case("project/vocabulary/unattended_registration", project, [
+    unattended = Path("../contracts/fixtures/project/vocabulary/unattended_registration")
+    copy_vocabulary_case(unattended, project, [
         "loaf.toml", "src/main.incn", "deps/words/loaf.toml", "deps/words/src/lib.incn", "deps/words/src/vocab.incn",
     ])?
     mut command = Command.new(engine_binary())
@@ -91,13 +92,12 @@ pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, s
     project = scratch.path().joinpath("consumer")
     store = scratch.path().joinpath("bakery")
     # 1. A workspace member has live sources, so the second build can see this edit without a lock update.
-    copy_vocabulary_case("library/vocabulary/checked_helper_references", project, [
+    fixture = Path("tests/fixtures/warm-vocabulary-helper")
+    copy_vocabulary_case(fixture, project, [
         "loaf.toml", "src/main.incn", "deps/recipes/loaf.toml", "deps/recipes/src/lib.incn",
         "deps/recipes/src/facade.incn", "deps/recipes/src/implementation.incn",
         "deps/recipes/vocabulary/entry.incn",
     ])?
-    manifest = project.joinpath("loaf.toml")
-    write(manifest, read(manifest)? + "\n[workspace]\nmembers = [\"deps/recipes\"]\n")?
     before = build_vocabulary_consumer(project, store)?
     assert before.succeeded, before.errors
     # 2. The helper implementation and vocabulary entry stay in place while the public spelling is withdrawn.
@@ -122,9 +122,8 @@ def build_vocabulary_consumer(project: Path, store: Path) -> Result[Run, str]:
     return run(command, store)
 
 
-def copy_vocabulary_case(fixture: str, project: Path, paths: list[str]) -> Result[None, str]:
+def copy_vocabulary_case(origin: Path, project: Path, paths: list[str]) -> Result[None, str]:
     """Stage selected authored fixture sources in a fresh project that the test can edit."""
-    origin = Path("../contracts/fixtures").joinpath(fixture)
     for relative in paths:
         destination = project.joinpath(relative)
         make_directory(destination.parent())?

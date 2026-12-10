@@ -1,0 +1,30 @@
+"""Project view names and the physical identity shared with a directory-link fork."""
+
+
+pub const PROJECT_PREFIX: str = "project-"
+const LINK_SEPARATOR: str = ".link-"
+const FINGERPRINT_LENGTH: int = 64
+
+
+pub def linked_project_view(physical: str, authored: str) -> str:
+    """Name a separate authored view from two admitted project view names."""
+    return physical + LINK_SEPARATOR + authored[len(PROJECT_PREFIX):]
+
+
+pub def project_view_source(view: str) -> str:
+    """Resolve a directory-link view's physical source identity without changing any other view name."""
+    end = len(PROJECT_PREFIX) + FINGERPRINT_LENGTH
+    suffix = end + len(LINK_SEPARATOR)
+    if len(view) == suffix + FINGERPRINT_LENGTH and view.startswith(PROJECT_PREFIX):
+        if view[end:suffix] == LINK_SEPARATOR and fingerprint_text(view[len(PROJECT_PREFIX):end]):
+            if fingerprint_text(view[suffix:]):
+                return view[:end]
+    return view
+
+
+def fingerprint_text(value: str) -> bool:
+    """Check the exact spelling of the stable fingerprints used to name project views."""
+    for character in value:
+        if character not in "0123456789abcdef":
+            return false
+    return true

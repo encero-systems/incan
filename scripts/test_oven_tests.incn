@@ -291,6 +291,7 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     fixture(root)?
+    write(root, "workspaces/oven/src/test_own_workspace.incn", "")?
     evidence = root.joinpath("evidence")
     logs = evidence.joinpath("oven-tests")
     planned = invocations(root, evidence, logs, 2)?
@@ -304,16 +305,20 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
         ["test", "src/test_alpha.incn"],
         ["test", "src/test_beta.incn"],
         ["test", "src/test_engine_protocol.incn"],
+        ["test", "src/test_own_workspace.incn"],
         ["test", models.joinpath("tests/test_record_scope.incn").0, "--profile", "release"],
         ["test", lowering.joinpath("tests/test_three.incn").0, "--profile", "release"],
         ["test", loaf_b.joinpath("tests/test_one.incn").0, "--profile", "release"],
         ["test", loaf_a.joinpath("tests/test_one.incn").0, "--profile", "release"],
         ["test", loaf_a.joinpath("tests/test_two.incn").0, "--profile", "release"],
     ]
-    assert [item.directory for item in planned] == ["", "", "", models.0, lowering.0, loaf_b.0, loaf_a.0, loaf_a.0]
+    assert [item.directory for item in planned] == [
+        "", "", "", root.joinpath("workspaces/oven").0, models.0, lowering.0, loaf_b.0, loaf_a.0, loaf_a.0,
+    ]
     assert oven_test_state_root(root, "").0 == root.joinpath(".agents/state/release-oven-tests").0
     assert oven_test_state_root(root, "/outside/oven-tests").0 == "/outside/oven-tests"
     assert [item.reservation for item in planned] == [
+        4 * GIB,
         4 * GIB,
         4 * GIB,
         4 * GIB,
@@ -323,9 +328,9 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
         4 * GIB,
         4 * GIB,
     ]
-    assert [item.alone for item in planned] == [false, false, true, false, false, false, false, false]
+    assert [item.alone for item in planned] == [false, false, true, false, false, false, false, false, false]
     workers = [oven_a.0, oven_b.0]
-    assert [item.workers for item in planned] == [workers, workers, workers, [], [], [], [], []]
+    assert [item.workers for item in planned] == [workers, workers, workers, [], [], [], [], [], []]
     assert oven_a.joinpath("src/test_beta.incn").is_file()
     assert oven_b.joinpath("src/test_alpha.incn").is_file()
     assert oven_a.joinpath("tests/fixture.txt").is_file()
@@ -338,7 +343,7 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
         assert contracts_projects.is_symlink()
         driver_fixture = contracts_projects.joinpath("refusals/unstable_facet/facet/main.rs")
         assert read(driver_fixture)? == "shared binary fixture"
-    assert planned[3].log.0 == logs.joinpath("003-test_record_scope.log").0
+    assert planned[4].log.0 == logs.joinpath("004-test_record_scope.log").0
     # Every invocation has exited before the worker checkouts go; the Loaf projects they name are not theirs to remove.
     remove_worker_projects(planned)?
     assert not oven_a.parent().parent().exists() and not oven_b.parent().parent().exists()

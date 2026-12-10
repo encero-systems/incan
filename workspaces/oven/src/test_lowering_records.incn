@@ -395,6 +395,10 @@ pub def test_caller_rebuilds_when_its_callee_starts_consuming_a_model() -> Resul
     warm = read_bytes(executable)?
     warm_module = selected_main_module(store, ["invoke", "main"])?
     assert warm_module != base_module
+    previous = decode_plan_module(base_module).map_err((error) => f"invalid initial Plan module: {error:?}")?
+    edited = decode_plan_module(warm_module).map_err((error) => f"invalid edited Plan module: {error:?}")?
+    assert edited.functions[0].key != previous.functions[0].key, "invoke kept the old callee contract"
+    assert edited.functions[1].key == previous.functions[1].key, "the unrelated main lost its selected Plan function"
     stop_example_engine(binary, store)?
     io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")

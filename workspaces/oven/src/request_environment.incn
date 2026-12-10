@@ -10,6 +10,9 @@ from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
 # The request's scratch directory selection, separate from the resident's own storage.
 pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
 
+# Git's configuration selection belongs to the calling invocation.
+pub const GIT_CONFIG_INPUTS = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+
 # Values Oven itself reads while settling an Incan request. Native Rust preparation additionally gets the byte
 # environment exchange because code and procedural macros can read arbitrary names.
 const OVEN_INPUTS = [
@@ -87,7 +90,7 @@ pub def caller_environment() -> list[EnvironmentEntry]:
 pub def oven_environment() -> list[EnvironmentEntry]:
     """Capture the small Oven selection with Submit, without an extra exchange on an Incan-only edit."""
     mut entries: list[EnvironmentEntry] = []
-    for names in [OVEN_INPUTS, RUSTC_INPUTS, COMPILER_REQUEST_INPUTS]:
+    for names in [OVEN_INPUTS, RUSTC_INPUTS, COMPILER_REQUEST_INPUTS, GIT_CONFIG_INPUTS]:
         for selected in names:
             name = str(selected)
             if let Some(value) = var_os(name):

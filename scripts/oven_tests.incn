@@ -393,7 +393,16 @@ pub def invocations(
             return Err("Oven test sources are absent")
         unit = ["test", f"src/{source.name()}"]
         alone = source.name() in NEEDS_SETTLED_INSTALLATION
-        mut planned_source = invocation(unit, "", PROJECT_RESERVATION_BYTES, logs, len(planned), source, alone, workers)
+        # The workspace smoke tests compile the actual Contracts and Oven projects from the verification checkout.
+        mut directory = ""
+        mut projects: list[str] = []
+        if source.name() == "test_own_workspace.incn":
+            directory = oven.0
+        else:
+            projects = workers
+        mut planned_source = invocation(
+            unit, directory, PROJECT_RESERVATION_BYTES, logs, len(planned), source, alone, projects,
+        )
         planned_source.timeout_seconds = timeout_seconds
         planned_source.environment = shared
         planned_source.observe_timing = alone or source.name() == "test_bakery.incn"

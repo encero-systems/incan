@@ -139,6 +139,7 @@ pub def publish_page(
     owned = home()?.0 + "/"
     for path in observed.fresh:
         if not path.startswith(owned):
+            trace(f"graph page {key[:12]}: input was too recent when observed: {path}")
             return Ok(false)
     mut inputs: list[JsonValue] = []
     for path in sorted([name for name in observed.stamps.keys()]):

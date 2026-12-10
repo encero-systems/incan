@@ -17,7 +17,7 @@ from lowering_record_fixtures import command_proof, proof_count, stop_example_en
 from engine_client import service_generation, service_identity
 from pub::incan_platform.file_limits import open_file_limits
 from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id
-from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with
+from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with, recorded_identity
 from engine_service import greet
 from engine_channel import Channel, SendOutcome, is_control
 from engine_messages import BindingOutcome, CompletionStatus, Drain, Hello, Message, Stop, Submit
@@ -25,6 +25,7 @@ from engine_client import RequestDelivery
 from home_journal import RESUBMISSION_ENTRIES, HomeJournal
 from engine_replies import send_refusal
 from engine_state import Identity, ServiceState
+from engine_view_names import project_view_source
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from home import owners_dir
@@ -34,6 +35,7 @@ from engine_protocol_fixtures import (
     await_service, detail, json_text_is, linked_home, owner_stop, release_service_result,
 )
 from store_path_conversion import snapshot
+from bakery_roots import unit_facts
 from json_fields import required_int, required_text
 from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
@@ -104,16 +106,40 @@ def check_enclosing_view_spelling(binary: str, root: Path) -> Result[None, str]:
 
     linked = root.joinpath("enclosing-link")
     symlink(project.0, linked.0).map_err((error) => str(error))?
+    units = built_payloads(store)?
     run_project_argument(binary, root, store, [linked.0])?
     through_link = store_result(snapshot(store))?
+    linked_units = built_payloads(store)?
     other = root.joinpath("another-project")
     _ = client_project(other)?
     run_project_argument(binary, other, store, [])?
     distinct = store_result(snapshot(store))?
     stop_example_engine(binary, store)?
+    assert linked_units == units, "the directory symlink published a new build unit or payload"
+    original = {entry.view: entry.root for entry in before.views.as_ref()}
+    aliases = [entry for entry in through_link.views.as_ref() if entry.view not in original]
+    assert len(aliases) == 1, "the directory symlink did not add exactly one view"
+    physical = project_view_source(aliases[0].view)
+    assert physical in original, "the link's view did not name the physical project it forked"
+    assert aliases[0].root == original[physical], "the link's view did not reuse the physical project's root"
+    for entry in through_link.views.as_ref():
+        if entry.view in original:
+            assert entry.root == original[entry.view], "the link's view changed an existing root"
     assert len(through_link.views.as_ref()) == len(before.views.as_ref()) + 1
     assert len(distinct.views.as_ref()) == len(through_link.views.as_ref()) + 1
     return Ok(None)
+
+
+def built_payloads(store: Path) -> Result[list[tuple[str, str, str]], str]:
+    """List the physical Bakery units and their payload identities independently of the caller's project view."""
+    units = unit_facts(store)?
+    mut payloads: list[tuple[str, str, str]] = []
+    for identity in units.keys():
+        for variant in units[identity]:
+            payloads.append((identity, "", ""))
+            for file in variant.files:
+                payloads.append((identity, file.path, file.digest))
+    return Ok(sorted(payloads))
 
 
 pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Result[None, str]:
@@ -748,12 +774,14 @@ pub def test_engine_greets_more_clients_than_its_launchers_soft_limit() -> Resul
 
 def greet_simultaneous_clients(store: Path, binary: str, expected: int) -> Result[None, str]:
     """Greet the requested number on the existing engine without retrying or replacing its generation."""
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    path = endpoint(store, identity).map_err(detail)?.socket
+    records = io_result(store.joinpath("engine").glob("identity-*"))?
+    assert len(records) == 1, f"the CLI wrote {len(records)} engine identity records, expected one"
+    identity = recorded_identity(store, records[0]).map_err(detail)?
+    assert identity.service_generation == service_generation(binary)?
+    path, lifetime = redial_endpoint(store)?
     mut clients: list[Channel] = []
     for _caller in range(expected):
-        channel = handshake(Channel(transport=dial(path)?), identity).map_err(detail)?
+        channel = handshake(Channel(transport=dial(path.0)?), identity, lifetime.0).map_err(detail)?
         clients.append(channel)
     assert len(clients) == expected
     return Ok(None)
