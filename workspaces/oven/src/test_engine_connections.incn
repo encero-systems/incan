@@ -17,7 +17,7 @@ from lowering_record_fixtures import command_proof, proof_count, stop_example_en
 from engine_client import service_generation, service_identity
 from pub::incan_platform.file_limits import open_file_limits
 from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id
-from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with
+from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with, recorded_identity
 from engine_service import greet
 from engine_channel import Channel, SendOutcome, is_control
 from engine_messages import BindingOutcome, CompletionStatus, Drain, Hello, Message, Stop, Submit
@@ -748,12 +748,14 @@ pub def test_engine_greets_more_clients_than_its_launchers_soft_limit() -> Resul
 
 def greet_simultaneous_clients(store: Path, binary: str, expected: int) -> Result[None, str]:
     """Greet the requested number on the existing engine without retrying or replacing its generation."""
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    path = endpoint(store, identity).map_err(detail)?.socket
+    records = io_result(store.joinpath("engine").glob("identity-*"))?
+    assert len(records) == 1, f"the CLI wrote {len(records)} engine identity records, expected one"
+    identity = recorded_identity(store, records[0]).map_err(detail)?
+    assert identity.service_generation == service_generation(binary)?
+    path, lifetime = redial_endpoint(store)?
     mut clients: list[Channel] = []
     for _caller in range(expected):
-        channel = handshake(Channel(transport=dial(path)?), identity).map_err(detail)?
+        channel = handshake(Channel(transport=dial(path.0)?), identity, lifetime.0).map_err(detail)?
         clients.append(channel)
     assert len(clients) == expected
     return Ok(None)
