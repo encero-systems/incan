@@ -2,9 +2,9 @@
 
 use crate::error::PlanError;
 use crate::identity::DriverIdentity;
-use crate::native_crates::native_roots;
 use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
-use crate::plan::{CalleeKind, Carrier, Plan, PlanType, TerminatorKind};
+use crate::native_requirements::NativeRequirements;
+use crate::plan::{Carrier, Plan, PlanType};
 use crate::spans::Sources;
 use crate::{bodies, callees, declarations, types, union_debug, validation, value_enum_serde};
 use incan_driver::unit::{ToolchainAccess, UnitKind};
@@ -102,6 +102,10 @@ struct Callbacks {
     partition: bool,
     /// Record-backed definitions and tracked inputs transferred to the compiler thread at session creation.
     reader: Option<Arc<PlanReader>>,
+    /// Requirements selected before entering the compiler, shared by AST and metadata readers.
+    requirements: NativeRequirements,
+    /// Optional refined Plan rows, published only once rustc analysis succeeds.
+    plan_report: Option<Result<crate::native_plan_report::PlanReport, String>>,
     external_verification: external_verification::VerifiedExternals,
 }
 
@@ -118,8 +122,9 @@ struct Callbacks {
 /// ordinary builds and release compilation do not select that policy.
 /// `overflow_checks` is the unit profile's integer overflow policy, the one the lowering already applied to the plan;
 /// rustc applies the same policy to the arithmetic it compiles from Rust crates, such as inlined standard library code.
-pub fn compile(
+pub(crate) fn compile(
     plan: Plan,
+    mut requirements: NativeRequirements,
     crate_name: &str,
     output: &Path,
     identity: &DriverIdentity,
@@ -157,7 +162,7 @@ pub fn compile(
     }
     let shared = match shared_store {
         Some(store) => {
-            let mut roots = native_roots(&plan);
+            let mut roots: std::collections::BTreeSet<_> = requirements.roots().collect();
             if kind == UnitKind::Test {
                 roots.insert("test");
             }
@@ -173,6 +178,7 @@ pub fn compile(
     let mut reader = PlanReader::for_unit(
         Arc::new(plan),
         indexes,
+        std::mem::take(&mut requirements.injected_bodies),
         plan_record_report,
         compact_definitions,
         kind == UnitKind::Program,
@@ -227,6 +233,8 @@ pub fn compile(
         completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
         partition: kind == UnitKind::Program,
         reader: Some(Arc::new(reader)),
+        requirements,
+        plan_report: None,
         external_verification: std::mem::take(&mut *compilation),
     };
     let compiled = run_plan_compiler(&args, &mut callbacks);
@@ -865,8 +873,10 @@ pub def owned(limit: int) -> bool:
         let unit = describe_callable_fixture(&file)?;
         let dependencies = crate::frontend::dependencies(&unit, &[])?;
         let output = directory.path().join("libcallable_lending.rlib");
+        let requirements = crate::native_requirements::NativeRequirements::from_plan(&plan);
         super::compile(
             plan,
+            requirements,
             "callable_lending",
             &output,
             &crate::identity::verify_loaded_test_sysroot()?,

@@ -5,7 +5,7 @@
 
 use crate::ast_build::ident as identifier;
 use crate::error::PlanError;
-use crate::plan::{Callee, CalleeKind, Function, TerminatorKind};
+use crate::plan::{Callee, CalleeKind, Function, Parameter, TerminatorKind};
 use crate::{bodies, callees, declarations, spans::Sources, types, values};
 use rustc_ast as ast;
 use rustc_hir::def_id::LocalDefId;
@@ -14,18 +14,6 @@ use rustc_middle::ty::TyCtxt;
 use rustc_middle::{mir, ty};
 use rustc_span::{Span, Spanned};
 use thin_vec::{ThinVec, thin_vec};
-
-/// Identify constructors whose spawn operation has an explicit construction-time environment.
-pub fn producer(function: &Function) -> Option<&Callee> {
-    function.blocks.iter().find_map(|block| match &block.terminator.kind {
-        TerminatorKind::Call(callee, captures, _, _, _)
-            if matches!(callee.kind, CalleeKind::SpawnGenerator(..)) && !captures.is_empty() =>
-        {
-            Some(callee)
-        }
-        _ => None,
-    })
-}
 
 /// Build an AST expression with identities left for rustc's normal node allocation.
 fn expression(kind: ast::ExprKind, span: Span) -> Box<ast::Expr> {
@@ -40,13 +28,11 @@ fn expression(kind: ast::ExprKind, span: Span) -> Box<ast::Expr> {
 
 /// Declare a closure whose references establish exactly the source-ordered owned capture fields.
 /// The placeholder never runs: both the constructor and the closure receive explicit MIR below.
-pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Block>> {
-    let callee = producer(function)?;
+pub fn declaration_body(parameters: &[Parameter], callee: &Callee, span: Span) -> Option<Box<ast::Block>> {
     let CalleeKind::SpawnGenerator(_, leaf, depth) = &callee.kind else {
         return None;
     };
-    let captures = function
-        .parameters
+    let captures = parameters
         .iter()
         .map(|parameter| {
             expression(
@@ -167,9 +153,9 @@ pub fn constructor<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
     function: &Function,
+    callee: &Callee,
 ) -> Result<mir::Body<'tcx>, PlanError> {
     let sources = Sources::new(tcx.sess.source_map());
-    let callee = producer(function).ok_or_else(|| PlanError::UnknownCallee(function.name.clone()))?;
     let environment = closure_type(tcx, def)?;
     let ty::Closure(closure, args) = environment.kind() else {
         return Err(PlanError::UnknownCallee("captured generator closure type".into()));
@@ -231,11 +217,11 @@ pub fn constructor<'tcx>(
 pub fn callback<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
-    constructor: &Function,
+    constructor: &str,
+    callee: &Callee,
 ) -> Result<mir::Body<'tcx>, PlanError> {
-    let callee = producer(constructor).ok_or_else(|| PlanError::UnknownCallee(constructor.name.clone()))?;
     let CalleeKind::SpawnGenerator(name, _, _) = &callee.kind else {
-        return Err(PlanError::UnknownCallee(constructor.name.clone()));
+        return Err(PlanError::UnknownCallee(constructor.into()));
     };
     let mut body = (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def)
         .borrow()

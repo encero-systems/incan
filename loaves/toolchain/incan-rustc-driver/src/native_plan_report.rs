@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io::{self, BufWriter};
+use std::path::PathBuf;
 
 /// One unique monomorphized symbol and every codegen unit that contains it.
 struct MonoRecord {
@@ -17,18 +18,33 @@ struct MonoRecord {
     codegen_units: Vec<String>,
 }
 
-/// Write the requested plan census after rustc analysis, forcing the same cached monomorphization query codegen uses.
-/// `INCAN_NATIVE_PLAN_REPORT` names the output; ordinary compilations do not run the query early or write a report.
-pub(crate) fn write(plan: &Plan, tcx: TyCtxt<'_>) -> Result<(), String> {
-    let Some(path) = incan_driver::invocation_inputs::setting("INCAN_NATIVE_PLAN_REPORT") else {
-        return Ok(());
-    };
-    let mut report = String::from("incan-native-plan-report\t2\n");
-    let (bytes, sha256) = whole_plan_digest(plan)?;
-    writeln!(report, "plan-postcard\tbytes\t{bytes}\tsha256\t{}", hex::encode(sha256)).map_err(format_error)?;
-    write_plan(plan, &mut report)?;
-    write_monomorphization(tcx, &mut report)?;
-    std::fs::write(&path, report).map_err(|error| format!("cannot write native plan report: {error}"))
+/// The selected output and a compact report snapshot of the refined native input.
+pub(crate) struct PlanReport {
+    path: PathBuf,
+    rows: String,
+}
+
+impl PlanReport {
+    /// Keep a report snapshot only when requested, after metadata has settled every native declaration.
+    pub(crate) fn capture(plan: &Plan) -> Option<Result<Self, String>> {
+        let path = incan_driver::invocation_inputs::setting("INCAN_NATIVE_PLAN_REPORT")?;
+        Some(Self::capture_inner(path.into(), plan))
+    }
+
+    /// Serialize the existing deterministic Plan and census without retaining the executable body inventory.
+    fn capture_inner(path: PathBuf, plan: &Plan) -> Result<Self, String> {
+        let mut rows = String::from("incan-native-plan-report\t2\n");
+        let (bytes, sha256) = whole_plan_digest(plan)?;
+        writeln!(rows, "plan-postcard\tbytes\t{bytes}\tsha256\t{}", hex::encode(sha256)).map_err(format_error)?;
+        write_plan(plan, &mut rows)?;
+        Ok(Self { path, rows })
+    }
+
+    /// Append the native analysis of the same unit, using the cached monomorphization query codegen consumes.
+    pub(crate) fn write(mut self, tcx: TyCtxt<'_>) -> Result<(), String> {
+        write_monomorphization(tcx, &mut self.rows)?;
+        std::fs::write(&self.path, self.rows).map_err(|error| format!("cannot write native plan report: {error}"))
+    }
 }
 
 /// The refusal for a report row that cannot be formatted, naming the report it belonged to.

@@ -2,14 +2,16 @@
 
 use std::collections::BTreeSet;
 
-use crate::{error::PlanError, plan::Function};
+use crate::plan::{EnumDeclaration, ModelDeclaration};
+use crate::{error::PlanError, native_declarations::CallableDeclaration};
 use rustc_ast as ast;
 use rustc_span::{Ident, Span, Symbol};
 
 /// Insert one elided AST lifetime argument for every retained loan in a source-owned nominal path. The flat signature
 /// contract can then name those slots exactly as it names explicit reference nodes.
 pub(crate) fn prepare_model_lifetimes(
-    plan: &crate::plan::Plan,
+    models: &[ModelDeclaration],
+    enums: &[EnumDeclaration],
     declaration: &mut ast::FnDecl,
     span: Span,
 ) -> Result<(), PlanError> {
@@ -18,28 +20,31 @@ pub(crate) fn prepare_model_lifetimes(
         reason: reason.into(),
     };
     for parameter in &mut declaration.inputs {
-        insert_model_lifetimes(plan, &mut parameter.ty, span).map_err(invalid)?;
+        insert_model_lifetimes(models, enums, &mut parameter.ty, span).map_err(invalid)?;
     }
     if let ast::FnRetTy::Ty(output) = &mut declaration.output {
-        insert_model_lifetimes(plan, output, span).map_err(invalid)?;
+        insert_model_lifetimes(models, enums, output, span).map_err(invalid)?;
     }
     Ok(())
 }
 
 /// Add hidden lifetime arguments recursively without entering independently bound function-pointer signatures.
-pub(crate) fn insert_model_lifetimes(
-    plan: &crate::plan::Plan,
+fn insert_model_lifetimes(
+    models: &[ModelDeclaration],
+    enums: &[EnumDeclaration],
     ty: &mut ast::Ty,
     span: Span,
 ) -> Result<(), &'static str> {
     match &mut ty.kind {
-        ast::TyKind::Ref(_, referent) => insert_model_lifetimes(plan, &mut referent.ty, span)?,
+        ast::TyKind::Ref(_, referent) => insert_model_lifetimes(models, enums, &mut referent.ty, span)?,
         ast::TyKind::Tup(elements) => {
             for element in elements {
-                insert_model_lifetimes(plan, element, span)?;
+                insert_model_lifetimes(models, enums, element, span)?;
             }
         }
-        ast::TyKind::Slice(element) | ast::TyKind::Paren(element) => insert_model_lifetimes(plan, element, span)?,
+        ast::TyKind::Slice(element) | ast::TyKind::Paren(element) => {
+            insert_model_lifetimes(models, enums, element, span)?
+        }
         ast::TyKind::Path(_, path) => {
             for segment in &mut path.segments {
                 if let Some(arguments) = &mut segment.args
@@ -47,7 +52,7 @@ pub(crate) fn insert_model_lifetimes(
                 {
                     for argument in &mut arguments.args {
                         if let ast::AngleBracketedArg::Arg(ast::GenericArg::Type(ty)) = argument {
-                            insert_model_lifetimes(plan, ty, span)?;
+                            insert_model_lifetimes(models, enums, ty, span)?;
                         }
                     }
                 }
@@ -55,13 +60,11 @@ pub(crate) fn insert_model_lifetimes(
             let Some(segment) = path.segments.last_mut() else {
                 return Ok(());
             };
-            let model_count = plan
-                .models
+            let model_count = models
                 .iter()
                 .find(|model| model.name == segment.ident.name.as_str())
                 .map_or(0, |model| model.view_lifetime_count);
-            let count = plan
-                .enums
+            let count = enums
                 .iter()
                 .find(|declaration| declaration.name == segment.ident.name.as_str())
                 .map_or(model_count, |declaration| declaration.view_lifetime_count);
@@ -113,7 +116,7 @@ pub(crate) fn apply_model_field_lifetimes(
         return Err("model lifetime count is negative");
     }
     for field in fields.iter_mut() {
-        insert_model_lifetimes(plan, field, span)?;
+        insert_model_lifetimes(&plan.models, &plan.enums, field, span)?;
     }
     let mut index = 0usize;
     for field in fields {
@@ -158,15 +161,15 @@ pub(crate) fn model_lifetime_generics(count: usize, span: Span) -> ast::Generics
 
 /// Bind only source-proven generic loans; synthesized outer parameter borrows keep independent elision.
 pub(crate) fn apply(
-    function: &Function,
+    function: &CallableDeclaration<'_>,
     declaration: &mut ast::FnDecl,
     span: Span,
 ) -> Result<ast::Generics, PlanError> {
     let invalid = |reason: &str| PlanError::Invalid {
-        function: function.name.clone(),
+        function: function.name.to_owned(),
         reason: reason.into(),
     };
-    let signature = &function.signature_lifetimes;
+    let signature = function.signature_lifetimes;
     if signature.is_empty() {
         return Ok(ast::Generics::default());
     }

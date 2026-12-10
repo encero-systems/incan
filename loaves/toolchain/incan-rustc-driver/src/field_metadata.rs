@@ -5,9 +5,7 @@ use crate::ast_build::{
     local,
 };
 use crate::error::PlanError;
-use crate::plan::{
-    CalleeKind, Carrier, FieldLifecycle, FieldMetadata, ModelDeclaration, Plan, PlanType, TerminatorKind,
-};
+use crate::plan::{Carrier, FieldLifecycle, FieldMetadata, ModelDeclaration, Plan, PlanType};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use rustc_ast as ast;
 use rustc_span::{Span, Symbol};
@@ -20,19 +18,19 @@ pub fn name(owner: i64) -> String {
 }
 
 /// Validate the source declaration and the checked Incan metadata role before generating any accessor.
-pub fn result(plan: &Plan, owner: i64, info: i64) -> Result<PlanType, PlanError> {
+pub fn result(models: &[crate::plan::ModelDeclaration], owner: i64, info: i64) -> Result<PlanType, PlanError> {
     let refused = || PlanError::Invalid {
         function: name(owner),
         reason: "unsupported field metadata declaration or checked result identity".into(),
     };
     let model = usize::try_from(owner)
         .ok()
-        .and_then(|index| plan.models.get(index))
+        .and_then(|index| models.get(index))
         .ok_or_else(refused)?;
     let fields = model.reflection_metadata.as_ref().ok_or_else(refused)?;
     let metadata = usize::try_from(info)
         .ok()
-        .and_then(|index| plan.models.get(index))
+        .and_then(|index| models.get(index))
         .ok_or_else(refused)?;
     if (model.library_item.is_empty() && !model.derives.iter().any(|derive| derive == "FieldInfo"))
         || !metadata.field_metadata_carrier
@@ -49,32 +47,26 @@ pub fn result(plan: &Plan, owner: i64, info: i64) -> Result<PlanType, PlanError>
 }
 
 /// Inject each selected metadata accessor and its immutable static records once, retaining native const evaluation.
-pub fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub fn items(plan: &Plan, uses: &[(i64, i64)], span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
-    for block in plan.functions.iter().flat_map(|function| &function.blocks) {
-        let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-            continue;
-        };
-        let CalleeKind::FieldMetadata(owner, info) = &callee.kind else {
-            continue;
-        };
-        let output = result(plan, *owner, *info)?;
-        if !seen.insert(*owner) {
+    for &(owner, info) in uses {
+        let output = result(&plan.models, owner, info)?;
+        if !seen.insert(owner) {
             continue;
         }
-        let index = usize::try_from(*owner).map_err(|_| PlanError::UnknownCallee(name(*owner)))?;
-        let info_index = usize::try_from(*info).map_err(|_| PlanError::UnknownCallee(name(*owner)))?;
+        let index = usize::try_from(owner).map_err(|_| PlanError::UnknownCallee(name(owner)))?;
+        let info_index = usize::try_from(info).map_err(|_| PlanError::UnknownCallee(name(owner)))?;
         let lifecycle = lifecycle_carrier(plan, &plan.models[info_index])?;
         items.push(storage(
-            *owner,
+            owner,
             &plan.models[index],
-            *info,
+            info,
             &plan.models[info_index],
             lifecycle,
             span,
         ));
-        items.push(accessor(*owner, &output, span));
+        items.push(accessor(owner, &output, span));
     }
     Ok(items)
 }

@@ -6,8 +6,10 @@
 
 use crate::ast_build::{RUST_CLONE_SYMBOL, ident};
 use crate::error::PlanError;
+use crate::native_declarations::DeclarationInputs;
+use crate::native_requirements::ClosureCloneUse;
 use crate::plan::{Plan, PlanType};
-use crate::{callees, closures, declarations, types};
+use crate::{callees, declarations, types};
 use rustc_ast as ast;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
@@ -29,48 +31,8 @@ fn trait_name(signature: &[PlanType]) -> String {
     format!("{}_trait", alias_name(signature))
 }
 
-/// Collect every environment signature from typed declaration storage, including nested callable inputs.
-fn signatures(plan: &Plan) -> Vec<Vec<PlanType>> {
-    let mut result = Vec::new();
-    for function in &plan.functions {
-        for local in &function.locals {
-            collect(&local.ty, &mut result);
-        }
-        for parameter in &function.parameters {
-            collect(&parameter.ty, &mut result);
-        }
-        collect(&function.return_type, &mut result);
-    }
-    for model in &plan.models {
-        for field in &model.fields {
-            collect(&field.ty, &mut result);
-        }
-        for argument in &model.library_type_arguments {
-            collect(argument, &mut result);
-        }
-    }
-    for value in &plan.enums {
-        for variant in &value.variants {
-            for field in &variant.fields {
-                collect(field, &mut result);
-            }
-        }
-    }
-    for external in &plan.externals {
-        for ty in external
-            .parameters
-            .iter()
-            .chain(&external.type_arguments)
-            .chain([&external.return_type])
-        {
-            collect(ty, &mut result);
-        }
-    }
-    result
-}
-
 /// Recurse through the plan's typed composite layouts rather than inspecting serialized names or payloads.
-fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
+pub(crate) fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
     match ty {
         PlanType::Closure(signature) | PlanType::ClosureRef(signature) => {
             if !signatures.contains(signature) {
@@ -119,15 +81,20 @@ fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
 }
 
 /// Reject source collisions before adding the private ABI declarations to rustc's type namespace.
-pub fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub fn items(
+    plan: &Plan,
+    declarations: &DeclarationInputs<'_>,
+    signatures: &[Vec<PlanType>],
+    span: Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut items = Vec::new();
-    for signature in signatures(plan) {
-        let alias = alias_name(&signature);
-        let name = trait_name(&signature);
+    for signature in signatures {
+        let alias = alias_name(signature);
+        let name = trait_name(signature);
         let occupied = |candidate: &str| {
             plan.models.iter().any(|value| value.name == candidate)
                 || plan.enums.iter().any(|value| value.name == candidate)
-                || plan.functions.iter().any(|value| value.name == candidate)
+                || declarations.function(candidate).is_some()
                 || plan
                     .externals
                     .iter()
@@ -139,10 +106,10 @@ pub fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> 
                 reason: "private callable ABI declaration collides with a source declaration".into(),
             });
         }
-        if let Some(owner) = imported_owner(plan, &signature)? {
+        if let Some(owner) = imported_owner(plan, signature)? {
             items.push(object_alias(&alias, &owner, span));
         } else {
-            items.extend(signature_items(&signature, span));
+            items.extend(signature_items(signature, span));
         }
     }
     for declaration in &plan.enums {
@@ -347,29 +314,17 @@ pub fn clone_method(tcx: TyCtxt<'_>, signature: &[PlanType]) -> Result<DefId, Pl
 /// Check Clone for erased environments and for reusable callbacks that clone an owned capture on each call.
 pub(crate) fn verify_captures(
     tcx: TyCtxt<'_>,
-    plan: &Plan,
+    required: &[ClosureCloneUse],
     verification: &mut crate::adapter::VerifiedExternals,
 ) -> Result<(), PlanError> {
     let clone = callees::clone_method(tcx)?;
-    for function in &plan.functions {
-        if closures::constructor(function).is_none() {
-            continue;
-        }
-        let erased = matches!(function.return_type, PlanType::Closure(_));
-        for capture in &function.parameters {
-            if !(erased
-                || matches!(
-                    closures::capture_transfer(function, &capture.ty),
-                    closures::CaptureTransfer::Clone
-                ))
-            {
-                continue;
-            }
-            let ty = types::native_type(tcx, &capture.ty)?;
+    for row in required {
+        for capture in &row.captures {
+            let ty = types::native_type(tcx, capture)?;
             verification
                 .verify_bounds(tcx, clone, tcx.mk_args(&[ty.into()]))
                 .map_err(|_| PlanError::Unsupported {
-                    function: function.name.clone(),
+                    function: row.owner.clone(),
                     reason: "captured environment has a value without a native Clone implementation".into(),
                 })?;
         }

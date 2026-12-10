@@ -63,6 +63,7 @@ mod native_crates;
 mod native_declarations;
 mod native_loans;
 mod native_plan_report;
+mod native_requirements;
 mod native_search;
 mod native_shared;
 mod native_timing;

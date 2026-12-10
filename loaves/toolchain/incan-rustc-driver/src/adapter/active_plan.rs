@@ -3,11 +3,12 @@
 use super::query_inputs::{ExternalSite, QueryInputs};
 use super::{Arc, DriverError, Path, Plan, TyCtxt};
 use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
+use crate::native_requirements::InjectedBody;
 use incan_mir_plan_native::AdmittedDefinition;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 /// The fixed number of native codegen partitions; a `u64` so the partition hash is reduced the same way on every host.
@@ -54,6 +55,7 @@ pub(crate) struct PlanReader {
     /// External positions whose original checked type arguments were empty before native inference.
     inferred_externals: Option<Arc<[usize]>>,
     indexes: Arc<DeclarationIndexes>,
+    injected_bodies: Arc<BTreeMap<String, InjectedBody>>,
     function_inputs: Arc<HashMap<String, DefinitionInput>>,
     alias_inputs: Arc<HashMap<String, DefinitionInput>>,
     named_items: OnceLock<HashMap<String, DefId>>,
@@ -66,6 +68,7 @@ impl PlanReader {
     pub(super) fn for_unit(
         plan: Arc<Plan>,
         indexes: DeclarationIndexes,
+        injected_bodies: BTreeMap<String, InjectedBody>,
         report: Option<&Path>,
         compact: Vec<AdmittedDefinition>,
         partition: bool,
@@ -74,6 +77,7 @@ impl PlanReader {
             plan,
             inferred_externals: None,
             indexes: Arc::new(indexes),
+            injected_bodies: Arc::new(injected_bodies),
             function_inputs: Arc::default(),
             alias_inputs: Arc::default(),
             named_items: OnceLock::new(),
@@ -139,6 +143,7 @@ impl PlanReader {
                 .map(Arc::from)
                 .or_else(|| self.inferred_externals.clone()),
             indexes: Arc::clone(&self.indexes),
+            injected_bodies: Arc::clone(&self.injected_bodies),
             function_inputs: Arc::clone(&self.function_inputs),
             alias_inputs: Arc::clone(&self.alias_inputs),
             named_items: OnceLock::new(),
@@ -367,6 +372,11 @@ impl PlanReader {
             .map(|position| &*self.plan.functions[position])
     }
 
+    /// Resolve a checked definition's generated environment without inspecting its executable blocks.
+    pub(super) fn injected_body(&self, name: &str) -> Option<&InjectedBody> {
+        self.injected_bodies.get(name)
+    }
+
     /// Select the checked external signature used for disambiguation or a call site's const-argument equation.
     /// Record order is preserved when a native metadata refinement supplies inferred type arguments.
     pub(crate) fn external(
@@ -568,7 +578,14 @@ mod tests {
         compact: Vec<AdmittedDefinition>,
     ) -> Result<PlanReader, String> {
         let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
-        PlanReader::for_unit(Arc::new(plan), indexes, Some(report), compact, false)
+        PlanReader::for_unit(
+            Arc::new(plan),
+            indexes,
+            Default::default(),
+            Some(report),
+            compact,
+            false,
+        )
     }
 
     fn definitions(names: &[&str]) -> Result<Vec<u8>, String> {

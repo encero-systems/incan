@@ -228,24 +228,24 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
     };
     super::query_report::evaluated(tcx, def.to_def_id(), DepKind::mir_built);
     plan.query_inputs.track_body(tcx, &function.name);
+    let injected = plan.injected_body(&function.name);
+    let generator = injected.and_then(|injected| injected.generator.as_ref());
+    let lifted = injected.and_then(|injected| injected.closure.as_ref());
+    let shared = injected.is_some_and(|injected| injected.shared);
     let body = if closure_owner.is_some() {
         if function.is_async {
             crate::coroutines::body(tcx, def, function)
-        } else if crate::captured_generators::producer(function).is_some() {
-            crate::captured_generators::callback(tcx, def, function)
-        } else if crate::closures::constructor(function).is_some() {
-            crate::closures::callback(tcx, def, function)
+        } else if let Some(generator) = generator {
+            crate::captured_generators::callback(tcx, def, &function.name, generator)
+        } else if let Some((name, captures)) = lifted {
+            crate::closures::callback(tcx, def, function, name, *captures)
         } else {
             return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
         }
-    } else if crate::closures::constructor(function).is_some()
-        || crate::shared_callables::constructor(function).is_some()
-        || function.is_async
-        || function.future_callee.is_some()
-    {
+    } else if lifted.is_some() || shared || function.is_async || function.future_callee.is_some() {
         return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
-    } else if crate::captured_generators::producer(function).is_some() {
-        crate::captured_generators::constructor(tcx, def, function)
+    } else if let Some(generator) = generator {
+        crate::captured_generators::constructor(tcx, def, function, generator)
     } else {
         bodies::body(tcx, def, function)
     };

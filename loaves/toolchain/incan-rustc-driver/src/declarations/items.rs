@@ -2,16 +2,18 @@
 
 use super::type_asts::return_ty;
 use super::{
-    DeriveId, Function, PlanType, Span, Symbol, ThinVec, ast, carried_output_ty, derive_attribute, derives, ident,
-    placeholder, thin_vec, tuple_element_type, ty, type_tokens, visibility,
+    DeriveId, PlanType, Span, Symbol, ThinVec, ast, carried_output_ty, derive_attribute, derives, ident, placeholder,
+    thin_vec, tuple_element_type, ty, type_tokens, visibility,
 };
+use crate::native_declarations::{CallableDeclaration, DeclarationInputs};
 
 /// Inject one source-named function's declaration with no authored body in the AST. Future boxing constructors tie
 /// their explicit reference inputs and boxed result to the same lifetime before rustc checks the native call; a
 /// carried view's result exposes its payload loan to the retained lifetime contract.
 pub fn function(
-    plan: &crate::plan::Plan,
-    function: &Function,
+    declarations: &DeclarationInputs<'_>,
+    function: &CallableDeclaration<'_>,
+    injected: Option<&crate::native_requirements::InjectedBody>,
     span: Span,
 ) -> Result<Box<ast::Item>, crate::error::PlanError> {
     let inputs = function
@@ -36,13 +38,22 @@ pub fn function(
         crate::closures::constructor_return_type(function, span)
             .or_else(|| crate::futures::constructor_return_type(function, span))
             .or_else(|| {
-                crate::validation::carried_output(&plan.enums, &function.return_type, &function.signature_lifetimes)
-                    .map(|carrier| carried_output_ty(carrier, span))
+                crate::validation::carried_output(
+                    declarations.enums,
+                    function.return_type,
+                    function.signature_lifetimes,
+                )
+                .map(|carrier| carried_output_ty(carrier, span))
             })
-            .unwrap_or_else(|| return_ty(&function.return_type, span)),
+            .unwrap_or_else(|| return_ty(function.return_type, span)),
     );
     let mut declaration = ast::FnDecl { inputs, output };
-    crate::signature_lifetimes::prepare_model_lifetimes(plan, &mut declaration, span)?;
+    crate::signature_lifetimes::prepare_model_lifetimes(
+        declarations.models,
+        declarations.enums,
+        &mut declaration,
+        span,
+    )?;
     let mut generics = crate::futures::constructor_generics(function, span);
     generics
         .params
@@ -65,15 +76,34 @@ pub fn function(
     Ok(item(
         ast::ItemKind::Fn(Box::new(ast::Fn {
             defaultness: ast::Defaultness::Implicit,
-            ident: ident(&function.name, span),
+            ident: ident(function.name, span),
             generics,
             sig: signature,
             contract: None,
             define_opaque: None,
             body: Some(
-                crate::captured_generators::declaration_body(function, span)
-                    .or_else(|| crate::closures::declaration_body(function, span))
-                    .or_else(|| crate::shared_callables::declaration_body(function, span))
+                injected
+                    .and_then(|injected| {
+                        injected
+                            .generator
+                            .as_ref()
+                            .and_then(|producer| {
+                                crate::captured_generators::declaration_body(&function.parameters, producer, span)
+                            })
+                            .or_else(|| {
+                                injected.closure.as_ref()?;
+                                crate::closures::declaration_body(function, span)
+                            })
+                            .or_else(|| {
+                                if injected.shared
+                                    && let PlanType::SharedCallable(signature) = &function.return_type
+                                {
+                                    Some(crate::shared_callables::declaration_body(signature, span))
+                                } else {
+                                    None
+                                }
+                            })
+                    })
                     .or_else(|| crate::futures::declaration_body(function, span))
                     .unwrap_or_else(|| placeholder(span)),
             ),

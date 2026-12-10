@@ -2,7 +2,8 @@
 
 use crate::ast_build::{block, expression, expression_statement, global_path, inherited, local};
 use crate::error::PlanError;
-use crate::plan::{CalleeKind, Function, Parameter, Plan, PlanType, TerminatorKind};
+use crate::native_declarations::{CallableDeclaration, DeclarationInputs};
+use crate::plan::{Parameter, PlanType};
 use rustc_ast as ast;
 use rustc_span::Span;
 use thin_vec::{ThinVec, thin_vec};
@@ -14,49 +15,46 @@ pub(crate) fn name(signature: &[PlanType]) -> String {
 
 /// Let rustc own the allocation, unsizing, auto-trait obligations and hook API signature. The callback's executable
 /// body is an ordinary Incan-planned function; this bridge adds no reporting or payload semantics.
-pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    let mut signatures = Vec::new();
-    for function in &plan.functions {
-        for block in &function.blocks {
-            if let TerminatorKind::Call(callee, _, _, _, _) = &block.terminator.kind
-                && let CalleeKind::InstallPanicHook(signature) = &callee.kind
-                && !signatures.contains(signature)
-            {
-                signatures.push(signature.clone());
-            }
-        }
-    }
+pub(crate) fn items(
+    declarations: &DeclarationInputs<'_>,
+    signatures: Vec<Vec<PlanType>>,
+    span: Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
     signatures
         .into_iter()
-        .map(|signature| declaration(plan, signature, span))
+        .map(|signature| declaration(declarations, signature, span))
         .collect()
 }
 
 /// Inject a native `set_hook(Box::new(callback))` boundary with the exact checked function-pointer carrier.
-fn declaration(plan: &Plan, signature: Vec<PlanType>, span: Span) -> Result<Box<ast::Item>, PlanError> {
-    let function = Function {
-        name: name(&signature),
-        parameters: vec![Parameter {
-            name: "callback".into(),
-            ty: PlanType::FunctionPointer(signature),
-            span: plan.span.clone(),
-        }],
-        return_type: PlanType::Unit,
-        locals: Vec::new(),
-        blocks: Vec::new(),
-        span: plan.span.clone(),
+fn declaration(
+    declarations: &DeclarationInputs<'_>,
+    signature: Vec<PlanType>,
+    span: Span,
+) -> Result<Box<ast::Item>, PlanError> {
+    let name = name(&signature);
+    let parameters = [Parameter {
+        name: "callback".into(),
+        ty: PlanType::FunctionPointer(signature),
+        span: declarations.span.clone(),
+    }];
+    let function = CallableDeclaration {
+        name: &name,
+        parameters: &parameters,
+        return_type: &PlanType::Unit,
+        span: declarations.span,
         is_async: false,
         future_callee: None,
-        signature_lifetimes: Vec::new(),
-        generic_loans: Vec::new(),
+        signature_lifetimes: &[],
         retained_result_source: -1,
-        attributes: Vec::new(),
+        attributes: &[],
+        leading_slots: [None, None],
     };
-    let mut item = crate::declarations::function(plan, &function, span)?;
+    let mut item = crate::declarations::function(declarations, &function, None, span)?;
     item.vis = inherited(span);
     let ast::ItemKind::Fn(declaration) = &mut item.kind else {
         return Err(PlanError::Invalid {
-            function: function.name,
+            function: name,
             reason: "missing native hook declaration".into(),
         });
     };

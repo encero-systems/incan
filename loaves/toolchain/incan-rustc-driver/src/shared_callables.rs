@@ -5,10 +5,9 @@ use crate::ast_build::{
     self_value,
 };
 use crate::error::PlanError;
-use crate::plan::{CalleeKind, Function, OperandKind, Plan, PlanType, Projection, TerminatorKind};
+use crate::plan::{CalleeKind, Function, OperandKind, PlanType, Projection, TerminatorKind};
 use rustc_ast as ast;
 use rustc_span::{Ident, Span, kw, respan};
-use std::collections::BTreeSet;
 use thin_vec::{ThinVec, thin_vec};
 
 /// Name one closed callable signature independently of its constructor and source spellings.
@@ -64,16 +63,9 @@ pub fn validate(function: &Function) -> Result<(), PlanError> {
 }
 
 /// Inject each signature's carrier and its exact SDK callable and native Clone implementations once.
-pub fn items(plan: &Plan, span: Span) -> Vec<Box<ast::Item>> {
-    let mut seen = BTreeSet::new();
-    let mut result = Vec::new();
-    for function in &plan.functions {
-        let Some(signature) = constructor(function) else {
-            continue;
-        };
-        if !seen.insert(name(signature)) {
-            continue;
-        }
+pub fn items(signatures: &[Vec<PlanType>], span: Span) -> Vec<Box<ast::Item>> {
+    let mut result = Vec::with_capacity(signatures.len() * 3);
+    for signature in signatures {
         result.push(carrier(signature, span));
         result.push(clone_impl(signature, span));
         result.push(callable_impl(signature, span));
@@ -264,8 +256,7 @@ fn implementation(signature: &[PlanType], path: ast::Path, method: Box<ast::Asso
 }
 
 /// Wrap the one boxed input in Rc and the signature's carrier, preserving native allocation and cleanup MIR.
-pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Block>> {
-    let signature = constructor(function)?;
+pub fn declaration_body(signature: &[PlanType], span: Span) -> Box<ast::Block> {
     let shared = expression(
         ast::ExprKind::Call(
             expression(
@@ -280,5 +271,5 @@ pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Bloc
         ast::ExprKind::Call(local(&name(signature), span), thin_vec![shared]),
         span,
     );
-    Some(block(thin_vec![expression_statement(wrapped, span)], span))
+    block(thin_vec![expression_statement(wrapped, span)], span)
 }

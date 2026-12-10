@@ -1,30 +1,42 @@
 //! Source-backed declarations, native bridges and statics, and library layout, enum and argument verification.
 
-use std::collections::BTreeSet;
-
 use super::{
-    CalleeKind, Carrier, Plan, PlanError, PlanType, Sources, TerminatorKind, TyCtxt, ast, callees, declarations, types,
-    union_debug, validation, value_enum_serde,
+    Carrier, Plan, PlanError, PlanType, Sources, TyCtxt, ast, callees, declarations, types, union_debug, validation,
+    value_enum_serde,
 };
+use crate::native_declarations::DeclarationInputs;
+use crate::native_requirements::{NativeRequirements, StaticGuard};
+use crate::plan::Callee;
 use incan_lang::lang::derives::{self, DeriveId};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Append source-backed carrier and nominal declarations in their established order. The shared source cache maps
 /// each declaration span before construction; typed failures return to the callback's existing fatal boundary.
 pub(super) fn add_source_backed_declarations(
-    plan: &Plan,
+    plan: &super::PlanReader,
+    requirements: &NativeRequirements,
     sources: &Sources<'_>,
     generator: &ast::attr::AttrIdGenerator,
     krate: &mut ast::Crate,
 ) -> Result<(), PlanError> {
     let span = sources.span(&plan.span)?;
-    krate.items.extend(crate::cloneable_closures::items(plan, span)?);
-    krate.items.extend(crate::formatting::items(plan, span));
-    krate.items.extend(crate::zip_carriers::items(plan, span)?);
-    for output in crate::futures::outputs(plan) {
-        krate.items.push(crate::futures::alias(&output, krate.spans.inner_span));
+    krate.items.extend(crate::cloneable_closures::items(
+        plan,
+        &plan.declarations_for(plan),
+        &requirements.cloned_signatures,
+        span,
+    )?);
+    krate
+        .items
+        .extend(crate::formatting::items(&requirements.formats, span));
+    krate
+        .items
+        .extend(crate::zip_carriers::items(plan, &requirements.zip_shapes, span)?);
+    for output in &requirements.future_outputs {
+        krate.items.push(crate::futures::alias(output, krate.spans.inner_span));
         krate
             .items
-            .push(crate::futures::borrowed_alias(&output, krate.spans.inner_span));
+            .push(crate::futures::borrowed_alias(output, krate.spans.inner_span));
     }
     for value in &plan.enums {
         let span = sources.span(&value.span)?;
@@ -49,18 +61,29 @@ pub(super) fn add_source_backed_declarations(
             krate.items.push(crate::checked_json::forwarding_impl(model, span));
         }
     }
-    krate
-        .items
-        .extend(crate::foreign::items(plan, generator, krate.spans.inner_span)?);
+    krate.items.extend(crate::foreign::items(
+        &requirements.foreign,
+        generator,
+        krate.spans.inner_span,
+    )?);
     Ok(())
 }
 
 /// Keep the declaration order of compiler-owned adapters while propagating their typed preflight refusals.
-pub(super) fn native_bridge_items(plan: &Plan, span: rustc_span::Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    let mut items = crate::shared_callables::items(plan, span);
-    items.extend(crate::panic_hooks::items(plan, span)?);
-    items.extend(crate::field_metadata::items(plan, span)?);
-    items.extend(crate::comparison_bridges::items(plan, span)?);
+pub(super) fn native_bridge_items(
+    plan: &Plan,
+    declarations: &DeclarationInputs<'_>,
+    requirements: &mut NativeRequirements,
+    span: rustc_span::Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
+    let mut items = crate::shared_callables::items(&requirements.shared_signatures, span);
+    items.extend(crate::panic_hooks::items(
+        declarations,
+        std::mem::take(&mut requirements.panic_signatures),
+        span,
+    )?);
+    items.extend(crate::field_metadata::items(plan, &requirements.field_metadata, span)?);
+    items.extend(crate::comparison_bridges::items(declarations, span)?);
     items.extend(crate::fallible_bridges::items(plan, span)?);
     items.extend(crate::fallible_bridges::ordinary_items(plan, span)?);
     items.extend(crate::callable_bridges::items(plan, span)?);
@@ -69,7 +92,12 @@ pub(super) fn native_bridge_items(plan: &Plan, span: rustc_span::Span) -> Result
 }
 
 /// Keep computed storage and its accessors in declaration order; rustc retains their ordinary MIR providers.
-pub(super) fn native_static_items(plan: &Plan, sources: &Sources<'_>) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub(super) fn native_static_items(
+    plan: &Plan,
+    declarations: &DeclarationInputs<'_>,
+    requirements: &NativeRequirements,
+    sources: &Sources<'_>,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut items = Vec::new();
     let static_exports = plan
         .exports
@@ -82,35 +110,46 @@ pub(super) fn native_static_items(plan: &Plan, sources: &Sources<'_>) -> Result<
                 .flatten()
         })
         .collect();
+    let mut local: BTreeMap<i64, BTreeSet<&str>> = BTreeMap::new();
+    let mut linked = BTreeSet::new();
+    for guard in &requirements.static_guards {
+        match guard {
+            StaticGuard::Local(slot, method) => {
+                local.entry(*slot).or_default().insert(method.as_str());
+            }
+            StaticGuard::Linked(path, method) => {
+                linked.insert((path.as_str(), method.as_str()));
+            }
+        }
+    }
     for cell in &plan.statics {
         let span = sources.span(&cell.span)?;
-        items.extend(crate::statics::cell_items(plan, cell, &static_exports, span)?);
+        items.extend(crate::statics::cell_items(
+            declarations,
+            cell,
+            &static_exports,
+            requirements.static_loads.contains(&cell.slot),
+            local.get(&cell.slot),
+            span,
+        )?);
     }
-    items.extend(crate::statics::linked_method_items(plan, sources.span(&plan.span)?)?);
+    items.extend(crate::statics::linked_method_items(
+        declarations,
+        linked,
+        sources.span(&plan.span)?,
+    )?);
     Ok(items)
 }
 
 /// Reject synthesized nominal clones without a native Clone implementation before rustc constructs their MIR.
 pub(super) fn verify_planned_clone_bounds(
     tcx: TyCtxt<'_>,
-    plan: &Plan,
+    clone_bounds: &[Callee],
     verification: &mut super::VerifiedExternals,
 ) -> Result<(), PlanError> {
-    let mut verified = BTreeSet::new();
-    for block in plan.functions.iter().flat_map(|function| &function.blocks) {
-        let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
-            continue;
-        };
-        let owner = match &callee.kind {
-            CalleeKind::CloneEnum(_, name) => (true, name.as_str()),
-            CalleeKind::CloneModel(_, name) => (false, name.as_str()),
-            _ => continue,
-        };
-        // A synthesized clone name selects one native owner in the active Plan. Keep its first refusal.
-        if verified.insert(owner) {
-            let (definition, arguments) = crate::terminators::call_instance(tcx, callee)?;
-            verification.verify_bounds(tcx, definition, arguments)?;
-        }
+    for callee in clone_bounds {
+        let (definition, arguments) = crate::terminators::call_instance(tcx, callee)?;
+        verification.verify_bounds(tcx, definition, arguments)?;
     }
     Ok(())
 }

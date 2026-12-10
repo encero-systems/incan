@@ -7,6 +7,7 @@
 
 use crate::ast_build::ident as identifier;
 use crate::error::PlanError;
+use crate::native_declarations::CallableDeclaration;
 use crate::plan::{Callee, CalleeKind, Function, PlanType, TerminatorKind};
 use crate::{callees, declarations};
 use rustc_ast as ast;
@@ -18,15 +19,15 @@ use rustc_span::{Span, Spanned};
 use thin_vec::{ThinVec, thin_vec};
 
 /// Whether this synthesized function constructs an environment whose references bound the returned callable.
-fn borrowing_constructor(function: &Function) -> Option<&[PlanType]> {
-    match &function.return_type {
+fn borrowing_constructor<'a>(function: &CallableDeclaration<'a>) -> Option<&'a [PlanType]> {
+    match function.return_type {
         PlanType::BorrowingClosure(signature) | PlanType::ExclusiveClosure(signature) => Some(signature),
         _ => None,
     }
 }
 
 /// Give a borrowing constructor one result lifetime bounded by every independently borrowed capture.
-pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Generics {
+pub(crate) fn constructor_generics(function: &CallableDeclaration<'_>, span: Span) -> ast::Generics {
     let mut generics = ast::Generics::default();
     if borrowing_constructor(function).is_none() {
         return generics;
@@ -45,7 +46,7 @@ pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Gene
 }
 
 /// Preserve a constructor capture's type while naming each outer reference lifetime independently.
-pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span: Span) -> Box<ast::Ty> {
+pub(crate) fn constructor_parameter_type(function: &CallableDeclaration<'_>, index: usize, span: Span) -> Box<ast::Ty> {
     let mut ty = crate::futures::constructor_parameter_type(function, index, span);
     if borrowing_constructor(function).is_some()
         && let ast::TyKind::Ref(region, _) = &mut ty.kind
@@ -56,8 +57,8 @@ pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span
 }
 
 /// Bind a borrowing closure result to the common lifetime all of its capture loans outlive.
-pub(crate) fn constructor_return_type(function: &Function, span: Span) -> Option<Box<ast::Ty>> {
-    let exclusive = matches!(&function.return_type, PlanType::ExclusiveClosure(_));
+pub(crate) fn constructor_return_type(function: &CallableDeclaration<'_>, span: Span) -> Option<Box<ast::Ty>> {
+    let exclusive = matches!(function.return_type, PlanType::ExclusiveClosure(_));
     borrowing_constructor(function)
         .map(|signature| declarations::borrowing_closure_ast(signature, exclusive, "'closure", span))
 }
@@ -123,13 +124,12 @@ fn block(stmts: ThinVec<ast::Stmt>, span: Span) -> Box<ast::Block> {
 ///
 /// The placeholder selects closure access from the captures. It never runs because [`callback`] replaces its MIR.
 /// Preflight proves the constructor's object kind and exact capture parameters.
-pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Block>> {
-    constructor(function)?;
+pub fn declaration_body(function: &CallableDeclaration<'_>, span: Span) -> Option<Box<ast::Block>> {
     let (PlanType::Closure(signature)
     | PlanType::ClosureOnce(signature)
     | PlanType::NativeClosure(signature, _, _)
     | PlanType::BorrowingClosure(signature)
-    | PlanType::ExclusiveClosure(signature)) = &function.return_type
+    | PlanType::ExclusiveClosure(signature)) = function.return_type
     else {
         return None;
     };
@@ -282,9 +282,9 @@ pub fn callback<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
     constructor_function: &Function,
+    lifted: &str,
+    count: i64,
 ) -> Result<mir::Body<'tcx>, PlanError> {
-    let (lifted, count) =
-        constructor(constructor_function).ok_or_else(|| PlanError::UnknownCallee(constructor_function.name.clone()))?;
     let mut body = (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def)
         .borrow()
         .clone();

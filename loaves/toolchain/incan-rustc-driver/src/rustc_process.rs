@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::identity::DriverIdentity;
 use crate::library_exports::LibraryFacade;
 use crate::native_plan_report::PlanDigest;
+use crate::native_requirements::NativeRequirements;
 use crate::native_timing::Timing;
 use crate::plan::Plan;
 
@@ -51,6 +52,8 @@ impl PlanRecordProducts {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RustcHandoff {
     pub(crate) plan: Plan,
+    /// Link and declaration requirements selected by lowering and carried to the native process.
+    pub(crate) requirements: NativeRequirements,
     pub(crate) crate_name: String,
     pub(crate) output: PathBuf,
     pub(crate) sysroot: PathBuf,
@@ -100,6 +103,7 @@ impl RustcHandoff {
             .map(|products| products.root.join(crate::adapter::PREDECESSOR_LOCATOR));
         crate::adapter::compile(
             self.plan,
+            self.requirements,
             &self.crate_name,
             &self.output,
             identity,
@@ -273,6 +277,7 @@ mod tests {
         BTreeMap, CompactAdmissionPin, DriverIdentity, Path, PathBuf, Plan, PlanRecordProducts,
         PreparedLoafPublication, RustcHandoff, ToolchainAccess, UnitKind, write, write_with_proof,
     };
+    use crate::native_requirements::NativeRequirements;
     use incan_mir_plan_native::{
         ADMITTED_MODULE_NOTE, NativeInterface, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE,
         WholeModuleAdmission, compact_admission_pin, decode_lowering_event, decode_plan_function_record,
@@ -287,6 +292,7 @@ mod tests {
         let span = incan_mir_plan_native::source_span("handoff.incn", 1, 1);
         RustcHandoff {
             plan: Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span),
+            requirements: Default::default(),
             crate_name: "handoff".into(),
             output: root.join("output"),
             sysroot: root.join("sysroot"),
@@ -709,7 +715,7 @@ mod tests {
         .map_err(|error| error.message)
     }
 
-    /// The flushed observed packet has the ordinary bytes and the independently retained selection and outcome.
+    /// The observed packet preserves the ordinary bytes, the selection and outcome pins, and the links it names.
     #[test]
     fn handoff_proof_matches_the_original_flushed_bytes_and_pins() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new()?;
@@ -719,6 +725,14 @@ mod tests {
         resident
             .checked_sources
             .push((root.join("captured.incn"), "captured text\n".repeat(2000)));
+        resident.plan.externals.push(crate::plan::ExternalFunction {
+            path: "provider::read".into(),
+            type_arguments: Vec::new(),
+            parameters: Vec::new(),
+            return_type: crate::plan::PlanType::Int,
+            span: resident.plan.span.clone(),
+        });
+        resident.requirements = NativeRequirements::from_plan(&resident.plan);
         let ordinary = root.join("ordinary.rustc-handoff");
         let observed = root.join("observed.rustc-handoff");
         write(&resident, &ordinary)?;
@@ -728,6 +742,7 @@ mod tests {
         assert!(bytes.len() > 16_384);
         assert_eq!(proof, (bytes.len(), Sha256::digest(&bytes).into()));
         let handoff: RustcHandoff = postcard::from_bytes(&bytes)?;
+        assert_eq!(handoff.requirements.roots().collect::<Vec<_>>(), ["provider"]);
         let products = handoff.plan_record_products.ok_or("lost original Plan products")?;
         assert_eq!(products.selection, Some(selection));
         assert_eq!(products.compact_notes, Some(notes));

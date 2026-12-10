@@ -5,7 +5,8 @@ use crate::ast_build::{
     global_path, ident, inherited, local, path_ty, self_value,
 };
 use crate::error::PlanError;
-use crate::plan::{EnumDeclaration, ModelDeclaration, Plan, PlanType};
+use crate::native_declarations::DeclarationInputs;
+use crate::plan::{EnumDeclaration, ModelDeclaration, PlanType};
 use incan_lang::lang::derives::{self, DeriveId};
 use rustc_ast as ast;
 use rustc_span::Span;
@@ -19,7 +20,7 @@ struct ComparisonMethods<'a> {
 }
 
 /// Validate every concrete bridge signature before injecting any trait implementation.
-fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<(i64, bool), PlanError> {
+fn validate(plan: &DeclarationInputs<'_>, owner: usize, model: &ModelDeclaration) -> Result<(i64, bool), PlanError> {
     let refused = |reason: &str| PlanError::Invalid {
         function: model.name.clone(),
         reason: format!("unsupported native comparison bridge: {reason}"),
@@ -52,7 +53,7 @@ fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<(i64,
         .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone));
     let mut copy_equality_operand = false;
     for (slot, symbol) in model.comparison_methods.iter().enumerate() {
-        let mut candidates = plan.functions.iter().filter(|function| &function.name == symbol);
+        let mut candidates = plan.functions().filter(|function| function.name == symbol);
         let Some(function) = candidates.next() else {
             return Err(refused("selected body is absent"));
         };
@@ -69,7 +70,7 @@ fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<(i64,
             || function.parameters.len() != 2
             || function.parameters[0].ty != reference
             || operand != Some(other)
-            || function.return_type != PlanType::Bool
+            || *function.return_type != PlanType::Bool
         {
             return Err(refused("selected body has a different input or result ABI"));
         }
@@ -79,7 +80,7 @@ fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<(i64,
 
 /// Grant hashed layout admission only when the exact native equality bridge and all of its referenced signatures
 /// validate.
-pub(crate) fn has_equality(plan: &Plan, index: i64) -> bool {
+pub(crate) fn has_equality(plan: &DeclarationInputs<'_>, index: i64) -> bool {
     let Ok(owner) = usize::try_from(index) else {
         return false;
     };
@@ -90,7 +91,7 @@ pub(crate) fn has_equality(plan: &Plan, index: i64) -> bool {
 }
 
 /// Inject standard native comparison traits for checked source adopters, preserving each selected body and override.
-pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub(crate) fn items(plan: &DeclarationInputs<'_>, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut result = Vec::new();
     for (owner, model) in plan.models.iter().enumerate() {
         if model.comparison_methods.is_empty() {
@@ -122,7 +123,11 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
 }
 
 /// Validate a source enum's exact selected signatures and Clone authority before granting native comparison traits.
-fn validate_enum(plan: &Plan, owner: usize, declaration: &EnumDeclaration) -> Result<(i64, bool), PlanError> {
+fn validate_enum(
+    plan: &DeclarationInputs<'_>,
+    owner: usize,
+    declaration: &EnumDeclaration,
+) -> Result<(i64, bool), PlanError> {
     let refused = |reason: &str| PlanError::Unsupported {
         function: declaration.name.clone(),
         reason: format!("native enum comparison bridge: {reason}"),
@@ -155,7 +160,7 @@ fn validate_enum(plan: &Plan, owner: usize, declaration: &EnumDeclaration) -> Re
         .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone));
     let mut copy_equality_operand = false;
     for (slot, symbol) in declaration.comparison_methods.iter().enumerate() {
-        let mut candidates = plan.functions.iter().filter(|function| &function.name == symbol);
+        let mut candidates = plan.functions().filter(|function| function.name == symbol);
         let Some(function) = candidates.next() else {
             return Err(refused("selected body is absent"));
         };
@@ -172,7 +177,7 @@ fn validate_enum(plan: &Plan, owner: usize, declaration: &EnumDeclaration) -> Re
             || function.parameters.len() != 2
             || function.parameters[0].ty != reference
             || operand != Some(other)
-            || function.return_type != PlanType::Bool
+            || *function.return_type != PlanType::Bool
         {
             return Err(refused("selected body has a different input or result ABI"));
         }

@@ -1,0 +1,336 @@
+//! Native declaration inputs kept by both placements before constructing the rustc session.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::closures::{CaptureTransfer, capture_transfer};
+use crate::native_crates::callee_root;
+use crate::plan::{
+    Callee, CalleeKind, Constant, ForeignFunction, Function, Operand, OperandKind, Plan, PlanType, RvalueKind,
+    StatementKind, TerminatorKind,
+};
+
+/// An exact foreign declaration and the first frame that requires it, in diagnostic order.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ForeignUse {
+    /// First function that requires this occurrence, used for a typed refusal.
+    pub(crate) owner: String,
+    /// Exact verified foreign signature and link capability.
+    pub(crate) declaration: ForeignFunction,
+}
+
+/// One storage operation that needs a native guarded forwarder and a result check.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GuardUse<'a> {
+    Local(i64, &'a str),
+    Linked(&'a str, &'a str),
+}
+
+/// A guarded method's exact checked storage identity and native helper.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum StaticGuard {
+    /// A cell declared by this unit, named by its slot and helper.
+    Local(i64, String),
+    /// A producer-owned cell, named by its accessor path and consumer helper.
+    Linked(String, String),
+}
+
+impl GuardUse<'_> {
+    /// Keep a distinct selected method independently of the executable operand that calls it.
+    fn retain(self) -> StaticGuard {
+        match self {
+            Self::Local(slot, method) => StaticGuard::Local(slot, method.to_owned()),
+            Self::Linked(path, method) => StaticGuard::Linked(path.to_owned(), method.to_owned()),
+        }
+    }
+}
+
+/// Native Clone obligations for one boxed callback's captures, in parameter order.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ClosureCloneUse {
+    pub(crate) owner: String,
+    pub(crate) captures: Vec<PlanType>,
+}
+
+/// Declaration inputs for the native environments rustc injects around one executable owner.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct InjectedBody {
+    /// The first producer call with an explicit capture environment.
+    pub(crate) generator: Option<Callee>,
+    /// The lifted evaluator symbol and source-ordered capture arity.
+    pub(crate) closure: Option<(String, i64)>,
+    /// The generated declaration implements a shared callable constructor.
+    pub(crate) shared: bool,
+}
+
+/// Native linkage and metadata obligations consumed independently of the executable frame inventory.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct NativeRequirements {
+    roots: BTreeSet<String>,
+    nominal_paths: BTreeMap<String, String>,
+    /// Foreign calls in first-use order, including conflicts that the foreign declaration reader must refuse.
+    pub(crate) foreign: Vec<ForeignUse>,
+    /// The first clone obligation for each nominal owner, preserving refusal priority.
+    pub(crate) clone_bounds: Vec<Callee>,
+    /// Closure captures which the injected AST or callback MIR clones.
+    pub(crate) closure_clones: Vec<ClosureCloneUse>,
+    /// Cells with a selected local load operation, besides the Loaf's separately declared exports.
+    pub(crate) static_loads: BTreeSet<i64>,
+    /// Distinct guarded methods in first-use order for metadata validation.
+    pub(crate) static_guards: Vec<StaticGuard>,
+    /// The exact first generated call of each shape, keyed by its enclosing definition.
+    pub(crate) injected_bodies: BTreeMap<String, InjectedBody>,
+    /// Display and Debug entry points in first-use order.
+    pub(crate) formats: Vec<bool>,
+    /// Model and metadata carrier pairs in first-use order, including conflicting uses.
+    pub(crate) field_metadata: Vec<(i64, i64)>,
+    /// Future output carriers in declaration order, inner aliases before enclosing futures.
+    pub(crate) future_outputs: Vec<PlanType>,
+    /// Exact zip pairs used by a frame, external signature, or published zip carrier.
+    pub(crate) zip_shapes: Vec<(crate::plan::TupleElement, crate::plan::TupleElement)>,
+    /// Shared callable carrier signatures in first-declaration order.
+    pub(crate) shared_signatures: Vec<Vec<PlanType>>,
+    /// Erased callable signatures in first typed use order.
+    pub(crate) cloned_signatures: Vec<Vec<PlanType>>,
+    /// One signature per selected panic hook in first-use order.
+    pub(crate) panic_signatures: Vec<Vec<PlanType>>,
+}
+
+impl NativeRequirements {
+    /// Collect the current eager producer's exact requirements once, before either native placement uses them.
+    pub(crate) fn from_plan(plan: &Plan) -> Self {
+        let mut requirements = Self::default();
+        let nominals = plan
+            .models
+            .iter()
+            .map(|model| &model.library_item)
+            .chain(plan.enums.iter().map(|value| &value.library_item));
+        for path in nominals.filter(|path| !path.is_empty()) {
+            if let Some(root) = callee_root(path) {
+                requirements
+                    .nominal_paths
+                    .entry(root.into())
+                    .or_insert_with(|| path.clone());
+            }
+        }
+        requirements.roots.extend(requirements.nominal_paths.keys().cloned());
+        let mut foreign = BTreeMap::new();
+        let mut clones = BTreeSet::new();
+        let mut guards = BTreeSet::new();
+        let mut metadata = BTreeSet::new();
+        let mut shared_symbols = BTreeSet::new();
+        for function in &plan.functions {
+            requirements.retain_frame_types(function);
+            let mut injected = InjectedBody::default();
+            for block in &function.blocks {
+                for statement in &block.statements {
+                    if let StatementKind::Assign(_, value) = &statement.kind
+                        && let RvalueKind::Use(Operand {
+                            kind: OperandKind::Literal(Constant::RustItem(path, _)),
+                            ..
+                        }) = &value.kind
+                    {
+                        requirements.require_path(path);
+                    }
+                }
+                let TerminatorKind::Call(callee, operands, ..) = &block.terminator.kind else {
+                    continue;
+                };
+                match &callee.kind {
+                    CalleeKind::StaticLoad(slot) => {
+                        requirements.static_loads.insert(*slot);
+                    }
+                    CalleeKind::StaticMethod(slot, name) => {
+                        let guard = GuardUse::Local(*slot, name);
+                        if guards.insert(guard) {
+                            requirements.static_guards.push(guard.retain());
+                        }
+                    }
+                    CalleeKind::LinkedStaticMethod(path, name) => {
+                        requirements.require_path(path);
+                        let guard = GuardUse::Linked(path, name);
+                        if guards.insert(guard) {
+                            requirements.static_guards.push(guard.retain());
+                        }
+                    }
+                    CalleeKind::SpawnGenerator(..) if !operands.is_empty() && injected.generator.is_none() => {
+                        injected.generator = Some(callee.clone());
+                    }
+                    CalleeKind::ClosureBody(lifted, captures) | CalleeKind::ClosureBodyOnce(lifted, captures)
+                        if injected.closure.is_none() =>
+                    {
+                        injected.closure = Some((lifted.clone(), *captures));
+                    }
+                    CalleeKind::SharedCallableBody(signature) if !injected.shared => {
+                        injected.shared = true;
+                        if shared_symbols.insert(crate::shared_callables::name(signature)) {
+                            requirements.shared_signatures.push(signature.clone());
+                        }
+                    }
+                    CalleeKind::FormatValue(_, debug) if !requirements.formats.contains(debug) => {
+                        requirements.formats.push(*debug);
+                    }
+                    CalleeKind::FieldMetadata(owner, info) if metadata.insert((*owner, *info)) => {
+                        requirements.field_metadata.push((*owner, *info));
+                    }
+                    CalleeKind::InstallPanicHook(signature) if !requirements.panic_signatures.contains(signature) => {
+                        requirements.panic_signatures.push(signature.clone());
+                    }
+                    CalleeKind::Foreign(declaration) => {
+                        let needed = match foreign.entry(declaration.name.as_str()) {
+                            std::collections::btree_map::Entry::Vacant(site) => {
+                                site.insert(declaration);
+                                true
+                            }
+                            std::collections::btree_map::Entry::Occupied(site) => *site.get() != declaration,
+                        };
+                        if needed {
+                            requirements.foreign.push(ForeignUse {
+                                owner: function.name.clone(),
+                                declaration: declaration.clone(),
+                            });
+                        }
+                    }
+                    CalleeKind::CloneEnum(_, name) if clones.insert((true, name.as_str())) => {
+                        requirements.clone_bounds.push(callee.clone());
+                    }
+                    CalleeKind::CloneModel(_, name) if clones.insert((false, name.as_str())) => {
+                        requirements.clone_bounds.push(callee.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if injected.closure.is_some() {
+                requirements.note_closure_clones(function);
+            }
+            if injected.generator.is_some() || injected.closure.is_some() || injected.shared {
+                requirements.injected_bodies.insert(function.name.clone(), injected);
+            }
+        }
+        requirements.retain_declared_aliases(plan);
+        requirements
+    }
+
+    /// Keep a frame's carrier aliases and the exact native roots named by local generators or a deferred callee.
+    fn retain_frame_types(&mut self, function: &Function) {
+        self.retain_type_aliases(&function.return_type);
+        for local in &function.locals {
+            self.retain_type_aliases(&local.ty);
+            crate::cloneable_closures::collect(&local.ty, &mut self.cloned_signatures);
+            if matches!(
+                local.ty,
+                PlanType::Generator(..)
+                    | PlanType::GeneratorMutRef(..)
+                    | PlanType::GeneratorYield(..)
+                    | PlanType::GeneratorYieldRef(..)
+            ) && !self.roots.contains("incan_std_primitives")
+            {
+                self.roots.insert("incan_std_primitives".into());
+            }
+        }
+        for parameter in &function.parameters {
+            crate::cloneable_closures::collect(&parameter.ty, &mut self.cloned_signatures);
+        }
+        crate::cloneable_closures::collect(&function.return_type, &mut self.cloned_signatures);
+        let Some(callee) = &function.future_callee else {
+            return;
+        };
+        match &callee.kind {
+            CalleeKind::External(path) => self.require_path(path),
+            CalleeKind::Instantiated(path, arguments) | CalleeKind::FutureMethod(path, arguments) => {
+                self.require_path(path);
+                for argument in arguments {
+                    crate::futures::retain_outputs(argument, &mut self.future_outputs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Collect typed aliases while the current frame or external declaration lends its storage types.
+    fn retain_type_aliases(&mut self, ty: &PlanType) {
+        crate::futures::retain_outputs(ty, &mut self.future_outputs);
+        crate::zip_carriers::retain_shapes(ty, &mut self.zip_shapes);
+    }
+
+    /// Apply the declaration tables after frame uses, keeping the established AST alias order.
+    fn retain_declared_aliases(&mut self, plan: &Plan) {
+        for external in &plan.externals {
+            self.require_path(&external.path);
+            self.retain_type_aliases(&external.return_type);
+            for argument in external.parameters.iter().chain(&external.type_arguments) {
+                self.retain_type_aliases(argument);
+            }
+        }
+        for model in &plan.models {
+            for argument in &model.library_type_arguments {
+                crate::futures::retain_outputs(argument, &mut self.future_outputs);
+            }
+            for field in &model.fields {
+                crate::futures::retain_outputs(&field.ty, &mut self.future_outputs);
+                crate::cloneable_closures::collect(&field.ty, &mut self.cloned_signatures);
+            }
+            for argument in &model.library_type_arguments {
+                crate::cloneable_closures::collect(argument, &mut self.cloned_signatures);
+            }
+        }
+        for value in &plan.enums {
+            for variant in &value.variants {
+                for field in &variant.fields {
+                    crate::futures::retain_outputs(field, &mut self.future_outputs);
+                    crate::cloneable_closures::collect(field, &mut self.cloned_signatures);
+                }
+            }
+        }
+        for carrier in &plan.zip_carriers {
+            crate::zip_carriers::retain_pair(&carrier.left, &carrier.right, &mut self.zip_shapes);
+        }
+        for external in &plan.externals {
+            for ty in external
+                .parameters
+                .iter()
+                .chain(&external.type_arguments)
+                .chain([&external.return_type])
+            {
+                crate::cloneable_closures::collect(ty, &mut self.cloned_signatures);
+            }
+        }
+    }
+
+    /// Capture the ABI obligations without retaining the constructor's blocks or locals.
+    fn note_closure_clones(&mut self, constructor: &Function) {
+        let erased = matches!(constructor.return_type, PlanType::Closure(_));
+        let captures: Vec<_> = constructor
+            .parameters
+            .iter()
+            .filter(|capture| erased || matches!(capture_transfer(constructor, &capture.ty), CaptureTransfer::Clone))
+            .map(|capture| capture.ty.clone())
+            .collect();
+        if !captures.is_empty() {
+            self.closure_clones.push(ClosureCloneUse {
+                owner: constructor.name.clone(),
+                captures,
+            });
+        }
+    }
+
+    /// Retain the native crate root named by a canonical path, if the path needs an explicit root.
+    fn require_path(&mut self, path: &str) {
+        if let Some(root) = callee_root(path)
+            && !self.roots.contains(root)
+        {
+            self.roots.insert(root.to_owned());
+        }
+    }
+
+    /// Borrow the exact roots in canonical order so link and declaration readers share one selection.
+    pub(crate) fn roots(&self) -> impl Iterator<Item = &str> {
+        self.roots.iter().map(String::as_str)
+    }
+
+    /// Name the first nominal that required a missing root, preserving the existing typed diagnostic.
+    pub(crate) fn nominal_path(&self, root: &str) -> Option<&str> {
+        self.nominal_paths.get(root).map(String::as_str)
+    }
+}

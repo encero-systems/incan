@@ -5,8 +5,8 @@ use super::{
     Arc, Callbacks, FAILURE, FileName, Input, Plan, PlanReader, SYNTHETIC_SOURCE_NAME, Sources, TyCtxt,
     add_source_backed_declarations, ast, completed_codegen, declarations, install_active_plan,
     instantiate_generic_externals, interface, mir_built, native_alias_type, native_bridge_items,
-    native_function_signature, native_roots, native_static_items, refuse, replace_active_plan,
-    verify_library_argument_profiles, verify_library_enum, verify_library_layouts, verify_planned_clone_bounds,
+    native_function_signature, native_static_items, refuse, replace_active_plan, verify_library_argument_profiles,
+    verify_library_enum, verify_library_layouts, verify_planned_clone_bounds,
 };
 
 /// Replace the session's plan with one refined against native metadata; MIR building reads the replacement.
@@ -30,8 +30,9 @@ impl Callbacks {
         plan: &PlanReader,
     ) {
         let mut grouped: std::collections::BTreeMap<usize, Vec<Box<ast::Item>>> = std::collections::BTreeMap::new();
-        for function in &plan.functions {
-            let span = match sources.span(&function.span) {
+        let declarations = plan.declarations_for(plan);
+        for function in declarations.functions() {
+            let span = match sources.span(function.span) {
                 Ok(span) => span,
                 Err(error) => {
                     let message = error.to_string();
@@ -41,19 +42,24 @@ impl Callbacks {
                     compiler.sess.dcx().fatal(message);
                 }
             };
-            let mut item = match declarations::function(plan, function, span) {
-                Ok(item) => item,
-                Err(error) => compiler.sess.dcx().fatal(error.to_string()),
-            };
+            let mut item =
+                match declarations::function(&declarations, &function, plan.injected_body(function.name), span) {
+                    Ok(item) => item,
+                    Err(error) => compiler.sess.dcx().fatal(error.to_string()),
+                };
             if !function.attributes.is_empty() {
                 item.attrs.extend(crate::native_attributes::attributes(
                     &compiler.sess.psess.attr_id_generator,
-                    function,
+                    function.attributes,
                     span,
                 ));
-                item.tokens = Some(crate::native_attributes::function_tokens(plan, function, span));
+                item.tokens = Some(crate::native_attributes::function_tokens(
+                    &declarations,
+                    &function,
+                    span,
+                ));
             }
-            if plan.tests.contains(&function.name) {
+            if plan.tests.iter().any(|name| name == function.name) {
                 item.attrs.push(crate::test_unit::attribute(
                     &compiler.sess.psess.attr_id_generator,
                     span,
@@ -61,7 +67,7 @@ impl Callbacks {
             }
             if self.partition {
                 grouped
-                    .entry(plan.function_partition(&function.name))
+                    .entry(plan.function_partition(function.name))
                     .or_default()
                     .push(item);
             } else {
@@ -85,12 +91,17 @@ impl Callbacks {
 
     /// Declare compiler-owned bridges before publishing the library's public root names.
     pub(super) fn declare_bridges_and_exports(
-        &self,
+        &mut self,
         compiler: &interface::Compiler,
         krate: &mut ast::Crate,
-        plan: &Plan,
+        plan: &PlanReader,
     ) {
-        match native_bridge_items(plan, krate.spans.inner_span) {
+        match native_bridge_items(
+            plan,
+            &plan.declarations_for(plan),
+            &mut self.requirements,
+            krate.spans.inner_span,
+        ) {
             Ok(items) => krate.items.extend(items),
             Err(error) => compiler.sess.dcx().fatal(error.to_string()),
         }
@@ -112,13 +123,13 @@ impl Callbacks {
         compiler: &interface::Compiler,
         krate: &mut ast::Crate,
         sources: &Sources<'_>,
-        plan: &Plan,
+        plan: &PlanReader,
     ) {
-        match native_static_items(plan, sources) {
+        match native_static_items(plan, &plan.declarations_for(plan), &self.requirements, sources) {
             Ok(items) => krate.items.extend(items),
             Err(error) => compiler.sess.dcx().fatal(error.to_string()),
         }
-        let mut roots = native_roots(plan);
+        let mut roots: std::collections::BTreeSet<_> = self.requirements.roots().collect();
         roots.extend(crate::native_crates::declaration_roots(krate));
         // A root re-export names its item's own crate, declared here as a callee's crate is (see `library_exports`).
         roots.extend(
@@ -225,9 +236,13 @@ impl rustc_driver::Callbacks for Callbacks {
         }
 
         // ---- Source-backed native declarations ----
-        if let Err(error) =
-            add_source_backed_declarations(&plan, &sources, &compiler.sess.psess.attr_id_generator, krate)
-        {
+        if let Err(error) = add_source_backed_declarations(
+            &plan,
+            &self.requirements,
+            &sources,
+            &compiler.sess.psess.attr_id_generator,
+            krate,
+        ) {
             compiler.sess.dcx().fatal(error.to_string());
         }
         for item in &mut krate.items {
@@ -285,13 +300,21 @@ impl rustc_driver::Callbacks for Callbacks {
                 refuse(tcx, error);
             }
         }
-        if let Err(error) = crate::cloneable_closures::verify_captures(tcx, &plan, &mut self.external_verification) {
+        if let Err(error) = crate::cloneable_closures::verify_captures(
+            tcx,
+            &self.requirements.closure_clones,
+            &mut self.external_verification,
+        ) {
             refuse(tcx, error);
         }
-        if let Err(error) = crate::statics::verify_method_results(tcx, &plan) {
+        if let Err(error) =
+            crate::statics::verify_method_results(tcx, &plan.declarations_for(&plan), &self.requirements.static_guards)
+        {
             refuse(tcx, error);
         }
-        if let Err(error) = verify_planned_clone_bounds(tcx, &plan, &mut self.external_verification) {
+        if let Err(error) =
+            verify_planned_clone_bounds(tcx, &self.requirements.clone_bounds, &mut self.external_verification)
+        {
             refuse(tcx, error);
         }
         let externals = tracing::trace_span!(
@@ -307,6 +330,7 @@ impl rustc_driver::Callbacks for Callbacks {
         }
         tracing::trace!(target: "incan::invocation", reused, fresh = plan.externals.len() - reused, "native external verification");
         drop(externals);
+        self.plan_report = crate::native_plan_report::PlanReport::capture(&plan);
         self.timing.mark("incan_native_verification");
         rustc_driver::Compilation::Continue
     }
@@ -315,7 +339,9 @@ impl rustc_driver::Callbacks for Callbacks {
     fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
         self.timing.mark("rustc_analysis");
         let plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
-        if let Err(error) = crate::native_plan_report::write(&plan, tcx) {
+        if let Some(report) = self.plan_report.take()
+            && let Err(error) = report.and_then(|report| report.write(tcx))
+        {
             tcx.dcx().fatal(error);
         }
         if let Err(error) = super::query_report::write(tcx, &plan) {

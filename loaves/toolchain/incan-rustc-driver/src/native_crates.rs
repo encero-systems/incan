@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::plan::{CalleeKind, Constant, Operand, OperandKind, Plan, PlanType, RvalueKind, StatementKind};
+use crate::native_requirements::NativeRequirements;
 use incan_driver::unit::UnitLoaf;
 use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
 use rustc_ast::{
@@ -16,82 +16,6 @@ use rustc_data_structures::unord::UnordSet;
 use rustc_hir::def_id::{CrateNum, DefId, LocalDefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Symbol;
-
-/// Load the explicit aliases named directly by a block's retained constants and linked guarded calls.
-fn body_crate_roots(plan: &Plan) -> impl Iterator<Item = &str> {
-    plan.functions
-        .iter()
-        .flat_map(|function| &function.blocks)
-        .flat_map(|block| {
-            let constants = block.statements.iter().filter_map(|statement| {
-                let StatementKind::Assign(_, value) = &statement.kind else {
-                    return None;
-                };
-                let RvalueKind::Use(Operand {
-                    kind: OperandKind::Literal(Constant::RustItem(path, _)),
-                    ..
-                }) = &value.kind
-                else {
-                    return None;
-                };
-                callee_root(path)
-            });
-            let guarded = match &block.terminator.kind {
-                crate::plan::TerminatorKind::Call(callee, ..) => match &callee.kind {
-                    CalleeKind::LinkedStaticMethod(path, _) => callee_root(path),
-                    _ => None,
-                },
-                _ => None,
-            };
-            constants.chain(guarded)
-        })
-}
-
-/// The checked native roots shared by AST loading and optional development-library preparation.
-pub(crate) fn native_roots(plan: &Plan) -> BTreeSet<&str> {
-    let mut roots: BTreeSet<_> = plan
-        .externals
-        .iter()
-        .filter_map(|external| callee_root(&external.path))
-        .chain(nominal_paths(plan).filter_map(callee_root))
-        .collect();
-    roots.extend(body_crate_roots(plan));
-    if plan.functions.iter().any(|function| {
-        function.locals.iter().any(|local| {
-            matches!(
-                local.ty,
-                PlanType::Generator(..)
-                    | PlanType::GeneratorMutRef(..)
-                    | PlanType::GeneratorYield(..)
-                    | PlanType::GeneratorYieldRef(..)
-            )
-        })
-    }) {
-        roots.insert("incan_std_primitives");
-    }
-    for function in &plan.functions {
-        let Some(callee) = &function.future_callee else {
-            continue;
-        };
-        let path = match &callee.kind {
-            CalleeKind::External(path) | CalleeKind::Instantiated(path, _) | CalleeKind::FutureMethod(path, _) => path,
-            _ => continue,
-        };
-        if let Some(root) = callee_root(path) {
-            roots.insert(root);
-        }
-    }
-    roots
-}
-
-/// Native nominal paths retained by lowered class and enum declarations.
-fn nominal_paths(plan: &Plan) -> impl Iterator<Item = &str> {
-    plan.models
-        .iter()
-        .map(|model| model.library_item.as_str())
-        .chain(plan.enums.iter().map(|value| value.library_item.as_str()))
-        .filter(|path| !path.is_empty())
-}
 
 /// Native wrapper paths in declarations require explicit aliases even when no executable call names their crate.
 pub(crate) fn declaration_roots(krate: &ast::Crate) -> BTreeSet<&'static str> {
@@ -141,15 +65,15 @@ impl<'ast> Visitor<'ast> for DeclarationRoots {
 /// them. Explicit non-standard providers retain their existing exact-binding authority.
 /// Each closure's anchored references resolve against the current home's `anchors`.
 pub(crate) fn link_externs(
-    plan: &crate::plan::Plan,
+    requirements: &NativeRequirements,
     facades: &[crate::library_exports::LibraryFacade],
     direct: &[(String, PathBuf)],
     loaves: &[UnitLoaf],
     reached: &BTreeSet<String>,
     anchors: &NativeAnchors,
 ) -> Result<Vec<(String, PathBuf)>, String> {
-    let roots = native_roots(plan)
-        .into_iter()
+    let roots = requirements
+        .roots()
         .chain(
             facades
                 .iter()
@@ -169,7 +93,7 @@ pub(crate) fn link_externs(
             .chain(closures.iter().flat_map(|closure| &closure.externs))
             .filter(|(name, _)| name == root);
         let Some((_, artifact)) = candidates.next() else {
-            if let Some(path) = nominal_paths(plan).find(|path| callee_root(path) == Some(root)) {
+            if let Some(path) = requirements.nominal_path(root) {
                 return Err(format!(
                     "Rust type `{path}` has no public path in the selected native closure"
                 ));
@@ -308,6 +232,7 @@ fn extern_crate_alias(tcx: TyCtxt<'_>, item: LocalDefId) -> Option<Symbol> {
 mod tests {
     use super::link_externs;
     use crate::library_exports::LibraryFacade;
+    use crate::native_requirements::NativeRequirements;
     use crate::plan::Plan;
     use incan_driver::unit::UnitLoaf;
     use incan_frontend::loaf_index::NativeAnchors;
@@ -322,7 +247,15 @@ mod tests {
             crate::plan::ModelDeclaration::new("Value".into(), false, Vec::new(), Vec::new(), Vec::new(), span.clone());
         model.library_item = "value_owner::Value".into();
         let plan = Plan::new(Vec::new(), vec![model], Vec::new(), Vec::new(), span);
-        let linked = link_externs(&plan, &[], &[], &[], &BTreeSet::new(), &NativeAnchors::default());
+        let requirements = NativeRequirements::from_plan(&plan);
+        let linked = link_externs(
+            &requirements,
+            &[],
+            &[],
+            &[],
+            &BTreeSet::new(),
+            &NativeAnchors::default(),
+        );
         let Err(refusal) = linked else {
             return Err("unbound Rust type was accepted".into());
         };
@@ -357,16 +290,10 @@ mod tests {
             source_root: None,
         }];
         let direct = [("models".to_owned(), models_rlib)];
-        let plan = Plan::new(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            source_span("lib.incn", 1, 1),
-        );
+        let requirements = NativeRequirements::default();
         let link = |facades: &[LibraryFacade]| {
             link_externs(
-                &plan,
+                &requirements,
                 facades,
                 &direct,
                 &loaves,

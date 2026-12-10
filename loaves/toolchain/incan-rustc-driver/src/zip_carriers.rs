@@ -16,15 +16,12 @@ pub(crate) fn alias_name(left: &TupleElement, right: &TupleElement) -> String {
 }
 
 /// Retain zip shapes occurring inside native callable and reference signatures without deriving new element facts.
-fn retain_shapes(ty: &PlanType, shapes: &mut Vec<(TupleElement, TupleElement)>) {
+pub(crate) fn retain_shapes(ty: &PlanType, shapes: &mut Vec<(TupleElement, TupleElement)>) {
     match ty {
         PlanType::ZipIterator(left, right)
         | PlanType::ZipIteratorRef(left, right)
         | PlanType::ZipIteratorMutRef(left, right) => {
-            let pair = (left.clone(), right.clone());
-            if !shapes.contains(&pair) {
-                shapes.push(pair);
-            }
+            retain_pair(left, right, shapes);
         }
         PlanType::FunctionPointer(arguments)
         | PlanType::FunctionItem(_, arguments)
@@ -45,28 +42,11 @@ fn retain_shapes(ty: &PlanType, shapes: &mut Vec<(TupleElement, TupleElement)>) 
     }
 }
 
-/// Collect every required alias, including a zip used only by a runtime frame or native callable parameter.
-fn shapes(plan: &Plan) -> Vec<(TupleElement, TupleElement)> {
-    let mut shapes = Vec::new();
-    for function in &plan.functions {
-        retain_shapes(&function.return_type, &mut shapes);
-        for local in &function.locals {
-            retain_shapes(&local.ty, &mut shapes);
-        }
+/// Retain the first use of a zip pair, borrowing repeated shapes without copying them.
+pub(crate) fn retain_pair(left: &TupleElement, right: &TupleElement, shapes: &mut Vec<(TupleElement, TupleElement)>) {
+    if !shapes.iter().any(|(first, second)| first == left && second == right) {
+        shapes.push((left.clone(), right.clone()));
     }
-    for external in &plan.externals {
-        retain_shapes(&external.return_type, &mut shapes);
-        for ty in external.parameters.iter().chain(&external.type_arguments) {
-            retain_shapes(ty, &mut shapes);
-        }
-    }
-    for carrier in &plan.zip_carriers {
-        let pair = (carrier.left.clone(), carrier.right.clone());
-        if !shapes.contains(&pair) {
-            shapes.push(pair);
-        }
-    }
-    shapes
 }
 
 /// Select the source-owned result carrier once; conflicting declarations never fall back to another layout.
@@ -93,18 +73,22 @@ fn target(plan: &Plan, left: &TupleElement, right: &TupleElement, span: Span) ->
 }
 
 /// Declare one exact storage alias per checked shape before any frame signature names it.
-pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    shapes(plan)
-        .into_iter()
+pub(crate) fn items(
+    plan: &Plan,
+    shapes: &[(TupleElement, TupleElement)],
+    span: Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
+    shapes
+        .iter()
         .map(|(left, right)| {
             Ok(declarations::item(
                 ast::ItemKind::TyAlias(Box::new(ast::TyAlias {
                     defaultness: ast::Defaultness::Implicit,
-                    ident: Ident::new(Symbol::intern(&alias_name(&left, &right)), span),
+                    ident: Ident::new(Symbol::intern(&alias_name(left, right)), span),
                     generics: ast::Generics::default(),
                     after_where_clause: ast::WhereClause::default(),
                     bounds: Vec::new(),
-                    ty: Some(target(plan, &left, &right, span)?),
+                    ty: Some(target(plan, left, right, span)?),
                 })),
                 span,
             ))

@@ -275,8 +275,9 @@ impl CheckedUnit<'_> {
         )
         .entered();
         let library_facades = crate::library_exports::resolve_facades(&plan, self.program.manifest.as_ref())?;
+        let requirements = crate::native_requirements::NativeRequirements::from_plan(&plan);
         let native_externs = crate::native_crates::link_externs(
-            &plan,
+            &requirements,
             &library_facades,
             &dependencies.externs,
             &self.loaves,
@@ -330,7 +331,7 @@ impl CheckedUnit<'_> {
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;
         rustc_args.extend(
-            crate::foreign::clove_link_arguments(&plan, &self.cloves).map_err(|error| {
+            crate::foreign::clove_link_arguments(&requirements.foreign, &self.cloves).map_err(|error| {
                 self.receipt.deterministic();
                 error.to_string()
             })?,
@@ -338,6 +339,7 @@ impl CheckedUnit<'_> {
         let kind = self.kind;
         let handoff = crate::rustc_process::RustcHandoff {
             plan,
+            requirements,
             crate_name: arguments[1].clone(),
             output: self.output.to_path_buf(),
             sysroot: PathBuf::from(&arguments[3]),
