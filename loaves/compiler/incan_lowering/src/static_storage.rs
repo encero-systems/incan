@@ -3,7 +3,7 @@
 use incan_mir_plan_native::{
     Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, FieldProjection, Function, Local, Operand,
     OperandKind, Parameter, Place, PlanType, Projection, RvalueKind, SourceSpan, StaticCell, TerminatorKind, Unwind,
-    assign as plan_assign, block as plan_block, place as plan_place, source_span as plan_span,
+    assign as plan_assign, block as plan_block, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, Body, BodyIrModule, Constant as SourceConstant, GlobalPlace, GlobalWritePolicy,
@@ -50,6 +50,10 @@ use crate::statements::is_nominal_type;
 use crate::static_guards::{FieldCopy, field_copier, field_copy, guarded_dictionary_static, guarded_insert};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
+
+#[path = "static_literal.rs"]
+mod literal_initializer;
+pub(crate) use literal_initializer::LiteralStatic;
 
 /// Plan computed statics and effect-free literal lists or dictionaries as guarded adapter cells (RFC 052).
 ///
@@ -132,9 +136,9 @@ pub fn lower_computed_statics(
                 if file.is_empty() {
                     return Err("unsupported Body IR literal collection without source provenance".into());
                 }
-                let (cell, initializer, runtime) =
-                    lower_literal_static(module, program, slot, unions, intrinsics, file)?;
-                cells.push(cell);
+                let literal = LiteralStatic::declare(module, program, slot, unions, intrinsics, file)?;
+                cells.push(literal.cell().clone());
+                let (initializer, runtime) = literal.lower(module, program, unions, intrinsics)?;
                 inventories.functions.push(initializer.into());
                 merge_externals(&mut inventories.externals, runtime)?;
             }
@@ -254,56 +258,6 @@ pub(crate) fn static_source_position(owners: &[String], owner: &str, missing: &s
         .iter()
         .rposition(|candidate| candidate == owner)
         .ok_or_else(|| missing.to_string())
-}
-
-/// Prepare the checked guarded cell, then build its literal list or dictionary initializer.
-fn lower_literal_static(
-    module: &BodyIrModule,
-    program: &ProgramContext,
-    slot: usize,
-    unions: &[IncanType],
-    intrinsics: &[EnumDeclaration],
-    file: &str,
-) -> Result<(StaticCell, Function, Vec<ExternalFunction>), String> {
-    let declaration = &module.static_declarations[slot];
-    let ty = native_source_type(
-        &program.constructors,
-        &module.nominal_declarations,
-        &module.enum_declarations,
-        unions,
-        &declaration.ty,
-        intrinsics,
-        "",
-    )?;
-    let span = plan_span(file, 1, 1);
-    let name = static_initializer_name(declaration, &program.decorated_bindings);
-    let cell = StaticCell {
-        slot: plan_index(slot),
-        ty: ty.clone(),
-        initializer: name.clone(),
-        span: span.clone(),
-        module_completion: false,
-    };
-    let frame = SyntheticFrame {
-        locals: vec![Local {
-            ty: ty.clone(),
-            span: span.clone(),
-        }],
-        parameter_count: 0,
-        file: file.to_string(),
-        module_identity: static_owner(declaration),
-        unions: unions.to_vec(),
-        intrinsics: intrinsics.to_vec(),
-        name: name.clone(),
-        owned: Vec::new(),
-    };
-    let mut builder = synthetic_builder(program.clone(), frame);
-    builder.new_block(&span);
-    let value = static_initial_operand(&mut builder, &declaration.initial, &ty, &span)?;
-    builder.emit(plan_assign(plan_place(0, &span), RvalueKind::Use(value), &span));
-    builder.finish(TerminatorKind::Return, &span);
-    let function = Function::new(name, Vec::new(), ty, builder.locals, builder.blocks, span);
-    Ok((cell, function, builder.externals))
 }
 
 /// Whether a loaded static value owns resources its frame must drop, rather than being a plain copy.

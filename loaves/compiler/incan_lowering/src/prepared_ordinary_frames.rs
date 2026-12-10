@@ -28,7 +28,7 @@ use crate::program_context::ProgramContext;
 use crate::program_entries::{
     PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames, ordinary_body,
 };
-use crate::static_storage::{declare_computed_cell, static_source_position};
+use crate::static_storage::{LiteralStatic, declare_computed_cell, static_source_position};
 use crate::{LoweringError, SourceInputs};
 
 /// A checked frame's declaration inputs, lent without granting executable reads.
@@ -102,6 +102,7 @@ enum OrdinaryRecipe {
     BoxedFuture(BoxedFutureDeclaration),
     AsyncRunner(AsyncRunner),
     ModuleInitializer(ModuleInitializer),
+    LiteralStatic(LiteralStatic),
     IntegerEntry(IntegerEntry),
     GeneratorConstructor(Result<GeneratorConstructor, String>),
 }
@@ -148,7 +149,7 @@ impl FrameAddress {
 
 impl OrdinaryRecipe {
     /// Identify a generated executable by its complete declaration and profile, independently of its source body.
-    fn generated_input(&self, overflow_checks: bool) -> Result<Option<String>, String> {
+    fn generated_input(&self, module: &BodyIrModule, overflow_checks: bool) -> Result<Option<String>, String> {
         let digest = match self {
             Self::BoxedFuture(export) => {
                 semantic_digest(&("incan.checked-future-constructor/1", export, overflow_checks))
@@ -157,6 +158,7 @@ impl OrdinaryRecipe {
             Self::ModuleInitializer(entry) => {
                 semantic_digest(&("incan.checked-module-initializer/1", entry, overflow_checks))
             }
+            Self::LiteralStatic(entry) => return entry.input(module, overflow_checks).map(Some),
             Self::IntegerEntry(entry) => semantic_digest(&("incan.checked-integer-entry/1", entry, overflow_checks)),
             Self::GeneratorConstructor(constructor) => semantic_digest(&(
                 "incan.checked-generator-constructor/1",
@@ -399,13 +401,13 @@ impl PreparedOrdinaryFrames {
                 }
             }
         }
-        let statics = self.declare_computed_statics(owners, sources, externals, &mut names, &mut pending)?;
+        let statics = self.declare_statics(owners, sources, externals, &mut names, &mut pending)?;
         self.pending = pending;
         Ok(statics)
     }
 
-    /// Declare computed cells and module runners without opening an initializer or its preceding ordinary frame.
-    fn declare_computed_statics(
+    /// Declare cells and their initializer recipes without materializing either literal or computed storage.
+    fn declare_statics(
         &self,
         owners: &[String],
         sources: &[String],
@@ -416,6 +418,30 @@ impl PreparedOrdinaryFrames {
         let mut keys = BTreeSet::new();
         let mut cells = Vec::new();
         for (slot, storage) in self.context.static_declarations.iter().enumerate() {
+            if matches!(storage.initial, StaticInitializer::List(_) | StaticInitializer::Dict(_)) {
+                let source = static_source_position(
+                    owners,
+                    &static_owner(storage),
+                    "unsupported Body IR literal collection without source provenance",
+                )?;
+                let recipe = LiteralStatic::declare(
+                    &self.context,
+                    &self.program,
+                    slot,
+                    &self.unions,
+                    &self.intrinsics,
+                    &self.files[source],
+                )?;
+                merge_externals(externals, recipe.externals(&self.context)?)?;
+                cells.push(recipe.cell().clone());
+                PendingFrame {
+                    name: Arc::from(recipe.signature().name),
+                    source,
+                    declaration: Some(OrdinaryRecipe::LiteralStatic(recipe)),
+                }
+                .admit(names, pending)?;
+                continue;
+            }
             let StaticInitializer::Computed(_) = &storage.initial else {
                 continue;
             };
@@ -553,6 +579,7 @@ impl PreparedOrdinaryFrames {
             OrdinaryRecipe::AsyncRunner(entry) => Ok(entry.signature()),
             OrdinaryRecipe::IntegerEntry(entry) => Ok(entry.signature()),
             OrdinaryRecipe::ModuleInitializer(entry) => Ok(entry.signature()),
+            OrdinaryRecipe::LiteralStatic(entry) => Ok(entry.signature()),
         }
     }
 
@@ -580,7 +607,7 @@ impl PreparedOrdinaryFrames {
             .declaration
             .as_ref()
             .ok_or("ordinary frame was already claimed")?;
-        if let Some(digest) = recipe.generated_input(self.program.overflow_checks)? {
+        if let Some(digest) = recipe.generated_input(&self.context, self.program.overflow_checks)? {
             return Ok(Some(digest));
         }
         let OrdinaryRecipe::Checked(address, _) = recipe else {
@@ -637,6 +664,11 @@ impl PreparedOrdinaryFrames {
             }
             OrdinaryRecipe::ModuleInitializer(entry) => {
                 return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
+            }
+            OrdinaryRecipe::LiteralStatic(entry) => {
+                let (initializer, runtime) =
+                    entry.lower(&self.context, &self.program, &self.unions, &self.intrinsics)?;
+                return Ok((initializer, runtime, Vec::new(), Vec::new()));
             }
             OrdinaryRecipe::IntegerEntry(entry) => {
                 return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));

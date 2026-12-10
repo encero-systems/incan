@@ -30,28 +30,34 @@ pub fn list_call(
     destination: Place,
     span: &SourceSpan,
 ) {
-    let path = format!("incan_native_runtime::{name}");
     let owned = matches!(result, PlanType::Model(..) | PlanType::Enum(..))
         || result == PlanType::String
         || is_owned_collection(&result)
         || tuple_has_owners(&result);
     let local = destination.local;
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: vec![element.clone()],
-        parameters,
-        return_type: result,
-        span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path, vec![element]),
-        arguments,
-        destination,
-        span,
-    );
+    let declared = list_declaration(name, element, parameters, result, span);
+    let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
+    builder.externals.push(declared);
+    terminate_call(builder, callee, arguments, destination, span);
     if owned {
         builder.owned.push(local);
+    }
+}
+
+/// Declare one typed list runtime operation without evaluating its arguments.
+pub(crate) fn list_declaration(
+    name: &str,
+    element: PlanType,
+    parameters: Vec<PlanType>,
+    return_type: PlanType,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    ExternalFunction {
+        path: format!("incan_native_runtime::{name}"),
+        type_arguments: vec![element],
+        parameters,
+        return_type,
+        span: span.clone(),
     }
 }
 

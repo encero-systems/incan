@@ -19,7 +19,8 @@ use incan_lowering::{
     unit_plan,
 };
 use incan_mir_plan_native::{
-    FunctionSlot, Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type, source_span,
+    ExternalFunction, FunctionSlot, Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type,
+    source_span,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
@@ -105,6 +106,7 @@ struct CheckedFrames {
     pending: Mutex<PreparedOrdinaryFrames>,
     spool: Arc<ObservedSpool>,
     source_enums: i64,
+    externals: Vec<ExternalFunction>,
     local_types: Vec<Option<Vec<PlanType>>>,
     requested: Mutex<Vec<usize>>,
 }
@@ -128,7 +130,15 @@ impl NativeBodySource for CheckedFrames {
                 },
             )
             .map_err(String::from)?;
-        assert!(externals.is_empty() && instances.is_empty() && helpers.is_empty());
+        assert!(instances.is_empty() && helpers.is_empty());
+        for used in &externals {
+            assert!(self.externals.iter().any(|declared| {
+                declared.path == used.path
+                    && declared.parameters == used.parameters
+                    && declared.return_type == used.return_type
+                    && declared.type_arguments == used.type_arguments
+            }));
+        }
         fold_native_frame(&mut function, self.source_enums)?;
         if let Some(types) = &self.local_types[position] {
             assert!(
@@ -248,6 +258,7 @@ fn prepare_frames(
         );
     }
     let encoded = postcard::to_allocvec(&declarations)?;
+    let declared_externals = tables.externals.clone();
     let mut plan = Plan::new(
         tables.enums,
         tables.models,
@@ -265,6 +276,7 @@ fn prepare_frames(
             pending: Mutex::new(pending),
             spool,
             source_enums: tables.source_enums,
+            externals: declared_externals,
             local_types,
             requested: Mutex::new(Vec::new()),
         }),
@@ -921,10 +933,14 @@ fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(
     Ok(())
 }
 
-/// A selected module runner and its initializer can lower before any sibling callable reads its checked body.
+/// Literal cells and a module's computed runner have independent declarations and demand order.
 #[test]
 fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "def seed() -> int:\n    return 17\n\nstatic VALUE: int = seed()\n";
+    let source = concat!(
+        "def seed() -> int:\n    return 17\n\nstatic VALUE: int = seed()\n",
+        "static ITEMS: list[int] = [1, 2]\n",
+        "static COUNTS: dict[str, int] = {\"row\": 2}\n",
+    );
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
     issue_fixture(directory, source)?;
@@ -932,14 +948,14 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
     let eager = eager_fixture_plan(directory, source, "library", &[])?;
     assert_eq!(tables.statics, eager.statics);
     assert_eq!(tables.externals, eager.externals);
-    assert_eq!(headers.len(), 3);
+    assert_eq!(headers.len(), 5);
     assert!(
         headers
             .iter()
             .map(|header| header.name.as_str())
             .eq(eager.functions.iter().map(|frame| frame.name.as_str()))
     );
-    for (position, count) in [(1, 0), (2, 1), (0, 2)] {
+    for (position, count) in [(4, 0), (3, 0), (1, 0), (2, 1), (0, 2)] {
         assert!(checked.checked_input(position)?.is_some());
         let function = checked.claim(position)?;
         assert!(headers[position].matches(&function));
@@ -951,6 +967,9 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
         assert_eq!(scopes.len(), count);
         assert!(scopes.values().all(|scope| scope.upgrade().is_none()));
     }
-    assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[1, 2, 0]);
+    assert_eq!(
+        &*checked.requested.lock().map_err(|why| why.to_string())?,
+        &[4, 3, 1, 2, 0]
+    );
     Ok(())
 }

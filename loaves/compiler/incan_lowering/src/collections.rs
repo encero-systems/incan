@@ -199,16 +199,27 @@ pub fn declare_collection_runtime(
     result: PlanType,
     span: &SourceSpan,
 ) -> Result<CalleeKind, String> {
-    let arguments = collection_arguments(ty);
-    let path = format!("incan_native_runtime::{}", collection_name(ty, operation)?);
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: arguments.clone(),
+    let declared = collection_declaration(ty, operation, parameters, result, span)?;
+    let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
+    builder.externals.push(declared);
+    Ok(callee)
+}
+
+/// Declare one hashed collection operation from its checked carrier and exact runtime signature.
+pub(crate) fn collection_declaration(
+    ty: &PlanType,
+    operation: &str,
+    parameters: Vec<PlanType>,
+    return_type: PlanType,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    Ok(ExternalFunction {
+        path: format!("incan_native_runtime::{}", collection_name(ty, operation)?),
+        type_arguments: collection_arguments(ty),
         parameters,
-        return_type: result,
+        return_type,
         span: span.clone(),
-    });
-    Ok(CalleeKind::Instantiated(path, arguments))
+    })
 }
 
 /// Pass one evaluated value at its runtime carrier, or nothing when the carriers differ. Text an inferred-shared
