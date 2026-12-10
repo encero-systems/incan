@@ -15,6 +15,8 @@ use super::{PreparedLowering, prepared_lowering};
 use crate::async_::{BoxedFutureDeclaration, evaluator_name};
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::DecoratorFrame;
+use crate::entry_frames::IntegerEntry;
+use crate::frame_instances::merge_externals;
 use crate::function_frames::{FrameDeclaration, FrameSelection, LoweredFrame};
 use crate::generators::{GeneratorConstructor, declare_generator_constructor};
 use crate::method_refusals::FrameRefusal;
@@ -88,6 +90,7 @@ struct PendingFrame {
 enum OrdinaryRecipe {
     Checked(Result<FrameDeclaration, FrameRefusal>),
     BoxedFuture(BoxedFutureDeclaration),
+    IntegerEntry(IntegerEntry),
     GeneratorConstructor(Result<GeneratorConstructor, String>),
 }
 
@@ -98,6 +101,7 @@ impl OrdinaryRecipe {
             Self::BoxedFuture(export) => {
                 semantic_digest(&("incan.checked-future-constructor/1", export, overflow_checks))
             }
+            Self::IntegerEntry(entry) => semantic_digest(&("incan.checked-integer-entry/1", entry, overflow_checks)),
             Self::GeneratorConstructor(constructor) => semantic_digest(&(
                 "incan.checked-generator-constructor/1",
                 constructor.as_ref().map_err(Clone::clone)?,
@@ -149,6 +153,18 @@ impl PreparedOrdinaryFrames {
         if kind == "library" {
             publish_local_layouts(&mut inventories.models, &mut inventories.enums);
         }
+        program.dependency_diagnostics = Arc::clone(&inputs.dependency_diagnostics);
+        let mut prepared = Self {
+            context,
+            program,
+            intrinsics,
+            unions,
+            sources: inputs.sources,
+            files: inputs.files,
+            checked_witnesses: inputs.scalar_bodies.into_iter().collect(),
+            pending: Vec::new(),
+        };
+        prepared.declare(&owners, kind, &mut inventories.externals)?;
         fold_function_slots(
             &mut [],
             &mut inventories.models,
@@ -162,23 +178,11 @@ impl PreparedOrdinaryFrames {
             externals: inventories.externals,
             source_enums,
         };
-        program.dependency_diagnostics = Arc::clone(&inputs.dependency_diagnostics);
-        let mut prepared = Self {
-            context,
-            program,
-            intrinsics,
-            unions,
-            sources: inputs.sources,
-            files: inputs.files,
-            checked_witnesses: inputs.scalar_bodies.into_iter().collect(),
-            pending: Vec::new(),
-        };
-        prepared.declare(&owners, kind)?;
         Ok((prepared, declarations))
     }
 
     /// Bind an ordinary owner once using its canonical module order and checked native frame name.
-    fn declare(&mut self, owners: &[String], kind: &str) -> Result<(), String> {
+    fn declare(&mut self, owners: &[String], kind: &str, externals: &mut Vec<ExternalFunction>) -> Result<(), String> {
         let emitted = no_emitted_frames();
         let mut pending = Vec::new();
         let mut names = BTreeSet::new();
@@ -195,6 +199,10 @@ impl PreparedOrdinaryFrames {
                 let mut declaration = selected.declare(&self.intrinsics);
                 if let Ok(frame) = &mut declaration {
                     selected.declare_locals(&self.intrinsics, frame)?;
+                    merge_externals(
+                        externals,
+                        frame.prologue_externals(&self.context, selected.source, selected.file),
+                    )?;
                 }
                 let name: Arc<str> = match &declaration {
                     Ok(declaration) => Arc::from(declaration.native_owner()),
@@ -221,6 +229,7 @@ impl PreparedOrdinaryFrames {
                         async_export_name(&self.context, selected.body, kind)
                             .map(|name| evaluator.exported_constructor(name))
                     });
+                let entry = declaration.as_mut().ok().and_then(FrameDeclaration::take_integer_entry);
                 PendingFrame {
                     name,
                     body,
@@ -234,6 +243,15 @@ impl PreparedOrdinaryFrames {
                         body,
                         source,
                         declaration: Some(OrdinaryRecipe::BoxedFuture(export)),
+                    }
+                    .admit(&mut names, &mut pending)?;
+                }
+                if let Some(entry) = entry {
+                    PendingFrame {
+                        name: Arc::from(entry.signature().name),
+                        body,
+                        source,
+                        declaration: Some(OrdinaryRecipe::IntegerEntry(entry)),
                     }
                     .admit(&mut names, &mut pending)?;
                 }
@@ -289,6 +307,7 @@ impl PreparedOrdinaryFrames {
                 Ok(constructor.as_ref().map_err(Clone::clone)?.signature())
             }
             OrdinaryRecipe::BoxedFuture(export) => Ok(export.signature()),
+            OrdinaryRecipe::IntegerEntry(entry) => Ok(entry.signature()),
         }
     }
 
@@ -358,6 +377,9 @@ impl PreparedOrdinaryFrames {
             }
             OrdinaryRecipe::BoxedFuture(export) => {
                 return Ok((export.lower(), Vec::new(), Vec::new(), Vec::new()));
+            }
+            OrdinaryRecipe::IntegerEntry(entry) => {
+                return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
             }
         };
         let (body, source) = (*body, *source);

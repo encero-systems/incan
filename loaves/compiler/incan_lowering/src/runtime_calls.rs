@@ -12,10 +12,11 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SymbolOrigin};
 
 use crate::body_index::BodyIndex;
-use crate::builtin_calls::{PRINTLN_TEXT, VALIDATE_NEWTYPE_CONSTRAINT, VALIDATE_RANGE};
+use crate::builtin_calls::{VALIDATE_NEWTYPE_CONSTRAINT, VALIDATE_RANGE};
 use crate::checked_values::location;
-use crate::classes::function_name;
+use crate::classes::{function_name, is_program_entry};
 use crate::frame_instances::merge_externals;
+use crate::frame_runtime::{FrameRuntimeCall, PRINTLN_TEXT};
 use crate::function_frames::frame_parameter_type;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
@@ -245,6 +246,15 @@ pub(crate) fn ordinary_runtime_uses(
                     });
                 }
             };
+            if is_program_entry(module, frame) {
+                retain(FrameRuntimeCall::InitializePanicHook.path(), frame.span.start);
+                if !frame.is_async && !program.recorded.is_generator(frame)? {
+                    for effect in &module.entrypoint_effects {
+                        let incan_semantics_core::body_ir::EntrypointEffect::PrintText { span, .. } = effect;
+                        retain(FrameRuntimeCall::PrintLine.path(), span.start);
+                    }
+                }
+            }
             if let Some(record) = program.recorded.namespace_frame(frame)? {
                 for (path, start) in &record.facts.demands.runtime_calls {
                     retain(path, *start);

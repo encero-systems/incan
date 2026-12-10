@@ -137,6 +137,7 @@ fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::erro
 /// Reopen the same checked owners and layouts without running the checker or decoding an executable frame.
 fn prepare_frames(
     directory: &Path,
+    kind: &str,
 ) -> Result<(Plan, Vec<CallableHeader>, Arc<CheckedFrames>), Box<dyn std::error::Error>> {
     let receipt = std::fs::read(directory.join("receipt"))?;
     let receipt: CheckedFixtureReceipt = postcard::from_bytes(&receipt)?;
@@ -164,7 +165,7 @@ fn prepare_frames(
         recorded_layouts: Arc::new(layouts),
         ..Default::default()
     };
-    let (pending, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
+    let (pending, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, kind)?;
     let mut declarations = Vec::new();
     let mut local_types = Vec::new();
     for position in 0..pending.owners().len() {
@@ -277,7 +278,7 @@ fn checked_fixture_archive(
     let _compilation = COMPILATION.lock().map_err(|why| why.to_string())?;
     let identity = crate::identity::verify_loaded_test_sysroot()?;
     let args = compilation_arguments("checked_queries", output, &identity, UnitKind::Library, false, &[]);
-    let (plan, declarations, checked) = prepare_frames(directory)?;
+    let (plan, declarations, checked) = prepare_frames(directory, "library")?;
     assert_eq!(checked.source_enums, 1, "fixture has no declared enum prefix");
     assert!(declarations.iter().map(|header| header.name.as_str()).eq(OWNERS));
     let indexes = DeclarationIndexes::for_names(
@@ -372,24 +373,8 @@ fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Res
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
     issue_fixture(directory, source)?;
-    let (tables, headers, checked) = prepare_frames(directory)?;
-    let source_file = directory.join("lease.incn");
-    let inputs = SourceInputs {
-        sources: vec![source.to_owned()],
-        files: vec![source_file.to_str().ok_or("invalid checked fixture path")?.to_owned()],
-        ..Default::default()
-    };
-    let UnitPlanning::Complete(Some(eager)) = unit_plan(
-        &[check_fixture(source)?],
-        &inputs,
-        0,
-        "library",
-        &mut Vec::new(),
-        &mut PlanAdmissions::default(),
-    )?
-    else {
-        return Err("eager fixture did not produce a library plan".into());
-    };
+    let (tables, headers, checked) = prepare_frames(directory, "library")?;
+    let eager = eager_fixture_plan(directory, source, "library")?;
     assert!(
         headers
             .iter()
@@ -454,4 +439,73 @@ fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Res
         postcard::to_allocvec(&*eager.functions[0])?
     );
     Ok(())
+}
+
+/// Demand a generated process entry before the checked integer evaluator, without changing either product.
+#[test]
+fn integer_entry_wrapper_keeps_its_checked_evaluator_pending() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def main() -> int:\n    return 17\n";
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory, "program")?;
+    let eager = eager_fixture_plan(directory, source, "program")?;
+    assert!(
+        tables.externals == eager.externals,
+        "checked prologue changed the native runtime declarations"
+    );
+    assert!(
+        headers
+            .iter()
+            .map(|frame| frame.name.as_str())
+            .eq(["__incan_integer_main", "main"])
+    );
+    let wrapper = checked.claim(1)?;
+    assert!(headers[1].matches(&wrapper));
+    assert_eq!(
+        postcard::to_allocvec(&**wrapper)?,
+        postcard::to_allocvec(&*eager.functions[1])?
+    );
+    assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[1]);
+    assert!(checked.checked_input(0)?.is_some());
+
+    let mut pending = checked.pending.lock().map_err(|why| why.to_string())?;
+    let (mut evaluator, _, _, helpers) = pending.lower(
+        0,
+        NamespaceBodyDemand::OrdinaryFrame {
+            page_miss: "checked fixture",
+        },
+    )?;
+    assert!(
+        helpers.is_empty(),
+        "the evaluator emitted an already declared entry wrapper"
+    );
+    fold_native_frame(&mut evaluator, checked.source_enums)?;
+    assert_eq!(
+        postcard::to_allocvec(&evaluator)?,
+        postcard::to_allocvec(&*eager.functions[0])?
+    );
+    Ok(())
+}
+
+/// Compare the checked handoff with the current eager unit contract using the same physical source.
+fn eager_fixture_plan(directory: &Path, source: &str, kind: &str) -> Result<Plan, Box<dyn std::error::Error>> {
+    let source_file = directory.join("lease.incn");
+    let inputs = SourceInputs {
+        sources: vec![source.to_owned()],
+        files: vec![source_file.to_str().ok_or("invalid checked fixture path")?.to_owned()],
+        ..Default::default()
+    };
+    let UnitPlanning::Complete(Some(plan)) = unit_plan(
+        &[check_fixture(source)?],
+        &inputs,
+        0,
+        kind,
+        &mut Vec::new(),
+        &mut PlanAdmissions::default(),
+    )?
+    else {
+        return Err("eager fixture did not produce its Plan".into());
+    };
+    Ok(plan)
 }

@@ -20,6 +20,7 @@ use crate::frame::{
     Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, temporary, terminate_call,
     value_type,
 };
+use crate::frame_runtime::{FrameRuntimeCall, PRINTLN_TEXT};
 use crate::generator_adapters::zip_generators;
 use crate::generators::generator_shape;
 use crate::hashed_collections::collection_contains;
@@ -51,7 +52,6 @@ use crate::tuple_iterators::{enumerated_element, zip_call, zip_shape};
 use crate::validation_errors::lower_validation_error;
 use incan_semantics_core::body_ir::Operand as SourceOperand;
 
-pub(crate) const PRINTLN_TEXT: &str = "incan_native_runtime::println_text";
 pub(crate) const VALIDATE_RANGE: &str = "incan_native_runtime::validate_range";
 pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::validate_newtype_constraint";
 
@@ -59,15 +59,7 @@ pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::vali
 pub fn validate_exact_float(builder: &mut Builder, target: &Place, span: &SourceSpan) {
     if place_type(&builder.locals, target) == PlanType::F32 {
         let operand = read_place(target.clone(), false, span);
-        external_call(
-            builder,
-            "incan_std_primitives::num::require_finite_f32",
-            vec![PlanType::F32],
-            PlanType::F32,
-            vec![operand],
-            target.clone(),
-            span,
-        );
+        FrameRuntimeCall::ValidateFloat.emit(builder, vec![operand], target.clone(), span);
     }
 }
 

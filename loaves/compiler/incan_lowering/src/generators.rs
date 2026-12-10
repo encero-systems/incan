@@ -12,6 +12,7 @@ use crate::checked_values::location;
 use crate::classes::function_name;
 use crate::collections::{leaf_type, primitive_leaf};
 use crate::frame::{Builder, drop_owned, exhaust_loop, read_place, temporary, terminate_call, value_type};
+use crate::frame_runtime::REQUIRE_FINITE_F32;
 use crate::function_frames::frame_parameters;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
@@ -334,7 +335,7 @@ impl GeneratorConstructor {
             // Validate f32 ingress before constructing the deferred producer.
             if parameter_declaration.ty == PlanType::F32 {
                 let checked = Callee {
-                    kind: CalleeKind::External("incan_std_primitives::num::require_finite_f32".into()),
+                    kind: CalleeKind::External(REQUIRE_FINITE_F32.into()),
                     span: span.clone(),
                 };
                 let next = plan_index(blocks.len()) + 1;

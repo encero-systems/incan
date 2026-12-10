@@ -12,9 +12,8 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
 
-use crate::async_::{AsyncEvaluator, evaluator_name, future_type, integer_entry, is_future};
+use crate::async_::{AsyncEvaluator, evaluator_name, future_type, is_future};
 use crate::attributes::native_attributes;
-use crate::builtin_calls::validate_exact_float;
 use crate::call_arguments::{lacks_exclusive_parameter, owned_collection, stored_parameter_type_for_frame};
 use crate::checked_values::{builder_location, indexed_location, line_starts, location};
 use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
@@ -24,9 +23,11 @@ use crate::closures::{
 };
 use crate::computed_statics::{enters_module_initialization, initialize_module_statics};
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
+use crate::entry_frames::IntegerEntry;
 use crate::explicit_arguments::direct_view_access;
-use crate::frame::{Builder, drop_all_owned, external_call, literal, read_place, temporary};
+use crate::frame::{Builder, drop_all_owned, literal, read_place, temporary};
 use crate::frame_instances::entry_result;
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::generators::{generator_shape, producer_frame, producer_name};
 use crate::layout_types::native_source_type;
@@ -62,7 +63,7 @@ pub(crate) struct FrameDeclaration {
     span: SourceSpan,
     is_async: bool,
     program_entry: bool,
-    integer_entry: Option<String>,
+    integer_entry: Option<IntegerEntry>,
     attributes: Vec<NativeAttribute>,
     retained_result_source: i64,
     signature_loans: Result<FrameSignatureLoans, String>,
@@ -338,6 +339,36 @@ impl FrameDeclaration {
         self.producer.as_ref().is_ok_and(Option::is_some)
     }
 
+    /// Transfer the separately selected process entry to the declaration roster before requesting the evaluator.
+    pub(crate) fn take_integer_entry(&mut self) -> Option<IntegerEntry> {
+        self.integer_entry.take()
+    }
+
+    /// Declare the entry setup and exact float ingress in their frame order, before any body is opened.
+    pub(crate) fn prologue_externals(&self, module: &BodyIrModule, source: &str, file: &str) -> Vec<ExternalFunction> {
+        let mut externals = Vec::new();
+        if self.program_entry {
+            externals.push(FrameRuntimeCall::InitializePanicHook.declare(&self.span));
+        }
+        if self.parameters.iter().any(|parameter| parameter.ty == PlanType::F32) {
+            externals.push(FrameRuntimeCall::ValidateFloat.declare(&self.span));
+        }
+        if self.program_entry
+            && !self.is_async
+            && !self.has_generator_constructor()
+            && !module.entrypoint_effects.is_empty()
+        {
+            let starts = line_starts(source);
+            for effect in &module.entrypoint_effects {
+                let EntrypointEffect::PrintText { span, .. } = effect;
+                let span = indexed_location(&starts, span, file);
+                externals.push(FrameRuntimeCall::ConcatText.declare(&span));
+                externals.push(FrameRuntimeCall::PrintLine.declare(&span));
+            }
+        }
+        externals
+    }
+
     /// Lend the complete initial native storage order independently of executable locals and temporaries.
     pub(crate) fn local_types(&self) -> Option<impl Iterator<Item = &PlanType>> {
         let storage = self.locals.as_ref()?;
@@ -427,7 +458,8 @@ pub(crate) fn prepare_frame_declaration(
     let program_entry = is_program_entry(module, body);
     validate_entry_signature(module, body, &return_type, intrinsics, program_entry)?;
     let parameters = frame_parameters(constructors, module, body, source, file, intrinsics, generator)?;
-    let integer_entry = (program_entry && return_type == PlanType::Int).then(|| function_name(module, body));
+    let integer_entry = (program_entry && return_type == PlanType::Int)
+        .then(|| IntegerEntry::new(function_name(module, body), selected_name.clone(), span.clone()));
     Ok(FrameDeclaration {
         parameters,
         return_type,
@@ -487,7 +519,7 @@ pub(crate) fn lower_frame_body(
         span,
         is_async,
         program_entry,
-        integer_entry: integer_entry_name,
+        integer_entry,
         attributes,
         retained_result_source,
         signature_loans,
@@ -558,9 +590,8 @@ pub(crate) fn lower_frame_body(
         producer_frame(&mut function, builder.generator_handle, producer.yield_parameter);
         function.name = producer.name;
     }
-    if let Some(name) = integer_entry_name {
-        let entry = integer_entry(name, &function.name, &function.span);
-        builder.synthesized.push(entry);
+    if let Some(entry) = integer_entry {
+        builder.synthesized.push(entry.lower());
     }
     Ok((function, builder.externals, builder.instances, builder.synthesized))
 }
@@ -856,18 +887,14 @@ fn initialize_body_frame(
     // Only the checked program entry requests panic initialization; other functions named main remain ordinary calls.
     if program_entry {
         let initialized = temporary(builder, PlanType::Unit, span);
-        external_call(
-            builder,
-            "incan_native_runtime::initialize_panic_hook",
-            Vec::new(),
-            PlanType::Unit,
-            Vec::new(),
-            initialized,
-            span,
-        );
+        FrameRuntimeCall::InitializePanicHook.emit(builder, Vec::new(), initialized, span);
     }
-    for index in 0..parameters.len() {
-        validate_exact_float(builder, &plan_place(plan_index(index) + 1, span), span);
+    for (index, parameter) in parameters.iter().enumerate() {
+        if parameter.ty == PlanType::F32 {
+            let input = plan_place(plan_index(index) + 1, span);
+            let operand = read_place(input.clone(), false, span);
+            FrameRuntimeCall::ValidateFloat.emit(builder, vec![operand], input, span);
+        }
     }
     if program_entry {
         if !module.entrypoint_effects.is_empty() && (body.is_async || producer.is_some()) {
@@ -888,15 +915,7 @@ fn lower_entrypoint_effects(module: &BodyIrModule, builder: &mut Builder) {
         let span = builder_location(builder, source_span);
         let value = owned_literal(builder, text, &span);
         let output = temporary(builder, PlanType::Unit, &span);
-        external_call(
-            builder,
-            "incan_native_runtime::println_text",
-            vec![PlanType::String],
-            PlanType::Unit,
-            vec![read_place(value, true, &span)],
-            output,
-            &span,
-        );
+        FrameRuntimeCall::PrintLine.emit(builder, vec![read_place(value, true, &span)], output, &span);
     }
 }
 

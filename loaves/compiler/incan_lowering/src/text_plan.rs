@@ -3,22 +3,14 @@
 use incan_mir_plan_native::{Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 
 use crate::frame::{Builder, drop_owned, external_call, forget_owned, read_place, temporary, text_literal, value_type};
+use crate::frame_runtime::{CONCAT_TEXT, FrameRuntimeCall};
 use crate::plan_indices::plan_index;
 
 /// Allocate an owned string from literal text, through the same runtime concatenation the legacy route uses.
 pub fn owned_literal(builder: &mut Builder, text: &str, span: &SourceSpan) -> Place {
     let result = temporary(builder, PlanType::String, span);
     let arguments = vec![text_literal(text, span), text_literal("", span)];
-    let path = "incan_std_primitives::strings::str_concat";
-    external_call(
-        builder,
-        path,
-        vec![PlanType::StrRef, PlanType::StrRef],
-        PlanType::String,
-        arguments,
-        result.clone(),
-        span,
-    );
+    FrameRuntimeCall::ConcatText.emit(builder, arguments, result.clone(), span);
     result
 }
 
@@ -114,7 +106,7 @@ pub fn owned_slice_text(builder: &mut Builder, value: Operand, span: &SourceSpan
     let result = temporary(builder, PlanType::String, span);
     external_call(
         builder,
-        "incan_std_primitives::strings::str_concat",
+        CONCAT_TEXT,
         vec![PlanType::StrRef, PlanType::StrRef],
         PlanType::String,
         vec![value, text_literal("", span)],

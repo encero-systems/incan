@@ -481,37 +481,3 @@ pub fn future_type(
 pub fn is_future(ty: &PlanType) -> bool {
     matches!(ty, PlanType::Future(_))
 }
-
-/// Emit the checked integer entry's wrapper. Its return value is program metadata rather than a process exit code.
-pub fn integer_entry(entry_name: String, evaluator: &str, span: &SourceSpan) -> Function {
-    let call = TerminatorKind::Call(
-        Callee {
-            kind: CalleeKind::Planned(evaluator.to_owned()),
-            span: span.clone(),
-        },
-        Vec::new(),
-        plan_place(1, span),
-        1,
-        Unwind::Continue,
-    );
-    Function::new(
-        entry_name,
-        Vec::new(),
-        PlanType::Unit,
-        vec![
-            Local {
-                ty: PlanType::Unit,
-                span: span.clone(),
-            },
-            Local {
-                ty: PlanType::Int,
-                span: span.clone(),
-            },
-        ],
-        vec![
-            plan_block(Vec::new(), call, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
-}
