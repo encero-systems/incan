@@ -194,8 +194,11 @@ def describe_standard(repository: Path, package: str, profile: str, toolchain: T
     2. Stage its vocabulary worker and emit the compiler's unit description.
     """
     # 1. Standard providers retain their admitted compiled dependencies.
-    project = repository.joinpath("loaves").joinpath("stdlib").joinpath(package)
-    ready = bind_request_rust_records(prepared_source_unit(project, profile, toolchain)?, toolchain)?
+    stdlib = repository.joinpath("loaves/stdlib")
+    mut project = stdlib.joinpath(package)
+    if package == "incan_platform":
+        project = repository.joinpath("loaves/platform")
+    ready = bind_request_rust_records(prepared_source_unit(project, stdlib, profile, toolchain)?, toolchain)?
     # 2. Only standard publication stages a vocabulary worker.
     stage_standard_worker(ready)?
     println(json_text(ready.to_json())?)
@@ -204,6 +207,7 @@ def describe_standard(repository: Path, package: str, profile: str, toolchain: T
 
 def prepared_source_unit(
     project: Path,
+    stdlib: Path,
     profile: str,
     toolchain: Toolchain,
 ) -> Result[UnitDescription, str]:
@@ -226,28 +230,40 @@ def prepared_source_unit(
     )
     facets = local_facets(demand, configuration)?
     mut available = read_registry_units(Path(toolchain.registry_units))?
-    bind_standard_registry_facets(available, project.parent(), facets, toolchain.native_closures)?
+    bind_standard_registry_facets(available, stdlib, facets, toolchain.native_closures)?
     registry = selected_registry(available, facets, "release")?
     built = installed_support(facets, toolchain, registry)?
     own_key = f"{project.0}@target"
     if own_key in built:
         own = built[own_key]
         unit = add_rust_root(unit, NativeCrate(name=own.crate_name, path=own.artifact))?
-    # 2. A Rust edge selects its Rust facet, never an Incan facade of that same crate.
-    mut native_edges: list[str] = []
-    for facet in facets:
-        if facet.project == project.0:
-            for binding in facet_bindings(facet, built, registry)?:
-                unit = add_extern(unit, binding)?
-                native_edges.append(binding.name)
-    unit.loaves = [loaf for loaf in unit.loaves if loaf.standard or loaf.key.replace("-", "_") not in native_edges]
-    # 3. Only the admitted compiled standard providers join the closure.
+    # 2. An admitted Incan dependency selects its exact installed interface and library.
+    mut source_edges: list[str] = []
     admitted = get_or("SELFBUILD_ADMITTED_STDLIB", "")
     if admitted != "":
         allowed = Path(admitted).read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")?.split(
             "\n",
         )
+        mut index = 0
+        while index < len(unit.loaves):
+            mut loaf = unit.loaves[index]
+            if loaf.is_dependency() and loaf.name in allowed:
+                loaf.dir = standard_artifact_dir(loaf.name, profile)?.0
+                source_edges.append(loaf.key.replace("-", "_"))
+                unit.loaves[index] = loaf
+            index += 1
         unit.loaves = [loaf for loaf in unit.loaves if not loaf.standard or loaf.name in allowed]
+    # Remaining native edges bind their Rust facet and drop the duplicate source facet.
+    mut native_edges: list[str] = []
+    for facet in facets:
+        if facet.project == project.0:
+            for binding in facet_bindings(facet, built, registry)?:
+                if binding.name in source_edges:
+                    continue
+                unit = add_extern(unit, binding)?
+                native_edges.append(binding.name)
+    unit.loaves = [loaf for loaf in unit.loaves if loaf.standard or loaf.key.replace("-", "_") not in native_edges]
+    # 3. Only the selected and admitted providers join the closure.
     return prepare_linked(unit, toolchain, registry=Some(registry))
 
 

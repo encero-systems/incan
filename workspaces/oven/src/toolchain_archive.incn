@@ -627,6 +627,9 @@ def stage_standard_sources(stage: Path) -> Result[None, str]:
     """Ship each standard package's sources under `stdlib/`, so an installation needs no checkout to find them."""
     for package in standard_packages()?:
         stage_source_tree(Path(package.root), stage.joinpath("stdlib").joinpath(Path(package.root).name()))?
+        if package.name == "incan_stdlib_db":
+            dependency = Path(package.root).parent().parent().joinpath("platform")
+            stage_source_tree(dependency, stage.joinpath("platform"))?
     return Ok(None)
 
 

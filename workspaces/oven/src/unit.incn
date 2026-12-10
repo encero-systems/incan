@@ -342,6 +342,7 @@ def standard_loaves(
     profile: str,
     reader: ManifestReader,
     selected: Option[list[StandardPackage]] = None,
+    dependencies: list[UnitLoaf] = [],
 ) -> Result[list[UnitLoaf], str]:
     """
     The standard packages a unit of `package` reaches. They are ambient: every one is available, the unit's own
@@ -356,6 +357,15 @@ def standard_loaves(
         if found.name != package:
             directory = standard_artifact_dir(found.name, profile)?
             loaves.append(UnitLoaf(key=found.name, name=found.name, dir=directory.0, standard=true))
+            if found.name == "incan_stdlib_db" and package != "incan_platform":
+                # The database's checked export refers to platform-owned types even though its public handles are opaque.
+                if "incan_platform" not in [dependency.name for dependency in dependencies]:
+                    platform = standard_artifact_dir("incan_platform", profile)?
+                    source = Path(found.root).parent().parent().joinpath("platform/src")
+                    loaves.append(UnitLoaf(
+                        key="incan_platform", name="incan_platform", dir=platform.0, standard=true,
+                        source_root=Some(source.0),
+                    ))
     return Ok(loaves)
 
 
@@ -565,7 +575,7 @@ def project_loaves(
             ),
         )
     # 4. Every standard package is available, except the one the unit is.
-    return Ok(loaves + standard_loaves(own.intent.name, profile, reader, selected_standard)?)
+    return Ok(loaves + standard_loaves(own.intent.name, profile, reader, selected_standard, loaves)?)
 
 
 def reachable_roots(start: str, active: ActiveGraph) -> list[str]:
