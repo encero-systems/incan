@@ -42,7 +42,9 @@ impl NamespaceExecutableSource for SelectedExecutable {
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let source = self.frames.demand(frame, demand)?;
         let mut body = source.into_owned().rejoin(frame, has_deferred_declaration(frame));
-        apply_body_call_rebindings(&mut body, &self.rebindings, true);
+        if !matches!(demand, NamespaceBodyDemand::StaticInitializer) {
+            apply_body_call_rebindings(&mut body, &self.rebindings, true);
+        }
         Ok(body)
     }
 

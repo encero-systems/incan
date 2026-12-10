@@ -21,9 +21,9 @@ use crate::collections::{
     insert_collection, is_collection, is_owned_collection, owned_runtime_operand,
 };
 use crate::computed_statics::{
-    guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static, linked_static,
-    linked_static_item, module_initialization_externals, module_initializer, module_static_key,
-    static_initializer_name, static_owner, unit_operand,
+    ModuleInitializer, guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static,
+    linked_static, linked_static_item, module_initialization_externals, module_static_key, static_initializer_name,
+    static_owner, unit_operand,
 };
 use crate::decls::{static_accessors, static_slot};
 use crate::decorator_caches::DecoratorFrame;
@@ -41,6 +41,7 @@ use crate::lists::{is_owned_list, list_element};
 use crate::lowering::Inventories;
 use crate::matches::read_generic_decorator;
 use crate::models::{field_path, model_type};
+use crate::namespace_executable::NamespaceBodyDemand;
 use crate::numerics::numeric_carrier;
 use crate::options::none_operand;
 use crate::plan_indices::plan_index;
@@ -191,6 +192,8 @@ fn computed_static_cell(
         lowered.body.is_generator(),
     )?;
     let key = module_static_key(&program.statics, &owner);
+    let module_initialization =
+        (!keys.contains(&key)).then(|| ModuleInitializer::checked(&program.statics, key, frame.span()));
     let cell = native_source_type(
         &program.constructors,
         &module.nominal_declarations,
@@ -207,10 +210,13 @@ fn computed_static_cell(
         span: frame.span().clone(),
         module_completion: plan_index(lowered.slot) == key,
     });
+    let executable = program
+        .recorded
+        .executable(lowered.body, NamespaceBodyDemand::StaticInitializer)?;
     let (mut initializer, runtime, pending, synthesized) = lower_frame_body(
         module,
         program,
-        lowered.body,
+        &executable,
         unions,
         source,
         file,
@@ -218,18 +224,18 @@ fn computed_static_cell(
         &[],
         frame,
     )?;
+    drop(executable);
     // Keep an invalid initializer body ahead of the cell's carrier refusal.
     let cell = cell?;
     if initializer.return_type != cell.ty {
         return Err("invalid Body IR computed static initializer carrier".into());
     }
     initializer.name.clone_from(&cell.initializer);
-    if !keys.contains(&key) {
+    if let Some(module_initializer) = module_initialization {
         keys.push(key);
-        inventories
-            .functions
-            .push(module_initializer(&program.statics, key, &cell.span).into());
-        merge_externals(&mut inventories.externals, module_initialization_externals(&cell.span))?;
+        let externals = module_initialization_externals(module_initializer.signature().span);
+        inventories.functions.push(module_initializer.lower().into());
+        merge_externals(&mut inventories.externals, externals)?;
     }
     inventories.functions.push(initializer.into());
     append_synthesized(&mut inventories.functions, names, synthesized)?;

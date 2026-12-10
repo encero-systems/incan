@@ -518,12 +518,7 @@ impl GraphExecutableBodyRows {
         resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
     ) -> Result<Body, String> {
         let mut body = Body::restore(to_cell(self.rows.body(position)?)?)?;
-        if body.direct_call_id != frame.direct_call_id || body.canonical != frame.canonical {
-            return Err(format!(
-                "namespace executable omits its selected frame {}",
-                frame.direct_call_id
-            ));
-        }
+        Self::verify_owner(&body, frame)?;
         if !body.named_type_identities.is_empty() {
             return Err("executable namespace has conflicting scope ownership".into());
         }
@@ -531,6 +526,29 @@ impl GraphExecutableBodyRows {
             body.named_type_identities = resolve(digest)?;
         }
         Ok(body)
+    }
+
+    /// Restore the selected static's computed body without decoding that module's ordinary bodies or other cells.
+    pub fn static_initializer(&self, position: usize, frame: &Body) -> Result<Body, String> {
+        use incan_semantics_core::body_ir::StaticInitializer;
+
+        let row = self.rows.static_initializer(position)?;
+        let StaticInitializer::Computed(body) = StaticInitializer::restore(to_cell(row)?)? else {
+            return Err("selected namespace storage has no computed initializer".into());
+        };
+        Self::verify_owner(&body, frame)?;
+        Ok(*body)
+    }
+
+    /// Bind an opened executable to the same canonical and direct-call authority that selected its address.
+    fn verify_owner(body: &Body, frame: &Body) -> Result<(), String> {
+        if body.direct_call_id != frame.direct_call_id || body.canonical != frame.canonical {
+            return Err(format!(
+                "namespace executable omits its selected frame {}",
+                frame.direct_call_id,
+            ));
+        }
+        Ok(())
     }
 }
 

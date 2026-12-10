@@ -152,6 +152,81 @@ mod tests {
         Ok(())
     }
 
+    /// Discover a closed result from a computed initializer's own retained call declaration.
+    #[test]
+    fn projected_static_initializer_owns_its_generic_layout_demands() -> Result<(), String> {
+        use incan_semantics_core::body_ir::{
+            ArgumentBinding, CallableTarget, Callee, NamedCallableTarget, Statement, StatementKind, StaticDeclaration,
+            StaticInitializer,
+        };
+        use incan_semantics_core::executable_representation::CheckedBodyRole;
+
+        let mut storage = identity("cell", 0);
+        storage.kind = SemanticSourceTargetKind::Static;
+        let generic = identity("retained", 10);
+        let integer = IncanType::Primitive(IncanPrimitiveType::Int);
+        let mut initializer = empty_body("cell");
+        initializer.canonical = Some(storage.clone());
+        initializer.direct_call_id = CompilerNodeId::declaration_span("app", 0, 1);
+        initializer.return_type = integer.clone();
+        initializer.block.stmts.push(Statement {
+            span: initializer.span,
+            kind: StatementKind::Call {
+                destination: None,
+                callee: Callee::Function(CallableTarget::Named(NamedCallableTarget {
+                    name: "retained".into(),
+                    direct_call_id: None,
+                    builtin: None,
+                    type_args: vec![integer.clone()],
+                    binding: ArgumentBinding::Resolved {
+                        arguments: Vec::new(),
+                        defaulted_slots: Vec::new(),
+                    },
+                    canonical: Some(generic.clone()),
+                    receiver_type: None,
+                    trait_arguments: None,
+                })),
+                args: Vec::new(),
+                may_panic: false,
+            },
+        });
+        let mut template = empty_body("retained");
+        template.canonical = Some(generic);
+        template.direct_call_id = CompilerNodeId::declaration_span("app", 10, 11);
+        template.type_parameters.push("T".into());
+        template.return_type = IncanType::TypeVar("T".into());
+        let mut module = BodyIrModule::declarations_only("app".into());
+        module.bodies.push(template);
+        module.static_declarations.push(StaticDeclaration {
+            canonical: storage,
+            ty: integer.clone(),
+            initial: StaticInitializer::Computed(Box::new(initializer)),
+        });
+        let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
+        let defaults = RecordedLayouts::default();
+        let authored = instantiated_nominal_frames(&constructors, &module, &defaults)?;
+        assert_eq!(authored.len(), 1);
+        assert_eq!(authored[0].result(), &integer);
+        let facts = super::super::namespace_nominal_frames(&module);
+        drop(authored);
+        let StaticInitializer::Computed(initializer) = &mut module.static_declarations[0].initial else {
+            return Err("fixture has no checked initializer".into());
+        };
+        initializer.block.stmts.clear();
+        let mut recorded = RecordedLayouts::default();
+        recorded.record_plan_frames("app", Vec::new(), facts, "test".into())?;
+        assert!(recorded.namespace_frame(initializer)?.is_none());
+        assert!(
+            recorded
+                .namespace_role(initializer, CheckedBodyRole::StaticInitializer)?
+                .is_some()
+        );
+        let projected = instantiated_nominal_frames(&constructors, &module, &recorded)?;
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].result(), &integer);
+        Ok(())
+    }
+
     /// A source declaration whose physical anchor can move independently of its stable name.
     fn identity(name: &str, start: usize) -> CanonicalSymbolId {
         CanonicalSymbolId::module_declaration(

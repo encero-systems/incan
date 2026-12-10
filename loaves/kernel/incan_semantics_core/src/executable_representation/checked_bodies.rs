@@ -58,13 +58,28 @@ pub enum CheckedBodyRole {
 }
 
 impl CheckedBodyRole {
+    /// Keep a typed role's stable spelling for archive and declaration addresses.
+    fn qualifier(self) -> Option<&'static str> {
+        match self {
+            Self::Callable => None,
+            Self::OriginalCallable => Some("original"),
+            Self::StaticInitializer => Some("static-initializer"),
+            Self::DecoratorInitializer => Some("decorator-initializer"),
+        }
+    }
+
+    /// Address this role's checked layout record under the original direct-call declaration anchor.
+    pub fn record_owner(self, owner: &CompilerNodeId) -> Cow<'_, str> {
+        match self.qualifier() {
+            Some(qualifier) => Cow::Owned(format!("{}/{qualifier}", owner.path())),
+            None => Cow::Borrowed(owner.path()),
+        }
+    }
+
     /// Address a role in the existing archive catalog without changing the source identity in its checked frame.
     fn catalog_identity(self, owner: &CanonicalSymbolId) -> Cow<'_, CanonicalSymbolId> {
-        let role = match self {
-            Self::Callable => return Cow::Borrowed(owner),
-            Self::OriginalCallable => b"original".as_slice(),
-            Self::StaticInitializer => b"static-initializer".as_slice(),
-            Self::DecoratorInitializer => b"decorator-initializer".as_slice(),
+        let Some(role) = self.qualifier() else {
+            return Cow::Borrowed(owner);
         };
         let mut digest = Sha256::new();
         digest.update(b"incan.checked-body-spool-role/1\0");

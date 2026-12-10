@@ -1,5 +1,7 @@
 //! The native frontend's typed checked namespace projection, framed by the public Crumb row codec.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::callable_schema::{CALLABLE_PRODUCT, callable_descriptions};
 use crate::crumb_rows::{field_value, operation_budget, required_value};
 use crate::graph_crumb_fields::{graph_read_budget, graph_read_budget_at_depth, items, text};
@@ -462,6 +464,7 @@ pub struct ExecutableBodyRows {
     /// Number of original executable frames in this namespace.
     pub body_count: usize,
     read_body: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+    read_static: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
 }
 
 /// The metadata admitted beside the indexed bodies, in the same immutable namespace frame.
@@ -480,6 +483,11 @@ impl ExecutableBodyRows {
     /// Restore the selected body cell under a new bounded decode allowance.
     pub fn body(&self, position: usize) -> Result<NamespaceAtom, String> {
         (self.read_body)(position)
+    }
+
+    /// Select only the initializer field of the named static declaration, preserving its typed alternative.
+    pub fn static_initializer(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.read_static)(position)
     }
 }
 
@@ -509,9 +517,27 @@ pub fn index_executable_body_rows(
         scopes: field(false, b"scopes")?,
         slots: field(false, b"slots_")?,
     };
+    let rows = Arc::new(rows);
+    let static_rows = Arc::clone(&rows);
+    let statics = OnceLock::new();
     let bodies = ExecutableBodyRows {
         body_count: rows.len(),
         read_body: Box::new(move |position| restore_indexed_cell(rows.read_item(position, bytes, elements, depth))),
+        read_static: Box::new(move |position| {
+            let selected = statics.get_or_init(|| {
+                static_rows
+                    .index_sibling(b"\x96\x95\xe4\x9e\x53\xd4", bytes, elements, depth)
+                    .map_err(indexed_row_error)
+            });
+            let selected = selected.as_ref().map_err(Clone::clone)?;
+            restore_indexed_cell(selected.read_item_field(
+                position,
+                b"\xac\x1b\x5c\x09\x61\xa7",
+                bytes,
+                elements,
+                depth,
+            ))
+        }),
     };
     Ok((bodies, directory))
 }

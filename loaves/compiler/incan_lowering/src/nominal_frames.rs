@@ -6,13 +6,14 @@ use std::convert::Infallible;
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, Callee, Constant, LocalOrigin, MethodTarget, Operand, StaticInitializer,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{FrameMemberRead, FrameMemberReceiver, NominalFrameFacts};
 
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
 use crate::native_type_identity::ConstructorIndex;
-use crate::nominal_records::RecordedLayouts;
+use crate::nominal_records::{RecordedLayouts, RecordedNominalFrame};
 use crate::type_parameters::{
     UNBOUND_TYPE_PARAMETER, indexed_associated_type_arguments, instantiated_layout_types, substitute,
 };
@@ -132,10 +133,12 @@ pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize
 /// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.
 pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts> {
     let mut owners = BTreeMap::new();
-    for body in &module.bodies {
+    let callables = module.bodies.iter().map(|body| (body, CheckedBodyRole::Callable));
+    let statics = computed_static_frames(module).map(|body| (body, CheckedBodyRole::StaticInitializer));
+    for (body, role) in callables.chain(statics) {
         if records_nominal_frame(body) {
             owners
-                .entry(body.direct_call_id.path())
+                .entry(role.record_owner(&body.direct_call_id))
                 .and_modify(|previous| *previous = None)
                 .or_insert(Some(body));
         }
@@ -163,7 +166,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             });
             let storage = storage.finish();
             Some(NominalFrameFacts {
-                owner: owner.to_owned(),
+                owner: owner.into_owned(),
                 canonical: body.canonical.clone()?,
                 local_count: body.locals.len(),
                 generic_calls,
@@ -329,7 +332,7 @@ pub fn instantiated_nominal_frames<'a>(
                 constructors,
                 module,
                 body,
-                Some(recorded),
+                recorded.namespace_frame(body)?,
                 (&[], &[]),
                 &mut pending,
                 &[],
@@ -337,7 +340,15 @@ pub fn instantiated_nominal_frames<'a>(
         }
     }
     for body in computed_static_frames(module) {
-        schedule_frame(constructors, module, body, None, (&[], &[]), &mut pending, &[])?;
+        schedule_frame(
+            constructors,
+            module,
+            body,
+            recorded.namespace_role(body, CheckedBodyRole::StaticInitializer)?,
+            (&[], &[]),
+            &mut pending,
+            &[],
+        )?;
     }
     while let Some(request) = pending.pending.pop_front() {
         // This inventory closes layout types only; executable callable ownership is selected by call lowering. A
@@ -361,7 +372,7 @@ pub fn instantiated_nominal_frames<'a>(
             constructors,
             module,
             request.body,
-            Some(recorded),
+            recorded.namespace_frame(request.body)?,
             (&request.body.type_parameters, &request.arguments),
             &mut pending,
             &ancestry,
@@ -382,7 +393,7 @@ fn schedule_frame<'a>(
     constructors: &ConstructorIndex,
     module: &'a BodyIrModule,
     body: &Body,
-    recorded: Option<&RecordedLayouts>,
+    facts: Option<RecordedNominalFrame<'_>>,
     (names, arguments): (&[String], &[IncanType]),
     pending: &mut ScheduledFrames<'a>,
     ancestors: &[String],
@@ -404,9 +415,7 @@ fn schedule_frame<'a>(
         };
         schedule_call(module, target, type_args, names, arguments, pending, ancestors)
     };
-    if let Some(recorded) = recorded
-        && let Some(frame) = recorded.namespace_frame(body)?
-    {
+    if let Some(frame) = facts {
         for call in &frame.facts.generic_calls {
             schedule(GenericCall::from_record(call), frame.rebound_calls)?;
         }

@@ -11,7 +11,7 @@ use incan_semantics_core::{
 };
 
 use super::bodies::empty_body;
-use crate::computed_statics::{initialize_module_statics, module_initializer, module_static_key, static_owner};
+use crate::computed_statics::{ModuleInitializer, initialize_module_statics, module_static_key, static_owner};
 use crate::native_type_identity::ConstructorIndex;
 use crate::program_context::synthetic_program_context;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
@@ -101,13 +101,15 @@ fn a_static_added_to_another_module_keeps_a_module_s_initializer_and_its_saved_f
         "a static added to another module changed this frame"
     );
     // Its entry call names the initializer the current plan defines for its module.
-    let initializer = module_initializer(&after, module_static_key(&after, &beta), &span());
+    let initializer = ModuleInitializer::checked(&after, module_static_key(&after, &beta), &span()).lower();
     assert_eq!(planned_calls(&saved), [initializer.name.clone()]);
     assert_eq!(
         initializer.name,
-        module_initializer(&before, module_static_key(&before, &beta), &span()).name
+        ModuleInitializer::checked(&before, module_static_key(&before, &beta), &span())
+            .signature()
+            .name
     );
     // Each module keeps its own initializer.
-    let first = module_initializer(&after, module_static_key(&after, &alpha), &span());
+    let first = ModuleInitializer::checked(&after, module_static_key(&after, &alpha), &span()).lower();
     assert_ne!(first.name, initializer.name);
 }

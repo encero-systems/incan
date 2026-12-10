@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{
-    Block, Body, CallableParamDefault, DefaultComputation, PanicFact, ScopeInfo, SharedIdentities,
+    Block, Body, BodyIrModule, CallableParamDefault, DefaultComputation, PanicFact, ScopeInfo, SharedIdentities,
 };
 use incan_semantics_core::executable_representation::{
-    CheckedBodySpool, CheckedBodySpoolLease, SpooledBody, write_checked_body_spool,
+    CheckedBodyRole, CheckedBodySpool, CheckedBodySpoolLease, SpooledBody, write_checked_body_roles,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,8 @@ pub enum NamespaceBodyDemand {
     },
     /// The selected template is closing an instance whose individual Plan product is unavailable.
     GenericInstance,
+    /// A guarded storage declaration selected its checked initializer body.
+    StaticInitializer,
 }
 
 impl NamespaceBodyDemand {
@@ -36,6 +38,7 @@ impl NamespaceBodyDemand {
         match self {
             Self::OrdinaryFrame { page_miss } => page_miss,
             Self::GenericInstance => "new generic instance",
+            Self::StaticInitializer => "computed static initializer",
         }
     }
 }
@@ -151,10 +154,17 @@ impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> 
     /// Restore the selected executable against the prepared declaration. Repeated generic instance consumers
     /// share the decoded template; an ordinary frame retains no checked executable after lowering.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
-        let selected = self.select(frame)?;
+        let selected = match demand {
+            NamespaceBodyDemand::StaticInitializer => self
+                .spool
+                .select_role(frame, CheckedBodyRole::StaticInitializer)
+                .map_err(|why| why.to_string())?
+                .ok_or("checked spool omits its selected initializer")?,
+            _ => self.select(frame)?,
+        };
         let read = || selected.read().map(BodyExecution::from).map_err(|why| why.to_string());
         let executable = match demand {
-            NamespaceBodyDemand::OrdinaryFrame { .. } => read()?,
+            NamespaceBodyDemand::OrdinaryFrame { .. } | NamespaceBodyDemand::StaticInitializer => read()?,
             NamespaceBodyDemand::GenericInstance => {
                 let owner = frame
                     .canonical
@@ -235,23 +245,51 @@ impl RecordedLayouts {
         writer: impl Write,
         bodies: impl IntoIterator<Item = &'a Body>,
     ) -> Result<Option<UnitBodySpool>, String> {
+        self.spool_roles(writer, bodies.into_iter().map(|body| (body, CheckedBodyRole::Callable)))
+    }
+
+    /// Issue the unit's authored callable and computed-storage bodies under the same checked module selection.
+    pub fn spool_selected_modules<'a>(
+        &self,
+        writer: impl Write,
+        modules: impl IntoIterator<Item = &'a BodyIrModule>,
+    ) -> Result<Option<UnitBodySpool>, String> {
+        let roles = modules.into_iter().flat_map(|module| {
+            module
+                .bodies
+                .iter()
+                .map(|body| (body, CheckedBodyRole::Callable))
+                .chain(
+                    crate::nominal_frames::computed_static_frames(module)
+                        .map(|body| (body, CheckedBodyRole::StaticInitializer)),
+                )
+        });
+        self.spool_roles(writer, roles)
+    }
+
+    /// Select each exact checked role before writing any file bytes. Published executables retain their own lease.
+    fn spool_roles<'a>(
+        &self,
+        writer: impl Write,
+        bodies: impl IntoIterator<Item = (&'a Body, CheckedBodyRole)>,
+    ) -> Result<Option<UnitBodySpool>, String> {
         let mut modules = BTreeSet::new();
         let mut selected = Vec::new();
-        for body in bodies {
+        for (body, role) in bodies {
             let module = body_module_identity(body)?;
             if self.executables.contains_key(&module) {
                 continue;
             }
-            if !self.has_source_roster(&module) || self.namespace_frame(body)?.is_none() {
+            if !self.has_source_roster(&module) || self.namespace_role(body, role)?.is_none() {
                 return Err(format!(
                     "cannot spool {} without its checked declaration",
                     body.direct_call_id
                 ));
             }
             modules.insert(module);
-            selected.push(body);
+            selected.push((body, role));
         }
-        let lease = write_checked_body_spool(writer, selected).map_err(|why| why.to_string())?;
+        let lease = write_checked_body_roles(writer, selected).map_err(|why| why.to_string())?;
         Ok(lease.map(|lease| UnitBodySpool { modules, lease }))
     }
 
@@ -262,7 +300,10 @@ impl RecordedLayouts {
 
     /// Lend a live checked body, or request exactly the selected executable contribution on a product miss.
     pub(crate) fn executable<'a>(&self, body: &'a Body, demand: NamespaceBodyDemand) -> Result<Cow<'a, Body>, String> {
-        if self.executables.is_empty() {
+        // Old planning records retained computed initializers in their checked cell declaration.
+        let live_initializer = matches!(demand, NamespaceBodyDemand::StaticInitializer)
+            && (!body.block.stmts.is_empty() || !body.scopes.is_empty() || !body.panic_facts.is_empty());
+        if self.executables.is_empty() || live_initializer {
             return Ok(Cow::Borrowed(body));
         }
         let owner = body_module_identity(body)?;

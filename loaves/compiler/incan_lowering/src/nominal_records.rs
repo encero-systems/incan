@@ -8,6 +8,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{
     EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::{
@@ -144,7 +145,11 @@ impl RecordedPlanFrames {
     }
 
     /// Locate an exact authored frame's layout and member facts without loading its checked statements.
-    fn nominal(&self, body: &incan_semantics_core::body_ir::Body) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+    fn nominal(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
         let (rows, rebound_calls): (&[NominalFrameFacts], _) = match self {
             Self::Produced { nominals, .. } => (nominals, None),
             Self::Selected {
@@ -157,10 +162,11 @@ impl RecordedPlanFrames {
                     .get_or_init(|| source.read_nominal_frames())
                     .as_ref()
                     .map_err(Clone::clone)?,
-                Some(rebound_calls.as_ref()),
+                (role == CheckedBodyRole::Callable).then_some(rebound_calls.as_ref()),
             ),
         };
-        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(body.direct_call_id.path()));
+        let owner = role.record_owner(&body.direct_call_id);
+        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(owner.as_ref()));
         let available = index
             .ok()
             .map(|position| &rows[position])
@@ -292,21 +298,30 @@ impl RecordedLayouts {
         &self,
         body: &incan_semantics_core::body_ir::Body,
     ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
-        if self.frames.is_empty() || body.canonical.is_none() {
-            return Ok(None);
-        }
-        let owner = body_module_identity(body)?;
-        let frame = match self.frames.get(&owner) {
-            Some(frames) => frames.nominal(body),
-            None => Ok(None),
-        }?;
-        if frame.is_none() && self.executables.contains_key(&owner) {
+        let frame = self.namespace_role(body, CheckedBodyRole::Callable)?;
+        if frame.is_none() && self.is_deferred(body) {
             return Err(format!(
                 "namespace planning omits selected frame {}",
                 body.direct_call_id
             ));
         }
         Ok(frame)
+    }
+
+    /// Read the exact layout facts for a selected role. Earlier records keep static facts with their live bodies.
+    pub(crate) fn namespace_role(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        if self.frames.is_empty() || body.canonical.is_none() {
+            return Ok(None);
+        }
+        let owner = body_module_identity(body)?;
+        match self.frames.get(&owner) {
+            Some(frames) => frames.nominal(body, role),
+            None => Ok(None),
+        }
     }
 
     /// Whether this frame owns a yield, from its original statements or their independently checked demand.

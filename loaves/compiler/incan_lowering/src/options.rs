@@ -19,6 +19,7 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, LoafCallable, Operand, OwnershipFact, Place as SourcePlace, StaticInitializer,
 };
 use incan_semantics_core::body_ir::{Constant as SourceConstant, Pattern, ResultVariantKind};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin, generic};
 
 use crate::body_index::BodyIndex;
@@ -119,7 +120,7 @@ pub(crate) fn intrinsic_declarations(
         if !body.type_parameters.is_empty() {
             continue;
         }
-        pass.retain_body(body, Some(recorded))?;
+        pass.retain_body(body, recorded)?;
         if tracing {
             bodies.push(body);
         }
@@ -127,7 +128,7 @@ pub(crate) fn intrinsic_declarations(
     for declaration in &module.static_declarations {
         pass.retain(&declaration.ty)?;
         if let StaticInitializer::Computed(body) = &declaration.initial {
-            pass.retain_body(body, None)?;
+            pass.retain_role(body, recorded, CheckedBodyRole::StaticInitializer)?;
         }
     }
     if let Some(started) = started {
@@ -165,7 +166,7 @@ pub fn retain_body_carriers(
     file: &str,
     recorded: &RecordedLayouts,
 ) -> Result<(), String> {
-    CarrierPass::new(constructors, module, declarations, file, None, None).retain_body(body, Some(recorded))
+    CarrierPass::new(constructors, module, declarations, file, None, None).retain_body(body, recorded)
 }
 
 /// Borrow ordered source positions and the current checked Loaf signatures for a whole declaration pass.
@@ -382,22 +383,40 @@ impl<'a> CarrierPass<'a> {
     }
 
     /// Retain a frame's result, local and statement carrier inputs in their native layout order.
-    fn retain_body(&mut self, body: &'a Body, recorded: Option<&'a RecordedLayouts>) -> Result<(), String> {
+    fn retain_body(&mut self, body: &'a Body, recorded: &'a RecordedLayouts) -> Result<(), String> {
+        self.retain_role(body, recorded, CheckedBodyRole::Callable)
+    }
+
+    /// Retain the checked layout for one frame role without confusing a replacement's carriers with its wrapper.
+    fn retain_role(
+        &mut self,
+        body: &'a Body,
+        recorded: &'a RecordedLayouts,
+        role: CheckedBodyRole,
+    ) -> Result<(), String> {
         self.retain(&body.return_type)
             .map_err(|reason| format!("{reason} in {} return carrier", body.name))?;
         for (index, local) in body.locals.iter().enumerate() {
             self.retain(&local.ty)
                 .map_err(|reason| format!("{reason} in {} local {index} carrier", body.name))?;
         }
-        self.retain_body_reads(body, recorded)
+        self.retain_body_reads(body, recorded, role)
             .map_err(|reason| format!("{reason} in {} iteration carriers", body.name))
     }
 
     /// Apply authenticated operations to the current frame storage, or read the producer's live statements.
-    fn retain_body_reads(&mut self, body: &'a Body, recorded: Option<&'a RecordedLayouts>) -> Result<(), String> {
-        if let Some(recorded) = recorded
-            && let Some(frame) = recorded.namespace_frame(body)?
-        {
+    fn retain_body_reads(
+        &mut self,
+        body: &'a Body,
+        recorded: &'a RecordedLayouts,
+        role: CheckedBodyRole,
+    ) -> Result<(), String> {
+        let frame = if role == CheckedBodyRole::Callable {
+            recorded.namespace_frame(body)?
+        } else {
+            recorded.namespace_role(body, role)?
+        };
+        if let Some(frame) = frame {
             for read in &frame.facts.demands.carriers {
                 self.retain_read(body, read.into(), frame.rebound_calls)?;
             }

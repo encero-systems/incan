@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, EnumDeclaration, NominalDeclaration, TraitImplementation, TraitTypeArgument,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::class_inheritance::specialize_classes;
@@ -246,15 +247,17 @@ fn discover_frame_layouts(
     let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
     let instantiated_count = instantiated.len();
     let mut visited = 0;
-    let authored = module.bodies.iter().map(|body| {
-        recorded.namespace_frame(body).map(|facts| {
+    let authored = module.bodies.iter().map(|body| (body, recorded.namespace_frame(body)));
+    let statics = computed_static_frames(module)
+        .map(|body| (body, recorded.namespace_role(body, CheckedBodyRole::StaticInitializer)));
+    let declarations = authored.chain(statics).map(|(body, facts)| {
+        facts.map(|facts| {
             facts.map_or(NominalFrame::Authored(body), |selection| {
                 NominalFrame::Projected(body, selection.facts)
             })
         })
     });
-    let statics = computed_static_frames(module).map(|body| Ok(NominalFrame::Authored(body)));
-    for frame in authored.chain(statics).chain(instantiated.into_iter().map(Ok)) {
+    for frame in declarations.chain(instantiated.into_iter().map(Ok)) {
         let frame = frame?;
         visited += 1;
         let closed_result;

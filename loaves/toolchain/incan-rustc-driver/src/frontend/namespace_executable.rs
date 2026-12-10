@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use incan_frontend::checker_records::GraphNamespaceHeader;
 use incan_frontend::typechecker::executable_frames::GraphExecutableBodyRows;
 use incan_lowering::{BodyExecution, NamespaceBodyDemand};
-use incan_semantics_core::body_ir::{Body, BodyIrModule};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use internal_models::NamespaceReference;
 
@@ -33,6 +33,7 @@ pub(super) struct NamespaceExecutableFrames {
     body_count: usize,
     scope_count: usize,
     owners: BTreeMap<CompilerNodeId, Vec<BodySlot>>,
+    static_initializers: BTreeMap<CompilerNodeId, usize>,
     witnesses: Arc<[(CompilerNodeId, String)]>,
     rows: OnceLock<Result<GraphExecutableBodyRows, String>>,
 }
@@ -76,6 +77,16 @@ impl NamespaceExecutableFrames {
                 return Err("graph namespace repeats a selected lowering witness".into());
             }
         }
+        let mut static_initializers = BTreeMap::new();
+        for (position, storage) in roster.static_declarations.iter().enumerate() {
+            if let StaticInitializer::Computed(initializer) = &storage.initial
+                && static_initializers
+                    .insert(initializer.direct_call_id.clone(), position)
+                    .is_some()
+            {
+                return Err("graph namespace repeats a selected static initializer".into());
+            }
+        }
         Ok(Self {
             reference,
             access,
@@ -84,6 +95,7 @@ impl NamespaceExecutableFrames {
             body_count: roster.bodies.len(),
             scope_count,
             owners,
+            static_initializers,
             witnesses: Arc::clone(&header.lowering_inputs),
             rows: OnceLock::new(),
         })
@@ -116,10 +128,20 @@ impl NamespaceExecutableFrames {
 
     /// Read one exact source frame, keeping only templates that can have multiple independent instance consumers.
     pub(super) fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Cow<'_, BodyExecution>, String> {
+        if matches!(demand, NamespaceBodyDemand::StaticInitializer) {
+            let position = self
+                .static_initializers
+                .get(&frame.direct_call_id)
+                .copied()
+                .ok_or("namespace executable omits its selected static initializer")?;
+            return self.read_body(position, frame, demand).map(Cow::Owned);
+        }
         let slot = self.slot(frame)?;
-        let read = || self.read_body(slot.position, frame, demand.reason());
+        let read = || self.read_body(slot.position, frame, demand);
         match demand {
-            NamespaceBodyDemand::OrdinaryFrame { .. } => read().map(Cow::Owned),
+            NamespaceBodyDemand::OrdinaryFrame { .. } | NamespaceBodyDemand::StaticInitializer => {
+                read().map(Cow::Owned)
+            }
             NamespaceBodyDemand::GenericInstance => slot
                 .template
                 .get_or_init(read)
@@ -130,7 +152,8 @@ impl NamespaceExecutableFrames {
     }
 
     /// Admit the namespace directory once and resolve only the demanded row and its selected declaration scope.
-    fn read_body(&self, position: usize, frame: &Body, reason: &str) -> Result<BodyExecution, String> {
+    fn read_body(&self, position: usize, frame: &Body, demand: NamespaceBodyDemand) -> Result<BodyExecution, String> {
+        let reason = demand.reason();
         let source = &self.reference.key.identity;
         let _demand = tracing::trace_span!(
             target: "incan::invocation", "incan_driver::demand_namespace_body",
@@ -143,8 +166,11 @@ impl NamespaceExecutableFrames {
             module = source.as_str(), owner = frame.direct_call_id.path(),
         )
         .entered();
-        rows.body(position, frame, |digest| self.scopes.resolve(source, digest, reason))
-            .map(BodyExecution::from)
+        match demand {
+            NamespaceBodyDemand::StaticInitializer => rows.static_initializer(position, frame),
+            _ => rows.body(position, frame, |digest| self.scopes.resolve(source, digest, reason)),
+        }
+        .map(BodyExecution::from)
     }
 
     /// Authenticate the executable and index its existing body list without restoring the other Body IR nodes.

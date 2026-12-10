@@ -121,7 +121,7 @@ fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::erro
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames("lease", Vec::new(), frames, "test".into())?;
     let executables = layouts
-        .spool_selected_authored(File::create(directory.join("checked.incnbody"))?, &module.bodies)?
+        .spool_selected_modules(File::create(directory.join("checked.incnbody"))?, [&module])?
         .ok_or("checked fixture had no selected spool bodies")?;
     let receipt = CheckedFixtureReceipt {
         declarations,
@@ -605,6 +605,78 @@ fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(),
             postcard::to_allocvec(&evaluator)?,
             postcard::to_allocvec(&*eager.functions[0])?
         );
+    }
+    Ok(())
+}
+
+/// The selected planning roster leaves computed statics in the indexed executable value.
+#[test]
+fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{
+        GraphExecutableBodyRows, encode_graph_executable_namespace, encode_namespace_plan_roster,
+        open_namespace_plan_roster,
+    };
+    use incan_semantics_core::body_ir::StaticInitializer;
+    use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
+
+    let source = "class Counter:\n    pub value: int\n\nstatic FIRST: Counter = Counter(value=2)\n\nstatic SECOND: Counter = Counter(value=3)\n\ndef total() -> int:\n    return FIRST.value + SECOND.value\n";
+    let file = "lease.incn";
+    let mut module = check_fixture(source)?;
+    let scopes = ExecutableScopeRecords::pack(file, &mut module)?;
+    let bytes = encode_graph_executable_namespace(file, &mut module, &scopes.digests, &scopes.slots)?;
+    let graph = internal_models::GraphNamespaceValue {
+        module: file.into(),
+        interface: vec![1],
+        body_ir: bytes,
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+    };
+    let encoded = encode_graph_namespace_value(&graph).map_err(|why| format!("{why:?}"))?;
+    let backing = decode_owned_namespace_view(&encoded).map_err(|why| format!("{why:?}"))?;
+    let facts = namespace_nominal_frames(&module);
+    let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let mut layouts = RecordedLayouts::default();
+    layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
+    let mut spool = Vec::new();
+    let leased = layouts
+        .spool_selected_modules(&mut spool, [&module])?
+        .ok_or("missing checked static lease")?;
+    let spool = leased.install(&mut layouts, std::io::Cursor::new(spool))?;
+    let declarations = open_namespace_plan_roster(&planning, file, None, |_, _, _| {
+        Err("static placement opened an ordinary declaration scope".into())
+    })?;
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let rows = GraphExecutableBodyRows::open(
+        &reader,
+        &backing.body_ir,
+        file,
+        &module.module_id,
+        module.bodies.len(),
+        scopes.slots.len(),
+    )?;
+    assert_eq!(declarations.static_declarations.len(), 2);
+    for position in [1, 0] {
+        let StaticInitializer::Computed(declaration) = &declarations.static_declarations[position].initial else {
+            return Err("missing computed initializer declaration".into());
+        };
+        let StaticInitializer::Computed(executable) = &module.static_declarations[position].initial else {
+            return Err("missing computed initializer body".into());
+        };
+        assert!(declaration.block.stmts.is_empty() && declaration.scopes.is_empty());
+        assert!(!executable.block.stmts.is_empty());
+        assert_eq!(rows.static_initializer(position, declaration)?, **executable);
+        assert_eq!(
+            incan_lowering::NamespaceExecutableSource::demand(
+                &*spool,
+                declaration,
+                NamespaceBodyDemand::StaticInitializer
+            )?,
+            **executable
+        );
+        assert!(rows.static_initializer(1 - position, declaration).is_err());
     }
     Ok(())
 }
