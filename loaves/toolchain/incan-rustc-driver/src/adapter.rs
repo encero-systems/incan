@@ -176,7 +176,7 @@ pub(crate) fn compile(
     let _capture =
         crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
     let mut reader = PlanReader::for_unit(
-        Arc::new(plan),
+        plan,
         indexes,
         std::mem::take(&mut requirements.injected_bodies),
         plan_record_report,

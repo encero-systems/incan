@@ -199,6 +199,11 @@ pub(crate) struct DeclarationInputs<'a> {
 impl<'a> DeclarationInputs<'a> {
     /// Borrow declarations owned by the current producer. Its function slots are exposed only as compact headers.
     pub(crate) fn from_plan(plan: &'a Plan, indexes: &'a DeclarationIndexes) -> Self {
+        Self::from_parts(plan, &plan.functions, indexes)
+    }
+
+    /// Borrow the declaration tables separately from the positioned products that still lend callable headers.
+    pub(crate) fn from_parts(plan: &'a Plan, functions: &'a [FunctionSlot], indexes: &'a DeclarationIndexes) -> Self {
         Self {
             models: &plan.models,
             enums: &plan.enums,
@@ -208,7 +213,7 @@ impl<'a> DeclarationInputs<'a> {
             externals: &plan.externals,
             span: &plan.span,
             programs: &plan.programs,
-            functions: &plan.functions,
+            functions,
             indexes,
         }
     }

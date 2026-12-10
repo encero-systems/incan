@@ -86,8 +86,8 @@ pub(super) fn native_bridge_items(
     items.extend(crate::comparison_bridges::items(declarations, span)?);
     items.extend(crate::fallible_bridges::items(declarations, span)?);
     items.extend(crate::fallible_bridges::ordinary_items(declarations, span)?);
-    items.extend(crate::callable_bridges::items(plan, span)?);
-    items.extend(crate::native_trait_bridges::items(plan, span)?);
+    items.extend(crate::callable_bridges::items(declarations, span)?);
+    items.extend(crate::native_trait_bridges::items(declarations, span)?);
     Ok(items)
 }
 
@@ -176,16 +176,7 @@ pub(super) fn verify_library_layouts(
     plan: &super::PlanReader,
     verification: &mut super::VerifiedExternals,
 ) -> Result<Option<Plan>, PlanError> {
-    let mut opaque = Vec::new();
-    for (owner, model) in plan.models.iter().enumerate() {
-        if !model.library_item.is_empty() {
-            opaque.extend(
-                verify_library_layout(tcx, model, verification)?
-                    .into_iter()
-                    .map(|slot| (owner, slot)),
-            );
-        }
-    }
+    let opaque = opaque_fields(tcx, &plan.models, verification)?;
     if opaque.is_empty() {
         return Ok(None);
     }
@@ -199,9 +190,31 @@ pub(super) fn verify_library_layouts(
         model.fields[slot].ty = PlanType::Unit;
         model.unavailable_native_fields.push(index);
     }
-    // The unit's entry was checked before the session began; every declaration and body contract is checked again.
-    validation::validate(&plan.declarations_for(&refined), &refined.functions, true)?;
+    let declarations = plan.declarations_for(&refined);
+    let validation = validation::BodyValidation::prepare(&declarations, true)?;
+    for body in plan.preflight_products() {
+        validation.verify(body)?;
+    }
     Ok(Some(refined))
+}
+
+/// Compute declaration refinements without reading or retaining any executable product.
+fn opaque_fields(
+    tcx: TyCtxt<'_>,
+    models: &[crate::plan::ModelDeclaration],
+    verification: &mut super::VerifiedExternals,
+) -> Result<Vec<(usize, usize)>, PlanError> {
+    let mut opaque = Vec::new();
+    for (owner, model) in models.iter().enumerate() {
+        if !model.library_item.is_empty() {
+            opaque.extend(
+                verify_library_layout(tcx, model, verification)?
+                    .into_iter()
+                    .map(|slot| (owner, slot)),
+            );
+        }
+    }
+    Ok(opaque)
 }
 
 /// Check a retained native layout against its crate's metadata at the plan's explicit type arguments, including their

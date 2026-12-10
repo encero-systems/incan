@@ -207,7 +207,7 @@ impl<'de> Deserialize<'de> for FunctionSlot {
 ///
 /// External declarations give validation a signature and explicit type arguments before rustc runs. The adapter
 /// verifies those signatures against the loaded dependency metadata.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 pub struct Plan {
     pub enums: Vec<EnumDeclaration>,
     pub models: Vec<ModelDeclaration>,
@@ -229,7 +229,50 @@ pub struct Plan {
     pub generic_enums: Vec<GenericEnumDeclaration>,
 }
 
+/// The native wire order is shared by the owned Plan and a report that lends separately held body products.
+#[derive(Serialize)]
+#[serde(rename = "Plan")]
+struct PlanSerialization<'a> {
+    enums: &'a [EnumDeclaration],
+    models: &'a [ModelDeclaration],
+    functions: &'a [FunctionSlot],
+    externals: &'a [ExternalFunction],
+    span: &'a SourceSpan,
+    statics: &'a [StaticCell],
+    exports: &'a [PlanExport],
+    tests: &'a [String],
+    zip_carriers: &'a [ZipCarrier],
+    programs: &'a [String],
+    generic_models: &'a [GenericModelDeclaration],
+    generic_enums: &'a [GenericEnumDeclaration],
+}
+
+impl Serialize for Plan {
+    /// Write the canonical wire order from one owned plan.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serializable_with_functions(&self.functions).serialize(serializer)
+    }
+}
+
 impl Plan {
+    /// Lend the plan tables and an independently owned body sequence in the existing wire order.
+    pub fn serializable_with_functions<'a>(&'a self, functions: &'a [FunctionSlot]) -> impl Serialize + 'a {
+        PlanSerialization {
+            enums: &self.enums,
+            models: &self.models,
+            functions,
+            externals: &self.externals,
+            span: &self.span,
+            statics: &self.statics,
+            exports: &self.exports,
+            tests: &self.tests,
+            zip_carriers: &self.zip_carriers,
+            programs: &self.programs,
+            generic_models: &self.generic_models,
+            generic_enums: &self.generic_enums,
+        }
+    }
+
     /// A plan with no statics, exports, tests, zip carriers, programs or generic templates.
     pub fn new(
         enums: Vec<EnumDeclaration>,

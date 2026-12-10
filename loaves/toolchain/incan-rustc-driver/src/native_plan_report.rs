@@ -1,6 +1,7 @@
 //! Opt-in native-plan and monomorphization measurements for one completed analysis.
 
 use crate::plan::{CalleeKind, Function, Plan, TerminatorKind, Unwind};
+use incan_mir_plan_native::FunctionSlot;
 pub(crate) use incan_semantics_core::wire_digest::WireDigest as PlanDigest;
 use rustc_middle::mir;
 use rustc_middle::mono::MonoItem;
@@ -26,17 +27,17 @@ pub(crate) struct PlanReport {
 
 impl PlanReport {
     /// Keep a report snapshot only when requested, after metadata has settled every native declaration.
-    pub(crate) fn capture(plan: &Plan) -> Option<Result<Self, String>> {
+    pub(crate) fn capture(plan: &Plan, functions: &[FunctionSlot]) -> Option<Result<Self, String>> {
         let path = incan_driver::invocation_inputs::setting("INCAN_NATIVE_PLAN_REPORT")?;
-        Some(Self::capture_inner(path.into(), plan))
+        Some(Self::capture_inner(path.into(), plan, functions))
     }
 
     /// Serialize the existing deterministic Plan and census without retaining the executable body inventory.
-    fn capture_inner(path: PathBuf, plan: &Plan) -> Result<Self, String> {
+    fn capture_inner(path: PathBuf, plan: &Plan, functions: &[FunctionSlot]) -> Result<Self, String> {
         let mut rows = String::from("incan-native-plan-report\t2\n");
-        let (bytes, sha256) = whole_plan_digest(plan)?;
+        let (bytes, sha256) = whole_plan_digest(plan, functions)?;
         writeln!(rows, "plan-postcard\tbytes\t{bytes}\tsha256\t{}", hex::encode(sha256)).map_err(format_error)?;
-        write_plan(plan, &mut rows)?;
+        write_plan(functions, &mut rows)?;
         Ok(Self { path, rows })
     }
 
@@ -53,9 +54,12 @@ fn format_error(error: std::fmt::Error) -> String {
 }
 
 /// Hash every ordered input to the adapter without allocating a second encoded native plan.
-fn whole_plan_digest(plan: &Plan) -> Result<(usize, [u8; 32]), String> {
-    let writer = postcard::to_io(plan, BufWriter::with_capacity(64 * 1024, PlanDigest::new(io::sink())))
-        .map_err(|error| format!("cannot encode the native plan for its digest: {error}"))?;
+fn whole_plan_digest(plan: &Plan, functions: &[FunctionSlot]) -> Result<(usize, [u8; 32]), String> {
+    let writer = postcard::to_io(
+        &plan.serializable_with_functions(functions),
+        BufWriter::with_capacity(64 * 1024, PlanDigest::new(io::sink())),
+    )
+    .map_err(|error| format!("cannot encode the native plan for its digest: {error}"))?;
     let digest = writer
         .into_inner()
         .map_err(|error| format!("cannot flush the native plan digest: {error}"))?;
@@ -85,14 +89,14 @@ mod digest_tests {
         plan.programs = vec!["first".repeat(14_000), String::from("second")];
         let bytes = postcard::to_allocvec(&plan).map_err(|error| format!("cannot encode the test plan: {error}"))?;
         let expected: [u8; 32] = Sha256::digest(&bytes).into();
-        assert_eq!(whole_plan_digest(&plan)?, (bytes.len(), expected));
+        assert_eq!(whole_plan_digest(&plan, &plan.functions)?, (bytes.len(), expected));
         let retained = plan.functions[0].clone();
         let digest = retained.positioned_digest()?;
         let frame = postcard::to_allocvec(&retained).map_err(|error| error.to_string())?;
         assert_eq!(*digest, <[u8; 32]>::from(Sha256::digest(&frame)));
         assert!(std::ptr::eq(digest, plan.functions[0].positioned_digest()?));
         plan.programs.swap(0, 1);
-        assert_ne!(whole_plan_digest(&plan)?, (bytes.len(), expected));
+        assert_ne!(whole_plan_digest(&plan, &plan.functions)?, (bytes.len(), expected));
         plan.functions[0].make_mut().span.line += 1;
         assert_ne!(digest, plan.functions[0].positioned_digest()?);
         assert_eq!(retained.positioned_digest()?, digest);
@@ -157,8 +161,8 @@ impl CloneCounts {
 }
 
 /// Record aggregate plan nodes and rank authored functions by their exact retained body-node counts.
-fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
-    let mut functions = Vec::with_capacity(plan.functions.len());
+fn write_plan(bodies: &[FunctionSlot], report: &mut String) -> Result<(), String> {
+    let mut functions = Vec::with_capacity(bodies.len());
     let mut total_locals = 0;
     let mut total_blocks = 0;
     let mut total_statements = 0;
@@ -171,7 +175,7 @@ fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
     let mut total_cleanup_chain_steps = 0;
     let mut maximum_cleanup_chain = 0;
     let mut total_clones = CloneCounts::default();
-    for function in &plan.functions {
+    for function in bodies {
         let blocks = function.blocks.len();
         let statements = function
             .blocks
@@ -230,7 +234,7 @@ fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
     writeln!(
         report,
         "plan\tfunctions\t{}\tlocals\t{total_locals}\tblocks\t{total_blocks}\tstatements\t{total_statements}\tcalls\t{total_calls}\tdrops\t{total_drops}\tcleanup-blocks\t{total_cleanup_blocks}\tcleanup-drops\t{total_cleanup_drops}\tcleanup-roots\t{total_cleanup_roots}\tunique-cleanup-roots\t{total_unique_cleanup_roots}\tcleanup-chain-steps\t{total_cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{total_model_clones}\tenum-clones\t{total_enum_clones}\tclosure-clones\t{total_closure_clones}\tlist-clones\t{total_list_clones}",
-        plan.functions.len(),
+        bodies.len(),
     )
     .map_err(format_error)?;
     for (

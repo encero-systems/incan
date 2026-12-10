@@ -2,7 +2,8 @@
 
 use crate::ast_build::{expression, global_path, inherited, local, path_ty, self_value};
 use crate::error::PlanError;
-use crate::plan::{ModelDeclaration, NativeTraitMethod, Plan, PlanType};
+use crate::native_declarations::DeclarationInputs;
+use crate::plan::{ModelDeclaration, NativeTraitMethod, PlanType};
 use rustc_ast as ast;
 use rustc_span::Span;
 use thin_vec::{ThinVec, thin_vec};
@@ -10,7 +11,7 @@ use thin_vec::{ThinVec, thin_vec};
 /// Declare one impl header per adopted Rust trait, each method forwarding to the class's planned method. rustc checks
 /// the implementation against the trait: signatures, required methods, defaults, supertraits and coherence. Nothing
 /// here is trait-specific, and no vtable is built by hand.
-pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub(crate) fn items(plan: &DeclarationInputs<'_>, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut result = Vec::new();
     for (index, model) in plan.models.iter().enumerate() {
         for adoption in &model.native_trait_adoptions {
@@ -52,20 +53,16 @@ pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, Plan
 /// Declare the trait method with the planned method's receiver, parameters and result, calling that method with
 /// its own arguments. The receiver must borrow exactly this class; the trait decides whether that borrow fits.
 fn forwarding_method(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     model: &ModelDeclaration,
     owner: i64,
     method: &NativeTraitMethod,
     span: Span,
 ) -> Result<Box<ast::AssocItem>, PlanError> {
-    let mut candidates = plan
-        .functions
-        .iter()
-        .filter(|function| function.name == method.function);
-    let function = candidates
-        .next()
+    let (function, unique) = plan
+        .function_with_uniqueness(&method.function)
         .ok_or_else(|| refused(model, "missing Rust trait method body"))?;
-    if candidates.next().is_some() {
+    if !unique {
         return Err(refused(model, "ambiguous Rust trait method body"));
     }
     let mutable = match function.parameters.first().map(|parameter| &parameter.ty) {
@@ -85,7 +82,7 @@ fn forwarding_method(
         mutable,
         ThinVec::new(),
         inputs,
-        crate::declarations::ty(&function.return_type, span),
+        crate::declarations::ty(function.return_type, span),
         body,
         span,
     ))

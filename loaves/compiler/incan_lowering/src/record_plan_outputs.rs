@@ -322,13 +322,42 @@ fn finalize_plan_products<'a>(
     for function in functions {
         functions_by_name.entry(function.name.as_str()).or_insert(function);
     }
-    let base = carrier_base(enums);
-    for function in functions {
-        let Some(slot) = members.get(function.name.as_str()).copied() else {
-            if publishable {
+    let mut finalizer = BodyRecordFinalizer {
+        enums,
+        products,
+        report,
+        members,
+        publishable,
+        carried,
+        scalar_products,
+        functions_by_name,
+        base: carrier_base(enums),
+    };
+    functions.iter().try_for_each(|function| finalizer.publish(function))
+}
+
+/// Common publication inputs and witnesses for publishing each selected product in declaration order.
+struct BodyRecordFinalizer<'a, 'evidence> {
+    enums: &'a [EnumDeclaration],
+    products: &'a str,
+    report: &'a Path,
+    members: &'a PublicationIndex<'evidence>,
+    publishable: bool,
+    carried: &'a mut HashSet<String>,
+    scalar_products: &'a mut [ScalarPayload],
+    /// Checked helper links reuse the producer's first declaration by exact symbol.
+    functions_by_name: HashMap<&'a str, &'a Function>,
+    base: usize,
+}
+
+impl BodyRecordFinalizer<'_, '_> {
+    /// Settle one scalar or admitted function against its current positioned product and declaration tables.
+    fn publish(&mut self, function: &Function) -> Result<(), String> {
+        let Some(slot) = self.members.get(function.name.as_str()).copied() else {
+            if self.publishable {
                 return Err("native-interface has an unwitnessed plan-function member".into());
             }
-            continue;
+            return Ok(());
         };
         let Some(member) = slot else {
             return Err(format!(
@@ -344,9 +373,9 @@ fn finalize_plan_products<'a>(
                 ..
             } => {
                 let decoded_names;
-                let names = if publishable {
+                let names = if self.publishable {
                     let event = event.ok_or("complete native interface has no selected product event")?;
-                    let resolved = plan_positions(enums, base, &event_references(event)?)?;
+                    let resolved = plan_positions(self.enums, self.base, &event_references(event)?)?;
                     let record = decode_plan_function_record(&event.product)?;
                     if record.digest != product.digest {
                         return Err("admitted plan function digest differs from its settled product".into());
@@ -360,39 +389,39 @@ fn finalize_plan_products<'a>(
                     decoded_names = positioned.verify_function(&resolved, function)?;
                     &decoded_names
                 } else {
-                    check_borrowed_positions(enums, base, &row.references)?;
+                    check_borrowed_positions(self.enums, self.base, &row.references)?;
                     &product.helpers
                 };
                 for name in names {
-                    if !functions_by_name.contains_key(name.as_str()) {
+                    if !self.functions_by_name.contains_key(name.as_str()) {
                         return Err(format!(
                             "plan-function frame {name} is missing from the whole-program plan"
                         ));
                     }
-                    carried.insert(name.clone());
+                    self.carried.insert(name.clone());
                 }
             }
             PublicationMember::Scalar(scalar) => {
-                let payload = &mut scalar_products[scalar.index];
+                let payload = &mut self.scalar_products[scalar.index];
                 let ScalarPayload::Pending(event) = std::mem::take(payload) else {
                     return Err(format!("native plan repeats function {}", function.name));
                 };
                 let witness = finalize_scalar_event(
-                    enums,
-                    base,
-                    products,
-                    report,
+                    self.enums,
+                    self.base,
+                    self.products,
+                    self.report,
                     scalar,
                     event,
                     function,
-                    &functions_by_name,
+                    &self.functions_by_name,
                 )?;
-                carried.extend(witness.frames.iter().cloned());
+                self.carried.extend(witness.frames.iter().cloned());
                 *payload = ScalarPayload::Finalized(witness);
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Require incomplete native-interface publication to carry an explicit scalar-record refusal.

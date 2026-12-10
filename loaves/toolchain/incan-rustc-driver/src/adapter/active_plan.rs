@@ -4,7 +4,7 @@ use super::query_inputs::{ExternalSite, QueryInputs};
 use super::{Arc, DriverError, Path, Plan, TyCtxt};
 use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
 use crate::native_requirements::{InjectedBody, LiftedClosure};
-use incan_mir_plan_native::{AdmittedDefinition, Callee, Function, GenericLoan, PositionedFunction};
+use incan_mir_plan_native::{AdmittedDefinition, Callee, Function, FunctionSlot, GenericLoan, PositionedFunction};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use std::collections::hash_map::Entry;
@@ -115,16 +115,38 @@ impl From<&Function> for NativeQueryOwner {
     }
 }
 
+/// Supply the positioned executable selected by a native query owner. Declaration readers never call this source.
+pub(super) trait NativeBodySource: Send + Sync {
+    /// Claim one body for MIR conversion without retaining a source lock across rustc queries.
+    fn claim(&self, position: usize) -> Result<Arc<PositionedFunction>, String>;
+}
+
+/// One offer per checked owner whose executable product has already been positioned.
+struct PositionedBodySource(Mutex<Vec<Option<Arc<PositionedFunction>>>>);
+
+impl NativeBodySource for PositionedBodySource {
+    /// Transfer the selected positioned product out of its slot so another demand cannot consume it twice.
+    fn claim(&self, position: usize) -> Result<Arc<PositionedFunction>, String> {
+        let mut executable = self.0.lock().map_err(|_| "native body provider state is unavailable")?;
+        executable
+            .get_mut(position)
+            .and_then(Option::take)
+            .ok_or_else(|| "native body requested without a pending executable product".into())
+    }
+}
+
 /// A record-backed plan reader. Missing record input keeps ordinary compilation available but makes the unit
 /// ineligible for native incremental reuse.
 pub(crate) struct PlanReader {
     plan: Arc<Plan>,
+    /// Positioned products borrowed by declaration and verification readers until the session is expanded.
+    preflight: Option<Arc<Vec<FunctionSlot>>>,
     /// External positions whose original checked type arguments were empty before native inference.
     inferred_externals: Option<Arc<[usize]>>,
     indexes: Arc<DeclarationIndexes>,
     injected_bodies: Arc<BTreeMap<String, InjectedBody>>,
     query_owners: Arc<[NativeQueryOwner]>,
-    executable: Arc<Mutex<Vec<Option<Arc<PositionedFunction>>>>>,
+    executable: Arc<dyn NativeBodySource>,
     function_inputs: Arc<HashMap<String, DefinitionInput>>,
     alias_inputs: Arc<HashMap<String, DefinitionInput>>,
     named_items: OnceLock<HashMap<String, DefId>>,
@@ -135,15 +157,15 @@ pub(crate) struct PlanReader {
 impl PlanReader {
     /// Authenticate per-function products and retain the unit's indexed declarations across metadata refinement.
     pub(super) fn for_unit(
-        plan: Arc<Plan>,
+        mut plan: Plan,
         indexes: DeclarationIndexes,
         injected_bodies: BTreeMap<String, InjectedBody>,
         report: Option<&Path>,
         compact: Vec<AdmittedDefinition>,
         partition: bool,
     ) -> Result<Self, String> {
-        let (query_owners, executable): (Vec<_>, Vec<_>) = plan
-            .functions
+        let functions = std::mem::take(&mut plan.functions);
+        let (query_owners, executable): (Vec<_>, Vec<_>) = functions
             .iter()
             .map(|function| {
                 let owner = NativeQueryOwner::from(&**function);
@@ -154,12 +176,13 @@ impl PlanReader {
             })
             .unzip();
         let mut reader = Self {
-            plan,
+            plan: Arc::new(plan),
+            preflight: Some(Arc::new(functions)),
             inferred_externals: None,
             indexes: Arc::new(indexes),
             injected_bodies: Arc::new(injected_bodies),
             query_owners: Arc::from(query_owners),
-            executable: Arc::new(Mutex::new(executable)),
+            executable: Arc::new(PositionedBodySource(Mutex::new(executable))),
             function_inputs: Arc::default(),
             alias_inputs: Arc::default(),
             named_items: OnceLock::new(),
@@ -214,13 +237,19 @@ impl PlanReader {
 
     /// Validate refined declaration values at the same indexed positions as the input unit.
     pub(super) fn declarations_for<'a>(&'a self, refined: &'a Plan) -> DeclarationInputs<'a> {
-        DeclarationInputs::from_plan(refined, &self.indexes)
+        DeclarationInputs::from_parts(refined, self.preflight_products(), &self.indexes)
+    }
+
+    /// Lend the preflight product roster until AST injection, metadata verification and reporting finish.
+    pub(super) fn preflight_products(&self) -> &[FunctionSlot] {
+        self.preflight.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// Keep authenticated definition inputs when native metadata refines only invocation-local plan facts.
     pub(super) fn with_plan(&self, plan: Arc<Plan>, inferred_externals: Option<Vec<usize>>) -> Self {
         Self {
             plan,
+            preflight: self.preflight.clone(),
             inferred_externals: inferred_externals
                 .map(Arc::from)
                 .or_else(|| self.inferred_externals.clone()),
@@ -323,12 +352,8 @@ impl PlanReader {
                 }
             }
         }
-        if inputs.len() != self.plan.functions.len()
-            || self
-                .plan
-                .functions
-                .iter()
-                .any(|value| !inputs.contains_key(&value.name))
+        if inputs.len() != self.query_owners.len()
+            || self.query_owners.iter().any(|owner| !inputs.contains_key(&owner.name))
         {
             return Err("native plan report does not cover every active function".into());
         }
@@ -451,9 +476,10 @@ impl PlanReader {
 
     /// End the preflight reader's lease after validation, metadata refinement and reporting have finished.
     pub(super) fn release_preflight_bodies(&mut self) -> Result<(), DriverError> {
-        let plan = Arc::get_mut(&mut self.plan)
-            .ok_or_else(|| DriverError::Invocation("the eager Plan is still borrowed after native preflight".into()))?;
-        drop(std::mem::take(&mut plan.functions));
+        let products = self.preflight.take().ok_or(DriverError::State)?;
+        let products = Arc::try_unwrap(products)
+            .map_err(|_| DriverError::Invocation("native preflight products still have a declaration reader".into()))?;
+        drop(products);
         Ok(())
     }
 
@@ -463,16 +489,11 @@ impl PlanReader {
         position: usize,
         owner: &NativeQueryOwner,
     ) -> Result<Arc<PositionedFunction>, super::PlanError> {
-        let mut executable = self.executable.lock().map_err(|_| super::PlanError::Invalid {
-            function: owner.name.clone(),
-            reason: "native body provider state is unavailable".into(),
-        })?;
-        executable
-            .get_mut(position)
-            .and_then(Option::take)
-            .ok_or_else(|| super::PlanError::Invalid {
+        self.executable
+            .claim(position)
+            .map_err(|reason| super::PlanError::Invalid {
                 function: owner.name.clone(),
-                reason: "native body requested without a pending executable product".into(),
+                reason,
             })
     }
 
@@ -666,6 +687,7 @@ mod tests {
     struct OrderedProducts {
         native: Callbacks,
         order: [&'static str; 2],
+        bodies: std::collections::BTreeMap<String, std::sync::Weak<incan_mir_plan_native::PositionedFunction>>,
         witnessed: bool,
     }
 
@@ -708,7 +730,7 @@ mod tests {
             let outcome = self.native.after_expansion(compiler, tcx);
             let reader = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
             assert!(
-                reader.functions.is_empty(),
+                reader.preflight_products().is_empty(),
                 "native preflight still owns the executable frames"
             );
             let observe = |name| -> Result<_, String> {
@@ -716,16 +738,14 @@ mod tests {
                     .item(tcx, name)
                     .and_then(|def| def.as_local())
                     .ok_or_else(|| format!("missing compiler definition {name}"))?;
-                let position = reader
-                    .indexes
-                    .function(name)
-                    .ok_or_else(|| format!("missing owner {name}"))?;
-                let pending = reader.executable.lock().map_err(|error| error.to_string())?;
-                let body = pending
-                    .get(position)
-                    .and_then(Option::as_ref)
+                let body = self
+                    .bodies
+                    .get(name)
                     .ok_or_else(|| format!("owner {name} has no pending body"))?;
-                Ok((def, Arc::downgrade(body)))
+                if body.upgrade().is_none() {
+                    return Err(format!("owner {name} released its pending body before MIR"));
+                }
+                Ok((def, body))
             };
             let (first, first_body) = observe(self.order[0]).unwrap_or_else(|error| tcx.dcx().fatal(error));
             let (second, second_body) = observe(self.order[1]).unwrap_or_else(|error| tcx.dcx().fatal(error));
@@ -864,11 +884,16 @@ mod tests {
             let plan = lease_test_plan(&source);
             let names: Vec<_> = plan.functions.iter().map(|frame| frame.name.as_str()).collect();
             std::fs::write(report.join(NATIVE_DEFINITIONS), definitions(&names)?)?;
+            let bodies = plan
+                .functions
+                .iter()
+                .map(|frame| (frame.name.clone(), Arc::downgrade(&frame.share_body())))
+                .collect();
             let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
             super::super::validate_compile_plan(&plan, &indexes, UnitKind::Library, "lease_orders")?;
             let mut requirements = crate::native_requirements::NativeRequirements::from_plan(&plan);
             let mut reader = PlanReader::for_unit(
-                Arc::new(plan),
+                plan,
                 indexes,
                 std::mem::take(&mut requirements.injected_bodies),
                 Some(&report),
@@ -896,6 +921,7 @@ mod tests {
                     external_verification: external_verification::VerifiedExternals::empty(),
                 },
                 order,
+                bodies,
                 witnessed: false,
             };
             rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks))
@@ -944,14 +970,7 @@ mod tests {
         compact: Vec<AdmittedDefinition>,
     ) -> Result<PlanReader, String> {
         let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
-        PlanReader::for_unit(
-            Arc::new(plan),
-            indexes,
-            Default::default(),
-            Some(report),
-            compact,
-            false,
-        )
+        PlanReader::for_unit(plan, indexes, Default::default(), Some(report), compact, false)
     }
 
     fn definitions(names: &[&str]) -> Result<Vec<u8>, String> {
@@ -1061,7 +1080,7 @@ mod tests {
             assert_eq!(input.fingerprint(), fingerprint.trim_start_matches("sha256:"));
             assert_eq!(
                 reader
-                    .functions
+                    .preflight_products()
                     .iter()
                     .map(|function| function.name.as_str())
                     .collect::<Vec<_>>(),

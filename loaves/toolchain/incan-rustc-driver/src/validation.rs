@@ -393,21 +393,36 @@ fn invalid_declaration(name: &str, reason: impl Into<String>) -> PlanError {
     }
 }
 
-/// Validate the entire crate before loading source files or invoking rustc.
-///
-/// This pass checks references, signatures, scalar expression types, and cleanup edges. It is not an ownership
-/// checker: stage 3c must only submit checked bodies, and rustc's borrow checker remains a backstop.
+/// Shared validation context for individual native body products at a fixed declaration generation.
+pub(crate) struct BodyValidation<'a, 'declarations> {
+    plan: &'a DeclarationInputs<'declarations>,
+    borrowed_aliases: BorrowedAliasInventory,
+}
+
+impl<'a, 'declarations> BodyValidation<'a, 'declarations> {
+    /// Validate the unit's declarations once and retain the resolved alias dependencies for its body readers.
+    pub(crate) fn prepare(plan: &'a DeclarationInputs<'declarations>, library: bool) -> Result<Self, PlanError> {
+        let borrowed_aliases = BorrowedAliasInventory::collect(plan);
+        validate_declarations(plan, library, &borrowed_aliases)?;
+        Ok(Self { plan, borrowed_aliases })
+    }
+
+    /// Validate the selected executable against this exact declaration generation.
+    pub(crate) fn verify(&self, function: &Function) -> Result<(), PlanError> {
+        validate_closure_constructor(function)?;
+        crate::shared_callables::validate(function)?;
+        validate_function(self.plan, function, &self.borrowed_aliases)
+    }
+}
+
+/// Validate the complete eager producer's records in declaration order before invoking rustc.
 pub(crate) fn validate(
     plan: &DeclarationInputs<'_>,
     bodies: &[incan_mir_plan_native::FunctionSlot],
     library: bool,
 ) -> Result<(), PlanError> {
-    let borrowed_aliases = BorrowedAliasInventory::collect(plan);
-    validate_declarations(plan, library, &borrowed_aliases)?;
-    for function in bodies {
-        validate_callable(plan, function, &borrowed_aliases)?;
-    }
-    Ok(())
+    let checked = BodyValidation::prepare(plan, library)?;
+    bodies.iter().try_for_each(|function| checked.verify(function))
 }
 
 /// Collect each function's first adapter refusal after the shared declaration context has passed validation.
@@ -417,13 +432,13 @@ pub(crate) fn refusals(
     bodies: &[incan_mir_plan_native::FunctionSlot],
     library: bool,
 ) -> Vec<PlanError> {
-    let borrowed_aliases = BorrowedAliasInventory::collect(plan);
-    if let Err(error) = validate_declarations(plan, library, &borrowed_aliases) {
-        return vec![error];
-    }
+    let checked = match BodyValidation::prepare(plan, library) {
+        Ok(checked) => checked,
+        Err(error) => return vec![error],
+    };
     bodies
         .iter()
-        .filter_map(|function| match validate_callable(plan, function, &borrowed_aliases) {
+        .filter_map(|function| match checked.verify(function) {
             Ok(()) => None,
             Err(error @ PlanError::Invalid { .. }) => Some(error),
             Err(error) => Some(invalid(function, error.to_string())),
@@ -526,17 +541,6 @@ fn validate_declarations(
         }
     }
     Ok(())
-}
-
-/// Apply the same closure, callable-storage and body checks in ordinary compilation and diagnostic enumeration.
-fn validate_callable(
-    plan: &DeclarationInputs<'_>,
-    function: &Function,
-    borrowed_aliases: &BorrowedAliasInventory,
-) -> Result<(), PlanError> {
-    validate_closure_constructor(function)?;
-    crate::shared_callables::validate(function)?;
-    validate_function(plan, function, borrowed_aliases)
 }
 
 /// Whether a binary main's result is a standard `Result` with a unit success and a text or SDK-owned error.

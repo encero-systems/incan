@@ -2,13 +2,14 @@
 
 use crate::ast_build::{expression, global_path, inherited, local, path_ty, self_value};
 use crate::error::PlanError;
-use crate::plan::{ModelDeclaration, Plan, PlanType};
+use crate::native_declarations::DeclarationInputs;
+use crate::plan::{ModelDeclaration, PlanType};
 use rustc_ast as ast;
 use rustc_span::Span;
 use thin_vec::thin_vec;
 
 /// Validate the selected source function independently of the native implementation declaration.
-fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<(), PlanError> {
+fn validate(plan: &DeclarationInputs<'_>, owner: usize, model: &ModelDeclaration) -> Result<(), PlanError> {
     let refused = || PlanError::Invalid {
         function: model.name.clone(),
         reason: "unsupported native Callable1 bridge ABI".into(),
@@ -17,18 +18,13 @@ fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<(), P
     if !model.library_item.is_empty() || model.callable_signature.len() != 2 {
         return Err(refused());
     }
-    let mut candidates = plan
-        .functions
-        .iter()
-        .filter(|function| function.name == model.callable_method);
-    let Some(function) = candidates.next() else {
+    let Some((function, true)) = plan.function_with_uniqueness(&model.callable_method) else {
         return Err(refused());
     };
-    if candidates.next().is_some()
-        || function.parameters.len() != 2
+    if function.parameters.len() != 2
         || function.parameters[0].ty != PlanType::ModelRef(owner, model.name.clone())
         || function.parameters[1].ty != model.callable_signature[0]
-        || function.return_type != model.callable_signature[1]
+        || *function.return_type != model.callable_signature[1]
     {
         return Err(refused());
     }
@@ -36,7 +32,7 @@ fn validate(plan: &Plan, owner: usize, model: &ModelDeclaration) -> Result<(), P
 }
 
 /// Declare the exact native trait for the source layout; its behavior remains in the selected Incan function.
-pub(crate) fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+pub(crate) fn items(plan: &DeclarationInputs<'_>, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut result = Vec::new();
     for (owner, model) in plan.models.iter().enumerate() {
         if model.callable_method.is_empty() && model.callable_signature.is_empty() {

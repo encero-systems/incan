@@ -38,7 +38,7 @@ impl QueryInputs {
         if !plan.has_record_inputs() {
             return Ok(inputs);
         }
-        for (owner, function) in plan.query_owners().zip(&plan.functions) {
+        for (owner, function) in plan.query_owners().zip(plan.preflight_products()) {
             let injected = plan.injected_body(&owner.name);
             if owner.has_executable(injected) {
                 let input = plan
