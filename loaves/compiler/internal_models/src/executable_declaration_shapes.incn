@@ -26,6 +26,7 @@ pub def descriptions() -> list[Description]:
         describe_method_partial_defaults(),
         describe_native_union_declaration(),
         describe_newtype_deserialize(),
+        describe_newtype_predicate(),
         describe_newtype_string_conversion(),
         describe_nominal_declaration(),
         describe_primitive_trait_adapter(),
@@ -246,6 +247,17 @@ def describe_newtype_string_conversion() -> Description:
         variant_schema(b"\xd4\x61\xa4\x93\xa3\x75", "Automatic", []),
     ])
 
+def describe_newtype_predicate() -> Description:
+    """Describe one checked comparison with the underlying stored carrier."""
+    return model_description(b"\x77\xc7\x4e\x63\x71\xe6\x00", "incan.graph.executable/1/NewtypePredicate", [
+        ModelField(identity=b"\x9b\xf5\xa2\x4e\x4a\xa7", name="operation",
+                   storage="enum@6724671cda69", canonical=true),
+        ModelField(identity=b"\x55\xea\x09\xe5\x71\x5d", name="limit",
+                   storage="enum@50678bb85abb", canonical=true),
+        ModelField(identity=b"\xc9\x04\x6f\x7a\x37\xad", name="description",
+                   storage="string", canonical=true),
+    ])
+
 def describe_nominal_declaration() -> Description:
     """Describe a nominal type's fields, inheritance, trait adoptions, and checked construction metadata."""
     return model_description(b"\xc9\x6a\xbe\x55\x3d\xe7\x00", "incan.graph.executable/1/NominalDeclaration", [
@@ -280,6 +292,10 @@ def describe_nominal_declaration() -> Description:
         ModelField(identity=b"\x5b\xe2\xc1\x33\x32\x22", name="method_partial_defaults", storage="list<record@59a539375e56>", canonical=true),
         ModelField(identity=b"\xfd\x6f\x8e\xa7\xfd\xe2", name="display_method", storage="option<record@28cdd429f7ec>", canonical=true),
         ModelField(identity=b"\x72\x03\x30\x58\x23\x18", name="newtype_deserialize", storage="enum@5daf12108aa0", canonical=true),
+        ModelField(
+            identity=b"\xfe\xb3\xfe\xdc\xe8\x6f", name="newtype_predicates",
+            storage="option<list<record@77c74e6371e6>>", canonical=true,
+        ),
         ModelField(identity=b"\x7f\xb1\x11\xcf\x2a\x56", name="newtype_string_conversion", storage="enum@55aeb0f053d3", canonical=true),
         ModelField(identity=b"\xa8\x8f\xe6\xec\x61\x15", name="derives", storage="list<string>", canonical=true),
         ModelField(identity=b"\x1e\x61\xb0\x87\xa8\x64", name="named_type_identities", storage="map<string,record@28cdd429f7ec>", canonical=true),

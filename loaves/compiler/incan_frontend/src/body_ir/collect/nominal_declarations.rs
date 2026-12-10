@@ -192,6 +192,7 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 display_method: checked_display_method(&declaration.node, type_info),
                 derives: nominal_derives(name, class_layout.is_some(), type_info)?,
                 newtype_deserialize: bir::NewtypeDeserialize::Unselected,
+                newtype_predicates: None,
                 newtype_string_conversion: bir::NewtypeStringConversion::Unselected,
                 field_types: nominal_field_types(fields, class_layout, &type_parameters, type_info),
                 named_type_identities: std::sync::Arc::clone(parameter_types::shared_retained_type_identities(
@@ -461,9 +462,8 @@ pub(super) fn checked_trait_adoptions(
 }
 
 /// Retain a newtype's checked carrier as one canonical tuple slot, with declaration-owned placeholders that only
-/// checked concrete uses may specialize. Constrained primitives retain a raw carrier layout while construction sites
-/// retain their validation. Source hooks retain canonical checked ingress, including on generic owners. String
-/// Deserialize hooks retain a separate reconstruction selection.
+/// checked concrete uses may specialize. Primitive predicates are also the final-state contract when there is no
+/// written ingress hook. String Deserialize hooks retain a separate reconstruction selection.
 pub(super) fn collect_plain_newtype(
     span: ast::Span,
     newtype: &ast::NewtypeDecl,
@@ -480,6 +480,14 @@ pub(super) fn collect_plain_newtype(
         return None;
     }
     let underlying = parameter_types::checked_parameter_type(&facts.underlying, type_info, &facts.type_params);
+    let newtype_predicates = facts.checked_constructor.is_none().then(|| {
+        let float = underlying == IncanType::Primitive(IncanPrimitiveType::Float);
+        facts
+            .constraints
+            .iter()
+            .map(|constraint| super::super::newtype_constraints::checked_predicate(constraint, float))
+            .collect()
+    });
     let mut derives = facts.automatic_derives.clone();
     if matches!(
         underlying,
@@ -533,6 +541,7 @@ pub(super) fn collect_plain_newtype(
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize,
+        newtype_predicates,
         newtype_string_conversion,
         derives,
         named_type_identities: std::sync::Arc::clone(parameter_types::shared_retained_type_identities(type_info)),

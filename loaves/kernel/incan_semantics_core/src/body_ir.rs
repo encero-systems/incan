@@ -105,7 +105,7 @@ pub use module_declarations::{
 };
 use nominal_declarations::is_rust_identifier;
 pub use nominal_declarations::{
-    ClassInheritance, FieldMetadata, ImplementedTrait, LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX,
+    ClassInheritance, FieldMetadata, ImplementedTrait, LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX, NewtypePredicate,
     NominalDeclaration, PrimitiveTraitAdapter, TraitAdoption, TraitFieldImplementation, TraitImplementation,
     TraitTypeArgument, ValidatedConstructor, constructed_rust_field_items, constructed_rust_items, held_rust_items,
     native_carrier_nominal, native_nominal_item, native_nominal_module, native_opaque_name, native_opaque_nominal,

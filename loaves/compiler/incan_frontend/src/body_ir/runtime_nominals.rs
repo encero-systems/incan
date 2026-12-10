@@ -229,6 +229,7 @@ fn nominal(type_info: &TypeCheckInfo, name: &str) -> Option<bir::NominalDeclarat
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize: bir::NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: bir::NewtypeStringConversion::Unselected,
         derives: Vec::new(),
         named_type_identities: Default::default(),

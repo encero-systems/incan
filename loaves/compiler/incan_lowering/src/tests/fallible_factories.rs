@@ -70,6 +70,7 @@ fn carrier(name: &str, arguments: Vec<IncanType>) -> NominalDeclaration {
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: NewtypeStringConversion::Unselected,
         reflection_metadata: None,
         comparison_equality: None,

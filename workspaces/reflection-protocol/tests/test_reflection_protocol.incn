@@ -239,6 +239,7 @@ enum StoredChoice:
 
 
 type StoredLabel = newtype str
+type StoredCount = newtype int[gt=0, le=12]
 
 
 model WrittenValue with Reconstruct:
@@ -335,6 +336,17 @@ def test_generated_stored_members() -> Result[None, str]:
     label = restore_stored[StoredLabel, str, TextSource](source)?
     label.__walk__(walker)?
     assert source.reads == 4
+    source.number = Some(12i128)
+    count = restore_stored[StoredCount, str, TextSource](source)?
+    assert count.0 == 12
+    source.number = Some(13i128)
+    match restore_stored[StoredCount, str, TextSource](source):
+        Ok(_) => return Err("invalid constrained value accepted")
+        Err(error) => assert error == "input:1: validation"
+    match source.validation_failure:
+        Some(error) => assert "gt=0, le=12" in str(error)
+        None => return Err("constraint error lost")
+
     assert walker.values == ["hidden", "public", "stored", "stored", "stored", "stored"]
 
     wrapped = restore_stored[WrappedWrittenValue, str, TextSource](source)?

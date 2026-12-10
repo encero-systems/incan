@@ -5,11 +5,13 @@ use incan_lang::lang::stdlib::stored_value as slots;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign};
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BodyIrModule, NamedCallableTarget, NominalDeclaration, Place as SourcePlace,
+    ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, NamedCallableTarget, NewtypePredicate,
+    NominalDeclaration, Place as SourcePlace, TypedNumericConstant,
 };
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, generic};
 
 use crate::callable_calls::checked_type_arguments;
+use crate::calls::instantiated_external_call;
 use crate::defaults::evaluate_default;
 use crate::frame::{
     Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary, variant_payload_place,
@@ -108,7 +110,12 @@ impl Restore<'_> {
                         .first()
                         .ok_or("stored newtype has no underlying type")?;
                     let inner_native = native_type(builder, inner)?;
+                    let predicates = nomination.newtype_predicates.as_deref().ok_or_else(|| {
+                        let member = magic_methods::as_str(MagicMethodId::Reconstruct);
+                        format!("Newtype '{}' needs a checked or written '{member}'", nomination.name)
+                    })?;
                     let field = self.value(builder, inner, &inner_native)?;
+                    self.validate_newtype(builder, &nomination.name, predicates, &field, &inner_native)?;
                     self.construct(
                         builder,
                         owner.clone(),
@@ -144,6 +151,70 @@ impl Restore<'_> {
             PlanType::Set(..) | PlanType::Dict(..) => self.hashed(builder, declared, owner.clone()),
             _ => self.scalar(builder, declared, owner),
         }
+    }
+
+    /// Check the restored primitive before constructing the newtype; a failed check uses the source's typed channel.
+    fn validate_newtype(
+        &mut self,
+        builder: &mut Builder,
+        name: &str,
+        predicates: &[NewtypePredicate],
+        value: &Place,
+        carrier: &PlanType,
+    ) -> Result<(), String> {
+        if predicates.is_empty() {
+            return Ok(());
+        }
+        let invalid = builder.new_block(self.span);
+        for predicate in predicates {
+            let passed = temporary(builder, PlanType::Bool, self.span);
+            let limit = newtype_limit(predicate, carrier)?;
+            builder.emit(assign(
+                passed.clone(),
+                RvalueKind::Binary(
+                    crate::operators::binary_operator(predicate.operation)?,
+                    read_place(value.clone(), false, self.span),
+                    literal(limit, self.span),
+                ),
+                self.span,
+            ));
+            let next = builder.new_block(self.span);
+            builder.finish(
+                TerminatorKind::SwitchBool(read_place(passed, false, self.span), invalid, next),
+                self.span,
+            );
+            builder.select(next);
+        }
+        let valid = plan_index(builder.current);
+        let owners = builder.owned.clone();
+        builder.select(invalid);
+        let description = predicates
+            .iter()
+            .map(|predicate| predicate.description.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = crate::text_plan::owned_literal(
+            builder,
+            &format!("restored {name} violates constraint {description}"),
+            self.span,
+        );
+        let error = temporary(builder, PlanType::ValidationError, self.span);
+        instantiated_external_call(
+            builder,
+            "incan_native_runtime::make_validation_error",
+            Vec::new(),
+            vec![PlanType::String],
+            PlanType::ValidationError,
+            vec![read_place(message, true, self.span)],
+            error.clone(),
+            self.span,
+        )?;
+        builder.owned.push(error.local);
+        let failure = self.dispatch.call(builder, slots::INVALID, &[], &[error], self.span)?;
+        self.complete_error(builder, read_place(failure, true, self.span));
+        builder.owned = owners;
+        builder.select(valid);
+        Ok(())
     }
 
     /// Restore the model's complete physical layout from the same identity-ordered fields as its walk.
@@ -872,4 +943,18 @@ fn payload_type(builder: &Builder, carrier: &Place, branch: i64) -> Result<PlanT
         .and_then(|variant| variant.fields.first())
         .ok_or("stored codec result has no checked payload")?;
     Ok(payload.clone())
+}
+
+/// Admit only the primitive comparison and exact checked carrier stored in the nominal witness.
+fn newtype_limit(predicate: &NewtypePredicate, carrier: &PlanType) -> Result<Constant, String> {
+    if !matches!(predicate.operation, BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le) {
+        return Err("invalid stored newtype predicate".into());
+    }
+    match (&predicate.limit, carrier) {
+        (SourceConstant::Int(value), PlanType::Int) => Ok(Constant::Int(*value)),
+        (SourceConstant::TypedNumeric(TypedNumericConstant::F64 { bits }), PlanType::Float) => {
+            Ok(Constant::Float(f64::from_bits(*bits)))
+        }
+        _ => Err("invalid stored newtype predicate carrier".into()),
+    }
 }

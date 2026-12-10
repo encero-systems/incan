@@ -127,7 +127,8 @@ use crate::body_ir::{
 /// Version 66 publishes executable indexes and checked declarations as compiler-owned Crumb rows.
 /// Version 67 retains checked rename history and the reason a source declaration has no record namespace.
 /// Version 68 retains metadata for every stored model field. The checked reflection slots still select the public view.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 68;
+/// Version 69 retains checked primitive predicates for final-state reconstruction of newtypes.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 69;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

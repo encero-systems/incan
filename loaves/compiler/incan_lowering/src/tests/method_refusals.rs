@@ -57,6 +57,7 @@ fn point(canonical: CanonicalSymbolId) -> NominalDeclaration {
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: NewtypeStringConversion::Unselected,
         reflection_metadata: None,
         comparison_equality: None,

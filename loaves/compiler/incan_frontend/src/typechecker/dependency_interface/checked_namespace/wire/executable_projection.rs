@@ -757,6 +757,12 @@ sum! { NewtypeStringConversion {
     Automatic = 0xd461a493a375,
 } }
 
+model! { NewtypePredicate {
+    operation: 0x9bf5a24e4aa7,
+    limit: 0x55ea09e5715d,
+    description: 0xc9046f7a37ad,
+} }
+
 model_with_omissions! { NominalDeclaration {
     renamed_from: 0xcd457f2e581d,
     record_package_identity: 0x64508989d4cc,
@@ -783,6 +789,7 @@ model_with_omissions! { NominalDeclaration {
     method_partial_defaults: 0x5be2c1333222,
     display_method: 0xfd6f8ea7fde2,
     newtype_deserialize: 0x720330582318,
+    newtype_predicates: 0xfeb3fedce86f,
     newtype_string_conversion: 0x7fb111cf2a56,
     derives: 0xa88fe6ec6115,
     named_type_identities: 0x1e61b087a864,

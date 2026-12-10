@@ -59,7 +59,13 @@ impl TypeChecker {
             return error;
         };
         match self.visit_stored_protocol(ty, bound) {
-            Err(failure) if failure.declaration.is_some() || failure.forbids_disclosure => failure.explain(error, name),
+            Err(failure)
+                if failure.declaration.is_some()
+                    || failure.forbids_disclosure
+                    || failure.requires_written_reconstruction =>
+            {
+                failure.explain(error, name)
+            }
             _ => error,
         }
     }
@@ -79,7 +85,7 @@ impl TypeChecker {
         };
         let bound = Self::generated_stored_bound(name);
         let failure = self.visit_stored_protocol(ty, &bound).err()?;
-        if failure.declaration.is_none() && !failure.forbids_disclosure {
+        if failure.declaration.is_none() && !failure.forbids_disclosure && !failure.requires_written_reconstruction {
             return None;
         }
         let error = CompileError::type_error(
@@ -151,6 +157,7 @@ struct StoredProtocolFailure {
     ty: String,
     declaration: Option<CanonicalSymbolId>,
     authored_trait_possible: bool,
+    requires_written_reconstruction: bool,
     forbids_disclosure: bool,
 }
 
@@ -166,6 +173,13 @@ impl StoredProtocolFailure {
         }
         if self.forbids_disclosure {
             error = error.with_note("The secret value's non-disclosure contract prohibits walking and reconstruction");
+        } else if self.requires_written_reconstruction {
+            error = error.with_hint(format!(
+                "Newtype '{}' needs a written '{}' because it defines '{}'",
+                self.ty,
+                magic_methods::as_str(MagicMethodId::Reconstruct),
+                incan_lang::lang::conventions::NEWTYPE_FROM_UNDERLYING_METHOD,
+            ));
         } else if self.authored_trait_possible {
             error = error.with_hint(format!(
                 "The author of '{}' can supply the '{trait_name}' members",
@@ -280,7 +294,9 @@ impl<'checker> StoredProtocolVisit<'checker> {
             Some(TypeInfo::Newtype(newtype)) if !newtype.is_rusttype && !writes_stored_protocol(&newtype.methods) => {
                 if Self::requires_checked_newtype_ingress(newtype, self.bound) {
                     self.active.remove(name);
-                    return Err(self.failure(ty, true));
+                    let mut failure = self.failure(ty, true);
+                    failure.requires_written_reconstruction = true;
+                    return Err(failure);
                 }
                 let subst = type_param_subst_map(&newtype.type_params, args);
                 self.visit_type(&concrete_type(&newtype.underlying, &subst))
@@ -295,13 +311,12 @@ impl<'checker> StoredProtocolVisit<'checker> {
         Ok(())
     }
 
-    /// A declaration that validates or transforms inputs needs a distinct checked final-state hook.
+    /// Authored ingress may transform the input and provides no authority to restore final state.
     fn requires_checked_newtype_ingress(newtype: &crate::symbols::NewtypeInfo, bound: &TypeBoundInfo) -> bool {
         TypeChecker::type_bound_source_name(bound) == stdlib::RECONSTRUCT_TRAIT
-            && (!newtype.constraints.is_empty()
-                || newtype
-                    .methods
-                    .contains_key(incan_lang::lang::conventions::NEWTYPE_FROM_UNDERLYING_METHOD))
+            && newtype
+                .methods
+                .contains_key(incan_lang::lang::conventions::NEWTYPE_FROM_UNDERLYING_METHOD)
     }
 
     /// The published standard facade must select this exact declaration. Ordinary types can use the same name.
@@ -402,6 +417,7 @@ impl<'checker> StoredProtocolVisit<'checker> {
             ty: self.checker.diagnostic_type(ty),
             declaration: self.declaration.cloned(),
             authored_trait_possible,
+            requires_written_reconstruction: false,
             forbids_disclosure: false,
         }
     }

@@ -199,6 +199,7 @@ fn generic_holder_declaration(
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: crate::body_ir::NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: crate::body_ir::NewtypeStringConversion::Unselected,
         reflection_metadata: None,
         comparison_equality: None,

@@ -188,6 +188,7 @@ impl BodyIrModule {
         }
         if declaration.newtype_deserialize != crate::body_ir::NewtypeDeserialize::Unselected
             || declaration.newtype_string_conversion != crate::body_ir::NewtypeStringConversion::Unselected
+            || declaration.newtype_predicates.is_some()
         {
             return false;
         }
@@ -253,6 +254,22 @@ impl BodyIrModule {
             && declaration.class_inheritance.is_none()
             && Self::has_well_formed_newtype_string_conversion(declaration)
             && self.has_well_formed_newtype_deserialize(declaration)
+            && declaration.newtype_predicates.as_ref().is_none_or(|predicates| {
+                use crate::IncanPrimitiveType::{Float, Int};
+                use crate::body_ir::{BinOp, Constant, TypedNumericConstant};
+                predicates.iter().all(|predicate| {
+                    matches!(predicate.operation, BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le)
+                        && !predicate.description.is_empty()
+                        && matches!(
+                            (&declaration.field_types[0], &predicate.limit),
+                            (IncanType::Primitive(Int), Constant::Int(_))
+                                | (
+                                    IncanType::Primitive(Float),
+                                    Constant::TypedNumeric(TypedNumericConstant::F64 { .. })
+                                )
+                        )
+                })
+            })
     }
 
     /// Require a validated constructor to belong to this model, select one enclosed validator, and name each required

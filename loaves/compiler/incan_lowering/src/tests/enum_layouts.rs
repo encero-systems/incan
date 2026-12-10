@@ -72,6 +72,7 @@ fn holder(field: IncanType) -> NominalDeclaration {
         reflection_fields: None,
         display_method: None,
         newtype_deserialize: Default::default(),
+        newtype_predicates: None,
         newtype_string_conversion: Default::default(),
         reflection_metadata: None,
         comparison_equality: None,

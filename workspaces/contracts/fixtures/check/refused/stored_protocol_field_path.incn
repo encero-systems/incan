@@ -1,4 +1,4 @@
-# behavior: stored-value protocol refusals identify an unsupported field at both an instance call and a bound
+# behavior: stored-value protocol refusals name the unsupported field or newtype with written ingress at the use site
 # expect-diagnostic: INCAN-T0001
 
 from std.reflection import Reconstruct as Restore, Walker
@@ -20,4 +20,13 @@ def require_restore[T with Restore](value: T) -> None:
 
 def attempt(value: Envelope, mut walker: NoopWalker) -> None:
     _ = value.__walk__(walker)
+    require_restore(value)
+
+type Shifted = newtype int:
+    def from_underlying(value: int) -> Result[Self, ValidationError]:
+        """Change the value at ingress exactly once."""
+        return Ok(Shifted(value + 1))
+
+def attempt_shifted(value: Shifted) -> None:
+    """Refuse automatic restoration at the bound because ingress can change the stored value."""
     require_restore(value)

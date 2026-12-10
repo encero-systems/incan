@@ -96,6 +96,7 @@ pub(super) fn nominal(
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize: NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: NewtypeStringConversion::Unselected,
         derives: Vec::new(),
         named_type_identities: Arc::new(named),
