@@ -44,6 +44,9 @@ const OWNERS: [&str; 3] = ["zeta", "__incan_async_body_alpha", "alpha"];
 const SOURCE: &str = "enum Shade:\n    Low\n\ndef zeta() -> int:\n    return 17\n\nasync def alpha() -> Option[int]:\n    return Some(23)\n";
 const FRESH_FIXTURE: &str = "INCAN_CHECKED_MIR_TEST_FIXTURE";
 
+#[path = "active_plan_checked_runtime_layout_tests.rs"]
+mod runtime_layout_tests;
+
 /// Test transport of existing declaration records and the checked archive's independently issued receipt.
 #[derive(Serialize, Deserialize)]
 struct CheckedFixtureReceipt {
@@ -304,6 +307,7 @@ fn prepare_frames(
         source_span(file, 1, 1),
     );
     plan.statics = tables.statics;
+    plan.zip_carriers = tables.zip_carriers;
     plan.exports = tables.exports;
     plan.generic_models = tables.generic_models;
     plan.generic_enums = tables.generic_enums;

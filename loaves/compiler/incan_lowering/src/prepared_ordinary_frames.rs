@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     Callee, EnumDeclaration, ExternalFunction, GenericEnumDeclaration, GenericLoan, GenericModelDeclaration,
-    ModelDeclaration, NativeAttribute, Parameter, Plan, PlanExport, PlanType, SourceSpan, StaticCell,
+    ModelDeclaration, NativeAttribute, Parameter, Plan, PlanExport, PlanType, SourceSpan, StaticCell, ZipCarrier,
     fold_carrier_positions, fold_native_type, source_span,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
@@ -29,6 +29,7 @@ use crate::program_context::ProgramContext;
 use crate::program_entries::{
     PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames, ordinary_body,
 };
+use crate::runtime_layouts::runtime_zip_carriers;
 use crate::static_link_exports::{ScalarAccessor, declare_static_accessors};
 use crate::static_storage::{LiteralStatic, declare_computed_cell, static_source_position};
 use crate::{LoweringError, SourceInputs};
@@ -73,6 +74,8 @@ pub struct OrdinaryDeclarationTables {
     pub externals: Vec<ExternalFunction>,
     /// Storage cells whose initializer signatures and placement are already selected.
     pub statics: Vec<StaticCell>,
+    /// Concrete carrier pairs selected from the governed zip result and closed nominal declarations.
+    pub zip_carriers: Vec<ZipCarrier>,
     /// Canonical native aliases owned by the selected library's checked declarations.
     pub exports: Vec<PlanExport>,
     /// Native model layouts defined by retained library templates.
@@ -257,6 +260,13 @@ impl PreparedOrdinaryFrames {
             LibraryDeclarations::default()
         };
         library.exports.extend(static_exports);
+        let zip_carriers = runtime_zip_carriers(
+            &prepared.program.constructors,
+            &prepared.context,
+            &prepared.program.body_indices,
+            &prepared.program.runtime,
+            &prepared.intrinsics,
+        )?;
         inventories.enums.extend(prepared.intrinsics.iter().cloned());
         if kind == "library" {
             publish_local_layouts(&mut [], &mut inventories.enums[source_enum_count..]);
@@ -274,7 +284,7 @@ impl PreparedOrdinaryFrames {
                 generic_enums: library.enums,
                 tests: Vec::new(),
                 programs: Vec::new(),
-                zip_carriers: Vec::new(),
+                zip_carriers,
             },
             source_enums,
         )?;
@@ -304,6 +314,7 @@ impl PreparedOrdinaryFrames {
             enums: tables.enums,
             externals: tables.externals,
             statics: tables.statics,
+            zip_carriers: tables.zip_carriers,
             exports: tables.exports,
             generic_models: tables.generic_models,
             generic_enums: tables.generic_enums,
