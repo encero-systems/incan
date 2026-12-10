@@ -10,7 +10,7 @@ use incan_mir_plan_native::{
     SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
-    Body, LinkedStaticAccessors, StaticDeclaration, StaticInitializer, loaf_crate_name,
+    Body, DecoratedBinding, LinkedStaticAccessors, StaticDeclaration, StaticInitializer, loaf_crate_name,
 };
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, canonical_module_identity};
 
@@ -203,15 +203,27 @@ pub fn has_native_static_cell(declaration: &StaticDeclaration) -> bool {
 }
 
 /// Identify a checked static binding without a source offset or a position in the joined storage table.
-pub(crate) fn static_binding_suffix(declaration: &StaticDeclaration) -> String {
+pub(crate) fn static_binding_suffix(declaration: &StaticDeclaration, decorated: &[DecoratedBinding]) -> String {
     let owner = hex::encode(static_owner(declaration));
     let binding = hex::encode(&declaration.canonical.declaration_name);
-    format!("_{owner}_{binding}")
+    let mut name = format!("_{owner}_{binding}");
+    if matches!(
+        declaration.canonical.kind,
+        SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property
+    ) && let Some(original) = decorated.iter().find_map(|bound| {
+        (bound.original_body.canonical.as_ref() == Some(&declaration.canonical)).then_some(&bound.original_body)
+    }) {
+        name.push_str(&crate::classes::callable_binding_component(
+            original,
+            &declaration.canonical,
+        ));
+    }
+    name
 }
 
 /// Name the planned function computing a checked static's first value, independently of cell placement.
-pub fn static_initializer_name(declaration: &StaticDeclaration) -> String {
-    format!("__incan_static_init{}", static_binding_suffix(declaration))
+pub fn static_initializer_name(declaration: &StaticDeclaration, decorated: &[DecoratedBinding]) -> String {
+    format!("__incan_static_init{}", static_binding_suffix(declaration, decorated))
 }
 
 /// The runtime's module initialization claim and completion, which every module initializer calls.

@@ -70,6 +70,16 @@ pub fn function_name(module: &BodyIrModule, body: &Body) -> String {
     }
 }
 
+/// Lend a callable's symbol component even when its visible entry keeps an unqualified source name.
+pub(crate) fn callable_binding_component(body: &Body, identity: &CanonicalSymbolId) -> String {
+    match identity.kind {
+        SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property => {
+            method_frame_name(String::new(), body, identity)
+        }
+        _ => signature(body, identity),
+    }
+}
+
 /// Name a declared function, partial, method or property by the unit's view of its module, its kind, its declaring
 /// owner with that owner's type arguments, the adopter it runs for, its source name, its parameter types and its own
 /// type arguments. Parameter types are spelled for a single definition too, so adding or removing an overload renames

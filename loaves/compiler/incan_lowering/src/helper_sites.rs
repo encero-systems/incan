@@ -64,6 +64,10 @@ impl Builder {
     /// Identify a static helper's checked target independently of the unit's joined cell index.
     pub(crate) fn static_helper_suffix(&self, slot: usize) -> String {
         let storage = &self.program.statics[slot];
-        format!("{}{}", static_binding_suffix(storage), self.helper_site_suffix())
+        format!(
+            "{}{}",
+            static_binding_suffix(storage, &self.program.decorated_bindings),
+            self.helper_site_suffix()
+        )
     }
 }

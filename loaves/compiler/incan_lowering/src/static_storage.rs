@@ -242,7 +242,7 @@ pub(crate) fn declare_computed_cell(
     .map(|ty| StaticCell {
         slot: plan_index(slot),
         ty,
-        initializer: static_initializer_name(declaration),
+        initializer: static_initializer_name(declaration, &program.decorated_bindings),
         span: span.clone(),
         module_completion: plan_index(slot) == key,
     })
@@ -276,7 +276,7 @@ fn lower_literal_static(
         "",
     )?;
     let span = plan_span(file, 1, 1);
-    let name = static_initializer_name(declaration);
+    let name = static_initializer_name(declaration, &program.decorated_bindings);
     let cell = StaticCell {
         slot: plan_index(slot),
         ty: ty.clone(),
