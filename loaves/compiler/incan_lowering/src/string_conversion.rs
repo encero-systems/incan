@@ -15,22 +15,21 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::options::{propagate_result, result_layout, retain_carrier};
 use crate::plan_indices::plan_index;
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
-use crate::string_input::owned_string_frame;
+use crate::string_input::{owned_string_frame, string_ingress_signature};
 use crate::type_parameters::substitute;
 
-/// Plan selected raw chain roots from `start`, leaving a continuation's unchanged roots intact.
-pub fn lower_string_conversions(
-    constructors: &Arc<ConstructorIndex>,
+/// Visit selected raw chain declarations from `start`, leaving a continuation's unchanged roots intact.
+pub(crate) fn visit_string_conversions(
+    constructors: &ConstructorIndex,
     module: &BodyIrModule,
     file: &str,
     intrinsics: &mut Vec<EnumDeclaration>,
     start: usize,
     unions: &[IncanType],
-) -> Result<(Vec<Function>, Vec<ExternalFunction>), String> {
-    let mut functions = Vec::new();
-    let mut externals = Vec::new();
+    mut accept: impl FnMut(StringConversionRoot, &[EnumDeclaration]) -> Result<(), String>,
+) -> Result<(), String> {
     if conversion_trait(module)?.is_empty() {
-        return Ok((functions, externals));
+        return Ok(());
     }
     for index in start..module.nominal_declarations.len() {
         let declaration = &module.nominal_declarations[index];
@@ -63,11 +62,9 @@ pub fn lower_string_conversions(
             span,
             unions,
         )?;
-        let (function, runtime) = conversion.lower(constructors, module, intrinsics)?;
-        functions.push(function);
-        externals.extend(runtime);
+        accept(conversion, intrinsics)?;
     }
-    Ok((functions, externals))
+    Ok(())
 }
 
 /// The newtype's single underlying field type.
@@ -79,6 +76,7 @@ fn underlying_field(declaration: &NominalDeclaration) -> Result<&IncanType, Stri
 }
 
 /// A stored conversion root selected by one checked newtype, with its input ABI and callee already resolved.
+#[derive(serde::Serialize)]
 pub(crate) struct StringConversionRoot {
     name: String,
     span: SourceSpan,
@@ -140,8 +138,18 @@ impl StringConversionRoot {
         })
     }
 
+    /// Lend the owned text input and its checked Result output independently of the executable.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        string_ingress_signature(&self.name, &self.parameter, &self.result)
+    }
+
+    /// Lend the selected leaf parser, when conversion requires an external call.
+    pub(crate) fn externals(&self) -> &[ExternalFunction] {
+        &self.runtime
+    }
+
     /// Convert once, propagate Err unchanged and wrap only the successful underlying value.
-    fn lower(
+    pub(crate) fn lower(
         self,
         constructors: &Arc<ConstructorIndex>,
         module: &BodyIrModule,

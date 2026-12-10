@@ -2,13 +2,35 @@
 
 use std::sync::Arc;
 
-use incan_mir_plan_native::{EnumDeclaration, Local, PlanType, SourceSpan};
+use incan_mir_plan_native::{EnumDeclaration, Local, Parameter, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::frame::Builder;
 use crate::native_type_identity::ConstructorIndex;
 use crate::program_context::{ProgramContext, synthetic_program_context};
+
+/// Lend the common ABI of generated owned-string ingress without allocating executable storage.
+pub(crate) fn string_ingress_signature<'a>(
+    name: &'a str,
+    parameter: &'a Parameter,
+    result: &'a PlanType,
+) -> crate::OrdinaryFrameSignature<'a> {
+    crate::OrdinaryFrameSignature {
+        name,
+        parameters: std::slice::from_ref(parameter),
+        yield_parameter: None,
+        return_type: result,
+        span: &parameter.span,
+        is_async: false,
+        attributes: &[],
+        signature_lifetimes: &[],
+        generic_loans: &[],
+        retained_result_source: -1,
+        injected_call: None,
+        future_callee: None,
+    }
+}
 
 /// Keep the sole input owned until a planned call or construction consumes it, with one local cleanup ledger.
 pub fn owned_string_frame(

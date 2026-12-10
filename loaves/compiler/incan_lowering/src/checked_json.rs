@@ -4,39 +4,38 @@ use std::sync::Arc;
 
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{
-    CalleeKind, EnumDeclaration, ExternalFunction, Function, Parameter, PlanType, SourceSpan, TerminatorKind,
+    CalleeKind, Carrier, EnumDeclaration, ExternalFunction, Function, Parameter, PlanType, SourceSpan, TerminatorKind,
     carrier_position, is_carrier_index, place as plan_place, source_span as plan_span,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{IncanPrimitiveType, IncanType, SemanticSourceTargetKind, generic};
 
-use crate::calls::instantiated_external_call;
+use crate::callable_calls::lower_callable_result;
 use crate::checked_json_contracts::{checked_deserialize_name, checked_owner_arguments, selected_deserialize_hook};
 use crate::classes::function_name;
 use crate::decls::library_item;
-use crate::frame::{Builder, drop_all_owned, forget_owned, read_place, temporary, terminate_call};
+use crate::frame::{drop_all_owned, forget_owned, read_place, temporary, terminate_call};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
-use crate::options::{result_layout, retain_body_carriers, retain_carrier};
+use crate::options::{retain_body_carriers, retain_carrier};
 use crate::plan_indices::{plan_index, table_position};
-use crate::string_input::owned_string_frame;
-use crate::type_parameters::{Instance, merge_instance_requests, request_instance};
+use crate::string_input::{owned_string_frame, string_ingress_signature};
+use crate::type_parameters::{Instance, request_instance};
 
-/// The selected source hook and the checked owner and result carriers one ingress function joins.
-struct CheckedIngress<'a> {
-    hook: &'a Body,
-    selected: &'a Body,
-    arguments: Vec<IncanType>,
+/// A checked deserialization root with the exact source hook and runtime conversion ABI already resolved.
+#[derive(serde::Serialize)]
+pub(crate) struct CheckedIngress {
     name: String,
-    owner: PlanType,
-    hook_result: PlanType,
-    result: PlanType,
+    parameter: Parameter,
+    hook: String,
+    runtime: ExternalFunction,
 }
 
-/// Close checked ingress roots from `start`, so a resumed plan visits only newly resolved declarations.
-pub fn lower_checked_deserialize(
-    constructors: &Arc<ConstructorIndex>,
+/// Visit checked ingress declarations from `start`, leaving the earlier continuation prefix intact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_checked_deserialize(
+    constructors: &ConstructorIndex,
     module: &BodyIrModule,
     instances: &[NominalInstance],
     file: &str,
@@ -44,10 +43,9 @@ pub fn lower_checked_deserialize(
     start: usize,
     recorded: &crate::RecordedLayouts,
     unions: &[IncanType],
-) -> Result<(Vec<Function>, Vec<ExternalFunction>, Vec<Instance>), String> {
-    let mut functions = Vec::new();
-    let mut externals = Vec::new();
-    let mut pending: Vec<Instance> = Vec::new();
+    pending: &mut Vec<Instance>,
+    mut accept: impl FnMut(CheckedIngress, &[EnumDeclaration]) -> Result<(), String>,
+) -> Result<(), String> {
     for owner_index in start..module.nominal_declarations.len() {
         let declaration = &module.nominal_declarations[owner_index];
         if declaration.canonical.kind != SemanticSourceTargetKind::Newtype || !library_item(declaration).is_empty() {
@@ -80,22 +78,21 @@ pub fn lower_checked_deserialize(
         )?;
         let result = native_source_type(constructors, nominals, enums, unions, &output, intrinsics, "")?;
         let span = plan_span(file, 1, 1);
-        let ingress = CheckedIngress {
-            hook: &hook,
-            selected: &selected,
-            arguments,
+        let ingress = CheckedIngress::declare(
             name,
+            function_name(module, &selected),
             owner,
             hook_result,
             result,
-        };
-        let (function, runtime, scheduled) =
-            checked_json_function(constructors.clone(), module, ingress, intrinsics, &span)?;
-        functions.push(function);
-        externals.extend(runtime);
-        merge_instance_requests(&mut pending, scheduled);
+            span,
+            intrinsics,
+        )?;
+        accept(ingress, intrinsics)?;
+        if !hook.type_parameters.is_empty() {
+            request_instance(pending, hook, arguments, Vec::new(), false);
+        }
     }
-    Ok((functions, externals, pending))
+    Ok(())
 }
 
 /// Read the already validated standard Result success without reconstructing a nominal identity by spelling.
@@ -109,90 +106,121 @@ fn checked_success(hook: &Body) -> Result<IncanType, String> {
     Err("unsupported Body IR checked Deserialize hook Result".into())
 }
 
-/// Invoke the previously validated source hook once, then return its actual displayed error through owned Result.
-fn checked_json_function(
-    constructors: Arc<ConstructorIndex>,
-    module: &BodyIrModule,
-    ingress: CheckedIngress<'_>,
-    intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
-) -> Result<(Function, Vec<ExternalFunction>, Vec<Instance>), String> {
-    let CheckedIngress {
-        hook,
-        selected,
-        arguments,
-        name,
-        owner,
-        hook_result,
-        result,
-    } = ingress;
-    let mut builder = owned_string_frame(constructors, module, &name, result.clone(), intrinsics, span);
-    let checked_layout = checked_result_layout(&builder, &hook_result)?;
-    let result_layout_value = checked_result_layout(&builder, &result)?;
-    if checked_layout.variants[0].fields != [owner.clone()]
-        || result_layout_value.variants[0].fields != [owner.clone()]
-        || result_layout_value.variants[1].fields != [PlanType::String]
-    {
-        return Err("unsupported Body IR checked Deserialize Result owner disagreement".into());
-    }
-    let error = checked_layout.variants[1].fields[0].clone();
-    if error != PlanType::ValidationError {
-        return Err("unsupported Body IR checked Deserialize error carrier".into());
-    }
-    let checked = temporary(&mut builder, hook_result.clone(), span);
-    terminate_call(
-        &mut builder,
-        CalleeKind::Planned(function_name(module, selected)),
-        vec![read_place(plan_place(1, span), true, span)],
-        checked.clone(),
-        span,
-    );
-    builder.owned.push(checked.local);
-    instantiated_external_call(
-        &mut builder,
-        "incan_native_runtime::checked_json_result",
-        vec![owner, error],
-        vec![hook_result],
-        result.clone(),
-        vec![read_place(checked, true, span)],
-        plan_place(0, span),
-        span,
-    )?;
-    forget_owned(&mut builder, 0);
-    drop_all_owned(&mut builder, span);
-    builder.finish(TerminatorKind::Return, span);
-    let function = Function::new(
-        name,
-        vec![Parameter {
+impl CheckedIngress {
+    /// Validate the two result carriers before admitting a callable or an external dependency.
+    fn declare(
+        name: String,
+        hook: String,
+        owner: PlanType,
+        hook_result: PlanType,
+        result: PlanType,
+        span: SourceSpan,
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<Self, String> {
+        let checked_layout = checked_result_layout(intrinsics, &hook_result)?;
+        let output_layout = checked_result_layout(intrinsics, &result)?;
+        if checked_layout.variants[0].fields.as_slice() != std::slice::from_ref(&owner)
+            || output_layout.variants[0].fields.as_slice() != std::slice::from_ref(&owner)
+            || output_layout.variants[1].fields != [PlanType::String]
+        {
+            return Err("unsupported Body IR checked Deserialize Result owner disagreement".into());
+        }
+        if checked_layout.variants[1].fields != [PlanType::ValidationError] {
+            return Err("unsupported Body IR checked Deserialize error carrier".into());
+        }
+        let parameter = Parameter {
             name: "value".into(),
             ty: PlanType::String,
             span: span.clone(),
-        }],
-        result,
-        builder.locals,
-        builder.blocks,
-        span.clone(),
-    );
-    let mut pending: Vec<Instance> = Vec::new();
-    if !hook.type_parameters.is_empty() {
-        request_instance(&mut pending, hook, arguments, Vec::new(), false);
+        };
+        let runtime = ExternalFunction {
+            path: "incan_native_runtime::checked_json_result".to_owned(),
+            type_arguments: vec![owner, PlanType::ValidationError],
+            parameters: vec![hook_result],
+            return_type: result,
+            span,
+        };
+        Ok(Self {
+            name,
+            parameter,
+            hook,
+            runtime,
+        })
     }
-    Ok((function, builder.externals, pending))
+
+    /// Lend the owned text input and its checked Result output independently of the executable.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        string_ingress_signature(&self.name, &self.parameter, &self.runtime.return_type)
+    }
+
+    /// Lend the exact runtime conversion declared for the selected source hook.
+    pub(crate) fn external(&self) -> &ExternalFunction {
+        &self.runtime
+    }
+
+    /// Invoke the validated source hook once, then return its displayed error through the owned Result.
+    pub(crate) fn lower(
+        self,
+        constructors: &Arc<ConstructorIndex>,
+        module: &BodyIrModule,
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<(Function, ExternalFunction), String> {
+        let Self {
+            name,
+            parameter,
+            hook,
+            runtime,
+        } = self;
+        let span = &runtime.span;
+        let result = &runtime.return_type;
+        let mut builder = owned_string_frame(constructors.clone(), module, &name, result.clone(), intrinsics, span);
+        let checked = temporary(&mut builder, runtime.parameters[0].clone(), span);
+        terminate_call(
+            &mut builder,
+            CalleeKind::Planned(hook),
+            vec![read_place(plan_place(1, span), true, span)],
+            checked.clone(),
+            span,
+        );
+        builder.owned.push(checked.local);
+        lower_callable_result(
+            &mut builder,
+            CalleeKind::Instantiated(runtime.path.clone(), runtime.type_arguments.clone()),
+            vec![read_place(checked, true, span)],
+            plan_place(0, span),
+            result.clone(),
+            span,
+        )?;
+        forget_owned(&mut builder, 0);
+        drop_all_owned(&mut builder, span);
+        builder.finish(TerminatorKind::Return, span);
+        let function = Function::new(
+            name,
+            vec![parameter],
+            result.clone(),
+            builder.locals,
+            builder.blocks,
+            span.clone(),
+        );
+        Ok((function, runtime))
+    }
 }
 
-/// Check bounds and the full standard Result shape before reading checked ingress payloads.
-fn checked_result_layout(builder: &Builder, ty: &PlanType) -> Result<EnumDeclaration, String> {
+/// Borrow the exact retained Result layout before reading a checked ingress payload.
+fn checked_result_layout<'a>(intrinsics: &'a [EnumDeclaration], ty: &PlanType) -> Result<&'a EnumDeclaration, String> {
     let PlanType::Enum(owner, name) = ty else {
         return Err("unsupported Body IR checked Deserialize Result carrier".into());
     };
-    if !is_carrier_index(*owner) || carrier_position(*owner) >= plan_index(builder.intrinsics.len()) {
+    if !is_carrier_index(*owner) || carrier_position(*owner) >= plan_index(intrinsics.len()) {
         return Err("unsupported Body IR checked Deserialize Result index".into());
     }
-    if builder.intrinsics[table_position(carrier_position(*owner))].name != *name {
+    let declaration = &intrinsics[table_position(carrier_position(*owner))];
+    if declaration.name != *name {
         return Err("unsupported Body IR checked Deserialize Result name".into());
     }
-    // A Result carrier lays out Ok then Err; its variant spellings are presentation only.
-    let (_, declaration) = result_layout(builder, ty)?;
+    if declaration.carrier != Carrier::Result {
+        return Err("unsupported Body IR TryPropagate outside Result".into());
+    }
     if declaration.variants.len() != 2 {
         return Err("unsupported Body IR checked Deserialize Result variants".into());
     }

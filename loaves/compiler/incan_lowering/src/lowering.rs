@@ -19,7 +19,6 @@ use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanType};
 
 use crate::async_::validate_futures;
 use crate::body_index::{BodyIndex, body_index, extend_body_index};
-use crate::checked_json::lower_checked_deserialize;
 use crate::comparison_methods::{attach_enum_comparisons, comparison_functions};
 use crate::continuation_context::{
     RuntimeModule, continuation_inputs, extend_continuation_context, refresh_entry_context,
@@ -55,12 +54,15 @@ use crate::runtime_layouts::runtime_zip_carriers;
 use crate::runtime_requirements::{RuntimeRequirement, RuntimeRetention};
 use crate::static_link_exports::publish_static_accessors;
 use crate::static_storage::lower_computed_statics;
-use crate::string_conversion::lower_string_conversions;
 use crate::string_conversion_contracts::validate_conversion_placement;
 use crate::trace_channel::{emit, planning_stage, trace_lowering_footprint, traced};
 use crate::trait_links::{has_open_trait_arguments, validate_project_implementation};
 use crate::type_parameters::{Instance, merge_instance_requests};
 use crate::unions::{collect_unions, extend_unions, publish_unions, trace_union_selection, union_index};
+
+#[path = "generated_roots.rs"]
+mod generated_roots;
+use generated_roots::{GeneratedRoot, generated_roots};
 
 #[path = "prepared_ordinary_frames.rs"]
 mod prepared_ordinary_frames;
@@ -316,7 +318,7 @@ fn lowered_plan(
         intrinsics,
         inventories,
         mut program,
-    } = prepared_lowering(modules, inputs, trace)?;
+    } = prepared_lowering(modules, inputs, trace, None)?;
     program.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
     let products = instance_transport(
         &context,
@@ -498,6 +500,7 @@ fn prepared_lowering(
     modules: &[BodyIrModule],
     inputs: &UnitInputs<'_>,
     trace: bool,
+    pending: Option<&mut Vec<GeneratedRoot>>,
 ) -> Result<PreparedLowering, String> {
     let _stage = planning_stage("prepare_joined_layouts");
     let source_files = source_file_index(modules, inputs.files)?;
@@ -552,6 +555,7 @@ fn prepared_lowering(
         trace,
         &mut inventories,
         inputs.recorded_layouts,
+        pending,
     )?;
     program.recorded = Arc::clone(inputs.recorded_layouts);
     program.member_owners = Arc::clone(inputs.member_owners);
@@ -709,7 +713,7 @@ impl RetrySnapshot {
 /// 2. Admit model and enum layouts with the selected unit kind and profile policy.
 /// 3. Merge their runtime and instance requests through the ordinary admission rules.
 #[allow(clippy::too_many_arguments)]
-pub fn initial_plan_roots(
+pub(crate) fn initial_plan_roots(
     constructors: Arc<ConstructorIndex>,
     body_indices: BodyIndex,
     context: &BodyIrModule,
@@ -722,9 +726,9 @@ pub fn initial_plan_roots(
     trace: bool,
     inventories: &mut Inventories,
     recorded: &crate::RecordedLayouts,
+    pending: Option<&mut Vec<GeneratedRoot>>,
 ) -> Result<ProgramContext, String> {
-    trace_lowering(trace, "checked deserialize");
-    let (checked_functions, checked_runtime, checked_instances) = lower_checked_deserialize(
+    let roots = generated_roots(
         &constructors,
         context,
         nominal_instances,
@@ -733,10 +737,9 @@ pub fn initial_plan_roots(
         0,
         recorded,
         unions,
+        trace,
+        pending,
     )?;
-    trace_lowering(trace, "string conversions");
-    let (string_functions, conversion_runtime) =
-        lower_string_conversions(&constructors, context, file, intrinsics, 0, unions)?;
     let (prepared_models, prepared_enums, program) = initial_plan_layouts(
         constructors,
         body_indices,
@@ -751,15 +754,10 @@ pub fn initial_plan_roots(
     )?;
     inventories.models.extend(prepared_models);
     inventories.enums.extend(prepared_enums);
-    inventories
-        .functions
-        .extend(checked_functions.into_iter().map(FunctionSlot::from));
-    inventories
-        .functions
-        .extend(string_functions.into_iter().map(FunctionSlot::from));
-    inventories.externals.extend(checked_runtime);
-    merge_externals(&mut inventories.externals, conversion_runtime)?;
-    merge_instance_requests(&mut inventories.instances, checked_instances);
+    inventories.functions.extend(roots.functions);
+    inventories.externals.extend(roots.checked_runtime);
+    merge_externals(&mut inventories.externals, roots.conversion_runtime)?;
+    merge_instance_requests(&mut inventories.instances, roots.instances);
     let bridges = comparison_bridge_instances(context, &inventories.models, &inventories.enums);
     merge_instance_requests(&mut inventories.instances, bridges);
     Ok(program)
@@ -785,7 +783,7 @@ fn resume_plan_roots(
     inventories: &mut Inventories,
 ) -> Result<(), String> {
     let unions = collect_unions(context);
-    let (checked_functions, checked_runtime, checked_instances) = lower_checked_deserialize(
+    let roots = generated_roots(
         &constructors,
         context,
         nominal_instances,
@@ -794,14 +792,8 @@ fn resume_plan_roots(
         previous_nominal_count,
         &program.recorded,
         &unions,
-    )?;
-    let (string_functions, conversion_runtime) = lower_string_conversions(
-        &constructors,
-        context,
-        file,
-        intrinsics,
-        previous_nominal_count,
-        &unions,
+        false,
+        None,
     )?;
     let facts = LayoutFacts::from_module(context, &constructors, &unions)?;
     let new_models = lower_model_declarations(
@@ -815,15 +807,10 @@ fn resume_plan_roots(
         &facts,
     )?;
     extend_program_context(program, context, constructors, new_unions)?;
-    inventories
-        .functions
-        .extend(checked_functions.into_iter().map(FunctionSlot::from));
-    inventories
-        .functions
-        .extend(string_functions.into_iter().map(FunctionSlot::from));
-    inventories.externals.extend(checked_runtime);
-    merge_externals(&mut inventories.externals, conversion_runtime)?;
-    merge_instance_requests(&mut inventories.instances, checked_instances);
+    inventories.functions.extend(roots.functions);
+    inventories.externals.extend(roots.checked_runtime);
+    merge_externals(&mut inventories.externals, roots.conversion_runtime)?;
+    merge_instance_requests(&mut inventories.instances, roots.instances);
     let bridges = comparison_bridge_instances(context, &new_models, &[]);
     merge_instance_requests(&mut inventories.instances, bridges);
     inventories.models.extend(new_models);

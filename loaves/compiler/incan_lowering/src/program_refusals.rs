@@ -116,6 +116,7 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         false,
         &mut inventories,
         &crate::RecordedLayouts::default(),
+        None,
     )?;
     program.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
     program.nominal_signatures = Arc::new(nominal_signatures);

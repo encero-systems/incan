@@ -12,7 +12,7 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
-use super::{PreparedLowering, prepared_lowering};
+use super::{GeneratedRoot, PreparedLowering, prepared_lowering};
 use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
 use crate::computed_statics::{ModuleInitializer, module_initialization_externals, module_static_key, static_owner};
 use crate::decls::publish_local_layouts;
@@ -86,14 +86,14 @@ pub struct PreparedOrdinaryFrames {
 /// One ordinary declaration in its source scope, still waiting for its executable reader.
 struct PendingFrame {
     name: Arc<str>,
-    body: FrameAddress,
     source: usize,
     declaration: Option<OrdinaryRecipe>,
 }
 
 /// One selected checked body or an independent wrapper generated entirely from its declaration.
 enum OrdinaryRecipe {
-    Checked(Result<FrameDeclaration, FrameRefusal>),
+    Checked(FrameAddress, Result<FrameDeclaration, FrameRefusal>),
+    Generated(GeneratedRoot),
     BoxedFuture(BoxedFutureDeclaration),
     AsyncRunner(AsyncRunner),
     ModuleInitializer(ModuleInitializer),
@@ -152,7 +152,8 @@ impl OrdinaryRecipe {
                 constructor.as_ref().map_err(Clone::clone)?,
                 overflow_checks,
             )),
-            Self::Checked(_) => return Ok(None),
+            Self::Checked(_, _) => return Ok(None),
+            Self::Generated(root) => return root.input(overflow_checks).map(Some),
         };
         digest.map(Some).map_err(|why| why.to_string())
     }
@@ -184,6 +185,7 @@ impl PreparedOrdinaryFrames {
             return Err(format!("unsupported unit kind {kind}").into());
         }
         let selected = inputs.unit(entry, kind);
+        let mut roots = Vec::new();
         let PreparedLowering {
             entry,
             context,
@@ -193,7 +195,7 @@ impl PreparedOrdinaryFrames {
             owners,
             mut inventories,
             ..
-        } = prepared_lowering(modules, &selected, false)?;
+        } = prepared_lowering(modules, &selected, false, Some(&mut roots))?;
         let source_enums = plan_index(inventories.enums.len());
         inventories.enums.extend(intrinsics.iter().cloned());
         if kind == "library" {
@@ -210,7 +212,7 @@ impl PreparedOrdinaryFrames {
             checked_witnesses: inputs.scalar_bodies.into_iter().collect(),
             pending: Vec::new(),
         };
-        let mut statics = prepared.declare(&owners, entry, kind, &inputs.tests, &mut inventories.externals)?;
+        let mut statics = prepared.declare(&owners, entry, kind, &inputs.tests, &mut inventories.externals, roots)?;
         for cell in &mut statics {
             cell.ty = fold_native_type(&cell.ty, source_enums)?;
         }
@@ -239,10 +241,19 @@ impl PreparedOrdinaryFrames {
         kind: &str,
         tests: &[String],
         externals: &mut Vec<ExternalFunction>,
+        roots: Vec<GeneratedRoot>,
     ) -> Result<Vec<StaticCell>, String> {
         let emitted = no_emitted_frames();
         let mut pending = Vec::new();
         let mut names = BTreeSet::new();
+        for root in roots {
+            PendingFrame {
+                name: Arc::from(root.signature().name),
+                source: entry_source,
+                declaration: Some(OrdinaryRecipe::Generated(root)),
+            }
+            .admit(&mut names, &mut pending)?;
+        }
         let positions = self.program.body_indices.modules()?;
         for (source, owner) in owners.iter().enumerate() {
             let Some(bodies) = positions.get(owner) else {
@@ -297,15 +308,13 @@ impl PreparedOrdinaryFrames {
                 let entry = declaration.as_mut().ok().and_then(FrameDeclaration::take_integer_entry);
                 PendingFrame {
                     name,
-                    body,
                     source,
-                    declaration: Some(OrdinaryRecipe::Checked(declaration)),
+                    declaration: Some(OrdinaryRecipe::Checked(body, declaration)),
                 }
                 .admit(&mut names, &mut pending)?;
                 if let Some(export) = export {
                     PendingFrame {
                         name: Arc::from(export.signature().name),
-                        body,
                         source,
                         declaration: Some(OrdinaryRecipe::BoxedFuture(export)),
                     }
@@ -314,7 +323,6 @@ impl PreparedOrdinaryFrames {
                 if let Some(entry) = entry {
                     PendingFrame {
                         name: Arc::from(entry.signature().name),
-                        body,
                         source,
                         declaration: Some(OrdinaryRecipe::IntegerEntry(entry)),
                     }
@@ -325,14 +333,12 @@ impl PreparedOrdinaryFrames {
                     merge_externals(externals, vec![runner.external().clone()])?;
                     PendingFrame {
                         name: Arc::from(runner.signature().name),
-                        body,
                         source,
                         declaration: Some(OrdinaryRecipe::AsyncRunner(runner)),
                     }
                     .admit(&mut names, &mut pending)?;
                     PendingFrame {
                         name: Arc::from(constructor.signature().name),
-                        body,
                         source,
                         declaration: Some(OrdinaryRecipe::BoxedFuture(constructor)),
                     }
@@ -346,7 +352,6 @@ impl PreparedOrdinaryFrames {
                     };
                     PendingFrame {
                         name,
-                        body,
                         source,
                         declaration: Some(OrdinaryRecipe::GeneratorConstructor(constructor)),
                     }
@@ -412,7 +417,6 @@ impl PreparedOrdinaryFrames {
                 merge_externals(externals, module_initialization_externals(&cell.span))?;
                 PendingFrame {
                     name: Arc::from(initializer.signature().name),
-                    body: address,
                     source,
                     declaration: Some(OrdinaryRecipe::ModuleInitializer(initializer)),
                 }
@@ -420,9 +424,8 @@ impl PreparedOrdinaryFrames {
             }
             PendingFrame {
                 name: Arc::from(cell.initializer.as_str()),
-                body: address,
                 source,
-                declaration: Some(OrdinaryRecipe::Checked(Ok(declaration))),
+                declaration: Some(OrdinaryRecipe::Checked(address, Ok(declaration))),
             }
             .admit(names, pending)?;
             cells.push(cell);
@@ -452,17 +455,17 @@ impl PreparedOrdinaryFrames {
     /// Lend a selected ABI before opening its body or consuming the declaration.
     pub fn signature(&self, position: usize) -> Result<OrdinaryFrameSignature<'_>, LoweringError> {
         let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
-        let body = frame.body.body(&self.context)?;
         match frame.declaration.as_ref().ok_or("ordinary frame was already claimed")? {
-            OrdinaryRecipe::Checked(declaration) => declaration
-                .as_ref()
-                .map_err(|why| why.in_frame(&body.name, &self.files[frame.source]))?
-                .ordinary_signature()
-                .map(|mut signature| {
-                    signature.name = &frame.name;
-                    signature
-                })
-                .map_err(LoweringError::from),
+            OrdinaryRecipe::Checked(address, declaration) => {
+                let body = address.body(&self.context)?;
+                let declaration = declaration
+                    .as_ref()
+                    .map_err(|why| why.in_frame(&body.name, &self.files[frame.source]))?;
+                let mut signature = declaration.ordinary_signature()?;
+                signature.name = &frame.name;
+                Ok(signature)
+            }
+            OrdinaryRecipe::Generated(root) => Ok(root.signature()),
             OrdinaryRecipe::GeneratorConstructor(constructor) => {
                 Ok(constructor.as_ref().map_err(Clone::clone)?.signature())
             }
@@ -481,7 +484,7 @@ impl PreparedOrdinaryFrames {
         let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
         Ok(
             match frame.declaration.as_ref().ok_or("ordinary frame was already claimed")? {
-                OrdinaryRecipe::Checked(Ok(declaration)) => declaration.local_types(),
+                OrdinaryRecipe::Checked(_, Ok(declaration)) => declaration.local_types(),
                 _ => None,
             },
         )
@@ -500,12 +503,11 @@ impl PreparedOrdinaryFrames {
         if let Some(digest) = recipe.generated_input(self.program.overflow_checks)? {
             return Ok(Some(digest));
         }
-        let frame = self.frame(selected.body, selected.source)?;
-        let Some(identity) = self
-            .program
-            .recorded
-            .executable_identity(frame.body, selected.body.role())?
-        else {
+        let OrdinaryRecipe::Checked(address, _) = recipe else {
+            return Err("missing generated ordinary frame input".into());
+        };
+        let frame = self.frame(*address, selected.source)?;
+        let Some(identity) = self.program.recorded.executable_identity(frame.body, address.role())? else {
             return Ok(None);
         };
         let digest = semantic_digest(&(
@@ -526,7 +528,6 @@ impl PreparedOrdinaryFrames {
     pub fn lower(&mut self, position: usize, demand: NamespaceBodyDemand) -> Result<LoweredFrame, LoweringError> {
         let PendingFrame {
             name,
-            body,
             source,
             declaration,
         } = self
@@ -536,8 +537,13 @@ impl PreparedOrdinaryFrames {
         let declaration = declaration
             .take()
             .ok_or_else(|| format!("ordinary frame {name} was already claimed"))?;
-        let declaration = match declaration {
-            OrdinaryRecipe::Checked(declaration) => declaration,
+        let (body, declaration) = match declaration {
+            OrdinaryRecipe::Checked(address, declaration) => (address, declaration),
+            OrdinaryRecipe::Generated(root) => {
+                return root
+                    .lower(&self.program.constructors, &self.context, &self.intrinsics)
+                    .map_err(Into::into);
+            }
             OrdinaryRecipe::GeneratorConstructor(constructor) => {
                 return Ok((constructor?.lower(), Vec::new(), Vec::new(), Vec::new()));
             }
@@ -555,7 +561,7 @@ impl PreparedOrdinaryFrames {
             }
         };
         let name = Arc::clone(name);
-        let (body, source) = (*body, *source);
+        let source = *source;
         let frame = self.frame(body, source)?;
         let authored = frame.body.name.as_str();
         let file = frame.file;
