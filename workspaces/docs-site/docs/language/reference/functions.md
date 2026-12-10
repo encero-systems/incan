@@ -514,6 +514,8 @@ Ordinary methods of one type may share a name when their positional argument cou
 
 Named functions are first-class values of a [function type](#function-types); a value of a rest-aware function keeps its rest parameters ([Rest-aware function values](#rest-aware-function-values)).
 
+Reading an unambiguous synchronous instance method from an existing receiver binding creates a callable whose parameters exclude `self`. The bound value borrows the receiver. Reading a `mut self` method requires a writable receiver, and the callable keeps its exclusive loan through its last use. Accessing storage that overlaps that loan, or returning a callable that borrows storage local to the function, is error `INCAN-T0126`.
+
 ## Type Errors
 
 Each of these is error `INCAN-T0001`:

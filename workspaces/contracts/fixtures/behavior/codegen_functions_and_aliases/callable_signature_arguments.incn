@@ -101,6 +101,10 @@ def omitted[F with Callable[(value: int = ...) -> int]](mut callback: F) -> int:
     return callback()
 
 
+def forwarded[F with Callable[(value: int = ...) -> int]](mut callback: F) -> int:
+    return omitted(callback)
+
+
 def narrower[F with Callable[(str) -> str]](mut callback: F) -> str:
     return callback("hello")
 
@@ -126,5 +130,5 @@ def main() -> None:
     println(held_scale(3))
     println(use_scale(Scaler()))
     println(omitted(first))
-    println(omitted(second))
+    println(forwarded(second))
     println(narrower(format_one))

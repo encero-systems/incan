@@ -23,7 +23,7 @@ use internal_models_native::compiler_records::RUNTIME_INSTANCE_IDENTITY;
 use sha2::{Digest, Sha256};
 
 use crate::compiler_record_adapters::{checked_type, checked_type_matches_native, native_checked_type};
-use crate::generic_callable_defaults::{encode_supplier, restore_supplier};
+use crate::generic_callable_defaults::{current_default_requests, encode_supplier, restore_supplier};
 use crate::nominal_frames::closed_type;
 use crate::nominal_records::retain_named_scalar;
 use crate::plan_product_inputs::{
@@ -322,8 +322,17 @@ pub fn restore_requests(
             arguments.push(native_checked_type(ty).ok()?);
         }
         let body = &context.bodies[position];
-        if defaults.iter().any(|source| source.slot >= body.params.len()) {
-            return None;
+        if !defaults.is_empty() {
+            let fresh_indices;
+            let indices = if let Some(program) = program {
+                &program.body_indices
+            } else {
+                fresh_indices = crate::body_index::body_index(context);
+                &fresh_indices
+            };
+            if !current_default_requests(context, indices, body, &defaults) {
+                return None;
+            }
         }
         request_instance_with_defaults(&mut restored, body, arguments, slots, original, defaults);
     }

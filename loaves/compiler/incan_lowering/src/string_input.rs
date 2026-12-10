@@ -82,6 +82,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         in_place_items: Vec::new(),
         partial_callables: Vec::new(),
         item_defaults: std::collections::BTreeMap::new(),
+        forwarded_callable_defaults: Vec::new(),
         optional_adapters: Vec::new(),
         scalar_closures: Vec::new(),
         unproven_closures: Vec::new(),

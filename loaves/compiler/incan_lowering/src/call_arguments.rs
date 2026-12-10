@@ -325,6 +325,17 @@ pub fn call_argument_operand(
         return mutable_argument(builder, value, ty, span);
     }
     match ty {
+        PlanType::FunctionPointer(_)
+            if let SourceOperand::Place(read) = value
+                && read.fact == OwnershipFact::MutBorrow =>
+        {
+            // A mutable binder can hold a Copy function pointer by value. Only a reference argument
+            // may let its callee replace the caller's slot.
+            let place = scalar_place(builder, &read.place, span)?;
+            if crate::closures::callable_copy_type(&place_type(&builder.locals, &place)) {
+                return function_argument(builder, ty, read_place(place, false, span), span);
+            }
+        }
         PlanType::ClosureRef(signature) => {
             return callable_argument(builder, value, signature, span, CallableArgumentMode::Shared);
         }

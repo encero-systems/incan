@@ -5,13 +5,15 @@ use std::collections::BTreeSet;
 use incan_lang::lang::callables;
 use incan_mir_plan_native::{CallableDefaultSourceRecord, PlanType};
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParamDefault, CallableTarget, Callee, LocalId,
-    NamedCallableTarget, Operand, OwnershipFact, Rvalue, Statement, StatementKind,
+    ArgumentBinding, ArgumentElement, Body, BodyIrModule, BoundArgument, CallableParamDefault, CallableTarget, Callee,
+    LocalId, NamedCallableTarget, Operand, OperandAccess, OwnershipFact, Rvalue, Statement, StatementKind,
+    StorageAccess,
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
+use crate::body_index::BodyIndex;
 use crate::compiler_record_adapters::{checked_type, native_checked_type};
 use crate::frame::Builder;
 use crate::function_items::ItemDefaultSource;
@@ -27,12 +29,20 @@ use crate::program_context::ProgramContext;
 pub(crate) struct GenericCallableDefault {
     pub(crate) slot: usize,
     supplier: String,
-    source: ItemDefaultSource,
+    pub(crate) source: ItemDefaultSource,
     omitted: Vec<usize>,
     witness: String,
 }
 
-/// Locate the exact declaration of an item before testing demand, retaining no authority for ordinary calls.
+impl GenericCallableDefault {
+    /// An ordinary request keeps source proof for replay, but it does not specialize the executable frame.
+    pub(crate) fn demanded(&self) -> bool {
+        !self.omitted.is_empty()
+    }
+}
+
+/// Retain the declaration of a named item even when a callee currently has no omissions. A body-only edit can
+/// add a demand later. Replay must reject the earlier ordinary call when that happens.
 pub(crate) fn named_default_suppliers(
     module: &BodyIrModule,
     builder: &Builder,
@@ -51,20 +61,19 @@ pub(crate) fn named_default_suppliers(
         if !matches!(parameter.ty, IncanType::TypeVar(_)) {
             continue;
         }
-        let Some(PlanType::FunctionItem(item, signature)) = argument_storage(builder, argument) else {
+        let Some((source, input_count)) = argument_supplier(builder, argument) else {
             continue;
         };
-        let Some(source) = builder.item_defaults.get(&item) else {
-            continue;
-        };
-        let Some(input_count) = signature.len().checked_sub(1) else {
-            continue;
-        };
-        let mut omitted = BTreeSet::new();
-        if !scan_calls(&template.block.stmts, parameter.local, input_count, &mut omitted) || omitted.is_empty() {
-            continue;
-        }
-        let omitted: Vec<_> = omitted.into_iter().collect();
+        let omitted = omission_demand(
+            module,
+            &builder.program.body_indices,
+            template,
+            parameter.local,
+            input_count,
+        )
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
         let (supplier, witness) = supplier_witness(module, source, &omitted)?;
         defaults.push(GenericCallableDefault {
             slot: bound.slot,
@@ -78,9 +87,70 @@ pub(crate) fn named_default_suppliers(
     Ok(defaults)
 }
 
-/// Find omissions made directly through this parameter. A write or mutable escape makes its initial item identity
-/// insufficient to specialize later calls.
-fn scan_calls(statements: &[Statement], local: LocalId, input_count: usize, omitted: &mut BTreeSet<usize>) -> bool {
+/// Read a named item or a frame parameter that still holds the exact statically selected item.
+fn argument_supplier<'a>(builder: &'a Builder, argument: &ArgumentElement) -> Option<(&'a ItemDefaultSource, usize)> {
+    let (source, signature) = match argument_storage(builder, argument)? {
+        PlanType::FunctionItem(item, signature) => (builder.item_defaults.get(&item)?, signature),
+        PlanType::FunctionPointer(signature) => {
+            let Some(Operand::Place(read)) = argument.as_one() else {
+                return None;
+            };
+            let local = read.place.local_id()?;
+            let (_, source) = builder
+                .forwarded_callable_defaults
+                .iter()
+                .find(|(slot, _)| *slot == local)?;
+            (source, signature)
+        }
+        _ => return None,
+    };
+    Some((source, signature.len().checked_sub(1)?))
+}
+
+/// One frame's directly omitted slots and the generic parameters it forwards the same immutable value to.
+#[derive(Default)]
+struct CallableUses<'a> {
+    omitted: BTreeSet<usize>,
+    forwarded: Vec<(&'a Body, LocalId)>,
+}
+
+/// Visit each reached generic parameter once, so a recursive forwarding cycle contributes its direct demand once.
+fn omission_demand(
+    module: &BodyIrModule,
+    indices: &BodyIndex,
+    template: &Body,
+    local: LocalId,
+    input_count: usize,
+) -> Option<BTreeSet<usize>> {
+    let mut pending = vec![(template, local)];
+    let mut visited = BTreeSet::new();
+    let mut omitted = BTreeSet::new();
+    while let Some((body, local)) = pending.pop() {
+        if !visited.insert((body.canonical.as_ref()?, local)) {
+            continue;
+        }
+        let mut uses = CallableUses::default();
+        if !scan_calls(&body.block.stmts, local, input_count, (module, indices), &mut uses) {
+            if std::ptr::eq(body, template) {
+                return None;
+            }
+            continue;
+        }
+        omitted.extend(uses.omitted);
+        pending.extend(uses.forwarded);
+    }
+    Some(omitted)
+}
+
+/// Find omissions and exact forwarding through an immutable value. A write or mutable escape invalidates
+/// the initial item identity.
+fn scan_calls<'a>(
+    statements: &[Statement],
+    local: LocalId,
+    input_count: usize,
+    templates: (&'a BodyIrModule, &BodyIndex),
+    uses: &mut CallableUses<'a>,
+) -> bool {
     statements.iter().all(|statement| match &statement.kind {
         StatementKind::Call {
             destination,
@@ -93,44 +163,94 @@ fn scan_calls(statements: &[Statement], local: LocalId, input_count: usize, omit
             }
             if let Some((binding, offset)) = selected_call(callee, args, local) {
                 if let Some(slots) = omitted_slots(binding, input_count) {
-                    omitted.extend(slots);
+                    uses.omitted.extend(slots);
                     return !args[offset..].iter().any(|arg| mutable_argument(arg, local));
                 }
             }
-            !args.iter().any(|arg| mutable_argument(arg, local))
-        }
-        StatementKind::Assign { place, rvalue } => {
-            place.local_id() != Some(local)
-                && match rvalue {
-                    Rvalue::Use(operand) => !mutable_read(operand, local),
-                    Rvalue::Closure { captured_operands, .. } => {
-                        !captured_operands.iter().any(|capture| mutable_read(capture, local))
-                    }
-                    Rvalue::Match { arms, .. } => arms.iter().all(|arm| {
-                        scan_calls(&arm.guard_stmts, local, input_count, omitted)
-                            && scan_calls(&arm.body_stmts, local, input_count, omitted)
-                    }),
-                    Rvalue::Aggregate(_, arguments) => !arguments.iter().any(|arg| mutable_argument(arg, local)),
-                    _ => true,
+            let forwarding = resolve_forwarding_target(templates, callee);
+            for (position, argument) in args.iter().enumerate() {
+                if let Some(forwarded) = forwarded_parameter(forwarding, position, argument, local) {
+                    uses.forwarded.push(forwarded);
+                } else if mutable_argument(argument, local) {
+                    return false;
                 }
+            }
+            true
+        }
+        StatementKind::Assign {
+            rvalue: Rvalue::Match { arms, .. },
+            ..
+        } => {
+            preserves_item(&statement.kind, local)
+                && arms.iter().all(|arm| {
+                    scan_calls(&arm.guard_stmts, local, input_count, templates, uses)
+                        && scan_calls(&arm.body_stmts, local, input_count, templates, uses)
+                })
         }
         StatementKind::If {
             then_block, else_block, ..
         } => {
-            scan_calls(&then_block.stmts, local, input_count, omitted)
+            preserves_item(&statement.kind, local)
+                && scan_calls(&then_block.stmts, local, input_count, templates, uses)
                 && else_block
                     .as_ref()
-                    .is_none_or(|block| scan_calls(&block.stmts, local, input_count, omitted))
+                    .is_none_or(|block| scan_calls(&block.stmts, local, input_count, templates, uses))
         }
         StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
-            scan_calls(&body.stmts, local, input_count, omitted)
-        }
-        StatementKind::TryPropagate { destination, .. } | StatementKind::IterNext { destination, .. } => {
-            destination.local_id() != Some(local)
+            scan_calls(&body.stmts, local, input_count, templates, uses)
         }
         StatementKind::Await { .. } | StatementKind::Race { .. } | StatementKind::Yield { .. } => false,
-        _ => true,
+        _ => preserves_item(&statement.kind, local),
     })
+}
+
+/// Use the checked storage-access inventory for every operand outside authenticated forwarding and invocation.
+fn preserves_item(statement: &StatementKind, local: LocalId) -> bool {
+    let mut preserves = true;
+    statement.visit_storage_accesses(|access| {
+        preserves &= match access {
+            StorageAccess::Destination(place) => place.local_id() != Some(local),
+            StorageAccess::Operand(Operand::Place(read), OperandAccess::Write) => read.place.local_id() != Some(local),
+            StorageAccess::Unsupported => false,
+            _ => true,
+        };
+    });
+    preserves
+}
+
+/// Authenticate a generic free call before following the checked binding of any of its arguments.
+fn resolve_forwarding_target<'a, 'b>(
+    (module, indices): (&'a BodyIrModule, &BodyIndex),
+    callee: &'b Callee,
+) -> Option<(&'a Body, &'b [BoundArgument])> {
+    let Callee::Function(CallableTarget::Named(target)) = callee else {
+        return None;
+    };
+    if target.receiver_type.is_some() || target.type_args.is_empty() {
+        return None;
+    }
+    let index = indices.unique(target.canonical.as_ref()?)?;
+    Some((&module.bodies[index], target.binding.slot_arguments()?))
+}
+
+/// A checked argument filling a generic value slot carries the same function pointer by value.
+/// A genuine reference parameter can change the caller's place and cannot carry this authority.
+fn forwarded_parameter<'a>(
+    target: Option<(&'a Body, &[BoundArgument])>,
+    position: usize,
+    argument: &ArgumentElement,
+    local: LocalId,
+) -> Option<(&'a Body, LocalId)> {
+    let (body, bindings) = target?;
+    let Operand::Place(read) = argument.as_one()? else {
+        return None;
+    };
+    let parameter = body.params.get(bindings.get(position)?.slot)?;
+    (read.place.projection.is_empty()
+        && read.place.local_id() == Some(local)
+        && matches!(parameter.ty, IncanType::TypeVar(_))
+        && parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred)
+        .then_some((body, parameter.local))
 }
 
 /// Recognize a checked standard Callable invocation of this exact place, including a retained local target.
@@ -157,7 +277,7 @@ fn selected_call<'a>(
 fn mutable_argument(argument: &ArgumentElement, local: LocalId) -> bool {
     match argument {
         ArgumentElement::One(operand) | ArgumentElement::Named { operand, .. } => mutable_read(operand, local),
-        ArgumentElement::Spread(_) => false,
+        ArgumentElement::Spread(spread) => mutable_read(&spread.source, local),
     }
 }
 
@@ -292,7 +412,7 @@ pub(crate) fn restore_supplier(
         .map(usize::try_from)
         .collect::<Result<_, _>>()
         .ok()?;
-    if omitted.is_empty() || omitted.windows(2).any(|pair| pair[0] >= pair[1]) {
+    if omitted.windows(2).any(|pair| pair[0] >= pair[1]) {
         return None;
     }
     let (supplier, witness) = supplier_witness(module, &source, &omitted).ok()?;
@@ -307,9 +427,10 @@ pub(crate) fn restore_supplier(
 
 /// Uniquely name a specialized frame without making offset changes rename its native symbol.
 pub(crate) fn name_default_instance(body: &mut Body, sources: &[GenericCallableDefault]) -> Result<(), String> {
-    if !sources.is_empty() {
+    if sources.iter().any(GenericCallableDefault::demanded) {
         let names = sources
             .iter()
+            .filter(|source| source.demanded())
             .map(|source| {
                 (
                     source.slot,
@@ -330,9 +451,31 @@ pub(crate) fn name_default_instance(body: &mut Body, sources: &[GenericCallableD
     Ok(())
 }
 
+/// Authenticate that every recorded call would still name the same instance after checking its current call path.
+pub(crate) fn current_default_requests(
+    module: &BodyIrModule,
+    indices: &BodyIndex,
+    template: &Body,
+    sources: &[GenericCallableDefault],
+) -> bool {
+    sources.iter().all(|selected| {
+        let Some(parameter) = template.params.get(selected.slot) else {
+            return false;
+        };
+        let Ok((_, input_count)) = default_target(module, &selected.source) else {
+            return false;
+        };
+        omission_demand(module, indices, template, parameter.local, input_count)
+            .into_iter()
+            .flatten()
+            .eq(selected.omitted.iter().copied())
+    })
+}
+
 /// Bind omitted calls in the closed frame to the original declaration, using the checked argument evaluation.
 pub(crate) fn specialize_default_calls(
     module: &BodyIrModule,
+    indices: &BodyIndex,
     body: &mut Body,
     sources: &[GenericCallableDefault],
 ) -> Result<(), String> {
@@ -343,10 +486,9 @@ pub(crate) fn specialize_default_calls(
             .ok_or("invalid generic callable default parameter")?
             .local;
         let (target, input_count) = default_target(module, &selected.source)?;
-        let mut observed = BTreeSet::new();
-        if !scan_calls(&body.block.stmts, local, input_count, &mut observed)
-            || observed.iter().copied().ne(selected.omitted.iter().copied())
-        {
+        let observed = omission_demand(module, indices, body, local, input_count)
+            .ok_or("closed frame has no checked callable default demand")?;
+        if observed.iter().copied().ne(selected.omitted.iter().copied()) {
             return Err("closed frame differs from the checked callable default request".into());
         }
         replace_omitted_calls(&mut body.block.stmts, local, &target, input_count);

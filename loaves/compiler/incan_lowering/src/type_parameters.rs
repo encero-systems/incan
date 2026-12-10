@@ -59,7 +59,10 @@ pub struct InstanceQueue {
 
 impl InstanceQueue {
     /// Preserve the first request with the same canonical arguments, local declarations, adoption, storage and role.
-    pub fn add(&mut self, request: Instance) {
+    pub fn add(&mut self, mut request: Instance) {
+        // A producer records the sources needed to validate cached requests before this queue takes ownership.
+        // Undemanded sources do not change the generic's executable ABI or scheduling identity.
+        request.callable_defaults.retain(GenericCallableDefault::demanded);
         let key = (
             request.body.canonical.clone(),
             request.arguments.clone(),

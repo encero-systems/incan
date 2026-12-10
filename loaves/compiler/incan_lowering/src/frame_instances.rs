@@ -88,7 +88,7 @@ pub fn lower_instances(
     while let Some(request) = queue.pending.pop_front() {
         let mut body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
         name_default_instance(&mut body, &request.callable_defaults)?;
-        specialize_default_calls(context, &mut body, &request.callable_defaults)?;
+        specialize_default_calls(context, &program.body_indices, &mut body, &request.callable_defaults)?;
         let storage_arguments =
             callable_storage_arguments(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let (lifetimes, linked_loans) = instance_signature(templates, template_constructors, &request)?;
@@ -286,6 +286,7 @@ fn lower_instance_frame(
         intrinsics,
         frame.storage_arguments,
         frame.role,
+        &frame.request.callable_defaults,
     )
     .map_err(|refusal| {
         if frame.source.is_empty()
@@ -440,6 +441,7 @@ fn retain_generic_decorator_frames(
             intrinsics,
             arguments,
             DecoratorFrame::Original,
+            &[],
         )?;
         let signature = frame_signature(&function);
         let original_name = function.name.clone();
@@ -458,6 +460,7 @@ fn retain_generic_decorator_frames(
             intrinsics,
             arguments,
             DecoratorFrame::Initializer,
+            &[],
         )?;
         // Decorators generic over the whole callable return the original's exact closed signature.
         if init_function.return_type != PlanType::FunctionPointer(signature.clone()) {

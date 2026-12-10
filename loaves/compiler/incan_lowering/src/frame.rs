@@ -62,6 +62,11 @@ pub struct Builder {
     pub partial_callables: Vec<(i64, Vec<bool>)>,
     /// Exact declaration that owns defaults for each named item minted in this frame.
     pub(crate) item_defaults: std::collections::BTreeMap<String, crate::function_items::ItemDefaultSource>,
+    /// Named callable arguments whose checked forwarding can require the supplier's defaults.
+    pub(crate) forwarded_callable_defaults: Vec<(
+        incan_semantics_core::body_ir::LocalId,
+        crate::function_items::ItemDefaultSource,
+    )>,
     /// Omission adapters demanded by callable conversions in this frame.
     pub(crate) optional_adapters: Vec<crate::callable_optionals::OptionalAdapter>,
     pub scalar_closures: Vec<i64>,

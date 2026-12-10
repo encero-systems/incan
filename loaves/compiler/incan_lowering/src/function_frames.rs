@@ -72,6 +72,7 @@ pub fn lower_function(
     intrinsics: &mut Vec<EnumDeclaration>,
     type_arguments: &[IncanType],
     role: DecoratorFrame,
+    callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
     // 1. Validate the source role and declared ABI before creating executable storage.
     let constructors: &ConstructorIndex = &program.constructors;
@@ -133,6 +134,10 @@ pub fn lower_function(
         type_arguments,
         start,
     )?;
+    builder.forwarded_callable_defaults = callable_defaults
+        .iter()
+        .map(|authority| (body.params[authority.slot].local, authority.source.clone()))
+        .collect();
     if let Some(access) = direct_view_access(body) {
         if body.is_generator() {
             return Err("unsupported Body IR returned view in a generator frame".into());
@@ -379,6 +384,7 @@ fn body_builder(
         in_place_items: Vec::new(),
         partial_callables: Vec::new(),
         item_defaults: std::collections::BTreeMap::new(),
+        forwarded_callable_defaults: Vec::new(),
         optional_adapters: Vec::new(),
         scalar_closures: Vec::new(),
         unproven_closures: Vec::new(),

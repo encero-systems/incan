@@ -468,10 +468,10 @@ pub(super) fn published_body(modules: &[bir::BodyIrModule], module_index: usize,
 /// `copy_nominals`) on their established passing rules. Under the base rule every other type except an explicit
 /// reference carrier, callable storage and an open type parameter may borrow. Under the never-consumed rule only a
 /// checked type that lowering gives a shared executable form (`IncanType::has_shared_executable_form`) may, because
-/// lowering materializes its owned uses; every other type keeps its by-value input, including a generator the callee
-/// advances. Function-item adapters may borrow inside their forwarding body, but callable-valued parameters keep the
-/// by-value closure carrier that lowering supports. Defaults need a retained invocation owner before they can publish a
-/// borrowed parameter contract.
+/// lowering materializes its owned uses. A stored shared callable can also lend when the checked call graph proves
+/// that it never transfers out of its caller's storage. A callable used directly as a nonescaping callback already has
+/// a borrowed calling convention and needs no additional loan. Defaults need a retained invocation owner before they
+/// can publish a borrowed parameter contract.
 fn parameter_is_candidate(
     body: &bir::Body,
     parameter: &bir::CallableParam,
@@ -482,7 +482,7 @@ fn parameter_is_candidate(
     let ty = declaring_parameter_type(body, parameter);
     let shareable = match rule {
         InputRule::Base => !matches!(
-            ty,
+            ty.callable_view_signature(),
             IncanType::Ref(_)
                 | IncanType::RefMut(_)
                 | IncanType::Function { .. }
@@ -490,7 +490,10 @@ fn parameter_is_candidate(
                 | IncanType::SelfType
         ),
         InputRule::NeverConsumed => {
-            ty.has_shared_executable_form() || (equality_operand && matches!(ty, IncanType::Generic { .. }))
+            ty.has_shared_executable_form()
+                || (matches!(ty, IncanType::Generic { base, .. } if base == incan_semantics_core::OWNED_CALLABLE_STORAGE)
+                    && !only_called_parameter(body, parameter))
+                || (equality_operand && matches!(ty, IncanType::Generic { .. }))
         }
     };
     parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
@@ -683,7 +686,7 @@ fn only_called_parameter(body: &bir::Body, parameter: &bir::CallableParam) -> bo
         && body.trait_default_instantiation.is_none()
         && !body.is_async
         && !body.is_generator()
-        && matches!(parameter.ty, IncanType::Function { .. })
+        && matches!(parameter.ty.callable_view_signature(), IncanType::Function { .. })
         && body
             .callable_representation
             .as_ref()
