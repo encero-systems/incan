@@ -76,6 +76,7 @@ mod rust_graph_bodies;
 mod rust_graph_records;
 mod rust_imports;
 mod rust_record_export;
+mod rust_source_scope;
 mod rustc_process;
 mod shared_callables;
 mod signature_lifetimes;
@@ -200,6 +201,7 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--read-codegraph-origins") => codegraph::read_origins(&args[1..]),
         Some("--rust-codegraph") => rust_codegraph::export(&args[1..]),
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
+        Some("--rust-scoped") => rust_codegraph::compile_scoped(&args[1..]),
         Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),
         Some("--rust-library-records") => rust_facts_output(&args[1..], RustFactsOutput::LibraryRecords),
         Some("--rust-imports") => rust_imports::export(&args[1..]),

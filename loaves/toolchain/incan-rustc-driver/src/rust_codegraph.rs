@@ -17,6 +17,8 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::rust_source_scope::SourceScope;
+
 /// Analyze a Rust invocation and publish only a complete checked graph. Failed analysis never creates a cache entry.
 pub fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     run(arguments, false)
@@ -27,30 +29,63 @@ pub fn compile(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     run(arguments, true)
 }
 
+/// Run dependency discovery or binary code generation under an explicit source root.
+pub fn compile_scoped(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [project, root, rustc_arguments @ ..] = arguments else {
+        return Err("usage: --rust-scoped PROJECT SOURCE_ROOT RUSTC_ARGS...".into());
+    };
+    let scope = SourceScope::new(Path::new(project), Path::new(root))?;
+    let mut callbacks = Observer {
+        scope: Some(scope),
+        ..Observer::default()
+    };
+    compile_rustc(rustc_arguments, &mut callbacks)
+}
+
 /// One observer serves inspection and compilation; the latter publishes a graph only after code generation succeeds.
 fn run(arguments: &[String], codegen: bool) -> Result<(), Box<dyn std::error::Error>> {
     let [output, root, rustc_arguments @ ..] = arguments else {
         return Err("usage: --rust-codegraph OUTPUT ROOT RUSTC_ARGS...".into());
     };
+    let (scope, rustc_arguments) = source_scope(root, rustc_arguments)?;
     let (environment, rustc_arguments) = session_environment(rustc_arguments)?;
-    let mut args = vec!["incan-rustc-driver".to_owned()];
-    args.extend_from_slice(rustc_arguments);
     let mut callbacks = Observer {
         root: root.clone(),
-        output: PathBuf::from(output),
+        output: Some(PathBuf::from(output)),
         observation: None,
         codegen,
         environment,
+        scope,
     };
-    let capture = crate::native_timing::Capture::begin();
-    let analyzed = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks));
-    drop(capture);
-    analyzed.map_err(|_| "Rust analysis failed; no graph was published")?;
+    compile_rustc(rustc_arguments, &mut callbacks)?;
     let observation = callbacks.observation.ok_or("Rust analysis produced no graph")??;
     if codegen {
         canonicalize_rlib(rustc_arguments)?;
     }
     observation.publish()
+}
+
+/// Run the pinned compiler once with the selected source loader and optional checked graph observer.
+fn compile_rustc(arguments: &[String], callbacks: &mut Observer) -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = vec!["incan-rustc-driver".to_owned()];
+    args.extend_from_slice(arguments);
+    let capture = crate::native_timing::Capture::begin();
+    let outcome = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, callbacks));
+    drop(capture);
+    outcome.map_err(|_| "Rust compilation failed".into())
+}
+
+/// Separate Oven's source boundary from the exact arguments passed to rustc.
+fn source_scope<'a>(
+    project: &str,
+    arguments: &'a [String],
+) -> Result<(Option<SourceScope>, &'a [String]), Box<dyn std::error::Error>> {
+    match arguments {
+        [flag, root, remaining @ ..] if flag == "--incan-rust-source-root" => {
+            Ok((Some(SourceScope::new(Path::new(project), Path::new(root))?), remaining))
+        }
+        _ => Ok((None, arguments)),
+    }
 }
 
 /// Consume the names from the dependency scan. The disposable child carries the exact request environment, so
@@ -393,18 +428,23 @@ impl StagedObservation {
 }
 
 /// Stage the analysis products before the caller decides whether compilation continues through code generation.
+#[derive(Default)]
 struct Observer {
     root: String,
-    output: PathBuf,
+    output: Option<PathBuf>,
     observation: Option<Result<StagedObservation, String>>,
     /// Compilation continues only for an ordinary unit build; inspection remains analysis-only.
     codegen: bool,
     environment: Vec<(String, String)>,
+    scope: Option<SourceScope>,
 }
 
 impl rustc_driver::Callbacks for Observer {
     /// Give hand-written Rust invocations the same opt-in phase diagnostics as Incan's native boundary.
     fn config(&mut self, config: &mut interface::Config) {
+        if let Some(scope) = self.scope.take() {
+            config.file_loader = Some(Box::new(scope));
+        }
         for (name, value) in self.environment.drain(..) {
             config.opts.logical_env.entry(name).or_insert(value);
         }
@@ -417,7 +457,10 @@ impl rustc_driver::Callbacks for Observer {
 
     /// Extract only after name resolution and type checking succeeded; method targets come from typeck results.
     fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
-        self.observation = Some(self.observe(tcx));
+        let Some(output) = self.output.as_deref() else {
+            return rustc_driver::Compilation::Continue;
+        };
+        self.observation = Some(self.observe(tcx, output));
         if self.codegen && self.observation.as_ref().is_some_and(Result::is_ok) {
             rustc_driver::Compilation::Continue
         } else {
@@ -428,7 +471,7 @@ impl rustc_driver::Callbacks for Observer {
 
 impl Observer {
     /// Stage the declaration set and checked graph of this exact rustc session before code generation begins.
-    fn observe(&self, tcx: TyCtxt<'_>) -> Result<StagedObservation, String> {
+    fn observe(&self, tcx: TyCtxt<'_>, output: &Path) -> Result<StagedObservation, String> {
         let mut graph = vec![CodegraphRecord::Header(CodegraphHeaderRecord {
             schema_version: CODEGRAPH_SCHEMA_VERSION,
             compiler_version: incan_lang::version::INCAN_VERSION.to_owned(),
@@ -457,22 +500,22 @@ impl Observer {
             let digest = library_declaration_semantic_digest(&record.definition, row)?;
             digests.insert(def, hex::encode(digest));
         }
-        let abi = self.stage_abi(&items)?;
+        let abi = Self::stage_abi(output, &items)?;
         drop(items);
         // Identities must print identically in a defining crate and a consumer, regardless of reexports or aliases.
         with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
             crate::rust_graph_records::declarations(tcx, digests, &mut graph);
             crate::rust_graph_bodies::references(tcx, &mut graph);
         })));
-        let mut staged = StagedOutput::new(self.output.clone())?;
+        let mut staged = StagedOutput::new(output.to_path_buf())?;
         incan_codegraph::artifact::write_owned_graph(graph, Path::new(&self.root), staged.file.as_file_mut())
-            .map_err(|error| format!("cannot stage Rust codegraph {}: {error}", self.output.display()))?;
+            .map_err(|error| format!("cannot stage Rust codegraph {}: {error}", output.display()))?;
         Ok(StagedObservation { graph: staged, abi })
     }
 
     /// Encode the ABI while its declaration records are alive, then leave only its staged file.
-    fn stage_abi(&self, items: &incan_frontend::rust_abi_cache::NativeFacts) -> Result<StagedOutput, String> {
-        let mut name = self.output.as_os_str().to_os_string();
+    fn stage_abi(output: &Path, items: &incan_frontend::rust_abi_cache::NativeFacts) -> Result<StagedOutput, String> {
+        let mut name = output.as_os_str().to_os_string();
         name.push(".rustabi");
         let mut staged = StagedOutput::new(PathBuf::from(name))?;
         staged
