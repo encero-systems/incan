@@ -268,6 +268,14 @@ impl<'a> FrameSelection<'a> {
 }
 
 impl<'a> PreparedFrame<'a> {
+    /// Lend the prepared native signature without opening this frame's executable role.
+    pub(crate) fn signature(&self) -> Result<crate::OrdinaryFrameSignature<'_>, String> {
+        self.declaration
+            .as_ref()
+            .map_err(ToString::to_string)?
+            .ordinary_signature()
+    }
+
     /// Lend the declared evaluator ABI so entry and export wrappers can be issued before body demand.
     pub(crate) fn async_evaluator(&self) -> Option<AsyncEvaluator<'_>> {
         self.declaration.as_ref().ok()?.async_evaluator()

@@ -1,10 +1,9 @@
 //! Per-instantiation decorator bindings and their cached frames.
 
 use incan_mir_plan_native::{
-    Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, Function, Local, Operand, PlanType, RvalueKind,
-    SourceSpan, StaticCell, TerminatorKind, assign as plan_assign, place as plan_place,
+    Callee, CalleeKind, Constant, ExternalFunction, Function, Local, Operand, PlanType, RvalueKind, SourceSpan,
+    StaticCell, TerminatorKind, assign as plan_assign, place as plan_place,
 };
-use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{BodyIrModule, DecoratedBinding, DecoratedInitialization};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 
@@ -109,27 +108,6 @@ pub fn builder_signature(builder: &crate::frame::Builder) -> Vec<incan_mir_plan_
     signature
 }
 
-/// Name the storage cell's initializer, which holds the original until publication replaces it.
-fn binding_seed_name(base: &str) -> String {
-    format!("{base}__incan_binding_seed")
-}
-
-/// Name the frame that runs the instance's decorators and stores their result in its cell.
-fn binding_publish_name(base: &str) -> String {
-    format!("{base}__incan_binding_publish")
-}
-
-/// The reified pointer signature of a planned frame: its parameter types, then its result.
-pub fn frame_signature(function: &Function) -> Vec<PlanType> {
-    let mut signature: Vec<PlanType> = function
-        .parameters
-        .iter()
-        .map(|parameter| parameter.ty.clone())
-        .collect();
-    signature.push(function.return_type.clone());
-    signature
-}
-
 /// Materialize an already authenticated planned item through the existing function-pointer coercion.
 pub fn reified_pointer(builder: &mut Builder, name: &str, signature: &[PlanType], span: &SourceSpan) -> Operand {
     let item = temporary(
@@ -151,105 +129,158 @@ pub fn reified_pointer(builder: &mut Builder, name: &str, signature: &[PlanType]
     read_place(pointer, false, span)
 }
 
-/// The names one closed decorated instance's cache frames use: its own base, original and initializer frames.
-pub struct CachedBinding<'a> {
-    pub base: String,
-    pub original: String,
-    pub initializer: String,
-    pub signature: Vec<PlanType>,
-    pub slot: i64,
-    pub unions: &'a [IncanType],
-    pub intrinsics: &'a [EnumDeclaration],
+/// One closed decorated instance's guarded storage and independently executable cache declarations.
+pub(crate) struct CachedBinding {
+    base: String,
+    original: String,
+    initializer: String,
+    signature: Vec<PlanType>,
+    module: String,
+    declaration: String,
+    slot: i64,
+    span: SourceSpan,
 }
 
-/// Plan a closed instance's storage cell and the frames that seed, publish and read it.
-///
-/// 1. Seed the cell with the original, so reaching the storage never runs user code.
-/// 2. Publish by running the initializer frame and storing the decorated callable it returns.
-/// 3. Read through the runtime claim, which publishes once per instance, then load the cell.
-pub fn cached_binding_frames(
-    program: &ProgramContext,
-    binding: &DecoratedBinding,
-    cached: &CachedBinding<'_>,
-    span: &SourceSpan,
-) -> Result<(StaticCell, Vec<Function>, Vec<ExternalFunction>), String> {
-    let module_identity = body_module_identity(&binding.original_body)?;
-    let Some(identity) = &binding.original_body.canonical else {
-        return Err("unsupported Body IR generic decorator without a declaration identity".into());
-    };
-    let declaration = identity.declaration_name.to_string();
-    let base = &cached.base;
-    let signature = &cached.signature;
-    let pointer = PlanType::FunctionPointer(signature.clone());
-    let frame = |name: String, result: PlanType| cache_frame(program, name, result, &module_identity, cached, span);
-    // 1. The seed is never observed: every read waits for publication first.
-    let mut seed = frame(binding_seed_name(base), pointer.clone());
-    let seeded = reified_pointer(&mut seed, &cached.original, signature, span);
-    seed.emit(plan_assign(plan_place(0, span), RvalueKind::Use(seeded), span));
-    seed.finish(TerminatorKind::Return, span);
-    // 2. Publication replaces the seed only after every decorator has returned.
-    let mut publish = frame(binding_publish_name(base), PlanType::Unit);
-    let decorated = temporary(&mut publish, pointer.clone(), span);
-    terminate_call(
-        &mut publish,
-        CalleeKind::Planned(cached.initializer.clone()),
-        Vec::new(),
-        decorated.clone(),
-        span,
-    );
-    let stored = temporary(&mut publish, PlanType::Unit, span);
-    terminate_call(
-        &mut publish,
-        CalleeKind::StaticStore(cached.slot),
-        vec![read_place(decorated, false, span)],
-        stored,
-        span,
-    );
-    publish.emit(plan_assign(
-        plan_place(0, span),
-        RvalueKind::Use(literal(Constant::Unit, span)),
-        span,
-    ));
-    publish.finish(TerminatorKind::Return, span);
-    // 3. The publisher's address identifies this unit's cell to the runtime claim.
-    let mut access = frame(binding_accessor_name(base), pointer.clone());
-    claim_binding(&mut access, &module_identity, cached, &declaration, span);
-    terminate_call(
-        &mut access,
-        CalleeKind::StaticLoad(cached.slot),
-        Vec::new(),
-        plan_place(0, span),
-        span,
-    );
-    access.finish(TerminatorKind::Return, span);
-    let externals = access.externals.clone();
-    let cell = StaticCell {
-        slot: cached.slot,
-        ty: pointer.clone(),
-        initializer: binding_seed_name(base),
-        span: span.clone(),
-        module_completion: false,
-    };
-    let frames = vec![
-        finished_frame(seed, pointer.clone(), span),
-        finished_frame(publish, PlanType::Unit, span),
-        finished_frame(access, pointer, span),
-    ];
-    Ok((cell, frames, externals))
+/// The three distinct executable roles selected by the cache's declaration.
+#[derive(Clone, Copy)]
+pub(crate) enum BindingFrame {
+    /// Seed the cell with the original without running user code.
+    Seed,
+    /// Execute the decorator initializer once and publish its result.
+    Publish,
+    /// Claim publication and return the resulting callable.
+    Access,
+}
+
+impl BindingFrame {
+    /// Preserve the source-derived names and order of all three native roles.
+    pub(crate) const ORDER: [Self; 3] = [Self::Seed, Self::Publish, Self::Access];
+
+    /// Name the selected helper by its closed callable and role.
+    fn name(self, base: &str) -> String {
+        match self {
+            Self::Seed => format!("{base}__incan_binding_seed"),
+            Self::Publish => format!("{base}__incan_binding_publish"),
+            Self::Access => binding_accessor_name(base),
+        }
+    }
+}
+
+impl CachedBinding {
+    /// Resolve storage and helper identities from the checked original and initializer signatures.
+    pub(crate) fn declare(
+        binding: &DecoratedBinding,
+        base: String,
+        original: crate::OrdinaryFrameSignature<'_>,
+        initializer: crate::OrdinaryFrameSignature<'_>,
+        slot: i64,
+        span: SourceSpan,
+    ) -> Result<Self, String> {
+        let signature = original
+            .yield_parameter
+            .into_iter()
+            .chain(original.parameters)
+            .map(|parameter| parameter.ty.clone())
+            .chain(std::iter::once(original.return_type.clone()))
+            .collect::<Vec<_>>();
+        if !matches!(initializer.return_type, PlanType::FunctionPointer(types) if types == &signature) {
+            return Err("unsupported Body IR generic decorator initializer outside its original's signature".into());
+        }
+        let module = body_module_identity(&binding.original_body)?;
+        let Some(identity) = &binding.original_body.canonical else {
+            return Err("unsupported Body IR generic decorator without a declaration identity".into());
+        };
+        Ok(Self {
+            base,
+            original: original.name.into(),
+            initializer: initializer.name.into(),
+            signature,
+            module,
+            declaration: identity.declaration_name.to_string(),
+            slot,
+            span,
+        })
+    }
+
+    /// Issue the native cell before opening either source executable or any generated cache frame.
+    pub(crate) fn cell(&self) -> StaticCell {
+        StaticCell {
+            slot: self.slot,
+            ty: PlanType::FunctionPointer(self.signature.clone()),
+            initializer: BindingFrame::Seed.name(&self.base),
+            span: self.span.clone(),
+            module_completion: false,
+        }
+    }
+
+    /// Emit only the selected synthetic frame from its closed checked declaration.
+    pub(crate) fn lower(&self, role: BindingFrame, program: &ProgramContext) -> (Function, Vec<ExternalFunction>) {
+        let result = match role {
+            BindingFrame::Publish => PlanType::Unit,
+            BindingFrame::Seed | BindingFrame::Access => PlanType::FunctionPointer(self.signature.clone()),
+        };
+        let span = &self.span;
+        let mut frame = cache_frame(program, role.name(&self.base), result.clone(), &self.module, span);
+        match role {
+            BindingFrame::Seed => {
+                let seeded = reified_pointer(&mut frame, &self.original, &self.signature, span);
+                frame.emit(plan_assign(plan_place(0, span), RvalueKind::Use(seeded), span));
+            }
+            BindingFrame::Publish => self.lower_publication(&mut frame),
+            BindingFrame::Access => {
+                claim_binding(&mut frame, self, span);
+                terminate_call(
+                    &mut frame,
+                    CalleeKind::StaticLoad(self.slot),
+                    Vec::new(),
+                    plan_place(0, span),
+                    span,
+                );
+            }
+        }
+        frame.finish(TerminatorKind::Return, span);
+        let externals = std::mem::take(&mut frame.externals);
+        (finished_frame(frame, result, span), externals)
+    }
+
+    /// Store the checked initializer's result after every decorator has returned.
+    fn lower_publication(&self, frame: &mut Builder) {
+        let span = &self.span;
+        let decorated = temporary(frame, PlanType::FunctionPointer(self.signature.clone()), span);
+        terminate_call(
+            frame,
+            CalleeKind::Planned(self.initializer.clone()),
+            Vec::new(),
+            decorated.clone(),
+            span,
+        );
+        let stored = temporary(frame, PlanType::Unit, span);
+        terminate_call(
+            frame,
+            CalleeKind::StaticStore(self.slot),
+            vec![read_place(decorated, false, span)],
+            stored,
+            span,
+        );
+        frame.emit(plan_assign(
+            plan_place(0, span),
+            RvalueKind::Use(literal(Constant::Unit, span)),
+            span,
+        ));
+    }
 }
 
 /// Ask the runtime to publish this instance once, keyed by its publisher's and original's addresses.
-fn claim_binding(
-    access: &mut Builder,
-    module_identity: &str,
-    cached: &CachedBinding<'_>,
-    declaration: &str,
-    span: &SourceSpan,
-) {
-    let module_text = owned_literal(access, module_identity, span);
+fn claim_binding(access: &mut Builder, cached: &CachedBinding, span: &SourceSpan) {
+    let module_text = owned_literal(access, &cached.module, span);
     let instance_text = owned_literal(access, &cached.base, span);
-    let name_text = owned_literal(access, declaration, span);
-    let publisher = reified_pointer(access, &binding_publish_name(&cached.base), &[PlanType::Unit], span);
+    let name_text = owned_literal(access, &cached.declaration, span);
+    let publisher = reified_pointer(
+        access,
+        &BindingFrame::Publish.name(&cached.base),
+        &[PlanType::Unit],
+        span,
+    );
     let publisher_address = function_address(access, publisher.clone(), span);
     let original = reified_pointer(access, &cached.original, &cached.signature, span);
     let original_address = function_address(access, original, span);
@@ -292,7 +323,6 @@ fn cache_frame(
     name: String,
     result: PlanType,
     module_identity: &str,
-    cached: &CachedBinding<'_>,
     span: &SourceSpan,
 ) -> Builder {
     let frame = SyntheticFrame {
@@ -303,8 +333,8 @@ fn cache_frame(
         parameter_count: 0,
         file: span.file.to_string(),
         module_identity: module_identity.to_string(),
-        unions: cached.unions.to_vec(),
-        intrinsics: cached.intrinsics.to_vec(),
+        unions: Vec::new(),
+        intrinsics: Vec::new(),
         name,
         owned: Vec::new(),
     };

@@ -13,9 +13,8 @@ use crate::async_::evaluator_name;
 use crate::checked_values::location;
 use crate::classes::body_module_identity;
 use crate::decls::{library_enum_item, library_item};
-use crate::decorator_caches::{CachedBinding, cached_binding_frames, frame_signature};
-use crate::decorator_caches::{DecoratorFrame, validate_binding_policy};
-use crate::function_frames::{FrameSelection, lower_function};
+use crate::decorator_caches::{BindingFrame, CachedBinding, DecoratorFrame, validate_binding_policy};
+use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
 use crate::instance_products::{
     InstanceProducts, InstanceSource, instance_key, retain_instance_product, reused_instance,
@@ -453,60 +452,53 @@ fn retain_generic_decorator_frames(
         }
         let arguments = instance.arguments;
         let original = instantiate(&binding.original_body, arguments, &[])?;
-        let (function, runtime, pending, synthesized) = lower_function(
-            module,
-            program,
-            &original,
-            unions,
-            instance.source,
-            instance.file,
-            intrinsics,
-            arguments,
-            DecoratorFrame::Original,
-        )?;
-        let signature = frame_signature(&function);
-        let original_name = function.name.clone();
+        let initializer = instantiate(template, arguments, &[]);
+        let prepare = |body, role| {
+            FrameSelection {
+                module,
+                program,
+                body,
+                unions,
+                file: instance.file,
+                type_arguments: arguments,
+                role,
+            }
+            .prepare(instance.source, intrinsics)
+        };
+        let original = prepare(&original, DecoratorFrame::Original);
+        let initializer = initializer
+            .as_ref()
+            .map(|body| prepare(body, DecoratorFrame::Initializer));
+        let cache = (|| {
+            CachedBinding::declare(
+                binding,
+                evaluator_name(module, body),
+                original.signature()?,
+                initializer.as_ref().map_err(|why| why.to_string())?.signature()?,
+                plan_index(program.statics.len() + cells.len()),
+                location(&body.span, instance.source, instance.file),
+            )
+        })();
+        // Keep the original frame and initializer's own failures ahead of a cache declaration refusal.
+        let demand = NamespaceBodyDemand::GenericInstance;
+        let (function, runtime, pending, synthesized) = original.open(demand)?.lower()?;
         retain_instance(&mut inventories.functions, names, function)?;
         append_synthesized(&mut inventories.functions, names, synthesized)?;
         merge_externals(&mut inventories.externals, runtime)?;
         merge_instance_requests(instances, pending);
-        let initializer = instantiate(template, arguments, &[])?;
-        let (init_function, init_runtime, init_pending, init_synthesized) = lower_function(
-            module,
-            program,
-            &initializer,
-            unions,
-            instance.source,
-            instance.file,
-            intrinsics,
-            arguments,
-            DecoratorFrame::Initializer,
-        )?;
-        // Decorators generic over the whole callable return the original's exact closed signature.
-        if init_function.return_type != PlanType::FunctionPointer(signature.clone()) {
-            return Err("unsupported Body IR generic decorator initializer outside its original's signature".into());
-        }
-        let initializer_name = init_function.name.clone();
+        let (init_function, init_runtime, init_pending, init_synthesized) =
+            initializer.map_err(Clone::clone)?.open(demand)?.lower()?;
+        let cache = cache?;
         retain_instance(&mut inventories.functions, names, init_function)?;
         append_synthesized(&mut inventories.functions, names, init_synthesized)?;
         merge_externals(&mut inventories.externals, init_runtime)?;
         merge_instance_requests(instances, init_pending);
-        let cached = CachedBinding {
-            base: evaluator_name(module, body),
-            original: original_name,
-            initializer: initializer_name,
-            signature,
-            slot: plan_index(program.statics.len() + cells.len()),
-            unions,
-            intrinsics,
-        };
-        let span = location(&body.span, instance.source, instance.file);
-        let (cell, frames, cache_runtime) = cached_binding_frames(program, binding, &cached, &span)?;
-        cells.push(cell);
-        for frame in frames {
+        cells.push(cache.cell());
+        for role in BindingFrame::ORDER {
+            let (frame, runtime) = cache.lower(role, program);
             retain_instance(&mut inventories.functions, names, frame)?;
+            merge_externals(&mut inventories.externals, runtime)?;
         }
-        merge_externals(&mut inventories.externals, cache_runtime)?;
     }
     Ok(())
 }
