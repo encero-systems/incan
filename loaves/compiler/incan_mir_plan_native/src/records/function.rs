@@ -65,6 +65,15 @@ pub fn product_nominals(
     runtime: &[ExternalFunction],
     frames: &[Function],
 ) -> Result<Vec<NominalReference>, String> {
+    borrowed_product_nominals(function, runtime, frames.iter())
+}
+
+/// Name one owner's nominal references in product order while its helper functions are borrowed.
+pub fn borrowed_product_nominals<'a>(
+    function: &Function,
+    runtime: &[ExternalFunction],
+    frames: impl ExactSizeIterator<Item = &'a Function>,
+) -> Result<Vec<NominalReference>, String> {
     let mut remap = capture_remap();
     stored_product(function, runtime, frames, &mut remap)?;
     Ok(remap.references)
@@ -72,19 +81,29 @@ pub fn product_nominals(
 
 /// Retain a complete function, its synthesized helper frames and its dependency requirements, naming every model and
 /// enum by declaration identity.
-///
-/// 1. Loss-check the function, its frames and every external signature field with product-local nominal ordinals.
-/// 2. Require one declaration identity for each ordinal, in first-seen order.
-/// 3. Restore the product at the captured positions and require exact equality before publication.
 pub fn encode_product(
     function: &Function,
     runtime: &[ExternalFunction],
     nominals: &[ProductNominal],
     frames: &[Function],
 ) -> Result<Vec<u8>, String> {
+    encode_borrowed_product(function, runtime, nominals, frames.iter())
+}
+
+/// Encode a function and its borrowed helpers under the same loss-checked product format.
+///
+/// 1. Loss-check the function, its frames and every external signature field with product-local nominal ordinals.
+/// 2. Require one declaration identity for each ordinal, in first-seen order.
+/// 3. Restore the product at the captured positions and require exact equality before publication.
+pub fn encode_borrowed_product<'a>(
+    function: &Function,
+    runtime: &[ExternalFunction],
+    nominals: &[ProductNominal],
+    frames: impl ExactSizeIterator<Item = &'a Function> + Clone,
+) -> Result<Vec<u8>, String> {
     // 1. Unsupported carriers still refuse capture rather than omit dependency facts.
     let mut remap = capture_remap();
-    let mut stored = stored_product(function, runtime, frames, &mut remap)?;
+    let mut stored = stored_product(function, runtime, frames.clone(), &mut remap)?;
     // 2. An ordinal without an identity would only be meaningful in the producing unit.
     if nominals.len() != remap.references.len() {
         return Err("plan product names a model or enum without a declaration identity".to_owned());
@@ -106,7 +125,7 @@ pub fn encode_product(
     if restored != runtime {
         return Err("native product round trip changed its dependency requirements".to_owned());
     }
-    if restored_frames != frames {
+    if !restored_frames.iter().eq(frames) {
         return Err("native product round trip changed its helper frames".to_owned());
     }
     Ok(text)
@@ -119,7 +138,7 @@ pub(crate) fn encode_interface_function(
     declaration_names: impl FnOnce(&[NominalReference]) -> Result<Vec<ProductNominal>, String>,
 ) -> Result<(Vec<u8>, Vec<NominalReference>), String> {
     let mut remap = capture_remap();
-    let mut stored = stored_product(function, &[], &[], &mut remap)?;
+    let mut stored = stored_product(function, &[], std::iter::empty(), &mut remap)?;
     stored.nominals = declaration_names(&remap.references)?;
     let encoded = write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)?;
     Ok((encoded, remap.references))
@@ -139,13 +158,25 @@ pub(super) fn restore_positioned_function(
     restore_function(&read_stored_function(wire, positions)?, remap)
 }
 
-/// Compare the whole plan's exact encoded function, helper frames and demand with an admitted capture.
+/// Compare an exact encoded function, helper frames and demand with an admitted capture.
 pub fn matches_product(
     encoded: &[u8],
     function: &Function,
     runtime: &[ExternalFunction],
     nominals: &[ProductNominal],
     frames: &[Function],
+    references: &[NominalReference],
+) -> Result<bool, String> {
+    matches_borrowed_product(encoded, function, runtime, nominals, frames.iter(), references)
+}
+
+/// Compare one owner's placed function and borrowed helpers with the exact admitted capture.
+pub fn matches_borrowed_product<'a>(
+    encoded: &[u8],
+    function: &Function,
+    runtime: &[ExternalFunction],
+    nominals: &[ProductNominal],
+    frames: impl ExactSizeIterator<Item = &'a Function>,
     references: &[NominalReference],
 ) -> Result<bool, String> {
     let mut remap = capture_remap();
@@ -642,10 +673,10 @@ fn decode_external_record(encoded: &[u8]) -> Result<StoredExternal, String> {
 }
 
 /// Encode the function, its requirements and then its frames, assigning nominal ordinals in that first-seen order.
-fn stored_product(
+fn stored_product<'a>(
     function: &Function,
     runtime: &[ExternalFunction],
-    frames: &[Function],
+    frames: impl ExactSizeIterator<Item = &'a Function>,
     remap: &mut NominalRemap,
 ) -> Result<StoredProduct, String> {
     let encoded = store_function(function, remap)?;

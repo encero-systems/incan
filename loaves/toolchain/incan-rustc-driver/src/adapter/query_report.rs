@@ -42,7 +42,12 @@ pub(super) fn write(tcx: TyCtxt<'_>, plan: &PlanReader) -> std::io::Result<()> {
     for item in tcx.hir_crate_items(()).free_items() {
         let def = item.owner_id.def_id;
         if let Some(function) = plan.function_at(tcx, def) {
-            for kind in [DepKind::fn_sig, DepKind::mir_built, DepKind::optimized_mir] {
+            for kind in [
+                DepKind::fn_sig,
+                DepKind::mir_built,
+                DepKind::mir_drops_elaborated_and_const_checked,
+                DepKind::optimized_mir,
+            ] {
                 rows.push(row(tcx, def.to_def_id(), kind, &function.name));
             }
         } else if tcx.def_kind(def) == DefKind::TyAlias && tcx.parent(def.to_def_id()).is_crate_root() {

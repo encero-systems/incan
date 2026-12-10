@@ -27,7 +27,9 @@ pub(super) struct QueryInputs {
 }
 
 impl QueryInputs {
-    /// Partition body records from signature-only inputs. An external input names the selected checked ABI,
+    /// Partition body records from signature-only inputs. An authored body tracks its checked record even when
+    /// it produces identical MIR. The eager route still binds concrete placement until the checked producer alone
+    /// can supply it. An external input names the selected checked ABI,
     /// including the const-argument equation at a call site when one exists.
     pub(super) fn issued(plan: &PlanReader) -> Result<Self, String> {
         let mut inputs = Self::default();
@@ -35,12 +37,15 @@ impl QueryInputs {
             return Ok(inputs);
         }
         for function in &plan.functions {
-            if plan.function_input(&function.name).is_none() {
-                return Err(format!("missing native body input for {}", function.name));
-            }
-            inputs
-                .fingerprints
-                .insert(body_name(&function.name), placed_body_digest(function)?);
+            let input = plan
+                .function_input(&function.name)
+                .ok_or_else(|| format!("missing native body input for {}", function.name))?;
+            let placed = placed_body_digest(function)?;
+            let body = match input.checked_body() {
+                Some(checked) => digest(&(checked, &placed))?,
+                None => placed,
+            };
+            inputs.fingerprints.insert(body_name(&function.name), body);
             inputs.fingerprints.insert(
                 signature_name(&function.name),
                 digest(&(&function.generic_loans, function.retained_result_source))?,

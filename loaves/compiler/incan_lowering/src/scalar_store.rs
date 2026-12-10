@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use incan_mir_plan_native::{
     EventPosition, EventReference, ExternalFunction, Function, FunctionSlot, LoweringEvent, LoweringRefusal,
     NominalKind, NominalReference, PlacedRecord, PlanFunctionRecord, PositionChange, ProductNominal,
-    RestoreApplicability, RestoredSlot, SourceSpan, UnitNominals, WirePositions, decode_lowering_event,
-    decode_plan_function_record, decode_product_parts, encode_evaluated_lowering_refusal, encode_lowering_event,
-    encode_lowering_refusal, encode_plan_function_record, encode_product, matches_product, open_lowering_event,
-    open_plan_function_record, place_mapped_product_record, place_product_record, plan_function_digest,
-    positioned_product_requirements, product_nominals, resolve_nominals, unresolved_nominal,
+    RestoreApplicability, RestoredSlot, SourceSpan, UnitNominals, WirePositions, borrowed_product_nominals,
+    decode_lowering_event, decode_plan_function_record, decode_product_parts, encode_borrowed_product,
+    encode_evaluated_lowering_refusal, encode_lowering_event, encode_lowering_refusal, encode_plan_function_record,
+    encode_product, matches_borrowed_product, open_lowering_event, open_plan_function_record,
+    place_mapped_product_record, place_product_record, plan_function_digest, positioned_product_requirements,
+    resolve_nominals, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -166,7 +167,7 @@ pub fn retain_scalar(
     requests: &[Vec<u8>],
 ) -> Result<(), String> {
     // 1. Records mode must preserve an unsupported native shape as an explicit producer refusal.
-    let encoded = encoded_record(inputs, function, runtime, nominals, positions, frames, requests)?;
+    let encoded = encoded_record(inputs, function, runtime, nominals, positions, frames.iter(), requests)?;
     // 2. The request-local transport is required input to Bakery publication, so failed writes refuse the producer.
     publish_record(directory, inputs, &encoded)
 }
@@ -376,16 +377,16 @@ pub fn reported(directory: Option<&str>, inputs: &[String]) -> Result<bool, Stri
 ///
 /// A keyed record's spans are owner-relative, and each span that locates a Body IR node names that node's ordinal, so
 /// the record holds no line a moved comment or docstring can change.
-fn encoded_record(
+fn encoded_record<'a>(
     inputs: &[String],
     function: &Function,
     runtime: &[ExternalFunction],
     nominals: &[ProductNominal],
     positions: &[(i64, i64)],
-    frames: &[Function],
+    frames: impl ExactSizeIterator<Item = &'a Function> + Clone,
     requests: &[Vec<u8>],
 ) -> Result<Vec<u8>, String> {
-    let mut payload = encode_product(function, runtime, nominals, frames)?;
+    let mut payload = encode_borrowed_product(function, runtime, nominals, frames.clone())?;
     if inputs.first().map(String::as_str) == Some(RECORD_FUNCTION) {
         payload = indexed_record(&payload, function, runtime, nominals, positions, frames)?;
     }
@@ -430,13 +431,13 @@ fn record_payload(
 /// Move a records product's spans into its owner's node coordinate space after proving the move loses nothing.
 ///
 /// A noncanonical spelling must still pass the original codec's independent relocation and index proofs.
-fn indexed_record(
+fn indexed_record<'a>(
     payload: &[u8],
     function: &Function,
     runtime: &[ExternalFunction],
     nominals: &[ProductNominal],
     positions: &[(i64, i64)],
-    frames: &[Function],
+    frames: impl ExactSizeIterator<Item = &'a Function>,
 ) -> Result<Vec<u8>, String> {
     let file = function.span.file.to_string();
     let line = function.span.line;
@@ -448,7 +449,7 @@ fn indexed_record(
     let relative = relocate_product(payload, "<owner>", 1)?;
     let original = relocate_product(&relative, &file, line)?;
     if original != payload {
-        let references = product_nominals(function, runtime, frames)?;
+        let references = borrowed_product_nominals(function, runtime, frames)?;
         let (restored_function, restored_runtime, restored_frames, _identities) =
             decode_product_parts(&original, &references)?;
         if encode_product(&restored_function, &restored_runtime, nominals, &restored_frames)? != payload {
@@ -481,14 +482,14 @@ pub struct FinalizedPlanProduct {
 ///    the declarations the product named for those positions.
 /// 3. Accept a reused product only when it is already identical; replace a fresh product atomically.
 #[allow(clippy::too_many_arguments)]
-pub fn finalized_plan_product(
+pub fn finalized_plan_product<'a>(
     directory: &str,
     key: &str,
     function: &Function,
     reused: bool,
     references: Vec<NominalReference>,
     positions: &[(i64, i64)],
-    frames: &[Function],
+    frames: impl ExactSizeIterator<Item = &'a Function> + Clone,
     reported: &[u8],
 ) -> Result<FinalizedPlanProduct, String> {
     // 1. The event key names the product by its complete producer inputs.
@@ -506,7 +507,9 @@ pub fn finalized_plan_product(
     let (current, demand, identities) = positioned_product_requirements(&record.function, &mapping, &references)?;
     // 2. Captured and restored products already passed schema and position admission. Compare the exact whole-plan
     // bytes, including floating-point bits and helper frames, before keeping that proof under its original key.
-    if reported == encoded && matches_product(&current, function, &demand, &identities, frames, &references)? {
+    if reported == encoded
+        && matches_borrowed_product(&current, function, &demand, &identities, frames.clone(), &references)?
+    {
         if record.digest != plan_function_digest(&record.function, &record.requests)? {
             return Err("plan-function product digest disagrees with its capture".into());
         }
@@ -515,7 +518,7 @@ pub fn finalized_plan_product(
             reference_order: None,
         });
     }
-    let whole = product_nominals(function, &demand, frames)?;
+    let whole = borrowed_product_nominals(function, &demand, frames.clone())?;
     let mut nominals = Vec::with_capacity(whole.len());
     let mut order = Vec::with_capacity(whole.len());
     for reference in &whole {

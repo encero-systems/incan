@@ -7,13 +7,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use incan_mir_plan_native::{
-    ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, CompactAdmissionPin, EventReference, Function,
-    LoweringEvent, NATIVE_DEFINITIONS, NominalKind, NominalReference, Plan, PlanType, REPOSITION_MODULE_PAGE,
-    carrier_position, compact_admission_pin, decode_lowering_event, decode_lowering_refusal,
-    decode_plan_function_record, encode_admitted_definitions, encode_entry_record, encode_lowering_event,
-    is_carrier_index, place_admitted_event, product_frame_names, verify_entry_record,
+    ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, CompactAdmissionPin, EnumDeclaration, EventReference,
+    ExternalFunction, Function, FunctionSlot, LoweringEvent, NATIVE_DEFINITIONS, NominalKind, NominalReference, Plan,
+    PlanType, REPOSITION_MODULE_PAGE, carrier_position, compact_admission_pin, decode_lowering_event,
+    decode_lowering_refusal, decode_plan_function_record, encode_admitted_definitions, encode_entry_record,
+    encode_lowering_event, is_carrier_index, open_lowering_event, open_plan_function_record, place_admitted_event,
+    plan_function_digest, product_frame_names, verify_entry_record,
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
+use internal_models_bindings::{complete_view, take_mapped_bytes};
 
 use crate::file_access;
 use crate::native_interface::{INTERFACE_IDENTITY, publish_interface_record};
@@ -76,7 +78,8 @@ pub fn publish_plan_records(
     let verify_complete = publication.scalar.len() + publication.settled.len() == plan.functions.len();
     let mut carried = HashSet::new();
     finalize_plan_products(
-        plan,
+        &plan.functions,
+        &plan.enums,
         products,
         report_path,
         &members,
@@ -84,7 +87,14 @@ pub fn publish_plan_records(
         &mut carried,
         &mut scalar_products,
     )?;
-    publish_native_definitions(plan, report_path, &carrier_inputs, &members, scalar_products)?;
+    publish_native_definitions(
+        &plan.functions,
+        &plan.externals,
+        report_path,
+        &carrier_inputs,
+        &members,
+        scalar_products,
+    )?;
     let unwitnessed = plan
         .functions
         .iter()
@@ -112,6 +122,39 @@ pub struct PublishedPlanAdmissions {
     pub pin: Option<CompactAdmissionPin>,
     /// The already authenticated inputs for rustc running in the lowering process.
     pub definitions: Vec<AdmittedDefinition>,
+}
+
+/// Authenticate one emitted definition before exposing its input key to native queries. The event and function
+/// product lend from the same backing, and neither the driver nor the query retains executable bytes here.
+/// Entry records bind a dispatcher selection and do not provide a definition input.
+pub fn read_native_definition_event(path: &Path) -> Result<Option<AdmittedDefinition>, String> {
+    let mut bytes = file_access::read_file(path)?;
+    let decode_error = |error: String| format!("cannot decode {}: {error}", path.display());
+    let owner = take_mapped_bytes(&mut bytes).map_err(&decode_error)?;
+    let view = complete_view(&owner).ok_or_else(|| decode_error("lowering event has no complete view".into()))?;
+    let (event, product) = open_lowering_event(&view).map_err(decode_error)?;
+    if event.role == "entry" {
+        return Ok(None);
+    }
+
+    let (record, function) = open_plan_function_record(&product)
+        .map_err(|error| format!("cannot decode native function product for {}: {error}", event.function))?;
+    let key = semantic_digest(&record.inputs)
+        .map_err(|error| format!("cannot fingerprint native function inputs: {error}"))?;
+    if key.strip_prefix("sha256:") != Some(event.key.as_str()) {
+        return Err(format!("native function event key differs for {}", event.function));
+    }
+    let digest = plan_function_digest(function.0.as_bytes(), &record.requests)
+        .map_err(|error| format!("cannot fingerprint native function product: {error}"))?;
+    if digest != record.digest {
+        return Err(format!("native function product digest differs for {}", event.function));
+    }
+    Ok(Some(AdmittedDefinition {
+        function: event.function,
+        identity: event.identity,
+        key: event.key,
+        digest: record.digest,
+    }))
 }
 
 /// Write the unit's ordinary entry record and its lowering event, reusing a record already placed under the same
@@ -172,7 +215,8 @@ fn publish_entry_record(
 /// other function by the digest of its own plan. Each also names the unit's external declarations, which a native body
 /// reads beside its own record. A unit whose every function has an event names none.
 fn publish_native_definitions<'a>(
-    plan: &Plan,
+    functions: &[FunctionSlot],
+    externals: &[ExternalFunction],
     report: &Path,
     carrier_inputs: &[PublicationMember<'a>],
     members: &PublicationIndex<'a>,
@@ -195,9 +239,9 @@ fn publish_native_definitions<'a>(
                 .or_insert_with(|| (key.to_owned(), digest.to_string()));
         }
     }
-    let externals = semantic_digest(&format!("{:?}", plan.externals)).map_err(|error| error.to_string())?;
+    let externals = semantic_digest(&format!("{externals:?}")).map_err(|error| error.to_string())?;
     let mut definitions = Vec::new();
-    for function in &plan.functions {
+    for function in functions {
         if members.contains_key(function.name.as_str()) {
             continue;
         }
@@ -265,7 +309,8 @@ fn report_unwitnessed_functions<'a>(
 /// For a complete graph publication, verify each admitted function at the selected positions against the assembled
 /// plan. Otherwise validate the borrowed positions and name the helper frames the admitted product carries.
 fn finalize_plan_products<'a>(
-    plan: &Plan,
+    functions: &[FunctionSlot],
+    enums: &[EnumDeclaration],
     products: &str,
     report: &Path,
     members: &PublicationIndex<'a>,
@@ -273,12 +318,12 @@ fn finalize_plan_products<'a>(
     carried: &mut HashSet<String>,
     scalar_products: &mut [ScalarPayload],
 ) -> Result<(), String> {
-    let mut function_indexes: HashMap<&str, usize> = HashMap::new();
-    for (index, function) in plan.functions.iter().enumerate() {
-        function_indexes.entry(function.name.as_str()).or_insert(index);
+    let mut functions_by_name: HashMap<&str, &Function> = HashMap::new();
+    for function in functions {
+        functions_by_name.entry(function.name.as_str()).or_insert(function);
     }
-    let base = carrier_base(plan);
-    for function in &plan.functions {
+    let base = carrier_base(enums);
+    for function in functions {
         let Some(slot) = members.get(function.name.as_str()).copied() else {
             if publishable {
                 return Err("native-interface has an unwitnessed plan-function member".into());
@@ -301,7 +346,7 @@ fn finalize_plan_products<'a>(
                 let decoded_names;
                 let names = if publishable {
                     let event = event.ok_or("complete native interface has no selected product event")?;
-                    let resolved = plan_positions(plan, base, &event_references(event)?)?;
+                    let resolved = plan_positions(enums, base, &event_references(event)?)?;
                     let record = decode_plan_function_record(&event.product)?;
                     if record.digest != product.digest {
                         return Err("admitted plan function digest differs from its settled product".into());
@@ -315,11 +360,11 @@ fn finalize_plan_products<'a>(
                     decoded_names = positioned.verify_function(&resolved, function)?;
                     &decoded_names
                 } else {
-                    check_borrowed_positions(plan, base, &row.references)?;
+                    check_borrowed_positions(enums, base, &row.references)?;
                     &product.helpers
                 };
                 for name in names {
-                    if !function_indexes.contains_key(name.as_str()) {
+                    if !functions_by_name.contains_key(name.as_str()) {
                         return Err(format!(
                             "plan-function frame {name} is missing from the whole-program plan"
                         ));
@@ -332,8 +377,16 @@ fn finalize_plan_products<'a>(
                 let ScalarPayload::Pending(event) = std::mem::take(payload) else {
                     return Err(format!("native plan repeats function {}", function.name));
                 };
-                let witness =
-                    finalize_scalar_event(plan, base, products, report, scalar, event, function, &function_indexes)?;
+                let witness = finalize_scalar_event(
+                    enums,
+                    base,
+                    products,
+                    report,
+                    scalar,
+                    event,
+                    function,
+                    &functions_by_name,
+                )?;
                 carried.extend(witness.frames.iter().cloned());
                 *payload = ScalarPayload::Finalized(witness);
             }
@@ -451,14 +504,14 @@ fn scalar_events(report: &Path) -> Result<(Vec<ScalarMember>, Vec<ScalarPayload>
 /// resolution rewrites its calls, while a reused product must already match the whole plan.
 #[allow(clippy::too_many_arguments)]
 fn finalize_scalar_event(
-    plan: &Plan,
+    enums: &[EnumDeclaration],
     base: usize,
     products: &str,
     report: &Path,
     member: &ScalarMember,
     mut event: LoweringEvent,
     function: &Function,
-    function_indexes: &HashMap<&str, usize>,
+    functions_by_name: &HashMap<&str, &Function>,
 ) -> Result<ScalarWitness, String> {
     if event.admitted {
         return Err(format!(
@@ -466,17 +519,17 @@ fn finalize_scalar_event(
             member.function
         ));
     }
-    let references = plan_positions(plan, base, &event_references(&event)?)?;
+    let references = plan_positions(enums, base, &event_references(&event)?)?;
     let nodes = event_positions(&event);
     let witness = ScalarWitness::read(&event)?;
     let mut frames = Vec::with_capacity(witness.frames.len());
     for name in &witness.frames {
-        let Some(index) = function_indexes.get(name.as_str()) else {
+        let Some(&helper) = functions_by_name.get(name.as_str()) else {
             return Err(format!(
                 "plan-function frame {name} is missing from the whole-program plan"
             ));
         };
-        frames.push((*plan.functions[*index]).clone());
+        frames.push(helper);
     }
     let attempt = enter_producer("compiler", "plan-function-finalize", &member.identity, &member.key);
     let last = finalized_plan_product(
@@ -486,7 +539,7 @@ fn finalize_scalar_event(
         event.reused,
         references,
         &nodes,
-        &frames,
+        frames.iter().copied(),
         &event.product,
     )?;
     finish_producer(attempt, "produced");
@@ -514,18 +567,22 @@ fn finalize_scalar_event(
 ///
 /// Publication appended the carriers, in their lowering order, after the source enums; only a carrier records the
 /// checked type it lays out, so the first enum that does is the first carrier.
-fn carrier_base(plan: &Plan) -> usize {
-    plan.enums
+fn carrier_base(enums: &[EnumDeclaration]) -> usize {
+    enums
         .iter()
         .position(|declaration| declaration.semantic_key.is_some())
-        .unwrap_or(plan.enums.len())
+        .unwrap_or(enums.len())
 }
 
 /// Resolve product-local carrier ordinals against the whole unit's declared table.
-fn plan_positions(plan: &Plan, base: usize, references: &[NominalReference]) -> Result<Vec<NominalReference>, String> {
+fn plan_positions(
+    enums: &[EnumDeclaration],
+    base: usize,
+    references: &[NominalReference],
+) -> Result<Vec<NominalReference>, String> {
     let mut placed = Vec::with_capacity(references.len());
     for reference in references {
-        let index = plan_position(plan, base, reference.kind, reference.index, &reference.name)?;
+        let index = plan_position(enums, base, reference.kind, reference.index, &reference.name)?;
         placed.push(NominalReference {
             kind: reference.kind,
             index,
@@ -536,25 +593,35 @@ fn plan_positions(plan: &Plan, base: usize, references: &[NominalReference]) -> 
 }
 
 /// Validate settled references in the original order. Every kind is checked before any position can refuse.
-fn check_borrowed_positions(plan: &Plan, base: usize, references: &[EventReference]) -> Result<(), String> {
+fn check_borrowed_positions(
+    enums: &[EnumDeclaration],
+    base: usize,
+    references: &[EventReference],
+) -> Result<(), String> {
     for reference in references {
         event_reference_kind(&reference.kind)?;
     }
     for reference in references {
         if reference.kind == NominalKind::Enum.value() {
-            plan_position(plan, base, NominalKind::Enum, reference.index, &reference.name)?;
+            plan_position(enums, base, NominalKind::Enum, reference.index, &reference.name)?;
         }
     }
     Ok(())
 }
 
 /// Resolve one carrier reference against the current whole-plan enum and verify its name.
-fn plan_position(plan: &Plan, base: usize, kind: NominalKind, index: i64, name: &str) -> Result<i64, String> {
+fn plan_position(
+    enums: &[EnumDeclaration],
+    base: usize,
+    kind: NominalKind,
+    index: i64,
+    name: &str,
+) -> Result<i64, String> {
     if kind != NominalKind::Enum || !is_carrier_index(index) {
         return Ok(index);
     }
     let position = plan_index(base) + carrier_position(index);
-    let declared = usize::try_from(position).ok().and_then(|at| plan.enums.get(at));
+    let declared = usize::try_from(position).ok().and_then(|at| enums.get(at));
     if declared.is_some_and(|declaration| name.is_empty() || declaration.name == name) {
         return Ok(position);
     }
@@ -821,6 +888,7 @@ mod tests {
         assert!(ordinary_entry(&plan(vec![function("helper", Vec::new(), PlanType::Unit)])).is_err());
     }
 
+    /// Resolve carrier ordinals using only the final enum declaration table of the unit.
     #[test]
     fn a_product_carrier_takes_its_place_after_the_source_enums() {
         let whole = plan(Vec::new());
@@ -830,7 +898,7 @@ mod tests {
             name: name.into(),
         };
         let placed = plan_positions(
-            &whole,
+            &whole.enums,
             1,
             &[
                 reference(NominalKind::Enum, carrier_index(0), "Option_i64"),
@@ -848,15 +916,15 @@ mod tests {
         );
         assert!(
             plan_positions(
-                &whole,
+                &whole.enums,
                 1,
                 &[reference(NominalKind::Enum, carrier_index(0), "Option_str")]
             )
             .is_err()
         );
-        assert!(plan_positions(&whole, 1, &[reference(NominalKind::Enum, carrier_index(1), "")]).is_err());
+        assert!(plan_positions(&whole.enums, 1, &[reference(NominalKind::Enum, carrier_index(1), "")]).is_err());
         assert_eq!(
-            plan_positions(&whole, 1, &[reference(NominalKind::Enum, carrier_index(0), "")]),
+            plan_positions(&whole.enums, 1, &[reference(NominalKind::Enum, carrier_index(0), "")]),
             Ok(vec![reference(NominalKind::Enum, 1, "")])
         );
     }

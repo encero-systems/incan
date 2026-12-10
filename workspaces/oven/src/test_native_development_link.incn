@@ -218,11 +218,15 @@ def exercise_query_edits(root: Path, binary: str) -> Result[None, str]:
 
 def verify_query_edits(root: Path, binary: str) -> Result[None, str]:
     """Keep authored definition paths, physical paths and linked crates the same throughout the comparison."""
-    seed = query_edit(root, binary, "str", '"hello"', "hello")?
-    body = query_edit(root, binary, "str", '"hullo"', "hullo")?
+    seed = query_edit(root, binary, "str", '"hello"', "hello", 1)?
+    body = query_edit(root, binary, "str", '"hullo"', "hullo", 1)?
     verify_queries("body", seed, body, [], ["greeting"])?
-    signature = query_edit(root, binary, "int", "1234567", "1234567")?
-    verify_queries("signature", body, signature, ["greeting"], ["greeting", "main"])?
+    before_discarded = read_bytes(root.joinpath("native.plan"))?
+    discarded = query_edit(root, binary, "str", '"hullo"', "hullo", 2)?
+    verify_discarded_edit(body, discarded)?
+    assert before_discarded == read_bytes(root.joinpath("native.plan"))?, "discarded literal changed the Plan"
+    signature = query_edit(root, binary, "int", "1234567", "1234567", 2)?
+    verify_queries("signature", discarded, signature, ["greeting"], ["greeting", "main"])?
 
     executable = root.joinpath("target/incan/debug/bin/main")
     warm = read_bytes(executable)?
@@ -235,7 +239,7 @@ def verify_query_edits(root: Path, binary: str) -> Result[None, str]:
     io_result(bakery.mkdir(true, false))?
     # Keep the loader's content store at the same path. The unit registry, target and rustc session are fresh.
     _ = io_result(saved.joinpath("native-shared").rename(bakery.joinpath("native-shared")))?
-    fresh = query_edit(root, binary, "int", "1234567", "1234567")?
+    fresh = query_edit(root, binary, "int", "1234567", "1234567", 2)?
     for row in fresh.values():
         assert row.color == "unknown" and not row.loaded, "fresh query unexpectedly reused a previous result"
     assert warm_plan == read_bytes(root.joinpath("native.plan"))?, "warm and fresh Plans differ"
@@ -243,12 +247,19 @@ def verify_query_edits(root: Path, binary: str) -> Result[None, str]:
     return Ok(None)
 
 
-def query_edit(root: Path, binary: str, kind: str, value: str, expected: str) -> Result[Dict[str, NativeQuery], str]:
+def query_edit(
+    root: Path,
+    binary: str,
+    kind: str,
+    value: str,
+    expected: str,
+    discarded: int,
+) -> Result[Dict[str, NativeQuery], str]:
     """Run an ordinary Debug Records build and collect the adapter's projection of rustc's dependency graph."""
     source = root.joinpath("main.incn")
     text = (
         "def steady() -> Option[int]:\n    return Some(9)\n\n"
-        + f"def greeting() -> {kind}:\n    return {value}\n\n"
+        + f"def greeting() -> {kind}:\n    {discarded}\n    return {value}\n\n"
         + "def main() -> None:\n    println(steady().unwrap_or(0))\n    println(greeting())\n"
     )
     write(source, text)?
@@ -291,7 +302,7 @@ def read_query_rows(path: Path) -> Result[Dict[str, NativeQuery], str]:
             aliases += 1
     assert aliases > 0, "rustc reported no native alias query"
     for function in ["greeting", "main", "steady"]:
-        for kind in ["fn_sig", "mir_built", "optimized_mir"]:
+        for kind in ["fn_sig", "mir_built", "mir_drops_elaborated_and_const_checked", "optimized_mir"]:
             assert kind + ":" + function in rows, f"missing {kind} for {function}"
     return Ok(rows)
 
@@ -309,7 +320,7 @@ def verify_queries(
         name = key.split(":")[1]
         changes = (
             (kind == "fn_sig" and name in signatures)
-            or (kind in ["mir_built", "optimized_mir"] and name in bodies)
+            or (kind in ["mir_built", "mir_drops_elaborated_and_const_checked", "optimized_mir"] and name in bodies)
         )
         mut expected = "green"
         if changes:
@@ -321,6 +332,17 @@ def verify_queries(
         if kind == "mir_built" and changes:
             assert row.evaluated, f"{phase} {key} did not build the changed body"
         println(f"{phase}\t{key}\t{row.color}\t{row.loaded}\t{row.evaluated}")
+    return Ok(None)
+
+
+def verify_discarded_edit(before: Dict[str, NativeQuery], after: Dict[str, NativeQuery]) -> Result[None, str]:
+    """Require one checked owner to build MIR and every observed result to stay green."""
+    assert sorted([key for key in before.keys()]) == sorted([key for key in after.keys()]), "discarded edit query set"
+    for key in after.keys():
+        row = after[key]
+        assert before[key].owner == row.owner, f"discarded edit changed rustc owner for {key}"
+        assert row.color == "green", f"discarded edit {key}: expected green, observed {row.color}"
+        assert row.evaluated == (key == "mir_built:greeting"), f"discarded edit {key}: evaluated={row.evaluated}"
     return Ok(None)
 
 

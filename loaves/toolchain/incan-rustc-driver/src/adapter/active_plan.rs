@@ -19,6 +19,8 @@ pub(crate) struct DefinitionInput {
     name: String,
     identity: String,
     fingerprint: String,
+    /// An admitted checked body supplied the producer key for this definition.
+    checked_body: bool,
 }
 
 impl DefinitionInput {
@@ -30,6 +32,11 @@ impl DefinitionInput {
     /// The bare hex digest of the definition's record input, which its tracked-input attribute carries to rustc.
     pub(crate) fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// Lend the authenticated owner evidence for bodies selected by checked records.
+    pub(super) fn checked_body(&self) -> Option<&str> {
+        self.checked_body.then_some(&self.fingerprint)
     }
 
     /// The codegen unit of the definition, from its plan name: a comment that shifts byte offsets, and with them the
@@ -153,7 +160,7 @@ impl PlanReader {
         let mut indexed = HashMap::with_capacity(definitions.len());
         for definition in definitions {
             let function = definition.function.clone();
-            let input = self.admitted_definition_input(definition)?;
+            let input = self.admitted_definition_input(definition, true)?;
             if indexed.insert(function.clone(), input).is_some() {
                 return Err(format!("compact admission repeats native function {function}"));
             }
@@ -181,30 +188,11 @@ impl PlanReader {
             if path.extension().and_then(|value| value.to_str()) != Some("event") {
                 continue;
             }
-            let event = incan_mir_plan_native::decode_lowering_event(
-                &std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?,
-            )
-            .map_err(|error| format!("cannot decode {}: {error}", path.display()))?;
-            if event.role == "entry" {
+            let Some(event) = incan_lowering::read_native_definition_event(&path)? else {
                 continue;
-            }
-            let product = incan_mir_plan_native::decode_plan_function_record(&event.product)
-                .map_err(|error| format!("cannot decode native function product for {}: {error}", event.function))?;
-            let key = incan_semantics_core::semantic_digest::semantic_digest(&product.inputs)
-                .map_err(|error| format!("cannot fingerprint native function inputs: {error}"))?;
-            if key.strip_prefix("sha256:") != Some(event.key.as_str()) {
-                return Err(format!("native function event key differs for {}", event.function));
-            }
-            let digest = incan_mir_plan_native::plan_function_digest(&product.function, &product.requests)
-                .map_err(|error| format!("cannot fingerprint native function product: {error}"))?;
-            if digest != product.digest {
-                return Err(format!("native function product digest differs for {}", event.function));
-            }
-            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&vec![
-                event.key.clone(),
-                product.digest.clone(),
-            ])
-            .map_err(|error| format!("cannot fingerprint native function record: {error}"))?;
+            };
+            let fingerprint = incan_semantics_core::semantic_digest::semantic_digest(&vec![event.key, event.digest])
+                .map_err(|error| format!("cannot fingerprint native function record: {error}"))?;
             if !self.contains_active_function(&event.function) {
                 return Err(format!(
                     "native function product is outside the active plan for {}",
@@ -218,6 +206,7 @@ impl PlanReader {
                         name: event.function.clone(),
                         identity: event.identity,
                         fingerprint: fingerprint.trim_start_matches("sha256:").to_owned(),
+                        checked_body: true,
                     },
                 )
                 .is_some()
@@ -272,6 +261,7 @@ impl PlanReader {
         compact: &HashMap<String, DefinitionInput>,
         inputs: &mut HashMap<String, DefinitionInput>,
     ) -> Result<(), String> {
+        let checked_body = filename != incan_mir_plan_native::NATIVE_DEFINITIONS;
         let path = report.join(filename);
         if !path.is_file() {
             return Ok(());
@@ -291,13 +281,17 @@ impl PlanReader {
                 continue;
             }
             let function = definition.function.clone();
-            inputs.insert(function, self.admitted_definition_input(definition)?);
+            inputs.insert(function, self.admitted_definition_input(definition, checked_body)?);
         }
         Ok(())
     }
 
     /// Bind a scalar or compact product to the same exact active function and native fingerprint.
-    fn admitted_definition_input(&self, definition: AdmittedDefinition) -> Result<DefinitionInput, String> {
+    fn admitted_definition_input(
+        &self,
+        definition: AdmittedDefinition,
+        checked_body: bool,
+    ) -> Result<DefinitionInput, String> {
         if !self.contains_active_function(&definition.function) {
             return Err(format!(
                 "admitted function product is outside the active plan for {}",
@@ -311,6 +305,7 @@ impl PlanReader {
             name: definition.function,
             identity: definition.identity,
             fingerprint: fingerprint.trim_start_matches("sha256:").to_owned(),
+            checked_body,
         })
     }
 
@@ -337,6 +332,7 @@ impl PlanReader {
                     name: layout.name.clone(),
                     identity: layout.name.clone(),
                     fingerprint: fingerprint.trim_start_matches("sha256:").to_owned(),
+                    checked_body: false,
                 },
             );
         }
@@ -362,6 +358,7 @@ impl PlanReader {
                     name: layout.name.clone(),
                     identity: layout.name.clone(),
                     fingerprint: fingerprint.trim_start_matches("sha256:").to_owned(),
+                    checked_body: false,
                 },
             );
         }
