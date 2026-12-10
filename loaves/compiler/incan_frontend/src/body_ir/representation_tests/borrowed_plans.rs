@@ -267,16 +267,26 @@ def replace(mut cart: Cart) -> None:
     Ok(())
 }
 
-/// A borrowed result reached from its source (`from values`, slice 09B) plans exactly as the native result without a
-/// `from` clause, in both spellings: the callee returns the reference and its caller reads through it.
+/// A borrowed result must declare its source. Its native callee returns a reference that its caller reads through.
 #[test]
 fn borrowed_results_reached_from_their_source_plan_as_native_results() -> Result<(), Box<dyn std::error::Error>> {
     let template = "def first(values: {borrow:list[int]}, position: int) -> {borrow:int}{source}:\n    item: {borrow:int} = values[position]\n    return item\n\ndef total(values: list[int]) -> int:\n    chosen = first(values, 0)\n    return chosen + 1\n";
-    let unsourced = planned(&spelled(template, NATIVE).replace("{source}", "            "))?;
-    for spelling in [NATIVE, EXPLICIT] {
-        let sourced = planned(&spelled(template, spelling).replace("{source}", " from values"))?;
-        assert_eq!(sourced, unsourced);
-    }
+    let written = spelled(template, EXPLICIT);
+    let Err(refusal) = body_ir_module(&written.replace("{source}", "")) else {
+        return Err("a borrowed return without a source was accepted".into());
+    };
+    assert!(refusal.to_string().contains("INCAN-T0124"), "{refusal}");
+    let plan = lowered(&written.replace("{source}", " from values"))?;
+    let first = plan
+        .functions
+        .iter()
+        .find(|frame| frame.name == "first")
+        .ok_or("missing view function")?;
+    use incan_lowering::PlanType;
+    assert_eq!(first.return_type, PlanType::ScalarRef(vec![PlanType::Int]));
+    let plans = rendered(&plan);
+    let caller = function(&plans, "total")?;
+    assert!(caller.contains("projection=Deref(Int)"), "{caller}");
     Ok(())
 }
 

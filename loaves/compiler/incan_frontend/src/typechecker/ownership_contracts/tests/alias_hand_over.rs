@@ -102,7 +102,7 @@ fn a_live_sibling_alias_refuses_the_hand_over() -> Result<(), Box<dyn std::error
 /// Reading the source after the hand-over reads a moved value.
 #[test]
 fn the_source_is_moved_after_the_hand_over() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "def keep(source: Generator[int]) -> list[Generator[int]]:\n    alias = source\n    mut held = [alias]\n    held.append(source)\n    return held\n";
+    let source = "def keep(source: Generator[int]) -> list[list[Generator[int]]]:\n    alias = source\n    held = [alias]\n    return [held, [source]]\n";
     let errors = ownership_errors(source)?;
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0].stable_code(), Some("INCAN-T0126"));

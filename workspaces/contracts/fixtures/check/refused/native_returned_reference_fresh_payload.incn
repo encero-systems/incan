@@ -8,5 +8,10 @@ model Original:
     pub detail: str
 
 
+def project(value: Borrowed[Original]) -> Borrowed[Original] from value:
+    return value
+
+
 def original(payload: Borrowed[Any]) -> Option[Borrowed[Original]] from payload:
-    return Some(Original(detail="fresh"))
+    fresh = Original(detail="fresh")
+    return Some(project(fresh))

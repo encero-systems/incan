@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 
+use crate::typechecker::ownership_contracts::flow::{Access, Event};
+
 use super::super::{BodyLocal, Positions, fixture};
 use super::input_flow::CaptureLayout;
 use super::{InputFlow, Reader, restore};
 
-/// An inline callback replays the identity and parent loan of a captured alias without introducing a local closure.
+/// An inline callback replays the read of a Copy capture through the alias's existing loan.
 #[test]
 fn inline_callback_roundtrips_its_alias_capture() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"def unavailable() -> Result[int, str]:
@@ -35,12 +37,15 @@ def selection(items: list[str], index: int) -> Result[int, str]:
         return Err("missing replayed closure graph".into());
     };
     let closure = graph.closures.values().next().ok_or("missing replayed closure")?;
-    let [(binding, loan)] = closure.loans.as_slice() else {
-        return Err("the callback must retain one capture loan".into());
+    let [(binding, read)] = closure.reads.as_slice() else {
+        return Err("the callback must retain one captured read".into());
     };
     assert!(closure.local.is_none());
+    assert!(closure.loans.is_empty());
     assert_eq!(binding.declaration_name, "key");
-    assert_eq!(graph.loans[loan.0].parent.as_ref(), graph.local_loans.get(binding));
+    let parent = graph.local_loans.get(binding).ok_or("the captured alias has no loan")?;
+    assert!(matches!(graph.nodes.get(*read).map(|node| &node.event),
+        Some(Event::Access { access: Access::Read, through: Some(loan), .. }) if loan == parent));
     let mut roundtrip = Vec::new();
     super::project(&positions, &restored, &mut roundtrip)?;
     assert_eq!(roundtrip, vec![row]);

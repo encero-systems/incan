@@ -4,7 +4,7 @@
 #   ["result", "result"]
 #   [1, 1]
 
-trait Source[T]:
+trait Source[T with Clone]:
     def make(self) -> T: ...
 
     def put(self, value: T) -> list[T]:
@@ -28,7 +28,7 @@ model Words with Source[str]:
         return self.value
 
 
-def put_free[T](value: T) -> list[T]:
+def put_free[T with Clone](value: T) -> list[T]:
     mut items: list[T] = []
     items.append(value)
     items.append(value)
