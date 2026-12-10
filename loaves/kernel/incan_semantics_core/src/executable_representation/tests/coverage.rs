@@ -304,6 +304,49 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A visible callable, its original and either initializer have independently leased rows under one owner.
+#[test]
+fn checked_spool_separates_decorator_roles() -> Result<(), Box<dyn std::error::Error>> {
+    use super::super::{CheckedBodyRole, CheckedBodySpool, write_checked_body_roles};
+
+    let wrapper = body("wrapped", 1);
+    let mut original = wrapper.clone();
+    original.return_type = IncanType::Primitive(IncanPrimitiveType::Bool);
+    let mut initializer = wrapper.clone();
+    initializer.return_type = IncanType::Primitive(IncanPrimitiveType::Str);
+    let frames = [
+        (&wrapper, CheckedBodyRole::Callable),
+        (&original, CheckedBodyRole::OriginalCallable),
+        (&initializer, CheckedBodyRole::StaticInitializer),
+    ];
+    let mut bytes = Vec::new();
+    let lease = write_checked_body_roles(&mut bytes, frames)?.ok_or("missing checked role lease")?;
+    let mut reverse = Vec::new();
+    let reverse_lease = write_checked_body_roles(&mut reverse, frames.into_iter().rev())?;
+    assert_eq!(reverse, bytes);
+    assert_eq!(reverse_lease.as_ref(), Some(&lease));
+    let spool = CheckedBodySpool::open(std::io::Cursor::new(bytes), lease)?;
+    let mut digests = BTreeSet::new();
+    for (expected, role) in frames.into_iter().rev() {
+        let declared = expected.declaration_view();
+        let row = spool
+            .select_role(&declared, role)?
+            .ok_or("missing selected checked role")?;
+        assert!(digests.insert(*row.digest()));
+        assert_eq!(&row.read()?, expected);
+    }
+    assert!(
+        spool
+            .select_role(&initializer, CheckedBodyRole::DecoratorInitializer)?
+            .is_none()
+    );
+
+    let mut duplicate = Vec::new();
+    assert!(write_checked_body_roles(&mut duplicate, [frames[0], frames[0]]).is_err());
+    assert!(duplicate.is_empty());
+    Ok(())
+}
+
 /// Prior omitted-field layouts and future versions refuse before either reader attempts positional decoding.
 #[test]
 fn version_refusal_precedes_incompatible_header_or_module_decode() -> Result<(), Box<dyn std::error::Error>> {

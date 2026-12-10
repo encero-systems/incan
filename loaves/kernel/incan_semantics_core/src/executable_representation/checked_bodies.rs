@@ -1,5 +1,6 @@
 //! Wire addresses for checked callables behind the independently readable declaration surface.
 
+use std::borrow::Cow;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
@@ -40,6 +41,39 @@ impl PublishedBodyRange {
             return Err(malformed("checked body range is not a callable projection"));
         }
         Ok(selected)
+    }
+}
+
+/// A checked owner's executable role within an invocation. A decorator's roles share the source identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckedBodyRole {
+    /// A declaration's ordinary callable or visible decorated wrapper.
+    Callable,
+    /// The separately retained original of a decorated callable.
+    OriginalCallable,
+    /// A source static, constant, or module-level decorator replacement computation.
+    StaticInitializer,
+    /// A generic decorated callable's per-instance replacement computation.
+    DecoratorInitializer,
+}
+
+impl CheckedBodyRole {
+    /// Address a role in the existing archive catalog without changing the source identity in its checked frame.
+    fn catalog_identity(self, owner: &CanonicalSymbolId) -> Cow<'_, CanonicalSymbolId> {
+        let role = match self {
+            Self::Callable => return Cow::Borrowed(owner),
+            Self::OriginalCallable => b"original".as_slice(),
+            Self::StaticInitializer => b"static-initializer".as_slice(),
+            Self::DecoratorInitializer => b"decorator-initializer".as_slice(),
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"incan.checked-body-spool-role/1\0");
+        digest.update(role);
+        digest.update(b"\0");
+        digest.update(crate::encode_incan_symbol_identity(owner));
+        let mut address = owner.clone();
+        address.declaration_span = address.declaration_span.with_expansion(Some(digest.finalize().into()));
+        Cow::Owned(address)
     }
 }
 
@@ -128,11 +162,21 @@ impl<R: Read + Seek> CheckedBodySpool<R> {
         &'a self,
         declaration: &'a Body,
     ) -> Result<Option<SpooledBody<'a, R>>, ExecutableRepresentationError> {
+        self.select_role(declaration, CheckedBodyRole::Callable)
+    }
+
+    /// Select a compiler-owned execution role independently of the visible callable sharing its identity.
+    pub fn select_role<'a>(
+        &'a self,
+        declaration: &'a Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<SpooledBody<'a, R>>, ExecutableRepresentationError> {
         let identity = declaration
             .canonical
             .as_ref()
             .ok_or_else(|| malformed("checked body spool declaration has no owner"))?;
-        let Ok(position) = self.entries.binary_search_by(|(owner, _)| owner.cmp(identity)) else {
+        let address = role.catalog_identity(identity);
+        let Ok(position) = self.entries.binary_search_by(|(owner, _)| owner.cmp(address.as_ref())) else {
             return Ok(None);
         };
         let entry = &self.entries[position].1;
@@ -210,14 +254,23 @@ pub fn write_checked_body_spool<'a>(
     output: impl Write,
     bodies: impl IntoIterator<Item = &'a Body>,
 ) -> Result<Option<CheckedBodySpoolLease>, ExecutableRepresentationError> {
+    write_checked_body_roles(output, bodies.into_iter().map(|body| (body, CheckedBodyRole::Callable)))
+}
+
+/// Stream the selected checked roles in catalog order. Derived addresses are private to the spool catalog.
+pub fn write_checked_body_roles<'a>(
+    output: impl Write,
+    bodies: impl IntoIterator<Item = (&'a Body, CheckedBodyRole)>,
+) -> Result<Option<CheckedBodySpoolLease>, ExecutableRepresentationError> {
     let mut selected = BTreeMap::new();
-    for body in bodies {
+    for (body, role) in bodies {
         let identity = body
             .canonical
             .as_ref()
             .ok_or_else(|| malformed("checked body spool frame has no owner"))?;
-        if selected.insert(identity, body).is_some() {
-            return Err(malformed("checked body spool repeats a canonical owner"));
+        let address = role.catalog_identity(identity);
+        if selected.insert(address, body).is_some() {
+            return Err(malformed("checked body spool repeats a selected owner and role"));
         }
     }
     if selected.is_empty() {
@@ -226,8 +279,8 @@ pub fn write_checked_body_spool<'a>(
     let mut archive = BodyArchive::new(WireDigest::new(output));
     let mut catalog = BTreeMap::new();
     let mut owners = Vec::with_capacity(selected.len());
-    for (identity, body) in selected {
-        catalog.insert(identity, (archive.append_body(body)?, false));
+    for (address, body) in &selected {
+        catalog.insert(address.as_ref(), (archive.append_body(body)?, false));
         owners.push(body.direct_call_id.clone());
     }
     let output = archive.finish(catalog)?;

@@ -28,7 +28,8 @@ mod surface_build;
 mod surface_reading;
 
 pub use checked_bodies::{
-    CheckedBodySpool, CheckedBodySpoolLease, PublishedBodyRange, SpooledBody, write_checked_body_spool,
+    CheckedBodyRole, CheckedBodySpool, CheckedBodySpoolLease, PublishedBodyRange, SpooledBody,
+    write_checked_body_roles, write_checked_body_spool,
 };
 pub use class_receivers::{ClassReceiverBodies, ClassReceiverMembers};
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
