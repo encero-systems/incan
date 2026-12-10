@@ -29,6 +29,7 @@ use crate::program_context::ProgramContext;
 use crate::program_entries::{
     PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames, ordinary_body,
 };
+use crate::runtime_calls::module_original_positions;
 use crate::runtime_layouts::runtime_zip_carriers;
 use crate::static_link_exports::{ScalarAccessor, declare_static_accessors};
 use crate::static_storage::{LiteralStatic, declare_computed_cell, static_source_position};
@@ -491,6 +492,7 @@ impl PreparedOrdinaryFrames {
     ) -> Result<Vec<StaticCell>, String> {
         let mut keys = BTreeSet::new();
         let mut cells = Vec::new();
+        let originals = module_original_positions(&self.context);
         for (slot, storage) in self.context.static_declarations.iter().enumerate() {
             if matches!(storage.initial, StaticInitializer::List(_) | StaticInitializer::Dict(_)) {
                 let source = static_source_position(
@@ -525,13 +527,7 @@ impl PreparedOrdinaryFrames {
                 &owner,
                 "unsupported Body IR computed static without source provenance",
             )?;
-            if let Some((position, _)) = self
-                .context
-                .decorated_bindings
-                .iter()
-                .enumerate()
-                .find(|(_, binding)| binding.original_body.canonical.as_ref() == Some(&storage.canonical))
-            {
+            for &position in originals.get(&storage.canonical).into_iter().flatten() {
                 self.declare_module_original(position, source, &sources[source], externals)?
                     .admit(names, pending)?;
             }

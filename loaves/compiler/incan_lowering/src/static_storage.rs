@@ -46,6 +46,7 @@ use crate::numerics::numeric_carrier;
 use crate::options::none_operand;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
+use crate::runtime_calls::module_original_positions;
 use crate::statements::is_nominal_type;
 use crate::static_guards::{FieldCopy, field_copier, field_copy, guarded_dictionary_static, guarded_insert};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
@@ -77,38 +78,38 @@ pub fn lower_computed_statics(
     let mut cells = Vec::new();
     let mut keys: Vec<i64> = Vec::new();
     let mut names = function_names();
+    let originals = module_original_positions(module);
     for slot in start_slot..module.static_declarations.len() {
         let declaration = &module.static_declarations[slot];
         if linked_static(declaration).is_some() {
             continue;
         }
-        for binding in &module.decorated_bindings {
-            if binding.original_body.canonical.as_ref() == Some(&declaration.canonical) {
-                let owner_index = static_source_position(
-                    owners,
-                    &static_owner(declaration),
-                    "unsupported Body IR original callable without source provenance",
-                )?;
-                let (mut original, runtime, pending, synthesized) = lower_function(
-                    module,
-                    program,
-                    &binding.original_body,
-                    unions,
-                    &sources.sources[owner_index],
-                    &sources.files[owner_index],
-                    intrinsics,
-                    &[],
-                    DecoratorFrame::ModuleOriginal,
-                )?;
-                original.name = format!("{}__incan_original", original.name);
-                if !named_functions(&mut names, &inventories.functions, &original.name).is_empty() {
-                    return Err("unsupported Body IR original callable name collision".into());
-                }
-                inventories.functions.push(original.into());
-                append_synthesized(&mut inventories.functions, &mut names, synthesized)?;
-                merge_externals(&mut inventories.externals, runtime)?;
-                merge_instance_requests(&mut inventories.instances, pending);
+        for &position in originals.get(&declaration.canonical).into_iter().flatten() {
+            let binding = &module.decorated_bindings[position];
+            let owner_index = static_source_position(
+                owners,
+                &static_owner(declaration),
+                "unsupported Body IR original callable without source provenance",
+            )?;
+            let (mut original, runtime, pending, synthesized) = lower_function(
+                module,
+                program,
+                &binding.original_body,
+                unions,
+                &sources.sources[owner_index],
+                &sources.files[owner_index],
+                intrinsics,
+                &[],
+                DecoratorFrame::ModuleOriginal,
+            )?;
+            original.name = format!("{}__incan_original", original.name);
+            if !named_functions(&mut names, &inventories.functions, &original.name).is_empty() {
+                return Err("unsupported Body IR original callable name collision".into());
             }
+            inventories.functions.push(original.into());
+            append_synthesized(&mut inventories.functions, &mut names, synthesized)?;
+            merge_externals(&mut inventories.externals, runtime)?;
+            merge_instance_requests(&mut inventories.instances, pending);
         }
         match &declaration.initial {
             StaticInitializer::Computed(body) => {

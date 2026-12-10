@@ -9,25 +9,22 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, CallableTarget, Callee as CheckedCallee, HelperOp,
 };
-use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin};
 
 use crate::body_index::BodyIndex;
 use crate::builtin_calls::{VALIDATE_NEWTYPE_CONSTRAINT, VALIDATE_RANGE};
-use crate::checked_values::location;
-use crate::classes::{function_name, is_program_entry};
+use crate::classes::function_name;
 use crate::frame_instances::merge_externals;
-use crate::frame_runtime::{FrameRuntimeCall, PRINTLN_TEXT};
+use crate::frame_runtime::PRINTLN_TEXT;
 use crate::function_frames::frame_parameter_type;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::newtype_hooks::{CHECKED_NEWTYPE_FIELD_RESULT, CHECKED_NEWTYPE_RESULT};
 use crate::newtype_sums::CHECKED_SUM_RESULT;
-use crate::nominal_frames::visit_runtime_calls;
 use crate::nominal_instances::{NominalInstance, retain_frame_nominals};
 use crate::options::retain_body_carriers;
 use crate::plan_indices::plan_index;
 use crate::program_context::{ProgramContext, retain_nominal_tables};
-use crate::program_entries::{EmittedFrames, ordinary_body};
 use crate::runtime_arguments::{RuntimeTypes, runtime_argument};
 use crate::runtime_frames::runtime_frame_adapter;
 use crate::runtime_futures::retain_runtime_future_instances;
@@ -211,61 +208,9 @@ pub(crate) struct DeclaredRuntimeUse {
     span: SourceSpan,
 }
 
-/// Select ordinary runtime uses once. Only a nonrecorded frame lends its statements to the declaration projection.
-pub(crate) fn ordinary_runtime_uses(
-    module: &BodyIrModule,
-    program: &ProgramContext,
-    owners: &[String],
-    sources: &[String],
-    files: &[String],
-    emitted: &EmittedFrames,
-    kind: &str,
-) -> Result<Vec<DeclaredRuntimeUse>, String> {
-    if module.runtime_binding_scopes.is_empty() && program.runtime.facades.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut uses = Vec::new();
-    let mut paths = BTreeSet::new();
-    let module_bodies = program.body_indices.modules()?;
-    for (index, owner) in owners.iter().enumerate() {
-        let Some(positions) = module_bodies.get(owner) else {
-            continue;
-        };
-        for &position in positions {
-            let frame = &module.bodies[position];
-            if !ordinary_body(module, frame, emitted, kind) {
-                continue;
-            }
-            let mut retain = |path: &str, start| {
-                if !paths.contains(path) {
-                    paths.insert(path.to_owned());
-                    let span = location(&HirSourceSpan::new(start, start), &sources[index], &files[index]);
-                    uses.push(DeclaredRuntimeUse {
-                        path: path.into(),
-                        span,
-                    });
-                }
-            };
-            if is_program_entry(module, frame) {
-                retain(FrameRuntimeCall::InitializePanicHook.path(), frame.span.start);
-                if !frame.is_async && !program.recorded.is_generator(frame)? {
-                    for effect in &module.entrypoint_effects {
-                        let incan_semantics_core::body_ir::EntrypointEffect::PrintText { span, .. } = effect;
-                        retain(FrameRuntimeCall::PrintLine.path(), span.start);
-                    }
-                }
-            }
-            if let Some(record) = program.recorded.namespace_frame(frame)? {
-                for (path, start) in &record.facts.demands.runtime_calls {
-                    retain(path, *start);
-                }
-            } else {
-                visit_runtime_calls(frame, retain);
-            }
-        }
-    }
-    Ok(uses)
-}
+#[path = "runtime_declaration_uses.rs"]
+mod declaration_uses;
+pub(crate) use declaration_uses::{module_original_positions, ordinary_runtime_uses};
 
 /// Resolve the stable ordinary demand roster against the runtime authority of this attempt.
 pub(crate) fn ordinary_runtime_requirements(
