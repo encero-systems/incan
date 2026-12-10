@@ -9,4 +9,4 @@ main = "src/main.incn"
 consumer = { loaf = "macro_declared_read_consumer", path = "./consumer" }
 
 [workspace]
-members = ["consumer", "reader"]
+members = ["consumer", "reader", "second_reader"]

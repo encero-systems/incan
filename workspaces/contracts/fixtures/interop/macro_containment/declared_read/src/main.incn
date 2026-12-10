@@ -1,4 +1,4 @@
-# behavior: A Rust macro can read a file the consuming Loaf declares (#1486)
+# behavior: Declared macro inputs rebuild, and an external mode must cover both artifacts (#1486)
 # hosts: linux, macos
 # expect-stdout:
 #   41

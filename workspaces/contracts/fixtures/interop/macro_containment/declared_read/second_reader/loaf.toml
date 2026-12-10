@@ -1,0 +1,7 @@
+[project]
+name = "macro_declared_read_second"
+version = "1.0.0"
+
+[rust]
+type = "proc-macro"
+edition = "2024"

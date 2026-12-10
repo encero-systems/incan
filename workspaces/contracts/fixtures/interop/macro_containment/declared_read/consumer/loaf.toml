@@ -4,6 +4,7 @@ version = "1.0.0"
 
 [dependencies]
 reader = { loaf = "macro_declared_read_reader", path = "../reader" }
+second_reader = { loaf = "macro_declared_read_second", path = "../second_reader" }
 
 [rust.source]
 inputs = ["value.txt"]
