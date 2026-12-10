@@ -1,5 +1,6 @@
 """Development executables keep link objects in the bakery and link installed carriers from the home."""
 
+from bakery_registration import Registration
 from rust::std::env import current_exe
 from rust::std::process import Command
 from rust::std::string import String as RustString
@@ -587,6 +588,9 @@ def captured_link(
                     group.append(transaction)
             if len(group) > 0:
                 _ = store_result(commit_group(group))?
+            if let Some(registration) = produced.registration:
+                let committed: Borrowed[Registration] = registration.as_ref()
+                committed.commit([linked.identity])?
             return Ok(linked)
 
 

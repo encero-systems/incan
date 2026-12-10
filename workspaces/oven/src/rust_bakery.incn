@@ -11,7 +11,7 @@ from std.primitives.locking import LockGuard
 from bakery import bakery, claim, fact_member, find, lookup, prior_size, reached, seal, staging, view, view_directory
 from bakery import selected_library_directory
 from bakery_records import Fact
-from bakery_roots import register_root
+from bakery_registration import Registration
 from files import make_directory
 from observation import trace
 from rust_build import BuiltUnit
@@ -82,11 +82,12 @@ pub def view_prior_evidence(
 
 pub def baked_rust(store: Path, identity: str, directory: Path, project: str, name: str) -> Result[bool, str]:
     """View the baked unit of `identity` into `directory` as `name`'s current result; false when it is not baked."""
+    registration = Registration.start(store, project, name, [identity])?
     match find(store, identity)?:
         None => return Ok(false)
         Some(fact) =>
-            register_root(store, project, name, [identity])?
             view_directory(store, fact, directory)?
+            registration.commit([identity])?
             return Ok(true)
 
 
@@ -108,6 +109,7 @@ pub def seal_rust(
     Each output's producer record, naming the native producer identity, goes with it, so consumers name it by that
     identity wherever it is viewed.
     """
+    registration = Registration.start(store, project, name, [identity])?
     staged = staging(store, identity, prior_size(store, name), rust_claim(name)?)?
     for output in outputs:
         record_payload(output, producer, provenance)?
@@ -117,8 +119,8 @@ pub def seal_rust(
         clone_into(proof, staged)?
     reaches = reached(store, [Path(artifact).parent().0 for artifact in linked])?
     fact = seal(store, identity, staged, "rust", name, reaches, "rust unit")?
-    register_root(store, project, name, [identity])?
     view_directory(store, fact, directory)?
+    registration.commit([identity])?
     return Ok(fact)
 
 

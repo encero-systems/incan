@@ -8,7 +8,8 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from bakery import claim, fact_file, find, seal, staging
 from bakery_records import Fact
-from bakery_roots import register_root
+from bakery_registration import Registration
+from unit_registration import registration_label
 from callable_products import rust_record_context, select_graph_rust_facts
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import decode_record_key
@@ -120,7 +121,7 @@ pub def prepare_rust_records(
         ["incan.oven.selected-rust-records/1", compiler_fingerprint(toolchain)?, context]
         + scope + demand + native_options,
     )?
-    mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"
+    mark = "selected-rust-records\t" + registration_label(unit)?
     fact = obtain_rust_records(store, identity, mark, unit, toolchain, native_options)?
     cache = required_member(store, fact, FACTS)?
     slots = required_member(store, fact, SLOTS)?
@@ -131,11 +132,12 @@ def obtain_rust_records(
     store: Path, identity: str, mark: str, unit: UnitDescription, toolchain: Toolchain, native_options: list[str],
 ) -> Result[Fact, str]:
     """Keep the extractor's claim until the selected set is registered for this unit."""
+    registration = Registration.start(store, unit.project_root, mark)?
     held = claim(store, identity)?
     fact = match find(store, identity)?:
         Some(ready) => ready
         None => extract_records(store, identity, unit, toolchain, native_options)?
-    register_root(store, unit.project_root, mark, [identity])?
+    registration.commit([identity])?
     return Ok(fact)
 
 

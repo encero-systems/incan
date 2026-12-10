@@ -27,7 +27,8 @@ from bakery import (
     unit_name,
 )
 from bakery_records import Fact
-from bakery_roots import register_root
+from bakery_registration import Registration
+from unit_registration import registration_label
 from features import FeatureRequest
 from json_fields import array, strings
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose, unique
@@ -216,12 +217,13 @@ def compile_retained_library(
     if ordinary_compilation():
         warnings = warning_identity(key)?
         retained.append(warnings)
-    register_root(store, library.project_root, f"library\t{library.package}", retained)?
+    registration = Registration.start(store, library.project_root, registration_label(library)?, retained)?
     completed = select_library(store, identity, library, toolchain, output, key, provider_counts, warnings)?
     # Drop this request's input holds and producer claim before waiting on the output view.
     drop(library)
     if let Some(fact) = completed.library_fact:
         view_directory(store, fact, directory)?
+        registration.commit(retained)?
     return Ok(completed)
 
 def select_library(

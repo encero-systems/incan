@@ -18,6 +18,49 @@ from lowering_record_fixtures import command_proof, proof_count, stop_example_en
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
+from bakery_roots import project_roots
+from home_paths import BakeryLocation
+from store_status import Retained, store_status
+
+
+pub def test_collection_keeps_only_the_current_build_and_test_selection() -> Result[None, str]:
+    """
+    Build the same two Loaves and run one test selection across ten body edits. Collection retains the current
+    program, library and test units. The unchanged follow-up replays the selected program.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    incan_loaf(root.joinpath("leaf"), "leaf", [], "7")?
+    app = incan_program(root.joinpath("app"), [("leaf", "../leaf")], "leaf_value() + 10")?
+    testcase = app.joinpath("tests/test_current.incn")
+    make_directory(testcase.parent())?
+    mut first = Retained()
+    for generation in range(11):
+        value = generation + 10
+        source = "from pub::leaf import leaf_value\n\ndef main() -> None:\n    println(leaf_value() + "
+        write(app.joinpath("src/main.incn"), source + f"{value})\n")?
+        write(testcase, f"def test_current() -> None:\n    println({value})\n    assert {value} >= 10\n")?
+        _ = run(binary(), ["build", ".", "--profile", "release"], app, store)?
+        _ = run(binary(), ["test", testcase.0, "--profile", "release", "-k", "test_current"], app, store)?
+        if generation == 0:
+            stop_example_engine(binary(), store)?
+            _ = run(oven(), ["bakery", "gc", "--keep-days", "0"], app, store)?
+            first = store_status(BakeryLocation(path=store, source="fixture"))?.live
+    stop_example_engine(binary(), store)?
+    before = store_status(BakeryLocation(path=store, source="fixture"))?
+    _ = run(oven(), ["bakery", "gc", "--keep-days", "0"], app, store)?
+    after = store_status(BakeryLocation(path=store, source="fixture"))?
+    assert before.collectable.payload_bytes > 0, "the older generations yielded no reclaimable payloads"
+    assert after.collectable.units == 0
+    assert first.units > 0 and after.live.units == first.units, "superseded units still have registrations"
+    assert after.live.payload_bytes > 0, "the current build lost its payloads"
+    for project in project_roots(store)?:
+        assert not project.orphaned
+    outcome = run(binary(), ["run", ".", "--profile", "release", "--engine-report"], app, store)?
+    assert "27" in outcome.printed.split("\n"), outcome.printed
+    assert proof_count(command_proof(outcome.printed.encode("utf-8"))?, "native_bakes")? == 0
+    return stop_example_engine(binary(), store)
 
 
 pub def test_a_locked_consumer_sees_an_edit_only_after_readmission() -> Result[None, str]:

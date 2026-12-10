@@ -1,5 +1,6 @@
 """Settle one captured program request, select its result and protect the caller's execution roots."""
 
+from bakery_registration import Registration
 from std.fs import Path
 from request_environment import get_or
 from std.primitives.locking import LockGuard
@@ -234,6 +235,12 @@ def selected_program(
     selected = published.snapshot
     # The commit flushed the baked unit's payloads; only now may the executable be viewed.
     view_sealed(store, produced.sealed, pending.command == "run")?
+    if let Some(registration) = take(produced.registration):
+        mut retained = [unit.identity]
+        if unit.warnings != "":
+            retained.append(unit.warnings)
+        let committed: Borrowed[Registration] = registration.as_ref()
+        committed.commit(retained)?
     if produced.native_bakes > 0:
         name = Path(unit.binary).name()
         trace(f"bakery {unit.identity[:12]}: baked program {name} (generation {selected.generation})")

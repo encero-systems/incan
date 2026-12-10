@@ -44,7 +44,8 @@ from bakery import (
     has_files_under,
 )
 from bakery_records import Fact
-from bakery_roots import lease_unit, register_root
+from bakery_registration import Registration, lease_unit
+from unit_registration import registration_label
 from compiler_body_values import SelectedBodyPage
 from compiler_plan_reads import PlanReads
 from compiler_ranked_build import RankedBuildInputs, ranked_build_pages
@@ -208,6 +209,7 @@ pub model Made:
     pub fact: Option[Fact] = None
     pub transaction: Option[Transaction] = None
     pub claim: Option[Rc[LockGuard]] = None
+    pub registration: Option[Rc[Registration]] = None
     # The bakery identity of the executable's unit, which a run of it leases; empty when nothing was baked.
     pub identity: str = ""
     # Uncacheable execution has no bakery payload. Its compiler output stays private until execution ends.
@@ -376,13 +378,34 @@ pub def obtain_executable(
         Some(chosen) => store = chosen
         None => store = bakery()?
     identity = unit_identity(selected)
-    label = f"unit {crate_name(unit)} {unit.kind}"
     mut warnings = ""
     mut retained = [identity]
     if key.compiler != "" and ordinary_compilation():
         warnings = warning_identity(key)?
         retained.append(warnings)
-    register_root(store, unit.project_root, root_registration(unit), retained)?
+    registration = Registration.start(store, unit.project_root, registration_label(unit, shared)?, retained)?
+    mut made = obtain_registered_executable(
+        store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
+        ranked, graph_body_records, records_directory, report_directory, retry, checker_page_count,
+        recheck_provider_callers, recompile, plan_reads, for_execution,
+    )?
+    if made.code == 0:
+        if defer_publication:
+            made.registration = Some(Rc.new(registration))
+        else:
+            registration.commit(retained)?
+    return Ok(made)
+
+
+def obtain_registered_executable(
+    store: Path, identity: str, output: Path, unit: UnitDescription, toolchain: Toolchain, key: Key,
+    warnings: str, shared: bool, defer_publication: bool, ranked: Option[RankedBuildInputs],
+    graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
+    report_directory: Option[Path], retry: Option[NativeUnit], checker_page_count: int,
+    recheck_provider_callers: bool, recompile: bool, plan_reads: PlanReads, for_execution: bool,
+) -> Result[Made, str]:
+    """Reuse or bake the executable while its pending registration leases it and its closure."""
+    label = f"unit {crate_name(unit)} {unit.kind}"
     # 1. An admitted retry keeps its payload only for this exact executable identity.
     payload = retry_payload(retry, identity, output.name())?
     pinned = retry is not None
@@ -799,14 +822,6 @@ pub def test_source_name(unit: UnitDescription) -> str:
     if len(unit.test_batch) > 0:
         return f"{Path(unit.source).stem()}-batch"
     return Path(unit.source).stem()
-
-
-def root_registration(unit: UnitDescription) -> str:
-    """What a unit's latest result is registered as: its crate and kind, and for a test unit also its test source."""
-    registration = f"unit\t{crate_name(unit)}\t{unit.kind}"
-    if unit.kind == "test":
-        return f"{registration}\t{test_source_name(unit)}"
-    return registration
 
 
 pub def executable_view(project: Path, profile: str, directory: str, name: str) -> Path:

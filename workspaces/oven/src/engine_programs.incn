@@ -9,7 +9,6 @@ from rust::std::mem import drop, take
 from engine_body_selection import body_reading, select_bodies, trust_mark_key
 from engine_capture import BuildEpoch, InputRole, SelectedHome
 from bakery_records import Fact
-from bakery_roots import register_root
 from check_pages import check_page_directory, keep_check_pages
 from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
 from compiler_body_values import body_owners_reading
@@ -278,7 +277,6 @@ pub def obtain(
                 len(epoch.declarations) == 0 and view_retry is None
                 and restore_program(store, unit, console, for_execution=for_execution, entry=epoch.roots[0])?
             ):
-                register_indexed_program(store, epoch, unit)?
                 return Ok(ProgramOutcome(code=0, unit=Some(unit), console=console, epoch_reads=epoch_reads))
             indexed_retry = Some(unit)
     preparation = match prepared:
@@ -554,6 +552,7 @@ def settle_record_program(
             transaction=indexed,
             view_transaction=view_records,
             claim=produced.claim,
+            registration=produced.registration,
             prepared_warnings=produced.prepared_warnings,
             stale_readers_retired=retired,
             unit_validations=validations,
@@ -813,6 +812,7 @@ def whole_unit_program(
         epoch_reads=epoch_reads,
         transaction=indexed,
         claim=produced.claim,
+        registration=produced.registration,
         prepared_warnings=produced.prepared_warnings,
         sealed=sealed,
         checker_reuse=summary,
@@ -1034,14 +1034,6 @@ def indexed_program(
                     return Ok(Some(NativeUnit(
                         identity=unit.identity, payload=unit.payload, binary=binary.0, warnings=unit.warnings,
                     )))
-
-
-def register_indexed_program(store: Path, epoch: BuildEpoch, unit: NativeUnit) -> Result[None, str]:
-    """Record the standalone unit for this caller only after successfully restoring its selected payload."""
-    mut retained = [unit.identity]
-    if unit.warnings != "":
-        retained.append(unit.warnings)
-    return register_root(store, Path(epoch.roots[0]).parent().0, f"program\t{Path(unit.binary).name()}", retained)
 
 
 pub def index_program(

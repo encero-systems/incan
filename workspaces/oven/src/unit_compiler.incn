@@ -54,6 +54,7 @@ pub from provider_body_work import PreparedUnitCompletion
 from provider_body_work import ProviderBodyCount
 from scratch import scratch_directory
 from rust_facts import refresh as refresh_rust_facts
+from unit_registration import registration_label
 from shared_link import shared_arguments
 from toolchain import Toolchain
 from native_references import anchor_arguments
@@ -660,7 +661,7 @@ def write_selected_unit(
         else:
             facts = directory.joinpath(f"{name}.rust-facts")
             facts.mkdir(true, true).map_err((error) => f"{facts.0}: {error.message()}")?
-            refresh_rust_facts(bakery()?, facts, ready.project_root)?
+            refresh_rust_facts(bakery()?, facts, ready.project_root, registration_label(ready)?)?
     if described != "" and ready.graph_rust_cache != "":
         generation = fingerprint([described, ready.graph_rust_cache])?
     selected_rust = rust_record_digest(ready.graph_rust_cache)
