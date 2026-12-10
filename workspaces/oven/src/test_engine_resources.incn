@@ -8,6 +8,8 @@ from rust::std::os::unix::net import UnixStream
 from rust::std::process import Child, Command, Stdio
 from rust::std::thread import sleep
 from rust::std::time import Duration
+from std import db
+from std.primitives.crumb import Budget, CrumbFailure
 from pub::incan_platform.children import ChildGrant, ChildTerminal, OwnedChild
 from pub::incan_platform.ipc import Connection
 from pub::incan_platform.probes import DeploymentMemory, MemoryPressure, process_table, process_tree_usage
@@ -260,8 +262,30 @@ pub def test_reservations_report_use_and_waits_and_settle_once() -> Result[None,
     frames = Demand(cpu_tokens=0, memory_bytes=5 * GIB)
     assert granted(resources.reserve("frames", Purpose.Reconstruction, frames, now + 4)?)
     assert waiting(resources.reserve("fourth", Purpose.Activation, half, now + 4)?) == "memory"
+    admitted = reconstruction_spends_reserved_budget(frames.memory_bytes)
     rebuilt = report_of(resources.settle("frames", ReservationEnd.Completed, now + 5))?
     assert rebuilt.purpose == Purpose.Reconstruction and rebuilt.line().startswith("engine resources settled:")
+    assert rebuilt.reserved.memory_bytes == frames.memory_bytes
+    admitted?
+    return Ok(None)
+
+
+model BudgetedRecord:
+    pub value: int
+
+
+def reconstruction_spends_reserved_budget(reserved_bytes: int) -> Result[None, str]:
+    """Refuse malformed claim framing under the active coordinator reservation's byte limit."""
+    mut budget = Budget.create(bytes=reserved_bytes, elements=512, depth=16).map_err((error) => error.message())?
+    match db.read_claim[BudgetedRecord](b"DBRG\x01\x80\x00", budget):
+        Ok(_) => return Err("untrusted claim framing was accepted")
+        Err(error) =>
+            assert error.kind == db.DbFailure.Codec
+            match error.cause:
+                Some(cause) => assert cause.kind == CrumbFailure.Nonminimal
+                None => return Err("claim refusal lost its Crumb failure")
+    left_bytes, left_steps = budget.codec_allowance()
+    assert left_bytes < reserved_bytes and left_steps < 512
     return Ok(None)
 
 
