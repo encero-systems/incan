@@ -3,7 +3,7 @@
 from std.derives.copying import Clone
 from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.descriptions import StoredDescription
+from crate.primitives.crumb.descriptions import StoredDescription, StoredField
 from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
 from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
 from crate.primitives.crumb.encoding_errors import BinaryError
@@ -431,6 +431,7 @@ pub class TypedCellSource with Source[CrumbError]:
     entries: int = 0
     description: Option[StoredDescription] = None
     record: Option[RecordIndex] = None
+    present_outer_option: bool = false
     field_seen: list[bool] = []
     column_views: list[MappedView] = []
     column_origins: list[int] = []
@@ -539,6 +540,17 @@ pub class TypedCellSource with Source[CrumbError]:
 
     def some[V with Reconstruct](mut self) -> Result[Option[V], CrumbError]:
         """Read one optional layer and reconstruct its present child directly."""
+        if self.present_outer_option:
+            match self.node:
+                TypeNode.Container(ContainerKind.Option, arguments) =>
+                    if len(arguments) == 1:
+                        mut child = TypedCellSource.create(
+                            arguments[0], self.view, self.origin, self.dictionary, self.budget,
+                        )
+                        return Ok(Some(V.__reconstruct__(child)?))
+                _ => pass
+            return Err(CrumbError.invalid_input("typed root optional shape"))
+
         mut cursor = self.option_cursor()?
         tag = cursor.byte(self.budget).map_err(as_crumb)?
         if tag == 0:
@@ -681,22 +693,11 @@ pub class TypedCellSource with Source[CrumbError]:
             self.field_seen[selected_field] = true
             if not self.column_present[selected_field]:
                 return Ok(None)
-            mut column_node = field.shape.storage_type.clone()
-            if field.shape.absent == AbsentPolicy.NoneValue:
-                match column_node:
-                    TypeNode.Container(ContainerKind.Option, arguments) =>
-                        if len(arguments) != 1:
-                            return Err(CrumbError.invalid_input("typed optional field shape"))
-                        column_node = arguments[0]
-                    _ => return Err(CrumbError.invalid_input("typed optional field shape"))
-            mut column_child = TypedCellSource.create(
-                column_node,
+            return self.read_present_field[V](
+                field,
                 self.column_views[selected_field],
                 self.column_origins[selected_field],
-                self.dictionary,
-                self.budget,
             )
-            return Ok(Some(V.__reconstruct__(column_child)?))
         index = match self.record:
             None => return Err(CrumbError.invalid_input("typed root model not begun"))
             Some(value) => value
@@ -713,15 +714,14 @@ pub class TypedCellSource with Source[CrumbError]:
             self.budget,
         ).map_err(as_crumb)?
         raw, origin = selected(index.cells, position, self.budget).map_err(as_crumb)?
-        mut node = field.shape.storage_type.clone()
-        if field.shape.absent == AbsentPolicy.NoneValue:
-            match node:
-                TypeNode.Container(ContainerKind.Option, arguments) =>
-                    if len(arguments) != 1:
-                        return Err(CrumbError.invalid_input("typed optional field shape"))
-                    node = arguments[0]
-                _ => return Err(CrumbError.invalid_input("typed optional field shape"))
-        mut child = TypedCellSource.create(node, raw, origin, self.dictionary, self.budget)
+        return self.read_present_field[V](field, raw, origin)
+
+    def read_present_field[V with Reconstruct](
+        self, field: StoredField, view: MappedView, origin: int,
+    ) -> Result[Option[V], CrumbError]:
+        """Lend a present cell with its full type and the outer option layer recorded by the root frame."""
+        mut child = TypedCellSource.create(field.shape.storage_type, view, origin, self.dictionary, self.budget)
+        child.present_outer_option = field.shape.absent == AbsentPolicy.NoneValue
         return Ok(Some(V.__reconstruct__(child)?))
 
     def end_model(mut self) -> Result[None, CrumbError]:
@@ -755,7 +755,16 @@ pub class TypedCellSource with Source[CrumbError]:
         return CrumbError.invalid_input("missing typed field " + str(info.name))
 
     def takes_default(self, info: FieldInfo) -> bool:
-        """Cell sources never invent a missing field default."""
+        """Use an empty default only when both the checked field and admitted description permit it."""
+        if not info.default_is_empty:
+            return false
+        identity = copy_frozen_bytes(info.identity)
+        match self.description:
+            Some(description) =>
+                for field in description.fields:
+                    if field.shape.identity == identity:
+                        return field.shape.absent == AbsentPolicy.Empty
+            None => pass
         return false
 
     def invalid(mut self, error: ValidationError) -> CrumbError:

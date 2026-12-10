@@ -7,11 +7,12 @@ from std.primitives.crumb.registrations import KindRegistry
 from std.primitives.crumb.column_writer import write_columns
 from std.primitives.crumb.typed_columns import TypedColumnWriter
 from std.primitives.crumb.row_writer import write_rows
-from std.primitives.crumb.typed_rows import TypedRowWriter
+from std.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
 from std.primitives.crumb.types import AbsentPolicy
 from std.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
 from std.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Source, VariantInfo, Walk, Walker
 from std.primitives.text import copy_frozen_bytes
+from encoding_test_support import backing, description as record_description, member
 from error_text import crumb_result
 
 
@@ -159,4 +160,60 @@ def test_typed_columns_are_byte_identical_and_reconstruct_without_value_nodes() 
     crumb_result(typed.append(root))?
     actual = crumb_result(typed.finish())?
     assert actual == expected
+    return Ok(None)
+
+
+model PresenceLayout:
+    """The checked fields distinguish optional storage, an empty default, and a required scalar."""
+
+    pub maybe: Option[Option[i8]]
+    pub empty: list[i8] = []
+    pub required: i8 = 5i8
+
+
+def test_typed_row_source_preserves_outer_presence_and_empty_defaults() -> Result[None, str]:
+    """Row presence supplies the outer option only for a present cell and gates an empty default."""
+    fields = PresenceLayout.__fields__()
+    maybe = copy_frozen_bytes(fields[0].identity)
+    empty = copy_frozen_bytes(fields[1].identity)
+    required = copy_frozen_bytes(fields[2].identity)
+    declared = record_description(b"record\x00", [
+        member(maybe, "option<option<i8>>", "none"),
+        member(empty, "list<i8>", "empty"),
+        member(required, "i8"),
+    ])
+    shape = ShapeInfo(
+        name="PresenceLayout",
+        identity=Some(b"record"),
+        renamed_from=NO_RENAMES,
+        renamed_from_lifecycle=None,
+        selector=Some("record@7265636f7264"),
+        spelling=None,
+        fields=fields,
+        variants=NO_VARIANTS,
+    )
+    mut rows: list[RowRecord] = []
+    for cell in [Value.NoneValue, Value.Some([Value.NoneValue]), Value.Some([Value.Some([
+        Value.Integer(IntegerValue.Signed(7i128)),
+    ])])]:
+        rows.append(RowRecord(key=b"record\x00", value=Value.Record([
+            ValueField(identity=maybe, canonical=true, absent=AbsentPolicy.NoneValue, value=cell),
+            ValueField(identity=empty, canonical=true, absent=AbsentPolicy.Empty, value=Value.List([])),
+            ValueField(identity=required, canonical=true, absent=AbsentPolicy.Required,
+                value=Value.Integer(IntegerValue.Signed(7i128))),
+        ])))
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    written = crumb_result(write_rows([declared], rows, registry, false, budget))?
+    reader = crumb_result(TypedRowReader.create(backing(written)?, [], registry, false, budget))?
+    expected: list[Option[Option[Option[i8]]]] = [None, Some(Some(None)), Some(Some(Some(7i8)))]
+    for index in range(len(expected)):
+        mut source = crumb_result(reader.source(index, shape))?
+        crumb_result(source.begin_model(shape))?
+        assert crumb_result(source.field[Option[Option[i8]]](fields[0]))? == expected[index]
+        assert crumb_result(source.field[list[i8]](fields[1]))?.is_none()
+        assert source.takes_default(fields[1])
+        assert crumb_result(source.field[i8](fields[2]))? == Some(7i8)
+        assert not source.takes_default(fields[2])
+        crumb_result(source.end_model())?
     return Ok(None)
