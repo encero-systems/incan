@@ -2,19 +2,19 @@
 # expect-diagnostic: INCAN-T0001
 
 from std.registry import Registry, RegistryEntry, RegistrySubject, SubjectKind
-from catalog import LIMIT
+from catalog import ENABLED
 
 
 @derive(Descriptor)
-model LimitDescriptor:
-    pub limit: int
+model EnabledDescriptor:
+    pub enabled: bool
 
 
-pub static limits: Registry[str, LimitDescriptor] = Registry.define(subjects=[SubjectKind.CompilationUnit])
-pub static limit: RegistryEntry[str, LimitDescriptor] = limits.entry(
+pub static limits: Registry[str, EnabledDescriptor] = Registry.define(subjects=[SubjectKind.CompilationUnit])
+pub static limit: RegistryEntry[str, EnabledDescriptor] = limits.entry(
     key="limit",
     subject=RegistrySubject.current_unit(),
-    descriptor=LimitDescriptor(limit=LIMIT),
+    descriptor=EnabledDescriptor(enabled=ENABLED),
 )
 
 
