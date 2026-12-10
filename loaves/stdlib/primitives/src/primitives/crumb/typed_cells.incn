@@ -23,11 +23,13 @@ pub def model_key(shape: Borrowed[ShapeInfo]) -> Result[bytes, CrumbError]:
     """Require the closed selector of a model before looking up or matching its stored description."""
     key = copy_frozen_bytes(shape.identity)
     if len(key) == 0:
+        detail = match shape.identity_absence:
+            Some(cause) => str(cause)
+            None => "the shape supplies no closed model selector"
         return Err(
             CrumbError(
                 kind=CrumbFailure.MissingModelIdentity,
-                detail="records require a scoped package name and a registry-id"
-                + " when this toolchain has no default registry identity",
+                detail=detail,
             ),
         )
     return Ok(key)

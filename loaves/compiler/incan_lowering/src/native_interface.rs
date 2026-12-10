@@ -86,8 +86,16 @@ impl<'a> InterfacePublication<'a> {
                 let index = file_access::read_text(&path)?;
                 for line in index.lines() {
                     let (part, digest) = line.split_once('\t').ok_or("invalid selected interface part")?;
+                    // Versioned predecessor table names remain in the index until this publication replaces them.
+                    // The current unit inventory below opens only its own names.
+                    let unit_table = part.strip_prefix("unit-").is_some_and(|table| {
+                        !table.is_empty()
+                            && table
+                                .bytes()
+                                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                    });
                     if !valid_interface_digest(digest)
-                        || (!valid_interface_digest(part) && !UnitTable::ALL.iter().any(|table| part == table.name()))
+                        || (!valid_interface_digest(part) && !unit_table)
                         || previous.insert(part.to_owned(), digest.to_owned()).is_some()
                     {
                         return Err("invalid or duplicate selected interface part".into());

@@ -30,6 +30,7 @@ from pub::incan_platform.error_text import io_result
 
 pub const UNIT_DESCRIPTION_SCHEMA: str = "incan.unit/1"
 pub const GRAPH_RUST_RECORDS: str = "graph_rust_records"
+pub const STANDALONE_SCRIPT: str = "standalone_script"
 
 
 pub model UnitLoaf:
@@ -73,6 +74,7 @@ pub model UnitDescription:
     # The selected member and authored project are keyed by the same immutable library directory the Loaf links.
     pub provider_call_shapes: Dict[str, tuple[str, FactFile]] = {}
     pub package: str
+    pub standalone_script: bool = false
     pub version: str
     pub profile: str
     pub declared_features: list[str]
@@ -179,8 +181,8 @@ pub model UnitDescription:
                 return Ok(captured[path.0].text)
         return io_result(path.read_text("utf-8", "strict"))
 
-    pub def to_json(self) -> JsonValue:
-        """The description as the compiler reads it; only a unit that declares access names `toolchain_access`."""
+    pub def to_json(self, include_standalone_script: bool = true) -> JsonValue:
+        """The current compiler description, with a legacy option for the bootstrap compiler's JSON transport."""
         mut fields = {"schema": JsonValue.string(UNIT_DESCRIPTION_SCHEMA), "source": JsonValue.string(self.source), "kind": JsonValue.string(
             self.kind,
         ), "program_entries": texts(self.program_entries), "project_root": JsonValue.string(self.project_root), "source_root": JsonValue.string(
@@ -202,6 +204,8 @@ pub model UnitDescription:
         ), "rust_abi": texts(self.rust_abi)}
         if let Some(registry) = self.registry_id:
             fields["registry_id"] = JsonValue.string(registry)
+        if self.standalone_script and include_standalone_script:
+            fields[STANDALONE_SCRIPT] = JsonValue.bool(true)
         if len(self.cloves) > 0:
             fields["cloves"] = JsonValue.array([clove.to_json() for clove in self.cloves])
         if let Some(target) = self.c_abi_target:
@@ -584,6 +588,7 @@ def single_file_unit(entry: Path, profile: str, standard: list[UnitLoaf]) -> Uni
         project_root=directory.0,
         source_root=directory.0,
         package=entry.stem(),
+        standalone_script=true,
         version="0.0.0",
         profile=profile,
         declared_features=[],

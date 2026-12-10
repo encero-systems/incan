@@ -6,6 +6,7 @@ from rust::std::process import Child, Command, Output, Stdio
 from std.environ import get_or
 from std.fs import Path
 from std.primitives.crumb.values import Metadata, MetadataEntry
+from pub::internal_models.unit_document import decode_unit_document, encode_unit_document
 from files import json_text, read, read_bytes, remove
 from retained_readings import recall
 from store_path_conversion import readmit_payload
@@ -25,7 +26,7 @@ from rust_freshness import compilation_observations, inputs_unchanged, library_k
 from rust_build import linking
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
-from unit import UnitDescription, UnitLoaf
+from unit import STANDALONE_SCRIPT, UnitDescription, UnitLoaf
 from unit_reading import read_unit
 from unit_compiler import crate_name, described_by, graph_body_output_path, plan_record_report_path, write_unit
 from unit_transport import read_unit_document
@@ -1084,6 +1085,12 @@ def verify_record_identity() -> Result[None, str]:
     assert original == ordinary_digest()
     assert unit.to_json().get("registry_id") is None
     assert read_unit(unit.to_json())?.registry_id == None
+    unit.standalone_script = true
+    assert description_digest(unit)? != original
+    standalone = decode_unit_document(encode_unit_document(unit.to_json())?)?
+    assert read_unit(standalone)?.standalone_script
+    assert unit.to_json(include_standalone_script=false).get(STANDALONE_SCRIPT) is None
+    unit.standalone_script = false
     unit.registry_id = Some("sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0")
     declared = description_digest(unit)?
     assert declared != original

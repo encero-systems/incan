@@ -4,7 +4,7 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from files import make_directory, write
+from files import make_directory, read, write
 from scratch import scratch_directory
 
 
@@ -12,13 +12,52 @@ const REGISTRY: str = "sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa6
 const OTHER_REGISTRY: str = "sha256:0073f8c44b82ef7f3f0fd95558bfe9261e8500a2de9e214bc1983cad43c57a67"
 const CUSTOMER: str = "pub model Customer:\n    pub name: Option[str] = None\n"
 const PROBE: str = """
+from std.primitives.crumb import CrumbFailure
+from std.primitives.crumb.typed_cells import model_key
+from std.primitives.reflection import FieldInfo, ShapeInfo, VariantInfo
+
+const NO_RENAMES: FrozenList[FrozenStr] = []
+const NO_FIELDS: FrozenList[FieldInfo] = []
+const NO_VARIANTS: FrozenList[VariantInfo] = []
+
 model Envelope:
     pub customer: Customer
 
 def main() -> None:
-    match Envelope.__fields__()[0].stored_type:
+    info = Envelope.__fields__()[0]
+    match info.stored_type:
         Some(selector) => println(selector)
-        None => println("no selector")
+        None =>
+            shape = ShapeInfo(
+                name="Customer",
+                identity=b"",
+                identity_absence=Some(info.extra["stored_identity_absence"]),
+                renamed_from=NO_RENAMES,
+                renamed_from_lifecycle=None,
+                spelling="",
+                fields=NO_FIELDS,
+                variants=NO_VARIANTS,
+            )
+            match model_key(shape):
+                Ok(_) => assert false, "an empty shape identity was accepted"
+                Err(error) =>
+                    assert error.kind == CrumbFailure.MissingModelIdentity
+                    println(error.detail)
+"""
+
+const SELECTION: str = """
+model Envelope:
+    pub customer: Customer
+    pub state: Status
+
+pub def selection() -> str:
+    \"\"\"Read both closed selectors from their declaring types.\"\"\"
+    mut selections: list[str] = []
+    for info in Envelope.__fields__():
+        match info.stored_type:
+            Some(selector) => selections.append(str(selector))
+            None => selections.append("missing")
+    return "|".join(selections)
 """
 
 
@@ -57,20 +96,157 @@ pub def test_incomplete_package_identities_have_no_stored_selector() -> Result[N
     temporary = scratch_directory()?
     root = temporary.path()
     for package_case in [
-        ("bare", "crm", Some(REGISTRY)),
-        ("default_registry", "example/crm", None),
+        ("bare", "crm", Some(REGISTRY), "the manifest does not declare a scoped package name"),
+        ("default_registry", "example/crm", None,
+            "the manifest does not declare registry-id and the toolchain has no default"),
     ]:
-        directory, package, registry = package_case
+        directory, package, registry, cause = package_case
         app = root.joinpath(directory)
         make_directory(app.joinpath("src"))?
         manifest = project(package, registry) + "\n[project.scripts]\nmain = \"src/main.incn\"\n"
         write(app.joinpath("loaf.toml"), manifest)?
         write(app.joinpath("src/main.incn"), CUSTOMER + PROBE)?
-        assert run_probe(app, "src/main.incn")? == "no selector"
+        assert run_probe(app, "src/main.incn")? == cause
     script = root.joinpath("standalone.incn")
     write(script, CUSTOMER + PROBE)?
-    assert run_probe(root, "standalone.incn")? == "no selector"
+    assert run_probe(root, "standalone.incn")? == "a standalone script has no package manifest"
     return Ok(None)
+
+
+pub def test_stored_selectors_follow_checked_rename_history() -> Result[None, str]:
+    """Keep model and enum selectors through module, package and registry changes and across publication."""
+    temporary = scratch_directory()?
+    root = temporary.path()
+    record = root.joinpath("written.crumb").0
+    original = root.joinpath("original")
+    initial = 'pub model Customer:\n    """An account record."""\n\npub enum Status:\n    Enabled\n'
+    write_revision(original, "example/crm", REGISTRY, "customers", initial)?
+    written = run_probe(original, "src/main.incn", ["write", record])?
+    assert written.startswith("write\n"), written
+    assert Path(record).is_file()
+    expected = written.split("\n")[1]
+    assert expected.startswith("record@c336563362db|enum@"), expected
+
+    history = 'name=["customers.Customer", "customers.Client"], since="0.6", issue="2751"'
+    enum_history = 'name="customers.Status"'
+    for entry in [
+        ("module_move", "example/crm", REGISTRY, ""),
+        ("package_move", "other/crm", REGISTRY, ', package="example/crm"'),
+        ("registry_move", "example/crm", OTHER_REGISTRY, f', registry="{REGISTRY}"'),
+        ("package_and_registry_move", "other/crm", OTHER_REGISTRY, f', package="example/crm", registry="{REGISTRY}"'),
+    ]:
+        directory, package, registry, overrides = entry
+        moved = root.joinpath(directory)
+        revised = (
+            f"pub model Customer [renamed_from {{ {history}{overrides} }}]:\n"
+            + '    """The account record."""\n'
+            + f"\npub enum Status [renamed_from {{ {enum_history}{overrides} }}]:\n"
+            + '    Active [renamed_from="Enabled"]\n'
+            + '\ndef body_only() -> int:\n    return 17\n'
+        )
+        write_revision(moved, package, registry, "clients", revised)?
+        assert run_probe(moved, "src/main.incn", ["read", record])? == "read\n" + expected
+
+        edited = revised.replace("The account record.", "One account record.")
+        write_revision(moved, package, registry, "clients", edited)?
+        assert run_probe(moved, "src/main.incn")? == expected
+        write_revision(moved, package, registry, "clients", edited.replace("return 17", "return 29"))?
+        assert run_probe(moved, "src/main.incn")? == expected
+    return Ok(None)
+
+
+pub def test_conflicting_declaration_and_variant_rename_claims_are_refused() -> Result[None, str]:
+    """Refuse live earlier names and competing claims on the same historical name."""
+    temporary = scratch_directory()?
+    root = temporary.path()
+    source = """
+model Bill:
+    pub number: int
+
+model Invoice [renamed_from="Bill"]:
+    pub number: int
+
+model Receipt [renamed_from="Document"]:
+    pub number: int
+
+enum Form [renamed_from="Document"]:
+    Visible
+
+enum Status:
+    Enabled
+    Active [renamed_from="Enabled"]
+    Paused [renamed_from="Old"]
+    Removed [renamed_from="Old"]
+
+def main() -> None:
+    pass
+"""
+    refused = root.joinpath("refused")
+    make_directory(refused.joinpath("src"))?
+    write(refused.joinpath("loaf.toml"), project("refused", None)
+        + '\n[project.scripts]\nmain = "src/main.incn"\n')?
+    write(refused.joinpath("src/main.incn"), source)?
+    match run_probe(refused, "src/main.incn"):
+        Ok(_) => return Err("accepted conflicting declaration and variant histories")
+        Err(diagnostic) =>
+            assert "Bill' is still declared" in diagnostic, diagnostic
+            assert "Document' is claimed twice" in diagnostic, diagnostic
+            assert "earlier variant 'Enabled' is still declared" in diagnostic, diagnostic
+            assert "earlier variant 'Old' is claimed twice" in diagnostic, diagnostic
+
+    app = root.joinpath("cross_module")
+    make_directory(app.joinpath("src"))?
+    write(app.joinpath("loaf.toml"), project("example/crm", Some(REGISTRY))
+        + '\n[project.scripts]\nmain = "src/main.incn"\n')?
+    write(app.joinpath("src/old.incn"), "pub model Bill:\n    pub number: int\n")?
+    write(app.joinpath("src/main.incn"), """
+from old import Bill
+
+model Invoice [renamed_from="old.Bill"]:
+    pub number: int
+
+def main() -> None:
+    println(Bill(number=1).number)
+""")?
+    match run_probe(app, "src/main.incn"):
+        Ok(_) => return Err("accepted an earlier name that still exists in another module")
+        Err(diagnostic) => assert "earlier name 'old.Bill' is still declared" in diagnostic, diagnostic
+    return Ok(None)
+
+
+def write_revision(
+    app: Path, package: str, registry: str, module: str, declarations: str,
+) -> Result[None, str]:
+    """Publish the revision and compare its selection with that of a separate client Loaf."""
+    producer = app.joinpath("producer")
+    make_directory(producer.joinpath("src"))?
+    write(producer.joinpath("loaf.toml"), project(package, Some(registry)))?
+    write(producer.joinpath("src/lib.incn"), f"pub from crate.{module} import Customer, Status, selection\n")?
+    write(producer.joinpath(f"src/{module}.incn"), declarations + SELECTION)?
+
+    make_directory(app.joinpath("src"))?
+    manifest = project("client", None) + "\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    edges = '\n[dependencies]\ncatalog = { path = "producer" }\n[workspace]\nmembers = ["producer"]\n'
+    write(app.joinpath("loaf.toml"), manifest + edges)?
+    write(app.joinpath("src/record_io.incn"), read(Path("tests/fixtures/record_package_identity/record_io.incn"))?)?
+    return write(
+        app.joinpath("src/main.incn"),
+        f"from pub::catalog.{module} import Customer, Status, selection as producer_selection\n"
+        + "from std.environ import args\nfrom std.fs import Path\nfrom record_io import record_io\n"
+        + SELECTION
+        + """
+def main() -> Result[None, str]:
+    selected = selection()
+    assert selected == producer_selection()
+    arguments = args().map_err((error) => str(error))?
+    if len(arguments) > 1:
+        assert len(arguments) == 3
+        record_io(arguments[1], Path(arguments[2]), selected.split("|")[0])?
+        println(arguments[1])
+    println(selected)
+    return Ok(None)
+""",
+    )
 
 
 def write_producer(app: Path, package: str, registry: Option[str]) -> Result[None, str]:
@@ -98,13 +274,16 @@ def project(package: str, registry: Option[str]) -> str:
         None => return manifest
 
 
-def run_probe(directory: Path, entry: str) -> Result[str, str]:
+def run_probe(directory: Path, entry: str, arguments: list[str] = []) -> Result[str, str]:
     """Run the test's compiler entry point and return the reflected field selector."""
     home = get_or("INCAN_HOME", "")
     binary = get_or("OVEN_ENGINE_BINARY", f"{home}/bin/incan")
+    mut invocation = ["run", entry, "--profile", "release"]
+    if len(arguments) > 0:
+        invocation += ["--"] + arguments
     output = Command
         .new(binary)
-        .args(["run", entry, "--profile", "release"])
+        .args(invocation)
         .current_dir(directory.0)
         .output()
         .map_err((error) => str(error))?

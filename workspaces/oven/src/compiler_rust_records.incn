@@ -22,7 +22,7 @@ from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_r
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
 from toolchain import Toolchain
-from unit import GRAPH_RUST_RECORDS, UnitDescription
+from unit import GRAPH_RUST_RECORDS, STANDALONE_SCRIPT, UnitDescription
 from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
 from unit_sources import SourceGraph
 from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
@@ -37,7 +37,8 @@ const SLOTS: str = "slots.jsonl"
 
 pub def supports_rust_records(toolchain: Borrowed[Toolchain]) -> bool:
     """The selected descriptor schema proves the driver reads graph Rust records."""
-    return toolchain.unit_descriptor_schema == GRAPH_RUST_RECORDS
+    schema = toolchain.unit_descriptor_schema
+    return schema == STANDALONE_SCRIPT or schema == GRAPH_RUST_RECORDS
 
 
 pub model SelectedRustRecords:

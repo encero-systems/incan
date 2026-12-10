@@ -101,15 +101,13 @@ def view_of(data: bytes) -> Result[MappedView, str]:
 
 
 def refuses[T](result: Result[T, CrumbError], expected: CrumbFailure) -> Result[None, str]:
-    """Require the model-level failure category and the missing-identity guidance."""
+    """Require the model-level failure category and guidance for the supplied shape."""
     match result:
         Ok(_) => return Err("typed codec admitted the wrong model identity")
         Err(error) =>
             assert error.kind == expected, error.message()
             if expected == CrumbFailure.MissingModelIdentity:
-                assert "scoped package name" in error.detail
-                assert "registry-id" in error.detail
-                assert "no default registry identity" in error.detail
+                assert error.detail == "the shape supplies no closed model selector"
     return Ok(None)
 
 

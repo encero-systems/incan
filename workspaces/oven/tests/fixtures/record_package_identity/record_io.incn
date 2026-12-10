@@ -1,0 +1,75 @@
+"""Write a typed Crumb record in one compiler invocation and read it in another."""
+
+from std.fs import Path
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.identity import closed_selector
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.selectors import parse_type
+from std.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
+from std.primitives.crumb.values import Metadata, MetadataEntry
+from std.primitives.reflection import FieldInfo, ShapeInfo, VariantInfo
+from std.primitives.text import copy_frozen_bytes
+from std.primitives.views import MappedFile
+
+
+const KEY: FrozenBytes = b"\xc3\x36\x56\x33\x62\xdb\x00"
+const NO_RENAMES: FrozenList[FrozenStr] = []
+const NO_FIELDS: FrozenList[FieldInfo] = []
+const NO_VARIANTS: FrozenList[VariantInfo] = []
+
+
+pub def record_io(action: str, path: Path, selector: str) -> Result[None, str]:
+    """Require the reflected selector when writing or opening an independently encoded record."""
+    mut budget = crumb(Budget.create(1048576, 1048576, 64))?
+    value_type = crumb(parse_type(selector, budget))?
+    key = crumb(closed_selector(value_type, budget))?
+    assert key == copy_frozen_bytes(KEY), selector
+    registry = crumb(KindRegistry.create([], budget))?
+    shape = ShapeInfo(
+        name="Customer",
+        identity=KEY,
+        renamed_from=NO_RENAMES,
+        renamed_from_lifecycle=None,
+        spelling="",
+        fields=NO_FIELDS,
+        variants=NO_VARIANTS,
+    )
+    if action == "write":
+        mut writer = crumb(TypedRowWriter.create([description(key)], registry, false, budget))?
+        mut root = crumb(writer.root(shape))?
+        crumb(root.begin_model(shape))?
+        crumb(root.end_model())?
+        crumb(writer.append(root))?
+        _ = path.write_bytes(crumb(writer.finish())?).map_err((error) => error.message())?
+        return Ok(None)
+
+    data = path.read_bytes().map_err((error) => error.message())?
+    owner = MappedFile.owned(data)?
+    if let Some(view) = owner.view(0, owner.len()):
+        reader = crumb(TypedRowReader.create(view, [], registry, false, budget))?
+        mut source = crumb(reader.source(0, shape))?
+        crumb(source.begin_model(shape))?
+        return crumb(source.end_model())
+    return Err("the written record could not be mapped")
+
+
+def description(key: bytes) -> Description:
+    """Retain the declaration and selector as they were spelled before the move."""
+    return Description(
+        metadata=Metadata.Map(
+            [
+                MetadataEntry(key="kind", value=Metadata.Text("Record")),
+                MetadataEntry(key="nominal", value=Metadata.Binary(key)),
+                MetadataEntry(key="path", value=Metadata.Text("customers.Customer")),
+                MetadataEntry(key="properties", value=Metadata.Map([])),
+                MetadataEntry(key="fields", value=Metadata.List([])),
+            ],
+        ),
+        mode=DescriptionMode.Inline,
+    )
+
+
+def crumb[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Forward the codec's refusal without changing the selected shape."""
+    return result.map_err((error) => error.message())

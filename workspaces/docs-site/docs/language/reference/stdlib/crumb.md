@@ -381,6 +381,6 @@ A failed finite admission returns no partial set or unchecked selection. This su
 | `reader.len() -> int` | The number of roots. |
 | `reader.source(index: int, shape: ShapeInfo) -> Result[TypedCellSource, CrumbError]` | A typed source for the root at `index`. |
 
-`writer.root` and `reader.source` return `MissingModelIdentity` for an empty `shape.identity`. `reader.source` returns `ModelIdentityMismatch` when the selected root's closed selector differs from the requested one. The typed cell writer and source also compare the selector at `begin_model`.
+`writer.root` and `reader.source` return `MissingModelIdentity` for an empty `shape.identity`. Its detail is `shape.identity_absence` when supplied, with a generic description for handwritten shapes without a cause. Known causes include a standalone script, an unscoped package name, and a missing `registry-id` on a toolchain without a default registry ID. `reader.source` returns `ModelIdentityMismatch` when the selected root's closed selector differs from the requested one. The typed cell writer and source also compare the selector at `begin_model`.
 
 For application-level checks on restored data, see [Authorizing restored records](../../explanation/reflection.md#authorizing-restored-records).

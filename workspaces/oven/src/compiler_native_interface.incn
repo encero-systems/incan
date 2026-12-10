@@ -114,9 +114,9 @@ def digest_text(value: str) -> bool:
     return len(value) == 64 and characters_in(value, "0123456789abcdef")
 
 def part_name(value: str) -> bool:
-    """A module digest or a unit table name is safe as a single path component."""
+    """A module digest or a versioned unit table name is safe as a single path component."""
     if value.startswith("unit-"):
-        return len(value) > 5 and characters_in(value[5:], "abcdefghijklmnopqrstuvwxyz-")
+        return len(value) > 5 and characters_in(value[5:], "abcdefghijklmnopqrstuvwxyz0123456789-")
     return digest_text(value)
 
 def characters_in(value: str, alphabet: str) -> bool:

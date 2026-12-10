@@ -42,7 +42,7 @@ An Incan model returned in the frozen list from `__fields__()`. `std.primitives.
 | `default_is_empty` | `bool` | Whether the source default is a literal empty list, dictionary, tuple or set; strings, bytes, missing defaults and unevaluated expressions are false |
 | `position` | `int` | Zero-based slot before the public view removes private fields; class slots follow the checked parent-first layout |
 | `renamed_from_lifecycle` | `Option[LifecycleInfo]` | The rename block's descriptive labels; absent when no lifecycle labels are declared |
-| `extra` | `FrozenDict[FrozenStr, FrozenStr]` | Additional metadata; empty |
+| `extra` | `FrozenDict[FrozenStr, FrozenStr]` | Contains `stored_identity_absence` when a nested source declaration has no persistent owning namespace |
 
 Notes:
 
@@ -144,7 +144,7 @@ A present optional field is `Some(None)` when `V=Option[T]`; a missing field is 
 
 ### Shape carriers
 
-`ShapeInfo` fields are `name: FrozenStr`, `identity: FrozenBytes`, `renamed_from: FrozenList[FrozenStr]`, `renamed_from_lifecycle: Option[LifecycleInfo]`, `spelling: FrozenStr`, `fields: FrozenList[FieldInfo]` and `variants: FrozenList[VariantInfo]`. All are supplied explicitly. Static `ShapeInfo.of[T with Walk]() -> ShapeInfo` calls the adopter's `__shape__()`.
+`ShapeInfo` fields are `name: FrozenStr`, `identity: FrozenBytes`, `renamed_from: FrozenList[FrozenStr]`, `renamed_from_lifecycle: Option[LifecycleInfo]`, `spelling: FrozenStr`, `fields: FrozenList[FieldInfo]`, `variants: FrozenList[VariantInfo]` and `identity_absence: Option[FrozenStr]`. The last field defaults to `None` and carries the cause of an absent selector when known. Static `ShapeInfo.of[T with Walk]() -> ShapeInfo` calls the adopter's `__shape__()`.
 
 `VariantInfo` fields are `name: FrozenStr`, `identity: FrozenBytes`, `description: Option[FrozenStr]`, `fields: FrozenList[FieldInfo]`, `extra: FrozenDict[FrozenStr, FrozenStr]`, `renamed_from: FrozenList[FrozenStr]` and `renamed_from_lifecycle: Option[LifecycleInfo]`. All are supplied explicitly.
 
