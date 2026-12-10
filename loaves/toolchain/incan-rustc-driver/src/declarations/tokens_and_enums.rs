@@ -52,6 +52,7 @@ pub(crate) fn type_tokens(ty: &ast::Ty) -> Vec<ast::tokenstream::AttrTokenTree> 
             tokens
         }
         ast::TyKind::FnPtr(pointer) => function_pointer_tokens(pointer, ty.span),
+        ast::TyKind::TraitObject(bounds, _) => trait_object_tokens(bounds, ty.span),
         ast::TyKind::Slice(element) => vec![AttrTokenTree::Delimited(
             DelimSpan::from_single(ty.span),
             DelimSpacing::new(Spacing::Alone, Spacing::Alone),
@@ -59,7 +60,7 @@ pub(crate) fn type_tokens(ty: &ast::Ty) -> Vec<ast::tokenstream::AttrTokenTree> 
             AttrTokenStream::new(type_tokens(element)),
         )],
         _ => {
-            unreachable!("the admitted AST type builder emits paths, tuples, references, slices, and function pointers")
+            unreachable!("the admitted AST type builder emits paths, tuples, references, slices, and callable types")
         }
     }
 }
@@ -96,30 +97,65 @@ fn path_tokens(qualified: Option<&ast::QSelf>, path: &ast::Path, span: Span) -> 
     tokens
 }
 
-/// Mirror the safe, ordinary function-pointer AST builder's exact inputs and output without inventing token types.
-/// Borrowed signature components recurse through the same reference and container token projection as other fields.
+/// Mirror a native object's checked trait bounds and the storage lifetime introduced by the owning field.
+fn trait_object_tokens(bounds: &[ast::GenericBound], span: Span) -> Vec<ast::tokenstream::AttrTokenTree> {
+    use ast::token::{Token, TokenKind};
+    use ast::tokenstream::{AttrTokenTree, Spacing};
+
+    let mut tokens = vec![keyword_token("dyn", span)];
+    for (index, bound) in bounds.iter().enumerate() {
+        if index != 0 {
+            tokens.push(AttrTokenTree::Token(Token::new(TokenKind::Plus, span), Spacing::Alone));
+        }
+        match bound {
+            ast::GenericBound::Trait(bound) => tokens.extend(path_tokens(None, &bound.trait_ref.path, span)),
+            ast::GenericBound::Outlives(lifetime) => {
+                tokens.push(AttrTokenTree::Token(
+                    Token::new(
+                        TokenKind::Lifetime(lifetime.ident.name, ast::token::IdentIsRaw::No),
+                        span,
+                    ),
+                    Spacing::Alone,
+                ));
+            }
+            _ => unreachable!("checked callable objects have only trait and lifetime bounds"),
+        }
+    }
+    tokens
+}
+
+/// Mirror a function pointer's exact inputs and output, preserving references nested in its signature.
 pub(super) fn function_pointer_tokens(pointer: &ast::FnPtrTy, span: Span) -> Vec<ast::tokenstream::AttrTokenTree> {
+    let mut tokens = vec![keyword_token("fn", span)];
+    tokens.extend(callable_argument_tokens(
+        pointer.decl.inputs.iter().map(|parameter| parameter.ty.as_ref()),
+        &pointer.decl.output,
+        span,
+    ));
+    tokens
+}
+
+/// Preserve the same parenthesized signature grammar for pointers and the native Fn-family bounds.
+fn callable_argument_tokens<'a>(
+    inputs: impl IntoIterator<Item = &'a ast::Ty>,
+    output: &ast::FnRetTy,
+    span: Span,
+) -> Vec<ast::tokenstream::AttrTokenTree> {
     use ast::token::{Delimiter, Token, TokenKind};
     use ast::tokenstream::{AttrTokenStream, AttrTokenTree, DelimSpacing, DelimSpan, Spacing};
 
-    // ---- Signature inputs ----
     let mut parameters = Vec::new();
-    for parameter in &pointer.decl.inputs {
-        parameters.extend(type_tokens(&parameter.ty));
+    for parameter in inputs {
+        parameters.extend(type_tokens(parameter));
         parameters.push(AttrTokenTree::Token(Token::new(TokenKind::Comma, span), Spacing::Alone));
     }
-    let mut tokens = vec![
-        keyword_token("fn", span),
-        AttrTokenTree::Delimited(
-            DelimSpan::from_single(span),
-            DelimSpacing::new(Spacing::Alone, Spacing::Alone),
-            Delimiter::Parenthesis,
-            AttrTokenStream::new(parameters),
-        ),
-    ];
-
-    // ---- Signature output ----
-    if let ast::FnRetTy::Ty(output) = &pointer.decl.output {
+    let mut tokens = vec![AttrTokenTree::Delimited(
+        DelimSpan::from_single(span),
+        DelimSpacing::new(Spacing::Alone, Spacing::Alone),
+        Delimiter::Parenthesis,
+        AttrTokenStream::new(parameters),
+    )];
+    if let ast::FnRetTy::Ty(output) = output {
         tokens.push(AttrTokenTree::Token(
             Token::new(TokenKind::RArrow, span),
             Spacing::Alone,
@@ -139,8 +175,11 @@ pub(super) fn generic_argument_tokens(
 ) -> Vec<ast::tokenstream::AttrTokenTree> {
     use ast::token::{Token, TokenKind};
     use ast::tokenstream::{AttrTokenTree, Spacing};
+    if let ast::GenericArgs::Parenthesized(arguments) = arguments {
+        return callable_argument_tokens(arguments.inputs.iter().map(Box::as_ref), &arguments.output, span);
+    }
     let ast::GenericArgs::AngleBracketed(angle) = arguments else {
-        unreachable!("the admitted AST type builder emits only angle-bracketed type arguments")
+        unreachable!("the admitted AST type builder emits only type arguments or callable signatures")
     };
     let mut tokens = vec![AttrTokenTree::Token(Token::new(TokenKind::Lt, span), Spacing::Alone)];
     for (index, argument) in angle.args.iter().enumerate() {

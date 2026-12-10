@@ -265,11 +265,16 @@ pub(crate) fn model_items(
 /// contract. Callable signatures bind their own inputs and are deliberately not traversed.
 fn stores_exclusive_view(ty: &PlanType) -> bool {
     match ty {
+        PlanType::List(leaf, _) | PlanType::Set(leaf) => stores_exclusive_view(&super::list_leaf_type(leaf)),
+        PlanType::Dict(key, value) => {
+            stores_exclusive_view(&super::list_leaf_type(key)) || stores_exclusive_view(&super::list_leaf_type(value))
+        }
         PlanType::Tuple(elements) => elements
             .iter()
             .any(|element| stores_exclusive_view(&tuple_element_type(&element))),
         PlanType::NativeArray(elements, _) | PlanType::Boxed(elements) => elements.iter().any(stores_exclusive_view),
-        PlanType::TupleMutRef(_)
+        PlanType::ExclusiveClosure(_)
+        | PlanType::TupleMutRef(_)
         | PlanType::ScalarMutRef(_)
         | PlanType::StringMutRef
         | PlanType::EnumMutRef(..)

@@ -177,7 +177,13 @@ pub fn call_callable_place(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let callable = scalar_place(builder, &held.place, span)?;
+    let indexed = crate::element_places::is_element_place(builder, &held.place)?;
+    let callable = if indexed && held.fact == OwnershipFact::MutBorrow {
+        let borrowed = crate::element_borrows::mutable_element_place(builder, &held.place, span)?;
+        crate::scalar_reads::scalar_storage_place(&builder.locals, &builder.reference_values, borrowed)?
+    } else {
+        scalar_place(builder, &held.place, span)?
+    };
     let signature = callable_signature(&place_type(&builder.locals, &callable))?;
     let Some(result) = signature.last().cloned() else {
         return Err("invalid Body IR callable signature without return type".into());

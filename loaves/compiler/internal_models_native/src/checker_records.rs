@@ -32,6 +32,8 @@ const PRIOR_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam2\x00";
 const CALLS_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam3\x00";
 const PROOF_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam4\x00";
 const GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam5\x00";
+const STORED_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam6\x00";
+const MAX_STORED_EVIDENCE_BYTES: usize = 1_048_576;
 const MAX_PROOF_BYTES: usize = 65_536;
 
 const FAMILIES: [&str; 32] = [
@@ -299,9 +301,20 @@ fn graph_namespace_description(version: i64) -> Description {
             )
         }
         _ => {
+            if version == 6 {
+                fields.push(ModelField::new(b"stores", "stored_callable_evidence", "binary"));
+            }
             fields.push(ModelField::new(b"warn__", "warnings", "binary"));
             fields.push(ModelField::new(b"zproof", "identity_proof", "binary"));
-            model_description(GRAPH_NAMESPACE_SELECTOR, "incan.checker-graph-namespace/5", &fields)
+            if version == 6 {
+                model_description(
+                    STORED_GRAPH_NAMESPACE_SELECTOR,
+                    "incan.checker-graph-namespace/6",
+                    &fields,
+                )
+            } else {
+                model_description(GRAPH_NAMESPACE_SELECTOR, "incan.checker-graph-namespace/5", &fields)
+            }
         }
     }
 }
@@ -658,12 +671,22 @@ pub fn encode_graph_namespace_with_warnings(
     }
     if !value.identity_proof.is_empty() {
         (version, key) = (4, PROOF_GRAPH_NAMESPACE_SELECTOR);
-        if !warnings.is_empty() {
+        if !value.stored_callable_evidence.is_empty() {
+            if value.stored_callable_evidence.len() > MAX_STORED_EVIDENCE_BYTES {
+                return Err(Limit);
+            }
+            (version, key) = (6, STORED_GRAPH_NAMESPACE_SELECTOR);
+            fields.push(required_value(
+                b"stores",
+                Value::Binary(value.stored_callable_evidence.clone()),
+            ));
+            fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
+        } else if !warnings.is_empty() {
             (version, key) = (5, GRAPH_NAMESPACE_SELECTOR);
             fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
         }
         fields.push(required_value(b"zproof", Value::Binary(value.identity_proof.clone())));
-    } else if !warnings.is_empty() {
+    } else if !warnings.is_empty() || !value.stored_callable_evidence.is_empty() {
         return Err(Malformed);
     }
     let record = RowRecord {
@@ -685,6 +708,7 @@ pub fn decode_graph_namespace_value(encoded: &[u8]) -> Result<GraphNamespaceValu
         module: value.module,
         interface: view_bytes(&value.interface),
         identity_proof: value.identity_proof,
+        stored_callable_evidence: value.stored_callable_evidence,
         body_ir: view_bytes(&value.body_ir),
         lowering_inputs: value.lowering_inputs,
         package_roots: value.package_roots,
@@ -704,12 +728,14 @@ pub fn decode_owned_namespace_view(encoded: &[u8]) -> Result<GraphNamespaceView,
 pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(6),
         graph_namespace_description(5),
         graph_namespace_description(4),
         graph_namespace_description(3),
     ];
     let rows = admit_rows_view(view, &descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
     let width = match row_key(&rows, 0).as_slice() {
+        STORED_GRAPH_NAMESPACE_SELECTOR => 9,
         GRAPH_NAMESPACE_SELECTOR => 8,
         PROOF_GRAPH_NAMESPACE_SELECTOR => 7,
         CALLS_GRAPH_NAMESPACE_SELECTOR => 6,
@@ -725,6 +751,7 @@ pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFa
 pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(6),
         graph_namespace_description(5),
         graph_namespace_description(4),
         graph_namespace_description(3),
@@ -735,13 +762,14 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         return Err(Malformed);
     }
     let key = row_key(&rows, 0);
-    let has_warnings = key == GRAPH_NAMESPACE_SELECTOR;
+    let has_storage = key == STORED_GRAPH_NAMESPACE_SELECTOR;
+    let has_warnings = has_storage || key == GRAPH_NAMESPACE_SELECTOR;
     let has_proof = has_warnings || key == PROOF_GRAPH_NAMESPACE_SELECTOR;
     let current = has_proof || key == CALLS_GRAPH_NAMESPACE_SELECTOR;
     if !current && key != PRIOR_GRAPH_NAMESPACE_SELECTOR {
         return Err(Malformed);
     }
-    let width = 5 + i64::from(current) + i64::from(has_proof) + i64::from(has_warnings);
+    let width = 5 + i64::from(current) + i64::from(has_proof) + i64::from(has_warnings) + i64::from(has_storage);
     if row_field_count(&rows, 0) != width {
         return Err(Malformed);
     }
@@ -749,7 +777,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
     let field = |budget: &mut _, identity: &[u8]| read_field_at(&rows, 0, &identity.to_vec(), budget);
     let warnings = if has_warnings {
         let warnings = binary(&mut budget, b"warn__").map_err(|_| Malformed)?;
-        if view_len(&warnings) == 0 {
+        if !has_storage && view_len(&warnings) == 0 {
             return Err(Malformed);
         }
         Some(warnings)
@@ -764,6 +792,15 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         }
         proof = view_bytes(&proof_view);
     }
+    let stored_callable_evidence = if has_storage {
+        let evidence = binary(&mut budget, b"stores").map_err(|_| Malformed)?;
+        if view_len(&evidence) == 0 || view_len(&evidence) > record_length(MAX_STORED_EVIDENCE_BYTES) {
+            return Err(Malformed);
+        }
+        view_bytes(&evidence)
+    } else {
+        Vec::new()
+    };
     let body_ir = binary(&mut budget, b"bodyir").map_err(|_| Malformed)?;
     let interface = binary(&mut budget, b"iface_").map_err(|_| Malformed)?;
     let mut call_reads = Vec::new();
@@ -792,6 +829,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         module,
         interface,
         identity_proof: proof,
+        stored_callable_evidence,
         body_ir,
         lowering_inputs,
         package_roots: roots,

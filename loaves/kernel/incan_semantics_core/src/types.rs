@@ -128,6 +128,11 @@ pub enum IncanType {
 }
 
 impl IncanType {
+    /// Whether calls through this stored view need exclusive access to its environment.
+    pub fn stored_callable_requires_mut(&self) -> bool {
+        matches!(self, Self::Generic { base, .. } if base == MUTABLE_CALLABLE_STORAGE)
+    }
+
     /// Read the signature of a stored callable without replacing the type of its place.
     pub fn callable_view_signature(&self) -> &Self {
         if let Self::Generic { base, args } = self

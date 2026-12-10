@@ -11,6 +11,7 @@ use internal_models_bindings::{Description, Value};
 
 const OLD_SELECTOR: &[u8] = b"grnmh1\x00";
 const SELECTOR: &[u8] = b"grnmh2\x00";
+const STORAGE_SELECTOR: &[u8] = b"grnmh3\x00";
 const MAX_PROOF_BYTES: usize = 65_536;
 const MAX_ENTRIES: usize = 4096;
 
@@ -24,28 +25,35 @@ pub struct NamespaceHeaderValue {
     pub lowering_inputs: Vec<Vec<String>>,
     pub package_roots: Vec<String>,
     pub call_reads: Vec<SettledCallRead>,
+    pub stored_callable_evidence: Vec<u8>,
 }
 crate::incan_debug::incan_debug!(NamespaceHeaderValue {
     module,
     identity_proof,
     lowering_inputs,
     package_roots,
-    call_reads
+    call_reads,
+    stored_callable_evidence
 });
 
 /// Describe the header and the diagnostics that can be delivered without opening the checked namespace frame.
-fn description(warnings: bool) -> Description {
+fn description(version: u8) -> Description {
     let mut fields = vec![
         ModelField::new(b"calls_", "call_reads", "list<tuple<string,string,string>>"),
         ModelField::new(b"inputs", "lowering_inputs", "list<string>"),
         ModelField::new(b"module", "module", "string"),
         ModelField::new(b"roots_", "package_roots", "list<string>"),
     ];
-    if warnings {
+    if version >= 3 {
+        fields.push(ModelField::new(b"stores", "stored_callable_evidence", "binary"));
+    }
+    if version >= 2 {
         fields.push(ModelField::new(b"warn__", "warnings", "binary"));
     }
     fields.push(ModelField::new(b"zproof", "identity_proof", "binary"));
-    let (selector, path) = if warnings {
+    let (selector, path) = if version >= 3 {
+        (STORAGE_SELECTOR, "incan.checker-graph-namespace-header/3")
+    } else if version == 2 {
         (SELECTOR, "incan.checker-graph-namespace-header/2")
     } else {
         (OLD_SELECTOR, "incan.checker-graph-namespace-header/1")
@@ -109,14 +117,21 @@ fn encode_header(value: &NamespaceHeaderValue, warnings: &[u8]) -> Result<Vec<u8
             Value::List(value.package_roots.iter().cloned().map(Value::Text).collect()),
         ),
     ];
-    let selector = if warnings.is_empty() {
-        OLD_SELECTOR
+    let (selector, version) = if !value.stored_callable_evidence.is_empty() {
+        fields.push(required_value(
+            b"stores",
+            Value::Binary(value.stored_callable_evidence.clone()),
+        ));
+        fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
+        (STORAGE_SELECTOR, 3)
+    } else if warnings.is_empty() {
+        (OLD_SELECTOR, 1)
     } else {
         fields.push(required_value(b"warn__", Value::Binary(warnings.to_vec())));
-        SELECTOR
+        (SELECTOR, 2)
     };
     fields.push(required_value(b"zproof", Value::Binary(value.identity_proof.clone())));
-    encode_graph_row(selector, &description(!warnings.is_empty()), fields)
+    encode_graph_row(selector, &description(version), fields)
 }
 
 /// Decode and validate one namespace header.
@@ -128,7 +143,7 @@ pub fn decode_namespace_header(encoded: &[u8]) -> Result<NamespaceHeaderValue, S
 pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(NamespaceHeaderValue, Vec<u8>), String> {
     let [row]: [_; 1] = decode_rows(
         encoded,
-        &vec![description(true), description(false)],
+        &vec![description(3), description(2), description(1)],
         MAX_GRAPH_RECORD_BYTES,
     )?
     .try_into()
@@ -136,7 +151,19 @@ pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(Namespac
     let Value::Record(mut fields) = row.value else {
         return Err("checked namespace header is not a record".into());
     };
+    let stored_callable_evidence = if row.key.as_slice() == STORAGE_SELECTOR && fields.len() == 7 {
+        match fields.remove(4).value {
+            Value::Binary(evidence) if !evidence.is_empty() => evidence,
+            _ => return Err("checked namespace header has no stored callable evidence".into()),
+        }
+    } else {
+        Vec::new()
+    };
     let warnings = match row.key.as_slice() {
+        STORAGE_SELECTOR if fields.len() == 6 => match fields.remove(4).value {
+            Value::Binary(warnings) => warnings,
+            _ => return Err("checked namespace header has invalid warnings".into()),
+        },
         SELECTOR if fields.len() == 6 => match fields.remove(4).value {
             Value::Binary(warnings) if !warnings.is_empty() => warnings,
             _ => return Err("checked namespace header has no warning value".into()),
@@ -160,6 +187,7 @@ pub fn decode_namespace_header_with_warnings(encoded: &[u8]) -> Result<(Namespac
         lowering_inputs: flattened.chunks_exact(2).map(<[String]>::to_vec).collect(),
         package_roots: items(&roots.value)?.iter().map(text).collect::<Result<Vec<_>, _>>()?,
         call_reads: decoded_call_reads(&calls.value).map_err(|fault| format!("{fault:?}"))?,
+        stored_callable_evidence,
     };
     validate(&value)?;
     Ok((value, warnings))
@@ -192,6 +220,7 @@ fn header_from_view(view: GraphNamespaceView) -> Result<Option<Vec<u8>>, String>
             lowering_inputs: view.lowering_inputs,
             package_roots: view.package_roots,
             call_reads: view.call_reads,
+            stored_callable_evidence: view.stored_callable_evidence,
         },
         warnings,
     )

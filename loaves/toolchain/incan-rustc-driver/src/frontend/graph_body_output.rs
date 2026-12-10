@@ -788,6 +788,7 @@ impl PendingNamespaceValue {
                 package_roots: std::mem::take(&mut package_roots),
                 call_reads: self.call_reads.clone(),
                 call_reads_known: true,
+                stored_callable_evidence: Vec::new(),
             };
             let warnings = if value.identity_proof.is_empty() {
                 Vec::new()

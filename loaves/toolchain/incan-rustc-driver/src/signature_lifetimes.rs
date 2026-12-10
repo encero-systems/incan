@@ -117,7 +117,7 @@ pub(crate) fn apply_model_field_lifetimes(
     }
     let mut index = 0usize;
     for field in fields {
-        visit_references(field, &mut |lifetime| {
+        visit_references(field, true, &mut |lifetime| {
             if lifetime
                 .as_ref()
                 .is_some_and(|lifetime| lifetime.ident.name.as_str() == "'static")
@@ -204,7 +204,7 @@ pub(crate) fn apply(
 /// Count explicit or hidden source-owned lifetime slots visible in one injected AST type.
 fn reference_count(ty: &mut ast::Ty) -> usize {
     let mut count = 0;
-    visit_references(ty, &mut |_| count += 1);
+    visit_references(ty, false, &mut |_| count += 1);
     count
 }
 
@@ -220,7 +220,7 @@ fn apply_type(
         return Ok(());
     }
     let mut count = 0;
-    visit_references(ty, &mut |_| count += 1);
+    visit_references(ty, false, &mut |_| count += 1);
     let mut target = ty;
     if parameter && count == loans.len() + 1 {
         let ast::TyKind::Ref(None, referent) = &mut target.kind else {
@@ -233,7 +233,7 @@ fn apply_type(
         return Err("generic loan signature reference shape differs from its declaration");
     }
     let mut labels = loans.iter();
-    visit_references(target, &mut |lifetime| {
+    visit_references(target, false, &mut |lifetime| {
         if let Some(name) = labels.next().filter(|name| !name.is_empty()) {
             names.insert(name.clone());
             *lifetime = Some(ast::Lifetime {
@@ -246,18 +246,30 @@ fn apply_type(
 }
 
 /// Traverse reference-bearing type arguments without entering independently bound function-pointer signatures.
-fn visit_references(ty: &mut ast::Ty, visit: &mut impl FnMut(&mut Option<ast::Lifetime>)) {
+fn visit_references(ty: &mut ast::Ty, model_field: bool, visit: &mut impl FnMut(&mut Option<ast::Lifetime>)) {
     match &mut ty.kind {
         ast::TyKind::Ref(lifetime, referent) => {
             visit(lifetime);
-            visit_references(&mut referent.ty, visit);
+            visit_references(&mut referent.ty, model_field, visit);
+        }
+        ast::TyKind::TraitObject(bounds, _) if model_field => {
+            // The object's own loan belongs to the field. Its Fn argument lifetimes are independently bound.
+            for bound in bounds {
+                if let ast::GenericBound::Outlives(lifetime) = bound {
+                    let mut selected = Some(lifetime.clone());
+                    visit(&mut selected);
+                    if let Some(selected) = selected {
+                        *lifetime = selected;
+                    }
+                }
+            }
         }
         ast::TyKind::Tup(elements) => {
             for element in elements {
-                visit_references(element, visit);
+                visit_references(element, model_field, visit);
             }
         }
-        ast::TyKind::Slice(element) | ast::TyKind::Paren(element) => visit_references(element, visit),
+        ast::TyKind::Slice(element) | ast::TyKind::Paren(element) => visit_references(element, model_field, visit),
         ast::TyKind::Path(_, path) => {
             for segment in &mut path.segments {
                 let Some(arguments) = &mut segment.args else {
@@ -267,7 +279,7 @@ fn visit_references(ty: &mut ast::Ty, visit: &mut impl FnMut(&mut Option<ast::Li
                     for argument in &mut arguments.args {
                         match argument {
                             ast::AngleBracketedArg::Arg(ast::GenericArg::Type(ty)) => {
-                                visit_references(ty, visit);
+                                visit_references(ty, model_field, visit);
                             }
                             ast::AngleBracketedArg::Arg(ast::GenericArg::Lifetime(lifetime)) => {
                                 let mut selected = Some(lifetime.clone());

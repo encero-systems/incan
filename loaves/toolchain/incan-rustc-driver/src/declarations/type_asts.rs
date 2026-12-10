@@ -321,7 +321,7 @@ fn native_array_ast(elements: &[PlanType], length: i64, span: Span) -> ast::TyKi
     )
 }
 
-/// Use Rust's direct `!` spelling in function and function-pointer returns, where it is stable.
+/// Spell diverging results directly. An owned returned callable can retain only a static environment.
 pub(super) fn return_ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
     if matches!(kind, PlanType::Never) {
         Box::new(ast::Ty {
@@ -330,6 +330,8 @@ pub(super) fn return_ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
             span,
             tokens: None,
         })
+    } else if let PlanType::ExclusiveClosure(signature) = kind {
+        borrowing_closure_ast(signature, true, "'static", span)
     } else {
         ty(kind, span)
     }

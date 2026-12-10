@@ -212,7 +212,11 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
     }
     if matches!(
         ty,
-        Scalar::FunctionPointer(_) | Scalar::Closure(_) | Scalar::Tuple(_) | Scalar::TypeToken(_)
+        Scalar::FunctionPointer(_)
+            | Scalar::Closure(_)
+            | Scalar::ExclusiveClosure(_)
+            | Scalar::Tuple(_)
+            | Scalar::TypeToken(_)
     ) {
         return source_signature_type(ty);
     }

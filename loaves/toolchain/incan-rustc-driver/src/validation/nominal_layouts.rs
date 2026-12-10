@@ -230,7 +230,6 @@ pub(super) fn validate_models(plan: &Plan, borrowed_aliases: &BorrowedAliasInven
                     | PlanType::ClosureRef(_)
                     | PlanType::BorrowingClosure(_)
                     | PlanType::BorrowingClosureRef(_)
-                    | PlanType::ExclusiveClosure(_)
                     | PlanType::ExclusiveClosureRef(_)
             ) {
                 return Err(PlanError::Invalid {

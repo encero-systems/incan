@@ -117,6 +117,7 @@ fn compiled_outputs_carry_every_reference_field() {
         call_reads: vec![read],
         call_reads_known: true,
         identity_proof: vec![],
+        stored_callable_evidence: Vec::new(),
     };
     assert!(graph.call_reads_known);
     let body = GraphBodyValue {

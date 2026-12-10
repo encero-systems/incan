@@ -501,7 +501,7 @@ fn borrow_dictionary_value(
 
 /// The exclusive reference a reborrowed element takes, retaining a stored reference's own carrier.
 fn mutable_reference_type(element: &PlanType) -> Result<PlanType, String> {
-    if is_exclusive_borrow(element) {
+    if is_exclusive_borrow(element) || matches!(element, PlanType::ExclusiveClosure(_)) {
         return Ok(PlanType::ScalarMutRef(vec![element.clone()]));
     }
     mutable_receiver_type(element.clone())

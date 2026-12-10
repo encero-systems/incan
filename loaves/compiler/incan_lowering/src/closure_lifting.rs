@@ -64,6 +64,10 @@ pub fn assign_callable(
     } else {
         value
     };
+    if let PlanType::ExclusiveClosure(signature) = &declared {
+        let owned = crate::callable_values::callable_view_value(builder, value, signature, true, span)?;
+        return move_closure(builder, target, owned, signature.clone(), false, span, true);
+    }
     let source = value_type(builder, &value)?;
     if let PlanType::Closure(signature) = &declared {
         // A closure holding borrowed captures keeps its borrowing object in the binding.

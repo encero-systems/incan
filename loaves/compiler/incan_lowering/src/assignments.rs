@@ -214,6 +214,9 @@ pub fn lower_local_assignment(
                     return Ok(());
                 }
                 let callable = stored_callable(builder, operand, span)?;
+                if matches!(ty, PlanType::ExclusiveClosure(_)) {
+                    return assign_callable(builder, target, callable, false, span);
+                }
                 return match value_type(builder, &callable)? {
                     PlanType::NativeClosure(signature, send, sync) => {
                         let local = target.local;
