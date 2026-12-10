@@ -6,10 +6,16 @@ pub(crate) use incan_semantics_core::wire_digest::WireDigest as PlanDigest;
 use rustc_middle::mir;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{InstanceKind, ShimKind, TyCtxt};
+use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io::{self, BufWriter};
+use std::ops::Deref;
 use std::path::PathBuf;
+
+mod ordered;
+use ordered::OrderedBodies;
 
 /// One unique monomorphized symbol and every codegen unit that contains it.
 struct MonoRecord {
@@ -29,15 +35,38 @@ impl PlanReport {
     /// Keep a report snapshot only when requested, after metadata has settled every native declaration.
     pub(crate) fn capture(plan: &Plan, functions: &[FunctionSlot]) -> Option<Result<Self, String>> {
         let path = incan_driver::invocation_inputs::setting("INCAN_NATIVE_PLAN_REPORT")?;
-        Some(Self::capture_inner(path.into(), plan, functions))
+        Some(Self::capture_from(
+            path.into(),
+            plan,
+            functions.len(),
+            |position| {
+                (
+                    functions[position].span.file.as_str(),
+                    functions[position].name.as_str(),
+                )
+            },
+            |position| Ok(&*functions[position]),
+        ))
     }
 
-    /// Serialize the existing deterministic Plan and census without retaining the executable body inventory.
-    fn capture_inner(path: PathBuf, plan: &Plan, functions: &[FunctionSlot]) -> Result<Self, String> {
+    /// Gather a canonical native report from ordered executable readers. Each product is lent or reopened once.
+    fn capture_from<'a, Body: Deref<Target = Function>>(
+        path: PathBuf,
+        plan: &Plan,
+        count: usize,
+        owner: impl Fn(usize) -> (&'a str, &'a str),
+        read: impl Fn(usize) -> Result<Body, String>,
+    ) -> Result<Self, String> {
         let mut rows = String::from("incan-native-plan-report\t2\n");
-        let (bytes, sha256) = whole_plan_digest(plan, functions)?;
+        let census = RefCell::new(PlanCensus::new(count));
+        let bodies = OrderedBodies::new(count, read, &census);
+        let encoded = whole_plan_digest(plan, &bodies);
+        if let Some(refusal) = bodies.refusal.into_inner() {
+            return Err(refusal);
+        }
+        let (bytes, sha256) = encoded?;
         writeln!(rows, "plan-postcard\tbytes\t{bytes}\tsha256\t{}", hex::encode(sha256)).map_err(format_error)?;
-        write_plan(functions, &mut rows)?;
+        census.into_inner().write(&mut rows, owner)?;
         Ok(Self { path, rows })
     }
 
@@ -54,7 +83,7 @@ fn format_error(error: std::fmt::Error) -> String {
 }
 
 /// Hash every ordered input to the adapter without allocating a second encoded native plan.
-fn whole_plan_digest(plan: &Plan, functions: &[FunctionSlot]) -> Result<(usize, [u8; 32]), String> {
+fn whole_plan_digest(plan: &Plan, functions: &(impl Serialize + ?Sized)) -> Result<(usize, [u8; 32]), String> {
     let writer = postcard::to_io(
         &plan.serializable_with_functions(functions),
         BufWriter::with_capacity(64 * 1024, PlanDigest::new(io::sink())),
@@ -68,10 +97,12 @@ fn whole_plan_digest(plan: &Plan, functions: &[FunctionSlot]) -> Result<(usize, 
 
 #[cfg(test)]
 mod digest_tests {
-    use super::{Function, Plan, PlanDigest, whole_plan_digest};
+    use super::{Function, Plan, PlanDigest, PlanReport, whole_plan_digest};
     use crate::plan::PlanType;
     use sha2::{Digest, Sha256};
+    use std::cell::Cell;
     use std::io::Write;
+    use std::path::PathBuf;
 
     /// The report covers the exact serialized plan, including the buffered tail and entry order.
     #[test]
@@ -100,6 +131,65 @@ mod digest_tests {
         plan.functions[0].make_mut().span.line += 1;
         assert_ne!(digest, plan.functions[0].positioned_digest()?);
         assert_eq!(retained.positioned_digest()?, digest);
+        Ok(())
+    }
+
+    /// Reopen each independently published body once, preserving report bytes and a missing owner's refusal.
+    #[test]
+    fn native_plan_report_reads_ordered_body_products_once() -> Result<(), String> {
+        let span = incan_mir_plan_native::source_span("fixture.incn", 1, 1);
+        let function = |name: &str| {
+            Function::new(
+                name.into(),
+                Vec::new(),
+                PlanType::Unit,
+                Vec::new(),
+                Vec::new(),
+                span.clone(),
+            )
+        };
+        let mut plan = Plan::new(
+            Vec::new(),
+            Vec::new(),
+            vec![function("second"), function("first")],
+            Vec::new(),
+            span,
+        );
+        let owner_slots = std::mem::take(&mut plan.functions);
+        let owner = |position: usize| {
+            (
+                owner_slots[position].span.file.as_str(),
+                owner_slots[position].name.as_str(),
+            )
+        };
+        let loaned = PlanReport::capture_from(PathBuf::new(), &plan, owner_slots.len(), owner, |position| {
+            Ok(&*owner_slots[position])
+        })?;
+
+        let bytes = owner_slots
+            .iter()
+            .map(postcard::to_allocvec)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|why| why.to_string())?;
+        let next = Cell::new(0);
+        let reopened = PlanReport::capture_from(PathBuf::new(), &plan, bytes.len(), owner, |position| {
+            assert_eq!(position, next.get());
+            next.set(position + 1);
+            postcard::from_bytes::<incan_mir_plan_native::FunctionSlot>(&bytes[position]).map_err(|why| why.to_string())
+        })?;
+        assert_eq!(next.get(), bytes.len());
+        assert_eq!(reopened.rows, loaned.rows);
+        assert!(
+            reopened
+                .rows
+                .contains("plan\tfunctions\t2\tlocals\t0\tblocks\t0\tstatements\t0")
+        );
+
+        let refused = PlanReport::capture_from(PathBuf::new(), &plan, bytes.len(), owner, |position| match position {
+            0 => Ok(&*owner_slots[position]),
+            _ => Err("first body product is missing".into()),
+        });
+        assert!(matches!(refused, Err(refusal) if refusal == "first body product is missing"));
         Ok(())
     }
 
@@ -160,116 +250,168 @@ impl CloneCounts {
     }
 }
 
-/// Record aggregate plan nodes and rank authored functions by their exact retained body-node counts.
-fn write_plan(bodies: &[FunctionSlot], report: &mut String) -> Result<(), String> {
-    let mut functions = Vec::with_capacity(bodies.len());
-    let mut total_locals = 0;
-    let mut total_blocks = 0;
-    let mut total_statements = 0;
-    let mut total_calls = 0;
-    let mut total_drops = 0;
-    let mut total_cleanup_blocks = 0;
-    let mut total_cleanup_drops = 0;
-    let mut total_cleanup_roots = 0;
-    let mut total_unique_cleanup_roots = 0;
-    let mut total_cleanup_chain_steps = 0;
-    let mut maximum_cleanup_chain = 0;
-    let mut total_clones = CloneCounts::default();
-    for function in bodies {
-        let blocks = function.blocks.len();
-        let statements = function
-            .blocks
-            .iter()
-            .map(|block| block.statements.len())
-            .sum::<usize>();
-        let calls = function
-            .blocks
-            .iter()
-            .filter(|block| matches!(block.terminator.kind, TerminatorKind::Call(..)))
-            .count();
-        let drops = function
-            .blocks
-            .iter()
-            .filter(|block| matches!(block.terminator.kind, TerminatorKind::Drop(..)))
-            .count();
-        let cleanup = cleanup_metrics(function);
-        let clones = CloneCounts::for_function(function);
-        total_locals += function.locals.len();
-        total_blocks += blocks;
-        total_statements += statements;
-        total_calls += calls;
-        total_drops += drops;
-        total_cleanup_blocks += cleanup.blocks;
-        total_cleanup_drops += cleanup.drops;
-        total_cleanup_roots += cleanup.roots;
-        total_unique_cleanup_roots += cleanup.unique_roots;
-        total_cleanup_chain_steps += cleanup.chain_steps;
-        maximum_cleanup_chain = maximum_cleanup_chain.max(cleanup.maximum_chain);
-        total_clones.add(&clones);
-        functions.push((
-            statements + blocks + function.locals.len(),
-            statements,
+/// Nodes and calls attributable to one body, independent of how it was lent to the report.
+#[derive(Default)]
+struct BodyMetrics {
+    locals: usize,
+    blocks: usize,
+    statements: usize,
+    calls: usize,
+    drops: usize,
+    cleanup: CleanupMetrics,
+    clones: CloneCounts,
+}
+
+impl BodyMetrics {
+    /// Count a function's native executable and cleanup with its product still borrowed.
+    fn for_function(function: &Function) -> Self {
+        let mut metrics = Self {
+            locals: function.locals.len(),
+            blocks: function.blocks.len(),
+            cleanup: cleanup_metrics(function),
+            clones: CloneCounts::for_function(function),
+            ..Self::default()
+        };
+        for block in &function.blocks {
+            metrics.statements += block.statements.len();
+            match block.terminator.kind {
+                TerminatorKind::Call(..) => metrics.calls += 1,
+                TerminatorKind::Drop(..) => metrics.drops += 1,
+                _ => {}
+            }
+        }
+        metrics
+    }
+
+    /// Keep the native report's existing ordering key for function rows.
+    fn nodes(&self) -> usize {
+        self.statements + self.blocks + self.locals
+    }
+
+    /// Add one body's counts to the whole-unit census and retain its maximum cleanup chain.
+    fn add(&mut self, body: &Self) {
+        self.locals += body.locals;
+        self.blocks += body.blocks;
+        self.statements += body.statements;
+        self.calls += body.calls;
+        self.drops += body.drops;
+        self.cleanup.add(&body.cleanup);
+        self.clones.add(&body.clones);
+    }
+}
+
+/// A compact observation of the body after its executable allocation can be released.
+struct BodyCensus {
+    position: usize,
+    metrics: BodyMetrics,
+}
+
+/// The native report retains a summary of each function, with a single aggregate census.
+struct PlanCensus {
+    functions: Vec<BodyCensus>,
+    totals: BodyMetrics,
+}
+
+impl PlanCensus {
+    /// Reserve one compact report row per expected function.
+    fn new(count: usize) -> Self {
+        Self {
+            functions: Vec::with_capacity(count),
+            totals: BodyMetrics::default(),
+        }
+    }
+
+    /// Record one function while calculating the wire digest.
+    fn record(&mut self, position: usize, function: &Function) {
+        let metrics = BodyMetrics::for_function(function);
+        self.totals.add(&metrics);
+        self.functions.push(BodyCensus { position, metrics });
+    }
+
+    /// Write aggregate rows and rank functions by their retained node counts, then by name.
+    fn write<'a>(mut self, report: &mut String, owner: impl Fn(usize) -> (&'a str, &'a str)) -> Result<(), String> {
+        self.functions.sort_by(|left, right| {
+            right
+                .metrics
+                .nodes()
+                .cmp(&left.metrics.nodes())
+                .then_with(|| owner(left.position).1.cmp(owner(right.position).1))
+        });
+        let BodyMetrics {
+            locals,
             blocks,
-            function.locals.len(),
+            statements,
             calls,
             drops,
-            cleanup.blocks,
-            cleanup.drops,
-            cleanup.roots,
-            cleanup.unique_roots,
-            cleanup.chain_steps,
-            cleanup.maximum_chain,
+            cleanup,
             clones,
-            function.span.file.as_str(),
-            function.name.as_str(),
-        ));
-    }
-    functions.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.14.cmp(right.14)));
-    let CloneCounts {
-        model: total_model_clones,
-        enum_value: total_enum_clones,
-        closure: total_closure_clones,
-        list: total_list_clones,
-    } = total_clones;
-    writeln!(
-        report,
-        "plan\tfunctions\t{}\tlocals\t{total_locals}\tblocks\t{total_blocks}\tstatements\t{total_statements}\tcalls\t{total_calls}\tdrops\t{total_drops}\tcleanup-blocks\t{total_cleanup_blocks}\tcleanup-drops\t{total_cleanup_drops}\tcleanup-roots\t{total_cleanup_roots}\tunique-cleanup-roots\t{total_unique_cleanup_roots}\tcleanup-chain-steps\t{total_cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{total_model_clones}\tenum-clones\t{total_enum_clones}\tclosure-clones\t{total_closure_clones}\tlist-clones\t{total_list_clones}",
-        bodies.len(),
-    )
-    .map_err(format_error)?;
-    for (
-        nodes,
-        statements,
-        blocks,
-        locals,
-        calls,
-        drops,
-        cleanup_blocks,
-        cleanup_drops,
-        cleanup_roots,
-        unique_cleanup_roots,
-        cleanup_chain_steps,
-        maximum_cleanup_chain,
-        CloneCounts {
+        } = &self.totals;
+        let CleanupMetrics {
+            blocks: cleanup_blocks,
+            drops: cleanup_drops,
+            roots: cleanup_roots,
+            unique_roots: unique_cleanup_roots,
+            chain_steps: cleanup_chain_steps,
+            maximum_chain: maximum_cleanup_chain,
+        } = cleanup;
+        let CloneCounts {
             model: model_clones,
             enum_value: enum_clones,
             closure: closure_clones,
             list: list_clones,
-        },
-        file,
-        name,
-    ) in functions
-    {
+        } = clones;
+        writeln!(
+            report,
+            "plan\tfunctions\t{}\tlocals\t{locals}\tblocks\t{blocks}\tstatements\t{statements}\tcalls\t{calls}\tdrops\t{drops}\tcleanup-blocks\t{cleanup_blocks}\tcleanup-drops\t{cleanup_drops}\tcleanup-roots\t{cleanup_roots}\tunique-cleanup-roots\t{unique_cleanup_roots}\tcleanup-chain-steps\t{cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{model_clones}\tenum-clones\t{enum_clones}\tclosure-clones\t{closure_clones}\tlist-clones\t{list_clones}",
+            self.functions.len(),
+        )
+        .map_err(format_error)?;
+        for function in self.functions {
+            let (file, name) = owner(function.position);
+            function.write(report, file, name)?;
+        }
+        Ok(())
+    }
+}
+
+impl BodyCensus {
+    /// Write the same row for a loaned product or an independently reopened product.
+    fn write(self, report: &mut String, file: &str, name: &str) -> Result<(), String> {
+        let metrics = self.metrics;
+        let nodes = metrics.nodes();
+        let BodyMetrics {
+            locals,
+            blocks,
+            statements,
+            calls,
+            drops,
+            cleanup,
+            clones,
+        } = metrics;
+        let CleanupMetrics {
+            blocks: cleanup_blocks,
+            drops: cleanup_drops,
+            roots: cleanup_roots,
+            unique_roots: unique_cleanup_roots,
+            chain_steps: cleanup_chain_steps,
+            maximum_chain: maximum_cleanup_chain,
+        } = cleanup;
+        let CloneCounts {
+            model: model_clones,
+            enum_value: enum_clones,
+            closure: closure_clones,
+            list: list_clones,
+        } = clones;
         writeln!(
             report,
             "plan-function\t{nodes}\tstatements\t{statements}\tblocks\t{blocks}\tlocals\t{locals}\tcalls\t{calls}\tdrops\t{drops}\tcleanup-blocks\t{cleanup_blocks}\tcleanup-drops\t{cleanup_drops}\tcleanup-roots\t{cleanup_roots}\tunique-cleanup-roots\t{unique_cleanup_roots}\tcleanup-chain-steps\t{cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{model_clones}\tenum-clones\t{enum_clones}\tclosure-clones\t{closure_clones}\tlist-clones\t{list_clones}\t{file}\t{name}",
         )
-        .map_err(format_error)?;
+        .map_err(format_error)
     }
-    Ok(())
 }
 
 /// Physical cleanup nodes and the rooted chain lengths that fallible terminators can enter.
+#[derive(Default)]
 struct CleanupMetrics {
     blocks: usize,
     drops: usize,
@@ -277,6 +419,18 @@ struct CleanupMetrics {
     unique_roots: usize,
     chain_steps: usize,
     maximum_chain: usize,
+}
+
+impl CleanupMetrics {
+    /// Add ordered body observations while keeping the longest chain across all observed functions.
+    fn add(&mut self, body: &Self) {
+        self.blocks += body.blocks;
+        self.drops += body.drops;
+        self.roots += body.roots;
+        self.unique_roots += body.unique_roots;
+        self.chain_steps += body.chain_steps;
+        self.maximum_chain = self.maximum_chain.max(body.maximum_chain);
+    }
 }
 
 /// Count cleanup storage separately from ordinary drops and follow every unwind root through its drop tail.

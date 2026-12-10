@@ -232,10 +232,10 @@ pub struct Plan {
 /// The native wire order is shared by the owned Plan and a report that lends separately held body products.
 #[derive(Serialize)]
 #[serde(rename = "Plan")]
-struct PlanSerialization<'a> {
+struct PlanSerialization<'a, Bodies: ?Sized> {
     enums: &'a [EnumDeclaration],
     models: &'a [ModelDeclaration],
-    functions: &'a [FunctionSlot],
+    functions: &'a Bodies,
     externals: &'a [ExternalFunction],
     span: &'a SourceSpan,
     statics: &'a [StaticCell],
@@ -256,7 +256,7 @@ impl Serialize for Plan {
 
 impl Plan {
     /// Lend the plan tables and an independently owned body sequence in the existing wire order.
-    pub fn serializable_with_functions<'a>(&'a self, functions: &'a [FunctionSlot]) -> impl Serialize + 'a {
+    pub fn serializable_with_functions<'a>(&'a self, functions: &'a (impl Serialize + ?Sized)) -> impl Serialize + 'a {
         PlanSerialization {
             enums: &self.enums,
             models: &self.models,
