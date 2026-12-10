@@ -1,96 +1,69 @@
 //! Read resolved Rust declarations before the mixed unit has declared its body-local definitions.
 
 use super::{BTreeSet, DefId, DefKind, HashMap, HashSet, NativeFacts, RustItemKind, TyCtxt};
-use super::{crate_discovery, declarations, item_descriptions};
-use incan_frontend::rust_abi_cache::NativeDeclaration;
-use rustc_hir::def_id::LOCAL_CRATE;
+use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
+use rustc_middle::ty::TypeckResults;
+use std::cell::RefCell;
 
-/// Read the Rust callable declarations selected by Incan's imports. This phase may lower individual resolved
-/// owners, but never walks the HIR item inventory or asks for executable body evidence. Those queries run after
-/// all of the mixed unit's definitions have been installed.
+mod implementations;
+mod projection;
+
+thread_local! {
+    static HEADER: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Read the selected Rust declaration records while individual resolved owners are available. Rust-owned body,
+/// coherence and crate-wide HIR queries wait until every generated definition is present.
 pub(crate) fn local_headers(
     tcx: TyCtxt<'_>,
     requested: &BTreeSet<String>,
     injected: &HashSet<DefId>,
 ) -> Result<NativeFacts, String> {
-    let name = tcx.crate_name(LOCAL_CRATE).to_string();
-    let _source_crate = crate_discovery::SourceCrate::enter(LOCAL_CRATE.as_def_id());
-    let mut facts = NativeFacts::new();
-    let mut described = HashMap::new();
-    for path in requested
-        .iter()
-        .filter(|path| path.split("::").next() == Some(name.as_str()))
-    {
-        let Some(def) = resolve_header_path(tcx, path)? else {
-            continue;
-        };
-        if injected.contains(&def) {
-            continue;
-        }
-        let (item, declaration) = match described.entry(def) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(callable_header(tcx, path, def)?),
-        };
-        let mut item = item.clone();
-        item.canonical_path.clone_from(path);
-        let definition = crate_discovery::visible_path(tcx, def);
-        item.definition_path = (definition != *path).then_some(definition);
-        facts.items.insert(path.clone(), item);
-        facts
-            .declarations
-            .insert(path.clone(), declarations::binding(tcx, path, declaration.clone()));
-    }
-    Ok(facts)
+    rustc_middle::ty::print::with_resolve_crate_name!(projection::project(tcx, requested, injected))
 }
 
-/// Follow resolved module children. Associated items use a different header query from ordinary source module
-/// names, so reaching a type in this path must not enter the ordinary inherent-impl inventory.
-fn resolve_header_path(tcx: TyCtxt<'_>, path: &str) -> Result<Option<DefId>, String> {
-    let mut current = LOCAL_CRATE.as_def_id();
-    for segment in path.split("::").skip(1) {
-        if tcx.def_kind(current) != DefKind::Mod {
-            return Err(format!("Rust header `{path}` requires an associated-item declaration"));
-        }
-        let Some(child) = crate_discovery::module_children(tcx, current)
-            .iter()
-            .filter(|child| child.vis.is_public() && child.ident.name.as_str() == segment)
-            .filter_map(|child| child.res.opt_def_id())
-            .min_by_key(|child| crate_discovery::resolution_rank(tcx.def_kind(*child)))
-        else {
-            return Ok(None);
-        };
-        current = child;
-    }
-    Ok(Some(current))
+/// Resolve an already checked adoption to its native trait, using the authored crate for its own names.
+pub(crate) fn resolve_mixed_header(tcx: TyCtxt<'_>, path: &str) -> Option<DefId> {
+    let _source_crate = super::crate_discovery::SourceCrate::enter(LOCAL_CRATE.as_def_id());
+    super::resolve(tcx, path, false)
 }
 
-/// Project the same callable signature and defining identity a dependent reads from the emitted crate.
-fn callable_header(
-    tcx: TyCtxt<'_>,
-    path: &str,
-    def: DefId,
-) -> Result<(incan_lang::interop::RustItemMetadata, NativeDeclaration), String> {
-    if tcx.def_kind(def) != DefKind::Fn {
-        return Err(format!(
-            "Rust header `{path}` requires a {:?} declaration",
-            tcx.def_kind(def)
-        ));
+/// Retain the source import while rustc answers the dependent header queries for its declaration.
+struct HeaderQuery(Option<String>);
+
+impl HeaderQuery {
+    /// Enter one selected header and restore the previous context on return or refusal.
+    fn enter(path: &str) -> Self {
+        Self(HEADER.with_borrow_mut(|current| current.replace(path.to_owned())))
     }
-    let mut named = HashSet::new();
-    let item = item_descriptions::describe(tcx, def, path, &mut named);
-    if named.iter().any(|definition| definition.is_local()) || !matches!(item.kind, RustItemKind::Function(_)) {
-        return Err(format!("Rust header `{path}` requires a named native declaration"));
+}
+
+impl Drop for HeaderQuery {
+    /// Clear the selected header before any subsequent compiler request.
+    fn drop(&mut self) {
+        HEADER.with_borrow_mut(|current| *current = self.0.take());
     }
-    let definition = declarations::definition_key(tcx, def)
-        .ok_or_else(|| format!("Rust header `{path}` has no stable declaration identity"))?;
-    let declaration = NativeDeclaration {
-        definition,
-        defining_library: tcx.crate_name(def.krate).to_string(),
-        alias: None,
-        exporting_library: None,
-        body_digest: None,
-        references: Vec::new(),
-        fields: Vec::new(),
-    };
-    Ok((item, declaration))
+}
+
+/// Refuse a header whose projection would fix the mixed crate's declarations or depend on a Rust body.
+pub(crate) fn require_post_header_query(tcx: TyCtxt<'_>, query: &str) {
+    HEADER.with_borrow(|header| {
+        if let Some(path) = header {
+            tcx.dcx().fatal(format!(
+                "Rust header `{path}` requires {query} before the mixed crate's declaration inventory is complete"
+            ));
+        }
+    });
+}
+
+/// Guard rustc's inventory query while the resolved header reader is active.
+pub(crate) fn hir_crate_items(tcx: TyCtxt<'_>, (): ()) -> rustc_middle::hir::ModuleItems {
+    require_post_header_query(tcx, "the crate-wide HIR item query");
+    (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.hir_crate_items)(tcx, ())
+}
+
+/// A body-dependent return or inferred constant cannot settle a mixed declaration from written headers.
+pub(crate) fn typeck_root(tcx: TyCtxt<'_>, def: LocalDefId) -> &TypeckResults<'_> {
+    require_post_header_query(tcx, "Rust body type checking");
+    (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.typeck_root)(tcx, def)
 }

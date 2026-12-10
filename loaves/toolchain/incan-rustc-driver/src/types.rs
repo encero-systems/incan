@@ -687,6 +687,9 @@ fn native_array_type<'tcx>(tcx: TyCtxt<'tcx>, elements: &[PlanType], count: i64)
 
 /// Resolve an injected model or its concrete layout alias; aliases retain the same underlying source-named ADT.
 pub fn model_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanError> {
+    if let Some(layout) = crate::adapter::mixed_layout_type(tcx, name) {
+        return layout;
+    }
     let definition = tcx
         .hir_crate_items(())
         .free_items()
@@ -840,6 +843,9 @@ fn collection_leaf_type<'tcx>(tcx: TyCtxt<'tcx>, leaf: &ListLeaf) -> Result<Ty<'
 
 /// Resolve an injected source enum or concrete standard-carrier alias by its validated plan declaration name.
 pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanError> {
+    if let Some(layout) = crate::adapter::mixed_layout_type(tcx, name) {
+        return layout;
+    }
     let definition = tcx
         .hir_crate_items(())
         .free_items()
@@ -855,6 +861,27 @@ pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanEr
             reason: "enum declaration is missing".into(),
         })?;
     Ok(tcx.type_of(definition).instantiate_identity().skip_normalization())
+}
+
+/// Instantiate the exact Rust layout retained by the plan, using a trait object only for a trait principal.
+pub(crate) fn linked_layout_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    path: &str,
+    arguments: &[PlanType],
+    kind: rustc_hir::def::DefKind,
+) -> Result<Ty<'tcx>, PlanError> {
+    use rustc_hir::def::DefKind;
+
+    let definition = if kind == DefKind::Struct {
+        crate::callees::native_type_item(tcx, path)?
+    } else {
+        crate::callees::library_item(tcx, path, kind)?
+    };
+    if tcx.def_kind(definition) == DefKind::Trait {
+        return native_trait_object(tcx, definition, arguments);
+    }
+    let arguments = crate::callees::arguments(tcx, definition, arguments)?;
+    Ok(tcx.type_of(definition).instantiate(tcx, arguments).skip_normalization())
 }
 
 /// Resolve the retained zip storage alias, selected from the governed result carrier or the linked runtime ABI.

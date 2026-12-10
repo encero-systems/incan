@@ -87,9 +87,13 @@ fn track_definition<'tcx, 'plan>(
     let parent = tcx
         .opt_item_name(tcx.parent(def.to_def_id()))
         .map(|name| name.as_str().to_owned());
-    let tracked = direct
-        .as_deref()
-        .and_then(|name| plan.function_input(name).or_else(|| plan.alias_input(name)))
+    let tracked = super::late_hir::adopted_body(def, plan)
+        .and_then(|function| plan.function_input(&function.name))
+        .or_else(|| {
+            direct
+                .as_deref()
+                .and_then(|name| plan.function_input(name).or_else(|| plan.alias_input(name)))
+        })
         .or_else(|| parent.as_deref().and_then(|name| plan.function_input(name)));
     let input = tracked?;
     let hir = tcx.local_def_id_to_hir_id(def);
@@ -171,30 +175,30 @@ pub(super) fn native_alias_type<'tcx>(
     let Some((_, path, types, kind)) = record else {
         return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.type_of)(tcx, def);
     };
-    let selected = if kind == rustc_hir::def::DefKind::Struct {
-        callees::native_type_item(tcx, path)
-    } else {
-        callees::library_item(tcx, path, kind)
-    };
-    let native = match selected {
-        Ok(def) => def,
-        Err(error) => refuse(tcx, error),
-    };
-    if tcx.def_kind(native) == rustc_hir::def::DefKind::Trait {
-        let object = match types::native_trait_object(tcx, native, types) {
-            Ok(object) => object,
-            Err(error) => refuse(tcx, error),
-        };
-        return rustc_middle::ty::EarlyBinder::bind(tcx, object);
-    }
-    let arguments = match callees::arguments(tcx, native, types) {
-        Ok(arguments) => arguments,
-        Err(error) => refuse(tcx, error),
-    };
-    rustc_middle::ty::EarlyBinder::bind(
-        tcx,
-        tcx.type_of(native).instantiate(tcx, arguments).skip_normalization(),
-    )
+    let ty = types::linked_layout_type(tcx, path, types, kind).unwrap_or_else(|error| refuse(tcx, error));
+    rustc_middle::ty::EarlyBinder::bind(tcx, ty)
+}
+
+/// Resolve the checked native type of a mixed unit's plan layout through its original Rust declaration.
+pub(crate) fn mixed_layout_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Option<Result<Ty<'tcx>, PlanError>> {
+    use rustc_hir::def::DefKind;
+    let slot = super::late_hir::native_layout(name)?;
+    let plan = active_plan().ok()?;
+    Some(match slot {
+        super::late_hir::NativeLayout::Model(index) => {
+            let model = &plan.models[index];
+            types::linked_layout_type(tcx, &model.library_item, &model.library_type_arguments, DefKind::Struct)
+        }
+        super::late_hir::NativeLayout::Enum(index) => {
+            let value = &plan.enums[index];
+            if value.carrier != Carrier::Declared {
+                let (segments, fields) = declarations::standard_carrier(value);
+                types::linked_layout_type(tcx, &format!("std::{}", segments.join("::")), &fields, DefKind::Enum)
+            } else {
+                types::linked_layout_type(tcx, &value.library_item, &value.library_type_arguments, DefKind::Enum)
+            }
+        }
+    })
 }
 
 /// Retain source type-parameter loan relationships and independently bind other opaque native inputs before rustc
@@ -309,6 +313,9 @@ pub(super) fn planned_function<'plan>(
     def: LocalDefId,
     plan: &'plan PlanReader,
 ) -> Option<&'plan crate::plan::Function> {
+    if let Some(function) = super::late_hir::adopted_body(def, plan) {
+        return Some(function);
+    }
     if tcx.def_kind(def) != rustc_hir::def::DefKind::Fn
         || !super::late_hir::owns(def).unwrap_or_else(|| declared_at_root(tcx, def))
     {

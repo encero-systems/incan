@@ -95,6 +95,57 @@ pub fn twice<F: Fn() -> i64>(callback: F) -> i64 {
 }
 """
 
+const NOMINAL_INCAN: str = """
+from rust::round_trip_native import Packet, Choice, Score, choose, measure
+
+
+model LocalScore with Score:
+    value: int
+
+    def score(self) -> int:
+        return self.value * 2
+
+
+pub def through_rust() -> int:
+    \"\"\"Construct and read the authored Rust packet, then hand the matched value to an Incan trait adopter.\"\"\"
+    packet: Packet = Packet(value=7)
+    choice: Choice = choose(packet.code())
+    match choice:
+        Choice.Filled(value) => return measure(LocalScore(value=value))
+        Choice.Empty => return 0
+"""
+
+const NOMINAL_RUST: str = """
+pub struct Packet {
+    pub value: i64,
+}
+
+impl Packet {
+    pub fn code(self) -> i64 { self.value + 1 }
+}
+
+pub enum Choice {
+    Filled(i64),
+    Empty,
+}
+
+pub trait Score {
+    fn score(&self) -> i64;
+}
+
+impl Score for Packet {
+    fn score(&self) -> i64 { self.value }
+}
+
+pub fn choose(value: i64) -> Choice {
+    if value > 0 { Choice::Filled(value) } else { Choice::Empty }
+}
+
+pub fn measure<T: Score>(value: T) -> i64 {
+    value.score()
+}
+"""
+
 
 pub def test_a_mixed_executable_tracks_body_edits() -> Result[None, str]:
     """Run the edited program and preserve the other language's declaration evidence."""
@@ -108,6 +159,32 @@ pub def test_a_mixed_executable_tracks_body_edits() -> Result[None, str]:
 pub def test_a_mixed_library_consumer_uses_both_exports() -> Result[None, str]:
     """Build the mixed library, then run a Loaf that imports its Incan and Rust exports."""
     return library_result(INCAN)
+
+
+pub def test_a_mixed_executable_uses_its_rust_nominals() -> Result[None, str]:
+    """Construct a Rust struct, call its method, match a Rust enum and use an Incan trait adopter."""
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    fixture(project, NOMINAL_INCAN + MAIN, "main.incn", NOMINAL_RUST)?
+    store = project.joinpath("bakery")
+    return finish(nominal_executable_result(project, store), store)
+
+
+pub def test_a_mixed_library_consumer_uses_rust_nominals() -> Result[None, str]:
+    """Read the mixed library's published Rust layout and trait facts under its dependency alias."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    store = root.joinpath("bakery")
+    return finish(nominal_consumer_result(root, store), store)
+
+
+pub def test_a_mixed_rust_method_edit_refreshes_the_checked_header() -> Result[None, str]:
+    """Keep Incan declaration evidence equal on a Rust body edit and refresh the method on a signature edit."""
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    fixture(project, NOMINAL_INCAN + MAIN, "main.incn", NOMINAL_RUST)?
+    store = project.joinpath("bakery")
+    return finish(nominal_edits(project, store), store)
 
 
 pub def test_a_mixed_capturing_closure_runs_through_both_roles() -> Result[None, str]:
@@ -211,6 +288,64 @@ def declaration_witness(project: Path, store: Path, name: str, language: str) ->
     digest = text(row, "semantic_digest")
     assert not identity.is_null() and digest != "", result
     return Ok(json_text(identity)? + digest)
+
+
+def nominal_executable_result(project: Path, store: Path) -> Result[None, str]:
+    """Run the checked adoption and require an ordinary Rust error for an incompatible slot."""
+    expected(project, store, ["run", "."], "16\n")?
+    invalid = NOMINAL_INCAN.replace("score(self) -> int:", "score(self) -> bool:").replace(
+        "return self.value * 2", "return self.value > 0"
+    )
+    write(project.joinpath("src/main.incn"), invalid + MAIN)?
+    match invoke(project, store, ["build", "."]):
+        Ok(_) => return Err("the incompatible Incan trait method compiled")
+        Err(reason) => assert "E0053" in reason and "internal compiler error" not in reason, reason
+    return Ok(None)
+
+
+def nominal_edits(project: Path, store: Path) -> Result[None, str]:
+    """Compare the two languages' declaration evidence before and after the selected Rust edits."""
+    expected(project, store, ["run", "."], "16\n")?
+    source = project.joinpath("rust/src/lib.rs")
+    incan = declaration_witness(project, store, "through_rust", "incan")?
+    method = declaration_witness(project, store, "code", "rust")?
+    write(source, NOMINAL_RUST.replace("self.value + 1", "self.value + 2"))?
+    expected(project, store, ["run", "."], "18\n")?
+    assert declaration_witness(project, store, "through_rust", "incan")? == incan
+    assert declaration_witness(project, store, "code", "rust")? == method
+    edited = NOMINAL_RUST.replace("code(self)", "code(self, added: i64)")
+    write(source, edited.replace("self.value + 1", "self.value + added"))?
+    match invoke(project, store, ["build", "."]):
+        Ok(_) => return Err("the old Incan call accepted the changed Rust signature")
+        Err(reason) => assert "code" in reason and "argument" in reason, reason
+    write(project.joinpath("src/main.incn"), (NOMINAL_INCAN + MAIN).replace("packet.code()", "packet.code(3)"))?
+    expected(project, store, ["run", "."], "20\n")?
+    assert declaration_witness(project, store, "code", "rust")? != method
+    return Ok(None)
+
+
+def nominal_consumer_result(root: Path, store: Path) -> Result[None, str]:
+    """Build the provider and use its Rust types and Incan export from an ordinary consumer."""
+    library = root.joinpath("library")
+    consumer = root.joinpath("consumer")
+    fixture(library, NOMINAL_INCAN, "lib.incn", NOMINAL_RUST)?
+    consumer_fixture(consumer, """
+from pub::round_trip import through_rust
+from rust::round_trip import Packet, Choice, Score, choose, measure
+
+
+def main() -> None:
+    \"\"\"Use the mixed Loaf's published Rust structs, enums and trait bound.\"\"\"
+    packet = Packet(value=4)
+    println(Score.score(packet))
+    println(measure(Packet(value=5)))
+    match choose(Packet(value=5).code()):
+        Choice.Filled(value) => println(value)
+        Choice.Empty => println(0)
+    println(through_rust())
+""")?
+    _ = invoke(library, store, ["build", "."])?
+    return expected(consumer, store, ["run", "."], "4\n5\n6\n16\n")
 
 
 def library_result(incan: str) -> Result[None, str]:

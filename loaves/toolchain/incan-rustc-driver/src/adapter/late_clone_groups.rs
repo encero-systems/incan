@@ -124,21 +124,32 @@ impl CloneGroups {
 
 /// Make generated implementations visible to rustc's trait selection and coherence queries.
 pub(super) fn local_trait_impls(tcx: TyCtxt<'_>, trait_id: DefId) -> &[LocalDefId] {
+    crate::rust_facts::require_post_header_query(tcx, "Rust trait implementation selection");
     let stock = (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.local_trait_impls)(tcx, trait_id);
-    let late = super::late_hir::clone_trait_impls_for(trait_id);
+    let late = super::late_hir::trait_impls_for(trait_id);
     if late.is_empty() {
         return stock;
     }
     tcx.arena.alloc_from_iter(stock.iter().copied().chain(late))
 }
 
-/// The resolver's all-trait enumeration contains authored impls. Schedule the late traits through rustc's
-/// coherence query as soon as its normal type well-formedness check has completed.
+/// Run rustc's well-formedness and coherence checks for the late impl inventory before MIR can dispatch through it.
+/// Rustc's stock analysis also performs these checks, but defers its error boundary until after MIR borrow checking.
 pub(super) fn analysis(tcx: TyCtxt<'_>, (): ()) {
-    let traits = super::late_hir::clone_traits();
-    if !traits.is_empty() && tcx.ensure_result().check_type_wf(()).is_ok() {
+    crate::rust_facts::require_post_header_query(tcx, "Rust crate analysis");
+    let traits = super::late_hir::late_traits();
+    if !traits.is_empty() {
+        if let Err(error) = tcx.ensure_result().check_type_wf(()) {
+            error.raise_fatal();
+        }
         for trait_id in traits {
-            let _ = tcx.ensure_result().coherent_trait(trait_id);
+            if let Err(error) = tcx.ensure_result().coherent_trait(trait_id) {
+                error.raise_fatal();
+            }
+        }
+        super::late_hir::verify_adoptions(tcx);
+        if let Some(error) = tcx.dcx().has_errors_excluding_lint_errors() {
+            error.raise_fatal();
         }
     }
     (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.analysis)(tcx, ());
@@ -253,7 +264,7 @@ impl Group {
 }
 
 /// Reserve one definition, feeding the visibility rustc would otherwise read from resolution.
-fn define(
+pub(super) fn define(
     tcx: TyCtxt<'_>,
     span: Span,
     parent: LocalDefId,
@@ -301,19 +312,7 @@ impl<'tcx> GroupOwner<'_, 'tcx> {
             self.group.environment_impl,
             self.group.box_impl,
         ];
-        let tcx = self.hir.tcx;
-        let span = self.hir.span;
-        let module = tcx.arena.alloc(hir::Mod {
-            spans: hir::ModSpans {
-                inner_span: span,
-                inject_use_span: span,
-            },
-            item_ids: tcx.arena.alloc_from_iter(children.map(|def_id| hir::ItemId {
-                owner_id: hir::OwnerId { def_id },
-            })),
-        });
-        let name = self.ident(&self.group.alias_name);
-        self.item(hir::ItemKind::Mod(name, module), &children)
+        self.hir.finish_module(&self.group.alias_name, &children)
     }
 
     /// Emit the object-safe clone slot and the checked Fn supertrait.
@@ -337,7 +336,7 @@ impl<'tcx> GroupOwner<'_, 'tcx> {
                 owner_id: hir::OwnerId { def_id: member },
             }]),
         };
-        self.item(kind, &[member])
+        self.hir.finish_declaration(kind, &[member])
     }
 
     /// Name the dyn trait with its normal owned object lifetime.
@@ -364,7 +363,8 @@ impl<'tcx> GroupOwner<'_, 'tcx> {
             hir::TyKind::TraitObject(bounds, TaggedRef::new(lifetime, rustc_ast::TraitObjectSyntax::Dyn)),
         );
         let name = self.ident(&self.group.alias_name);
-        self.item(hir::ItemKind::TyAlias(name, hir::Generics::empty(), object), &[])
+        self.hir
+            .finish_declaration(hir::ItemKind::TyAlias(name, hir::Generics::empty(), object), &[])
     }
 
     /// Emit either the blanket environment implementation or Clone for the boxed object.
@@ -401,7 +401,7 @@ impl<'tcx> GroupOwner<'_, 'tcx> {
                 owner_id: hir::OwnerId { def_id: member },
             }]),
         });
-        self.item(kind, &[member])
+        self.hir.finish_declaration(kind, &[member])
     }
 
     /// Lay out the obligation `F: Fn(A, ...) -> R + Clone + 'static` in the blanket implementation.
@@ -513,20 +513,6 @@ impl<'tcx> GroupOwner<'_, 'tcx> {
         let stored = self.hir.tcx.arena.alloc(reference);
         self.hir.nodes[hir_ref_id.local_id].node = hir::Node::TraitRef(stored);
         reference
-    }
-
-    /// Publish this member as an ordinary HIR item and retain parenting for associated owners.
-    fn item(mut self, kind: hir::ItemKind<'tcx>, children: &[LocalDefId]) -> hir::MaybeOwner<'tcx> {
-        let item = self.hir.tcx.arena.alloc(hir::Item {
-            kind,
-            owner_id: self.hir.owner,
-            span: self.hir.span,
-            vis_span: self.hir.span.shrink_to_lo(),
-            eii: false,
-        });
-        self.hir.nodes[hir::ItemLocalId::ZERO].node = hir::Node::Item(item);
-        let parenting = children.iter().map(|&child| (child, hir::ItemLocalId::ZERO)).collect();
-        self.hir.finish_item(parenting, Default::default())
     }
 
     /// Return the generic environment carrier in the blanket impl by its type parameter identity.
@@ -760,12 +746,7 @@ impl<'tcx> GroupOwner<'_, 'tcx> {
             output: hir::FnRetTy::Return(output),
             fn_decl_kind: hir::FnDeclFlags::default().set_implicit_self(hir::ImplicitSelfKind::RefImm),
         });
-        let header = hir::FnHeader {
-            safety: hir::HeaderSafety::Normal(hir::Safety::Safe),
-            constness: hir::Constness::NotConst,
-            asyncness: hir::IsAsync::NotAsync,
-            abi: rustc_abi::ExternAbi::Rust,
-        };
+        let header = super::late_hir::safe_fn_header();
         (generics, hir::FnSig { header, decl, span })
     }
 

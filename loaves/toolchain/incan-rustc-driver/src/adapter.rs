@@ -24,6 +24,7 @@ mod callbacks;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
+mod late_adoptions;
 mod late_clone_groups;
 mod late_closure;
 mod late_hir;
@@ -45,7 +46,7 @@ use library_verification::{
 };
 pub(crate) use mixed::{MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs, MixedRustSource};
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
-pub(crate) use rustc_queries::{active_plan, recover};
+pub(crate) use rustc_queries::{active_plan, mixed_layout_type, recover};
 use rustc_queries::{
     ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature, refuse,
     replace_active_plan,
@@ -170,8 +171,12 @@ pub fn compile(
     timing.mark("shared_dependencies");
 
     // ---- Fresh rustc session and planned MIR ----
-    let _capture =
-        crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
+    let _capture = crate::spans::captured_source_scope(
+        captured_sources,
+        captured_texts,
+        crate::spans::CapturedSourceNames::Files,
+    )
+    .map_err(DriverError::Invocation)?;
     let reader =
         PlanReader::new(Arc::new(plan), plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;

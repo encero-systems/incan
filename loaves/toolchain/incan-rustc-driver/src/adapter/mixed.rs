@@ -204,6 +204,8 @@ where
         crate::cross_target::configure(config);
         config.override_queries = Some(|_, providers| {
             providers.queries.lower_to_hir = late_hir::lower_to_hir;
+            providers.queries.hir_crate_items = crate::rust_facts::hir_crate_items;
+            providers.queries.typeck_root = crate::rust_facts::typeck_root;
             providers.queries.local_trait_impls = super::late_clone_groups::local_trait_impls;
             providers.queries.analysis = super::late_clone_groups::analysis;
             providers.queries.fn_sig = rustc_queries::native_function_signature;
@@ -282,7 +284,8 @@ where
             .iter()
             .map(|function| Ok((function.name.clone(), resolved_root(tcx, &function.name, DefKind::Fn)?)))
             .collect::<Result<HashMap<_, _>, String>>()?;
-        let bindings = late_hir::Bindings::new(module, early);
+        let models = resolve_written_models(tcx, &self.declarations.written.plan)?;
+        let bindings = late_hir::Bindings::new(module, early, models.0, models.1);
         let headers =
             crate::rust_facts::local_headers(tcx, &self.declarations.requests, &bindings.early_definitions())?;
         let bytes = encode_native_facts(&headers).map_err(|error| error.to_string())?;
@@ -297,7 +300,11 @@ where
             tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str(),
         )
         .map_err(|error| error.to_string())?;
-        self.capture = Some(crate::spans::captured_source_scope(None, bodies.source_texts)?);
+        self.capture = Some(crate::spans::captured_source_scope(
+            None,
+            bodies.source_texts,
+            crate::spans::CapturedSourceNames::Diagnostics,
+        )?);
         bindings.complete(tcx, &plan)?;
         rustc_queries::install_active_plan(Arc::new(plan)).map_err(|error| error.to_string())
     }
@@ -305,13 +312,40 @@ where
 
 /// Select the reasoned-about local owner from rustc's resolved module, refusing a cfg-removed declaration.
 fn resolved_root(tcx: TyCtxt<'_>, name: &str, kind: DefKind) -> Result<LocalDefId, String> {
-    tcx.module_children_local(CRATE_DEF_ID)
+    resolved_child(tcx, CRATE_DEF_ID, name, kind)
+}
+
+/// Read a resolved local declaration without fixing the HIR inventory.
+fn resolved_child(tcx: TyCtxt<'_>, module: LocalDefId, name: &str, kind: DefKind) -> Result<LocalDefId, String> {
+    tcx.module_children_local(module)
         .iter()
         .filter(|child| child.ident.name.as_str() == name)
         .filter_map(|child| child.res.opt_def_id())
         .find(|def| tcx.def_kind(*def) == kind)
         .and_then(|def| def.as_local())
         .ok_or_else(|| format!("mixed crate resolved no local declaration `{name}`"))
+}
+
+/// Bind a written model's native layout and remember each Incan-owned name excluded from the Rust facet.
+fn resolve_written_models(
+    tcx: TyCtxt<'_>,
+    plan: &Plan,
+) -> Result<(HashMap<String, LocalDefId>, std::collections::HashSet<LocalDefId>), String> {
+    let mut models = HashMap::new();
+    let mut owned = std::collections::HashSet::new();
+    for model in &plan.models {
+        let layout = if model.source_name == model.name {
+            resolved_root(tcx, &model.name, DefKind::Struct)?
+        } else {
+            let module = resolved_root(tcx, &crate::declarations::model_module_name(model), DefKind::Mod)?;
+            owned.insert(module);
+            owned.insert(resolved_root(tcx, &model.name, DefKind::TyAlias)?);
+            resolved_child(tcx, module, &model.source_name, DefKind::Struct)?
+        };
+        owned.insert(layout);
+        models.insert(model.name.clone(), layout);
+    }
+    Ok((models, owned))
 }
 
 /// A body may refine source-owned facts only if Rust's already-resolved callable ABI stays identical.
@@ -335,6 +369,14 @@ fn compare_declarations(written: &Plan, checked: &PlanReader) -> Result<(), Stri
                 declaration.name
             ));
         }
+    }
+    for model in checked.models.iter().filter(|model| model.library_item.is_empty()) {
+        let early = written
+            .models
+            .iter()
+            .find(|declaration| declaration.name == model.name)
+            .ok_or_else(|| format!("Incan model `{}` has no settled written native layout", model.name))?;
+        crate::rust_imports::require_mixed_model_layout(early, model)?;
     }
     Ok(())
 }

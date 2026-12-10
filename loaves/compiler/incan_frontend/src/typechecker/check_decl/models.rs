@@ -9,6 +9,22 @@ use super::{
 };
 
 impl TypeChecker {
+    /// Project the native derives already available from the written model declaration and its collected bindings.
+    /// The mixed native unit verifies this list against the checked declaration before using the early layout.
+    pub fn written_model_native_derives(&mut self, model: &ModelDecl) -> Vec<String> {
+        let derives = self.extract_derive_names(&model.decorators);
+        self.model_native_derives(model, &derives).1
+    }
+
+    /// Select the common native derive contract from the model's admitted Rust, stdlib and written declarations.
+    fn model_native_derives(&mut self, model: &ModelDecl, derives: &[String]) -> (Vec<String>, Vec<String>, bool) {
+        let mut declared = self.adopted_serde_derives(&model.traits);
+        let native_complete = self.append_native_rust_derives(&model.name, &mut declared);
+        let native = self.native_derive_selection(derives, declared);
+        let body_ir = self.body_ir_native_derive_selection(&native);
+        (native, body_ir, native_complete)
+    }
+
     /// Validate a model declaration and defaults, returning its exact lexical inputs before member checking begins.
     pub(super) fn prepare_model_declaration(&mut self, model: &ModelDecl) -> (crate::symbols::PreparedScope, bool) {
         self.symbols.enter_scope(ScopeKind::Model);
@@ -21,16 +37,13 @@ impl TypeChecker {
         self.validate_derives(&model.decorators);
         self.validate_rust_derives(&model.decorators, "model", false, &model.traits);
         let derives = self.extract_derive_names(&model.decorators);
-        // Adopted serde derives and checked Rust derives join the model's explicit selection.
-        let mut declared = self.adopted_serde_derives(&model.traits);
-        if self.append_native_rust_derives(&model.name, &mut declared) {
+        let (native_derives, body_ir_derives, native_complete) = self.model_native_derives(model, &derives);
+        if native_complete {
             self.type_info
                 .declarations
                 .rust_native_derive_types
                 .insert(model.name.clone());
         }
-        let native_derives = self.native_derive_selection(&derives, declared);
-        let body_ir_derives = self.body_ir_native_derive_selection(&native_derives);
         self.type_info
             .declarations
             .body_ir_model_derives

@@ -1,5 +1,6 @@
 //! Tracked HIR for compiler-owned definitions created after the local Rust headers have been read.
 
+use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_data_structures::steal::Steal;
 use rustc_hir as hir;
@@ -12,6 +13,7 @@ use rustc_span::{Ident, Span, Symbol};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use super::late_adoptions::Adoptions;
 use super::late_clone_groups::CloneGroups;
 use super::late_closure;
 use crate::plan::{Function, PlanType};
@@ -25,9 +27,14 @@ thread_local! {
 pub(super) struct Bindings {
     pub(super) module: LocalDefId,
     pub(super) early: HashMap<String, LocalDefId>,
+    models: HashMap<String, LocalDefId>,
+    model_defs: HashSet<LocalDefId>,
     generated: HashMap<LocalDefId, Generated>,
     inputs: HashMap<LocalDefId, LocalDefId>,
     clone_groups: CloneGroups,
+    adoptions: Adoptions,
+    late_impls: FxIndexMap<DefId, Vec<LocalDefId>>,
+    native_layouts: HashMap<String, NativeLayout>,
 }
 
 /// A helper gets a MIR body or records the checked implementation input of an earlier declaration.
@@ -41,13 +48,23 @@ struct Generated {
 
 impl Bindings {
     /// Begin with the Incan declarations Rust could name during resolution.
-    pub(super) fn new(module: LocalDefId, early: HashMap<String, LocalDefId>) -> Self {
+    pub(super) fn new(
+        module: LocalDefId,
+        early: HashMap<String, LocalDefId>,
+        models: HashMap<String, LocalDefId>,
+        model_defs: HashSet<LocalDefId>,
+    ) -> Self {
         Self {
             module,
             early,
+            models,
+            model_defs,
             generated: HashMap::new(),
             inputs: HashMap::new(),
             clone_groups: CloneGroups::default(),
+            adoptions: Adoptions::default(),
+            late_impls: FxIndexMap::default(),
+            native_layouts: HashMap::new(),
         }
     }
 
@@ -55,6 +72,7 @@ impl Bindings {
     pub(super) fn early_definitions(&self) -> HashSet<DefId> {
         self.early
             .values()
+            .chain(self.model_defs.iter())
             .map(|def| def.to_def_id())
             .chain([self.module.to_def_id()])
             .collect()
@@ -65,7 +83,16 @@ impl Bindings {
     pub(super) fn complete(mut self, tcx: TyCtxt<'_>, plan: &super::PlanReader) -> Result<(), String> {
         let mut disambiguator = PerParentDisambiguatorState::new(self.module);
         self.clone_groups = CloneGroups::declare(tcx, self.module, &mut disambiguator, plan)?;
+        self.adoptions = Adoptions::declare(tcx, self.module, &mut disambiguator, plan, &self.models)?;
+        for (trait_id, implementation) in self.clone_groups.trait_impls().chain(self.adoptions.trait_impls()) {
+            self.late_impls.entry(trait_id).or_default().push(implementation);
+        }
+        self.index_native_layouts(plan);
         for function in &plan.functions {
+            if let Some(method) = self.adoptions.function(&function.name) {
+                self.inputs.insert(method, method);
+                continue;
+            }
             let early = self.early.get(&function.name).copied();
             let name = match early {
                 Some(_) => format!("__incan_body_input_{}", function.name),
@@ -122,6 +149,41 @@ impl Bindings {
             Ok(())
         })
     }
+
+    /// Use the checked layout's slot index to select imported ADTs and concrete standard carriers.
+    fn index_native_layouts(&mut self, plan: &super::PlanReader) {
+        self.native_layouts.extend(
+            plan.models
+                .iter()
+                .enumerate()
+                .filter(|(_, model)| !model.library_item.is_empty())
+                .map(|(index, model)| (model.name.clone(), NativeLayout::Model(index))),
+        );
+        self.native_layouts.extend(
+            plan.enums
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| !value.library_item.is_empty() || value.carrier != crate::plan::Carrier::Declared)
+                .map(|(index, value)| (value.name.clone(), NativeLayout::Enum(index))),
+        );
+    }
+}
+
+/// Slot of a native layout whose owner is a Rust declaration or standard carrier.
+#[derive(Clone, Copy)]
+pub(super) enum NativeLayout {
+    Model(usize),
+    Enum(usize),
+}
+
+/// Find the exact admitted layout record in the active mixed unit's plan.
+pub(super) fn native_layout(name: &str) -> Option<NativeLayout> {
+    MIXED.with_borrow(|slot| slot.as_ref()?.native_layouts.get(name).copied())
+}
+
+/// Select the canonical Incan body that owns an associated Rust method.
+pub(super) fn adopted_body<'plan>(def: LocalDefId, plan: &'plan super::PlanReader) -> Option<&'plan Function> {
+    MIXED.with_borrow(|slot| plan.function(slot.as_ref()?.adoptions.function_name(def)?))
 }
 
 /// Whether private driver definition lookup is scoped to an authored mixed crate.
@@ -139,7 +201,7 @@ pub(crate) fn is_incan(tcx: TyCtxt<'_>, mut def: LocalDefId) -> bool {
     MIXED.with_borrow(|slot| {
         let Some(bindings) = slot else { return false };
         loop {
-            if bindings.module == def || bindings.inputs.contains_key(&def) {
+            if bindings.module == def || bindings.inputs.contains_key(&def) || bindings.model_defs.contains(&def) {
                 return true;
             }
             let Some(parent) = tcx.opt_local_parent(def) else {
@@ -158,6 +220,7 @@ pub(crate) fn item(name: &str) -> Option<DefId> {
             .early
             .get(name)
             .copied()
+            .or_else(|| bindings.adoptions.function(name))
             .or_else(|| {
                 bindings
                     .generated
@@ -187,7 +250,7 @@ pub(super) fn track_input(tcx: TyCtxt<'_>, def: LocalDefId) {
     }
 }
 
-/// The first set of late helpers use the ordinary planned MIR body and a closed non-generic native signature.
+/// Late helpers use the ordinary planned MIR body and a non-generic native signature with a closed result.
 fn late_function_supported(function: &Function) -> bool {
     !function.is_async
         && function.future_callee.is_none()
@@ -198,9 +261,26 @@ fn late_function_supported(function: &Function) -> bool {
         && function
             .parameters
             .iter()
-            .all(|parameter| closed_carrier(&parameter.ty) || late_closure::capture_reference(&parameter.ty))
+            .all(|parameter| late_parameter(&parameter.ty))
         && (closed_carrier(&function.return_type)
+            || owned_nominal(&function.return_type)
             || super::late_closure::signature(function).is_some_and(|signature| signature.iter().all(closed_carrier)))
+}
+
+/// Model and enum values resolve to declarations admitted before the late function signature is queried.
+fn owned_nominal(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::Model(..) | PlanType::Enum(..))
+}
+
+/// Admit scalar and nominal inputs whose regions can be bound independently of the return.
+fn late_parameter(ty: &PlanType) -> bool {
+    closed_carrier(ty)
+        || owned_nominal(ty)
+        || late_closure::capture_reference(ty)
+        || matches!(
+            ty,
+            PlanType::ModelRef(..) | PlanType::ModelMutRef(..) | PlanType::EnumRef(..) | PlanType::EnumMutRef(..)
+        )
 }
 
 /// Carriers that need no source-owned item or lifetime during the private HIR projection.
@@ -211,17 +291,18 @@ pub(super) fn closed_carrier(ty: &PlanType) -> bool {
     )
 }
 
-/// Whether the checked native signature supplies a late callback's reference inputs or boxed result.
+/// Use the checked native signature when the HIR placeholder cannot spell a carrier or reference.
 pub(super) fn native_signature(def: LocalDefId, function: &Function) -> bool {
     MIXED.with_borrow(|slot| {
         slot.as_ref()
             .and_then(|bindings| bindings.generated.get(&def))
             .is_some_and(|generated| {
                 generated.callback.is_some()
+                    || owned_nominal(&function.return_type)
                     || function
                         .parameters
                         .iter()
-                        .any(|parameter| late_closure::capture_reference(&parameter.ty))
+                        .any(|parameter| !closed_carrier(&parameter.ty))
             })
     })
 }
@@ -229,6 +310,10 @@ pub(super) fn native_signature(def: LocalDefId, function: &Function) -> bool {
 /// Expose the reserved module's complete contents and each helper as ordinary hashed HIR query results.
 pub(super) fn lower_to_hir<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> hir::MaybeOwner<'tcx> {
     let stock = rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.lower_to_hir;
+    let adoption = MIXED.with_borrow(|slot| slot.as_ref()?.adoptions.owner(def));
+    if let Some(adoption) = adoption {
+        return adoption.lower(tcx, def);
+    }
     let glue = MIXED.with_borrow(|slot| slot.as_ref()?.clone_groups.owner(def));
     if let Some((group, role)) = glue {
         return group.lower(tcx, def, role);
@@ -241,6 +326,7 @@ pub(super) fn lower_to_hir<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> hir::May
         let bindings = slot.as_ref().filter(|bindings| def == bindings.module)?;
         let mut ids = bindings.generated.keys().copied().collect::<Vec<_>>();
         ids.extend(bindings.clone_groups.items());
+        ids.extend(bindings.adoptions.items());
         ids.sort_unstable_by_key(|id| id.local_def_index.as_u32());
         Some(ids)
     });
@@ -306,14 +392,14 @@ fn function_owner<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, generated: &Generate
     let signature = function.map_or_else(
         || hir::FnDecl::dummy(span),
         |function| {
-            let result = if generated.callback.is_some() {
+            let result = if generated.callback.is_some() || owned_nominal(&function.return_type) {
                 &PlanType::Unit
             } else {
                 &function.return_type
             };
             body.signature(
                 function.parameters.iter().map(|parameter| {
-                    if late_closure::capture_reference(&parameter.ty) {
+                    if !closed_carrier(&parameter.ty) {
                         &PlanType::Unit
                     } else {
                         &parameter.ty
@@ -324,7 +410,7 @@ fn function_owner<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, generated: &Generate
             )
         },
     );
-    let params = function.map_or(&[][..], |function| body.parameters(function));
+    let params = function.map_or(&[][..], |function| body.parameters(function, false));
     let entry = if let (Some(callback), Some(function)) = (generated.callback, function) {
         super::late_closure::construct(&mut body, callback, function, params)
     } else {
@@ -469,24 +555,24 @@ impl<'tcx> OwnerBuilder<'tcx> {
     }
 
     /// Give rustc the ordinary parameter binding nodes for the projected declaration.
-    fn parameters(&mut self, function: &Function) -> &'tcx [hir::Param<'tcx>] {
+    pub(super) fn parameters(&mut self, function: &Function, receiver: bool) -> &'tcx [hir::Param<'tcx>] {
         let params = self
             .tcx
             .arena
-            .alloc_from_iter(function.parameters.iter().map(|parameter| {
+            .alloc_from_iter(function.parameters.iter().enumerate().map(|(index, parameter)| {
                 let hir_id = self.reserve(hir::ItemLocalId::ZERO);
                 let pattern = self.reserve(hir_id.local_id);
                 let span = self.span;
+                let name = if receiver && index == 0 {
+                    Ident::new(rustc_span::kw::SelfLower, span)
+                } else {
+                    Ident::from_str_and_span(&parameter.name, span)
+                };
                 let pat = self.tcx.arena.alloc(hir::Pat {
                     hir_id: pattern,
                     span,
                     default_binding_modes: true,
-                    kind: hir::PatKind::Binding(
-                        hir::BindingMode::NONE,
-                        pattern,
-                        Ident::from_str_and_span(&parameter.name, span),
-                        None,
-                    ),
+                    kind: hir::PatKind::Binding(hir::BindingMode::NONE, pattern, name, None),
                 });
                 self.nodes[pattern.local_id].node = hir::Node::Pat(pat);
                 hir::Param {
@@ -539,12 +625,7 @@ impl<'tcx> OwnerBuilder<'tcx> {
         let span = self.span;
         let body = tcx.arena.alloc(hir::Body { params, value: expr });
         self.bodies.insert(expr.hir_id.local_id, body);
-        let header = hir::FnHeader {
-            safety: hir::HeaderSafety::Normal(hir::Safety::Safe),
-            constness: hir::Constness::NotConst,
-            asyncness: hir::IsAsync::NotAsync,
-            abi: rustc_abi::ExternAbi::Rust,
-        };
+        let header = safe_fn_header();
         let item = tcx.arena.alloc(hir::Item {
             owner_id: self.owner,
             kind: hir::ItemKind::Fn {
@@ -559,7 +640,14 @@ impl<'tcx> OwnerBuilder<'tcx> {
             eii: false,
         });
         self.nodes[hir::ItemLocalId::ZERO].node = hir::Node::Item(item);
-        let attrs = tcx
+        self.finish_tracked(fingerprint)
+    }
+
+    /// Tie the executable HIR owner's identity to the exact checked plan input its MIR provider consumes.
+    pub(super) fn finish_tracked(self, fingerprint: &str) -> hir::MaybeOwner<'tcx> {
+        let span = self.span;
+        let attrs = self
+            .tcx
             .arena
             .alloc_from_iter([hir::Attribute::Parsed(hir::attrs::AttributeKind::DocComment {
                 style: rustc_ast::AttrStyle::Outer,
@@ -571,6 +659,43 @@ impl<'tcx> OwnerBuilder<'tcx> {
             Default::default(),
             [(hir::ItemLocalId::ZERO, &*attrs)].into_iter().collect(),
         )
+    }
+
+    /// Publish a stable namespace for anonymous impls and retain its direct children's HIR parentage.
+    pub(super) fn finish_module(self, name: &str, children: &[LocalDefId]) -> hir::MaybeOwner<'tcx> {
+        let tcx = self.tcx;
+        let span = self.span;
+        let module = tcx.arena.alloc(hir::Mod {
+            spans: hir::ModSpans {
+                inner_span: span,
+                inject_use_span: span,
+            },
+            item_ids: tcx.arena.alloc_from_iter(children.iter().map(|&def_id| hir::ItemId {
+                owner_id: hir::OwnerId { def_id },
+            })),
+        });
+        self.finish_declaration(
+            hir::ItemKind::Mod(Ident::from_str_and_span(name, span), module),
+            children,
+        )
+    }
+
+    /// Finish an item with no executable plan body, retaining its named associated or module children.
+    pub(super) fn finish_declaration(
+        mut self,
+        kind: hir::ItemKind<'tcx>,
+        children: &[LocalDefId],
+    ) -> hir::MaybeOwner<'tcx> {
+        let item = self.tcx.arena.alloc(hir::Item {
+            kind,
+            owner_id: self.owner,
+            span: self.span,
+            vis_span: self.span.shrink_to_lo(),
+            eii: false,
+        });
+        self.nodes[hir::ItemLocalId::ZERO].node = hir::Node::Item(item);
+        let parenting = children.iter().map(|&child| (child, hir::ItemLocalId::ZERO)).collect();
+        self.finish_item(parenting, Default::default())
     }
 
     /// Publish an owner and its node, child-owner and attribute tables through the ordinary hashing boundary.
@@ -602,30 +727,55 @@ impl<'tcx> OwnerBuilder<'tcx> {
     }
 }
 
+/// The ordinary safe, non-const Rust function ABI used by generated native methods and helpers.
+pub(super) fn safe_fn_header() -> hir::FnHeader {
+    hir::FnHeader {
+        safety: hir::HeaderSafety::Normal(hir::Safety::Safe),
+        constness: hir::Constness::NotConst,
+        asyncness: hir::IsAsync::NotAsync,
+        abi: rustc_abi::ExternAbi::Rust,
+    }
+}
+
 /// Return the late coherence inputs for one selected trait.
-pub(super) fn clone_trait_impls_for(trait_id: DefId) -> Vec<LocalDefId> {
+pub(super) fn trait_impls_for(trait_id: DefId) -> Vec<LocalDefId> {
     MIXED.with_borrow(|slot| {
-        slot.as_ref().map_or_else(Vec::new, |bindings| {
-            bindings
-                .clone_groups
-                .trait_impls()
-                .filter_map(|(id, implementation)| (id == trait_id).then_some(implementation))
-                .collect()
-        })
+        slot.as_ref()
+            .and_then(|bindings| bindings.late_impls.get(&trait_id))
+            .cloned()
+            .unwrap_or_default()
     })
 }
 
 /// Schedule each trait whose implementation inventory changed, in first-definition order.
-pub(super) fn clone_traits() -> Vec<DefId> {
+pub(super) fn late_traits() -> Vec<DefId> {
     MIXED.with_borrow(|slot| {
-        let Some(bindings) = slot else { return Vec::new() };
-        let mut seen = HashSet::new();
-        bindings
-            .clone_groups
-            .trait_impls()
-            .filter_map(|(trait_id, _)| seen.insert(trait_id).then_some(trait_id))
-            .collect()
+        slot.as_ref()
+            .map_or_else(Vec::new, |bindings| bindings.late_impls.keys().copied().collect())
     })
+}
+
+/// Check the exact native impls that own Incan MIR before rustc monomorphizes a caller through their slots.
+pub(super) fn verify_adoptions(tcx: TyCtxt<'_>) {
+    let implementations = MIXED.with_borrow(|slot| {
+        slot.as_ref().map_or_else(Vec::new, |bindings| {
+            bindings
+                .adoptions
+                .trait_impls()
+                .map(|(_, implementation)| implementation)
+                .collect()
+        })
+    });
+    for implementation in implementations {
+        if let Err(error) = tcx.check_well_formed(implementation) {
+            error.raise_fatal();
+        }
+        for &method in tcx.associated_item_def_ids(implementation) {
+            if let Err(error) = tcx.compare_impl_item(method.expect_local()) {
+                error.raise_fatal();
+            }
+        }
+    }
 }
 
 /// Record the same stable HIR owner hashes rustc's AST lowerer uses so incremental queries can reuse the owner.

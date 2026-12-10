@@ -135,6 +135,9 @@ pub(crate) fn mixed_items(
     for declaration in &plan.functions {
         krate.items.push(function(plan, declaration, span)?);
     }
+    for model in &plan.models {
+        krate.items.extend(model_items(plan, model, attributes, span)?);
+    }
     krate
         .items
         .extend(crate::library_exports::items(plan, &[], attributes, span)?);

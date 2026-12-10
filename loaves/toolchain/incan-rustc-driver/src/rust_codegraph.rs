@@ -461,7 +461,7 @@ struct Observer {
     codegen: bool,
     environment: Vec<(String, String)>,
     scope: Option<SourceScope>,
-    mixed: Option<crate::rust_imports::MixedWrittenDeclarations>,
+    mixed: Option<crate::rust_imports::MixedDependencyDeclarations>,
 }
 
 impl rustc_driver::Callbacks for Observer {
@@ -472,6 +472,16 @@ impl rustc_driver::Callbacks for Observer {
         }
         for (name, value) in self.environment.drain(..) {
             config.opts.logical_env.entry(name).or_insert(value);
+        }
+        if let Some(mixed) = &mut self.mixed {
+            config.opts.search_paths.retain(|path| {
+                !mixed
+                    .search
+                    .iter()
+                    .any(|held| held.kind == path.kind && held.dir == path.dir)
+            });
+            mixed.search.append(&mut config.opts.search_paths);
+            config.opts.search_paths = std::mem::take(&mut mixed.search);
         }
         crate::native_timing::Timing::requested().configure(config);
         crate::cross_target::configure(config);
@@ -488,7 +498,7 @@ impl rustc_driver::Callbacks for Observer {
     ) -> rustc_driver::Compilation {
         if let Some(written) = &self.mixed
             && let Err(error) =
-                crate::declarations::mixed_items(krate, &written.plan, &compiler.sess.psess.attr_id_generator)
+                crate::declarations::mixed_items(krate, &written.written.plan, &compiler.sess.psess.attr_id_generator)
         {
             compiler.sess.dcx().fatal(error.to_string());
         }
@@ -501,7 +511,7 @@ impl rustc_driver::Callbacks for Observer {
             crate::rust_source_reach::verify(tcx, scope);
         }
         if let Some(written) = &self.mixed
-            && let Err(reason) = written.require_settled(tcx)
+            && let Err(reason) = written.written.require_settled(tcx)
         {
             tcx.dcx().fatal(reason);
         }

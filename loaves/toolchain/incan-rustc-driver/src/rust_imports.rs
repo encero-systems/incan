@@ -18,6 +18,9 @@ use rustc_hir::intravisit::{self, Visitor};
 use rustc_middle::ty::TyCtxt;
 use sha2::{Digest, Sha256};
 
+mod mixed_models;
+pub(crate) use mixed_models::require_layout as require_mixed_model_layout;
+
 /// Written declarations available during expansion, and callable results that must be refused after resolution.
 pub(crate) struct MixedWrittenDeclarations {
     pub(crate) plan: crate::plan::Plan,
@@ -91,12 +94,18 @@ impl<'tcx> Visitor<'tcx> for BackReference {
     }
 }
 
-/// Dep-info discovery resolves the same Incan declarations as the mixed native build. No Incan bodies or
-/// Rust callable metadata is requested during this existing dependency-only invocation.
+/// The declaration and dependency search inputs of the mixed unit's dependency-only Rust invocation.
+pub(crate) struct MixedDependencyDeclarations {
+    pub(crate) written: MixedWrittenDeclarations,
+    pub(crate) search: Vec<rustc_session::search_paths::SearchPath>,
+}
+
+/// Dep-info discovery resolves the same Incan declarations and native dependency directories as the mixed
+/// build. Derive expansion can load installed crates whose directories are retained in the unit's search index.
 pub(crate) fn mixed_dependency_declarations(
     description: &str,
     arguments: &[String],
-) -> Result<MixedWrittenDeclarations, Box<dyn std::error::Error>> {
+) -> Result<MixedDependencyDeclarations, Box<dyn std::error::Error>> {
     let (capture, arguments) = captured_source_options(arguments)?;
     let mut unit = UnitDescription::read(Path::new(description)).map_err(|error| error.message)?;
     unit.captured_sources = capture.map(Path::to_path_buf);
@@ -116,11 +125,16 @@ pub(crate) fn mixed_dependency_declarations(
         collect_modules_detailed_with_session(unit.source.clone(), &session)
     }
     .map_err(|error| error.render_human())?;
-    Ok(mixed_declarations(
+    let written = mixed_declarations(
         &modules,
         name,
         (unit.kind == incan_driver::unit::UnitKind::Library).then_some(unit.package.as_str()),
-    )?)
+    )?;
+    let search = crate::native_search::dependency_directories(
+        unit.externs.iter().map(|native| native.path.as_path()),
+        &unit.search,
+    );
+    Ok(MixedDependencyDeclarations { written, search })
 }
 
 /// Project the written Incan declarations from the shared source collection. The normal native declaration
@@ -137,6 +151,7 @@ pub(crate) fn mixed_declarations(
 
     let mut names = BTreeSet::new();
     let mut functions = Vec::new();
+    let mut models = Vec::new();
     let mut exports = Vec::new();
     let mut unsettled = Vec::new();
     for module in modules {
@@ -145,6 +160,25 @@ pub(crate) fn mixed_declarations(
         checker.set_current_package_identity(package.map(str::to_owned));
         checker.collect_written_declarations(&module.ast);
         for declaration in &module.ast.declarations {
+            if let Declaration::Model(model) = &declaration.node
+                && let Some(mut model) =
+                    mixed_models::project(&mut checker, model, mixed_source_span(module, declaration.span)?)
+            {
+                if package.is_some()
+                    && model.public
+                    && let Some(binding) = checker.check_environment().lookup(&model.source_name)
+                    && let Some(identity) = binding.canonical
+                {
+                    exports.push(PlanExport {
+                        name: incan_semantics_core::encode_incan_symbol_identity(identity),
+                        path: format!("crate::{}", model.name),
+                    });
+                }
+                // Published Loaves expose the native layout while the manifest keeps source visibility.
+                model.public |= package.is_some();
+                models.push(model);
+                continue;
+            }
             let Declaration::Function(function) = &declaration.node else {
                 continue;
             };
@@ -188,7 +222,7 @@ pub(crate) fn mixed_declarations(
         .first()
         .map(|function: &Function| function.span.clone())
         .ok_or("the mixed unit has no Incan function declarations")?;
-    let mut plan = Plan::new(Vec::new(), Vec::new(), functions, Vec::new(), span);
+    let mut plan = Plan::new(Vec::new(), models, functions, Vec::new(), span);
     plan.exports = exports;
     Ok(MixedWrittenDeclarations { plan, unsettled })
 }
@@ -203,15 +237,10 @@ fn mixed_function(
     rust_crate: &str,
     unresolved_result: bool,
 ) -> Result<crate::plan::Function, String> {
-    use crate::plan::{Function, Parameter, PlanType, SourceSpan};
+    use crate::plan::{Function, Parameter, PlanType};
     use incan_frontend::typechecker::semantic_type_from_resolved;
 
-    let position = module.source_positions.position_for_offset(&module.source, span.start);
-    let location = SourceSpan {
-        file: incan_mir_plan_native::SpanFile::new(module.file_path.to_string_lossy().into_owned()),
-        line: i64::try_from(position.line).map_err(|error| error.to_string())?,
-        column: i64::try_from(position.column).map_err(|error| error.to_string())?,
-    };
+    let location = mixed_source_span(module, span)?;
     let project = |ty: &incan_frontend::symbols::ResolvedType| {
         let projected = incan_lowering::context_free_type(&semantic_type_from_resolved(ty))?;
         if matches!(
@@ -270,6 +299,19 @@ fn mixed_function(
         Vec::new(),
         location,
     ))
+}
+
+/// Keep the authoring location on a projected declaration's native diagnostics.
+fn mixed_source_span(
+    module: &ParsedModule,
+    span: incan_frontend::ast::Span,
+) -> Result<crate::plan::SourceSpan, String> {
+    let position = module.source_positions.position_for_offset(&module.source, span.start);
+    Ok(crate::plan::SourceSpan {
+        file: incan_mir_plan_native::SpanFile::new(module.file_path.to_string_lossy().into_owned()),
+        line: i64::try_from(position.line).map_err(|error| error.to_string())?,
+        column: i64::try_from(position.column).map_err(|error| error.to_string())?,
+    })
 }
 
 /// Find the named same-Loaf Rust input of a capturing callable result. Its environment type is determined by

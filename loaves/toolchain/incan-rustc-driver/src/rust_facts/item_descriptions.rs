@@ -19,7 +19,8 @@ use rustc_trait_selection::traits::{ObligationCtxt, query::evaluate_obligation::
 /// Concrete array lengths must cross the metadata boundary as values; unresolved generic constants stay explicit.
 pub(super) struct SignatureConstants<'tcx> {
     tcx: TyCtxt<'tcx>,
-    environment: ty::TypingEnv<'tcx>,
+    item: DefId,
+    environment: Option<ty::TypingEnv<'tcx>>,
 }
 
 impl<'tcx> TypeFolder<TyCtxt<'tcx>> for SignatureConstants<'tcx> {
@@ -30,8 +31,14 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for SignatureConstants<'tcx> {
 
     /// Evaluate a constant when its declaration environment proves it, preserving unsupported generic expressions.
     fn fold_const(&mut self, value: ty::Const<'tcx>) -> ty::Const<'tcx> {
+        if matches!(value.kind(), ty::ConstKind::Value(_)) {
+            return value;
+        }
+        let environment = *self
+            .environment
+            .get_or_insert_with(|| ty::TypingEnv::non_body_analysis(self.tcx, self.item));
         self.tcx
-            .try_normalize_erasing_regions(self.environment, ty::Unnormalized::new_wip(value))
+            .try_normalize_erasing_regions(environment, ty::Unnormalized::new_wip(value))
             .unwrap_or(value)
     }
 }
@@ -40,7 +47,8 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for SignatureConstants<'tcx> {
 pub(super) fn signature_display<'tcx>(tcx: TyCtxt<'tcx>, item: DefId, value: Ty<'tcx>) -> String {
     let value = value.fold_with(&mut SignatureConstants {
         tcx,
-        environment: ty::TypingEnv::non_body_analysis(tcx, item),
+        item,
+        environment: None,
     });
     display(tcx, value)
 }
@@ -899,10 +907,21 @@ pub(super) fn note_named(ty: Ty<'_>, named: &mut HashSet<DefId>) {
 /// Retain a trait's bounds and associated signatures as API dependencies. The impl index keeps its candidate
 /// templates, but does not make every implementation's unrelated owner a reachable API type.
 pub(super) fn trait_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>) -> RustTraitInfo {
+    let implementations = trait_implementations(tcx, def, &mut HashSet::new());
+    trait_info_with_implementations(tcx, def, named, implementations)
+}
+
+/// Share trait declaration projection with the mixed header reader, which uses resolved authored impl headers.
+pub(super) fn trait_info_with_implementations(
+    tcx: TyCtxt<'_>,
+    def: DefId,
+    named: &mut HashSet<DefId>,
+    implementations: Vec<RustImplementedTrait>,
+) -> RustTraitInfo {
     let definition = tcx.trait_def(def);
     RustTraitInfo {
         bounds: trait_bounds(tcx, def, named),
-        implementations: trait_implementations(tcx, def, &mut HashSet::new()),
+        implementations,
         is_auto_trait: Some(tcx.trait_is_auto(def)),
         compiler_provided: definition.has_auto_impl || tcx.trait_is_auto(def),
         implementation_templates_complete: !tcx.trait_is_auto(def)

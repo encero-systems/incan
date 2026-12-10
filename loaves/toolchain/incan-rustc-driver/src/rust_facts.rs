@@ -38,7 +38,9 @@ use crate_discovery::{
     describe_crate_items, describe_crates, describe_paths, display, macro_forms, public_items, visible_path,
 };
 pub(crate) use crate_discovery::{module_children, native_item_kind, primitive_owner, primitive_types, resolve};
-pub(crate) use headers::local_headers;
+pub(crate) use headers::{
+    hir_crate_items, local_headers, require_post_header_query, resolve_mixed_header, typeck_root,
+};
 use item_descriptions::{describe, inherent_methods, note_named, trait_impls};
 
 /// Extract the crate being built through the same declaration producer as an installed crate.

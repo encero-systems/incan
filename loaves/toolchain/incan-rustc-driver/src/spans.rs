@@ -17,11 +17,20 @@ use std::sync::{Arc, Mutex};
 static CHECKED_SOURCES: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
 static CAPTURED_SOURCES: Mutex<Option<CapturedSources>> = Mutex::new(None);
 
+/// How rustc names the Incan text it receives from a checked source capture.
+pub(crate) enum CapturedSourceNames {
+    /// Preserve ordinary real file names in a native Incan unit.
+    Files,
+    /// Show Incan source in shared-crate diagnostics while Rust dep-info records only the Rust source reads.
+    Diagnostics,
+}
+
 /// Captured inputs and their registrations in the invocation's single rustc source map.
 struct CapturedSources {
     directory: Option<PathBuf>,
     texts: BTreeMap<String, String>,
     registered: BTreeMap<String, StableSourceFileId>,
+    names: CapturedSourceNames,
 }
 
 impl CapturedSources {
@@ -49,6 +58,10 @@ impl CapturedSources {
             }
         };
         let name = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), path));
+        let name = match self.names {
+            CapturedSourceNames::Files => name,
+            CapturedSourceNames::Diagnostics => FileName::Custom(name.prefer_remapped_unconditionally().to_string()),
+        };
         let _registration = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::register_captured_source", input = logical, bytes = text.len()).entered();
         let source = map.new_source_file(name, text);
         self.registered.insert(logical.to_owned(), source.stable_id);
@@ -72,6 +85,7 @@ impl Drop for CapturedSourceScope {
 pub(crate) fn captured_source_scope(
     directory: Option<PathBuf>,
     texts: BTreeMap<String, String>,
+    names: CapturedSourceNames,
 ) -> Result<CapturedSourceScope, String> {
     let mut active = CAPTURED_SOURCES
         .lock()
@@ -80,6 +94,7 @@ pub(crate) fn captured_source_scope(
         directory,
         texts,
         registered: BTreeMap::new(),
+        names,
     });
     Ok(CapturedSourceScope(std::mem::replace(&mut *active, capture)))
 }
