@@ -113,7 +113,7 @@ pub def main() -> None:
     assert selected(widths[6].stored_type) == "missing"
     assert selected(widths[7].stored_type) == "decimal<10,2>"
     assert selected(widths[8].stored_type) == "tuple<>"
-    assert selected(widths[9].stored_type) == "missing"
+    assert selected(widths[9].stored_type) == "result<i64,string>"
     assert selected(widths[10].stored_type) == "set<boolean>"
     assert selected(widths[11].stored_type) == "list<string>"
     assert selected(widths[12].stored_type) == "i64"

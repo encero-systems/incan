@@ -1,43 +1,62 @@
 //! Native-plan representation of immutable shape tables selected by generated members.
 
+use super::schema_layout_records::{
+    SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_FIELD_LIFECYCLE, SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_FIELD_METADATA,
+};
 use super::wire_layout_records::{
     read_field_lifecycle, read_field_metadata, wire_field_lifecycle, wire_field_metadata,
 };
-use crate::wire::{Wire, list, number, optional, read_list, read_optional, text, tuple_items};
+use crate::wire::{
+    Schema, Shape, ShapeBody, Wire, field, list, number, optional, read_list, read_optional, read_wire, required, text,
+    tuple_items, wire_fields, write_wire,
+};
 use crate::{ShapeDeclaration, ShapeVariant, StoredShape, WirePositions};
 
-/// Document the root and its flat declaration closure in the shape metadata alternative.
-pub(super) const SHAPE_TABLE: &str = {
-    // const concatenation uses literal arguments.
-    concat!(
-        "tuple<",
-        "tuple<string,option<list<i64>>,list<string>,option<record@09ce24fbd695>,option<string>,option<string>,",
-        "list<record@5bf188be5a4b>,",
-        "list<tuple<string,list<i64>,list<string>,option<record@09ce24fbd695>,list<record@5bf188be5a4b>>>,",
-        "option<string>>",
-        ",list<",
-        "tuple<string,option<list<i64>>,list<string>,option<record@09ce24fbd695>,option<string>,option<string>,",
-        "list<record@5bf188be5a4b>,",
-        "list<tuple<string,list<i64>,list<string>,option<record@09ce24fbd695>,list<record@5bf188be5a4b>>>,",
-        "option<string>>",
-        ">>",
-    )
+const SHAPE_ROOT: &[u8] = b"shptbl\x00";
+/// Keep the root declaration and every declaration in its closure under the same typed layout.
+macro_rules! declaration {
+    () => {
+        concat!(
+            "tuple<string,option<list<i64>>,list<string>,option<record@09ce24fbd695>,option<string>,option<string>,",
+            "list<record@5bf188be5a4b>,",
+            "list<tuple<string,list<i64>,list<string>,option<record@09ce24fbd695>,list<record@5bf188be5a4b>>>,",
+            "option<string>>",
+        )
+    };
+}
+static SHAPE_TABLE: Shape = Shape {
+    selector: SHAPE_ROOT,
+    path: "incan.native-plan/6.function_records.StoredShape",
+    body: ShapeBody::Record(&[
+        field(b"root__", "root", declaration!()),
+        field(b"decls_", "declarations", concat!("list<", declaration!(), ">")),
+    ]),
 };
+static SHAPE_SCHEMA: Schema = Schema::new(&[
+    &SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_FIELD_LIFECYCLE,
+    &SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_FIELD_METADATA,
+    &SHAPE_TABLE,
+]);
 
-/// Encode the root and flat closure without duplicating declarations inside entries.
+/// Encode the root and flat closure as a closed row so ordinary product dictionaries keep their original bytes.
 pub(super) fn wire_shape(shape: &StoredShape) -> Result<Wire, String> {
-    Ok(Wire::Tuple(vec![
-        wire_declaration(&shape.root)?,
-        list(&shape.declarations, wire_declaration)?,
-    ]))
+    let value = Wire::Record(vec![
+        required(b"root__", wire_declaration(&shape.root)?),
+        required(b"decls_", list(&shape.declarations, wire_declaration)?),
+    ]);
+    Ok(Wire::Binary(write_wire(SHAPE_ROOT, &SHAPE_SCHEMA, value)?))
 }
 
 /// Decode a selected shape table and its closure in stored selector order.
 pub(super) fn read_shape(value: &Wire, positions: &WirePositions) -> Result<StoredShape, String> {
-    let parts = tuple_items(value, 2)?;
+    let Wire::Binary(bytes) = value.resolved() else {
+        return Err("expected a stored shape row".into());
+    };
+    let row = read_wire(bytes, SHAPE_ROOT, &SHAPE_SCHEMA)?;
+    let parts = wire_fields(&row, 2)?;
     Ok(StoredShape {
-        root: read_declaration(&parts[0], positions)?,
-        declarations: read_list(&parts[1], |item| read_declaration(item, positions))?,
+        root: read_declaration(&parts[1].value, positions)?,
+        declarations: read_list(&parts[0].value, |item| read_declaration(item, positions))?,
     })
 }
 

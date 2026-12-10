@@ -197,12 +197,21 @@ impl Schema {
             .map_or(&[], |revision| revision.alternatives)
     }
 
-    /// The complete profile used to authenticate a grouped value, including its recognized extensions.
-    pub(crate) fn profile_descriptions(&self) -> impl Iterator<Item = &[u8]> {
-        self.descriptions()
+    /// The profile used to authenticate a grouped value, omitting revisions introduced after that profile.
+    pub(crate) fn profile_descriptions<'a>(
+        &'a self,
+        later_alternatives: &'a [&'a [u8]],
+    ) -> impl Iterator<Item = &'a [u8]> {
+        let revisions = self
+            .revisions
             .iter()
-            .chain(self.revised_descriptions())
-            .map(Vec::as_slice)
+            .chain(self.scoped_revisions)
+            .zip(self.revised_descriptions())
+            .filter_map(move |(revision, description)| {
+                let newest = revision.alternatives.last()?.identity;
+                (!later_alternatives.contains(&newest)).then_some(description)
+            });
+        self.descriptions().iter().chain(revisions).map(Vec::as_slice)
     }
 
     /// The number of descriptions in the closure.
@@ -370,7 +379,7 @@ pub(crate) struct WireField {
 
 impl Wire {
     /// Borrow a positioned module's shared cell through the same accessor as an ordinary row.
-    fn resolved(&self) -> &Self {
+    pub(crate) fn resolved(&self) -> &Self {
         match self {
             Self::Shared(value) => value,
             value => value,

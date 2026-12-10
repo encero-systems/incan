@@ -377,7 +377,7 @@ pub(crate) const SHAPE_TARGET_VARIANTS: &[ShapeVariant] = &[
         &[
             field(b"_\xec\xebf\xff\xc8", "0", "string"),
             field(b"k\x86\xb2s\xff4", "1", "i64"),
-            field(b"\xd4s^:&^", "2", super::wire_shape_metadata::SHAPE_TABLE),
+            field(b"\xd4s^:&^", "2", "binary"),
         ],
     ),
 ];

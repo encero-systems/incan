@@ -2,10 +2,13 @@
 
 use super::support::{assign_at, block, copy_at, empty_function, literal, local, place_at, returning};
 use crate::body::{Callee, CalleeKind, Operand, Projection, RvalueKind, Terminator, TerminatorKind, Unwind};
+use crate::nominal::{NominalKind, ProductNominal};
 use crate::plan::Function;
 use crate::records::function::{decode_frames, decode_product, encode_product, product_frame_names, product_nominals};
+use crate::records::interface_parts::{decode_interface_module, encode_interface_module};
 use crate::records::plan_function::LoweringDemands;
 use crate::types::{PlanType, SourceSpan, source_span};
+use crate::{ShapeDeclaration, StoredShape};
 
 /// A caller, its lifted closure frame and the closure-object calls between them round-trip as one product.
 #[test]
@@ -98,6 +101,54 @@ fn product_carries_lifted_closure_frames() -> Result<(), String> {
     assert_ne!(encoded, product);
     assert_eq!(decode_product(&encoded, &references)?.0, exclusive);
     assert_eq!(demands.encode(&[], &encoded)?, shared_demand);
+    Ok(())
+}
+
+/// Generated shape access and hashed iterator carriers can share a positioned module with ordinary functions.
+#[test]
+fn positioned_module_carries_generated_shape_and_hashed_iterator() -> Result<(), String> {
+    let span = source_span("stores.incn", 3, 1);
+    let ordinary = empty_function("ordinary", PlanType::Int, &span).into();
+    let mut generated = empty_function("generated", PlanType::Int, &span);
+    generated
+        .locals
+        .push(local(PlanType::HashedIterator(vec![PlanType::Int]), &span));
+    let shape = StoredShape {
+        root: ShapeDeclaration {
+            name: "Item".into(),
+            identity: Some(vec![1, 2, 3, 4, 5, 6]),
+            renamed_from: vec!["OriginallyItem".into()],
+            renamed_from_lifecycle: None,
+            selector: Some("record@010203040506".into()),
+            spelling: Some("record@010203040506".into()),
+            fields: Vec::new(),
+            variants: Vec::new(),
+            identity_absence: None,
+        },
+        declarations: Vec::new(),
+    };
+    generated.blocks[0].terminator = call(
+        CalleeKind::ShapeMetadata("Item".into(), 1, shape.into()),
+        Vec::new(),
+        0,
+        1,
+        &span,
+    );
+    generated.blocks.push(block(Vec::new(), returning(&span), &span));
+    let carrier = ProductNominal {
+        kind: NominalKind::Model,
+        identity: "model:stored::ShapeInfo".into(),
+        digest: "shape-info-current".into(),
+    };
+    let product = encode_product(&generated, &[], &[carrier], &[])?;
+    let references = product_nominals(&generated, &[], &[])?;
+    assert_eq!(decode_product(&product, &references)?.0, generated);
+
+    let generated = generated.into();
+    let retained = encode_interface_module(&[(0, &ordinary)])?;
+    assert!(decode_interface_module(&retained)?.iter().eq([&ordinary]));
+    let selected = encode_interface_module(&[(0, &ordinary), (1, &generated)])?;
+    assert!(decode_interface_module(&selected)?.iter().eq([&ordinary, &generated]));
     Ok(())
 }
 

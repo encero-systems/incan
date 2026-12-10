@@ -5,8 +5,8 @@
 //! together.
 
 use super::schema_layout_type_records::{
-    EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF, NEVER, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
-    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+    EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF, HASHED_ITERATOR, NEVER,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 };
 use crate::records::prelude::{
     Carrier, CheckedCallableParam, CheckedCallableParamKind, CheckedInputAccess, CheckedNumericType,
@@ -751,7 +751,7 @@ fn wire_plan_type_2(value: &PlanType) -> Result<Wire, String> {
             vec![Wire::Boolean(*field0), list(field1, wire_plan_type)?],
         ),
         PlanType::Boxed(field0) => alternative(b"\x1e\x82j\xeb<\xa2", vec![list(field0, wire_plan_type)?]),
-        PlanType::HashedIterator(types) => alternative(b"<k8~\xb6\x7f", vec![list(types, wire_plan_type)?]),
+        PlanType::HashedIterator(types) => alternative(HASHED_ITERATOR, vec![list(types, wire_plan_type)?]),
         _ => return Err("native-interface refuses an unsupported PlanType alternative".to_owned()),
     })
 }
@@ -1000,7 +1000,7 @@ fn read_plan_type_alternative_2(
         b"\x1e\x82j\xeb<\xa2" if fields.len() == 1 => {
             PlanType::Boxed(read_list(&fields[0].value, |item0| read_plan_type(item0, positions))?)
         }
-        b"<k8~\xb6\x7f" if fields.len() == 1 => {
+        HASHED_ITERATOR if fields.len() == 1 => {
             PlanType::HashedIterator(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
         }
         EXCLUSIVE_CLOSURE if fields.len() == 1 => {
