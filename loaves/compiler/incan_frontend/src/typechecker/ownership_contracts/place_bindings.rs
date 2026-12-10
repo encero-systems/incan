@@ -67,6 +67,7 @@ pub(in crate::typechecker) fn checked_place(facts: &TypeCheckInfo, value: &Spann
                 .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Static)
                 || ((super::source::call_results::stored_projection_identity(facts, value).is_some()
                     || super::source::call_results::stored_tuple_field(facts, value).is_some())
+                    && !guarded_static_projection(facts, base)
                     && checked_place(facts, base))
         }
         Expr::Index(base, _) => {
@@ -82,8 +83,23 @@ pub(in crate::typechecker) fn checked_place(facts: &TypeCheckInfo, value: &Spann
                 Some(ResolvedType::Tuple(_) | ResolvedType::FrozenList(_) | ResolvedType::FrozenDict(..)) => true,
                 _ => false,
             };
-            stored && checked_place(facts, base)
+            stored && !guarded_static_projection(facts, base) && checked_place(facts, base)
         }
+        _ => false,
+    }
+}
+
+/// A guarded static access can name the cell itself, but a field or index read leaves its guard with a value.
+/// Follow checked static identities through groups and qualified names.
+fn guarded_static_projection(facts: &TypeCheckInfo, value: &Spanned<Expr>) -> bool {
+    if facts
+        .resolved_identity(value.span)
+        .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Static)
+    {
+        return true;
+    }
+    match &value.node {
+        Expr::Paren(inner) => guarded_static_projection(facts, inner),
         _ => false,
     }
 }
