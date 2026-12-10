@@ -1,6 +1,7 @@
 //! Indexed declarations shared by compact preflight and the rustc adapter.
 
-use incan_mir_plan_native::{FunctionSlot, Local, ZipCarrier};
+use incan_mir_plan_native::{FunctionSlot, GenericLoan, Local, ZipCarrier};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::plan::{
@@ -19,10 +20,18 @@ pub(crate) struct DeclarationIndexes {
 impl DeclarationIndexes {
     /// Index the first function by name and every external in its admitted order.
     pub(crate) fn new(functions: &[FunctionSlot], externals: &[ExternalFunction]) -> Self {
+        Self::for_names(functions.iter().map(|function| function.name.as_str()), externals)
+    }
+
+    /// Index the declared symbol roster without requiring any executable products.
+    pub(crate) fn for_names<'a>(
+        functions: impl ExactSizeIterator<Item = &'a str>,
+        externals: &[ExternalFunction],
+    ) -> Self {
         let mut function_positions = HashMap::with_capacity(functions.len());
         let mut repeated_functions = HashSet::new();
-        for (position, function) in functions.iter().enumerate() {
-            match function_positions.entry(function.name.clone()) {
+        for (position, name) in functions.enumerate() {
+            match function_positions.entry(name.to_owned()) {
                 Entry::Vacant(slot) => {
                     slot.insert(position);
                 }
@@ -58,6 +67,78 @@ impl DeclarationIndexes {
     }
 }
 
+/// One owned native callable declaration. It can cross placements without transporting executable blocks.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CallableHeader {
+    /// Exact native symbol selected by the checked declaration.
+    pub(crate) name: String,
+    /// The declaration's native ordered parameter carriers and positions.
+    pub(crate) parameters: Vec<Parameter>,
+    /// The declaration's checked return representation.
+    pub(crate) return_type: PlanType,
+    /// Whether rustc owns the injected coroutine shell.
+    pub(crate) is_async: bool,
+    /// Source location of the declaration.
+    pub(crate) span: SourceSpan,
+    /// Exact native boxing target, when a generated constructor declares one.
+    pub(crate) future_callee: Option<Callee>,
+    /// Checked native attributes in source application order.
+    pub(crate) attributes: Vec<NativeAttribute>,
+    /// Source reference binders carried by the signature.
+    pub(crate) signature_lifetimes: Vec<Vec<String>>,
+    /// Native type provenance that refines the stock signature.
+    pub(crate) generic_loans: Vec<GenericLoan>,
+    /// Input slot whose loan a returned native carrier preserves.
+    pub(crate) retained_result_source: i64,
+    /// Return and first input storage for conversion-root validation.
+    pub(crate) leading_slots: [Option<PlanType>; 2],
+}
+
+impl From<incan_lowering::OrdinaryFrameSignature<'_>> for CallableHeader {
+    /// Transfer the checked declaration for the native evaluator before its body source is available.
+    fn from(signature: incan_lowering::OrdinaryFrameSignature<'_>) -> Self {
+        let parameters: Vec<_> = signature
+            .yield_parameter
+            .into_iter()
+            .chain(signature.parameters)
+            .cloned()
+            .collect();
+        let leading_slots = [
+            Some(signature.return_type.clone()),
+            parameters.first().map(|parameter| parameter.ty.clone()),
+        ];
+        Self {
+            name: signature.name.to_owned(),
+            parameters,
+            return_type: signature.return_type.clone(),
+            is_async: signature.is_async,
+            span: signature.span.clone(),
+            future_callee: None,
+            attributes: signature.attributes.to_vec(),
+            signature_lifetimes: signature.signature_lifetimes.to_vec(),
+            generic_loans: signature.generic_loans.to_vec(),
+            retained_result_source: signature.retained_result_source,
+            leading_slots,
+        }
+    }
+}
+
+impl CallableHeader {
+    /// Require the requested product to keep its injected signature and owning definition.
+    pub(crate) fn matches(&self, function: &Function) -> bool {
+        self.name == function.name
+            && self.parameters == function.parameters
+            && self.return_type == function.return_type
+            && self.span == function.span
+            && self.is_async == function.is_async
+            && self.future_callee == function.future_callee
+            && self.attributes == function.attributes
+            && self.signature_lifetimes == function.signature_lifetimes
+            && self.generic_loans == function.generic_loans
+            && self.retained_result_source == function.retained_result_source
+    }
+}
+
 /// The callable data needed for native declaration injection and the checked conversion-root preflight.
 pub(crate) struct CallableDeclaration<'a> {
     pub(crate) name: &'a str,
@@ -76,6 +157,52 @@ pub(crate) struct CallableDeclaration<'a> {
     pub(crate) retained_result_source: i64,
     /// Type of the return slot and first input slot, when these slots exist.
     pub(crate) leading_slots: [Option<&'a PlanType>; 2],
+}
+
+impl<'a> From<&'a CallableHeader> for CallableDeclaration<'a> {
+    /// Lend the same declaration interface from a source-owned header.
+    fn from(header: &'a CallableHeader) -> Self {
+        Self {
+            name: &header.name,
+            parameters: &header.parameters,
+            return_type: &header.return_type,
+            is_async: header.is_async,
+            span: &header.span,
+            future_callee: header.future_callee.as_ref(),
+            attributes: &header.attributes,
+            signature_lifetimes: &header.signature_lifetimes,
+            retained_result_source: header.retained_result_source,
+            leading_slots: [header.leading_slots[0].as_ref(), header.leading_slots[1].as_ref()],
+        }
+    }
+}
+
+/// One admitted callable roster, shared by validation and injection regardless of how its declarations arrived.
+pub(crate) enum CallableDeclarations<'a> {
+    /// Declarations lent by positioned products produced before native compilation.
+    Positioned(&'a [FunctionSlot]),
+    /// Declared signatures independent of the executable reader.
+    Headers(&'a [CallableHeader]),
+}
+
+impl<'a> CallableDeclarations<'a> {
+    /// Number of symbols, including duplicate names whose validation must keep their original order.
+    fn len(&self) -> usize {
+        match self {
+            Self::Positioned(functions) => functions.len(),
+            Self::Headers(declarations) => declarations.len(),
+        }
+    }
+
+    /// Borrow the declaration at a position from the invocation's exact indexed roster.
+    fn get(&self, position: usize) -> Option<CallableDeclaration<'a>> {
+        match self {
+            Self::Positioned(functions) => functions
+                .get(position)
+                .map(|function| CallableDeclaration::from(&**function)),
+            Self::Headers(declarations) => declarations.get(position).map(CallableDeclaration::from),
+        }
+    }
 }
 
 impl<'a> From<&'a Function> for CallableDeclaration<'a> {
@@ -192,18 +319,22 @@ pub(crate) struct DeclarationInputs<'a> {
     pub(crate) externals: &'a [ExternalFunction],
     pub(crate) span: &'a SourceSpan,
     pub(crate) programs: &'a [String],
-    functions: &'a [FunctionSlot],
+    functions: CallableDeclarations<'a>,
     indexes: &'a DeclarationIndexes,
 }
 
 impl<'a> DeclarationInputs<'a> {
     /// Borrow declarations owned by the current producer. Its function slots are exposed only as compact headers.
     pub(crate) fn from_plan(plan: &'a Plan, indexes: &'a DeclarationIndexes) -> Self {
-        Self::from_parts(plan, &plan.functions, indexes)
+        Self::from_parts(plan, CallableDeclarations::Positioned(&plan.functions), indexes)
     }
 
     /// Borrow the declaration tables separately from the positioned products that still lend callable headers.
-    pub(crate) fn from_parts(plan: &'a Plan, functions: &'a [FunctionSlot], indexes: &'a DeclarationIndexes) -> Self {
+    pub(crate) fn from_parts(
+        plan: &'a Plan,
+        functions: CallableDeclarations<'a>,
+        indexes: &'a DeclarationIndexes,
+    ) -> Self {
         Self {
             models: &plan.models,
             enums: &plan.enums,
@@ -219,22 +350,20 @@ impl<'a> DeclarationInputs<'a> {
     }
 
     /// Lend callable headers in canonical order, including duplicates for validation.
-    pub(crate) fn functions(&self) -> impl Iterator<Item = CallableDeclaration<'a>> {
-        self.functions.iter().map(|slot| CallableDeclaration::from(&**slot))
+    pub(crate) fn functions(&self) -> impl Iterator<Item = CallableDeclaration<'a>> + '_ {
+        (0..self.functions.len()).filter_map(|position| self.functions.get(position))
     }
 
     /// Resolve a checked callable by exact name.
     pub(crate) fn function(&self, name: &str) -> Option<CallableDeclaration<'a>> {
-        Some(CallableDeclaration::from(
-            &*self.functions[self.indexes.function(name)?],
-        ))
+        self.functions.get(self.indexes.function(name)?)
     }
 
     /// Resolve a checked bridge target and preserve the distinction between absent and ambiguous declarations.
     pub(crate) fn function_with_uniqueness(&self, name: &str) -> Option<(CallableDeclaration<'a>, bool)> {
         let position = self.indexes.function(name)?;
         Some((
-            CallableDeclaration::from(&*self.functions[position]),
+            self.functions.get(position)?,
             !self.indexes.repeated_functions.contains(&position),
         ))
     }

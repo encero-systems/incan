@@ -42,11 +42,25 @@ impl NamespaceBodyDemand {
 
 /// One source's exact authenticated executable frame, kept outside the compact declaration and placement tables.
 pub trait NamespaceExecutableSource: std::fmt::Debug + Send + Sync {
+    /// Lend the selected frame's checked identity when it was issued by the executable authority.
+    fn identity<'a>(&'a self, _frame: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        Ok(None)
+    }
+
     /// Materialize a selected callable while keeping its current prepared signature and specialization.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String>;
 
     /// Restore the selected source default without requesting the callee's executable statements.
     fn source_default<'a>(&'a self, frame: &'a Body, slot: usize) -> Result<Cow<'a, DefaultComputation>, String>;
+}
+
+/// Exact checked execution identity offered under its declaration scope.
+#[derive(Serialize)]
+pub enum CheckedExecutableIdentity<'a> {
+    /// Authenticated member position in the unit's checked spool.
+    Spool([u8; 32]),
+    /// Checked input witness from the declaring namespace's authenticated graph header.
+    Namespace(&'a str),
 }
 
 /// Executable fields selected by a checked frame, independently of its prepared declaration and specialization.
@@ -129,6 +143,11 @@ impl<R: Read + Seek> SpooledExecutables<R> {
 }
 
 impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> {
+    /// Bind an input digest to the selected spool declaration without decoding the frame.
+    fn identity(&self, frame: &Body) -> Result<Option<CheckedExecutableIdentity<'_>>, String> {
+        Ok(Some(CheckedExecutableIdentity::Spool(*self.select(frame)?.digest())))
+    }
+
     /// Restore the selected executable against the prepared declaration. Repeated generic instance consumers
     /// share the decoded template; an ordinary frame retains no checked executable after lowering.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
@@ -195,6 +214,18 @@ impl UnitBodySpool {
 }
 
 impl RecordedLayouts {
+    /// Lend the selected body's independently authenticated input when its declarations have an executable lease.
+    pub(crate) fn executable_identity<'a>(
+        &'a self,
+        body: &Body,
+    ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        let owner = body_module_identity(body)?;
+        match self.executables.get(&owner) {
+            Some(source) => source.identity(body),
+            None => Ok(None),
+        }
+    }
+
     /// Issue one spool lease for selected authored bodies without an installed executable source.
     ///
     /// The caller lends only the original authored bodies for this unit. Loaf implementations and already

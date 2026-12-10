@@ -160,7 +160,16 @@ pub(crate) struct OpenFrame<'a> {
 impl<'a> FrameSelection<'a> {
     /// Prepare the declaration from the checked roster and leave the body lease untouched.
     pub(crate) fn prepare(self, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
-        let declaration = prepare_selected_frame_declaration(
+        let declaration = self.declare(intrinsics);
+        self.with_declaration(intrinsics, declaration)
+    }
+
+    /// Determine the declaration inputs independently of the executable reader.
+    pub(crate) fn declare(
+        &self,
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
+        prepare_selected_frame_declaration(
             self.module,
             self.program,
             self.body,
@@ -170,7 +179,15 @@ impl<'a> FrameSelection<'a> {
             intrinsics,
             self.type_arguments,
             self.role,
-        );
+        )
+    }
+
+    /// Rejoin the prepared declaration with this exact scope ahead of demand.
+    pub(crate) fn with_declaration(
+        self,
+        intrinsics: &'a [EnumDeclaration],
+        declaration: Result<FrameDeclaration, crate::method_refusals::FrameRefusal>,
+    ) -> PreparedFrame<'a> {
         PreparedFrame {
             frame: self,
             intrinsics,
@@ -243,6 +260,33 @@ fn prepare_selected_frame_declaration(
 }
 
 impl FrameDeclaration {
+    /// Lend the native owner symbol, using a generator's declared producer when it has one.
+    pub(crate) fn native_owner(&self) -> &str {
+        self.producer
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map_or(self.selected_name.as_str(), |producer| &producer.name)
+    }
+
+    /// Lend the checked callable declaration without coupling the consumer to its body.
+    pub(crate) fn ordinary_signature(&self) -> Result<crate::OrdinaryFrameSignature<'_>, String> {
+        let producer = self.producer.as_ref().map_err(Clone::clone)?;
+        let loans = self.signature_loans.as_ref().map_err(Clone::clone)?;
+        Ok(crate::OrdinaryFrameSignature {
+            name: self.native_owner(),
+            parameters: &self.parameters,
+            yield_parameter: producer.as_ref().map(|producer| &producer.yield_parameter),
+            return_type: &self.return_type,
+            span: &self.span,
+            is_async: self.is_async,
+            attributes: &self.attributes,
+            signature_lifetimes: &loans.lifetimes,
+            generic_loans: &loans.generic,
+            retained_result_source: self.retained_result_source,
+        })
+    }
+
     /// Lend the checked location shared by a native frame and the storage it initializes.
     pub(crate) fn span(&self) -> &SourceSpan {
         &self.span

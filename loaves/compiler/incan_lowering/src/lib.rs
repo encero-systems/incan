@@ -202,10 +202,13 @@ mod value_enums;
 
 pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
-pub use lowering::{ReadyUnit, UnitAttempt, UnitContinuation, UnitPlanning};
+pub use lowering::{
+    OrdinaryFrameSignature, PreparedOrdinaryFrames, ReadyUnit, UnitAttempt, UnitContinuation, UnitPlanning,
+};
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
 pub use namespace_executable::{
-    BodyExecution, NamespaceBodyDemand, NamespaceExecutableSource, SpooledExecutables, UnitBodySpool,
+    BodyExecution, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, SpooledExecutables,
+    UnitBodySpool,
 };
 pub use nominal_frames::namespace_nominal_frames;
 pub use nominal_records::{PlanDependencySource, PlanFrameSource, RecordedLayouts};

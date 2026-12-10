@@ -2,7 +2,7 @@
 
 use super::query_inputs::{ExternalSite, QueryInputs};
 use super::{Arc, DriverError, Path, Plan, TyCtxt};
-use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
+use crate::native_declarations::{CallableDeclarations, CallableHeader, DeclarationIndexes, DeclarationInputs};
 use crate::native_requirements::{InjectedBody, LiftedClosure};
 use incan_mir_plan_native::{AdmittedDefinition, Callee, Function, FunctionSlot, GenericLoan, PositionedFunction};
 use rustc_hir::def::DefKind;
@@ -115,8 +115,26 @@ impl From<&Function> for NativeQueryOwner {
     }
 }
 
+impl From<&CallableHeader> for NativeQueryOwner {
+    /// Read native query signature adjustments from an independent checked declaration.
+    fn from(header: &CallableHeader) -> Self {
+        Self {
+            name: header.name.clone(),
+            is_async: header.is_async,
+            boxes_future: header.future_callee.is_some(),
+            retained_result_source: header.retained_result_source,
+            generic_loans: header.generic_loans.clone(),
+        }
+    }
+}
+
 /// Supply the positioned executable selected by a native query owner. Declaration readers never call this source.
 pub(super) trait NativeBodySource: Send + Sync {
+    /// Lend the checked identity when this source owns a declared executable that is still pending.
+    fn checked_input(&self, _position: usize) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
     /// Claim one body for MIR conversion without retaining a source lock across rustc queries.
     fn claim(&self, position: usize) -> Result<Arc<PositionedFunction>, String>;
 }
@@ -141,6 +159,8 @@ pub(crate) struct PlanReader {
     plan: Arc<Plan>,
     /// Positioned products borrowed by declaration and verification readers until the session is expanded.
     preflight: Option<Arc<Vec<FunctionSlot>>>,
+    /// Source-owned callable headers available before executable claims.
+    headers: Option<Arc<[CallableHeader]>>,
     /// External positions whose original checked type arguments were empty before native inference.
     inferred_externals: Option<Arc<[usize]>>,
     indexes: Arc<DeclarationIndexes>,
@@ -178,6 +198,7 @@ impl PlanReader {
         let mut reader = Self {
             plan: Arc::new(plan),
             preflight: Some(Arc::new(functions)),
+            headers: None,
             inferred_externals: None,
             indexes: Arc::new(indexes),
             injected_bodies: Arc::new(injected_bodies),
@@ -232,12 +253,28 @@ impl PlanReader {
 
     /// Whether every active function's authenticated record input was read, so native incremental reuse is sound.
     pub(super) fn has_record_inputs(&self) -> bool {
-        !self.function_inputs.is_empty()
+        !self.function_inputs.is_empty() || self.headers.is_some()
+    }
+
+    /// Resolve the leased checked input of an independently declared owner, without opening its body.
+    pub(super) fn checked_body_input(&self, position: usize, owner: &str) -> Result<Option<String>, String> {
+        if self.headers.is_none() {
+            return Ok(None);
+        }
+        let input = self
+            .executable
+            .checked_input(position)?
+            .ok_or_else(|| format!("no leased checked body input for {owner}"))?;
+        Ok(Some(input.trim_start_matches("sha256:").to_owned()))
     }
 
     /// Validate refined declaration values at the same indexed positions as the input unit.
     pub(super) fn declarations_for<'a>(&'a self, refined: &'a Plan) -> DeclarationInputs<'a> {
-        DeclarationInputs::from_parts(refined, self.preflight_products(), &self.indexes)
+        let functions = self.headers.as_deref().map_or_else(
+            || CallableDeclarations::Positioned(self.preflight_products()),
+            CallableDeclarations::Headers,
+        );
+        DeclarationInputs::from_parts(refined, functions, &self.indexes)
     }
 
     /// Lend the preflight product roster until AST injection, metadata verification and reporting finish.
@@ -250,6 +287,7 @@ impl PlanReader {
         Self {
             plan,
             preflight: self.preflight.clone(),
+            headers: self.headers.clone(),
             inferred_externals: inferred_externals
                 .map(Arc::from)
                 .or_else(|| self.inferred_externals.clone()),
@@ -489,12 +527,22 @@ impl PlanReader {
         position: usize,
         owner: &NativeQueryOwner,
     ) -> Result<Arc<PositionedFunction>, super::PlanError> {
-        self.executable
-            .claim(position)
-            .map_err(|reason| super::PlanError::Invalid {
-                function: owner.name.clone(),
-                reason,
-            })
+        let invalid = |reason| super::PlanError::Invalid {
+            function: owner.name.clone(),
+            reason,
+        };
+        let body = self.executable.claim(position).map_err(invalid)?;
+        if body.name != owner.name
+            || self
+                .headers
+                .as_deref()
+                .is_some_and(|headers| !headers.get(position).is_some_and(|header| header.matches(&body)))
+        {
+            return Err(invalid(
+                "native executable disagrees with its selected declaration".into(),
+            ));
+        }
+        Ok(body)
     }
 
     /// Resolve a checked definition's generated environment without inspecting its executable blocks.
@@ -662,6 +710,10 @@ impl std::ops::Deref for PlanReader {
         &self.plan
     }
 }
+
+#[cfg(test)]
+#[path = "active_plan_checked_source_tests.rs"]
+mod checked_source_tests;
 
 #[cfg(test)]
 mod tests {

@@ -38,19 +38,12 @@ impl QueryInputs {
         if !plan.has_record_inputs() {
             return Ok(inputs);
         }
-        for (owner, function) in plan.query_owners().zip(plan.preflight_products()) {
+        for (position, owner) in plan.query_owners().enumerate() {
             let injected = plan.injected_body(&owner.name);
             if owner.has_executable(injected) {
-                let input = plan
-                    .function_input(&owner.name)
-                    .ok_or_else(|| format!("missing native body input for {}", owner.name))?;
-                let placed =
-                    hex::encode(function.positioned_digest().map_err(|error| {
-                        format!("cannot fingerprint placed native body {}: {error}", function.name)
-                    })?);
-                let body = match input.checked_body() {
-                    Some(checked) => digest(&(checked, &placed))?,
-                    None => placed,
+                let body = match plan.checked_body_input(position, &owner.name)? {
+                    Some(checked) => checked,
+                    None => positioned_body_input(plan, position, &owner.name)?,
                 };
                 inputs.fingerprints.insert(body_name(&owner.name), body);
             }
@@ -195,6 +188,26 @@ impl QueryInputs {
                 },
             );
         }
+    }
+}
+
+/// Authenticate the current eager producer's product and the exact checked input that selected it when recorded.
+fn positioned_body_input(plan: &PlanReader, position: usize, owner: &str) -> Result<String, String> {
+    let function = plan
+        .preflight_products()
+        .get(position)
+        .ok_or_else(|| format!("missing positioned native body for {owner}"))?;
+    let input = plan
+        .function_input(owner)
+        .ok_or_else(|| format!("missing native body input for {owner}"))?;
+    let placed = hex::encode(
+        function
+            .positioned_digest()
+            .map_err(|error| format!("cannot fingerprint placed native body {owner}: {error}"))?,
+    );
+    match input.checked_body() {
+        Some(checked) => digest(&(checked, &placed)),
+        None => Ok(placed),
     }
 }
 

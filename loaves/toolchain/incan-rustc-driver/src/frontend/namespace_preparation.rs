@@ -9,7 +9,9 @@ use incan_frontend::checker_records::NamespacePlanningSource;
 use incan_frontend::typechecker::executable_frames::{
     ExecutableScopeRecords, encode_namespace_plan_roster, has_deferred_declaration,
 };
-use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource, namespace_nominal_frames};
+use incan_lowering::{
+    CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, namespace_nominal_frames,
+};
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, CallableParamDefault, CallableTarget, Callee, DefaultComputation, Rvalue, Statement,
     StatementKind, constructed_rust_items,
@@ -31,6 +33,11 @@ pub(super) struct SelectedExecutable {
 }
 
 impl NamespaceExecutableSource for SelectedExecutable {
+    /// Identify this frame from the same selected namespace whose body reader will authorize it.
+    fn identity(&self, frame: &Body) -> Result<Option<CheckedExecutableIdentity<'_>>, String> {
+        Ok(self.frames.witness(frame)?.map(CheckedExecutableIdentity::Namespace))
+    }
+
     /// Rejoin the executable statements, panic sites and lexical scope tree to the prepared frame.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let source = self.frames.demand(frame, demand)?;

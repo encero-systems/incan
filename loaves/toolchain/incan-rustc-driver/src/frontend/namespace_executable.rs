@@ -1,7 +1,7 @@
 //! Leased executable frames paired with their independently authenticated declaration roster.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use incan_frontend::checker_records::GraphNamespaceHeader;
@@ -20,6 +20,7 @@ use super::namespace_pages::EXECUTABLE_NAMESPACE;
 struct BodySlot {
     position: usize,
     canonical: Option<CanonicalSymbolId>,
+    witness: Option<usize>,
     template: OnceLock<Result<BodyExecution, String>>,
 }
 
@@ -32,6 +33,7 @@ pub(super) struct NamespaceExecutableFrames {
     body_count: usize,
     scope_count: usize,
     owners: BTreeMap<CompilerNodeId, Vec<BodySlot>>,
+    witnesses: Arc<[(CompilerNodeId, String)]>,
     rows: OnceLock<Result<GraphExecutableBodyRows, String>>,
 }
 
@@ -57,24 +59,22 @@ impl NamespaceExecutableFrames {
         scope_count: usize,
     ) -> Result<Self, String> {
         let mut owners = BTreeMap::<_, Vec<BodySlot>>::new();
-        let mut duplicates = BTreeSet::new();
         for (position, body) in roster.bodies.iter().enumerate() {
             let slots = owners.entry(body.direct_call_id.clone()).or_default();
-            if !slots.is_empty() {
-                duplicates.insert(&body.direct_call_id);
-            }
             slots.push(BodySlot {
                 position,
                 canonical: body.canonical.clone(),
+                witness: None,
                 template: OnceLock::new(),
             });
         }
-        if header
-            .lowering_inputs
-            .iter()
-            .any(|(owner, _)| !owners.contains_key(owner) || duplicates.contains(owner))
-        {
-            return Err("graph namespace lowering witness does not select exactly one Body IR owner".into());
+        for (index, (owner, _)) in header.lowering_inputs.iter().enumerate() {
+            let Some([slot]) = owners.get_mut(owner).map(Vec::as_mut_slice) else {
+                return Err("graph namespace lowering witness does not select exactly one Body IR owner".into());
+            };
+            if slot.witness.replace(index).is_some() {
+                return Err("graph namespace repeats a selected lowering witness".into());
+            }
         }
         Ok(Self {
             reference,
@@ -84,12 +84,13 @@ impl NamespaceExecutableFrames {
             body_count: roster.bodies.len(),
             scope_count,
             owners,
+            witnesses: Arc::clone(&header.lowering_inputs),
             rows: OnceLock::new(),
         })
     }
 
-    /// Read one exact source frame, keeping only templates that can have multiple independent instance consumers.
-    pub(super) fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Cow<'_, BodyExecution>, String> {
+    /// Resolve the selected frame with both its direct-call and canonical declaration identities.
+    fn slot(&self, frame: &Body) -> Result<&BodySlot, String> {
         let mut slots = self
             .owners
             .get(&frame.direct_call_id)
@@ -105,6 +106,17 @@ impl NamespaceExecutableFrames {
                 frame.direct_call_id
             ));
         }
+        Ok(slot)
+    }
+
+    /// Lend the header's authenticated witness without opening the checked-body row.
+    pub(super) fn witness(&self, frame: &Body) -> Result<Option<&str>, String> {
+        Ok(self.slot(frame)?.witness.map(|index| self.witnesses[index].1.as_str()))
+    }
+
+    /// Read one exact source frame, keeping only templates that can have multiple independent instance consumers.
+    pub(super) fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Cow<'_, BodyExecution>, String> {
+        let slot = self.slot(frame)?;
         let read = || self.read_body(slot.position, frame, demand.reason());
         match demand {
             NamespaceBodyDemand::OrdinaryFrame { .. } => read().map(Cow::Owned),

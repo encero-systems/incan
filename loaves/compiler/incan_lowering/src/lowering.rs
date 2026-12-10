@@ -62,6 +62,10 @@ use crate::trait_links::{has_open_trait_arguments, validate_project_implementati
 use crate::type_parameters::{Instance, merge_instance_requests};
 use crate::unions::{collect_unions, extend_unions, publish_unions, trace_union_selection, union_index};
 
+#[path = "prepared_ordinary_frames.rs"]
+mod prepared_ordinary_frames;
+pub use prepared_ordinary_frames::{OrdinaryFrameSignature, PreparedOrdinaryFrames};
+
 /// Ordinary-frame work retained while the frontend resolves only the runtime declarations that work selected.
 pub struct UnitContinuation {
     pub source_context: Arc<BodyIrModule>,
