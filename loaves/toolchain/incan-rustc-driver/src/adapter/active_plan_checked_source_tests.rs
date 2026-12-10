@@ -1,9 +1,11 @@
 //! Exercise a checked spool through the stock MIR boundary in the driver's native query harness.
 
 use super::super::{COMPILATION, Callbacks, active_plan, compilation_arguments, external_verification};
-use super::{NativeBodySource, PlanReader};
+use super::{NativeBodySource, PlanReader, checked_frames::CheckedBodyProvider};
 use crate::frontend::checked_unit_spool::CheckedUnitSpool;
-use crate::native_declarations::{CallableHeader, NativeBodyDeclarations, NativeUnitDeclarations};
+use crate::native_declarations::{
+    CallableHeader, DeclarationIndexes, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations,
+};
 use crate::native_requirements::NativeRequirements;
 use incan_driver::unit::UnitKind;
 use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
@@ -18,10 +20,7 @@ use incan_lowering::{
     PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, SpooledExecutables, UnitPlanning, namespace_nominal_frames,
     unit_plan,
 };
-use incan_mir_plan_native::{
-    ExternalFunction, FunctionSlot, Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type,
-    source_span,
-};
+use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type, source_span};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
@@ -106,43 +105,29 @@ impl NamespaceExecutableSource for ObservedSpool {
 
 /// One fixture activation with only checked bodies pending when rustc enters the provider.
 struct CheckedFrames {
-    pending: Mutex<PreparedOrdinaryFrames>,
+    native: CheckedBodyProvider,
     spool: Arc<ObservedSpool>,
-    source_enums: i64,
-    externals: Vec<ExternalFunction>,
     local_types: Vec<Option<Vec<PlanType>>>,
     requested: Mutex<Vec<usize>>,
 }
 
+impl CheckedFrames {
+    /// Request a product directly when a fixture compares checked frame bytes without opening a native session.
+    fn claim_from(&self, position: usize, plan: &Plan) -> Result<Arc<PositionedFunction>, String> {
+        let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
+        self.claim(position, &DeclarationInputs::from_plan(plan, &indexes))
+    }
+}
+
 impl NativeBodySource for CheckedFrames {
-    /// Supply the fixture's checked digest before any native body is materialized.
+    /// Lend the same checked identity as the native provider.
     fn checked_input(&self, position: usize) -> Result<Option<String>, String> {
-        self.pending.lock().map_err(|why| why.to_string())?.body_input(position)
+        self.native.checked_input(position)
     }
 
-    /// Demand one fixture frame, recording successful claims after the lowerer drops its checked lease.
-    fn claim(&self, position: usize) -> Result<Arc<PositionedFunction>, String> {
-        let (mut function, externals, instances, helpers) = self
-            .pending
-            .lock()
-            .map_err(|why| why.to_string())?
-            .lower(
-                position,
-                NamespaceBodyDemand::OrdinaryFrame {
-                    page_miss: "checked fixture",
-                },
-            )
-            .map_err(String::from)?;
-        assert!(instances.is_empty() && helpers.is_empty());
-        for used in &externals {
-            assert!(self.externals.iter().any(|declared| {
-                declared.path == used.path
-                    && declared.parameters == used.parameters
-                    && declared.return_type == used.return_type
-                    && declared.type_arguments == used.type_arguments
-            }));
-        }
-        fold_native_frame(&mut function, self.source_enums)?;
+    /// Observe the requested order and declared locals after the native provider releases the selected checked body.
+    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+        let function = self.native.claim(position, declarations)?;
         if let Some(types) = &self.local_types[position] {
             assert!(
                 function
@@ -154,7 +139,7 @@ impl NativeBodySource for CheckedFrames {
             );
         }
         self.requested.lock().map_err(|why| why.to_string())?.push(position);
-        Ok(FunctionSlot::from(function).share_body())
+        Ok(function)
     }
 }
 
@@ -298,7 +283,6 @@ fn prepare_frames(
         );
     }
     let encoded = postcard::to_allocvec(&declarations)?;
-    let declared_externals = tables.externals.clone();
     let mut plan = Plan::new(
         tables.enums,
         tables.models,
@@ -317,10 +301,8 @@ fn prepare_frames(
         plan,
         postcard::from_bytes(&encoded)?,
         Arc::new(CheckedFrames {
-            pending: Mutex::new(pending),
+            native: CheckedBodyProvider::new(pending, tables.source_enums),
             spool,
-            source_enums: tables.source_enums,
-            externals: declared_externals,
             local_types,
             requested: Mutex::new(Vec::new()),
         }),
@@ -449,8 +431,8 @@ fn checked_fixture_archive(
     let identity = crate::identity::verify_loaded_test_sysroot()?;
     let args = compilation_arguments("checked_queries", output, &identity, UnitKind::Library, false, &[]);
     let (native, checked) = checked_fixture_callbacks(directory)?;
-    assert_eq!(checked.source_enums, 1, "fixture has no declared enum prefix");
-    let pending = checked.pending.lock().map_err(|why| why.to_string())?;
+    assert_eq!(checked.native.source_enums, 1, "fixture has no declared enum prefix");
+    let pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
     assert!(pending.owners().eq(OWNERS));
     drop(pending);
     let mut callbacks = CheckedQueries { native, checked, order };
@@ -534,7 +516,7 @@ fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Res
         .and_then(|frame| frame.generator.as_ref());
     assert!(spawn.is_some() && spawn == prior);
 
-    let wrapper = checked.claim(1)?;
+    let wrapper = checked.claim_from(1, &tables)?;
     assert!(headers[1].matches(&wrapper));
     assert_eq!(
         postcard::to_allocvec(&**wrapper)?,
@@ -545,14 +527,14 @@ fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Res
         checked.checked_input(0)?.is_some(),
         "generator producer's checked frame was consumed by its wrapper"
     );
-    let mut pending = checked.pending.lock().map_err(|why| why.to_string())?;
+    let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
     let (mut producer, _, _, _) = pending.lower(
         0,
         NamespaceBodyDemand::OrdinaryFrame {
             page_miss: "checked fixture",
         },
     )?;
-    fold_native_frame(&mut producer, checked.source_enums)?;
+    fold_native_frame(&mut producer, checked.native.source_enums)?;
     let carried = checked.local_types[0]
         .as_deref()
         .ok_or("missing generator local declarations")?;
@@ -596,7 +578,7 @@ fn integer_entry_wrapper_keeps_its_checked_evaluator_pending() -> Result<(), Box
             .map(|frame| frame.name.as_str())
             .eq(["__incan_integer_main", "main"])
     );
-    let wrapper = checked.claim(1)?;
+    let wrapper = checked.claim_from(1, &tables)?;
     assert!(headers[1].matches(&wrapper));
     assert_eq!(
         postcard::to_allocvec(&**wrapper)?,
@@ -605,7 +587,7 @@ fn integer_entry_wrapper_keeps_its_checked_evaluator_pending() -> Result<(), Box
     assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[1]);
     assert!(checked.checked_input(0)?.is_some());
 
-    let mut pending = checked.pending.lock().map_err(|why| why.to_string())?;
+    let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
     let (mut evaluator, _, _, helpers) = pending.lower(
         0,
         NamespaceBodyDemand::OrdinaryFrame {
@@ -616,7 +598,7 @@ fn integer_entry_wrapper_keeps_its_checked_evaluator_pending() -> Result<(), Box
         helpers.is_empty(),
         "the evaluator emitted an already declared entry wrapper"
     );
-    fold_native_frame(&mut evaluator, checked.source_enums)?;
+    fold_native_frame(&mut evaluator, checked.native.source_enums)?;
     assert_eq!(
         postcard::to_allocvec(&evaluator)?,
         postcard::to_allocvec(&*eager.functions[0])?
@@ -893,7 +875,7 @@ fn checked_library_declares_exact_native_templates_and_exports() -> Result<(), B
     let [header] = headers.as_slice() else {
         return Err("fixture does not have one public native callable".into());
     };
-    let function = checked.claim(0)?;
+    let function = checked.claim_from(0, &plan)?;
     assert!(header.matches(&function));
     assert_eq!(
         postcard::to_allocvec(&**function)?,
@@ -930,7 +912,7 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
     assert_eq!(accessors.len(), 6);
     for (position, header) in accessors.into_iter().rev() {
         assert!(checked.checked_input(position)?.is_some());
-        let product = checked.claim(position)?;
+        let product = checked.claim_from(position, &plan)?;
         assert!(header.matches(&product));
         let expected = eager
             .functions
@@ -985,7 +967,7 @@ fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(),
             "__incan_main_future",
         ]));
         for position in [2, 1] {
-            let product = checked.claim(position)?;
+            let product = checked.claim_from(position, &tables)?;
             assert!(headers[position].matches(&product));
             assert_eq!(
                 postcard::to_allocvec(&**product)?,
@@ -994,7 +976,7 @@ fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(),
             assert!(checked.checked_input(0)?.is_some());
         }
         assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[2, 1]);
-        let mut pending = checked.pending.lock().map_err(|why| why.to_string())?;
+        let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
         let (mut evaluator, externals, requests, helpers) = pending.lower(
             0,
             NamespaceBodyDemand::OrdinaryFrame {
@@ -1003,7 +985,7 @@ fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(),
         )?;
         assert!(requests.is_empty() && helpers.is_empty());
         assert_eq!(externals.as_slice(), &tables.externals[1..]);
-        fold_native_frame(&mut evaluator, checked.source_enums)?;
+        fold_native_frame(&mut evaluator, checked.native.source_enums)?;
         assert!(headers[0].matches(&evaluator));
         assert_eq!(
             postcard::to_allocvec(&evaluator)?,
@@ -1216,14 +1198,14 @@ fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(
     for (count, position) in selected.into_iter().enumerate() {
         assert!(checked.checked_input(position)?.is_some());
         let header = &headers[position];
-        let mut pending = checked.pending.lock().map_err(|why| why.to_string())?;
+        let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
         let (mut function, _, _, _) = pending.lower(
             position,
             NamespaceBodyDemand::OrdinaryFrame {
                 page_miss: "checked fixture",
             },
         )?;
-        fold_native_frame(&mut function, checked.source_enums)?;
+        fold_native_frame(&mut function, checked.native.source_enums)?;
         assert!(header.matches(&function));
         let eager = eager
             .functions
@@ -1262,7 +1244,7 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
     );
     for (position, count) in [(4, 0), (3, 0), (1, 0), (2, 1), (0, 2)] {
         assert!(checked.checked_input(position)?.is_some());
-        let function = checked.claim(position)?;
+        let function = checked.claim_from(position, &tables)?;
         assert!(headers[position].matches(&function));
         assert_eq!(
             postcard::to_allocvec(&**function)?,

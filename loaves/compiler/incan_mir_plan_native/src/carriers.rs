@@ -78,6 +78,20 @@ pub fn fold_native_frame(function: &mut Function, source_enums: i64) -> Result<(
     fold_function(function, &mut folding_remap(source_enums), None)
 }
 
+/// Place one checked executable and the external ABI equations its lowering selected under a single carrier map.
+pub fn fold_native_product(
+    function: &mut Function,
+    externals: &mut [ExternalFunction],
+    source_enums: i64,
+) -> Result<(), String> {
+    let mut remap = folding_remap(source_enums);
+    fold_function(function, &mut remap, None)?;
+    for external in externals {
+        fold_external(external, &mut remap)?;
+    }
+    Ok(())
+}
+
 /// Place a declared ABI type independently of a native executable.
 pub fn fold_native_type(ty: &PlanType, source_enums: i64) -> Result<PlanType, String> {
     remap_type(ty, &mut folding_remap(source_enums))

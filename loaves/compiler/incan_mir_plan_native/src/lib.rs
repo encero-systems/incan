@@ -30,7 +30,7 @@ pub use body::{
 pub use body_uses::NativeBodyUse;
 pub use carriers::{
     fold_carrier_positions, fold_function_slots, fold_inventories, fold_native_callee, fold_native_frame,
-    fold_native_type,
+    fold_native_product, fold_native_type,
 };
 pub use nominal::{
     CARRIER_BASE, NominalKind, NominalReference, NominalRemap, ProductNominal, UnitNominals, carrier_index,

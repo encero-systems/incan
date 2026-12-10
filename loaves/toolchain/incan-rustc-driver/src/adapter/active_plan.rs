@@ -12,6 +12,9 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 
+#[path = "active_checked_frames.rs"]
+mod checked_frames;
+
 /// The fixed number of native codegen partitions; a `u64` so the partition hash is reduced the same way on every host.
 const NATIVE_CGU_PARTITIONS: u64 = 16;
 
@@ -137,7 +140,7 @@ pub(super) trait NativeBodySource: Send + Sync {
     }
 
     /// Claim one body for MIR conversion without retaining a source lock across rustc queries.
-    fn claim(&self, position: usize) -> Result<Arc<PositionedFunction>, String>;
+    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String>;
 }
 
 /// One offer per checked owner whose executable product has already been positioned.
@@ -145,7 +148,7 @@ struct PositionedBodySource(Mutex<Vec<Option<Arc<PositionedFunction>>>>);
 
 impl NativeBodySource for PositionedBodySource {
     /// Transfer the selected positioned product out of its slot so another demand cannot consume it twice.
-    fn claim(&self, position: usize) -> Result<Arc<PositionedFunction>, String> {
+    fn claim(&self, position: usize, _: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
         let mut executable = self.0.lock().map_err(|_| "native body provider state is unavailable")?;
         executable
             .get_mut(position)
@@ -608,7 +611,8 @@ impl PlanReader {
             function: owner.name.clone(),
             reason,
         };
-        let body = self.executable.claim(position).map_err(invalid)?;
+        let declarations = self.declarations_for(self);
+        let body = self.executable.claim(position, &declarations).map_err(invalid)?;
         if body.name != owner.name {
             return Err(invalid(
                 "native executable disagrees with its selected declaration".into(),
@@ -623,7 +627,7 @@ impl PlanReader {
                     "native executable disagrees with its selected declaration".into(),
                 ));
             }
-            validation.verify(&self.declarations_for(self), &body)?;
+            validation.verify(&declarations, &body)?;
         }
         Ok(body)
     }
