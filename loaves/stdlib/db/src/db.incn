@@ -191,10 +191,13 @@ pub model Database:
 
     pub def acquire(self) -> Result[Store, DbError]:
         """Open this store and validate its format before admitting operations."""
+        root = match self.placement:
+            Placement.Disk => absolute_root(self.root)?
+            Placement.Memory => self.root
         identity = match self.placement:
-            Placement.Disk => open_disk(self.root)?
-            Placement.Memory => self.root.placement
-        return Ok(Store.capture(StoreState(root=Some(self.root), identity=identity, placement=self.placement)))
+            Placement.Disk => open_disk(root)?
+            Placement.Memory => root.placement
+        return Ok(Store.capture(StoreState(root=Some(root), identity=identity, placement=self.placement)))
 
     pub def read(self, view: str = HOME_VIEW) -> ReadScope:
         """Select a lazy acquisition of one immutable read snapshot."""
@@ -792,6 +795,12 @@ pub def reconstruct_grant[T with (Reconstruct, Walk)](
 ) -> Result[RevisionRef[T], DbError]:
     """Reconstruct only the exact independently granted reference."""
     return permitted.reconstruct(claim, budget)
+
+
+def absolute_root(root: StorePath) -> Result[StorePath, DbError]:
+    """Anchor a disk selection at acquisition without resolving its final component through symlinks."""
+    location = Path(root.value).absolute().map_err((_) => failure(DbFailure.Io, "open", root.value))?
+    return Ok(root.at(location.0))
 
 
 def open_disk(root: StorePath) -> Result[str, DbError]:
