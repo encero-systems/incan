@@ -119,8 +119,29 @@ def declaration_markdown(declaration: JsonValue) -> Result[str, str]:
             section += f"- Presets: {", ".join(presets)}\n"
         return Ok(section + "\n")
     match summary(kind, name, declaration)?:
-        Some(signature) => return Ok(signature_section(name, signature))
+        Some(signature) =>
+            section = signature_section(name, signature)
+            members = stored_callable_members(declaration)?
+            if members == "":
+                return Ok(section)
+            return Ok(section + members + "\n")
         None => return Ok("")
+
+
+def stored_callable_members(declaration: JsonValue) -> Result[str, str]:
+    """Render the checked guarantees of fields and method results on a nominal declaration."""
+    mut lines = ""
+    for member in items(declaration.get("fields"))?:
+        ty = field(member, "ty")
+        if stored_callable_type(ty)?:
+            name = text_or(member.get("name"), "")
+            lines += f"- `{name}`: {type_name(ty)?}\n"
+    for method in items(declaration.get("methods"))?:
+        ty = field(method, "return_type")
+        if stored_callable_type(ty)?:
+            name = text_or(method.get("name"), "")
+            lines += f"- `{name}()` returns {type_name(ty)?}\n"
+    return Ok(lines)
 
 
 def summary(kind: str, name: str, declaration: JsonValue) -> Result[Option[str], str]:
@@ -194,6 +215,20 @@ def parameters(callable: JsonValue) -> Result[str, str]:
     return Ok(", ".join(spelled))
 
 
+def stored_callable_type(reference: JsonValue) -> Result[bool, str]:
+    """Whether a checked field contains a stored callable view."""
+    match reference.get("Applied"):
+        None => return Ok(False)
+        Some(applied) =>
+            name = text_or(applied.get("name"), "")
+            if name in ["<owned-callable>", "<mutable-callable>"]:
+                return Ok(True)
+            for argument in items(applied.get("args"))?:
+                if stored_callable_type(argument)?:
+                    return Ok(True)
+            return Ok(False)
+
+
 def type_name(reference: JsonValue, signature_component: bool = false) -> Result[str, str]:
     """A checked type reference as Markdown signatures spell it."""
     if let Some(unit) = reference.as_str():
@@ -210,7 +245,13 @@ def type_name(reference: JsonValue, signature_component: bool = false) -> Result
     if variant in ["Named", "TypeParam"]:
         return Ok(text_or(body.get("name"), ""))
     if variant == "Applied":
-        return Ok(f"{text_or(body.get("name"), "")}[{type_names(body.get("args"))?}]")
+        name = text_or(body.get("name"), "")
+        arguments = body.get("args")
+        if name == "<owned-callable>":
+            return Ok(f"Callable[{type_names(arguments, True)?}] (read-only)")
+        if name == "<mutable-callable>":
+            return Ok(f"Callable[{type_names(arguments, True)?}] (requires mutable access)")
+        return Ok(f"{name}[{type_names(arguments)?}]")
     if variant == "Function":
         signature = f"({type_names(body.get("params"))?}) -> {type_name(field(body, "return_type"))?}"
         if signature_component:

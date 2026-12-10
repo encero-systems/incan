@@ -213,6 +213,13 @@ pub(super) fn resolved_value_hover(
             Some(*span),
         )));
     }
+    if let Some(preview) = preview_at(&doc.previews, PreviewKind::StoredCallable, offset) {
+        return Some(ResolvedValueHover::Ready(source_markdown_hover(
+            &doc.source,
+            preview.markdown.clone(),
+            Some(preview.span),
+        )));
+    }
     if let Some(occurrence) = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset) {
         return Some(if occurrence.private_function {
             ResolvedValueHover::PrivateFunction(occurrence)

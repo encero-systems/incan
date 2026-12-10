@@ -126,6 +126,8 @@ pub enum PreviewKind {
     Registry,
     /// A checked C binding.
     CBinding,
+    /// A stored callable's inferred invocation guarantee.
+    StoredCallable,
 }
 
 /// One rendered preview at the span it is shown on.
