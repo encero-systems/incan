@@ -20,7 +20,12 @@ pub fn restricted(_: TokenStream) -> TokenStream {
     let home = owner.join("../fixture-home/profile.txt");
     assert!(matches!(std::fs::read_to_string(home), Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
     assert!(matches!(TcpStream::connect("127.0.0.1:9"), Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
-    assert!(matches!(UnixStream::connect(owner.join("ipc.sock")), Err(error)
+    let endpoint = if cfg!(target_os = "macos") {
+        "/var/run/syslog"
+    } else {
+        "ipc.sock"
+    };
+    assert!(matches!(UnixStream::connect(endpoint), Err(error)
         if error.kind() == io::ErrorKind::PermissionDenied));
     "41".parse().unwrap_or_else(|error| panic!("{error}"))
 }
