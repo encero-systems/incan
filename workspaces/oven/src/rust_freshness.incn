@@ -35,10 +35,11 @@ pub def library_key(
     toolchain: Toolchain,
     compiler: str = "",
     content_symbols: bool = false,
+    source_root: str = "",
 ) -> Result[Key, str]:
     """Identify admitted Rust inputs, or explicitly refuse portable identity while allowing an uncached local bake."""
     match observed_library_key(
-        project, directory, dependencies, arguments, environment, linked, toolchain, compiler, content_symbols,
+        project, directory, dependencies, arguments, environment, linked, toolchain, compiler, content_symbols, source_root,
     ):
         Ok(key) => return Ok(key)
         Err(reason) =>
@@ -57,6 +58,7 @@ def observed_library_key(
     toolchain: Toolchain,
     compiler: str,
     content_symbols: bool,
+    source_root: str,
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
@@ -71,6 +73,8 @@ def observed_library_key(
     text = read(dependencies)?
     paths, variables = dependency_inputs(text)?
     selected = source_paths(project, dependencies, arguments, paths)?
+    if source_root != "":
+        require_source_root(project, Path(source_root), selected)?
     mut ledger = load_ledger(directory.joinpath("observations.crumb"))
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
@@ -91,6 +95,19 @@ def observed_library_key(
     # 3. Retain observations separately from the portable identity.
     ledger.save()?
     return Ok(key)
+
+
+def require_source_root(project: Path, source_root: Path, paths: list[str]) -> Result[None, str]:
+    """Revalidate a previous dep-info hint against the same physical root as rustc's source loader."""
+    project_root = project.resolve().map_err((error) => f"cannot {error.message()}")?.0
+    root = source_root.resolve().map_err((error) => f"cannot {error.message()}")?.0
+    if root != project_root and not root.startswith(project_root + "/"):
+        return Err(f"Rust source reach is incomplete: declared root `{root}` is outside Loaf `{project_root}`")
+    for path in paths:
+        physical = Path(path).resolve().map_err((_error) => f"{STALE_SCAN}: {path}")?.0
+        if not physical.startswith(root + "/"):
+            return Err(f"{STALE_SCAN}: `{path}` is outside the declared Rust source root `{root}`")
+    return Ok(None)
 
 
 pub def source_paths(

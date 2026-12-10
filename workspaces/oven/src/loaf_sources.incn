@@ -57,7 +57,7 @@ pub def unit_source_files(
 
 
 pub def source_root_for(root: Path, intent: ProjectIntent) -> str:
-    """A Loaf's Incan source root: the one `[build] source-root` declares, else `src` when present, else the Loaf."""
+    """Select the declared Incan root, then the conventional `src` directory or the Loaf's own directory."""
     if let Some(declared) = intent.source_root:
         return root.joinpath(declared).0
     if root.joinpath("src").is_dir():

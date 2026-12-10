@@ -141,6 +141,7 @@ model ManifestStore:
             self.workspace = root_members(root)?
             self.git.within(self.workspace)
         mut intent = intent_from_snapshot(snapshot, issued)?
+        require_disjoint_sources(root, snapshot)?
         intent = self.locate_edges(root, intent, snapshot.evidence)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
         library = Path(source_root_for(root, intent)).joinpath("lib.incn")
@@ -431,6 +432,25 @@ pub def read_project(root: Path, reader: ManifestReader = ManifestReader()) -> R
     issued = reader.admits_issued(snapshot)?
     mut held = reader.state.as_ref().borrow_mut()
     return held.deref_mut().project(root, snapshot, issued)
+
+
+def require_disjoint_sources(root: Path, snapshot: ManifestSnapshot) -> Result[None, IntakeError]:
+    """Compare separately declared facet roots by physical path before either facet discovers sources."""
+    if let Ok(Some(incan)) = snapshot.parsed.get_optional[str]("incan.source.root"):
+        if let Ok(Some(native)) = snapshot.parsed.get_optional[str]("rust.source.root"):
+            field = ["rust", "source", "root"]
+            manifest = snapshot.evidence.path
+            incan_path = root.joinpath(incan).resolve().map_err(
+                (error) => refusal(manifest, ["incan", "source", "root"], IntakeErrorKind.Invalid, error.message()),
+            )?.0
+            rust_path = root.joinpath(native).resolve().map_err(
+                (error) => refusal(manifest, field, IntakeErrorKind.Invalid, error.message()),
+            )?.0
+            if incan_path == rust_path or incan_path.startswith(rust_path + "/") or rust_path.startswith(incan_path + "/"):
+                return Err(refusal(
+                    manifest, field, IntakeErrorKind.Invalid, "the Incan and Rust source roots overlap",
+                ).with_source(snapshot.evidence.source))
+    return Ok(None)
 
 
 pub def source_root_of(project: LocalProject) -> Result[str, str]:

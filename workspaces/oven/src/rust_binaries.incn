@@ -36,7 +36,7 @@ from rust_build import (
     ToolchainLibraries,
     artifact_context,
     incremental_directory,
-    invoke_rustc,
+    invoke_rust_source,
     library_arguments,
     linking,
     materialized_arguments,
@@ -102,7 +102,7 @@ pub def compile_binary(
         proposed = prior.path().joinpath(f"prior-{dependencies.name()}")
         view_prior_evidence(store, unit_name, prior.path(), proposed, Some(output_name))?
         discovery_scratch = Some(prior)
-    mut inputs = binary_key(directory, proposed, facet, request, arguments, link, selected_binary)?
+    mut inputs = binary_key(directory, proposed, facet, request, arguments, link, selected_binary, declared.source_root)?
     link.require_current(name)?
     trace_boundary(f"rust-binary.{output_name}.lookup")
     if let Some(selected) = view_baked_binary(store, inputs, name, output_name, directory, facet.project, execute)?:
@@ -115,9 +115,14 @@ pub def compile_binary(
     discovered_dependencies = discovery.path().joinpath(dependencies.name())
     discovered = dependency_arguments(arguments, discovered_dependencies)
     trace_boundary(f"rust-binary.{output_name}.scan")
-    invoke_rustc(request.rustc, discovered, link.environment, unstable, name)?
+    toolchain = selected_toolchain(request)?
+    invoke_rust_source(
+        facet.project, declared.source_root, request.rustc, discovered, link.environment, unstable, name, toolchain,
+    )?
     trace_boundary(f"rust-binary.{output_name}.scanned")
-    inputs = binary_key(directory, discovered_dependencies, facet, request, arguments, link, selected_binary)?
+    inputs = binary_key(
+        directory, discovered_dependencies, facet, request, arguments, link, selected_binary, declared.source_root,
+    )?
     trace_boundary(f"rust-binary.{output_name}.claim")
     held = claim_rust(store, f"binary {inputs.digest}")?
     trace_boundary(f"rust-binary.{output_name}.claimed")
@@ -126,7 +131,6 @@ pub def compile_binary(
         trace_boundary(f"rust-binary.{output_name}.reuse")
         return Ok(selected)
     trace(f"unit {name} rust binary: compiled (not baked)")
-    toolchain = selected_toolchain(request)?
     observations = compilation_observations(
         Path(facet.project), discovered_dependencies, arguments, link.inputs, toolchain,
     )?
@@ -141,17 +145,22 @@ pub def compile_binary(
     ]
     scratch = incremental_directory(request, facet, output_name)
     trace_boundary(f"rust-binary.{output_name}.emit-link")
-    invoke_rustc(
+    invoke_rust_source(
+        facet.project,
+        declared.source_root,
         request.rustc,
         emitted + rust_incremental_arguments(scratch, arguments) + link.arguments,
         link.environment,
         unstable,
         name,
+        toolchain,
     )?
     trace_boundary(f"rust-binary.{output_name}.emitted-linked")
     normalize_release_executable(staged_binary, request.profile)?
     link.require_current(name)?
-    current = binary_key(directory, staged_dependencies, facet, request, arguments, link, selected_binary)?
+    current = binary_key(
+        directory, staged_dependencies, facet, request, arguments, link, selected_binary, declared.source_root,
+    )?
     if current.digest != inputs.digest or not inputs_unchanged(
         staged_dependencies, observations, Some(Path(facet.project)), arguments,
     )?:
@@ -318,6 +327,7 @@ def binary_key(
     arguments: list[str],
     link: SelectedExecutableLink,
     binary: RustBinary,
+    source_root: str,
 ) -> Result[Key, str]:
     """
     Use the same observed-source identity as libraries, refusing location-dependent embedded runtime paths. Evidence
@@ -333,6 +343,7 @@ def binary_key(
         [],
         selected_toolchain(request)?,
         link.identity,
+        source_root=source_root,
     )?
     if link.refusal != "":
         return Ok(refuse_binary_reuse(key, link.refusal))

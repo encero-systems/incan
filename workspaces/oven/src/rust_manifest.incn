@@ -23,6 +23,8 @@ pub model RustFacet:
     # The package name and version the unit is compiled as.
     pub package: str
     pub version: str
+    # The explicitly declared source boundary, or empty when the Loaf uses the conventional layout.
+    pub source_root: str = ""
 
 
 pub model RustBinary:
@@ -62,7 +64,13 @@ pub def rust_facet(
     crate_name = project_intent.intent.rust_name
     edition = project_intent.intent.rust_edition
     # 2. A library crate is the `src/lib.rs` of the source root, and the manifest may type it a procedural macro.
-    mut library = library_root(document, root)?.joinpath("src").joinpath("lib.rs")
+    source_root = match optional_string(document, "rust.source.root")?:
+        Some(declared) => root.joinpath(declared).0
+        None => ""
+    base = match source_root:
+        "" => project
+        _ => source_root
+    mut library = Path(base).joinpath("src").joinpath("lib.rs")
     mut kind = library_type(document, library)?
     # 3. Each `[[rust.bin]]` is a crate of its own, and may need unstable features or the toolchain's libraries.
     binaries = read_binaries(document, root)?
@@ -87,6 +95,7 @@ pub def rust_facet(
             binaries=binaries,
             package=package,
             version=version,
+            source_root=source_root,
         ),
     )
 
@@ -96,13 +105,6 @@ def crate_name_of(document: TomlValue, package: str) -> Result[str, str]:
     match optional_string(document, "rust.name")?:
         Some(declared) => return Ok(declared.replace("-", "_"))
         None => return Ok(package.replace("-", "_"))
-
-
-def library_root(document: TomlValue, root: Path) -> Result[Path, str]:
-    """The directory whose `src/lib.rs` is the library crate: `rust.source.root` under the project, else the project."""
-    match optional_string(document, "rust.source.root")?:
-        Some(declared) => return Ok(root.joinpath(declared))
-        None => return Ok(root)
 
 
 def library_type(document: TomlValue, library: Path) -> Result[str, str]:

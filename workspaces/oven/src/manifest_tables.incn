@@ -147,6 +147,20 @@ pub def parse_c_headers(root: Dict[str, TomlValue], manifest: str) -> Result[lis
     return Ok(headers)
 
 
+pub def incan_source_root(root: Dict[str, TomlValue], manifest: str) -> Result[Option[str], IntakeError]:
+    """Read the Incan facet's explicit source root with its own diagnostic key path."""
+    if "incan" not in root:
+        return Ok(None)
+    facet = table(root["incan"], manifest, ["incan"])?
+    allowed(facet, ["source"], manifest, ["incan"])?
+    if "source" not in facet:
+        return Ok(None)
+    field = ["incan", "source"]
+    source = table(facet["source"], manifest, field)?
+    allowed(source, ["root"], manifest, field)?
+    return Ok(Some(required(source, "root", manifest, field + ["root"])?))
+
+
 pub def validate_facets(
     root: Dict[str, TomlValue], manifest: str, project_name: str, issued: bool = false,
 ) -> Result[None, IntakeError]:

@@ -179,7 +179,9 @@ def admitted_library(
     arguments = library_compile_arguments(facet, declared, directory, request, built, [])?
     environment = package_environment(facet.project, declared, name)
     toolchain = selected_toolchain(request)?
-    current = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
+    current = rust_library_producer_key(
+        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
+    )?
     if current.refusal != "":
         if diagnose and recorded_rust_source_removed(Path(facet.project), directory.joinpath("library.d"), arguments)?:
             stale = UnadmittedRust(crate_name=name, reason=UnadmittedReason.Stale, changed=[RustInputKind.Sources])

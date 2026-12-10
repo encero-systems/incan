@@ -4,7 +4,7 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from files import parse_json, read, write
+from files import make_directory, parse_json, read, write
 from graph_queries import text
 from json_fields import array_value
 from lowering_record_fixtures import stop_example_engine
@@ -22,6 +22,14 @@ model CommandOutput:
     stderr: str
 
 
+enum SourceScopeCase:
+    """The source-boundary behavior exercised in a private project."""
+
+    LiteralInclude
+    ExternalLibraryModule
+    ExternalBinaryModule
+
+
 pub def test_a_definition_query_sees_the_first_native_publication() -> Result[None, str]:
     """The first recorded Rust library replaces the unchecked answer to the same definition query."""
     return graph_selection_case(check_setting=false)
@@ -30,6 +38,101 @@ pub def test_a_definition_query_sees_the_first_native_publication() -> Result[No
 pub def test_a_retained_resident_uses_the_callers_rust_iteration_policy() -> Result[None, str]:
     """A qualification resident publishes the iteration identity for an ordinary debug caller."""
     return graph_selection_case(check_setting=true)
+
+
+pub def test_a_declared_rust_include_is_rebuilt_with_the_included_file() -> Result[None, str]:
+    """The Rust graph and linked library use a literal include under the selected root, and see an edit to it."""
+    return source_scope_case(SourceScopeCase.LiteralInclude)
+
+
+pub def test_a_declared_rust_library_refuses_a_module_outside_its_root() -> Result[None, str]:
+    """Analysis and compilation report the selected external module instead of publishing checked Rust facts."""
+    return source_scope_case(SourceScopeCase.ExternalLibraryModule)
+
+
+pub def test_a_declared_rust_binary_refuses_a_module_outside_its_root() -> Result[None, str]:
+    """The executable route checks the same Rust source boundary as the library route."""
+    return source_scope_case(SourceScopeCase.ExternalBinaryModule)
+
+
+def source_scope_case(test_case: SourceScopeCase) -> Result[None, str]:
+    """Run one source-boundary case against private output and stop its resident after either outcome."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    project = root.joinpath("scope_probe")
+    store = root.joinpath("bakery")
+    io_result(Path("tests/fixtures/mixed_receipt").copy(project, true, false))?
+    manifest = project.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + '\n[incan.source]\nroot = "src"\n')?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = match test_case:
+        SourceScopeCase.LiteralInclude => verify_rust_include(binary, project, store)
+        SourceScopeCase.ExternalLibraryModule => verify_external_module(binary, project, store)
+        SourceScopeCase.ExternalBinaryModule => verify_external_binary_module(binary, project, store)
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    return result
+
+
+def verify_rust_include(binary: str, project: Path, store: Path) -> Result[None, str]:
+    """Exercise literal include discovery with an inactive out-of-root module and reuse after an edit."""
+    source = project.joinpath("rust/src/lib.rs")
+    included = project.joinpath("rust/src/value.rs")
+    write(source, '#[cfg(any())]\n#[path = "../../outside.rs"]\nmod outside;\ninclude!("value.rs");\n')?
+    write(project.joinpath("outside.rs"), "This must never be parsed.\n")?
+    write(included, "pub fn receipt_value() -> i64 { 17 }\n")?
+    initial = run_command(binary, project, store, ["run", "src/main.incn"])?
+    assert initial.stdout == "17\n", initial.stdout
+    write(included, "pub fn receipt_value() -> i64 { 19 }\n")?
+    edited = run_command(binary, project, store, ["run", "src/main.incn"])?
+    assert edited.stdout == "19\n", edited.stdout
+    exported = run_command(binary, project, store, [arg for arg in QUERY])?
+    assert "value.rs" in exported.stdout, exported.stdout
+    return Ok(None)
+
+
+def verify_external_module(binary: str, project: Path, store: Path) -> Result[None, str]:
+    """Use a valid outside module so a refusal proves source admission rather than Rust syntax checking."""
+    write(project.joinpath("outside.rs"), "pub fn receipt_value() -> i64 { 17 }\n")?
+    write(project.joinpath("rust/src/lib.rs"), '#[path = "../../outside.rs"]\nmod outside;\npub use outside::*;\n')?
+    inspected = run_command(
+        binary, project, store,
+        ["inspect", "codegraph", "rust/src/lib.rs", "--query", "defs", "receipt_value", "--format", "json"],
+    )?
+    assert "Rust source reach is incomplete" in inspected.stderr, inspected.stderr
+    assert "outside.rs" in inspected.stderr, inspected.stderr
+    return require_outside_refusal(binary, project, store, ["run", "src/main.incn"])
+
+
+def verify_external_binary_module(binary: str, project: Path, store: Path) -> Result[None, str]:
+    """Run a Rust-only executable with an admitted include, then refuse its edit to an external module."""
+    standalone = project.joinpath("standalone")
+    make_directory(standalone.joinpath("rust/src"))?
+    manifest = '[project]\nname = "scope_binary"\nversion = "0.1.0"\n\n[rust.source]\nroot = "rust"\n'
+    program = '\n[[rust.bin]]\nname = "scope_binary"\npath = "rust/src/main.rs"\n'
+    write(standalone.joinpath("loaf.toml"), manifest + program)?
+    source = standalone.joinpath("rust/src/main.rs")
+    write(standalone.joinpath("rust/src/value.rs"), "fn value() -> i64 { 17 }\n")?
+    write(source, 'include!("value.rs");\nfn main() { println!("{}", value()); }\n')?
+    built = run_command(binary, standalone, store, ["build", "."])?
+    executables = [line[8:] for line in built.stdout.split("\n") if line.startswith("binary: ")]
+    if len(executables) != 1:
+        return Err(f"expected a Rust executable path in {built.stdout}")
+    outcome = run_command(executables[0], standalone, store, [])?
+    assert outcome.stdout == "17\n", outcome.stdout
+    write(standalone.joinpath("outside.rs"), "pub fn value() -> i64 { 19 }\n")?
+    write(source, '#[path = "../../outside.rs"]\nmod outside;\nfn main() { println!("{}", outside::value()); }\n')?
+    return require_outside_refusal(binary, standalone, store, ["build", "."])
+
+
+def require_outside_refusal(binary: str, project: Path, store: Path, arguments: list[str]) -> Result[None, str]:
+    """Require the build refusal to identify the selected source instead of emitting a binary."""
+    match run_command(binary, project, store, arguments):
+        Ok(_) => return Err("rustc accepted a module outside the declared root")
+        Err(reason) =>
+            assert "Rust source reach is incomplete" in reason, reason
+            assert "outside.rs" in reason, reason
+    return Ok(None)
 
 
 def graph_selection_case(check_setting: bool) -> Result[None, str]:
@@ -96,7 +199,7 @@ def publication_directory(project: Path) -> Result[Path, str]:
 def run_command(
     binary: str, project: Path, store: Path, arguments: list[str], qualification: bool = false,
 ) -> Result[CommandOutput, str]:
-    """Run the public CLI with the project's private Bakery and the specified caller policy."""
+    """Run an executable with the project's private Bakery and the specified caller policy."""
     mut command = Command.new(binary)
     command.current_dir(project.0).args(arguments).env("INCAN_BAKERY", store.0)
     if qualification:

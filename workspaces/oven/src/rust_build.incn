@@ -802,6 +802,32 @@ pub def target_toolchain_libraries(rustc: str, sysroot: str, target: str) -> Res
     )
 
 
+pub def source_scope_arguments(source_root: str) -> list[str]:
+    """Pass the selected authored root to the driver, outside the rustc argument vector."""
+    if source_root == "":
+        return []
+    return ["--incan-rust-source-root", source_root]
+
+
+pub def invoke_rust_source(
+    project: str,
+    source_root: str,
+    rustc: str,
+    arguments: list[str],
+    environment: Dict[str, str],
+    unstable: bool,
+    unit: str,
+    toolchain: Toolchain,
+) -> Result[None, str]:
+    """Use the ordinary invocation, with rustc's source loader bound when a facet declares a root."""
+    if source_root == "":
+        return invoke_rustc(rustc, arguments, environment, unstable, unit)
+    mut scoped = ["--rust-scoped", project, source_root] + arguments
+    if "--sysroot" not in arguments:
+        scoped.extend(["--sysroot", toolchain.sysroot])
+    return invoke_rustc(toolchain.driver, scoped, environment, unstable, unit, Some(toolchain))
+
+
 pub def invoke_rustc(
     rustc: str,
     arguments: list[str],

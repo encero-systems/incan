@@ -22,7 +22,14 @@ from manifest_fields import allowed, flag, required, requirement
 from manifest_dependencies import parse_dependencies, parse_providers
 from manifest_environments import parse_environment_dependencies
 from manifest_features import parse_features
-from manifest_tables import parse_c_headers, parse_vocab_entry, refuse_moved_tables, validate_facets, validate_workspace
+from manifest_tables import (
+    incan_source_root,
+    parse_c_headers,
+    parse_vocab_entry,
+    refuse_moved_tables,
+    validate_facets,
+    validate_workspace,
+)
 from manifest_tool import parse_contract_models
 from rust_lints import declared_lints
 pub from manifest_fields import refusal, table
@@ -44,6 +51,7 @@ const ROOT_TABLES: FrozenList[str] = [
     # Retained only so intake can issue the table's migration-specific refusal.
     "rust-dependencies",
     "build",
+    "incan",
     "rust",
     "vocab",
     "tool",
@@ -198,7 +206,7 @@ def intent_from_document(
     mut rust_name = crate_name(name)
     mut rust_type = ""
     mut rust_build_script = false
-    mut source_root: Option[str] = None
+    mut source_root = incan_source_root(root, manifest)?
     mut access = ToolchainAccess()
     if "build" in root:
         build = table(root["build"], manifest, ["build"])?
@@ -212,6 +220,10 @@ def intent_from_document(
         if "rust-edition" in build:
             edition = required(build, "rust-edition", manifest, ["build", "rust-edition"])?
         if "source-root" in build:
+            if source_root is not None:
+                field = ["build", "source-root"]
+                detail = "the Incan source root was already selected by [incan.source]"
+                return Err(refusal(manifest, field, IntakeErrorKind.Invalid, detail))
             source_root = Some(required(build, "source-root", manifest, ["build", "source-root"])?)
     if "rust" in root:
         rust_facet = table(root["rust"], manifest, ["rust"])?

@@ -58,6 +58,7 @@ pub def rust_library_producer_key(
     request: RustBuild,
     toolchain: Toolchain,
     recorded: Option[RustLibrarySymbols] = None,
+    source_root: str = "",
 ) -> Result[Key, str]:
     """
     Reconcile a Rust library against the actual compiler and exact inputs, independently of installed Incan Loaves.
@@ -86,6 +87,7 @@ pub def rust_library_producer_key(
         toolchain,
         compiler,
         policy == RustLibrarySymbols.Content,
+        source_root,
     )?
     if policy != RustLibrarySymbols.Seed and key.digest != "":
         identity = policy.value()

@@ -104,7 +104,7 @@ pub model ProjectIntent:
     pub environment_local_dependencies: Dict[str, list[LocalDependency]] = {}
     # The declared package features by name.
     pub features: Dict[str, FeatureDeclaration] = {}
-    # The source root `[build] source-root` names, project-relative, when it names one.
+    # One explicit Incan source root relative to the project.
     pub source_root: Option[str] = None
     # The contract model bundles `[tool.incan.metadata] model-bundles` names, project-relative.
     pub contract_models: list[str] = []

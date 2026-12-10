@@ -27,7 +27,7 @@ from observation import trace
 from rust_library_items import graph_publication, publish_rust_graph
 from rust_activation import DependencyDomain
 from rust_binaries import binary_arguments, binary_environment
-from rust_build import library_arguments, linking
+from rust_build import library_arguments, linking, source_scope_arguments
 from rust_manifest import RustBinary, RustFacet, package_environment, rust_facet
 from rust_target import decoded
 from toolchain import NativeCrate, Toolchain
@@ -154,7 +154,7 @@ def library_graph(
     arguments = library_arguments(declared) + linking(facet, prepared.request, prepared.built, search)?
     environment = package_environment(facet.project, declared, declared.crate_name)
     keyed = inputs + [facet.domain.value(), str(sorted(facet.features)), "library"]
-    graph = checked_export(facet, declared.package, arguments, environment, false, keyed, toolchain)?
+    graph = checked_export(facet, declared.package, arguments, environment, false, keyed, toolchain, declared.source_root)?
     return Ok(GraphUnit(path=graph, root=Path(facet.project), source_root=facet.project))
 
 
@@ -209,6 +209,7 @@ def binary_graph(
         binary.unstable(),
         keyed,
         toolchain,
+        declared.source_root,
     )?
     return Ok(GraphUnit(path=graph, root=root, source_root=root.0))
 
@@ -221,6 +222,7 @@ def checked_export(
     unstable: bool,
     inputs: list[str],
     toolchain: Toolchain,
+    source_root: str,
 ) -> Result[Path, str]:
     """
     Ask the bakery for an export under rustc's complete observed-input identity, never a tree-only approximation.
@@ -238,27 +240,27 @@ def checked_export(
     name = producer_name(selected, project, arguments)?
     claimed = fingerprint([name])?
     held = claim(bakery()?, claimed)?
-    if let Some(entry) = prior_export(name, project, arguments, environment, toolchain, compiler)?:
+    if let Some(entry) = prior_export(name, project, arguments, environment, toolchain, compiler, source_root)?:
         return Ok(entry)
     # 2. The old list is only a lookup hint: a miss discovers the new list before committing an identity.
     pending = pending_export(fingerprint(["graph-discovery", name])?, project, claimed)?
-    if not discover(project, pending.parent(), arguments, environment, unstable, toolchain)?:
-        observe(pending, facet, unit_name, arguments, environment, unstable, toolchain)?
+    if not discover(project, pending.parent(), arguments, environment, unstable, toolchain, source_root)?:
+        observe(pending, facet, unit_name, arguments, environment, unstable, toolchain, source_root)?
         return Ok(pending)
     dependencies = pending.parent().joinpath("inputs.d")
     observations = compilation_observations(project, dependencies, arguments, [], toolchain)?
-    key = observed_key(project, pending.parent(), arguments, environment, toolchain, compiler)?
+    key = observed_key(project, pending.parent(), arguments, environment, toolchain, compiler, source_root)?
     portable = key.refusal == "" and portable_dependencies(project, dependencies)?
     identity = export_identity(name, key)?
     if portable:
         if let Some(entry) = exported(identity)?:
             return Ok(entry)
     # 3. Diagnostics and undeclared external source bindings remain private to their producing request.
-    observe(pending, facet, unit_name, arguments, environment, unstable, toolchain)?
+    observe(pending, facet, unit_name, arguments, environment, unstable, toolchain, source_root)?
     if is_unchecked(pending) or not portable:
         return Ok(pending)
     # 4. No mutable producer observation is admitted into the graph's portable record.
-    after = observed_key(project, pending.parent(), arguments, environment, toolchain, compiler)?
+    after = observed_key(project, pending.parent(), arguments, environment, toolchain, compiler, source_root)?
     if after.digest != key.digest or not inputs_unchanged(dependencies, observations, Some(project), arguments)?:
         return Err(f"Rust graph inputs of {unit_name} changed during export")
     finish_evidence(project, pending.parent())?
@@ -273,6 +275,7 @@ def observe(
     environment: Dict[str, str],
     unstable: bool,
     toolchain: Toolchain,
+    source_root: str,
 ) -> Result[None, str]:
     """
     Run the installed compiler in analysis-only mode and atomically publish only its complete binary graph.
@@ -292,7 +295,9 @@ def observe(
     for name in sorted([key for key in environment.keys()]):
         value = environment[name]
         command.env(name, value)
-    analysis = ["--rust-codegraph", output.0, facet.project, "--sysroot", toolchain.sysroot, "--cap-lints", "allow"]
+    analysis = ["--rust-codegraph", output.0, facet.project] + source_scope_arguments(source_root) + [
+        "--sysroot", toolchain.sysroot, "--cap-lints", "allow",
+    ]
     for argument in analysis + arguments:
         command.arg(argument)
     trace(f"graph analyzing Rust {unit_name}")

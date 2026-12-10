@@ -67,12 +67,17 @@ fn run(arguments: &[String], codegen: bool) -> Result<(), Box<dyn std::error::Er
 
 /// Run the pinned compiler once with the selected source loader and optional checked graph observer.
 fn compile_rustc(arguments: &[String], callbacks: &mut Observer) -> Result<(), Box<dyn std::error::Error>> {
+    let refusal = if callbacks.output.is_some() {
+        "Rust analysis failed; no graph was published"
+    } else {
+        "Rust compilation failed"
+    };
     let mut args = vec!["incan-rustc-driver".to_owned()];
     args.extend_from_slice(arguments);
     let capture = crate::native_timing::Capture::begin();
     let outcome = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, callbacks));
     drop(capture);
-    outcome.map_err(|_| "Rust compilation failed".into())
+    outcome.map_err(|_| refusal.into())
 }
 
 /// Separate Oven's source boundary from the exact arguments passed to rustc.
