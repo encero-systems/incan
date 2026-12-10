@@ -80,9 +80,13 @@ impl<Bytes: AsRef<[u8]>> CheckedBodySpool<Bytes> {
         Ok(Self { backing, ranges })
     }
 
-    /// Restore the selected original body by its checked owner. Declaration-only invocation fields stay with its
-    /// roster.
-    pub fn body(&self, identity: &CanonicalSymbolId) -> Result<Option<Body>, ExecutableRepresentationError> {
+    /// Restore the original body for one declaration in the request's roster. A canonical name alone does not
+    /// authorize another direct-call owner. Invocation fields stay with the selecting declaration.
+    pub fn body(&self, declaration: &Body) -> Result<Option<Body>, ExecutableRepresentationError> {
+        let identity = declaration
+            .canonical
+            .as_ref()
+            .ok_or_else(|| malformed("checked body spool declaration has no owner"))?;
         let Some((range, _)) = self.ranges.get(identity) else {
             return Ok(None);
         };
@@ -90,7 +94,7 @@ impl<Bytes: AsRef<[u8]>> CheckedBodySpool<Bytes> {
         let length = usize::try_from(range.length).map_err(|why| malformed(why.to_string()))?;
         let bytes = &self.backing.as_ref()[start..start + length];
         let body: Body = crumb_projection::read(Kind::CheckedBody, bytes)?;
-        if body.canonical.as_ref() != Some(identity) {
+        if body.canonical.as_ref() != Some(identity) || body.direct_call_id != declaration.direct_call_id {
             return Err(malformed("checked body spool frame differs from its selected owner"));
         }
         Ok(Some(body))

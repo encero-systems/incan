@@ -286,16 +286,11 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
     let digest = write_checked_body_spool(&mut spool, [selected])?.ok_or("missing checked body spool digest")?;
     assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&spool)));
     let index = CheckedBodySpool::open(&spool, digest)?;
-    let owner = selected
-        .canonical
-        .as_ref()
-        .ok_or("selected body has no checked identity")?;
-    assert_eq!(index.body(owner)?.as_ref(), Some(selected));
-    let published = installed
-        .canonical
-        .as_ref()
-        .ok_or("published body has no checked identity")?;
-    assert!(index.body(published)?.is_none());
+    assert_eq!(index.body(selected)?.as_ref(), Some(selected));
+    assert!(index.body(installed)?.is_none());
+    let mut mismatched = selected.clone();
+    mismatched.direct_call_id = installed.direct_call_id.clone();
+    assert!(index.body(&mismatched).is_err());
     spool[0] ^= 0x80;
     assert!(CheckedBodySpool::open(&spool, digest).is_err());
     let mut empty = Vec::new();
