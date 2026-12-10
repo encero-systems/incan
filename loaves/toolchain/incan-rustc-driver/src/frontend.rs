@@ -43,6 +43,7 @@ mod graph_body_pages;
 mod graph_scope_access;
 mod namespace_admission;
 mod namespace_crumb;
+mod namespace_executable;
 mod namespace_layout_pages;
 pub(crate) mod namespace_pages;
 mod namespace_preparation;

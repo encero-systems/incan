@@ -241,6 +241,23 @@ pub(super) fn read_rows(
     mapped: Option<&RowView>,
     budget: &mut Budget,
 ) -> Positioned<Rows> {
+    let (dictionary, mut body, sealed, consumed) = read_envelope(data, inputs, budget)?;
+    let records = read_records(&mut body, &dictionary, sealed, mapped, budget)?;
+    body.finished()?;
+    Ok(Rows {
+        dictionary,
+        records,
+        sealed,
+        consumed,
+    })
+}
+
+/// Admit the envelope and closed schemas before a caller chooses how to read its rows.
+pub(super) fn read_envelope<'a>(
+    data: &'a [u8],
+    inputs: &ReadInputs,
+    budget: &mut Budget,
+) -> Positioned<(std::sync::Arc<[Stored]>, Span<'a>, bool, usize)> {
     let mut cursor = Span::new(data, 0);
     let magic = cursor.take(4, budget)?;
     budget.bytes(4).place(0)?;
@@ -264,15 +281,8 @@ pub(super) fn read_rows(
     if inputs.require_sealed && !sealed {
         return Err(at("seal_required", 6));
     }
-    let (dictionary, mut body) = admitted_dictionary(payload, payload_origin, inputs, budget)?;
-    let records = read_records(&mut body, &dictionary, sealed, mapped, budget)?;
-    body.finished()?;
-    Ok(Rows {
-        dictionary,
-        records,
-        sealed,
-        consumed: cursor.consumed(),
-    })
+    let (dictionary, body) = admitted_dictionary(payload, payload_origin, inputs, budget)?;
+    Ok((dictionary, body, sealed, cursor.consumed()))
 }
 
 /// Compiler row families repeatedly supply and reference the same complete descriptions. Share only the

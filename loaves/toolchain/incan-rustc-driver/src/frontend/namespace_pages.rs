@@ -584,9 +584,25 @@ impl NamespacePages {
                 }
                 let rebound = Arc::new(program.rebound_calls.remove(Path::new(path)).unwrap_or_default());
                 recorded.select_plan_frames(ir.module_id.path(), planning.clone(), Arc::clone(&rebound))?;
-                if let Some(namespace) = deferred {
+                if let Some(deferred) = deferred {
+                    if deferred.source() != source {
+                        return Err("namespace executable selection disagrees with its checked source".into());
+                    }
+                    let header = self
+                        .read_header(&source)
+                        .map_err(|error| format!("{error:?}"))?
+                        .ok_or("selected namespace executable has no admission header")?;
+                    let access = self.access.clone().ok_or("namespace frame has no Bakery reader")?;
+                    let frames = super::namespace_executable::NamespaceExecutableFrames::new(
+                        namespace.clone(),
+                        access,
+                        Arc::clone(&self.scope_access),
+                        &header,
+                        ir,
+                        deferred.scope_count(),
+                    )?;
                     let executable = super::namespace_preparation::SelectedExecutable {
-                        namespace,
+                        frames,
                         rebindings: rebound,
                         planning,
                     };

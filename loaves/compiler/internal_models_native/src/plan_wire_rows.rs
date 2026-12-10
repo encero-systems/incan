@@ -11,7 +11,8 @@ use internal_models_bindings::{
     view_request, write_encoded_rows,
 };
 
-const MAX_WIRE_BYTES: i64 = 67_108_864;
+/// Maximum encoded size of a checked compiler row.
+pub(crate) const MAX_WIRE_BYTES: i64 = 67_108_864;
 
 /// Write a schema-checked row under the same byte, element and nesting limits as other graph records.
 pub fn write_wire(key: &[u8], descriptions: &[Description], value: Value) -> Result<Vec<u8>, String> {

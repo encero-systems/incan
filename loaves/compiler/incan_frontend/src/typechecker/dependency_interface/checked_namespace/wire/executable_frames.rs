@@ -477,6 +477,63 @@ pub fn restore_graph_executable_namespace<E: From<CheckedNamespaceError>>(
     Ok(module)
 }
 
+/// One selected namespace's original body rows and their exact nominal scopes.
+pub struct GraphExecutableBodyRows {
+    rows: internal_models_native::namespace_rows::ExecutableBodyRows,
+    scopes: Vec<Option<String>>,
+    slots: Vec<usize>,
+}
+
+impl GraphExecutableBodyRows {
+    /// Validate the row directory against the source and declaration roster already admitted by the request.
+    pub fn open(
+        reader: &internal_models::PreparedWireReader,
+        view: &internal_models::MappedView,
+        source: &str,
+        module: &CompilerNodeId,
+        bodies: usize,
+        scope_owners: usize,
+    ) -> Result<Self, String> {
+        let (rows, directory) = internal_models_native::namespace_rows::index_executable_body_rows(reader, view)?;
+        if source.is_empty()
+            || String::restore(to_cell(directory.source)?)? != source
+            || &CompilerNodeId::restore(to_cell(directory.module)?)? != module
+        {
+            return Err("executable namespace belongs to another source module".into());
+        }
+        let scopes = Vec::<Option<String>>::restore(to_cell(directory.scopes)?)?;
+        let slots = Vec::<usize>::restore(to_cell(directory.slots)?)?;
+        validate_scope_slots(&scopes, &slots)?;
+        if rows.body_count != bodies || slots.len() != scope_owners {
+            return Err("executable namespace has conflicting scope ownership".into());
+        }
+        Ok(Self { rows, scopes, slots })
+    }
+
+    /// Read one original checked body and resolve just its scope through the selected snapshot.
+    pub fn body(
+        &self,
+        position: usize,
+        frame: &Body,
+        resolve: impl FnOnce(&str) -> Result<SharedIdentities, String>,
+    ) -> Result<Body, String> {
+        let mut body = Body::restore(to_cell(self.rows.body(position)?)?)?;
+        if body.direct_call_id != frame.direct_call_id || body.canonical != frame.canonical {
+            return Err(format!(
+                "namespace executable omits its selected frame {}",
+                frame.direct_call_id
+            ));
+        }
+        if !body.named_type_identities.is_empty() {
+            return Err("executable namespace has conflicting scope ownership".into());
+        }
+        if let Some(digest) = &self.scopes[self.slots[position]] {
+            body.named_type_identities = resolve(digest)?;
+        }
+        Ok(body)
+    }
+}
+
 /// Restore a namespace's checked module and its validated scope directory, before any scope value is resolved.
 fn restore_namespace_directory(
     value: NamespaceAtom,

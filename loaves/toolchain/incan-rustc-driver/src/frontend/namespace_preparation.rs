@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use incan_driver::session::DeferredNamespace;
 use incan_frontend::body_ir::{CallRebindings, apply_body_call_rebindings, visit_receiver_argument_calls};
 use incan_frontend::checker_records::NamespacePlanningSource;
 use incan_frontend::typechecker::executable_frames::{
@@ -26,7 +25,7 @@ pub(super) type SelectedNamespaces = BTreeMap<PathBuf, Arc<dyn NamespacePlanning
 /// Connect one Plan roster to its executable and the request's checked call locator substitutions.
 #[derive(Debug)]
 pub(super) struct SelectedExecutable {
-    pub(super) namespace: DeferredNamespace,
+    pub(super) frames: super::namespace_executable::NamespaceExecutableFrames,
     pub(super) rebindings: Arc<CallRebindings>,
     pub(super) planning: Arc<super::namespace_layout_pages::SelectedPlanning>,
 }
@@ -34,40 +33,19 @@ pub(super) struct SelectedExecutable {
 impl NamespaceExecutableSource for SelectedExecutable {
     /// Rejoin the executable statements, panic sites and lexical scope tree to the prepared frame.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
-        let module = self
-            .namespace
-            .demand(demand.reason(), frame.direct_call_id.path())
-            .map_err(|error| error.render_human())?;
-        let mut owners = module
-            .bodies
-            .iter()
-            .filter(|body| body.direct_call_id == frame.direct_call_id && body.canonical == frame.canonical);
-        let Some(source) = owners.next() else {
-            return Err(format!(
-                "namespace executable omits its selected frame {}",
-                frame.direct_call_id
-            ));
-        };
-        if owners.next().is_some() {
-            return Err(format!(
-                "namespace executable repeats its selected frame {}",
-                frame.direct_call_id
-            ));
-        }
+        let source = self.frames.demand(frame, demand)?;
         let mut body = frame.clone();
-        body.block.clone_from(&source.block);
-        body.panic_facts.clone_from(&source.panic_facts);
-        body.scopes.clone_from(&source.scopes);
+        let source = source.into_owned();
+        body.block = source.block;
+        body.panic_facts = source.panic_facts;
+        body.scopes = source.scopes;
         if has_deferred_declaration(frame) {
-            for (param, original) in body.params.iter_mut().zip(&source.params) {
-                param.default.clone_from(&original.default);
+            for (param, default) in body.params.iter_mut().zip(source.defaults) {
+                param.default = default;
             }
         }
         if !Arc::ptr_eq(&body.named_type_identities, &source.named_type_identities) {
-            let extra = std::mem::replace(
-                &mut body.named_type_identities,
-                Arc::clone(&source.named_type_identities),
-            );
+            let extra = std::mem::replace(&mut body.named_type_identities, source.named_type_identities);
             if extra.keys().any(|name| !body.named_type_identities.contains_key(name)) {
                 let bindings = Arc::make_mut(&mut body.named_type_identities);
                 for (name, identity) in extra.iter() {

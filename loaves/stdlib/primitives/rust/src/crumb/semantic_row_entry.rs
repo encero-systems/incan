@@ -81,12 +81,12 @@ impl RowAdmission {
 /// The inputs of one public row read, gathered by the Incan caller before it asks for the admission.
 #[derive(Clone, Debug)]
 pub struct RowRequest {
-    data: RowData,
-    supplied: Vec<Vec<u8>>,
-    kinds: Vec<(String, bool)>,
-    require_sealed: bool,
-    exact: bool,
-    allowance: (u64, u64, u64),
+    pub(super) data: RowData,
+    pub(super) supplied: Vec<Vec<u8>>,
+    pub(super) kinds: Vec<(String, bool)>,
+    pub(super) require_sealed: bool,
+    pub(super) exact: bool,
+    pub(super) allowance: (u64, u64, u64),
 }
 
 impl RowRequest {
@@ -166,7 +166,7 @@ impl RowRequest {
     }
 
     /// Resolve supplied descriptions outside the caller's allowance. Exact bytes may share admitted metadata.
-    fn supplied_descriptions(&self, use_cache: bool) -> Option<Arc<[Meta]>> {
+    pub(super) fn supplied_descriptions(&self, use_cache: bool) -> Option<Arc<[Meta]>> {
         if use_cache && let Some(metadata) = rows::cached_reference_metadata(&self.supplied) {
             return Some(metadata);
         }

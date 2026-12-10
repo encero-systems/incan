@@ -225,6 +225,7 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     }
     assert!(output.values.iter().any(|value| value.name == "route"));
     let body_bytes = output.namespaces[0].body_ir.clone();
+    verify_indexed_body_rows(&body_bytes, &output)?;
     output.namespaces[0].call_contracts = Some(Vec::new());
     let output_path = scratch
         .canonicalize()?
@@ -239,6 +240,56 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     library_census_preserves_unavailable_owners(&scratch.canonicalize()?)?;
     std::fs::remove_dir_all(&scratch)?;
     assert_eq!(retained.0.as_bytes(), body_bytes.as_slice());
+    Ok(())
+}
+
+/// Read compiler-published bodies by position in reverse order and compare them to the complete namespace.
+fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{GraphExecutableBodyRows, restore_graph_executable_namespace};
+
+    let source = "src/main.incn";
+    let row = internal_models::GraphNamespaceValue {
+        module: source.into(),
+        interface: vec![0],
+        identity_proof: Vec::new(),
+        body_ir: bytes.to_vec(),
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+    };
+    let encoded = internal_models::encode_graph_namespace_value(&row).map_err(|why| format!("{why:?}"))?;
+    let view = internal_models::decode_owned_namespace_view(&encoded).map_err(|why| format!("{why:?}"))?;
+    let scope = |digest: &str| {
+        let value = output.scope_values.get(digest).ok_or("missing selected scope")?;
+        super::open_graph_executable_scope(value, source, digest).map_err(String::from)
+    };
+    let value = internal_models::decode_executable_namespace_frame(bytes)?;
+    let mut complete = restore_graph_executable_namespace(value, source, scope)?;
+    let scope_count = incan_semantics_core::executable_representation::executable_owner_scopes(&mut complete).count();
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let open = |source| {
+        GraphExecutableBodyRows::open(
+            &reader,
+            &view.body_ir,
+            source,
+            &complete.module_id,
+            complete.bodies.len(),
+            scope_count,
+        )
+    };
+    assert!(open("src/other.incn").is_err());
+    let indexed = open(source)?;
+    assert!(complete.bodies.len() > 1);
+    for (position, expected) in complete.bodies.iter().enumerate().rev() {
+        assert_eq!(&indexed.body(position, expected, scope)?, expected);
+    }
+    let first = &complete.bodies[0];
+    assert!(matches!(
+        indexed.body(1, first, |_| Err("foreign scope was read".into())),
+        Err(reason) if reason.contains("omits its selected frame")
+    ));
+    assert!(indexed.body(complete.bodies.len(), first, scope).is_err());
     Ok(())
 }
 

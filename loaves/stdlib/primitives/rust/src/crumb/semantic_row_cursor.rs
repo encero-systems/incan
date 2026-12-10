@@ -212,6 +212,34 @@ pub(super) struct CellIndex<'a> {
     count: usize,
 }
 
+/// Positions of a validated cell table retained by an owner of the envelope.
+#[derive(Debug)]
+pub(super) struct CellIndexLocation {
+    table: std::ops::Range<usize>,
+    data: std::ops::Range<usize>,
+    width: usize,
+    count: usize,
+}
+
+impl CellIndexLocation {
+    /// Borrow the table inside the same immutable bytes used to validate its offsets.
+    pub(super) fn within<'a>(&self, backing: &'a [u8]) -> CellIndex<'a> {
+        CellIndex {
+            table: &backing[self.table.clone()],
+            data: &backing[self.data.clone()],
+            table_origin: self.table.start,
+            data_origin: self.data.start,
+            width: self.width,
+            count: self.count,
+        }
+    }
+
+    /// Number of cells indexed by the validated table.
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+}
+
 /// Check the complete table's bounds, order and minimal width before any cell is addressed.
 pub(super) fn read_index<'a>(cursor: &mut Span<'a>, count: usize, budget: &mut Budget) -> Positioned<CellIndex<'a>> {
     let offset = cursor.absolute();
@@ -283,6 +311,16 @@ fn offset_at(table: &[u8], index: usize, width: usize, origin: usize, budget: &m
 }
 
 impl<'a> CellIndex<'a> {
+    /// Keep the offsets without keeping a self-reference to the backing bytes.
+    pub(super) fn location(&self) -> CellIndexLocation {
+        CellIndexLocation {
+            table: self.table_origin..self.table_origin + self.table.len(),
+            data: self.data_origin..self.data_origin + self.data.len(),
+            width: self.width,
+            count: self.count,
+        }
+    }
+
     /// The number of cells the table indexes.
     pub(super) fn count(&self) -> usize {
         self.count
