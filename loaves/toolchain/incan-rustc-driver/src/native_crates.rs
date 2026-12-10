@@ -147,6 +147,7 @@ pub(crate) fn link_externs(
     loaves: &[UnitLoaf],
     reached: &BTreeSet<String>,
     anchors: &NativeAnchors,
+    local_crate: Option<&str>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     let roots = native_roots(plan)
         .into_iter()
@@ -155,7 +156,7 @@ pub(crate) fn link_externs(
                 .iter()
                 .filter_map(crate::library_exports::LibraryFacade::native_root),
         )
-        .filter(|root| !matches!(*root, "" | "std" | "core" | "alloc" | "crate"))
+        .filter(|root| !matches!(*root, "" | "std" | "core" | "alloc" | "crate") && Some(*root) != local_crate)
         .collect::<BTreeSet<_>>();
     let closures = loaves
         .iter()
@@ -232,7 +233,9 @@ pub(crate) fn callee_root(path: &str) -> Option<&str> {
 /// that read them would be recomputed in every incremental session, and with it every function whose native body
 /// names a crate. The bindings change only with the unit's dependencies, which rustc's incremental state is keyed by.
 pub(crate) fn root(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
-    if name == "crate" {
+    if name == "crate"
+        || (crate::adapter::mixed_active() && tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str() == name)
+    {
         return Some(rustc_hir::def_id::LOCAL_CRATE.as_def_id());
     }
     let imported: UnordSet<CrateNum> = match bound_extern_crates() {

@@ -19,7 +19,7 @@ static CAPTURED_SOURCES: Mutex<Option<CapturedSources>> = Mutex::new(None);
 
 /// Captured inputs and their registrations in the invocation's single rustc source map.
 struct CapturedSources {
-    directory: PathBuf,
+    directory: Option<PathBuf>,
     texts: BTreeMap<String, String>,
     registered: BTreeMap<String, StableSourceFileId>,
 }
@@ -37,8 +37,11 @@ impl CapturedSources {
         let text = match self.texts.remove(logical) {
             Some(text) => text,
             None => {
-                let Some(text) = incan_driver::sources::read_captured_source(&self.directory, logical)
-                    .map_err(|error| error.message)?
+                let Some(directory) = &self.directory else {
+                    return Ok(None);
+                };
+                let Some(text) =
+                    incan_driver::sources::read_captured_source(directory, logical).map_err(|error| error.message)?
                 else {
                     return Ok(None);
                 };
@@ -73,7 +76,7 @@ pub(crate) fn captured_source_scope(
     let mut active = CAPTURED_SOURCES
         .lock()
         .map_err(|_| "captured source registry is poisoned")?;
-    let capture = directory.map(|directory| CapturedSources {
+    let capture = (directory.is_some() || !texts.is_empty()).then_some(CapturedSources {
         directory,
         texts,
         registered: BTreeMap::new(),

@@ -210,6 +210,8 @@ pub(crate) struct Dependencies {
     pub(crate) inspection: bool,
     /// Arguments Oven passes to rustc unchanged (`--rustc-arg`): the pinned target's link policy (DD-0008).
     rustc_args: Vec<String>,
+    /// The authored Rust root resolved with this unit's Incan declarations.
+    mixed_rust: Option<crate::adapter::MixedRustSource>,
     /// A development executable may link exact native carriers from this immutable store.
     shared_native: Option<PathBuf>,
     /// The installation's carrier store, home, crates and search-path link tools, which Oven selects.
@@ -236,6 +238,7 @@ impl Dependencies {
     pub(crate) fn rust_facts(&self) -> RustFactsSetup {
         RustFactsSetup {
             caches: self.rust_abi.clone(),
+            local_headers: None,
         }
     }
 
@@ -298,6 +301,7 @@ fn parse_dependencies(
     let mut collect_codegraph = true;
     let mut inspection = false;
     let mut rustc_args = Vec::new();
+    let mut mixed_rust = None;
     let mut shared_native = None;
     let mut installed_native = crate::native_shared::InstalledNative::default();
     let mut graph_body_directory = None;
@@ -324,6 +328,10 @@ fn parse_dependencies(
         let value = remaining.next().ok_or_else(|| format!("missing value for {option}"))?;
         match option.as_str() {
             "--rustc-arg" => rustc_args.push(value.clone()),
+            "--mixed-rust" if mixed_rust.is_none() => {
+                mixed_rust =
+                    Some(serde_json::from_str(value).map_err(|error| format!("invalid mixed Rust source: {error}"))?);
+            }
             "--shared-native" => shared_native = Some(PathBuf::from(value)),
             "--installed-native" => installed_native.store = Some(PathBuf::from(value)),
             "--installed-home" => installed_native.home = Some(PathBuf::from(value)),
@@ -380,6 +388,7 @@ fn parse_dependencies(
         collect_codegraph,
         inspection,
         rustc_args,
+        mixed_rust,
         shared_native,
         installed_native,
         graph_body_records,
@@ -643,12 +652,13 @@ fn check_compilation_source(
     graph_body_records: incan_frontend::checker_records::GraphBodyRecords,
     graph_body_output: Option<PathBuf>,
     collect_codegraph: bool,
+    collected: Option<checked_program::CollectedAttempt>,
 ) -> Result<CheckedProgram, Box<dyn std::error::Error>> {
     let parent = tracing::Span::current();
     let check = incan_frontend::loaf_index::InstalledRecordReads::on_current_activation(move || {
         let _parent = parent.enter();
         receipt.checked_warnings(|| {
-            checked_modules(
+            checked_program::check_collected_modules(
                 &unit,
                 &rust,
                 resident,
@@ -657,6 +667,7 @@ fn check_compilation_source(
                 graph_body_output,
                 collect_codegraph,
                 false,
+                collected,
             )
         })
     });

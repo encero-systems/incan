@@ -40,7 +40,7 @@ pub(super) fn fact_crate_root(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
 }
 
 /// Read the same resolved child table before or after a Rust crate is emitted as metadata.
-pub(super) fn module_children<'tcx>(tcx: TyCtxt<'tcx>, module: DefId) -> &'tcx [ModChild] {
+pub(crate) fn module_children<'tcx>(tcx: TyCtxt<'tcx>, module: DefId) -> &'tcx [ModChild] {
     match module.as_local() {
         Some(local) => tcx.module_children_local(local),
         None => tcx.module_children(module),

@@ -340,8 +340,7 @@ fn external_with_signature(
     while let Some(segment) = segments.next() {
         let last = segments.peek().is_none();
         current = match tcx.def_kind(current) {
-            DefKind::Mod => tcx
-                .module_children(current)
+            DefKind::Mod => crate::rust_facts::module_children(tcx, current)
                 .iter()
                 .filter(|child| child.ident.name.as_str() == segment && (!last || child.vis.is_public()))
                 .filter_map(|child| child.res.opt_def_id())

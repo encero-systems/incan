@@ -24,18 +24,23 @@ mod callbacks;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
+mod late_hir;
 mod library_verification;
+mod mixed;
 mod native_object_products;
 mod rustc_queries;
 pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
 pub(crate) use external_verification::VerifiedExternals;
+pub(crate) use late_hir::active as mixed_active;
+pub(crate) use late_hir::is_incan as mixed_incan_definition;
 use library_verification::{
     add_source_backed_declarations, has_opaque_return_abi, instantiate_generic_externals, native_bridge_items,
     native_static_items, verify_library_argument_profiles, verify_library_enum, verify_library_layouts,
     verify_planned_clone_bounds,
 };
+pub(crate) use mixed::{MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs, MixedRustSource};
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
 pub(crate) use rustc_queries::{active_plan, recover};
 use rustc_queries::{
@@ -169,7 +174,16 @@ pub fn compile(
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
     let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
-    let mut args = compilation_arguments(crate_name, output, identity, kind, overflow_checks, &all);
+    let mut args = compilation_arguments(
+        crate_name,
+        output,
+        identity,
+        kind,
+        overflow_checks,
+        &all,
+        "2024",
+        SYNTHETIC_SOURCE_NAME,
+    );
     let search = crate::native_search::dependencies(&all, dependency_search_paths);
     let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
     append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
@@ -537,6 +551,8 @@ fn compilation_arguments(
     kind: UnitKind,
     overflow_checks: bool,
     externs: &[(String, PathBuf)],
+    edition: &str,
+    source: &str,
 ) -> Vec<String> {
     let overflow = if overflow_checks { "yes" } else { "no" };
     let optimization = optimization_level(overflow_checks);
@@ -548,7 +564,7 @@ fn compilation_arguments(
         "--crate-name".into(),
         crate_name.into(),
         "--edition".into(),
-        "2024".into(),
+        edition.into(),
         "--cap-lints".into(),
         "allow".into(),
         "-C".into(),
@@ -561,7 +577,7 @@ fn compilation_arguments(
         output.to_string_lossy().into_owned(),
         // A named input is never read: the callback installs the source-free root without consuming stdin. Its name
         // is stable because authored spans are loaded from the plan and remapped independently.
-        SYNTHETIC_SOURCE_NAME.into(),
+        source.into(),
     ];
     if kind == UnitKind::Library {
         args.extend(["--crate-type".into(), "lib".into()]);

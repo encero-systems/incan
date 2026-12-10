@@ -29,6 +29,7 @@ mod crate_discovery;
 #[cfg(test)]
 mod declaration_tests;
 mod declarations;
+mod headers;
 mod item_descriptions;
 mod public_paths;
 mod thread_safety;
@@ -36,7 +37,8 @@ mod thread_safety;
 use crate_discovery::{
     describe_crate_items, describe_crates, describe_paths, display, macro_forms, public_items, visible_path,
 };
-pub(crate) use crate_discovery::{native_item_kind, primitive_owner, primitive_types, resolve};
+pub(crate) use crate_discovery::{module_children, native_item_kind, primitive_owner, primitive_types, resolve};
+pub(crate) use headers::local_headers;
 use item_descriptions::{describe, inherent_methods, note_named, trait_impls};
 
 /// Extract the crate being built through the same declaration producer as an installed crate.
@@ -50,7 +52,11 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
     let local = rustc_hir::def_id::LOCAL_CRATE;
     let _source_crate = crate_discovery::SourceCrate::enter(local.as_def_id());
     let name = tcx.crate_name(local).to_string();
-    let entries = public_items(tcx, local.as_def_id(), &name);
+    let mut entries = public_items(tcx, local.as_def_id(), &name);
+    entries.retain(|(_, def)| {
+        !def.as_local()
+            .is_some_and(|id| crate::adapter::mixed_incan_definition(tcx, id))
+    });
     let paths = public_paths::LocalExportPaths::enter(tcx, &entries);
     let mut definitions = BTreeMap::new();
     let mut layouts = HashMap::new();
@@ -73,6 +79,9 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
 
     // ---- Source declarations absent from the source-visible lookup table ----
     for local in tcx.iter_local_def_id() {
+        if crate::adapter::mixed_incan_definition(tcx, local) {
+            continue;
+        }
         let def = local.to_def_id();
         if !crate::rust_graph_records::represented_declaration(tcx.def_kind(def)) || graph_bindings.contains_key(&def) {
             continue;

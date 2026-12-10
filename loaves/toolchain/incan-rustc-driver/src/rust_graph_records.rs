@@ -214,6 +214,9 @@ pub fn owner_id(tcx: TyCtxt<'_>, mut def: DefId) -> String {
 pub fn declarations(tcx: TyCtxt<'_>, mut items: HashMap<DefId, String>, records: &mut Vec<CodegraphRecord>) {
     let mut files = BTreeSet::new();
     for local in tcx.iter_local_def_id() {
+        if crate::adapter::mixed_incan_definition(tcx, local) {
+            continue;
+        }
         let def = local.to_def_id();
         if !represented_declaration(tcx.def_kind(def)) {
             continue;

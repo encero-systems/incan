@@ -429,17 +429,26 @@ impl StagedOutput {
 }
 
 /// The private graph and its checked ABI, with no typed or encoded graph held through code generation.
-struct StagedObservation {
+pub(crate) struct StagedObservation {
     graph: StagedOutput,
     abi: StagedOutput,
 }
 
 impl StagedObservation {
     /// Publish the ABI and then its graph, in the same order as the completed producer's previous writer.
-    fn publish(self) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn publish(self) -> Result<(), Box<dyn std::error::Error>> {
         self.abi.publish()?;
         self.graph.publish()
     }
+}
+
+/// Stage the Rust projection of a checked mixed unit through the same observer as Rust-only compilation.
+pub(crate) fn stage_mixed(tcx: TyCtxt<'_>, project: &Path, output: &Path) -> Result<StagedObservation, String> {
+    Observer {
+        root: project.to_string_lossy().into_owned(),
+        ..Observer::default()
+    }
+    .observe(tcx, output)
 }
 
 /// Stage the analysis products before the caller decides whether compilation continues through code generation.

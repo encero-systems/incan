@@ -255,6 +255,33 @@ impl rustc_driver::Callbacks for Callbacks {
 
     /// Verify external signatures and synthesized clone bounds against native metadata before building planned MIR.
     fn after_expansion(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
+        self.verify_after_expansion(tcx);
+        rustc_driver::Compilation::Continue
+    }
+
+    /// Snapshot dynamic library generations after analysis, before codegen and linking can publish an executable.
+    fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
+        self.timing.mark("rustc_analysis");
+        let plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
+        if let Err(error) = crate::native_plan_report::write(&plan, tcx) {
+            tcx.dcx().fatal(error);
+        }
+        if self.development {
+            self.loaded = match crate::native_shared::loaded(tcx) {
+                Ok(loaded) => loaded,
+                Err(error) => tcx.dcx().fatal(error.to_string()),
+            };
+        }
+        self.timing.mark("dynamic_library_snapshot");
+        crate::native_timing::record_front_end(self.rustc_started.elapsed());
+        self.codegen_started = Some(std::time::Instant::now());
+        rustc_driver::Compilation::Continue
+    }
+}
+
+impl Callbacks {
+    /// Verify the native plan after all source declarations and compiler-owned helper identities are settled.
+    pub(super) fn verify_after_expansion(&mut self, tcx: TyCtxt<'_>) {
         self.timing.mark("rustc_expansion");
         crate::native_crates::bind_extern_crates(tcx);
         self.external_verification.begin_session();
@@ -300,26 +327,6 @@ impl rustc_driver::Callbacks for Callbacks {
         tracing::trace!(target: "incan::invocation", reused, fresh = plan.externals.len() - reused, "native external verification");
         drop(externals);
         self.timing.mark("incan_native_verification");
-        rustc_driver::Compilation::Continue
-    }
-
-    /// Snapshot dynamic library generations after analysis, before codegen and linking can publish an executable.
-    fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
-        self.timing.mark("rustc_analysis");
-        let plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
-        if let Err(error) = crate::native_plan_report::write(&plan, tcx) {
-            tcx.dcx().fatal(error);
-        }
-        if self.development {
-            self.loaded = match crate::native_shared::loaded(tcx) {
-                Ok(loaded) => loaded,
-                Err(error) => tcx.dcx().fatal(error.to_string()),
-            };
-        }
-        self.timing.mark("dynamic_library_snapshot");
-        crate::native_timing::record_front_end(self.rustc_started.elapsed());
-        self.codegen_started = Some(std::time::Instant::now());
-        rustc_driver::Compilation::Continue
     }
 }
 

@@ -204,6 +204,9 @@ pub(super) fn native_function_signature<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
 ) -> rustc_middle::ty::EarlyBinder<'tcx, rustc_middle::ty::PolyFnSig<'tcx>> {
+    if super::late_hir::owns(def) == Some(false) || active_plan().is_err() {
+        return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.fn_sig)(tcx, def);
+    }
     let plan = match active_plan() {
         Ok(plan) => plan,
         Err(error) => tcx.dcx().fatal(error.to_string()),
@@ -299,7 +302,9 @@ pub(super) fn planned_function<'plan>(
     def: LocalDefId,
     plan: &'plan PlanReader,
 ) -> Option<&'plan crate::plan::Function> {
-    if tcx.def_kind(def) != rustc_hir::def::DefKind::Fn || !declared_at_root(tcx, def) {
+    if tcx.def_kind(def) != rustc_hir::def::DefKind::Fn
+        || !super::late_hir::owns(def).unwrap_or_else(|| declared_at_root(tcx, def))
+    {
         return None;
     }
     plan.function(tcx.opt_item_name(def.to_def_id())?.as_str())
@@ -318,6 +323,10 @@ pub(super) fn declared_at_root(tcx: TyCtxt<'_>, def: LocalDefId) -> bool {
 
 /// Override only source-named planned functions; all compiler-generated items retain rustc's provider.
 pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal<Body<'tcx>> {
+    super::late_hir::track_input(tcx, def);
+    if super::late_hir::owns(def) == Some(false) && super::late_hir::owns(tcx.local_parent(def)) != Some(true) {
+        return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
+    }
     let plan = match active_plan() {
         Ok(plan) => plan,
         Err(error) => tcx.dcx().fatal(error.to_string()),
