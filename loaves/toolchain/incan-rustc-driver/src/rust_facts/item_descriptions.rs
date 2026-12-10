@@ -7,6 +7,10 @@ use super::{
     RustTypeMetadataCompleteness, RustTypeShape, RustVariantInfo, RustVisibility, Ty, TyCtxt, TypeFoldable, TypeFolder,
     display, macro_forms, resolve, sym, ty, visible_path,
 };
+use incan_lang::interop::metadata::{RustImplPredicateEvidence, RustNativePredicate};
+use rustc_infer::infer::TyCtxtInferExt;
+use rustc_middle::traits::ObligationCause;
+use rustc_trait_selection::traits::{ObligationCtxt, query::evaluate_obligation::InferCtxtExt};
 
 /// Fold signature constants under their declaring item's environment without normalizing aliases or opaque types.
 /// Concrete array lengths must cross the metadata boundary as values; unresolved generic constants stay explicit.
@@ -40,7 +44,7 @@ pub(super) fn signature_display<'tcx>(tcx: TyCtxt<'tcx>, item: DefId, value: Ty<
 
 /// One item's metadata; the nominal types its signatures name join `named`.
 pub(super) fn describe(tcx: TyCtxt<'_>, def: DefId, path: &str, named: &mut HashSet<DefId>) -> RustItemMetadata {
-    let kind = match tcx.def_kind(def) {
+    let kind = match super::crate_discovery::native_item_kind(tcx, def) {
         DefKind::Struct | DefKind::Enum | DefKind::Union => RustItemKind::Type(type_info(tcx, def, named)),
         DefKind::TyAlias => RustItemKind::Type(alias_info(tcx, def, named)),
         DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(_, rustc_hir::def::CtorKind::Fn) => {
@@ -196,6 +200,7 @@ pub(super) fn alias_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>
             ty::Adt(adt, _) => layout_completeness(*adt),
             _ => RustTypeMetadataCompleteness::CompleteWithoutConstruction,
         },
+        native_sized: closed_native_size(tcx, def, target),
         has_const_params: tcx
             .generics_of(def)
             .own_params
@@ -208,6 +213,24 @@ pub(super) fn alias_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>
         methods: inherent_methods(tcx, &crate::callees::type_inherent_impls(tcx, target), named),
         implemented_traits: trait_impls(tcx, target, named),
         ..RustTypeInfo::default()
+    }
+}
+
+/// Ask the same rustc session that owns a closed alias's layout, including opaque and dynamically sized targets.
+fn closed_native_size<'tcx>(tcx: TyCtxt<'tcx>, def: DefId, target: Ty<'tcx>) -> Option<bool> {
+    if !tcx.generics_of(def).own_params.is_empty() {
+        return None;
+    }
+    let sized = tcx.lang_items().sized_trait()?;
+    let reference = ty::TraitRef::new(tcx, sized, [target]);
+    let (infcx, environment) = tcx
+        .infer_ctxt()
+        .build_with_typing_env(ty::TypingEnv::fully_monomorphized());
+    let obligation = rustc_infer::traits::Obligation::new(tcx, ObligationCause::dummy(), environment, reference);
+    if infcx.predicate_must_hold_considering_regions(&obligation) {
+        Some(true)
+    } else {
+        (!infcx.predicate_may_hold(&obligation)).then_some(false)
     }
 }
 
@@ -394,9 +417,23 @@ pub(super) fn signature(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>)
 /// Preserve trait predicates and projection equalities, retaining their named traits and types for fallback
 /// extraction's closure.
 pub(super) fn trait_bounds(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>) -> Vec<RustTraitBound> {
+    projected_bounds(tcx, def, named, true)
+}
+
+/// Project the types needed to bind a callable or an implementation. The implementation's native predicate
+/// evidence separately retains region-sensitive equalities for obligation checking.
+fn projected_bounds(
+    tcx: TyCtxt<'_>,
+    def: DefId,
+    named: &mut HashSet<DefId>,
+    retain_erased: bool,
+) -> Vec<RustTraitBound> {
     let predicates = tcx.predicates_of(def).instantiate_identity(tcx).predicates;
     let mut bounds = Vec::new();
     for clause in &predicates {
+        if !retain_erased && !representable_predicate(clause.skip_normalization().kind()) {
+            continue;
+        }
         let Some(predicate) = clause.as_trait_clause() else {
             continue;
         };
@@ -416,10 +453,20 @@ pub(super) fn trait_bounds(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefI
         let Some(projection) = clause.skip_normalization().as_projection_clause() else {
             continue;
         };
+        let has_bound_vars = !projection.bound_vars().is_empty();
         let projection = projection.skip_binder();
         let Some(value) = projection.term.as_type() else {
             continue;
         };
+        // The trait reference must retain its argument identity. Regions in the value still leave its type
+        // structure available to infer binders, such as the referent in an associated type equal to &'a T.
+        if !retain_erased
+            && (has_bound_vars
+                || !projected_type_arguments(projection.projection_term.args)
+                || value.walk().any(|arg| arg.as_const().is_some()))
+        {
+            continue;
+        }
         named.insert(projection.trait_def_id(tcx));
         note_named(value, named);
         let Some(name) = tcx.opt_item_name(projection.def_id()) else {
@@ -559,8 +606,108 @@ pub(super) fn recorded_impl_template(
             .map(|parameter| parameter.name.to_string())
             .collect(),
         type_arguments: reference.args.types().skip(1).map(|ty| display(tcx, ty)).collect(),
-        bounds: trait_bounds(tcx, implementation, named),
+        bounds: projected_bounds(tcx, implementation, named, false),
+        predicate_evidence: Some(impl_predicate_evidence(tcx, implementation)),
         associated_type_bindings,
+    })
+}
+
+/// Record static outlives obligations and flag clause forms whose identities the declaration row cannot express.
+/// Coverage applies only to the predicates of this template, not to the universe of its possible implementations.
+fn impl_predicate_evidence(tcx: TyCtxt<'_>, implementation: DefId) -> RustImplPredicateEvidence {
+    let reference = tcx
+        .impl_trait_ref(implementation)
+        .instantiate_identity()
+        .skip_normalization();
+    let complete = projected_type_arguments(reference.args);
+    let native_reference = (!complete).then(|| ty::print::with_no_trimmed_paths!(reference.to_string()));
+    let mut static_types = Vec::new();
+    let mut native_predicates = Vec::new();
+    for (clause, _) in tcx.predicates_of(implementation).predicates.iter().copied() {
+        if representable_predicate(clause.kind()) {
+            continue;
+        }
+        if clause.kind().bound_vars().is_empty() {
+            if let ty::ClauseKind::TypeOutlives(predicate) = clause.kind().skip_binder()
+                && predicate.1 == tcx.lifetimes.re_static
+            {
+                static_types.push(display(tcx, predicate.0));
+                continue;
+            }
+            if let ty::ClauseKind::RegionOutlives(predicate) = clause.kind().skip_binder()
+                && predicate.0 == tcx.lifetimes.re_static
+            {
+                continue;
+            }
+        }
+        native_predicates.push(RustNativePredicate {
+            clause: ty::print::with_no_trimmed_paths!(clause.to_string()),
+            satisfied: closed_native_predicate(tcx, implementation, clause),
+        });
+    }
+    RustImplPredicateEvidence {
+        static_types,
+        native_predicates,
+        native_reference,
+        complete,
+    }
+}
+
+/// Decide a closed clause in the native solver while preserving region checking.
+fn closed_native_predicate<'tcx>(tcx: TyCtxt<'tcx>, implementation: DefId, clause: ty::Clause<'tcx>) -> Option<bool> {
+    if !tcx.generics_of(implementation).own_params.is_empty() {
+        return None;
+    }
+    let (infcx, environment) = tcx
+        .infer_ctxt()
+        .build_with_typing_env(ty::TypingEnv::fully_monomorphized());
+    let obligation = rustc_infer::traits::Obligation::new(tcx, ObligationCause::dummy(), environment, clause);
+    let evaluation = infcx.evaluate_obligation(&obligation).ok()?;
+    if evaluation.must_apply_considering_regions() {
+        return Some(true);
+    }
+    if !evaluation.may_apply() {
+        return Some(false);
+    }
+    if !evaluation.must_apply_modulo_regions() {
+        return None;
+    }
+    // The closed obligation supplies no assumed well-formed types or outlives bounds. Resolve obligations that
+    // mention universal regions even when the fast query cannot decide whether those regions satisfy their bounds.
+    let fulfillment = ObligationCtxt::new(&infcx);
+    fulfillment.register_obligation(obligation);
+    if !fulfillment.evaluate_obligations_error_on_ambiguity().is_empty() {
+        return None;
+    }
+    let errors = fulfillment.resolve_regions(rustc_hir::def_id::CRATE_DEF_ID, environment, []);
+    Some(errors.is_empty())
+}
+
+/// An unbound positive trait reference or type equality whose argument positions survive projection.
+fn representable_predicate(clause: ty::Binder<'_, ty::ClauseKind<'_>>) -> bool {
+    if !clause.bound_vars().is_empty() {
+        return false;
+    }
+    match clause.skip_binder() {
+        ty::ClauseKind::Trait(predicate) => {
+            predicate.polarity == ty::PredicatePolarity::Positive && projected_type_arguments(predicate.trait_ref.args)
+        }
+        ty::ClauseKind::Projection(predicate) => {
+            predicate
+                .term
+                .as_type()
+                .is_some_and(|ty| !ty.walk().any(|arg| arg.as_region().is_some()))
+                && projected_type_arguments(predicate.projection_term.args)
+        }
+        _ => false,
+    }
+}
+
+/// Check that a trait reference and its nested types retain every argument when projected to Incan.
+fn projected_type_arguments(arguments: ty::GenericArgsRef<'_>) -> bool {
+    arguments.iter().all(|arg| {
+        arg.as_type()
+            .is_some_and(|ty| !ty.walk().any(|arg| arg.as_region().is_some()))
     })
 }
 
@@ -668,6 +815,13 @@ pub(super) fn trait_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>
     RustTraitInfo {
         bounds: trait_bounds(tcx, def, named),
         implementations: trait_implementations(tcx, def, &mut HashSet::new()),
+        is_auto_trait: Some(tcx.trait_is_auto(def)),
+        implementation_templates_complete: !tcx.trait_is_auto(def)
+            && tcx
+                .generics_of(def)
+                .own_params
+                .iter()
+                .all(|parameter| parameter.index == 0),
         is_in_prelude: resolve(tcx, "std::prelude::rust_2024", false).is_some_and(|prelude| {
             tcx.module_children(prelude)
                 .iter()
@@ -707,8 +861,7 @@ pub(super) fn trait_info(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>
 /// A module's public children and what each one is.
 pub(super) fn module_info(tcx: TyCtxt<'_>, def: DefId) -> RustModuleInfo {
     RustModuleInfo {
-        children: tcx
-            .module_children(def)
+        children: super::crate_discovery::module_children(tcx, def)
             .iter()
             .filter(|child| child.vis.is_public())
             .map(|child| RustModuleChild {

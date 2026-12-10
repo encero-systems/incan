@@ -21,6 +21,7 @@ from bakery import (
     view,
     lookup,
     library_directory,
+    selected_library_directory,
     seal,
     prepare_seal,
     staging,
@@ -683,6 +684,11 @@ def verify_equal_payload_identity_change(root: Path) -> Result[None, str]:
     _ = store_result(commit(removed))?
     selected = library_directory(store, target)?
     assert read(selected.joinpath("payload"))? == "identical payload"
+    latest = store_result(snapshot(store))?
+    _ = store_result(commit(delete(begin(latest), record_key(second))))?
+    assert selected_library_directory(store, target)? is None, "a project marker kept a missing unit selected"
+    assert bake(store, second, "identical payload")?
+    assert library_directory(store, target)?.0 == selected.0
     return Ok(None)
 
 

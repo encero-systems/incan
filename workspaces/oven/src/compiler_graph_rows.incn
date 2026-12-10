@@ -10,10 +10,12 @@ from pub::internal_models.graph_crumb_fields import (
 )
 from pub::internal_models import ProducerRank, stage_name
 from pub::internal_models.records import RecordKey, RecordRequest
+from pub::internal_models_bindings import single_row_reference_prefix
 from error_text import crumb_result
 
 const EVALUATION: bytes = b"evalua\x00"
-const INCOMING: bytes = b"edginc\x00"
+const INCOMING: bytes = b"edgctx\x00"
+const FULL_TARGET_INCOMING: bytes = b"edginc\x00"
 const OUTGOING: bytes = b"edgout\x00"
 const POINTER: bytes = b"outptr\x00"
 # Where each field of a decoded evaluation row sits that a reader selects: Crumb orders a record's fields by identity.
@@ -44,10 +46,10 @@ pub model Evaluation:
 
 
 pub model IncomingEdge:
-    """Stable reading slot, profile and target used to find the current reader."""
+    """A reader's output slot and the exact context within the indexed target slot."""
     pub reader: str
     pub profile: str
-    pub target: str
+    pub context: str
 
 
 pub model OutgoingEdge:
@@ -118,31 +120,50 @@ def digest_text(value: Value) -> Result[str, str]:
     return Ok(digest)
 
 
-def incoming_description() -> Description:
-    """Only the stable reader slot and exact target survive in a reverse edge."""
-    return model_description(INCOMING, "incan.engine.incoming-edge/3", [
+def incoming_description(compact: bool) -> Description:
+    """Describe the current context row or the predecessor row that held the complete target key."""
+    mut selector = INCOMING
+    mut schema = "incan.engine.incoming-edge/4"
+    mut target_field = "target_context"
+    if not compact:
+        selector = FULL_TARGET_INCOMING
+        schema = "incan.engine.incoming-edge/3"
+        target_field = "target"
+    return model_description(selector, schema, [
         ModelField(identity=b"profil", name="profile", storage="string"),
         ModelField(identity=b"reader", name="reader", storage="string"),
-        ModelField(identity=b"target", name="target", storage="string"),
+        ModelField(identity=b"target", name=target_field, storage="string"),
     ])
 
 
 pub def encode_incoming(edge: IncomingEdge) -> Result[bytes, str]:
-    """Repeated reads from the same slot and profile produce identical reverse-index bytes."""
-    return encode_graph_row(INCOMING, incoming_description(), [
+    """Store the reader's output reference and the context the reverse-index key does not carry."""
+    return encode_graph_row(INCOMING, incoming_description(true), [
         required_value(b"profil", Value.Text(edge.profile)),
         required_value(b"reader", Value.Text(edge.reader)),
-        required_value(b"target", Value.Text(edge.target)),
+        required_value(b"target", Value.Text(edge.context)),
     ])
 
 
-pub def read_incoming(encoded: bytes) -> Result[IncomingEdge, str]:
-    """Verify a reverse-index entry before selecting its reader."""
-    fields = decode_graph_row(encoded, INCOMING, incoming_description(), 3)?
+pub def read_incoming(encoded: bytes, target_slot: str) -> Result[IncomingEdge, str]:
+    """Admit either persisted row version and select the context within the authenticated target slot."""
+    compact = single_row_reference_prefix(encoded[:min([len(encoded), 32])], INCOMING)
+    selector = match compact:
+        true => INCOMING
+        false => FULL_TARGET_INCOMING
+    fields = decode_graph_row(encoded, selector, incoming_description(compact), 3)?
+    mut context = text(fields[INCOMING_TARGET_FIELD].value)?
+    if not compact:
+        prefix = target_slot + "\t"
+        if not context.startswith(prefix):
+            return Err("compiler reverse edge names another target slot")
+        context = context[len(prefix):]
+    if "\t" in context or "\n" in context or "\r" in context:
+        return Err("compiler reverse edge target context contains a store delimiter")
     return Ok(IncomingEdge(
         profile=text(fields[INCOMING_PROFILE_FIELD].value)?,
         reader=text(fields[INCOMING_READER_FIELD].value)?,
-        target=text(fields[INCOMING_TARGET_FIELD].value)?,
+        context=context,
     ))
 
 

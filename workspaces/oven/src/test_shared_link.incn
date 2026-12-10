@@ -10,8 +10,9 @@ from std.hash import file_digest, sha256
 from bakery import find, find_executable_payload
 from compiler_facts import admit_fact
 from compiler_graph_records import ReceiptProjectionCache
-from bakery_roots import collect
-from engine_program_records import decode_program
+from bakery_records import record_key
+from bakery_roots import collect, project_roots, register_root
+from engine_program_records import STANDALONE_PROGRAM_PREFIX, decode_program
 from files import make_directory, read, write
 from home_paths import bakery, home
 from engine_epochs import prepare_admitted_submit
@@ -20,7 +21,9 @@ from engine_programs import (
     NativeUnit, PreparedProgram, obtain, prepare_selection, program_handle, read_program, restore_program,
 )
 from incan_units import Made, obtain_executable
-from pub::incan_platform.store import SnapshotAdmission, Transaction, commit_group, get, keys_with_prefix
+from pub::incan_platform.store import (
+    SnapshotAdmission, Transaction, begin, commit, commit_group, delete, get, keys_with_prefix,
+)
 from scratch import scratch_directory
 from shared_link import linkage_key, linked_in, shared_arguments
 from store_path_conversion import snapshot, store_path
@@ -276,7 +279,8 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
         require_old_bakery(Path(old_reader), store, true)?
         after = store_result(snapshot(store))?
         assert after.digest == variants.digest and after.generation == variants.generation
-    # The ordinary project registration must keep both payloads reachable during collection.
+    # The standalone index retains both variants even after the only project registration is superseded.
+    retire_program_registration(store, unit.project_root, second.identity)?
     _ = collect(store, 0)?
 
     first_restored = restore_into(store, first, root.joinpath("first"), launcher_payload)?
@@ -359,6 +363,63 @@ def verify_project_view_retry(
     assert restore_program(store, retried)?
     require_executable(Path(retried.binary), test_payload)?
     return Ok(None)
+
+
+pub def test_collection_keeps_the_engine_selection_after_its_registration_is_replaced() -> Result[None, str]:
+    """Replace the only project registration and prove the selected handle launches the original unit without a bake."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    toolchain = selection_toolchain(root)?
+    unit = program_unit(root.joinpath("app"))?
+    selected = captured_link(store, unit, toolchain, select_view=true)?
+    retire_program_registration(store, unit.project_root, selected.identity)?
+    assert len(store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?) == 0
+    collected = collect(store, 0)?
+    assert collected.removed == 0 and find(store, selected.identity)? is not None
+    restored = captured_link(store, unit, toolchain, select_view=true, prior=Some(selected), expected_bakes=0)?
+    assert restored == selected and read(root.joinpath("attempts"))? == "x"
+    assert restore_program(store, restored)?
+    assert executable_stdout(Path(restored.binary), ["--version"])?.startswith("incan ")
+    return Ok(None)
+
+
+pub def test_a_missing_selected_unit_is_rebuilt_and_its_descriptor_is_replaced() -> Result[None, str]:
+    """Tombstone the unit, then require a fresh bake and a launch that reuses the repaired descriptor."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    toolchain = selection_toolchain(root)?
+    unit = program_unit(root.joinpath("app"))?
+    original = captured_link(store, unit, toolchain, select_view=true)?
+    current = store_result(snapshot(store))?
+    _ = store_result(commit(delete(begin(current), record_key(original.identity))))?
+    assert not restore_program(store, original)?
+    rebuilt = captured_link(store, unit, toolchain, select_view=true, prior=Some(original))?
+    assert rebuilt.identity == original.identity and rebuilt.payload != original.payload
+    assert restore_program(store, rebuilt)?
+    assert captured_link(store, unit, toolchain, select_view=true, prior=Some(rebuilt), expected_bakes=0)? == rebuilt
+    assert read(root.joinpath("attempts"))? == "xx"
+    return Ok(None)
+
+
+def selection_toolchain(root: Path) -> Result[Toolchain, str]:
+    """Use two executable payloads so the fixture can distinguish restoration from recompilation."""
+    test_runner = Path(str(current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()))
+    launcher = Path(get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"))
+    carrier = root.joinpath("native-shared").joinpath("libincan_debug_shared_0123456789abcdef.dylib")
+    return carrier_toolchain(root, carrier, [launcher, test_runner])
+
+
+def retire_program_registration(store: Path, project: str, identity: str) -> Result[None, str]:
+    """Replace the fixture's only registration of the program, leaving its engine selector intact."""
+    registrations = project_roots(store)?
+    assert len(registrations) == 1 and registrations[0].project == project
+    entries = registrations[0].registrations
+    labels = [label for label in entries.keys() if identity in entries[label]]
+    assert len(labels) == 1, "the fixture did not isolate the program's previous registration"
+    return register_root(store, project, labels[0], [])
+
 
 
 def require_old_bakery(oven: Path, store: Path, variants: bool) -> Result[None, str]:
@@ -467,7 +528,8 @@ def lookup_ambiguity(store: Path, first: NativeUnit, second: NativeUnit) -> str:
 
 
 def captured_link(
-    store: Path, unit: UnitDescription, toolchain: Toolchain, select_view: bool = false, prior: Option[NativeUnit] = None
+    store: Path, unit: UnitDescription, toolchain: Toolchain, select_view: bool = false,
+    prior: Option[NativeUnit] = None, expected_bakes: int = 1,
 ) -> Result[NativeUnit, str]:
     """Run a captured request and publish its native outcome alongside its admitted inputs."""
     view = match select_view:
@@ -508,7 +570,7 @@ def captured_link(
         Some(captured.selected),
         prepared=Some(preparation),
     )?
-    assert produced.code == 0 and produced.native_bakes == 1, "the executable was not linked"
+    assert produced.code == 0 and produced.native_bakes == expected_bakes, "unexpected native bake count"
     mut group: list[Transaction] = []
     if let Some(transaction) = captured.transaction:
         group.append(transaction)
@@ -523,7 +585,8 @@ def captured_link(
                 selection = prepare_selection(admission, view, linked, handle)?
                 if let Some(transaction) = selection.transaction:
                     group.append(transaction)
-            _ = store_result(commit_group(group))?
+            if len(group) > 0:
+                _ = store_result(commit_group(group))?
             return Ok(linked)
 
 

@@ -63,6 +63,7 @@ pub model RecordProgramRequest:
     pub record_writer: str
     pub listing_refusals: bool
     pub report_lowering: bool
+    pub for_execution: bool
 
 
 pub model SelectedProgramRecords:
@@ -290,7 +291,7 @@ def previous_link_member(store: Path, selected: Snapshot) -> Result[Option[Previ
     if let Some(handle) = selected_program_handle(selected)?:
         unit = match selected_program(selected, handle)?:
             Some(found) => found
-            None => return Err("selected native descriptor is missing")
+            None => return Ok(None)
         if let Some(fact) = unit_record(store, unit)?:
             return regular_link_member(store, fact, Path(unit.binary).name() + ".native-objects.json")
     return Ok(None)

@@ -49,13 +49,13 @@ from rust_library_identity import installed_symbols, recorded_symbols, rust_libr
 pub from rust_library_identity import rust_library_graph_key
 from rust_portable import portable_reusable, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
-from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust, view_prior_evidence
+from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust, stored_library, view_prior_evidence
 from compiler_observations import select_compiler_observations
 from compiler_worker import collect_console
 from installed_sources import differing_crates, mismatch
 from source_security import validate_native_sources
 from compile_time_trust import combine as combine_trust, decide, decide_registry
-from bakery import bakery, bind_library_fact, fact_member, forget_view, library_directory, rebind_refreshed_file
+from bakery import bakery, bind_library_fact, fact_member, forget_view, rebind_refreshed_file
 from bakery_records import FactFile
 from provider_call_shapes import PROVIDER_CALL_SHAPES
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
@@ -580,7 +580,7 @@ def unit_outputs(
     mut programs: list[str] = []
     if facet.project == root.0 and facet.domain == DependencyDomain.Target:
         for binary in declared.binaries:
-            programs.append(compile_binary(binary, facet, declared, output, request, local_built, search)?)
+            programs.append(compile_binary(binary, facet, declared, output, request, local_built, search)?.view)
     return Ok((library, programs))
 
 
@@ -662,8 +662,11 @@ pub def compile_rust_library(
         if let Some(unit) = selected:
             return Ok(unit)
     # 2. A facet absent from the installed generation retains ordinary local compilation.
-    unit = compile_local_rust_library(facet, declared, output, request, built, search, toolchain)?
-    return stored_library(unit)
+    for _attempt in [1, 2]:
+        unit = compile_local_rust_library(facet, declared, output, request, built, search, toolchain)?
+        if let Some(selected) = stored_library(unit)?:
+            return Ok(selected)
+    return Err(f"the Bakery still lacks the selected library for {declared.crate_name} after rebuilding it")
 
 
 pub def require_coherent_installed_producer(
@@ -675,15 +678,6 @@ pub def require_coherent_installed_producer(
 ) -> Result[Option[BuiltUnit], str]:
     """Validate one installed producer, or report that its changed inputs require a source rebuild."""
     return installed_rust_library(facet, declared, request, built, search, selected_toolchain(request)?)
-
-
-pub def stored_library(unit: BuiltUnit) -> Result[BuiltUnit, str]:
-    """Bind compiler consumers to the library's store-owned filenames, never a project's replaceable target."""
-    directory = library_directory(bakery()?, Path(unit.directory))?
-    mut stored = unit.clone()
-    stored.artifact = directory.joinpath(Path(unit.artifact).name()).0
-    stored.directory = directory.0
-    return Ok(stored)
 
 
 def installed_rust_library(

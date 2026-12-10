@@ -308,7 +308,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Result<(Vec<bir::Operand>, bir::ArgumentBinding), String> {
-        self.lower_planned_args_with_declaration_order(planned, slot_count, mut_slots, slot_types, scope, out, false)
+        self.lower_planned_args_with_declaration_order(
+            planned,
+            slot_count,
+            mut_slots,
+            slot_types,
+            scope,
+            out,
+            false,
+            &[],
+        )
     }
 
     /// Evaluate a checked binding in its recorded order, preserving source coordinates separately from ownership.
@@ -329,6 +338,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
         declaration_order: bool,
+        snapshots: &[ast::Span],
     ) -> Result<(Vec<bir::Operand>, bir::ArgumentBinding), String> {
         // Both planners derive their slots from the same declaration surface they report the count of, so an
         // out-of-range slot is unreachable. It is still refused rather than skipped: dropping the operand while
@@ -365,6 +375,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             } else {
                 self.lower_boundary_value(expr, slot_types.get(*slot), scope, out)
             };
+            if snapshots.contains(&expr.span)
+                && let bir::Operand::Place(read) = &mut operand
+            {
+                read.fact = bir::OwnershipFact::Clone;
+                read.last_use = false;
+                let ty = self.resolve_ty(expr.span);
+                operand = self.push_assign_temp(bir::Rvalue::Use(operand), ty, scope, hir_span(expr.span), out);
+            }
             if let Some(mutable) = reference {
                 if let Some(IncanType::Ref(referent) | IncanType::RefMut(referent)) = slot_types.get(*slot) {
                     operand = self.materialize_argument_loans(expr, operand, referent, scope, out);
@@ -443,8 +461,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let planned = plan_declared_args(callee, &slots, args)?;
         let mutable = slots.iter().map(|slot| slot.is_mut).collect::<Vec<_>>();
         let types = slots.iter().map(|slot| slot.ty.clone()).collect::<Vec<_>>();
-        let (operands, binding) =
-            self.lower_planned_args_with_declaration_order(&planned, slots.len(), &mutable, &types, scope, out, true)?;
+        let (operands, binding) = self.lower_planned_args_with_declaration_order(
+            &planned,
+            slots.len(),
+            &mutable,
+            &types,
+            scope,
+            out,
+            true,
+            &[],
+        )?;
         Ok((fixed_elements(operands), binding))
     }
 
@@ -589,7 +615,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Result<(Vec<bir::ArgumentElement>, bir::ArgumentBinding), String> {
-        self.bind_declared_args_with_order(callee, declared, args, scope, out, false)
+        self.bind_declared_args_with_order(callee, declared, args, scope, out, false, None)
     }
 
     /// Share fixed/rest/spread planning while keeping frozen ordinary named-call evaluation explicit.
@@ -604,6 +630,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
         ordinary_direct: bool,
+        call_span: Option<ast::Span>,
     ) -> Result<(Vec<bir::ArgumentElement>, bir::ArgumentBinding), String> {
         // ---- Declaration authority ----
         let Some(slots) = declared else {
@@ -636,6 +663,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .iter()
                 .all(|arg| matches!(arg, ast::CallArg::Positional(_) | ast::CallArg::Named(_, _)))
             && planned.windows(2).any(|pair| pair[0].0 > pair[1].0);
+        let snapshots = call_span
+            .and_then(|span| self.type_info.call_input_overlaps(span))
+            .into_iter()
+            .flat_map(|overlaps| &overlaps.pairs)
+            .filter(|pair| matches!(pair.repair, crate::typechecker::OverlapRepair::Copy))
+            .filter_map(|pair| {
+                let (_, owner) = planned.iter().find(|(slot, _)| *slot == pair.owner_slot)?;
+                (owner.span != pair.owner_span
+                    && owner.span.expansion == pair.owner_span.expansion
+                    && owner.span.start <= pair.owner_span.start
+                    && pair.owner_span.end <= owner.span.end)
+                    .then_some(pair.projected_span)
+            })
+            .collect::<Vec<_>>();
         let (operands, binding) = self
             .lower_planned_args_with_declaration_order(
                 &planned,
@@ -645,6 +686,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 scope,
                 out,
                 declaration_order,
+                &snapshots,
             )
             .map_err(|description| format!("{callee}: {description}"))?;
         Ok((fixed_elements(operands), binding))

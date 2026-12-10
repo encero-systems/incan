@@ -2,13 +2,15 @@
 
 from rust::std::env::consts import OS
 from rust::std::fs import metadata
-from rust::std::io import Error, ErrorKind
+from rust::std::io import Error
 from rust::std::os::unix::fs import MetadataExt
+from rust::std::process import id
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
-from pub::incan_platform.ipc import Connection, dial, dial_socket
-from core_process import executable as current_executable, service_inputs, spawn_detached, running, terminate
+from pub::incan_platform.ipc import Connection, ProcessWatch, dial, dial_pending, dial_socket
+from core_process import Process, executable as current_executable, service_inputs, spawn_detached, terminate
+from decimal_text import digits_only
 from engine_channel import Channel, SendOutcome
 from engine_messages import Message, Stop
 from engine_state import Identity
@@ -18,12 +20,14 @@ from unit_freshness import fingerprint
 from home_paths import BAKERY_OVERRIDE, home
 from files import discard_file
 from publication import publish
-from observation import trace
+from observation import reasoning_traced, trace
+from trace_adapter import flush as flush_observations
 
-const STARTUP_POLLS: int = 2500
+# Bound only startup lock or socket contention that has no recorded process lifetime.
+const STARTUP_SECONDS: int = 15
 # A full listen queue sends no notification when the next dial can succeed.
 const DIAL_RETRY_MS: u64 = 25
-# A handshake that has not completed in five seconds is a stuck peer, not engine work to wait for.
+# The coordinator gives an anonymous incoming connection this long to identify itself with Hello.
 pub const HANDSHAKE_SECONDS: u64 = 5
 # Each running engine's identity record: `identity-` and its endpoint's short name.
 const IDENTITY_RECORD: str = "identity-"
@@ -32,8 +36,6 @@ const STORE_ID_LINE: int = 0
 const PROFILE_LINE: int = 1
 const SERVICE_GENERATION_LINE: int = 2
 const COMPILER_GENERATION_LINE: int = 3
-# A stopping engine first finishes the request it is serving; a stop waits as long as an engine may stay idle.
-const STOP_SECONDS: int = 600
 
 
 pub model ServiceEndpoint:
@@ -47,6 +49,22 @@ pub model ServiceEndpoint:
     pub startup_lock: str
     pub record: str
     pub identity_record: str
+
+
+model EngineStart:
+    """A starting lifetime and, for the caller that created it, its owned child handle."""
+
+    watch: ProcessWatch
+    own_child: Option[Process] = None
+
+
+enum StartupClaim:
+    """The result of probing the reservation while holding the startup lock."""
+
+    Busy
+    Running
+    Joined(ProcessWatch)
+    Reserved
 
 
 pub def endpoint(root: Path, identity: Identity) -> Result[ServiceEndpoint, Refusal]:
@@ -105,11 +123,61 @@ pub def connect_with(root: Path, identity: Identity, executable: str, idle: int 
 
 
 def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> Result[Channel, Refusal]:
-    """Serialize startup, reach or launch the store's engine and require its Welcome."""
+    """Reach a running engine or join one startup, then authenticate outside the startup lock."""
     selected = endpoint(root, identity)?
-    held = Path(selected.startup_lock).lock_exclusive().map_err((error) => transport(error.message()))?
     if let Some(connected) = connect_running(selected)?:
         return handshake(Channel(transport=connected), identity, selected.lock)
+    if let Some(mut launched) = claim_start(selected, root, identity, executable, idle)?:
+        connected = await_start(selected, launched)?
+        return handshake(Channel(transport=connected), identity, selected.lock)
+    if let Some(connected) = connect_running(selected)?:
+        return handshake(Channel(transport=connected), identity, selected.lock)
+    return Err(transport("engine withdrew before its startup could be joined"))
+
+
+def claim_start(
+    selected: ServiceEndpoint, root: Path, identity: Identity, executable: str, idle: int,
+) -> Result[Option[EngineStart], Refusal]:
+    """Hold the startup lock only to reuse or publish a child lifetime. No dial or handshake holds it."""
+    began = Instant.now()
+    while true:
+        match reserve_start(selected)?:
+            StartupClaim.Busy =>
+                if let Some(watch) = starting_engine(selected):
+                    if watch.alive().map_err(transport)?:
+                        return Ok(Some(EngineStart(watch=watch)))
+                if int(began.elapsed().as_secs()) >= STARTUP_SECONDS:
+                    return Err(transport(f"engine startup lock {selected.startup_lock} has no live recorded owner"))
+                sleep(Duration.from_millis(2))
+            StartupClaim.Running => return Ok(None)
+            StartupClaim.Joined(watch) => return Ok(Some(EngineStart(watch=watch)))
+            StartupClaim.Reserved =>
+                match launch_engine(selected, root, identity, executable, idle):
+                    Ok(child) => return Ok(Some(child))
+                    Err(reason) =>
+                        discard_file(start_record(selected))
+                        return Err(reason)
+
+
+def reserve_start(selected: ServiceEndpoint) -> Result[StartupClaim, Refusal]:
+    """Leave the guard here so the live starter's reservation covers spawn without a lock."""
+    if let Some(held) = Path(selected.startup_lock).try_lock_exclusive().map_err(
+        (error) => transport(error.message()),
+    )?:
+        if not service_available(selected.lock)?:
+            return Ok(StartupClaim.Running)
+        if let Some(watch) = starting_engine(selected):
+            if watch.alive().map_err(transport)?:
+                return Ok(StartupClaim.Joined(watch))
+        _ = remember_start(selected, int(id()))?
+        return Ok(StartupClaim.Reserved)
+    return Ok(StartupClaim.Busy)
+
+
+def launch_engine(
+    selected: ServiceEndpoint, root: Path, identity: Identity, executable: str, idle: int,
+) -> Result[EngineStart, Refusal]:
+    """Replace the live starter's reservation with the spawned engine's exact lifetime."""
     arguments = [
         "--internal-engine",
         root.0,
@@ -120,16 +188,58 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
         str(idle),
     ]
     mut child = spawn_detached(executable, arguments, engine_environment(root).map_err(transport)?).map_err(transport)?
-    for _poll in range(STARTUP_POLLS):
-        match dial(selected.socket):
-            Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
-            # The engine is still starting; the poll ends when it exits or the startup bound passes.
-            Err(_) => pass
-        if not running(child).map_err(transport)?:
-            return Err(transport("engine exited before Welcome"))
+    match remember_start(selected, child.pid()):
+        Ok(watch) => return Ok(EngineStart(watch=watch, own_child=Some(child)))
+        Err(reason) =>
+            _ = terminate(child)
+            return Err(reason)
+
+
+def remember_start(selected: ServiceEndpoint, pid: int) -> Result[ProcessWatch, Refusal]:
+    """Publish a start stamp so a PID reused before a later request cannot impersonate this engine."""
+    watch = ProcessWatch.capture(pid, "engine").map_err(transport)?
+    publish(start_record(selected), f"{watch.pid}\n{watch.stamp}\n").map_err(transport)?
+    return Ok(watch)
+
+
+def start_record(selected: Borrowed[ServiceEndpoint]) -> Path:
+    """Name the disposable record of the process that owns the startup."""
+    return Path(selected.startup_lock + ".process")
+
+
+def starting_engine(selected: Borrowed[ServiceEndpoint]) -> Option[ProcessWatch]:
+    """Read the recorded startup lifetime, which may have already ended."""
+    if let Ok(text) = start_record(selected).read_text("utf-8", "strict"):
+        fields = text.strip().split("\n")
+        if len(fields) == 2 and process_number(fields[0]) and process_number(fields[1]):
+            return Some(ProcessWatch(pid=int(fields[0]), stamp=int(fields[1]), role="engine"))
+    return None
+
+
+def process_number(text: str) -> bool:
+    """Accept the unsigned, int-range values an engine startup record can contain."""
+    return text != "" and len(text) <= 18 and digits_only(text)
+
+
+def await_start(selected: ServiceEndpoint, mut launched: EngineStart) -> Result[Connection, Refusal]:
+    """Wait for a published startup lifetime to bind or exit, following the reservation from starter to child."""
+    mut socket = selected.socket.clone()
+    while true:
+        match dial_socket(socket):
+            Ok(connection) => return Ok(connection)
+            Err(error) =>
+                if not dial_pending(error):
+                    return Err(transport(f"cannot reach starting engine: {error}"))
+        match starting_engine(selected):
+            Some(published) => launched.watch = published
+            None => return Err(transport(f"engine (pid {launched.watch.pid}) withdrew its startup reservation"))
+        if not launched.watch.alive().map_err(transport)?:
+            if let Some(mut child) = launched.own_child:
+                _ = child.poll().map_err(transport)?
+            return Err(transport(f"engine (pid {launched.watch.pid}) exited before startup"))
+        if let Some(recorded) = recorded_endpoint(selected.record):
+            socket = recorded
         sleep(Duration.from_millis(2))
-    terminate(child).map_err(transport)?
-    return Err(transport("engine did not acknowledge startup"))
 
 
 def connect_running(selected: Borrowed[ServiceEndpoint]) -> Result[Option[Connection], Refusal]:
@@ -142,45 +252,59 @@ def connect_running(selected: Borrowed[ServiceEndpoint]) -> Result[Option[Connec
             # An engine under another runtime directory records where it listens.
             if let Some(recorded) = recorded_endpoint(selected.record):
                 if recorded != selected.socket:
-                    return connect_locked(recorded, selected.lock, dial_socket(recorded))
-            return connect_locked(selected.socket, selected.lock, Err(error))
+                    return connect_locked(selected, recorded, dial_socket(recorded))
+            return connect_locked(selected, selected.socket, Err(error))
 
 
 def connect_locked(
+    selected: Borrowed[ServiceEndpoint],
     socket: str,
-    lifetime: str,
     attempted: Result[Connection, Error],
 ) -> Result[Option[Connection], Refusal]:
     """Measure one continuous wait after a locked engine's socket refuses the initial dial."""
     match attempted:
         Ok(connected) => return Ok(Some(connected))
         Err(error) =>
-            if not dial_refused(error):
-                if service_available(lifetime)?:
+            if not dial_pending(error):
+                if service_available(selected.lock)?:
                     return Ok(None)
                 return Err(locked_without_socket())
     started = Instant.now()
-    connected = redial_locked(socket, lifetime)
-    trace(f"engine dial waited: {started.elapsed().as_millis()} ms")
+    if reasoning_traced():
+        trace("engine dial pending")
+        _ = flush_observations()
+    connected = redial_locked(selected, socket)
+    waited = started.elapsed().as_millis()
+    trace(f"engine dial waited: {waited} ms")
     return connected
 
 
-def redial_locked(socket: str, lifetime: str) -> Result[Option[Connection], Refusal]:
-    """Wait for a slot in the listen queue or for the existing engine to release its lifetime lock."""
-    while not service_available(lifetime)?:
+def redial_locked(selected: Borrowed[ServiceEndpoint], initial: str) -> Result[Option[Connection], Refusal]:
+    """Wait for the same engine's listen queue or end if its observed lifetime ends."""
+    mut watch: Option[ProcessWatch] = None
+    began = Instant.now()
+    mut socket = initial.clone()
+    while not service_available(selected.lock)?:
+        if let Some(published) = starting_engine(selected):
+            watch = Some(published)
+        match watch:
+            Some(peer) =>
+                if not peer.alive().map_err(transport)?:
+                    return Err(transport(f"engine (pid {peer.pid}) exited before accepting"))
+            None =>
+                # An independently started engine can hold the lock without publishing a process stamp.
+                if int(began.elapsed().as_secs()) >= STARTUP_SECONDS:
+                    return Err(locked_without_socket())
         sleep(Duration.from_millis(DIAL_RETRY_MS))
+        if let Some(recorded) = recorded_endpoint(selected.record):
+            socket = recorded
         match dial_socket(socket):
             Ok(connected) => return Ok(Some(connected))
             Err(error) =>
                 # The engine may withdraw its socket just before releasing its lifetime lock.
-                if error.kind() != ErrorKind.NotFound and not dial_refused(error):
+                if not dial_pending(error):
                     return Err(locked_without_socket())
     return Ok(None)
-
-
-def dial_refused(error: Error) -> bool:
-    """Whether the OS refused a dial in a way that can mean a full Unix socket queue."""
-    return error.kind() == ErrorKind.ConnectionRefused or error.kind() == ErrorKind.WouldBlock
 
 
 def locked_without_socket() -> Refusal:
@@ -217,18 +341,19 @@ pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> R
 
     `lifetime` names the engine's lifetime lock. An engine answers Hello between requests, so a caller that connects
     while another caller's build runs is greeted when that build ends: it waits for its Welcome as long as the engine
-    holds that lock. A peer that holds none, or a caller that names no lock, is refused once the handshake bound passes.
+    holds that lock. The connected peer's process bounds every transfer, including when there is no lock to observe.
     """
     mut channel = initial.clone()
     if channel.transport.peer().map_err(transport)?.uid != identity.uid:
         return Err(Refusal(kind=RefusalKind.Identity, detail="engine service peer user mismatch"))
-    channel.transport.wait_at_most(HANDSHAKE_SECONDS)
-    channel.transport.write_at_most(HANDSHAKE_SECONDS)
+    mut live_lock = ""
+    if lifetime != "" and not service_available(lifetime)?:
+        live_lock = lifetime
+    channel.transport.watch_peer("engine", live_lock).map_err(transport)?
     sent = channel.send(zero_id(), Message.Hello(identity.hello()))?
     match sent:
         SendOutcome.Blocked => return Err(transport("initial Hello has no data credit"))
         SendOutcome.Sent(_) => pass
-    await_welcome(channel, lifetime)?
     reply = channel.receive()?
     match reply.message:
         Message.Welcome(welcome) =>
@@ -249,22 +374,6 @@ pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> R
         Message.Ack(_) => pass
         _ => return Err(transport("engine did not acknowledge Hello"))
     return Ok(channel)
-
-
-def await_welcome(channel: Borrowed[Channel], lifetime: str) -> Result[None, Refusal]:
-    """
-    Wait until the engine's answer to Hello is readable: within the handshake bound, or for as long as the engine
-    holding `lifetime` lives. Its whole Welcome is then read within the bound.
-    """
-    started = Instant.now()
-    while not channel.transport.readable().map_err(transport)?:
-        if int(started.elapsed().as_secs()) < int(HANDSHAKE_SECONDS):
-            sleep(Duration.from_millis(2))
-            continue
-        if lifetime == "" or service_available(lifetime)?:
-            return Err(transport("the engine did not answer Hello and holds no lifetime lock"))
-        sleep(Duration.from_millis(20))
-    return Ok(None)
 
 
 pub def transport(detail: str) -> Refusal:
@@ -382,10 +491,7 @@ def ask_to_stop(selected: ServiceEndpoint, identity: Identity) -> Result[None, R
 
 
 def await_exit(lifetime: str) -> Result[None, Refusal]:
-    """Wait until the engine holding `lifetime` has exited, for as long as an engine may stay idle."""
-    started = Instant.now()
+    """Wait for the stopping engine to relinquish its kernel lifetime lock."""
     while not service_available(lifetime)?:
-        if int(started.elapsed().as_secs()) >= STOP_SECONDS:
-            return Err(transport(f"an engine asked to stop still holds {lifetime}"))
         sleep(Duration.from_millis(20))
     return Ok(None)

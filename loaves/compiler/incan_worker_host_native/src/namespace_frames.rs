@@ -1,9 +1,10 @@
 //! Resolve a leased namespace frame through the store, which authenticates the frame against its selected digest.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use incan_worker_host_bindings::{
-    Location, Lookup, MappedFile, MappedView, disk_root, read_frame_cached, store_error_text,
+    Location, Lookup, MappedFile, MappedView, disk_root, read_frame, segment_mapping, store_error_text,
 };
 use internal_models_native::namespace_references::NamespaceReference;
 use internal_models_native::records::encode_record_key;
@@ -11,7 +12,7 @@ use internal_models_native::records::encode_record_key;
 /// One compiler request's Bakery anchor and its retained segment mappings.
 pub struct NamespaceFrameReader {
     directory: String,
-    mappings: HashMap<String, MappedFile>,
+    mappings: HashMap<String, Arc<MappedFile>>,
 }
 
 impl NamespaceFrameReader {
@@ -46,8 +47,11 @@ impl NamespaceFrameReader {
         let root = disk_root(self.directory.clone());
         // The store verifies the whole frame, key and payload, against the frame digest Oven selected. That one
         // verification authenticates the payload, so it is not hashed a second time for its evaluation digest.
-        match read_frame_cached(&root, key, &location, &mut self.mappings).map_err(|error| store_error_text(&error))? {
-            Lookup::Found(view) => Ok(view),
+        match read_frame(&root, key, &location).map_err(|error| store_error_text(&error))? {
+            Lookup::Found(value) => {
+                self.mappings.insert(location.segment, segment_mapping(&value));
+                Ok(value.view)
+            }
             _ => Err("selected namespace frame is missing".to_owned()),
         }
     }

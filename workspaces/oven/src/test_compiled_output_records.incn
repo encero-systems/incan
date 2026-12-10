@@ -11,6 +11,7 @@ from pub::incan_platform.store import (
     delete,
     finish_frame_reads,
     get,
+    keys_with_prefix,
     measure_frame_reads,
     put,
     read_counts,
@@ -36,11 +37,11 @@ from pub::internal_models import (
     encode_compiled_body_rows,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
+from pub::internal_models.namespace_references import namespace_interface_key
 from compiler_namespace_products import contract_key, interface_key, member_key
 from compiler_graph_records import reusable_evaluation
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs
 from compiler_body_keys import namespace_header_key, namespace_key, project_declaration_slot
-from compiler_owner_records import read_eligibility
 from compiler_body_values import (
     invalid_namespace_modules,
     encode_body_inventory,
@@ -190,6 +191,7 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     published = publish_compiled_bodies(before, unit, output)?
     assert published.bodies == 1 and published.fallbacks == 1
     assert published.checking_evaluations == 2 and published.body_ir_evaluations == 2
+    assert store_result(keys_with_prefix(published.snapshot, "eligibility\t"))? == []
     assert published.snapshot.generation == before.generation + 1, "one compiled body publication used more than one generation"
     assert not output.is_file()
     check_dependency_refusals(scratch.path(), unit, published.snapshot, identity, declaration, local, final)?
@@ -357,15 +359,6 @@ def check_fallback_lowering(
     scratch: Path, unit: UnitDescription, graph: Snapshot, fallback_identity: str,
 ) -> Result[None, str]:
     """Check the published fallback and the authority required for its lowering products."""
-    fallback_key = RecordKey(
-        family="eligibility",
-        identity_profile="incan.stable-declaration/1",
-        origin="app",
-        identity=fallback_identity,
-        facet="other",
-        context="checker-record",
-    )
-    assert read_eligibility(fallback_key, required(graph, encode_record_key(fallback_key)?)?)? == Some("local record output refused: Unsupported(\"fixture\")")
     assert fallback_reasons(
         [CompiledBodyFallback(module="src/main.incn", name="other", identity=None, reason="exact producer refusal")],
     ) == ["src/main.incn::other: exact producer refusal"]
@@ -976,7 +969,12 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
         Some(found) => decode_namespace_header(found.value).map_err((error) => error)?
         None => return Err("a published namespace has no reusable header")
     assert header.module == "main.incn" and header.identity_proof == b"compiler identity proof"
+    interface_key = namespace_interface_key("main", "main.incn")
+    match reusable_evaluation(published.snapshot, interface_key, CHECKER_PROFILE)?:
+        Some(found) => assert found.value == b"interface"
+        None => return Err("a published namespace has no positioned interface")
     edited = publish_source_projection(published.snapshot, project_source("main", "main.incn", "def main() -> None:\n    \"\"\"Docs.\"\"\"\n    println(\"edited\")\n")?)?
     assert reusable_evaluation(edited.snapshot, namespace_key("main", "main.incn"), CHECKER_PROFILE)?.is_none()
     assert reusable_evaluation(edited.snapshot, namespace_header_key("main", "main.incn"), CHECKER_PROFILE)?.is_none()
+    assert reusable_evaluation(edited.snapshot, interface_key, CHECKER_PROFILE)?.is_none()
     return Ok(None)

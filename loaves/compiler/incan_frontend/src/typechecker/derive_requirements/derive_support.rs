@@ -137,6 +137,9 @@ impl TypeChecker {
                 {
                     return self.surface_derive_support(ty, surface_type, args, derive, assumed, visiting);
                 }
+                if derive == DeriveId::Clone && self.rust_identity_for_type(ty).is_some() {
+                    return self.native_derive_support(ty, derive);
+                }
                 self.declared_derive_support(ty, name, args, derive, assumed, visiting)
             }
             ResolvedType::RustPath(_) => self.native_derive_support(ty, derive),
@@ -152,12 +155,19 @@ impl TypeChecker {
         }
     }
 
-    /// Admit native Clone and Copy from a complete unconditional record or a solved fixed-array impl template.
-    /// A similarly named method is no evidence for a trait.
+    /// Ask the native Clone relation used by explicit expressions. Copy also accepts its recorded unconditional
+    /// implementation or a solved fixed-array template. A similarly named method supplies neither trait.
     pub(super) fn native_derive_support(&self, ty: &ResolvedType, derive: DeriveId) -> DeriveSupport {
         let paths = derives::rust_ownership_trait_paths(derive);
         if paths.is_empty() {
             return DeriveSupport::Unknown;
+        }
+        if derive == DeriveId::Clone {
+            return match paths.iter().find_map(|path| self.native_trait_evidence(ty, path)) {
+                Some(true) => DeriveSupport::Supported,
+                Some(false) => DeriveSupport::Missing(ty.clone()),
+                None => DeriveSupport::Unknown,
+            };
         }
         if paths
             .iter()

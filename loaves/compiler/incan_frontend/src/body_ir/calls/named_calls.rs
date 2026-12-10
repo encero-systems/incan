@@ -563,7 +563,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         } else if factory {
             self.bind_checked_factory_args(&format!("function `{name}`"), declaration.slots, args, scope, out)
         } else {
-            self.bind_declared_args_with_order(&format!("function `{name}`"), declaration.slots, args, scope, out, true)
+            self.bind_declared_args_with_order(
+                &format!("function `{name}`"),
+                declaration.slots,
+                args,
+                scope,
+                out,
+                true,
+                Some(span),
+            )
         };
         let (mut operands, binding) = match bound {
             Ok(bound) => bound,

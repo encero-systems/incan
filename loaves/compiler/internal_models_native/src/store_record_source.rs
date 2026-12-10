@@ -8,7 +8,9 @@ use crate::record_scope::{
     RecordSelection, RecordSource, RevisionEvidence, SelectedFact,
 };
 use crate::source_value_records::{SOURCE_PROFILE, source_value};
-use internal_models_bindings::{BindingLookup, Snapshot, lookup_binding, lookup_binding_metadata, lookup_members};
+use internal_models_bindings::{
+    BindingLookup, Snapshot, StoreFailure, lookup_binding, lookup_binding_metadata, lookup_members,
+};
 use sha2::{Digest, Sha256};
 
 /// Encode the full compiler identity once for store keys and in-memory indexes, refusing delimiters.
@@ -75,6 +77,19 @@ fn selection_digest(parts: &[&str], value: &[u8]) -> String {
     hexlify(&Sha256::digest(preimage.as_bytes()))
 }
 
+/// The read fault of the store's failure kind. Read faults are a closed set the Incan record model shares, so the
+/// kind is kept and the store's free text stays out. A lookup meets damage, a segment or index page it cannot open or
+/// map, and a request shape the store refuses; the store's other kinds refuse writes and collection.
+fn store_fault(kind: &StoreFailure) -> ReadFault {
+    match kind {
+        StoreFailure::Io => ReadFault::UnreadableStore,
+        StoreFailure::Format => ReadFault::InvalidEvidence,
+        StoreFailure::Integrity | StoreFailure::Conflict | StoreFailure::Expired | StoreFailure::Busy => {
+            ReadFault::DamagedRecord
+        }
+    }
+}
+
 /// Authenticate compiler reads against one exact store view and its staged family-root envelope.
 pub struct StoreRecordSource {
     snapshot: Snapshot,
@@ -101,15 +116,16 @@ impl StoreRecordSource {
             return RecordRead::Failed(ReadFault::SelectionMismatch);
         }
         let prefix = key.chars().count() + 1;
-        let Ok(found) = lookup_members(
+        let found = match lookup_members(
             &self.snapshot,
             key,
             s.lower.clone(),
             s.upper.clone(),
             s.continuation.clone(),
             request.byte_limit,
-        ) else {
-            return RecordRead::Failed(ReadFault::DamagedRecord);
+        ) {
+            Ok(found) => found,
+            Err(error) => return RecordRead::Failed(store_fault(&error.kind)),
         };
         let names: Vec<String> = found
             .members
@@ -147,8 +163,7 @@ impl StoreRecordSource {
                 request: request.clone(),
                 revision: deleted.revision,
             }),
-            // Read faults are a closed set of kinds the Incan record model shares, so the store's reason stays out.
-            Err(_) => RecordRead::Failed(ReadFault::DamagedRecord),
+            Err(error) => RecordRead::Failed(store_fault(&error.kind)),
         }
     }
 
@@ -188,8 +203,7 @@ impl StoreRecordSource {
         };
         // Returned evidence outlives the borrowed request and scope, including tombstone and exclusion results.
         match selected {
-            // Read faults are a closed set of kinds the Incan record model shares, so the store's reason stays out.
-            Err(_) => RecordRead::Failed(ReadFault::DamagedRecord),
+            Err(error) => RecordRead::Failed(store_fault(&error.kind)),
             Ok(BindingLookup::Deleted(deleted)) => RecordRead::Deleted(DeletedFact {
                 scope: scope.clone(),
                 request: request.clone(),

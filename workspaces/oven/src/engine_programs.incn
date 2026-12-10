@@ -28,14 +28,13 @@ pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
 pub from engine_native_results import restore_program
 from engine_native_results import executable_payload, stored_program
 from engine_program_records import (
-    RestoredProgramSelection, SELECTION_KEY, encode_selection, program_key, program_view,
+    RestoredProgramSelection, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key, program_view,
     selected_program_handle,
 )
 from home import StandardPackage, configured_stdlib, dependency_artifact_dir
 from resident_endpoints import prepare_directory
 from incan_units import (
-    Made, check_prepared, executable_view, obtain_executable, prepare_project_library,
-    program_binary, view_executable,
+    Made, check_prepared, executable_view, obtain_executable, place_executable, prepare_project_library, program_binary,
 )
 from project_library import planned_program
 from provider_body_work import ProviderBodyTotal, ProviderBodyWork
@@ -216,6 +215,7 @@ pub def obtain(
     source_readings: Option[Rc[Dict[str, SourceReading]]] = None,
     prepared: Option[PreparedProgram] = None,
     report_lowering: bool = false,
+    for_execution: bool = false,
 ) -> Result[ProgramOutcome, str]:
     """
     Ask for a unit record, using the existing RFC 124 producer on a miss.
@@ -240,7 +240,7 @@ pub def obtain(
             Some(unit) =>
                 standalone = manifest_free_capture(captured)
                 current = not standalone and selected_program_handle(selected)? == Some(handle)
-                if (standalone or current) and restore_program(store, unit, console, prepared is None)?:
+                if (standalone or current) and restore_program(store, unit, console, prepared is None, for_execution)?:
                     mut restored: Option[RestoredProgramSelection] = None
                     if current:
                         restored = Some(RestoredProgramSelection(snapshot=selected, handle=handle, unit=unit))
@@ -264,9 +264,13 @@ pub def obtain(
         selector = standalone_selector(epoch, producer)?
     mut indexed_retry: Option[NativeUnit] = None
     if not listing_refusals:
-        if let Some(unit) = indexed_program(store, epoch, selector, admission)?:
+        if let Some(unit) = indexed_program(epoch, selector, admission)?:
             # A miss in the held request view cannot be replaced by another variant of that same Unit.
-            if len(epoch.declarations) == 0 and view_retry is None and restore_program(store, unit, console)?:
+            if (
+                len(epoch.declarations) == 0 and view_retry is None
+                and restore_program(store, unit, console, for_execution=for_execution)?
+            ):
+                register_indexed_program(store, epoch, unit)?
                 return Ok(ProgramOutcome(code=0, unit=Some(unit), console=console, epoch_reads=epoch_reads))
             indexed_retry = Some(unit)
     preparation = match prepared:
@@ -280,7 +284,7 @@ pub def obtain(
     if preparation.whole != "":
         mut outcome = whole_unit_program(
             store, selector, ready, toolchain, console, preparation.whole, epoch_reads, view_retry, indexed_retry,
-            report_lowering,
+            report_lowering, for_execution,
         )?
         return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
     compiled_key = match preparation.key:
@@ -289,7 +293,7 @@ pub def obtain(
     request = RecordProgramRequest(
         store=store, view=request_view, epoch=epoch, unit=ready, toolchain=toolchain, compiled_key=compiled_key,
         selector=selector, console=console, epoch_reads=epoch_reads, record_writer=record_writer,
-        listing_refusals=listing_refusals, report_lowering=report_lowering,
+        listing_refusals=listing_refusals, report_lowering=report_lowering, for_execution=for_execution,
     )
     mut outcome = retried_record_program(request, admission, previous_view, view_retry, indexed_retry, receipts)?
     return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
@@ -409,6 +413,7 @@ def obtain_record_program(
         recheck_provider_callers=recheck_provider_callers,
         recompile=projected.changes_plan_inputs()?,
         plan_reads=selected.plan_reads,
+        for_execution=request.for_execution,
     )?
     plan_counts, completed_plan_events = read_completed_plan_report(produced, plan_report, request.report_lowering)?
     if produced.code != 0:
@@ -607,9 +612,15 @@ pub def prepare_program(
     mut key: Option[Key] = None
     mut reach: Option[SourceGraph] = None
     if whole == "":
+        keying = begin_work()
         keyed, graph = unit_key_and_reach(ready, toolchain)?
+        record_work(Operation.EngineGraphStaging, "program-source-key", keying)
+        selecting_facts = begin_work()
         ready = select_graph_rust_facts(ready, graph)?
+        record_work(Operation.EngineGraphStaging, "program-select-rust-facts", selecting_facts)
+        registering_facts = begin_work()
         ready = bind_program_rust_records(selected_bakery()?, ready, toolchain, graph)?
+        record_work(Operation.EngineGraphStaging, "program-register-rust-extraction", registering_facts)
         key = Some(keyed)
         reach = graph
     record_work(Operation.EnginePrepare, epoch.roots[0], preparing)
@@ -704,6 +715,7 @@ def whole_unit_program(
     view_retry: Option[NativeUnit],
     indexed_retry: Option[NativeUnit],
     report_lowering: bool,
+    for_execution: bool,
 ) -> Result[ProgramOutcome, str]:
     """
     Compile a unit the records producer cannot give per-declaration records whole, through the unit compiler the first
@@ -741,6 +753,7 @@ def whole_unit_program(
         ready, toolchain, binary, compiled_key, true, Some(store), true,
         report_directory=report_directory,
         retry=program_retry(view_retry, indexed_retry, key.digest),
+        for_execution=for_execution,
     )?
     if produced.code != 0:
         return Ok(
@@ -783,7 +796,7 @@ def whole_unit_program(
     return Ok(outcome)
 
 
-pub def view_sealed(store: Path, sealed: Option[SealedProgram]) -> Result[None, str]:
+pub def view_sealed(store: Path, sealed: Option[SealedProgram], for_execution: bool = false) -> Result[None, str]:
     """
     Make the executable view of a unit its request baked. The caller has committed the request: that commit's full
     flush is the seal of the unit's payloads, which were only ordered on storage before it, so no view of them may
@@ -791,7 +804,9 @@ pub def view_sealed(store: Path, sealed: Option[SealedProgram]) -> Result[None, 
     """
     match sealed:
         None => return Ok(None)
-        Some(program) => return view_executable(store, program.fact, Path(program.binary), "program", program.shared)
+        Some(program) =>
+            _ = place_executable(store, program.fact, Path(program.binary), "program", program.shared, for_execution)?
+            return Ok(None)
 
 
 def program_home(selected: Option[SelectedHome]) -> Result[ProgramHome, str]:
@@ -860,8 +875,6 @@ pub def prepare_selection(
     current = selected_program_handle(selected)? == Some(handle)
     key = program_key(handle)
     prior = stored_program(selected, key)?
-    if current and prior is None:
-        return Err("selected native descriptor is missing")
     if current and prior == Some(unit):
         return Ok(NativeSelection(snapshot=selected, encodings=0, commits=0))
     mut transaction = begin(selected)
@@ -961,7 +974,7 @@ def standalone_selector(epoch: BuildEpoch, producer: str) -> Result[Option[str],
             f"directory:{name}" for name in listing.directories if Path(listing.path).joinpath(name).0 in listed
         ]
         bindings.append(f"listing:{fingerprint(contents)?}")
-    return Ok(Some(f"incan.engine.standalone-program\t{fingerprint(inputs + sorted(bindings))?}"))
+    return Ok(Some(STANDALONE_PROGRAM_PREFIX + fingerprint(inputs + sorted(bindings))?))
 
 
 def program_retry(view: Option[NativeUnit], indexed: Option[NativeUnit], identity: str) -> Option[NativeUnit]:
@@ -974,7 +987,7 @@ def program_retry(view: Option[NativeUnit], indexed: Option[NativeUnit], identit
 
 
 def indexed_program(
-    store: Path, epoch: BuildEpoch, selector: Option[str], mut admission: SnapshotAdmission,
+    epoch: BuildEpoch, selector: Option[str], mut admission: SnapshotAdmission,
 ) -> Result[Option[NativeUnit], str]:
     """Resolve a finalized unit index and give its executable the requesting project's ordinary projection path."""
     match selector:
@@ -987,14 +1000,18 @@ def indexed_program(
                 Some(unit) =>
                     if names_no_entry(unit.binary) or Path(unit.binary).name() != unit.binary:
                         return Err("standalone native index contains an invalid executable name")
-                    mut retained = [unit.identity]
-                    if unit.warnings != "":
-                        retained.append(unit.warnings)
-                    register_root(store, Path(epoch.roots[0]).parent().0, f"program\t{unit.binary}", retained)?
                     binary = executable_view(Path(epoch.roots[0]).parent(), epoch.selection.profile, "bin", unit.binary)
                     return Ok(Some(NativeUnit(
                         identity=unit.identity, payload=unit.payload, binary=binary.0, warnings=unit.warnings,
                     )))
+
+
+def register_indexed_program(store: Path, epoch: BuildEpoch, unit: NativeUnit) -> Result[None, str]:
+    """Record the standalone unit for this caller only after successfully restoring its selected payload."""
+    mut retained = [unit.identity]
+    if unit.warnings != "":
+        retained.append(unit.warnings)
+    return register_root(store, Path(epoch.roots[0]).parent().0, f"program\t{Path(unit.binary).name()}", retained)
 
 
 pub def index_program(

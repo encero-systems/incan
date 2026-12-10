@@ -295,8 +295,35 @@ pub struct RustImplementedTrait {
     pub type_arguments: Vec<String>,
     /// Conditions that must hold before this implementation applies.
     pub bounds: Vec<RustTraitBound>,
+    /// Predicate forms outside the ordinary retained trait and associated-type predicates.
+    #[serde(default)]
+    pub predicate_evidence: Option<RustImplPredicateEvidence>,
     /// Associated type definitions instantiated with the impl's identity arguments.
     pub associated_type_bindings: Vec<RustAssociatedTypeBinding>,
+}
+
+/// Information needed to distinguish a complete predicate set from a projection missing Rust obligations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustImplPredicateEvidence {
+    /// Type templates whose substitutions must outlive the static region.
+    pub static_types: Vec<String>,
+    /// Higher-ranked and lifetime predicates whose full binder cannot be projected as Incan types.
+    #[serde(default)]
+    pub native_predicates: Vec<RustNativePredicate>,
+    /// Full native trait reference when the projected Self or arguments dropped a region.
+    #[serde(default)]
+    pub native_reference: Option<String>,
+    /// Whether the impl's trait reference and the retained clauses can decide applicability.
+    pub complete: bool,
+}
+
+/// One predicate retained in Rust's own binder notation, with an answer only for a closed native obligation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustNativePredicate {
+    /// The complete native predicate, including its bound lifetimes and their uses.
+    pub clause: String,
+    /// The extracted native answer, if rustc could decide the closed clause with regions in scope.
+    pub satisfied: Option<bool>,
 }
 
 /// A Rust trait predicate with its exact Self, arguments, and associated type equalities.
@@ -315,7 +342,17 @@ pub struct RustTraitBound {
 impl RustImplementedTrait {
     /// Whether this record proves a closed implementation without solving generic predicates.
     pub fn is_unconditional(&self) -> bool {
-        self.type_params.is_empty() && self.const_params.is_empty() && self.bounds.is_empty()
+        self.type_params.is_empty()
+            && self.const_params.is_empty()
+            && self.bounds.is_empty()
+            && self.predicate_evidence.as_ref().is_none_or(|evidence| {
+                evidence.complete
+                    && evidence.static_types.is_empty()
+                    && evidence
+                        .native_predicates
+                        .iter()
+                        .all(|predicate| predicate.satisfied == Some(true))
+            })
     }
 }
 
@@ -507,6 +544,9 @@ pub struct RustTypeInfo {
     /// signature: that boundary requires a retained lifetime contract.
     #[serde(default)]
     pub has_lifetime_params: bool,
+    /// Rustc's answer for the exact closed type's Sized obligation, including opaque layouts.
+    #[serde(default)]
+    pub native_sized: Option<bool>,
     /// Source-declared type parameters in declaration order, with lifetimes elided.
     ///
     /// These belong to the Rust type declaration, not to one method. Associated calls such as
@@ -649,6 +689,13 @@ pub enum RustTraitAssoc {
 pub struct RustTraitInfo {
     /// Whether rustc's Rust 2024 prelude imports this exact trait identity.
     pub is_in_prelude: bool,
+    /// Classification from rustc. An older record may omit this evidence.
+    #[serde(default)]
+    pub is_auto_trait: Option<bool>,
+    /// Whether this ordinary, argument-free trait supplies all native implementation templates
+    /// in its linked closure. Foreign owners can still contribute implementations through their own ABI.
+    #[serde(default)]
+    pub implementation_templates_complete: bool,
     /// Trait type binders after Self, in native declaration order.
     pub type_params: Vec<String>,
     /// Supertrait predicates and associated output equalities on this trait's Self parameter.

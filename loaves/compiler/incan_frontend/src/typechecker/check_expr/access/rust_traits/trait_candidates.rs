@@ -5,6 +5,7 @@ use super::{
     RustPathMethodCall, RustTraitAssoc, RustTypeInfo, TraitCandidate, TypeChecker, contextual_integer_literal_fits,
     numerics, render_resolved_type_as_rust_arg,
 };
+use incan_lang::lang::traits::TraitId;
 
 impl TypeChecker {
     /// Keep impl and method binders in distinct scopes when both declarations use the same source name.
@@ -739,6 +740,13 @@ impl TypeChecker {
         call: &RustPathMethodCall<'_>,
         selected: TraitCandidate,
     ) -> Option<()> {
+        if call.method == "clone"
+            && let Some((trait_path, _)) = selected.path.rsplit_once("::")
+            && self.rust_trait_matches(trait_path, TraitId::Clone)
+            && self.refuse_disproved_native_trait(&selected.self_type, trait_path, &[], &selected.path, call.span)
+        {
+            return Some(());
+        }
         let has_receiver = Self::rust_signature_has_receiver(&selected.signature);
         let mut parameters = self
             .type_info

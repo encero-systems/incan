@@ -15,6 +15,7 @@ from std.primitives.crumb import Budget
 from std.testing import fail
 from std.toml import TomlValue
 from pub::incan_platform.error_text import io_result, store_io_result, store_result
+from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure
 from pub::incan_platform.store.path import StoreIoError
 
@@ -88,7 +89,7 @@ pub def test_platform_converters_carry_exactly_the_failure_message() -> Result[N
     match missing.read_bytes():
         Ok(_) => fail("a missing file was read")
         Err(error) => assert refusal(io_result(missing.read_bytes())) == error.message()
-    damaged: Result[int, StoreError] = Err(failure("integrity", "segment", "digest differs"))
+    damaged: Result[int, StoreError] = Err(failure(StoreFailure.Integrity, "segment", "digest differs"))
     assert refusal(store_result(damaged)) == "store integrity error in segment: digest differs"
     placement = StoreIoError(path="segments/a.seg", detail="disk full", operation="store write")
     placed: Result[int, StoreIoError] = Err(placement)

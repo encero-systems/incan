@@ -1,7 +1,7 @@
 //! Project rustc definitions into the shared graph schema. Source coordinates never enter declaration identities.
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use incan_codegraph::{
     CodegraphDeclarationRecord, CodegraphFileRecord, CodegraphImportBinding, CodegraphImportRecord, CodegraphLanguage,
@@ -10,7 +10,23 @@ use incan_codegraph::{
 };
 use rustc_hir::{ItemKind, def::DefKind, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths, with_resolve_crate_name};
 use rustc_span::{FileName, Pos, Span};
+
+/// The item record's span-free identity, with the same spelling in local and external rustc sessions.
+pub(crate) fn definition_identity(tcx: TyCtxt<'_>, def: DefId) -> String {
+    let def = declaration(tcx, def);
+    with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
+        let logical = path(tcx, def);
+        match crate::rust_facts::native_item_kind(tcx, def) {
+            DefKind::Fn | DefKind::AssocFn => {
+                let signature = tcx.fn_sig(def).instantiate_identity().skip_normalization();
+                format!("{logical}|{signature}")
+            }
+            _ => logical,
+        }
+    })))
+}
 
 /// A logical definition path, replacing rustc's traversal-numbered impl segments with their semantic owner.
 pub fn path(tcx: TyCtxt<'_>, def: DefId) -> String {
@@ -52,9 +68,12 @@ pub fn path(tcx: TyCtxt<'_>, def: DefId) -> String {
 /// A span-free key; signatures separate impl blocks while methods retain their semantic self/trait owner.
 pub fn identity(tcx: TyCtxt<'_>, def: DefId) -> CodegraphStableDeclarationId {
     let def = declaration(tcx, def);
-    let logical = path(tcx, def);
+    let key = definition_identity(tcx, def);
+    let (logical, callable_signature) = key
+        .split_once('|')
+        .map_or((key.as_str(), None), |(logical, signature)| (logical, Some(signature)));
     let signature = match tcx.def_kind(def) {
-        DefKind::Fn | DefKind::AssocFn => Some(tcx.fn_sig(def).instantiate_identity().skip_normalization().to_string()),
+        DefKind::Fn | DefKind::AssocFn => callable_signature.map(str::to_owned),
         DefKind::Impl { .. } => Some(
             tcx.associated_item_def_ids(def)
                 .iter()
@@ -62,7 +81,7 @@ pub fn identity(tcx: TyCtxt<'_>, def: DefId) -> CodegraphStableDeclarationId {
                 .collect::<Vec<_>>()
                 .join(","),
         ),
-        _ => Some(logical.clone()),
+        _ => Some(logical.to_owned()),
     };
     CodegraphStableDeclarationId {
         namespace: "ordinary_lexical".to_owned(),
@@ -72,7 +91,7 @@ pub fn identity(tcx: TyCtxt<'_>, def: DefId) -> CodegraphStableDeclarationId {
         declaration_name: tcx
             .opt_item_name(def)
             .map(|name| name.to_string())
-            .unwrap_or_else(|| logical.clone()),
+            .unwrap_or_else(|| logical.to_owned()),
         declaration_kind: kind(tcx.def_kind(def)).to_owned(),
         location: CodegraphStableDeclarationLocation::ModuleLevel,
         signature,
@@ -158,7 +177,7 @@ pub fn module_id(tcx: TyCtxt<'_>, def: DefId) -> String {
 }
 
 /// Return whether this rustc definition has a declaration record in the source graph.
-fn represented_declaration(kind: DefKind) -> bool {
+pub(crate) fn represented_declaration(kind: DefKind) -> bool {
     matches!(
         kind,
         DefKind::Fn
@@ -190,8 +209,9 @@ pub fn owner_id(tcx: TyCtxt<'_>, mut def: DefId) -> String {
     id(tcx, def)
 }
 
-/// Export all local declarations, including private and associated items; macro definitions are outside this slice.
-pub fn declarations(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
+/// Project the extracted item records with source anchors from the same checked session.
+/// Module and member anchors outside the library declaration vocabulary retain their graph locations.
+pub fn declarations(tcx: TyCtxt<'_>, mut items: HashMap<DefId, String>, records: &mut Vec<CodegraphRecord>) {
     let mut files = BTreeSet::new();
     for local in tcx.iter_local_def_id() {
         let def = local.to_def_id();
@@ -248,7 +268,7 @@ pub fn declarations(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
             signature: stable.signature.clone(),
             canonical_identity: None,
             stable_identity: Some(stable),
-            semantic_digest: None,
+            semantic_digest: items.remove(&def),
             doc_digest: None,
             span: source,
             provenance: CodegraphProvenance::Checked,

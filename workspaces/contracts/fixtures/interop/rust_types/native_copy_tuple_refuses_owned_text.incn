@@ -1,0 +1,10 @@
+# behavior: A Rust Copy bound on a tuple requires each element to be Copy (#4177)
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::marker import Copy as RustCopy
+
+def needs_copy[T with RustCopy](value: T) -> int:
+    return 17
+
+def main() -> None:
+    println(needs_copy(("owned", 1)))

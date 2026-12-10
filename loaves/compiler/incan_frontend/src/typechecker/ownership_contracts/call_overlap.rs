@@ -261,10 +261,14 @@ impl TypeChecker {
             selected_inputs.sort_by_key(|(_, slot)| *slot);
         }
         let mut refusals = Vec::new();
+        let mut snapshots = Vec::new();
         for (value, slot) in selected_inputs {
             let Some(slot) = slot else { continue };
-            if let Some(refusal) = self.refused_input_snapshot(call, slot, value, &places) {
-                refusals.push(refusal);
+            for snapshot in self.checked_input_snapshots(call, slot, value, &places) {
+                match snapshot {
+                    Ok(snapshot) => snapshots.push(snapshot),
+                    Err(refusal) => refusals.push(refusal),
+                }
             }
             if let Some(place) = direct_place(&self.type_info, value) {
                 places.push(InputPlace {
@@ -275,44 +279,60 @@ impl TypeChecker {
                 });
             }
         }
-        let pairs = self.overlap_pairs(call, &places, false);
+        snapshots.extend(self.overlap_pairs(call, &places, false));
         self.errors.extend(refusals);
-        self.retain_overlap_pairs(expr.span, pairs);
+        self.retain_overlap_pairs(expr.span, snapshots);
     }
 
-    /// Check only projections read before the transfer along this argument list. A native value that the selected
-    /// Rust evidence cannot copy or clone cannot supply the independent value needed at invocation.
-    fn refused_input_snapshot(
+    /// Retain the checked earlier projection and the exact later transfer. A transfer inside a carrier
+    /// consumes the owner during argument evaluation, so its independent snapshot must exist before then.
+    fn checked_input_snapshots(
         &self,
         call: &InputCall,
         slot: usize,
         value: &Spanned<Expr>,
         earlier: &[InputPlace],
-    ) -> Option<CompileError> {
+    ) -> Vec<Result<CallInputOverlap, CompileError>> {
         if !earlier.iter().any(|input| !input.place.projection.is_empty()) {
-            return None;
+            return Vec::new();
         }
-        let transferred = self.transferred_input_source(call, slot, value)?;
-        let owner = direct_place(&self.type_info, transferred)?;
-        earlier.iter().find_map(|input| {
-            if input.place.projection.is_empty() || !input.place.overlaps(&owner) {
-                return None;
-            }
-            let ty = self.type_info.expr_type(input.span)?;
-            if self.rust_identity_for_type(ty).is_none() || self.argument_has_checked_copy(ty) {
-                return None;
-            }
-            let ty = self.diagnostic_type(ty);
-            Some(
-                CompileError::type_error(
+        let Some(transferred) = self.transferred_input_source(call, slot, value) else {
+            return Vec::new();
+        };
+        let Some(owner) = direct_place(&self.type_info, transferred) else {
+            return Vec::new();
+        };
+        earlier
+            .iter()
+            .filter_map(|input| {
+                if input.place.projection.is_empty() || !input.place.overlaps(&owner) {
+                    return None;
+                }
+                let ty = self.type_info.expr_type(input.span)?;
+                self.rust_identity_for_type(ty)?;
+                if self.argument_has_checked_copy(ty) {
+                    return (transferred.span != value.span
+                        && self.prospective_call_access(call, input) == Some(IncanInputAccess::Inferred))
+                    .then_some(Ok(CallInputOverlap {
+                        projected_slot: input.slot,
+                        owner_slot: slot + usize::from(call.receiver.is_some()),
+                        projected_span: input.span,
+                        owner_span: transferred.span,
+                        repair: OverlapRepair::Copy,
+                    }));
+                }
+                let ty = self.diagnostic_type(ty);
+                Some(Err(CompileError::type_error(
                     format!("Earlier argument needs an independent '{ty}' before its owner transfers"),
                     input.span,
                 )
                 .with_stable_code("INCAN-T0126")
                 .with_related_span(transferred.span, "this input gives away the owner")
-                .with_hint("The selected Rust type has no retained Copy or Clone implementation"),
-            )
-        })
+                .with_hint(
+                    "The selected Rust type has no retained Copy or Clone implementation",
+                )))
+            })
+            .collect()
     }
 
     /// Locate an exact transfer performed while evaluating an argument. Builtin carriers store their payload even

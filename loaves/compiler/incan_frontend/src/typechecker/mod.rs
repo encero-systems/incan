@@ -82,6 +82,7 @@ mod native_call_state;
 mod native_newtype_facts;
 mod native_storage;
 mod native_thread_safety;
+mod native_trait_evidence;
 pub(crate) use native_storage::native_frozen_constructor;
 mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;

@@ -53,7 +53,8 @@ from pub::incan_platform.store import (
     put,
     verify_segments,
 )
-from pub::incan_platform.store.files import StoreError
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import failure
 from pub::incan_platform.store.repair import quarantine_record
 from pub::incan_platform.path_components import names_no_entry
 from store_path_conversion import (
@@ -183,10 +184,10 @@ def executable_payload_for(
 def find_pinned_executable(
     store: Path, identity: str, name: str, digest: str, demand: ExecutablePayloadDemand,
 ) -> Result[Option[Fact], str]:
-    """An unknown digest is a miss; an absent selected unit and damaged required bytes are errors."""
+    """Treat an absent unit or unknown digest as a miss, while refusing damaged selected records and payloads."""
     variants = read_unit(store, identity)?
     if len(variants) == 0:
-        return Err("selected native unit record is missing")
+        return Ok(None)
     if len(variants) == 1:
         fact = variants[0].fact
         for file in fact.files:
@@ -224,11 +225,11 @@ def checked_rows(identity: str, value: bytes) -> Result[list[UnitVariant], str]:
     """Bind each decoded fact to its requested unit key."""
     key = record_key(identity)
     variants = decode_unit_variants(value).map_err(
-        (detail) => StoreError(kind="integrity", object=key, detail=detail).message(),
+        (detail) => failure(StoreFailure.Integrity, key, detail).message(),
     )?
     for variant in variants:
         if variant.fact.identity != identity:
-            return Err(StoreError(kind="integrity", object=key, detail="unit names another identity").message())
+            return Err(failure(StoreFailure.Integrity, key, "unit names another identity").message())
     return Ok(variants)
 
 
@@ -246,7 +247,7 @@ def checked_fact(
                 continue
         if not payload_current(store, file):
             path = payload_path(store, file.digest)
-            return Err(StoreError(kind="integrity", object=path.0, detail="unit payload is damaged").message())
+            return Err(failure(StoreFailure.Integrity, path.0, "unit payload is damaged").message())
     return Ok(fact)
 
 def launch_predecessor(fact: Borrowed[Fact], name: str) -> Option[str]:
@@ -498,7 +499,7 @@ def rows_before_seal(current: Snapshot, identity: str, repairing: bool) -> Resul
     """Recover existing alternatives; only an explicitly quarantined repair may replace unreadable facts."""
     match get(current, record_key(identity)):
         Err(error) =>
-            if repairing and error.kind == "integrity":
+            if repairing and error.kind == StoreFailure.Integrity:
                 return Ok([])
             return Err(store_failure(error))
         Ok(found) =>
@@ -585,7 +586,7 @@ pub def lookup(store: Path, name: str) -> Result[Option[str], str]:
         None => return Ok(None)
         Some(value) =>
             identity = read_binding(key, value).map_err(
-                (detail) => StoreError(kind="integrity", object=key, detail=detail).message(),
+                (detail) => failure(StoreFailure.Integrity, key, detail).message(),
             )?
             return Ok(Some(identity))
 
@@ -665,13 +666,19 @@ pub def library_directory(store: Path, directory: Path) -> Result[Path, str]:
     Bind the directory of a library a producer has already selected. Direct and installed outputs keep their paths.
     A marked producer output must still be backed by the selected store when handed to a native consumer.
     """
+    match selected_library_directory(store, directory)?:
+        Some(found) => return Ok(found)
+        None => return Err(f"{directory.0}: selected library publication disappeared")
+
+
+pub def selected_library_directory(store: Path, directory: Path) -> Result[Option[Path], str]:
+    """Bind the marked library, returning a miss to the source producer when its unit is gone."""
     marker = match selected_view(directory)?:
         Some(existing) => existing
-        None => return Ok(directory)
-    fact = match library_fact(store, marker)?:
-        Some(found) => found
-        None => return Err(f"{directory.0}: selected library publication disappeared: {marker.identity}")
-    return bind_selected_library(store, marker, fact)
+        None => return Ok(Some(directory))
+    match library_fact(store, marker)?:
+        Some(fact) => return Ok(Some(bind_selected_library(store, marker, fact)?))
+        None => return Ok(None)
 
 
 pub def selected_view(directory: Path) -> Result[Option[ViewSelection], str]:
@@ -835,17 +842,17 @@ def verify_record(store: Path, key: str, value: bytes) -> list[str]:
     """Audit a record's schema, exact identity and every payload; report all damage without mutations."""
     mut damaged: list[str] = []
     variants = match decode_unit_variants(value):
-        Err(detail) => return [StoreError(kind="integrity", object=key, detail=detail).message()]
+        Err(detail) => return [failure(StoreFailure.Integrity, key, detail).message()]
         Ok(found) => found
 
     mut checked: set[str] = set()
     for variant in variants:
         if record_key(variant.fact.identity) != key:
-            return [StoreError(kind="integrity", object=key, detail="unit names another identity").message()]
+            return [failure(StoreFailure.Integrity, key, "unit names another identity").message()]
         for file in variant.fact.files:
             if file.digest not in checked and not payload_intact(store, file.digest):
                 path = payload_path(store, file.digest)
-                damaged.append(StoreError(kind="integrity", object=path.0, detail="unit payload is damaged").message())
+                damaged.append(failure(StoreFailure.Integrity, path.0, "unit payload is damaged").message())
             checked.add(file.digest)
     return damaged
 
@@ -928,10 +935,10 @@ pub def repair_derived(
     view = snapshot(store).map_err(store_failure)?
     if not preserve_unit_damage(store, identity, view)?:
         return Err(
-            StoreError(
-                kind="conflict",
-                object=record_key(identity),
-                detail="unit is intact or absent; repair is not applicable",
+            failure(
+                StoreFailure.Conflict,
+                record_key(identity),
+                "unit is intact or absent; repair is not applicable",
             ).message(),
         )
     # 2. The owner supplied complete replacement bytes, independently of damaged storage.
@@ -960,7 +967,7 @@ def preserve_unit_damage(store: Path, identity: str, view: Snapshot) -> Result[b
     key = record_key(identity)
     match store_lookup(view, key):
         Err(error) =>
-            if error.kind != "integrity":
+            if error.kind != StoreFailure.Integrity:
                 return Err(error.message())
             quarantine_record(view, key).map_err(store_failure)?
             return Ok(true)

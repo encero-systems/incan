@@ -17,7 +17,7 @@ from lowering_record_fixtures import command_proof, proof_count, stop_example_en
 from engine_client import service_generation, service_identity
 from pub::incan_platform.file_limits import open_file_limits
 from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id
-from engine_endpoint import HANDSHAKE_SECONDS, ServiceEndpoint, endpoint, handshake, owner_uid, connect_with
+from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with
 from engine_service import greet
 from engine_channel import Channel, SendOutcome, is_control
 from engine_messages import BindingOutcome, CompletionStatus, Drain, Hello, Message, Stop, Submit
@@ -812,7 +812,8 @@ pub def test_a_caller_redials_when_a_locked_engines_socket_refuses_dials() -> Re
     io_result(caller_trace.mkdir(true, true))?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     source = client_project(scratch.path().joinpath("redial"))?
-    run_client_project(binary, source, store, None)?
+    # The trace destination is part of the engine's launch identity. Warm the same engine the callers will dial.
+    run_client_project(binary, source, store, Some(caller_trace))?
 
     # 2. Keep the same engine alive across the refused dials.
     served = exercise_refused_dials(binary, source, store, caller_trace)
@@ -827,21 +828,31 @@ pub def test_a_caller_redials_when_a_locked_engines_socket_refuses_dials() -> Re
 def exercise_refused_dials(binary: str, source: Path, store: Path, caller_trace: Path) -> Result[None, str]:
     """Temporarily put a socket without a listener at the live engine's address."""
     io_result(source.write_text(EDITED_ENTRY, "utf-8", "strict", None))?
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    selected = endpoint(store, identity).map_err(detail)?
-    if io_result(Path(selected.lock).try_lock_exclusive())? is not None:
+    socket, lifetime = redial_endpoint(store)?
+    if io_result(lifetime.try_lock_exclusive())? is not None:
         return Err("the engine did not hold its lifetime lock")
-    socket = Path(selected.socket)
-    parked = Path(f"{selected.socket}.live")
+    parked = Path(f"{socket.0}.live")
     _ = io_result(socket.rename(parked))?
     mut callers: list[Child] = []
-    waiting = start_refused_callers(callers, binary, source, store, caller_trace, selected)
+    waiting = start_refused_callers(callers, binary, source, store, caller_trace, socket)
     restored = io_result(parked.replace(socket))
     reaped = reap_redial_callers(callers, restored.is_err() or waiting.is_err())
     restored?
     waiting?
     return reaped
+
+
+def redial_endpoint(store: Path) -> Result[tuple[Path, Path], str]:
+    """Resolve the one engine record written by the CLI in this private store."""
+    directory = store.joinpath("engine")
+    records = io_result(directory.glob("endpoint-*"))?
+    if len(records) != 1:
+        return Err(f"the CLI wrote {len(records)} engine endpoint records, expected one")
+    record = records[0]
+    short = record.name()[len("endpoint-"):]
+    match recorded_socket(record.0):
+        Some(socket) => return Ok((Path(socket), directory.joinpath(f"service-{short}.lock")))
+        None => return Err("the CLI endpoint record names no socket")
 
 
 def leave_stale_socket(path: str) -> Result[None, str]:
@@ -875,11 +886,11 @@ def start_refused_callers(
     source: Path,
     store: Path,
     trace: Path,
-    selected: ServiceEndpoint,
+    socket: Path,
 ) -> Result[None, str]:
-    """Verify the kernel refusal, then wait for a caller to enter the connection path."""
-    leave_stale_socket(selected.socket)?
-    match dial_socket(selected.socket):
+    """Verify the kernel refusal, then wait for a caller to observe it before restoring the listener."""
+    leave_stale_socket(socket.0)?
+    match dial_socket(socket.0):
         Ok(_) => return Err("the socket accepted a dial with no listener")
         Err(error) =>
             if error.kind() != ErrorKind.ConnectionRefused:
@@ -887,14 +898,9 @@ def start_refused_callers(
             println("engine socket refused a dial with no listener")
     for _caller in range(12):
         callers.append(start_redial_caller(binary, source, store, trace)?)
-    # A caller holds the startup lock through its dial and handshake.
-    started = Instant.now()
-    while started.elapsed() < Duration.from_secs(HANDSHAKE_SECONDS):
-        if io_result(Path(selected.startup_lock).try_lock_exclusive())? is None:
-            sleep(Duration.from_millis(100))
-            return Ok(None)
-        sleep(Duration.from_millis(10))
-    return Err("no caller entered the engine connection path")
+    if len(traced_within(trace, "engine dial pending", 1, 15000)?) == 0:
+        return Err("no caller reached the refused engine dial")
+    return Ok(None)
 
 
 def start_redial_caller(binary: str, source: Path, store: Path, trace: Path) -> Result[Child, str]:

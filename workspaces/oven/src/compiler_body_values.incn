@@ -10,6 +10,7 @@ from pub::internal_models.namespace_references import (
     NamespaceReference,
     encode_namespace_references,
     namespace_header_reference_filename,
+    namespace_interface_reference_filename,
     namespace_layout_candidate_filename,
     namespace_layout_reference_filename,
     namespace_reference_filename,
@@ -20,6 +21,7 @@ from pub::internal_models.namespace_order import NamespaceOrder, decode_namespac
 from compiler_body_keys import EXECUTABLE_BODY_PROFILE, IDENTITY_PROFILE, NAMESPACE_IDENTITY_PROFILE
 from compiler_namespace_layouts import select_layout_references
 from compiler_owner_records import read_body_frame
+from compiler_plan_reads import PlanReads
 from compiler_graph_records import (
     EditCutoff,
     InputReaders,
@@ -108,9 +110,10 @@ pub def select_namespace_inventory_except(
     mut modules: Dict[str, str] = {}
     mut references: list[NamespaceReference] = []
     mut selection = NamespaceRecordSelection()
+    frames = PlanReads(shared_graph_inputs=true)
     if use_references:
         receipts.select_view(selected)
-        selection = reusable_namespace_records(selected, profile, slots, cutoff, receipts)?
+        selection = reusable_namespace_records(selected, profile, slots, cutoff, receipts, frames)?
     else:
         legacy = reusable_family_records(selected, "namespace", profile, Some(slots), false, cutoff)?
         selection.frames = [
@@ -148,22 +151,18 @@ pub def select_namespace_inventory_except(
         modules[module] = certificate
     if len(references) > 0:
         inventory.pages.append(SelectedBodyPage(key=namespace_reference_filename(), value=encode_namespace_references(references)?))
-    # Each offered frame's header travels on a page of its own: the compiler admits an unchanged namespace by it.
+    # Stage companion references for the same selected namespaces.
     offered = set([reference.key.identity for reference in references])
-    mut headers: list[NamespaceReference] = []
-    for record in selection.headers:
-        match record.location:
-            Some(location) =>
-                if record.key.identity in offered:
-                    headers.append(NamespaceReference(
-                        key=record.key, segment=location.segment, offset=location.offset, length=location.length,
-                        frame_digest=location.digest, value_digest=record.value_digest,
-                    ))
-            None => pass
+    headers = namespace_companion_references(selection.headers, offered)
     if len(headers) > 0:
         inventory.pages.append(SelectedBodyPage(key=namespace_header_reference_filename(), value=encode_namespace_references(headers)?))
+    interfaces = namespace_companion_references(selection.interfaces, offered)
+    if len(interfaces) > 0:
+        inventory.pages.append(SelectedBodyPage(
+            key=namespace_interface_reference_filename(), value=encode_namespace_references(interfaces)?,
+        ))
     if use_references and use_layouts:
-        layouts, previous = select_layout_references(selected, profile, origin, references, invalid, receipts)?
+        layouts, previous = select_layout_references(selected, profile, origin, references, invalid, receipts, frames)?
         inventory.pages.append(SelectedBodyPage(key=namespace_layout_reference_filename(), value=encode_namespace_references(layouts)?))
         if len(previous) > 0:
             inventory.pages.append(SelectedBodyPage(key=namespace_layout_candidate_filename(), value=encode_namespace_references(previous)?))
@@ -176,6 +175,23 @@ pub def select_namespace_inventory_except(
         if complete:
             inventory.complete.add(module)
     return Ok(inventory)
+
+
+def namespace_companion_references(
+    records: Borrowed[list[NamespaceRecord]], offered: Borrowed[set[str]],
+) -> list[NamespaceReference]:
+    """Keep the exact store addresses of these companions for the namespaces the request offers."""
+    mut references: list[NamespaceReference] = []
+    for record in records:
+        match record.location:
+            Some(location) =>
+                if record.key.identity in offered:
+                    references.append(NamespaceReference(
+                        key=record.key, segment=location.segment, offset=location.offset, length=location.length,
+                        frame_digest=location.digest, value_digest=record.value_digest,
+                    ))
+            None => pass
+    return references
 
 
 pub model CoveredBodyOwners:
