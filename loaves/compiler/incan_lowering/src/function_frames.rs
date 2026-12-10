@@ -223,7 +223,14 @@ impl<'a> FrameSelection<'a> {
         if !self.body.nominal_instantiation.is_empty() || self.body.trait_default_instantiation.is_some() {
             return Ok(());
         }
-        let Some(recorded) = self.program.recorded.namespace_frame(self.body)? else {
+        let recorded = if self.role == DecoratorFrame::Normal {
+            self.program.recorded.namespace_frame(self.body)?
+        } else {
+            self.program
+                .recorded
+                .namespace_role(self.body, self.role.checked_role())?
+        };
+        let Some(recorded) = recorded else {
             return Ok(());
         };
         let storage = &recorded.facts.demands.storage;

@@ -111,6 +111,7 @@ enum OrdinaryRecipe {
 enum FrameAddress {
     Callable(usize),
     StaticInitializer(usize),
+    ModuleOriginal(usize),
 }
 
 impl FrameAddress {
@@ -118,6 +119,10 @@ impl FrameAddress {
     fn body(self, context: &BodyIrModule) -> Result<&Body, String> {
         match self {
             Self::Callable(position) => context.bodies.get(position),
+            Self::ModuleOriginal(position) => context
+                .decorated_bindings
+                .get(position)
+                .map(|binding| &binding.original_body),
             Self::StaticInitializer(slot) => {
                 context
                     .static_declarations
@@ -136,6 +141,7 @@ impl FrameAddress {
         match self {
             Self::Callable(_) => CheckedBodyRole::Callable,
             Self::StaticInitializer(_) => CheckedBodyRole::StaticInitializer,
+            Self::ModuleOriginal(_) => CheckedBodyRole::OriginalCallable,
         }
     }
 }
@@ -419,6 +425,16 @@ impl PreparedOrdinaryFrames {
                 &owner,
                 "unsupported Body IR computed static without source provenance",
             )?;
+            if let Some((position, _)) = self
+                .context
+                .decorated_bindings
+                .iter()
+                .enumerate()
+                .find(|(_, binding)| binding.original_body.canonical.as_ref() == Some(&storage.canonical))
+            {
+                self.declare_module_original(position, source, &sources[source], externals)?
+                    .admit(names, pending)?;
+            }
             let address = FrameAddress::StaticInitializer(slot);
             let selected = self.frame(address, source)?;
             let declaration = crate::function_frames::prepare_frame_declaration(
@@ -468,6 +484,32 @@ impl PreparedOrdinaryFrames {
         Ok(cells)
     }
 
+    /// Declare the original of a module-owned decoration under its independent executable role.
+    fn declare_module_original(
+        &self,
+        position: usize,
+        source: usize,
+        text: &str,
+        externals: &mut Vec<ExternalFunction>,
+    ) -> Result<PendingFrame, String> {
+        let address = FrameAddress::ModuleOriginal(position);
+        let selected = self.frame(address, source)?;
+        let mut declaration = selected.declare(text, &self.intrinsics);
+        let base = match &mut declaration {
+            Ok(frame) => {
+                selected.declare_locals(&self.intrinsics, frame)?;
+                merge_externals(externals, frame.prologue_externals(&self.context, selected.file))?;
+                frame.native_owner().to_owned()
+            }
+            Err(_) => evaluator_name(&self.context, selected.body),
+        };
+        Ok(PendingFrame {
+            name: Arc::from(format!("{base}__incan_original")),
+            source,
+            declaration: Some(OrdinaryRecipe::Checked(address, declaration)),
+        })
+    }
+
     /// Lend the native owner names in the same canonical order used for declaration and body positions.
     pub fn owners(&self) -> impl ExactSizeIterator<Item = &str> {
         self.pending.iter().map(|frame| frame.name.as_ref())
@@ -482,7 +524,11 @@ impl PreparedOrdinaryFrames {
             unions: &self.unions,
             file: &self.files[source],
             type_arguments: &[],
-            role: DecoratorFrame::Normal,
+            role: if matches!(body, FrameAddress::ModuleOriginal(_)) {
+                DecoratorFrame::ModuleOriginal
+            } else {
+                DecoratorFrame::Normal
+            },
         })
     }
 
@@ -601,13 +647,14 @@ impl PreparedOrdinaryFrames {
         let file = frame.file;
         let mut product = frame
             .with_declaration(&self.intrinsics, declaration)
-            .open(match body {
-                FrameAddress::Callable(_) => demand,
-                FrameAddress::StaticInitializer(_) => NamespaceBodyDemand::StaticInitializer,
+            .open(if matches!(body, FrameAddress::StaticInitializer(_)) {
+                NamespaceBodyDemand::StaticInitializer
+            } else {
+                demand
             })?
             .lower()
             .map_err(|refusal| refusal.in_frame(authored, file))?;
-        if matches!(body, FrameAddress::StaticInitializer(_)) {
+        if !matches!(body, FrameAddress::Callable(_)) {
             product.0.name.clear();
             product.0.name.push_str(&name);
         }

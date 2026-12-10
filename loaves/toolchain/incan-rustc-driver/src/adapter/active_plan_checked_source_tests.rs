@@ -57,7 +57,7 @@ type CheckedScope = Weak<BTreeMap<String, CanonicalSymbolId>>;
 #[derive(Debug)]
 struct ObservedSpool {
     source: Arc<SpooledExecutables<File>>,
-    scopes: Mutex<BTreeMap<CompilerNodeId, CheckedScope>>,
+    scopes: Mutex<BTreeMap<(CheckedBodyRole, CompilerNodeId), CheckedScope>>,
 }
 
 impl NamespaceExecutableSource for ObservedSpool {
@@ -78,11 +78,10 @@ impl NamespaceExecutableSource for ObservedSpool {
     /// Register the actual checked scope of the demanded frame while its executable is still owned.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let body = self.source.demand(frame, demand)?;
-        let observed = self
-            .scopes
-            .lock()
-            .map_err(|why| why.to_string())?
-            .insert(body.direct_call_id.clone(), Arc::downgrade(&body.named_type_identities));
+        let observed = self.scopes.lock().map_err(|why| why.to_string())?.insert(
+            (demand.role(), body.direct_call_id.clone()),
+            Arc::downgrade(&body.named_type_identities),
+        );
         if observed.is_some() {
             return Err("fixture opened a checked owner twice".into());
         }
@@ -866,6 +865,56 @@ fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), B
         spool.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
         *expected_initializer
     );
+    Ok(())
+}
+
+/// Demand a decorated overload's initializer and original without opening either visible wrapper.
+#[test]
+fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "def pass_int(func: (int) -> int) -> (int) -> int:\n    return func\n\n",
+        "def pass_bool(func: (bool) -> bool) -> (bool) -> bool:\n    return func\n\n",
+        "@pass_int\ndef echo(value: int) -> int:\n    return value\n\n",
+        "@pass_bool\ndef echo(value: bool) -> bool:\n    return value\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan(directory, source, "library", &[])?;
+    assert_eq!(tables.statics, eager.statics);
+    let selected = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, header)| {
+            header.name.ends_with("__incan_original") || header.name.starts_with("__incan_static_init_")
+        })
+        .map(|(position, _)| position)
+        .rev()
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 4);
+    for (count, position) in selected.into_iter().enumerate() {
+        assert!(checked.checked_input(position)?.is_some());
+        let header = &headers[position];
+        let mut pending = checked.pending.lock().map_err(|why| why.to_string())?;
+        let (mut function, _, _, _) = pending.lower(
+            position,
+            NamespaceBodyDemand::OrdinaryFrame {
+                page_miss: "checked fixture",
+            },
+        )?;
+        fold_native_frame(&mut function, checked.source_enums)?;
+        assert!(header.matches(&function));
+        let eager = eager
+            .functions
+            .iter()
+            .find(|frame| frame.name == header.name)
+            .ok_or("missing eager decorator frame")?;
+        assert_eq!(postcard::to_allocvec(&function)?, postcard::to_allocvec(&**eager)?);
+        let scopes = checked.spool.scopes.lock().map_err(|why| why.to_string())?;
+        assert_eq!(scopes.len(), count + 1);
+        assert!(scopes.values().all(|scope| scope.upgrade().is_none()));
+    }
     Ok(())
 }
 

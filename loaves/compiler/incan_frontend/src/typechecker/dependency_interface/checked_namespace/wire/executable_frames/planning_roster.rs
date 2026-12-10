@@ -105,7 +105,7 @@ pub(super) fn computed_static_bodies(module: &mut BodyIrModule) -> impl Iterator
 }
 
 /// Lend each original and optional initializer in the same order as the executable namespace.
-fn decorated_bodies(module: &mut BodyIrModule) -> impl Iterator<Item = &mut Body> {
+pub(super) fn decorated_bodies(module: &mut BodyIrModule) -> impl Iterator<Item = &mut Body> {
     module
         .decorated_bindings
         .iter_mut()
