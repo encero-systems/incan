@@ -5,14 +5,16 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     Callee, EnumDeclaration, ExternalFunction, GenericLoan, ModelDeclaration, NativeAttribute, Parameter, PlanType,
-    SourceSpan, fold_function_slots,
+    SourceSpan, StaticCell, fold_function_slots, fold_native_type,
 };
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
 use super::{PreparedLowering, prepared_lowering};
 use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
+use crate::computed_statics::{ModuleInitializer, module_initialization_externals, module_static_key, static_owner};
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::DecoratorFrame;
 use crate::entry_frames::{AsyncRunner, IntegerEntry};
@@ -24,6 +26,7 @@ use crate::namespace_executable::NamespaceBodyDemand;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::program_entries::{async_entry_name, async_export_name, no_emitted_frames, ordinary_body};
+use crate::static_storage::{declare_computed_cell, static_source_position};
 use crate::{LoweringError, SourceInputs};
 
 /// A checked frame's declaration inputs, lent without granting executable reads.
@@ -62,6 +65,8 @@ pub struct OrdinaryDeclarationTables {
     pub enums: Vec<EnumDeclaration>,
     /// Externals selected by the initial declaration producers.
     pub externals: Vec<ExternalFunction>,
+    /// Storage cells whose initializer signatures and placement are already selected.
+    pub statics: Vec<StaticCell>,
     /// Number of source enums, the placement base for callable declarations and their bodies.
     pub source_enums: i64,
 }
@@ -81,7 +86,7 @@ pub struct PreparedOrdinaryFrames {
 /// One ordinary declaration in its source scope, still waiting for its executable reader.
 struct PendingFrame {
     name: Arc<str>,
-    body: usize,
+    body: FrameAddress,
     source: usize,
     declaration: Option<OrdinaryRecipe>,
 }
@@ -91,8 +96,43 @@ enum OrdinaryRecipe {
     Checked(Result<FrameDeclaration, FrameRefusal>),
     BoxedFuture(BoxedFutureDeclaration),
     AsyncRunner(AsyncRunner),
+    ModuleInitializer(ModuleInitializer),
     IntegerEntry(IntegerEntry),
     GeneratorConstructor(Result<GeneratorConstructor, String>),
+}
+
+/// Address one checked frame in the unit's authored or computed-storage roster.
+#[derive(Clone, Copy)]
+enum FrameAddress {
+    Callable(usize),
+    StaticInitializer(usize),
+}
+
+impl FrameAddress {
+    /// Lend the declared frame through its owning checked list.
+    fn body(self, context: &BodyIrModule) -> Result<&Body, String> {
+        match self {
+            Self::Callable(position) => context.bodies.get(position),
+            Self::StaticInitializer(slot) => {
+                context
+                    .static_declarations
+                    .get(slot)
+                    .and_then(|cell| match &cell.initial {
+                        StaticInitializer::Computed(body) => Some(body.as_ref()),
+                        _ => None,
+                    })
+            }
+        }
+        .ok_or_else(|| "missing checked frame declaration".into())
+    }
+
+    /// Select the archive role that owns the executable behind this address.
+    fn role(self) -> CheckedBodyRole {
+        match self {
+            Self::Callable(_) => CheckedBodyRole::Callable,
+            Self::StaticInitializer(_) => CheckedBodyRole::StaticInitializer,
+        }
+    }
 }
 
 impl OrdinaryRecipe {
@@ -103,6 +143,9 @@ impl OrdinaryRecipe {
                 semantic_digest(&("incan.checked-future-constructor/1", export, overflow_checks))
             }
             Self::AsyncRunner(entry) => semantic_digest(&("incan.checked-async-entry/1", entry, overflow_checks)),
+            Self::ModuleInitializer(entry) => {
+                semantic_digest(&("incan.checked-module-initializer/1", entry, overflow_checks))
+            }
             Self::IntegerEntry(entry) => semantic_digest(&("incan.checked-integer-entry/1", entry, overflow_checks)),
             Self::GeneratorConstructor(constructor) => semantic_digest(&(
                 "incan.checked-generator-constructor/1",
@@ -167,7 +210,10 @@ impl PreparedOrdinaryFrames {
             checked_witnesses: inputs.scalar_bodies.into_iter().collect(),
             pending: Vec::new(),
         };
-        prepared.declare(&owners, entry, kind, &inputs.tests, &mut inventories.externals)?;
+        let mut statics = prepared.declare(&owners, entry, kind, &inputs.tests, &mut inventories.externals)?;
+        for cell in &mut statics {
+            cell.ty = fold_native_type(&cell.ty, source_enums)?;
+        }
         fold_function_slots(
             &mut [],
             &mut inventories.models,
@@ -179,6 +225,7 @@ impl PreparedOrdinaryFrames {
             models: inventories.models,
             enums: inventories.enums,
             externals: inventories.externals,
+            statics,
             source_enums,
         };
         Ok((prepared, declarations))
@@ -192,7 +239,7 @@ impl PreparedOrdinaryFrames {
         kind: &str,
         tests: &[String],
         externals: &mut Vec<ExternalFunction>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<StaticCell>, String> {
         let emitted = no_emitted_frames();
         let mut pending = Vec::new();
         let mut names = BTreeSet::new();
@@ -201,8 +248,9 @@ impl PreparedOrdinaryFrames {
             let Some(bodies) = positions.get(owner) else {
                 continue;
             };
-            for &body in bodies {
-                let selected = self.frame(body, source);
+            for &position in bodies {
+                let body = FrameAddress::Callable(position);
+                let selected = self.frame(body, source)?;
                 if !ordinary_body(&self.context, selected.body, &emitted, kind) {
                     continue;
                 }
@@ -306,8 +354,80 @@ impl PreparedOrdinaryFrames {
                 }
             }
         }
+        let statics = self.declare_computed_statics(owners, externals, &mut names, &mut pending)?;
         self.pending = pending;
-        Ok(())
+        Ok(statics)
+    }
+
+    /// Declare computed cells and module runners without opening an initializer or its preceding ordinary frame.
+    fn declare_computed_statics(
+        &self,
+        owners: &[String],
+        externals: &mut Vec<ExternalFunction>,
+        names: &mut BTreeSet<Arc<str>>,
+        pending: &mut Vec<PendingFrame>,
+    ) -> Result<Vec<StaticCell>, String> {
+        let mut keys = BTreeSet::new();
+        let mut cells = Vec::new();
+        for (slot, storage) in self.context.static_declarations.iter().enumerate() {
+            let StaticInitializer::Computed(_) = &storage.initial else {
+                continue;
+            };
+            let owner = static_owner(storage);
+            let source = static_source_position(
+                owners,
+                &owner,
+                "unsupported Body IR computed static without source provenance",
+            )?;
+            let address = FrameAddress::StaticInitializer(slot);
+            let selected = self.frame(address, source)?;
+            let declaration = crate::function_frames::prepare_frame_declaration(
+                selected.module,
+                selected.program,
+                selected.body,
+                selected.unions,
+                selected.source,
+                selected.file,
+                &self.intrinsics,
+                &[],
+                DecoratorFrame::Normal,
+                false,
+            )
+            .map_err(String::from)?;
+            let key = module_static_key(&self.program.statics, &owner);
+            let cell = declare_computed_cell(
+                &self.context,
+                &self.program,
+                &self.unions,
+                &self.intrinsics,
+                slot,
+                key,
+                declaration.span(),
+            )?;
+            if declaration.ordinary_signature()?.return_type != &cell.ty {
+                return Err("invalid Body IR computed static initializer carrier".into());
+            }
+            if keys.insert(key) {
+                let initializer = ModuleInitializer::checked(&self.program.statics, key, &cell.span);
+                merge_externals(externals, module_initialization_externals(&cell.span))?;
+                PendingFrame {
+                    name: Arc::from(initializer.signature().name),
+                    body: address,
+                    source,
+                    declaration: Some(OrdinaryRecipe::ModuleInitializer(initializer)),
+                }
+                .admit(names, pending)?;
+            }
+            PendingFrame {
+                name: Arc::from(cell.initializer.as_str()),
+                body: address,
+                source,
+                declaration: Some(OrdinaryRecipe::Checked(Ok(declaration))),
+            }
+            .admit(names, pending)?;
+            cells.push(cell);
+        }
+        Ok(cells)
     }
 
     /// Lend the native owner names in the same canonical order used for declaration and body positions.
@@ -316,28 +436,32 @@ impl PreparedOrdinaryFrames {
     }
 
     /// Borrow the declaration and placement tables of exactly this frame, before reading its executable.
-    fn frame(&self, body: usize, source: usize) -> FrameSelection<'_> {
-        FrameSelection {
+    fn frame(&self, body: FrameAddress, source: usize) -> Result<FrameSelection<'_>, String> {
+        Ok(FrameSelection {
             module: &self.context,
             program: &self.program,
-            body: &self.context.bodies[body],
+            body: body.body(&self.context)?,
             unions: &self.unions,
             source: &self.sources[source],
             file: &self.files[source],
             type_arguments: &[],
             role: DecoratorFrame::Normal,
-        }
+        })
     }
 
     /// Lend a selected ABI before opening its body or consuming the declaration.
     pub fn signature(&self, position: usize) -> Result<OrdinaryFrameSignature<'_>, LoweringError> {
         let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
-        let body = &self.context.bodies[frame.body];
+        let body = frame.body.body(&self.context)?;
         match frame.declaration.as_ref().ok_or("ordinary frame was already claimed")? {
             OrdinaryRecipe::Checked(declaration) => declaration
                 .as_ref()
                 .map_err(|why| why.in_frame(&body.name, &self.files[frame.source]))?
                 .ordinary_signature()
+                .map(|mut signature| {
+                    signature.name = &frame.name;
+                    signature
+                })
                 .map_err(LoweringError::from),
             OrdinaryRecipe::GeneratorConstructor(constructor) => {
                 Ok(constructor.as_ref().map_err(Clone::clone)?.signature())
@@ -345,6 +469,7 @@ impl PreparedOrdinaryFrames {
             OrdinaryRecipe::BoxedFuture(export) => Ok(export.signature()),
             OrdinaryRecipe::AsyncRunner(entry) => Ok(entry.signature()),
             OrdinaryRecipe::IntegerEntry(entry) => Ok(entry.signature()),
+            OrdinaryRecipe::ModuleInitializer(entry) => Ok(entry.signature()),
         }
     }
 
@@ -375,8 +500,12 @@ impl PreparedOrdinaryFrames {
         if let Some(digest) = recipe.generated_input(self.program.overflow_checks)? {
             return Ok(Some(digest));
         }
-        let frame = self.frame(selected.body, selected.source);
-        let Some(identity) = self.program.recorded.executable_identity(frame.body)? else {
+        let frame = self.frame(selected.body, selected.source)?;
+        let Some(identity) = self
+            .program
+            .recorded
+            .executable_identity(frame.body, selected.body.role())?
+        else {
             return Ok(None);
         };
         let digest = semantic_digest(&(
@@ -418,18 +547,30 @@ impl PreparedOrdinaryFrames {
             OrdinaryRecipe::AsyncRunner(entry) => {
                 return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
             }
+            OrdinaryRecipe::ModuleInitializer(entry) => {
+                return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
+            }
             OrdinaryRecipe::IntegerEntry(entry) => {
                 return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
             }
         };
+        let name = Arc::clone(name);
         let (body, source) = (*body, *source);
-        let frame = self.frame(body, source);
-        let name = frame.body.name.as_str();
+        let frame = self.frame(body, source)?;
+        let authored = frame.body.name.as_str();
         let file = frame.file;
-        frame
+        let mut product = frame
             .with_declaration(&self.intrinsics, declaration)
-            .open(demand)?
+            .open(match body {
+                FrameAddress::Callable(_) => demand,
+                FrameAddress::StaticInitializer(_) => NamespaceBodyDemand::StaticInitializer,
+            })?
             .lower()
-            .map_err(|refusal| refusal.in_frame(name, file))
+            .map_err(|refusal| refusal.in_frame(authored, file))?;
+        if matches!(body, FrameAddress::StaticInitializer(_)) {
+            product.0.name.clear();
+            product.0.name.push_str(&name);
+        }
+        Ok(product)
     }
 }

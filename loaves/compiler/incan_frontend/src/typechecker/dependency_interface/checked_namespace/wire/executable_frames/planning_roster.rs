@@ -68,14 +68,14 @@ pub fn encode_namespace_plan_roster(
 }
 
 /// A body's executable fields move out while its checked declaration is encoded, then return to the producer.
-type BodyExecution = (
+pub(super) type BodyExecution = (
     Vec<incan_semantics_core::body_ir::Statement>,
     Vec<incan_semantics_core::body_ir::PanicFact>,
     Vec<incan_semantics_core::body_ir::ScopeInfo>,
 );
 
 /// Move the body payload without reading or copying any statements.
-fn take_body_execution(body: &mut Body) -> BodyExecution {
+pub(super) fn take_body_execution(body: &mut Body) -> BodyExecution {
     (
         std::mem::take(&mut body.block.stmts),
         std::mem::take(&mut body.panic_facts),
@@ -84,12 +84,12 @@ fn take_body_execution(body: &mut Body) -> BodyExecution {
 }
 
 /// Return the checked execution fields after the declaration writer releases its borrow.
-fn restore_body_execution(body: &mut Body, execution: BodyExecution) {
+pub(super) fn restore_body_execution(body: &mut Body, execution: BodyExecution) {
     (body.block.stmts, body.panic_facts, body.scopes) = execution;
 }
 
 /// Select only the static initializer bodies that have an address in the exact graph executable.
-fn computed_static_bodies(module: &mut BodyIrModule) -> impl Iterator<Item = &mut Body> {
+pub(super) fn computed_static_bodies(module: &mut BodyIrModule) -> impl Iterator<Item = &mut Body> {
     module
         .static_declarations
         .iter_mut()
@@ -100,7 +100,7 @@ fn computed_static_bodies(module: &mut BodyIrModule) -> impl Iterator<Item = &mu
 }
 
 /// Prove a declaration projection has no attached executable fields.
-fn is_projected(body: &Body) -> bool {
+pub(super) fn is_projected(body: &Body) -> bool {
     body.block.stmts.is_empty() && body.panic_facts.is_empty() && body.scopes.is_empty()
 }
 

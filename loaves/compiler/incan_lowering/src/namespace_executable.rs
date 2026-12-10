@@ -50,6 +50,19 @@ pub trait NamespaceExecutableSource: std::fmt::Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Identify a non-callable role when the provider has an independently sealed executable row for it.
+    fn identity_for_role<'a>(
+        &'a self,
+        frame: &Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        if role == CheckedBodyRole::Callable {
+            self.identity(frame)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Materialize a selected callable while keeping its current prepared signature and specialization.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String>;
 
@@ -151,6 +164,17 @@ impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> 
         Ok(Some(CheckedExecutableIdentity::Spool(*self.select(frame)?.digest())))
     }
 
+    /// Lend the exact selected role's archive digest ahead of executable decoding.
+    fn identity_for_role<'a>(
+        &'a self,
+        frame: &Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        let selector = self.spool.select_role(frame, role).map_err(|why| why.to_string())?;
+        let selected = selector.ok_or("checked spool omits its selected role")?;
+        Ok(Some(CheckedExecutableIdentity::Spool(*selected.digest())))
+    }
+
     /// Restore the selected executable against the prepared declaration. Repeated generic instance consumers
     /// share the decoded template; an ordinary frame retains no checked executable after lowering.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
@@ -228,10 +252,11 @@ impl RecordedLayouts {
     pub(crate) fn executable_identity<'a>(
         &'a self,
         body: &Body,
+        role: CheckedBodyRole,
     ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
         let owner = body_module_identity(body)?;
         match self.executables.get(&owner) {
-            Some(source) => source.identity(body),
+            Some(source) => source.identity_for_role(body, role),
             None => Ok(None),
         }
     }

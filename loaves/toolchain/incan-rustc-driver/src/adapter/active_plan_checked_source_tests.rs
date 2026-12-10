@@ -21,6 +21,7 @@ use incan_mir_plan_native::{
     FunctionSlot, Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type, source_span,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
 use rustc_hir::def::DefKind;
@@ -63,6 +64,15 @@ impl NamespaceExecutableSource for ObservedSpool {
     /// Lend the same authenticated input as the underlying selected archive.
     fn identity<'a>(&'a self, body: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
         self.source.identity(body)
+    }
+
+    /// Lend the exact checked input of an initializer or callable from the selected spool catalog.
+    fn identity_for_role<'a>(
+        &'a self,
+        body: &Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        self.source.identity_for_role(body, role)
     }
 
     /// Register the actual checked scope of the demanded frame while its executable is still owned.
@@ -234,14 +244,16 @@ fn prepare_frames(
         );
     }
     let encoded = postcard::to_allocvec(&declarations)?;
+    let mut plan = Plan::new(
+        tables.enums,
+        tables.models,
+        Vec::new(),
+        tables.externals,
+        source_span(file, 1, 1),
+    );
+    plan.statics = tables.statics;
     Ok((
-        Plan::new(
-            tables.enums,
-            tables.models,
-            Vec::new(),
-            tables.externals,
-            source_span(file, 1, 1),
-        ),
+        plan,
         postcard::from_bytes(&encoded)?,
         Arc::new(CheckedFrames {
             pending: Mutex::new(pending),
@@ -739,5 +751,39 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
         );
         assert!(rows.static_initializer(1 - position, declaration).is_err());
     }
+    Ok(())
+}
+
+/// A selected module runner and its initializer can lower before any sibling callable reads its checked body.
+#[test]
+fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def seed() -> int:\n    return 17\n\nstatic VALUE: int = seed()\n";
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory, "library")?;
+    let eager = eager_fixture_plan(directory, source, "library")?;
+    assert_eq!(tables.statics, eager.statics);
+    assert_eq!(tables.externals, eager.externals);
+    assert_eq!(headers.len(), 3);
+    assert!(
+        headers
+            .iter()
+            .map(|header| header.name.as_str())
+            .eq(eager.functions.iter().map(|frame| frame.name.as_str()))
+    );
+    for (position, count) in [(1, 0), (2, 1), (0, 2)] {
+        assert!(checked.checked_input(position)?.is_some());
+        let function = checked.claim(position)?;
+        assert!(headers[position].matches(&function));
+        assert_eq!(
+            postcard::to_allocvec(&**function)?,
+            postcard::to_allocvec(&*eager.functions[position])?
+        );
+        let scopes = checked.spool.scopes.lock().map_err(|why| why.to_string())?;
+        assert_eq!(scopes.len(), count);
+        assert!(scopes.values().all(|scope| scope.upgrade().is_none()));
+    }
+    assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[1, 2, 0]);
     Ok(())
 }

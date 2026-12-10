@@ -171,7 +171,6 @@ fn computed_static_cell(
 ) -> Result<StaticCell, String> {
     let declaration = &module.static_declarations[lowered.slot];
     let owner = static_owner(declaration);
-    let name = static_initializer_name(declaration);
     let source_index = static_source_position(
         sources.owners,
         &owner,
@@ -194,22 +193,7 @@ fn computed_static_cell(
     let key = module_static_key(&program.statics, &owner);
     let module_initialization =
         (!keys.contains(&key)).then(|| ModuleInitializer::checked(&program.statics, key, frame.span()));
-    let cell = native_source_type(
-        &program.constructors,
-        &module.nominal_declarations,
-        &module.enum_declarations,
-        unions,
-        &declaration.ty,
-        intrinsics,
-        "",
-    )
-    .map(|ty| StaticCell {
-        slot: plan_index(lowered.slot),
-        ty,
-        initializer: name,
-        span: frame.span().clone(),
-        module_completion: plan_index(lowered.slot) == key,
-    });
+    let cell = declare_computed_cell(module, program, unions, intrinsics, lowered.slot, key, frame.span());
     let executable = program
         .recorded
         .executable(lowered.body, NamespaceBodyDemand::StaticInitializer)?;
@@ -244,8 +228,37 @@ fn computed_static_cell(
     Ok(cell)
 }
 
+/// Select the cell's physical storage and exact initializer symbol from its checked declaration.
+pub(crate) fn declare_computed_cell(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    unions: &[IncanType],
+    intrinsics: &[EnumDeclaration],
+    slot: usize,
+    key: i64,
+    span: &SourceSpan,
+) -> Result<StaticCell, String> {
+    let declaration = &module.static_declarations[slot];
+    native_source_type(
+        &program.constructors,
+        &module.nominal_declarations,
+        &module.enum_declarations,
+        unions,
+        &declaration.ty,
+        intrinsics,
+        "",
+    )
+    .map(|ty| StaticCell {
+        slot: plan_index(slot),
+        ty,
+        initializer: static_initializer_name(declaration),
+        span: span.clone(),
+        module_completion: plan_index(slot) == key,
+    })
+}
+
 /// Keep the last matching checked source owner and retain the caller's precise missing-provenance refusal.
-fn static_source_position(owners: &[String], owner: &str, missing: &str) -> Result<usize, String> {
+pub(crate) fn static_source_position(owners: &[String], owner: &str, missing: &str) -> Result<usize, String> {
     owners
         .iter()
         .rposition(|candidate| candidate == owner)

@@ -419,22 +419,16 @@ pub fn encode_graph_namespace_declarations(
     scopes: &[Option<String>],
     slots: &[usize],
 ) -> Result<Vec<u8>, CheckedNamespaceError> {
-    let executables = module
-        .bodies
-        .iter_mut()
-        .map(|body| {
-            (
-                std::mem::take(&mut body.block.stmts),
-                std::mem::take(&mut body.panic_facts),
-                std::mem::take(&mut body.scopes),
-            )
-        })
-        .collect::<Vec<_>>();
+    use planning_roster::{computed_static_bodies, restore_body_execution, take_body_execution};
+
+    let executables: Vec<_> = module.bodies.iter_mut().map(take_body_execution).collect();
+    let statics: Vec<_> = computed_static_bodies(module).map(take_body_execution).collect();
     let encoded = encode_graph_executable_namespace(source, module, scopes, slots);
-    for (body, (statements, panics, lexical_scopes)) in module.bodies.iter_mut().zip(executables) {
-        body.block.stmts = statements;
-        body.panic_facts = panics;
-        body.scopes = lexical_scopes;
+    for (body, execution) in module.bodies.iter_mut().zip(executables) {
+        restore_body_execution(body, execution);
+    }
+    for (body, execution) in computed_static_bodies(module).zip(statics) {
+        restore_body_execution(body, execution);
     }
     encoded
 }
@@ -445,11 +439,11 @@ pub fn restore_graph_namespace_declarations(
     source: &str,
     resolve: impl FnMut(&str) -> Result<SharedIdentities, String>,
 ) -> Result<BodyIrModule, String> {
-    let module = restore_graph_executable_namespace(value, source, resolve)?;
-    if module
-        .bodies
-        .iter()
-        .any(|body| !body.block.stmts.is_empty() || !body.panic_facts.is_empty())
+    use planning_roster::{computed_static_bodies, is_projected};
+
+    let mut module = restore_graph_executable_namespace(value, source, resolve)?;
+    if module.bodies.iter().any(|body| !is_projected(body))
+        || computed_static_bodies(&mut module).any(|body| !is_projected(body))
     {
         return Err("namespace declarations contain executable callable statements".into());
     }
