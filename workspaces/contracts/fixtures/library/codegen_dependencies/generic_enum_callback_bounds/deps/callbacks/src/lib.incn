@@ -2,3 +2,9 @@ pub enum Callback[T]:
     """A function pointer is cloneable independently of its input type."""
 
     Apply((T) -> int)
+    Absent
+
+
+pub def empty[T](witness: T) -> Result[Callback[T], str]:
+    """Use the expected Result payload to select the fieldless variant's generic owner."""
+    return Ok(Callback.Absent)

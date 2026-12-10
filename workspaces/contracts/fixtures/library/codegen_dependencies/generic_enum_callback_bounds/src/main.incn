@@ -1,9 +1,9 @@
-# behavior: a separately compiled generic enum carrying a callback remains cloneable when the callback input is a native non-Clone type (#2512)
+# behavior: compiled generic enum owners survive callback cloning and fieldless variants returned in a Result (#2512)
 # expect-stdout:
 #   callback-cloned
 
 from rust::std::sync::atomic import AtomicI64
-from pub::callbacks import Callback
+from pub::callbacks import Callback, empty
 
 
 def count(value: AtomicI64) -> int:
@@ -11,8 +11,12 @@ def count(value: AtomicI64) -> int:
     return 1
 
 
-def main() -> None:
+def main() -> Result[None, str]:
     """Clone callback storage without requiring its unused input type to be Clone."""
     callback: Callback[AtomicI64] = Callback.Apply(count)
     copied = callback.clone()
+    match empty(0)?:
+        Callback.Absent => pass
+        Callback.Apply(_) => assert false
     println("callback-cloned")
+    return Ok(None)

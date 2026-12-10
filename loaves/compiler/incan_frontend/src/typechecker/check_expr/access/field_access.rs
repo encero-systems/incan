@@ -378,12 +378,14 @@ impl TypeChecker {
     }
 
     /// Type-check a field access against its retained value owner before consulting source-facing inference. Foreign
-    /// collection elements keep their declaring fields even when a caller binds the same type name.
+    /// collection elements keep their declaring fields. A payload-free enum variant can obtain its closed owner only
+    /// from a receiver application or a destination naming an instantiation of that same declaration.
     pub(in crate::typechecker::check_expr) fn check_field(
         &mut self,
         base: &Spanned<Expr>,
         field: &str,
         span: Span,
+        expected: Option<&ResolvedType>,
     ) -> ResolvedType {
         if let Some(result) = self.check_c_binding_enum_constant(base, field, span) {
             return result;
@@ -416,6 +418,17 @@ impl TypeChecker {
         if let ResolvedType::RustPath(path) = base_ty {
             let namespace = self.rust_namespace_receiver(base);
             return self.check_rust_path_field(path, field, span, namespace);
+        }
+        if let Some(expected) = expected
+            && let ResolvedType::Named(enum_name) = base_ty
+            && self.type_info.ident_kind(base.span) == Some(IdentKind::TypeName)
+            && let Some(construction) =
+                self.enum_variant_construction_instantiation(base_ty, field, Some(expected), span)
+            && construction.payloads.is_empty()
+            && let Some(variant) =
+                self.resolve_nominal_field_type(enum_name, Some(&construction.arguments), field, span)
+        {
+            return variant;
         }
 
         if let ResolvedType::Generic(name, args) = &base_ty
