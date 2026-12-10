@@ -135,6 +135,12 @@ fn callable_and_frame_inputs_share_access_selection() -> Result<(), String> {
             IncanInputAccess::Exclusive
         )? == PlanType::ModelMutRef(0, "Point".into())
     );
+    let signature = vec![PlanType::StringRef, PlanType::Unit];
+    let shared = crate::callable_values::CallableView::declare(PlanType::Closure(signature.clone()), &signature)?;
+    assert_eq!(shared.carrier(), &PlanType::ClosureRef(signature.clone()));
+    let exclusive =
+        crate::callable_values::CallableView::declare(PlanType::ExclusiveClosure(signature.clone()), &signature)?;
+    assert_eq!(exclusive.carrier(), &PlanType::ExclusiveClosureRef(signature));
     Ok(())
 }
 

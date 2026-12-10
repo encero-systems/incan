@@ -5,7 +5,7 @@ use incan_semantics_core::body_ir::{CallableParam, Operand, OwnershipFact};
 use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::owned_collection;
-use crate::callable_values::{call_closure, callable_object};
+use crate::callable_values::{CallableView, call_closure};
 use crate::carrier_operands::boundary_plan_operand;
 use crate::checked_values::scalar_place;
 use crate::closure_lifting::{move_closure, synthesize};
@@ -129,8 +129,9 @@ pub(crate) fn adapt_held(
             (pointer_type, operand, false)
         }
     } else {
-        let operand = callable_object(builder, source, &actual, span)?;
-        (value_type(builder, &operand)?, operand, true)
+        let view = CallableView::declare(source_type, &actual)?;
+        let carrier = view.carrier().clone();
+        (carrier, view.emit(builder, source, span), true)
     };
     let name = format!(
         "__incan_held_callable_inputs_{}{}",

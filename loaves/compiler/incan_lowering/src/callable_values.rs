@@ -203,6 +203,47 @@ fn packed_arguments(
     Ok(packed)
 }
 
+/// The exact native view selected from the checked callable's storage.
+pub(crate) enum CallableView {
+    /// An existing shared view can be copied.
+    Existing(PlanType),
+    /// An owned callable lends a view with its declared receiver access.
+    Borrow(PlanType),
+}
+
+impl CallableView {
+    /// Determine the capture ABI before allocating the view or reading its operand.
+    pub(crate) fn declare(storage: PlanType, signature: &[PlanType]) -> Result<Self, String> {
+        match storage {
+            held @ (PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_)) => Ok(Self::Existing(held)),
+            PlanType::Closure(_) => Ok(Self::Borrow(PlanType::ClosureRef(signature.to_vec()))),
+            PlanType::BorrowingClosure(_) => Ok(Self::Borrow(PlanType::BorrowingClosureRef(signature.to_vec()))),
+            PlanType::ExclusiveClosure(_) => Ok(Self::Borrow(PlanType::ExclusiveClosureRef(signature.to_vec()))),
+            _ => Err("unsupported Body IR callable without an object representation".into()),
+        }
+    }
+
+    /// Lend the view type a forwarding frame's capture declaration must retain.
+    pub(crate) fn carrier(&self) -> &PlanType {
+        match self {
+            Self::Existing(carrier) | Self::Borrow(carrier) => carrier,
+        }
+    }
+
+    /// Materialize the selected callable view from its original storage in source evaluation order.
+    pub(crate) fn emit(self, builder: &mut Builder, callable: Place, span: &SourceSpan) -> Operand {
+        match self {
+            Self::Existing(_) => read_place(callable, false, span),
+            Self::Borrow(carrier) => {
+                let exclusive = matches!(&carrier, PlanType::ExclusiveClosureRef(_));
+                let view = temporary(builder, carrier, span);
+                builder.emit(plan_assign(view.clone(), RvalueKind::ClosureObject(callable), span));
+                read_place(view, exclusive, span)
+            }
+        }
+    }
+}
+
 /// Borrow an owned closure with its access, or copy a received shared callable view.
 pub fn callable_object(
     builder: &mut Builder,
@@ -210,17 +251,8 @@ pub fn callable_object(
     signature: &[PlanType],
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let view_type = match place_type(&builder.locals, &callable) {
-        PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_) => return Ok(read_place(callable, false, span)),
-        PlanType::Closure(_) => PlanType::ClosureRef(signature.to_vec()),
-        PlanType::BorrowingClosure(_) => PlanType::BorrowingClosureRef(signature.to_vec()),
-        PlanType::ExclusiveClosure(_) => PlanType::ExclusiveClosureRef(signature.to_vec()),
-        _ => return Err("unsupported Body IR callable without an object representation".into()),
-    };
-    let exclusive = matches!(&view_type, PlanType::ExclusiveClosureRef(_));
-    let view = temporary(builder, view_type, span);
-    builder.emit(plan_assign(view.clone(), RvalueKind::ClosureObject(callable), span));
-    Ok(read_place(view, exclusive, span))
+    let view = CallableView::declare(place_type(&builder.locals, &callable), signature)?;
+    Ok(view.emit(builder, callable, span))
 }
 
 /// Register an authenticated named read before a decorator or ordinary argument can observe its name, once per

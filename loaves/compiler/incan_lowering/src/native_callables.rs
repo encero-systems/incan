@@ -30,42 +30,35 @@ pub fn native_callable_storage(
         let Some(held) = callback_storage(builder, arguments, binding, slot)? else {
             continue;
         };
-        if !owns_callback(&held) {
+        let Some(signature) = callback_signature(held) else {
             continue;
-        }
+        };
         // 2. Refine only the retained generic position; no callee or bound is inferred here.
-        let expected = pointer_signature(&held)?;
-        if inputs[slot] != expected || (generics[generic] != expected && generics[generic] != held) {
+        let pointer = |carrier: &PlanType| matches!(carrier, PlanType::FunctionPointer(checked) if checked.as_slice() == signature);
+        if !pointer(&inputs[slot]) || (!pointer(&generics[generic]) && &generics[generic] != held) {
             return Err("invalid Body IR native callback signature or mixed storage".into());
         }
-        inputs[slot] = held.clone();
-        generics[generic] = held;
+        inputs[slot].clone_from(held);
+        generics[generic].clone_from(held);
     }
     Ok((inputs, generics))
 }
 
-/// Select owned environments, leaving copied function items and function pointers to ordinary coercion.
-fn owns_callback(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::Closure(_) | PlanType::NativeClosure(..))
-}
-
-/// Read the unchanged call signature from a checked owned environment.
-fn pointer_signature(ty: &PlanType) -> Result<PlanType, String> {
+/// Lend the unchanged call signature of an owned environment.
+fn callback_signature(ty: &PlanType) -> Option<&[PlanType]> {
     match ty {
-        PlanType::Closure(signature) | PlanType::NativeClosure(signature, ..) => {
-            Ok(PlanType::FunctionPointer(signature.clone()))
-        }
-        _ => Err("invalid Body IR native callback without owned storage".into()),
+        PlanType::Closure(signature) | PlanType::NativeClosure(signature, ..) => Some(signature),
+        _ => None,
     }
 }
 
 /// Use the checked slot map rather than source argument order, including named calls.
-fn callback_storage(
-    builder: &Builder,
+fn callback_storage<'a>(
+    builder: &'a Builder,
     arguments: &[ArgumentElement],
     binding: &ArgumentBinding,
     slot: usize,
-) -> Result<Option<PlanType>, String> {
+) -> Result<Option<&'a PlanType>, String> {
     match binding {
         ArgumentBinding::Resolved { arguments: bound, .. }
         | ArgumentBinding::ResolvedDeclarationOrder { arguments: bound, .. } => {
@@ -79,12 +72,12 @@ fn callback_storage(
 }
 
 /// Locate the materialized value belonging to one declaration slot without evaluating it again.
-fn bound_callback_storage(
-    builder: &Builder,
+fn bound_callback_storage<'a>(
+    builder: &'a Builder,
     arguments: &[ArgumentElement],
     bound: &[BoundArgument],
     slot: usize,
-) -> Result<Option<PlanType>, String> {
+) -> Result<Option<&'a PlanType>, String> {
     let Some(index) = bound.iter().position(|argument| argument.slot == slot) else {
         return Err("invalid Body IR missing native callback argument".into());
     };

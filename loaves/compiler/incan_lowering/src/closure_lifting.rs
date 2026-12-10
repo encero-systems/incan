@@ -11,7 +11,7 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::builtins::list_call;
-use crate::callable_values::{callable_object, owned_callable_value};
+use crate::callable_values::{CallableView, owned_callable_value};
 use crate::checked_values::{partial_flags, scalar_place, target_read};
 use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
@@ -397,8 +397,9 @@ fn capture_operand(
             && source.projection == Projection::Whole
             && builder.owned.contains(&source.local)
         {
-            let callable = callable_object(builder, source, signature, span)?;
-            return Ok((callable, PlanType::ClosureRef(signature.clone())));
+            let view = CallableView::Borrow(PlanType::ClosureRef(signature.clone()));
+            let carrier = view.carrier().clone();
+            return Ok((view.emit(builder, source, span), carrier));
         }
         if read.fact == OwnershipFact::MutBorrow {
             let expected = if reference_contract(&ty).is_ok() {

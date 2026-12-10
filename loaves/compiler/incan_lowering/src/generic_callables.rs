@@ -71,9 +71,10 @@ fn owned_slots_for_bindings(
                         &builder.intrinsics,
                         "",
                     )?;
-                    if expected != PlanType::FunctionPointer(signature.clone())
-                        && expected != PlanType::Closure(signature)
-                    {
+                    if !matches!(
+                        &expected,
+                        PlanType::FunctionPointer(checked) | PlanType::Closure(checked) if checked == signature
+                    ) {
                         return Err("unsupported Body IR generic callable signature mismatch".into());
                     }
                     owned.push(plan_index(slot));
@@ -102,8 +103,8 @@ fn validate_uniform_storage(original: &Body, owned: &[i64]) -> Result<(), String
     Ok(())
 }
 
-/// Inspect a proven frame local without reading it, executing an index, or manufacturing a projected field ABI.
-pub fn argument_storage(builder: &Builder, argument: &ArgumentElement) -> Option<PlanType> {
+/// Borrow a checked whole-local carrier for ABI selection without evaluating the argument.
+pub fn argument_storage<'a>(builder: &'a Builder, argument: &ArgumentElement) -> Option<&'a PlanType> {
     let Some(Operand::Place(read)) = argument.as_one() else {
         return None;
     };
@@ -111,5 +112,5 @@ pub fn argument_storage(builder: &Builder, argument: &ArgumentElement) -> Option
         return None;
     }
     let local = read.place.local_id()?;
-    Some(builder.locals[table_position(builder.plan_local(local))].ty.clone())
+    Some(&builder.locals[table_position(builder.plan_local(local))].ty)
 }
