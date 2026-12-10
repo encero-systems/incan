@@ -287,13 +287,16 @@ def check_fault(binary: str, root: Path) -> Result[None, str]:
     before = store_result(snapshot(store, VIEW))?
     mut identity = service_identity(store)?
     identity.service_generation = service_generation(binary)?
-    mut child = launch_service(binary, store, identity, {"INCAN_STORE_CRASH_AFTER": "pin-acquired"})?
+    armed = root.joinpath("capture-publication-fault")
+    write(armed, "publishing")?
+    mut child = launch_service(binary, store, identity, {"INCAN_ENGINE_INTERNAL_FAULT": armed.0})?
     mut channel = await_service(store, identity)?
     channel.transport.wait_at_most(600)
     result = refused_publication(channel, source)
     channel.transport.close()?
     await_exit(child, true)?
     result?
+    assert not armed.exists(), "publication did not consume the armed fault"
     after = store_result(snapshot(store, VIEW))?
     assert after.digest == before.digest and after.generation == before.generation
     assert len(store_result(keys_with_prefix(after, HEAD))?) == 0
