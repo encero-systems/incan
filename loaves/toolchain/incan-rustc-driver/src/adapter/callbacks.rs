@@ -112,6 +112,7 @@ impl Callbacks {
         match crate::library_exports::items(
             &plan.exports,
             &self.library_facades,
+            &plan.static_names,
             &compiler.sess.psess.attr_id_generator,
             krate.spans.inner_span,
         ) {

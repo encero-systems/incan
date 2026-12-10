@@ -172,6 +172,8 @@ pub(crate) struct PlanReader {
     /// External positions whose original checked type arguments were empty before native inference.
     inferred_externals: Option<Arc<[usize]>>,
     indexes: Arc<DeclarationIndexes>,
+    /// Native storage and alias symbols shared by injection and MIR call resolution.
+    pub(crate) static_names: Arc<crate::static_native_names::StaticNativeNames>,
     injected_bodies: Arc<BTreeMap<String, InjectedBody>>,
     query_owners: Arc<[NativeQueryOwner]>,
     executable: Arc<dyn NativeBodySource>,
@@ -204,6 +206,10 @@ impl PlanReader {
             })
             .unzip();
         let mut reader = Self {
+            static_names: Arc::new(crate::static_native_names::StaticNativeNames::new(
+                &plan.statics,
+                &plan.exports,
+            )),
             plan: Arc::new(plan),
             declarations: ReaderDeclarations::Positioned(Some(Arc::new(functions))),
             inferred_externals: None,
@@ -272,6 +278,10 @@ impl PlanReader {
         let query_owners = headers.iter().map(NativeQueryOwner::from).collect();
         let alias_inputs = Self::layout_inputs(&plan).map_err(DriverError::Invocation)?;
         Ok(Self {
+            static_names: Arc::new(crate::static_native_names::StaticNativeNames::new(
+                &plan.statics,
+                &plan.exports,
+            )),
             plan: Arc::new(plan),
             declarations: ReaderDeclarations::Checked {
                 headers: headers.into(),
@@ -355,6 +365,7 @@ impl PlanReader {
                 .map(Arc::from)
                 .or_else(|| self.inferred_externals.clone()),
             indexes: Arc::clone(&self.indexes),
+            static_names: Arc::clone(&self.static_names),
             injected_bodies: Arc::clone(&self.injected_bodies),
             query_owners: Arc::clone(&self.query_owners),
             executable: Arc::clone(&self.executable),

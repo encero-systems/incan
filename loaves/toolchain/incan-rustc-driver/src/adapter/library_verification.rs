@@ -93,7 +93,7 @@ pub(super) fn native_bridge_items(
 
 /// Keep computed storage and its accessors in declaration order; rustc retains their ordinary MIR providers.
 pub(super) fn native_static_items(
-    plan: &Plan,
+    plan: &super::PlanReader,
     declarations: &DeclarationInputs<'_>,
     requirements: &NativeRequirements,
     sources: &Sources<'_>,
@@ -127,6 +127,7 @@ pub(super) fn native_static_items(
         items.extend(crate::statics::cell_items(
             declarations,
             cell,
+            plan.static_names.cell(cell.slot)?,
             &static_exports,
             requirements.static_loads.contains(&cell.slot),
             local.get(&cell.slot),

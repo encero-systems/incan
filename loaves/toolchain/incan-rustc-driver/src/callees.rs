@@ -64,13 +64,13 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
         CalleeKind::CollectGenerator(leaf, depth) => generator_method(tcx, "Generator", "collect", leaf, *depth),
         CalleeKind::External(path) => external(tcx, path),
         CalleeKind::CloneModel(_, _) | CalleeKind::CloneEnum(_, _) => clone_method(tcx),
-        CalleeKind::StaticLoad(slot) => planned(tcx, &crate::statics::load_name(*slot)),
-        CalleeKind::StaticStore(slot) => planned(tcx, &crate::statics::store_name(*slot)),
-        CalleeKind::StaticForce(slot) => planned(tcx, &crate::statics::force_name(*slot)),
-        CalleeKind::ModuleInitialized(slot) => planned(tcx, &crate::statics::initialized_name(*slot)),
-        CalleeKind::ModuleComplete(slot) => planned(tcx, &crate::statics::complete_name(*slot)),
+        CalleeKind::StaticLoad(slot) => static_call(tcx, *slot, |cell| cell.accessor("load")),
+        CalleeKind::StaticStore(slot) => static_call(tcx, *slot, |cell| cell.accessor("store")),
+        CalleeKind::StaticForce(slot) => static_call(tcx, *slot, |cell| cell.accessor("force")),
+        CalleeKind::ModuleInitialized(slot) => static_call(tcx, *slot, |cell| cell.completion("initialized")),
+        CalleeKind::ModuleComplete(slot) => static_call(tcx, *slot, |cell| cell.completion("complete")),
         CalleeKind::FieldMetadata(owner, _) => field_metadata(tcx, *owner),
-        CalleeKind::StaticMethod(slot, method) => planned(tcx, &crate::statics::method_name(*slot, method)),
+        CalleeKind::StaticMethod(slot, method) => static_call(tcx, *slot, |cell| cell.method(method)),
         CalleeKind::LinkedStaticMethod(path, method) => planned(tcx, &crate::statics::linked_method_name(path, method)),
     }?;
     // MIR calls depend on the callable's signature, independently of the selected definition's body record.
@@ -78,6 +78,17 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
         tcx.fn_sig(definition);
     }
     Ok(definition)
+}
+
+/// Resolve an operation by its checked cell declaration and native symbol within the active session.
+fn static_call(
+    tcx: TyCtxt<'_>,
+    slot: i64,
+    operation: impl FnOnce(&crate::static_native_names::StaticNativeName) -> String,
+) -> Result<DefId, PlanError> {
+    let plan = crate::adapter::active_plan().map_err(|why| PlanError::UnknownCallee(why.to_string()))?;
+    let name = operation(plan.static_names.cell(slot)?);
+    plan.item(tcx, &name).ok_or(PlanError::UnknownCallee(name))
 }
 
 /// Resolve the placed model to its stable checked metadata accessor in the active declarations.

@@ -13,6 +13,7 @@ use crate::ast_build::{RUST_CLONE_SYMBOL, function_pointer, ident, path_ty};
 use crate::native_declarations::{CallableDeclaration, DeclarationInputs};
 use crate::native_requirements::StaticGuard;
 use crate::plan::{ListLeaf, PlanType, StaticCell, tuple_element_type};
+use crate::static_native_names::StaticNativeName;
 use crate::{declarations, error::PlanError};
 use incan_mir_plan_native::plan::static_accessor_name;
 use rustc_ast as ast;
@@ -35,11 +36,6 @@ pub(crate) fn unit_operand<'tcx>(tcx: TyCtxt<'tcx>, span: Span) -> rustc_middle:
         rustc_middle::mir::interpret::Scalar::from_u64(unit),
         span,
     )
-}
-
-/// Name the guarded accessor for one exact storage slot and selected planned method.
-pub(crate) fn method_name(slot: i64, method: &str) -> String {
-    format!("__incan_static_method_{slot}_{method}")
 }
 
 /// Require an exact guarded cell carrier and a result that outlives the guard. List element writes take the same
@@ -397,17 +393,18 @@ fn linked_method_forwarders(
 pub(crate) fn cell_items(
     plan: &DeclarationInputs<'_>,
     cell: &StaticCell,
+    native: &StaticNativeName,
     exports: &BTreeSet<&str>,
     selected_load: bool,
     methods: Option<&BTreeSet<&str>>,
     span: Span,
 ) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    let load = selected_load || exports.contains(load_name(cell.slot).as_str());
-    let mut items = storage_items(cell, load, span);
-    items.extend(callback_items(cell, exports, span));
+    let load = selected_load || exports.contains(static_accessor_name(cell.slot, "load").as_str());
+    let mut items = storage_items(cell, native, load, span);
+    items.extend(callback_items(cell, native, exports, span));
     for name in methods.into_iter().flatten() {
         items.push(guarded_method_item(
-            cell.slot,
+            native,
             &method_target(plan, cell.slot, name)?,
             span,
         )?);
@@ -417,7 +414,11 @@ pub(crate) fn cell_items(
 
 /// Emit a normal Rust body that keeps the actual read/write guard alive throughout the selected planned method call.
 /// Only the selected method's body is replaced with planned MIR.
-fn guarded_method_item(slot: i64, method: &CallableDeclaration<'_>, span: Span) -> Result<Box<ast::Item>, PlanError> {
+fn guarded_method_item(
+    native: &StaticNativeName,
+    method: &CallableDeclaration<'_>,
+    span: Span,
+) -> Result<Box<ast::Item>, PlanError> {
     // ---- Parameters: the selected method's ordinary inputs ----
     let receiver = method
         .parameters
@@ -445,7 +446,7 @@ fn guarded_method_item(slot: i64, method: &CallableDeclaration<'_>, span: Span) 
         ast::ExprKind::AddrOf(
             ast::BorrowKind::Ref,
             ast::Mutability::Not,
-            deref(path_expr(&[storage_name(slot).as_str()], false, span), span),
+            deref(path_expr(&[native.storage().as_str()], false, span), span),
         ),
         span,
     );
@@ -478,37 +479,12 @@ fn guarded_method_item(slot: i64, method: &CallableDeclaration<'_>, span: Span) 
     let mut arguments = vec![reference];
     arguments.extend(names.iter().map(|name| path_expr(&[name.as_str()], false, span)));
     Ok(function(
-        &method_name(slot, method.name),
+        &native.method(method.name),
         parameters,
         Some(declarations::ty(method.return_type, span)),
         vec![tail(call_local(method.name, arguments, span), span)],
         span,
     ))
-}
-
-/// Name the static item that stores slot `slot`.
-fn storage_name(slot: i64) -> String {
-    format!("__INCAN_STATIC_{slot}")
-}
-
-/// Name the function that builds slot `slot`'s lock from its initializer's value.
-fn cell_name(slot: i64) -> String {
-    format!("__incan_static_cell_{slot}")
-}
-
-/// Name the accessor returning a clone of slot `slot`'s current value.
-pub(crate) fn load_name(slot: i64) -> String {
-    static_accessor_name(slot, "load")
-}
-
-/// Name the accessor replacing slot `slot`'s value.
-pub(crate) fn store_name(slot: i64) -> String {
-    static_accessor_name(slot, "store")
-}
-
-/// Name the accessor initializing slot `slot` unless it already is.
-pub(crate) fn force_name(slot: i64) -> String {
-    static_accessor_name(slot, "force")
 }
 
 /// Select the declared cell of slot `slot`.
@@ -519,20 +495,10 @@ pub(crate) fn cell(statics: &[StaticCell], slot: i64) -> Result<&StaticCell, Pla
         .ok_or_else(|| PlanError::UnknownCallee(format!("static slot {slot}")))
 }
 
-/// Name the completion probe for the module keyed by its first computed cell.
-pub(crate) fn initialized_name(slot: i64) -> String {
-    format!("__incan_module_initialized_{slot}")
-}
-
-/// Name the publication operation used after declaration-order initialization succeeds.
-pub(crate) fn complete_name(slot: i64) -> String {
-    format!("__incan_module_complete_{slot}")
-}
-
 /// Declare a monotonic completion flag and its acquire/release accessors. The flag never claims initialization;
 /// incomplete and reentrant calls still use the runtime's original claim protocol.
-fn completion_items(slot: i64, span: Span) -> Vec<Box<ast::Item>> {
-    let name = format!("__INCAN_MODULE_COMPLETE_{slot}");
+fn completion_items(native: &StaticNativeName, span: Span) -> Vec<Box<ast::Item>> {
+    let name = native.completion_flag();
     let atomic_type = Box::new(ast::Ty {
         id: ast::DUMMY_NODE_ID,
         kind: ast::TyKind::Path(None, path(&["std", "sync", "atomic", "AtomicBool"], true, span)),
@@ -584,7 +550,7 @@ fn completion_items(slot: i64, span: Span) -> Vec<Box<ast::Item>> {
         span,
     );
     let probe = function(
-        &initialized_name(slot),
+        &native.completion("initialized"),
         Vec::new(),
         Some(declarations::ty(&PlanType::Bool, span)),
         vec![tail(load, span)],
@@ -599,15 +565,21 @@ fn completion_items(slot: i64, span: Span) -> Vec<Box<ast::Item>> {
         ],
         span,
     );
-    let complete = function(&complete_name(slot), Vec::new(), None, vec![semi(store, span)], span);
+    let complete = function(
+        &native.completion("complete"),
+        Vec::new(),
+        None,
+        vec![semi(store, span)],
+        span,
+    );
     vec![storage, probe, complete]
 }
 
 /// Declare the storage and its initialization and replacement operations. Materialize a snapshot accessor on demand.
-fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item>> {
+fn storage_items(cell: &StaticCell, native: &StaticNativeName, load: bool, span: Span) -> Vec<Box<ast::Item>> {
     let value_ty = || declarations::ty(&cell.ty, span);
     let lock_ty = || std_type(&["sync", "RwLock"], value_ty(), span);
-    let storage = || path_expr(&[storage_name(cell.slot).as_str()], false, span);
+    let storage = || path_expr(&[native.storage().as_str()], false, span);
     // `&*S` is the lock inside the lazily initialized storage; reaching it initializes the storage first.
     let lock = || {
         expression(
@@ -629,13 +601,13 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
     // ---- static S: LazyLock<RwLock<T>> = LazyLock::new(cell_fn) ----
     let storage_item = declarations::item(
         ast::ItemKind::Static(Box::new(ast::StaticItem {
-            ident: ident(&storage_name(cell.slot), span),
+            ident: ident(&native.storage(), span),
             ty: std_type(&["sync", "LazyLock"], lock_ty(), span),
             safety: ast::Safety::Default,
             mutability: ast::Mutability::Not,
             expr: Some(call(
                 &["std", "sync", "LazyLock", "new"],
-                vec![path_expr(&[cell_name(cell.slot).as_str()], false, span)],
+                vec![path_expr(&[native.accessor("cell").as_str()], false, span)],
                 span,
             )),
             define_opaque: None,
@@ -647,7 +619,7 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
     // ---- fn cell() -> RwLock<T> { RwLock::new(initializer()) } ----
     let initializer = call_local(&cell.initializer, Vec::new(), span);
     let cell_item = function(
-        &cell_name(cell.slot),
+        &native.accessor("cell"),
         Vec::new(),
         Some(lock_ty()),
         vec![tail(
@@ -666,7 +638,7 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
             span,
         );
         items.push(function(
-            &load_name(cell.slot),
+            &native.accessor("load"),
             Vec::new(),
             Some(value_ty()),
             vec![tail(
@@ -684,7 +656,7 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
         span,
     );
     let store_item = function(
-        &store_name(cell.slot),
+        &native.accessor("store"),
         vec![("value", value_ty())],
         None,
         vec![semi(assignment, span)],
@@ -700,31 +672,48 @@ fn storage_items(cell: &StaticCell, load: bool, span: Span) -> Vec<Box<ast::Item
         )],
         span,
     );
-    let force_item = function(&force_name(cell.slot), Vec::new(), None, vec![semi(forced, span)], span);
+    let force_item = function(
+        &native.accessor("force"),
+        Vec::new(),
+        None,
+        vec![semi(forced, span)],
+        span,
+    );
 
     items.extend([store_item, force_item]);
     if cell.module_completion {
-        items.extend(completion_items(cell.slot, span));
+        items.extend(completion_items(native, span));
     }
     items
 }
 
 /// Emit only the producer's selected guarded callback operations. The argument pack and return type are native
 /// generics so a consumer can use a signature the producer was never asked to instantiate.
-pub(crate) fn callback_items(cell: &StaticCell, exports: &BTreeSet<&str>, span: Span) -> Vec<Box<ast::Item>> {
+fn callback_items(
+    cell: &StaticCell,
+    native: &StaticNativeName,
+    exports: &BTreeSet<&str>,
+    span: Span,
+) -> Vec<Box<ast::Item>> {
     [("with_ref", ast::Mutability::Not), ("with_mut", ast::Mutability::Mut)]
         .into_iter()
         .filter_map(|(operation, mutability)| {
             let name = static_accessor_name(cell.slot, operation);
             exports
                 .contains(name.as_str())
-                .then(|| callback_item(cell, &name, mutability, span))
+                .then(|| callback_item(cell, native, &native.accessor(operation), mutability, span))
         })
         .collect()
 }
 
 /// Run a consumer callback while this producer owns the guard. `fn(&T, A) -> R` cannot return a borrow of the guard.
-fn callback_item(cell: &StaticCell, name: &str, mutability: ast::Mutability, span: Span) -> Box<ast::Item> {
+fn callback_item(
+    cell: &StaticCell,
+    native: &StaticNativeName,
+    name: &str,
+    mutability: ast::Mutability,
+    span: Span,
+) -> Box<ast::Item> {
     let args_ty = || path_ty(path(&["A"], false, span), span);
     let result_ty = || path_ty(path(&["R"], false, span), span);
     let receiver = Box::new(ast::Ty {
@@ -744,7 +733,7 @@ fn callback_item(cell: &StaticCell, name: &str, mutability: ast::Mutability, spa
         ast::ExprKind::AddrOf(
             ast::BorrowKind::Ref,
             ast::Mutability::Not,
-            deref(path_expr(&[&storage_name(cell.slot)], false, span), span),
+            deref(path_expr(&[&native.storage()], false, span), span),
         ),
         span,
     );

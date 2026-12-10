@@ -125,17 +125,23 @@ pub(crate) fn resolve_facades(
 pub(crate) fn items(
     exports: &[incan_mir_plan_native::PlanExport],
     facades: &[LibraryFacade],
+    static_names: &crate::static_native_names::StaticNativeNames,
     generator: &ast::attr::AttrIdGenerator,
     span: Span,
 ) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut items = exports
         .iter()
         .map(|export| {
-            let mut item = public_use(&export.name, &export.path, span);
-            if export
+            let hidden = export
                 .name
-                .starts_with(incan_semantics_core::body_ir::LINKED_STATIC_ACCESSOR_PREFIX)
-            {
+                .starts_with(incan_semantics_core::body_ir::LINKED_STATIC_ACCESSOR_PREFIX);
+            let path = if hidden {
+                static_names.export_path(&export.path)
+            } else {
+                &export.path
+            };
+            let mut item = public_use(&export.name, path, span);
+            if hidden {
                 item.attrs.push(ast::attr::mk_attr_nested_word(
                     generator,
                     ast::AttrStyle::Outer,

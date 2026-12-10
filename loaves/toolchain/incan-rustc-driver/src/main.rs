@@ -82,6 +82,7 @@ mod rustc_process;
 mod shared_callables;
 mod signature_lifetimes;
 mod spans;
+mod static_native_names;
 mod statics;
 mod terminators;
 mod test_batch;
