@@ -8,6 +8,7 @@ use crate::error::PlanError;
 use crate::plan::{
     CalleeKind, Carrier, FieldLifecycle, FieldMetadata, ModelDeclaration, Plan, PlanType, TerminatorKind,
 };
+use incan_lang::lang::conventions::STORED_IDENTITY_ABSENCE;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use rustc_ast as ast;
 use rustc_span::{Span, Symbol};
@@ -198,28 +199,42 @@ fn entry(field: &FieldMetadata, carrier: &str, lifecycle: &str, span: Span) -> B
         ),
         ("type_name", frozen_text(&field.type_name, span)),
         ("has_default", boolean(field.has_default, span)),
-        (
-            "extra",
-            call(
-                &[
-                    "incan_std_primitives",
-                    "frozen",
-                    collections::as_str(CollectionTypeId::FrozenDict),
-                    "new",
-                ],
-                thin_vec![expression(
-                    ast::ExprKind::AddrOf(
-                        ast::BorrowKind::Ref,
-                        ast::Mutability::Not,
-                        expression(ast::ExprKind::Array(ThinVec::new()), span)
-                    ),
-                    span
-                )],
-                span,
-            ),
-        ),
+        ("extra", extra_metadata(field.stored_identity_absence.as_deref(), span)),
     ];
     record(carrier, values, span)
+}
+
+/// Emit the owning namespace refusal through the checked field's descriptive metadata.
+fn extra_metadata(absence: Option<&str>, span: Span) -> Box<ast::Expr> {
+    let entries = absence
+        .map(|detail| {
+            expression(
+                ast::ExprKind::Tup(thin_vec![
+                    frozen_text(STORED_IDENTITY_ABSENCE, span),
+                    frozen_text(detail, span),
+                ]),
+                span,
+            )
+        })
+        .into_iter()
+        .collect();
+    call(
+        &[
+            "incan_std_primitives",
+            "frozen",
+            collections::as_str(CollectionTypeId::FrozenDict),
+            "new",
+        ],
+        thin_vec![expression(
+            ast::ExprKind::AddrOf(
+                ast::BorrowKind::Ref,
+                ast::Mutability::Not,
+                expression(ast::ExprKind::Array(entries), span),
+            ),
+            span,
+        )],
+        span,
+    )
 }
 
 /// Initialize a checked Incan model layout by its actual native carrier, with no parallel runtime declaration.

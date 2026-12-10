@@ -48,6 +48,9 @@ pub const STORE_RESERVED_FIELD_NAMES: &[&str] = &[
 /// Keep the width centralized: changing it is a format decision and every compiler consumer must move together.
 pub const RECORD_MEMBER_IDENTITY_BYTES: usize = 6;
 
+/// Key in reflected field metadata for the owning namespace's missing stored identity.
+pub const STORED_IDENTITY_ABSENCE: &str = "stored_identity_absence";
+
 /// Static method the compiler reads as a type's source-defined constructor hook.
 ///
 /// `Type(args)` on a type that declares it calls the hook instead of building the fields. It is the one source

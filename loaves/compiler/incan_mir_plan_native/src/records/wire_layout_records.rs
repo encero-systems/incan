@@ -170,6 +170,10 @@ pub(crate) fn wire_field_metadata(value: &FieldMetadata) -> Result<Wire, String>
             optional(&value.stored_type, |item0| Ok(Wire::Text(item0.clone())))?,
         ),
         required(
+            b"\x8c\x9b\xd0E\xb8\x9b",
+            optional(&value.stored_identity_absence, |detail| Ok(Wire::Text(detail.clone())))?,
+        ),
+        required(
             b"\x1a\x0aj6\xca\x0a",
             optional(&value.alias, |item0| Ok(Wire::Text(item0.clone())))?,
         ),
@@ -184,20 +188,21 @@ pub(crate) fn wire_field_metadata(value: &FieldMetadata) -> Result<Wire, String>
 
 /// Read one `StoredLayoutFieldMetadata` record in its identity-ordered field slots.
 pub(crate) fn read_field_metadata(value: &Wire, positions: &WirePositions) -> Result<FieldMetadata, String> {
-    let fields = wire_fields(value, 12)?;
+    let fields = wire_fields(value, 13)?;
     Ok(FieldMetadata {
         name: text(&fields[5].value)?,
         record_identity: read_list(&fields[2].value, number)?,
-        record_canonical: boolean_value(&fields[7].value)?,
-        renamed_from: read_list(&fields[9].value, text)?,
-        renamed_from_lifecycle: read_optional(&fields[10].value, |children| {
+        record_canonical: boolean_value(&fields[8].value)?,
+        renamed_from: read_list(&fields[10].value, text)?,
+        renamed_from_lifecycle: read_optional(&fields[11].value, |children| {
             read_field_lifecycle(&children[0], positions)
         })?,
         position: number(&fields[3].value)?,
-        default_is_empty: boolean_value(&fields[11].value)?,
-        stored_type: read_optional(&fields[6].value, |children| text(&children[0]))?,
+        default_is_empty: boolean_value(&fields[12].value)?,
+        stored_type: read_optional(&fields[7].value, |children| text(&children[0]))?,
+        stored_identity_absence: read_optional(&fields[6].value, |children| text(&children[0]))?,
         alias: read_optional(&fields[0].value, |children| text(&children[0]))?,
-        description: read_optional(&fields[8].value, |children| text(&children[0]))?,
+        description: read_optional(&fields[9].value, |children| text(&children[0]))?,
         type_name: text(&fields[1].value)?,
         has_default: boolean_value(&fields[4].value)?,
     })

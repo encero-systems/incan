@@ -25,7 +25,7 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::plan_indices::plan_index;
 use crate::reflection_carriers::is_field_metadata_carrier;
-use crate::stored_types::stored_type;
+use crate::stored_types::{StoredTypeUnavailable, stored_type};
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
 use crate::symbols::model_symbol;
 
@@ -566,22 +566,31 @@ fn planned_field_metadata(
     Some(
         fields
             .iter()
-            .map(|field| FieldMetadata {
-                name: field.name.clone(),
-                record_identity: field.record_identity.iter().map(|byte| i64::from(*byte)).collect(),
-                record_canonical: field.record_canonical,
-                renamed_from: field.renamed_from.clone(),
-                renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
-                position: plan_index(field.position),
-                default_is_empty: field.default_is_empty,
-                stored_type: declaration
+            .map(|field| {
+                let selection = declaration
                     .field_types
                     .get(field.position)
-                    .and_then(|ty| stored_type(module, constructors, ty)),
-                alias: field.alias.clone(),
-                description: field.description.clone(),
-                type_name: field.type_name.clone(),
-                has_default: field.has_default,
+                    .map(|ty| stored_type(module, constructors, ty));
+                let (stored_type, stored_identity_absence) = match selection {
+                    Some(Ok(selector)) => (Some(selector), None),
+                    Some(Err(StoredTypeUnavailable::MissingIdentity(cause))) => (None, Some(cause.detail().to_owned())),
+                    _ => (None, None),
+                };
+                FieldMetadata {
+                    name: field.name.clone(),
+                    record_identity: field.record_identity.iter().map(|byte| i64::from(*byte)).collect(),
+                    record_canonical: field.record_canonical,
+                    renamed_from: field.renamed_from.clone(),
+                    renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
+                    position: plan_index(field.position),
+                    default_is_empty: field.default_is_empty,
+                    stored_type,
+                    stored_identity_absence,
+                    alias: field.alias.clone(),
+                    description: field.description.clone(),
+                    type_name: field.type_name.clone(),
+                    has_default: field.has_default,
+                }
             })
             .collect(),
     )

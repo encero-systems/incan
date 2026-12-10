@@ -49,7 +49,7 @@ model Customer:
     email_address [renamed_from { name="email", since="0.6", message="Use email_address" }]: str
 ```
 
-These facts appear as `FieldInfo.renamed_from_lifecycle: Option[LifecycleInfo]`, using the same `LifecycleInfo` as handwritten `ShapeInfo` and `VariantInfo`. The block does not change wire names or constructors. `package` and `registry` are not field keys. This field syntax does not add rename blocks to model or enum declarations or enum cases.
+These facts appear as `FieldInfo.renamed_from_lifecycle: Option[LifecycleInfo]`, using the same `LifecycleInfo` as handwritten `ShapeInfo` and `VariantInfo`. Field blocks retain the existing wire name and constructor name.
 
 ## Rename rules
 
@@ -64,6 +64,22 @@ model Customer:
     email_address [renamed_from="email"] as "email": str
     display_name [renamed_from=["name", "full_name"], canonical=false]: str
 ```
+
+## Declaration and variant rename descriptors
+
+Models and enums accept `[renamed_from="Earlier"]`, a list, or a rename block after their name and any type parameters. Enum variants accept the same forms before their payload or value assignment. Lists give names in chronological order, earliest first.
+
+A bare earlier declaration name refers to the current module. Use a dotted name for a declaration moved from another module. A declaration block can also supply `package` as a scoped package name and `registry` as a registry ID. Each omitted value uses the current package's corresponding value. The earliest qualified name, package and registry determine the stored declaration identity.
+
+```incan
+model Account [renamed_from { name="billing.Customer", package="example/crm" }]:
+    name: str
+
+enum Status:
+    Active [renamed_from="Enabled"]
+```
+
+An earlier declaration name cannot still be declared or be claimed twice within the same historical namespace. An earlier variant name cannot still be declared or be claimed twice within its enum. The first earlier name determines the stored variant identity. The current variant name and its payload still govern construction and patterns. Package and registry overrides are available on declarations.
 
 ## Reflection
 

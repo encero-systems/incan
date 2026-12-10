@@ -362,6 +362,8 @@ pub struct FieldMetadata {
     pub position: i64,
     pub default_is_empty: bool,
     pub stored_type: Option<String>,
+    /// Why a source type's owning namespace could not supply a stored selector.
+    pub stored_identity_absence: Option<String>,
     pub alias: Option<String>,
     pub description: Option<String>,
     pub type_name: String,
@@ -454,6 +456,7 @@ crate::structural_debug!(
     position,
     default_is_empty,
     stored_type,
+    stored_identity_absence,
     alias,
     description,
     type_name,
