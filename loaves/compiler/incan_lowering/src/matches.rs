@@ -14,7 +14,7 @@ use crate::carrier_operands::{bind_enum_fields, bind_payload_in_place, boundary_
 use crate::checked_values::{clone_nominal_operand, scalar_operand, scalar_place};
 use crate::closures::callable_copy_type;
 use crate::collections::{is_collection, is_owned_collection};
-use crate::decorator_caches::{binding_accessor_name, builder_signature, validate_instance_binding};
+use crate::decorator_caches::{binding_accessor_name, builder_signature};
 use crate::element_borrows::shared_iteration_place;
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{
@@ -1046,16 +1046,16 @@ pub fn read_generic_decorator(
     if slot < 0 {
         return Ok(None);
     }
-    let Some(binding) = builder.decorated_bindings().get(table_position(slot)) else {
+    let Some(binding) = builder.program.decorated_bindings.get(table_position(slot)) else {
         return Err("invalid Body IR generic decorator frame slot".into());
     };
-    if binding.original_body.canonical.as_ref() != Some(&global.identity) {
+    if binding.canonical.as_ref() != Some(&global.identity) {
         return Ok(None);
     }
-    if builder.body_identity != binding.original_body.canonical || !value.projection.is_empty() {
+    if builder.body_identity != binding.canonical || !value.projection.is_empty() {
         return Err("unsupported Body IR generic decorator read outside its whole checked wrapper binding".into());
     }
-    validate_instance_binding(binding)?;
+    binding.validate_instance()?;
     // The wrapper shares the original's closed signature, which the accessor returns as a reified pointer.
     let output = temporary(builder, PlanType::FunctionPointer(builder_signature(builder)), span);
     terminate_call(

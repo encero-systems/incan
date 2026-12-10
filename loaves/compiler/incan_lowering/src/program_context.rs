@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::CalleeKind;
 use incan_semantics_core::body_ir::{
-    BodyIrModule, DecoratedBinding, EnumDeclaration, NominalDeclaration, StaticDeclaration, StaticInitializer,
-    ValueEnumDeclaration,
+    BodyIrModule, EnumDeclaration, NominalDeclaration, StaticDeclaration, StaticInitializer, ValueEnumDeclaration,
 };
 use incan_semantics_core::executable_representation::ExecutableDiagnosticFacts;
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::body_index::{BodyIndex, empty_body_index};
+use crate::decorator_caches::DecoratorDeclaration;
 use crate::native_type_identity::{ConstructorIndex, extend_constructor_index};
 use crate::nominal_records::{DescribedNominals, RecordedLayouts};
 use crate::runtime_calls::RuntimeDeclarations;
@@ -48,7 +48,8 @@ pub struct ProgramContext {
     pub constructors: Arc<ConstructorIndex>,
     pub enums: Arc<Vec<EnumDeclaration>>,
     pub value_enums: Arc<Vec<ValueEnumDeclaration>>,
-    pub decorated_bindings: Arc<Vec<DecoratedBinding>>,
+    /// Callable binding metadata for storage and dispatch, in the checked module's order.
+    pub(crate) decorated_bindings: Arc<Vec<DecoratorDeclaration>>,
     /// Lifted functions share their unit's ordinary integer policy along with its checked declaration tables.
     pub overflow_checks: bool,
     /// The diagnostic policy, observed once per context rather than for every frame.
@@ -145,6 +146,11 @@ pub fn extend_program_context(
         return Err("invalid Body IR program context generation".into());
     }
     let statics = program.statics.len();
+    let bindings = program.decorated_bindings.len();
+    let added_bindings = module.decorated_bindings[bindings..]
+        .iter()
+        .map(|binding| DecoratorDeclaration::checked(binding, &program.recorded))
+        .collect::<Result<Vec<_>, _>>()?;
     Arc::make_mut(&mut program.statics).extend(
         module.static_declarations[statics..]
             .iter()
@@ -156,8 +162,7 @@ pub fn extend_program_context(
     Arc::make_mut(&mut program.enums).extend(module.enum_declarations[enums..].iter().cloned());
     let value_enums = program.value_enums.len();
     Arc::make_mut(&mut program.value_enums).extend(module.value_enum_declarations[value_enums..].iter().cloned());
-    let bindings = program.decorated_bindings.len();
-    Arc::make_mut(&mut program.decorated_bindings).extend(module.decorated_bindings[bindings..].iter().cloned());
+    Arc::make_mut(&mut program.decorated_bindings).extend(added_bindings);
     for ty in new_unions {
         Arc::make_mut(&mut program.union_types).insert(ty.clone());
     }

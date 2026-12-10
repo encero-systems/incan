@@ -8,7 +8,7 @@ use incan_mir_plan_native::{
     Unwind, assign as plan_assign, block as plan_block, place as plan_place, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
-    DecoratedBinding, EnumDeclaration as SourceEnumDeclaration, LocalId, NominalDeclaration, TraitDefaultInstantiation,
+    EnumDeclaration as SourceEnumDeclaration, LocalId, NominalDeclaration, TraitDefaultInstantiation,
     ValueEnumDeclaration,
 };
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
@@ -127,11 +127,6 @@ impl Builder {
     /// The checked value enum declarations, shared with the program context.
     pub fn value_enums(&self) -> &[ValueEnumDeclaration] {
         &self.program.value_enums
-    }
-
-    /// The checked decorated bindings, shared with the program context.
-    pub fn decorated_bindings(&self) -> &[DecoratedBinding] {
-        &self.program.decorated_bindings
     }
 
     /// The declaration tables a checked place projects through.

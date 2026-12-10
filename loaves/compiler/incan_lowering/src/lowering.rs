@@ -259,10 +259,16 @@ pub fn program_context(
     intrinsics: &mut Vec<EnumDeclaration>,
     unions: &[IncanType],
     overflow_checks: bool,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<ProgramContext, String> {
     let constructor_view = constructors.as_ref();
     let display = display_functions(constructor_view, module, intrinsics)?;
     let comparisons = comparison_functions(constructor_view, module, intrinsics)?;
+    let decorated = module
+        .decorated_bindings
+        .iter()
+        .map(|binding| crate::decorator_caches::DecoratorDeclaration::checked(binding, recorded))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(ProgramContext {
         body_indices,
         runtime: Arc::new(RuntimeDeclarations::new(module)),
@@ -277,7 +283,7 @@ pub fn program_context(
         constructors: constructors.clone(),
         enums: Arc::new(module.enum_declarations.clone()),
         value_enums: Arc::new(module.value_enum_declarations.clone()),
-        decorated_bindings: Arc::new(module.decorated_bindings.clone()),
+        decorated_bindings: Arc::new(decorated),
         overflow_checks,
         observe_work: std::env::var_os("INCAN_NATIVE_TIMING").is_some(),
         described: Arc::default(),
@@ -751,6 +757,7 @@ pub(crate) fn initial_plan_roots(
         unions,
         overflow_checks,
         trace,
+        recorded,
     )?;
     inventories.models.extend(prepared_models);
     inventories.enums.extend(prepared_enums);
@@ -830,6 +837,7 @@ fn initial_plan_layouts(
     unions: &[IncanType],
     overflow_checks: bool,
     trace: bool,
+    recorded: &crate::RecordedLayouts,
 ) -> Result<(Vec<ModelDeclaration>, Vec<EnumDeclaration>, ProgramContext), String> {
     let facts = LayoutFacts::from_module(context, &constructors, unions)?;
     trace_lowering(trace, "model declarations");
@@ -846,7 +854,15 @@ fn initial_plan_layouts(
     trace_lowering(trace, "enum declarations");
     let mut enums = lower_enum_declarations(&constructors, context, file, intrinsics, &facts)?;
     attach_enum_comparisons(&constructors, context, &mut enums, intrinsics)?;
-    let mut program = program_context(constructors, body_indices, context, intrinsics, unions, overflow_checks)?;
+    let mut program = program_context(
+        constructors,
+        body_indices,
+        context,
+        intrinsics,
+        unions,
+        overflow_checks,
+        recorded,
+    )?;
     program.enum_equality_bridges = Arc::new(
         enums
             .iter()

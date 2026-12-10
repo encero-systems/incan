@@ -4,26 +4,81 @@ use incan_mir_plan_native::{
     Callee, CalleeKind, Constant, ExternalFunction, Function, Local, Operand, PlanType, RvalueKind, SourceSpan,
     StaticCell, TerminatorKind, assign as plan_assign, place as plan_place,
 };
+use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{BodyIrModule, DecoratedBinding, DecoratedInitialization};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 
-use crate::classes::body_module_identity;
+use crate::classes::{body_module_identity, callable_binding_component};
 use crate::frame::{Builder, external_call, literal, read_place, temporary, terminate_call};
+use crate::nominal_records::RecordedLayouts;
 use crate::plan_indices::table_position;
 use crate::program_context::ProgramContext;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::text_plan::owned_literal;
 
+/// Checked decorator identity and storage policy shared by all native frames.
+#[derive(Clone)]
+pub(crate) struct DecoratorDeclaration {
+    pub(crate) canonical: Option<CanonicalSymbolId>,
+    pub(crate) binding_component: Option<String>,
+    initialization: DecoratedInitialization,
+    has_initializer: bool,
+    is_async: bool,
+    is_generator: bool,
+}
+
+impl DecoratorDeclaration {
+    /// Retain the checked binding identity and the shape available before either executable is demanded.
+    pub(crate) fn checked(binding: &DecoratedBinding, recorded: &RecordedLayouts) -> Result<Self, String> {
+        let body = &binding.original_body;
+        let is_generator = binding.initialization == DecoratedInitialization::PerInstantiation
+            && !body.is_async
+            && recorded.is_generator_for_role(body, CheckedBodyRole::OriginalCallable)?;
+        Ok(Self {
+            canonical: body.canonical.clone(),
+            binding_component: body
+                .canonical
+                .as_ref()
+                .map(|canonical| callable_binding_component(body, canonical)),
+            initialization: binding.initialization,
+            has_initializer: binding.initializer.is_some(),
+            is_async: body.is_async,
+            is_generator,
+        })
+    }
+
+    /// Admit a closed wrapper's exact invocation policy without retaining source executable fields.
+    pub(crate) fn validate_instance(&self) -> Result<(), String> {
+        validate_instance_policy(self.initialization, self.has_initializer, self.is_async, || {
+            self.is_generator
+        })
+    }
+}
+
 /// Admit a synchronous per-instantiation binding with its initializer; its frames check the closed signature.
 pub fn validate_instance_binding(binding: &DecoratedBinding) -> Result<(), String> {
-    if binding.initialization != DecoratedInitialization::PerInstantiation {
+    validate_instance_policy(
+        binding.initialization,
+        binding.initializer.is_some(),
+        binding.original_body.is_async,
+        || binding.original_body.is_generator(),
+    )
+}
+
+/// Check per-instantiation policy in the same order for source and retained declarations.
+fn validate_instance_policy(
+    initialization: DecoratedInitialization,
+    has_initializer: bool,
+    is_async: bool,
+    generator: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    if initialization != DecoratedInitialization::PerInstantiation {
         return Err("unsupported Body IR cached decorator outside per-instantiation policy".into());
     }
-    let body = &binding.original_body;
-    if body.is_async || body.is_generator() {
+    if is_async || generator() {
         return Err("unsupported Body IR generic decorator on an async or generator callable".into());
     }
-    if binding.initializer.is_none() {
+    if !has_initializer {
         return Err("unsupported Body IR generic decorator without a per-instantiation initializer".into());
     }
     Ok(())
