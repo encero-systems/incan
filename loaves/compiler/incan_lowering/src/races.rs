@@ -90,7 +90,7 @@ fn race_callback(
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let name = format!("__incan_race_callback_{}{}", builder.name, builder.helper_site_suffix());
-    let mut lifted = lifted_frame(builder, &name, std::slice::from_ref(&input), result.clone(), span);
+    let mut lifted = lifted_frame(builder, &name, std::iter::once(&input), result.clone(), span);
     let binding = i64::from(arm.binding.0) + 2;
     let root = i64::from(arm.body.scope.0);
     let mut forbidden = Vec::new();

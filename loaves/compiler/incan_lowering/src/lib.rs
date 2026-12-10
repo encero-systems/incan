@@ -42,6 +42,7 @@ mod checked_values;
 mod class_inheritance;
 mod classes;
 mod closure_constructor;
+mod closure_evaluator;
 mod closure_lifting;
 mod closures;
 mod collections;

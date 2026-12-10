@@ -13,6 +13,8 @@ use incan_semantics_core::body_ir::{
 use crate::builtins::list_call;
 use crate::callable_values::{CallableView, owned_callable_value};
 use crate::checked_values::{partial_flags, scalar_place, target_read};
+use crate::closure_constructor::ClosureConstructor;
+use crate::closure_evaluator::ClosureEvaluator;
 use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
     exclusive_capture, function_assignment, packed_input, reference_capture,
@@ -268,11 +270,24 @@ pub fn lower_closure(
     }
     let name = format!("__incan_closure_{}{}", builder.name, builder.helper_site_suffix());
     let boxed = !capture_types.is_empty() || is_owned_callable(&place_type(&builder.locals, &target));
-    let storage =
-        boxed.then(|| prepare_environment_storage(builder, &target, &capture_types, closure, &signature, &flags));
-    let lifted = lift_closure(module, builder, &name, &capture_types, closure, &signature, span)?;
+    let constructor = boxed.then(|| {
+        let (send, sync) = prepare_environment_storage(builder, &target, &capture_types, closure, &signature, &flags)?;
+        Ok::<_, String>(ClosureConstructor::new(
+            &format!("{name}_new"),
+            &name,
+            &capture_types,
+            &signature,
+            closure.consumes_environment,
+            span,
+            send,
+            sync,
+            false,
+        ))
+    });
+    let evaluator = ClosureEvaluator::checked(&name, &capture_types, &signature, &flags, span)?;
+    let lifted = lift_closure(module, builder, evaluator, capture_types.len(), closure)?;
     synthesize(builder, lifted);
-    let Some(storage) = storage else {
+    let Some(constructor) = constructor else {
         let item = RvalueKind::FunctionItem(Callee {
             kind: CalleeKind::Planned(name.clone()),
             span: span.clone(),
@@ -291,11 +306,9 @@ pub fn lower_closure(
     construct_environment(
         builder,
         target,
-        &name,
+        constructor?,
         capture_types,
         operands,
-        closure,
-        storage?,
         signature,
         flags,
         span,
@@ -340,27 +353,15 @@ fn prepare_environment_storage(
 fn construct_environment(
     builder: &mut Builder,
     target: Place,
-    name: &str,
+    constructor: ClosureConstructor,
     capture_types: Vec<PlanType>,
     operands: Vec<Operand>,
-    closure: &ClosureExpression<'_>,
-    (native_send, native_sync): (bool, bool),
     signature: Vec<PlanType>,
     flags: Vec<bool>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let constructor_name = format!("{name}_new");
-    let constructor = closure_constructor(
-        &constructor_name,
-        name,
-        &capture_types,
-        &signature,
-        closure.consumes_environment,
-        span,
-        native_send,
-        native_sync,
-        false,
-    );
+    let constructor = constructor.lower();
+    let constructor_name = constructor.name.clone();
     let object_type = constructor.return_type.clone();
     synthesize(builder, constructor);
     drop_owned(builder, target.local, span);
@@ -470,24 +471,21 @@ fn captured_value_carrier(builder: &Builder, capture: &SourceOperand, binding: L
 fn lift_closure(
     module: &BodyIrModule,
     builder: &mut Builder,
-    name: &str,
-    captures: &[PlanType],
+    evaluator: ClosureEvaluator,
+    capture_count: usize,
     closure: &ClosureExpression<'_>,
-    signature: &[PlanType],
-    span: &SourceSpan,
 ) -> Result<Function, String> {
-    let supplied_flags = default_flags(closure.parameters).iter().filter(|flag| **flag).count();
-    if closure.parameters.len() + supplied_flags + 1 != signature.len() {
-        return Err("invalid Body IR closure parameter count".into());
-    }
-    let Some((result, inputs)) = signature.split_last() else {
-        return Err("invalid Body IR closure parameter count".into());
-    };
-    let mut arguments = captures.to_vec();
-    arguments.extend_from_slice(inputs);
+    let abi = evaluator.signature();
+    let arguments = abi.parameters;
     let count = plan_index(arguments.len());
-    let lifted_parameters = argument_parameters(&arguments, span);
-    let mut lifted = lifted_frame(builder, name, &arguments, result.clone(), span);
+    let span = abi.span;
+    let mut lifted = lifted_frame(
+        builder,
+        abi.name,
+        arguments.iter().map(|parameter| &parameter.ty),
+        abi.return_type.clone(),
+        span,
+    );
     if let Some(owner) = &builder.callable_identity
         && let Some(index) = builder.program.body_indices.unique(owner)
         && module.bodies[index].has_checked_nested_callables()
@@ -495,11 +493,12 @@ fn lift_closure(
         lifted.callable_identity = Some(owner.clone());
     }
     lifted.consuming_closure_frame = closure.consumes_environment;
-    for (index, captured_local) in closure.capture_locals.iter().enumerate().take(captures.len()) {
+    for (index, captured_local) in closure.capture_locals.iter().enumerate().take(capture_count) {
         let destination = i64::from(captured_local.0) + 1 + count;
         // A borrowed capture retains the reference that the callback lends to this invocation.
-        let captured = if borrowed_capture(&arguments[index]) {
-            arguments[index].clone()
+        let argument = &arguments[index].ty;
+        let captured = if borrowed_capture(argument) {
+            argument.clone()
         } else {
             lifted.locals[table_position(destination)].ty.clone()
         };
@@ -507,7 +506,7 @@ fn lift_closure(
             &mut lifted,
             destination,
             plan_index(index) + 1,
-            &arguments[index],
+            argument,
             &captured,
             span,
         )?;
@@ -516,8 +515,8 @@ fn lift_closure(
         module,
         &mut lifted,
         closure.parameters,
-        &arguments,
-        captures.len(),
+        arguments,
+        capture_count,
         count,
         span,
     )?;
@@ -536,14 +535,7 @@ fn lift_closure(
         synthesize(builder, function);
     }
     adopt_lifted(builder, &mut lifted);
-    Ok(Function::new(
-        name.to_owned(),
-        lifted_parameters,
-        result.clone(),
-        lifted.locals,
-        lifted.blocks,
-        span.clone(),
-    ))
+    Ok(evaluator.finish(lifted.locals, lifted.blocks))
 }
 
 /// Bind each closure parameter from its argument, after the captures; a defaulted one reads its supplied flag first.
@@ -551,7 +543,7 @@ fn bind_closure_parameters(
     module: &BodyIrModule,
     lifted: &mut Builder,
     parameters: &[CallableParam],
-    arguments: &[PlanType],
+    arguments: &[Parameter],
     start: usize,
     count: i64,
     span: &SourceSpan,
@@ -562,7 +554,7 @@ fn bind_closure_parameters(
         if let CallableParamDefault::Required = parameter.default {
             let declared = lifted.locals[table_position(destination)].ty.clone();
             // A closure checked against a callable type whose input is `mut` takes that input as the borrow too.
-            let mutable = parameter.mutable || parameter_storage_type(&declared, true) == arguments[position];
+            let mutable = parameter.mutable || parameter_storage_type(&declared, true) == arguments[position].ty;
             let mut storage = parameter_storage_type(&declared, mutable);
             if parameter.native_owned || parameter.input_access != IncanInputAccess::Inferred {
                 storage = packed_input(
@@ -574,11 +566,11 @@ fn bind_closure_parameters(
                 )?;
             }
             let argument = plan_index(position) + 1;
-            bind_closure_input(lifted, destination, argument, &arguments[position], &storage, span)?;
+            bind_closure_input(lifted, destination, argument, &arguments[position].ty, &storage, span)?;
             position += 1;
         } else {
             // The supplied flag comes first, then the value it describes.
-            let value_type = arguments[position + 1].clone();
+            let value_type = arguments[position + 1].ty.clone();
             let flag_slot = plan_index(position) + 1;
             bind_defaulted_parameter(module, lifted, parameter, destination, flag_slot, value_type, span)?;
             position += 2;
@@ -605,10 +597,10 @@ fn argument_parameters(arguments: &[PlanType], span: &SourceSpan) -> Vec<Paramet
 /// The enclosing locals keep their Body IR slots behind the arguments, so the lifted statements lower with the
 /// ordinary local offset. An enclosing frame that is itself lifted, such as a generator-expression step whose later
 /// clause lifts another, contributes its Body IR slots without its own arguments.
-pub fn lifted_frame(
+pub fn lifted_frame<'a>(
     builder: &Builder,
     name: &str,
-    arguments: &[PlanType],
+    arguments: impl ExactSizeIterator<Item = &'a PlanType>,
     result: PlanType,
     span: &SourceSpan,
 ) -> Builder {
@@ -618,7 +610,7 @@ pub fn lifted_frame(
         ty: result,
         span: span.clone(),
     });
-    locals.extend(arguments.iter().map(|argument| Local {
+    locals.extend(arguments.map(|argument| Local {
         ty: argument.clone(),
         span: span.clone(),
     }));
@@ -890,7 +882,7 @@ fn lift_generator_step(
     arguments.push(step.item);
     let mut bindings = step.capture_locals;
     bindings.push(step.item_local);
-    let mut lifted = lifted_frame(builder, step.name, &arguments, step.result.clone(), span);
+    let mut lifted = lifted_frame(builder, step.name, arguments.iter(), step.result.clone(), span);
     lifted.step_element = Some(generator_element(&leaf, depth));
     lifted.step_clauses = later_clauses(block);
     bind_step_arguments(&mut lifted, &arguments, &bindings, capture_count, span)?;
