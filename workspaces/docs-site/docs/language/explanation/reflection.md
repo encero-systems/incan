@@ -57,7 +57,7 @@ Each overload declares its result type. A symbol alias such as `safe_cast = alia
 
 The typed `Walk` and `Reconstruct` protocols let a library use the adopter's own code to visit or restore its stored representation. They are distinct from public-field inspection. Importing the protocols does not generate those members or make scalars and containers adopt them. Automatic adoption and complete stored-field generation are separate compiler work. The public [protocol reference](../reference/stdlib/reflection.md#handwritten-typed-value-protocols) lists the handwritten API.
 
-The compiler supplies checked `FieldInfo` for public field inspection. A nominal field's `stored_type` includes the referenced model or enum's selector when its package declares a scoped name and a registry identity. Scripts and packages without a canonical identity have no such nominal selector. A handwritten shape describes the representation its callbacks visit. `DecimalValue` preserves the exact coefficient and declared scale.
+The compiler supplies checked `FieldInfo` for public field inspection. A nominal field's `stored_type` includes the referenced model or enum's selector when its package declares a scoped name and a registry identity. Scripts and packages without a canonical identity have no nominal selector. A handwritten shape describes the representation its callbacks visit. Its declaration identity stays stable across generic instantiations, while its selector includes the concrete arguments. The structural spelling describes the stored fields and types that a format can use to compute a schema hash. `DecimalValue` preserves the exact coefficient and declared scale.
 
 ## Authorizing restored records
 

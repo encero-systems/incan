@@ -42,10 +42,11 @@ model TypedI8 with Reconstruct:
         """Describe the scalar spelling used by the caller's field description."""
         return ShapeInfo(
             name="TypedI8",
-            identity=b"",
+            identity=None,
             renamed_from=NO_RENAMES,
             renamed_from_lifecycle=None,
-            spelling="i8",
+            selector=None,
+            spelling=Some("i8"),
             fields=NO_FIELDS,
             variants=NO_VARIANTS,
         )
@@ -73,10 +74,11 @@ model TypedAmount with Reconstruct:
         """Return the caller-owned closed selector and exact root field metadata."""
         return ShapeInfo(
             name="TypedAmount",
-            identity=b"record\x00",
+            identity=Some(b"record"),
             renamed_from=NO_RENAMES,
             renamed_from_lifecycle=None,
-            spelling="record@7265636f726400",
+            selector=Some("record@7265636f7264"),
+            spelling=None,
             fields=AmountLayout.__fields__(),
             variants=NO_VARIANTS,
         )

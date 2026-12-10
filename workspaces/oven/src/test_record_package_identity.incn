@@ -12,7 +12,7 @@ const REGISTRY: str = "sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa6
 const OTHER_REGISTRY: str = "sha256:0073f8c44b82ef7f3f0fd95558bfe9261e8500a2de9e214bc1983cad43c57a67"
 const CUSTOMER: str = "pub model Customer:\n    pub name: Option[str] = None\n"
 const PROBE: str = """
-from std.primitives.crumb import CrumbFailure
+from std.primitives.crumb import Budget, CrumbFailure
 from std.primitives.crumb.typed_cells import model_key
 from std.primitives.reflection import FieldInfo, ShapeInfo, VariantInfo
 
@@ -30,19 +30,23 @@ def main() -> None:
         None =>
             shape = ShapeInfo(
                 name="Customer",
-                identity=b"",
+                identity=None,
                 identity_absence=Some(info.extra["stored_identity_absence"]),
                 renamed_from=NO_RENAMES,
                 renamed_from_lifecycle=None,
-                spelling="",
+                selector=None,
+                spelling=None,
                 fields=NO_FIELDS,
                 variants=NO_VARIANTS,
             )
-            match model_key(shape):
-                Ok(_) => assert false, "an empty shape identity was accepted"
-                Err(error) =>
-                    assert error.kind == CrumbFailure.MissingModelIdentity
-                    println(error.detail)
+            match Budget.create(1048576, 1048576, 64):
+                Err(error) => assert false, error.message()
+                Ok(budget) =>
+                    match model_key(shape, budget):
+                        Ok(_) => assert false, "an absent shape identity was accepted"
+                        Err(error) =>
+                            assert error.kind == CrumbFailure.MissingModelIdentity
+                            println(error.detail)
 """
 
 const SELECTION: str = """
@@ -241,7 +245,9 @@ def main() -> Result[None, str]:
     arguments = args().map_err((error) => str(error))?
     if len(arguments) > 1:
         assert len(arguments) == 3
-        record_io(arguments[1], Path(arguments[2]), selected.split("|")[0])?
+        match Envelope.__fields__()[0].stored_type:
+            Some(selector) => record_io(arguments[1], Path(arguments[2]), selector)?
+            None => return Err("customer selector is absent")
         println(arguments[1])
     println(selected)
     return Ok(None)

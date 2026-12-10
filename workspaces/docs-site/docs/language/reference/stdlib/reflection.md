@@ -144,11 +144,24 @@ A present optional field is `Some(None)` when `V=Option[T]`; a missing field is 
 
 ### Shape carriers
 
-`ShapeInfo` fields are `name: FrozenStr`, `identity: FrozenBytes`, `renamed_from: FrozenList[FrozenStr]`, `renamed_from_lifecycle: Option[LifecycleInfo]`, `spelling: FrozenStr`, `fields: FrozenList[FieldInfo]`, `variants: FrozenList[VariantInfo]` and `identity_absence: Option[FrozenStr]`. The last field defaults to `None` and carries the cause of an absent selector when known. Static `ShapeInfo.of[T with Walk]() -> ShapeInfo` calls the adopter's `__shape__()`.
+| `ShapeInfo` field | Type | Contract |
+|---|---|---|
+| `name` | `FrozenStr` | Type name for diagnostics |
+| `identity` | `Option[FrozenBytes]` | Six-byte declaration identity for a stored model or enum with a canonical package identity, otherwise `None` |
+| `renamed_from` | `FrozenList[FrozenStr]` | Earlier declaration names in chronological order |
+| `renamed_from_lifecycle` | `Option[LifecycleInfo]` | Lifecycle labels attached to the declaration's rename |
+| `selector` | `Option[FrozenStr]` | Stored-type selector including any concrete type arguments, when the closed type has a persistent selector |
+| `spelling` | `Option[FrozenStr]` | Structural spelling when the type has one |
+| `fields` | `FrozenList[FieldInfo]` | Stored fields in ascending identity order |
+| `variants` | `FrozenList[VariantInfo]` | Enum variants in ascending identity order |
+| `declarations` | `FrozenList[ShapeInfo]` | Other model and enum shapes named by reachable stored selectors, once each in selector order. Entries have empty `declarations`. Defaults to an empty list |
+| `identity_absence` | `Option[FrozenStr]` | Cause of an absent selector when known. Defaults to `None` |
+
+Static `ShapeInfo.of[T with Walk]() -> ShapeInfo` calls the adopter's `__shape__()`.
 
 `VariantInfo` fields are `name: FrozenStr`, `identity: FrozenBytes`, `description: Option[FrozenStr]`, `fields: FrozenList[FieldInfo]`, `extra: FrozenDict[FrozenStr, FrozenStr]`, `renamed_from: FrozenList[FrozenStr]` and `renamed_from_lifecycle: Option[LifecycleInfo]`. All are supplied explicitly.
 
-`LifecycleInfo` has `since`, `retire_in`, `message`, `by` and `issue`, each `Option[FrozenStr]`, defaulting to None. Its derived equality compares all five fields. Field, shape and variant records use this same carrier; an explicitly empty label stays `Some("")`. These are descriptive facts, not authorization. The complete shape's closed nominal identity and its structural spelling have different meanings; neither is recovered from its display name.
+`LifecycleInfo` has `since`, `retire_in`, `message`, `by` and `issue`, each `Option[FrozenStr]`, defaulting to `None`. Its derived equality compares all five fields. Field, shape and variant records use this same carrier. An explicitly empty label stays `Some("")`.
 
 ### `DecimalValue`
 

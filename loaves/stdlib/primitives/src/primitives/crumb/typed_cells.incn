@@ -10,8 +10,10 @@ from crate.primitives.crumb.encoding_errors import BinaryError
 from crate.primitives.crumb.encoding_index import CellIndex, RecordIndex, bit, rank, read_index, read_record_index, selected
 from crate.primitives.crumb.errors import CrumbError, CrumbFailure
 from crate.primitives.crumb.framing import frame
+from crate.primitives.crumb.identity import closed_selector
 from crate.primitives.crumb.scalar_cells import integer_cell, decimal_native_cell
 from crate.primitives.crumb.scalar_read import typed_integer, typed_boolean, typed_text, typed_bytes, typed_decimal
+from crate.primitives.crumb.selectors import parse_type
 from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
 from crate.primitives.crumb.values import IntegerValue
 from crate.primitives.reflection import DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, VariantInfo, Walk, Walker
@@ -19,25 +21,38 @@ from crate.primitives.text import copy_frozen_bytes, encode_utf8
 from crate.primitives.views import MappedView
 
 
-pub def model_key(shape: Borrowed[ShapeInfo]) -> Result[bytes, CrumbError]:
-    """Require the closed selector of a model before looking up or matching its stored description."""
-    key = copy_frozen_bytes(shape.identity)
-    if len(key) == 0:
-        detail = match shape.identity_absence:
-            Some(cause) => str(cause)
-            None => "the shape supplies no closed model selector"
-        return Err(
-            CrumbError(
-                kind=CrumbFailure.MissingModelIdentity,
-                detail=detail,
-            ),
-        )
-    return Ok(key)
+pub def model_key(shape: Borrowed[ShapeInfo], mut budget: Budget) -> Result[bytes, CrumbError]:
+    """
+    Resolve a shape's closed Crumb key.
+
+    1. Require both the declaration identity and the closed selector.
+    2. Parse the selector and check that it names the declared model.
+    """
+    # 1. A shape with no persisted identity cannot select a Crumb description.
+    identity = match shape.identity:
+        Some(identity) => identity
+        None => return Err(missing_model_identity(shape))
+    spelling = match shape.selector:
+        Some(spelling) => spelling
+        None => return Err(missing_model_identity(shape))
+
+    # 2. Keep the existing Crumb key framing, including each concrete type argument.
+    node = parse_type(str(spelling), budget)?
+    match node:
+        TypeNode.Nominal(NominalKind.Record, _, Some(selected), _) =>
+            if selected != copy_frozen_bytes(identity):
+                return Err(CrumbError.invalid_input("model selector identity"))
+        _ => return Err(CrumbError.invalid_input("model selector"))
+    return closed_selector(node, budget)
 
 
-pub def match_model_key(shape: Borrowed[ShapeInfo], written: Borrowed[StoredDescription]) -> Result[None, CrumbError]:
+pub def match_model_key(
+    shape: Borrowed[ShapeInfo],
+    written: Borrowed[StoredDescription],
+    mut budget: Budget,
+) -> Result[None, CrumbError]:
     """Require the written and requested closed selectors to identify the same model."""
-    if model_key(shape)? != written.key:
+    if model_key(shape, budget)? != written.key:
         return Err(
             CrumbError(
                 kind=CrumbFailure.ModelIdentityMismatch,
@@ -45,6 +60,14 @@ pub def match_model_key(shape: Borrowed[ShapeInfo], written: Borrowed[StoredDesc
             ),
         )
     return Ok(None)
+
+
+def missing_model_identity(shape: Borrowed[ShapeInfo]) -> CrumbError:
+    """Keep the declaring package's refusal reason when the compiler supplies one."""
+    detail = match shape.identity_absence:
+        Some(cause) => str(cause)
+        None => "the shape supplies no closed model selector"
+    return CrumbError(kind=CrumbFailure.MissingModelIdentity, detail=detail)
 
 
 pub model TypedRootCell:
@@ -296,7 +319,7 @@ pub class TypedCellWriter with Walker[CrumbError]:
         description = self.writer_description()?
         if description.kind != NominalKind.Record or self.model_begun:
             return Err(CrumbError.invalid_input("typed root model shape"))
-        match_model_key(shape, description)?
+        match_model_key(shape, description, self.budget)?
         self.model_begun = true
         self.field_cells = []
         self.field_present = []
@@ -628,7 +651,7 @@ pub class TypedCellSource with Source[CrumbError]:
         description = self.source_description()?
         if description.kind != NominalKind.Record or self.model_begun:
             return Err(CrumbError.invalid_input("typed root model shape"))
-        match_model_key(shape, description)?
+        match_model_key(shape, description, self.budget)?
         if len(self.column_views) == 0:
             mut cursor = EncodingCursor.create(self.view, self.origin).map_err(as_crumb)?
             self.record = Some(read_record_index(description.fields, cursor, self.budget).map_err(as_crumb)?)

@@ -79,7 +79,8 @@ pub class TypedColumnWriter:
     pub def root(self, shape: ShapeInfo) -> Result[TypedCellWriter, CrumbError]:
         """Return a Walker bound to one exact caller-supplied root description."""
         mut budget = self.budget.snapshot()
-        description = slot(self.dictionary, model_key(shape)?, budget)?
+        key = model_key(shape, budget)?
+        description = slot(self.dictionary, key, budget)?
         return Ok(TypedCellWriter.create_root(self.dictionary.entries[description], budget.snapshot()))
 
     pub def append(mut self, writer: TypedCellWriter) -> Result[None, CrumbError]:
@@ -203,7 +204,7 @@ pub class TypedColumnReader:
             return Err(CrumbError.invalid_input("typed column description"))
         group = self.groups[selected_group]
         description = self.dictionary.entries[group.description]
-        match_model_key(shape, description)?
+        match_model_key(shape, description, budget)?
         logical = index - group.start
         mut views: list[MappedView] = []
         mut origins: list[int] = []

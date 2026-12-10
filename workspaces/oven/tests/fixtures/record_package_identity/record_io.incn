@@ -3,10 +3,9 @@
 from std.fs import Path
 from std.primitives.crumb import Budget, CrumbError
 from std.primitives.crumb.descriptions import Description, DescriptionMode
-from std.primitives.crumb.identity import closed_selector
 from std.primitives.crumb.registrations import KindRegistry
-from std.primitives.crumb.selectors import parse_type
 from std.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
+from std.primitives.crumb.typed_cells import model_key
 from std.primitives.crumb.values import Metadata, MetadataEntry
 from std.primitives.reflection import FieldInfo, ShapeInfo, VariantInfo
 from std.primitives.text import copy_frozen_bytes
@@ -14,27 +13,28 @@ from std.primitives.views import MappedFile
 
 
 const KEY: FrozenBytes = b"\xc3\x36\x56\x33\x62\xdb\x00"
+const IDENTITY: FrozenBytes = b"\xc3\x36\x56\x33\x62\xdb"
 const NO_RENAMES: FrozenList[FrozenStr] = []
 const NO_FIELDS: FrozenList[FieldInfo] = []
 const NO_VARIANTS: FrozenList[VariantInfo] = []
 
 
-pub def record_io(action: str, path: Path, selector: str) -> Result[None, str]:
+pub def record_io(action: str, path: Path, selector: FrozenStr) -> Result[None, str]:
     """Require the reflected selector when writing or opening an independently encoded record."""
     mut budget = crumb(Budget.create(1048576, 1048576, 64))?
-    value_type = crumb(parse_type(selector, budget))?
-    key = crumb(closed_selector(value_type, budget))?
-    assert key == copy_frozen_bytes(KEY), selector
     registry = crumb(KindRegistry.create([], budget))?
     shape = ShapeInfo(
         name="Customer",
-        identity=KEY,
+        identity=Some(IDENTITY),
         renamed_from=NO_RENAMES,
         renamed_from_lifecycle=None,
-        spelling="",
+        selector=Some(selector),
+        spelling=None,
         fields=NO_FIELDS,
         variants=NO_VARIANTS,
     )
+    key = crumb(model_key(shape, budget))?
+    assert key == copy_frozen_bytes(KEY), str(selector)
     if action == "write":
         mut writer = crumb(TypedRowWriter.create([description(key)], registry, false, budget))?
         mut root = crumb(writer.root(shape))?
