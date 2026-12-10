@@ -35,8 +35,17 @@ pub fn compile_scoped(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         return Err("usage: --rust-scoped PROJECT SOURCE_ROOT RUSTC_ARGS...".into());
     };
     let scope = SourceScope::new(Path::new(project), Path::new(root))?;
+    let (mixed, rustc_arguments) = match rustc_arguments {
+        [flag, unit, args @ ..] if flag == "--incan-mixed-declarations" => {
+            let plan = crate::rust_imports::mixed_dependency_declarations(unit, args)?;
+            let (_, rustc_arguments) = incan_driver::sources::captured_source_options(args)?;
+            (Some(plan), rustc_arguments)
+        }
+        _ => (None, rustc_arguments),
+    };
     let mut callbacks = Observer {
         scope: Some(scope),
+        mixed,
         ..Observer::default()
     };
     compile_rustc(rustc_arguments, &mut callbacks)
@@ -56,6 +65,7 @@ fn run(arguments: &[String], codegen: bool) -> Result<(), Box<dyn std::error::Er
         codegen,
         environment,
         scope,
+        mixed: None,
     };
     compile_rustc(rustc_arguments, &mut callbacks)?;
     let observation = callbacks.observation.ok_or("Rust analysis produced no graph")??;
@@ -442,6 +452,7 @@ struct Observer {
     codegen: bool,
     environment: Vec<(String, String)>,
     scope: Option<SourceScope>,
+    mixed: Option<crate::rust_imports::MixedWrittenDeclarations>,
 }
 
 impl rustc_driver::Callbacks for Observer {
@@ -460,10 +471,30 @@ impl rustc_driver::Callbacks for Observer {
         }
     }
 
+    /// Resolve the mixed declaration surface in the dependency-only invocation using the ordinary AST hook.
+    fn after_crate_root_parsing(
+        &mut self,
+        compiler: &interface::Compiler,
+        krate: &mut rustc_ast::Crate,
+    ) -> rustc_driver::Compilation {
+        if let Some(written) = &self.mixed
+            && let Err(error) =
+                crate::declarations::mixed_items(krate, &written.plan, &compiler.sess.psess.attr_id_generator)
+        {
+            compiler.sess.dcx().fatal(error.to_string());
+        }
+        rustc_driver::Compilation::Continue
+    }
+
     /// Check selected include invocations before rustc can publish dep-info, metadata, or code.
     fn after_expansion(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
         if let Some(scope) = &self.scope {
             crate::rust_source_reach::verify(tcx, scope);
+        }
+        if let Some(written) = &self.mixed
+            && let Err(reason) = written.require_settled(tcx)
+        {
+            tcx.dcx().fatal(reason);
         }
         rustc_driver::Compilation::Continue
     }

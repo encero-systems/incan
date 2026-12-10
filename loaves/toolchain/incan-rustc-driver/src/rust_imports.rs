@@ -12,7 +12,315 @@ use incan_driver::sources::captured_source_options;
 use incan_driver::unit::UnitDescription;
 use incan_frontend::ast::{Declaration, ImportKind};
 use incan_frontend::parsed_module::ParsedModule;
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
+use rustc_hir::intravisit::{self, Visitor};
+use rustc_middle::ty::TyCtxt;
 use sha2::{Digest, Sha256};
+
+/// Written declarations available during expansion, and callable results that must be refused after resolution.
+pub(crate) struct MixedWrittenDeclarations {
+    pub(crate) plan: crate::plan::Plan,
+    unsettled: Vec<(String, String)>,
+}
+
+impl MixedWrittenDeclarations {
+    /// Identify a resolved Rust back-reference before diagnosing a cycle. The placeholder result of an unsettled
+    /// declaration can reach name resolution, but never checking or code generation.
+    pub(crate) fn require_settled(&self, tcx: TyCtxt<'_>) -> Result<(), String> {
+        let Some((name, dependency)) = self.unsettled.first() else {
+            return Ok(());
+        };
+        let target = resolved_local_function(tcx, std::iter::once(name.as_str()));
+        let caller = resolved_local_function(tcx, dependency.split("::").skip(1));
+        if let (Some(target), Some(caller)) = (target, caller) {
+            let mut reference = BackReference {
+                target: target.to_def_id(),
+                found: false,
+            };
+            reference.visit_body(tcx.hir_body_owned_by(caller));
+            if reference.found {
+                return Err(format!(
+                    "Incan declaration `{name}`: cyclic signature inference through Rust item `{dependency}`; declare an explicit native result instead of returning an inferred capturing callable"
+                ));
+            }
+        }
+        Err(format!(
+            "Incan declaration `{name}` needs an explicit native result for its callable before checking Rust item `{dependency}`"
+        ))
+    }
+}
+
+/// Resolve one admitted Rust module path to a local function without querying the crate-wide HIR inventory.
+fn resolved_local_function<'a>(tcx: TyCtxt<'_>, segments: impl Iterator<Item = &'a str>) -> Option<LocalDefId> {
+    let mut definition = CRATE_DEF_ID;
+    for segment in segments {
+        if tcx.def_kind(definition) != DefKind::Mod {
+            return None;
+        }
+        definition = tcx
+            .module_children_local(definition)
+            .iter()
+            .find(|child| child.ident.name.as_str() == segment)?
+            .res
+            .opt_def_id()?
+            .as_local()?;
+    }
+    (tcx.def_kind(definition) == DefKind::Fn).then_some(definition)
+}
+
+struct BackReference {
+    target: DefId,
+    found: bool,
+}
+
+impl<'tcx> Visitor<'tcx> for BackReference {
+    /// Check the resolved call path in the named Rust declaration, independent of Rust's body type tables.
+    fn visit_expr(&mut self, expr: &'tcx rustc_hir::Expr<'tcx>) {
+        use rustc_hir::{ExprKind, QPath};
+
+        if let ExprKind::Call(callee, _) = expr.kind
+            && let ExprKind::Path(QPath::Resolved(_, path)) = callee.kind
+            && path.res.opt_def_id() == Some(self.target)
+        {
+            self.found = true;
+        }
+        if !self.found {
+            intravisit::walk_expr(self, expr);
+        }
+    }
+}
+
+/// Dep-info discovery resolves the same Incan declarations as the mixed native build. No Incan bodies or
+/// Rust callable metadata is requested during this existing dependency-only invocation.
+pub(crate) fn mixed_dependency_declarations(
+    description: &str,
+    arguments: &[String],
+) -> Result<MixedWrittenDeclarations, Box<dyn std::error::Error>> {
+    let (capture, arguments) = captured_source_options(arguments)?;
+    let mut unit = UnitDescription::read(Path::new(description)).map_err(|error| error.message)?;
+    unit.captured_sources = capture.map(Path::to_path_buf);
+    let name = arguments
+        .windows(2)
+        .find(|options| options[0] == "--crate-name")
+        .and_then(|options| options.get(1))
+        .ok_or("mixed Rust dependency discovery needs a crate name")?;
+    let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
+    let modules = if unit.kind == incan_driver::unit::UnitKind::Library {
+        incan_driver::modules::collect_library_modules_detailed_with_vocabulary_source(
+            unit.source.clone(),
+            &session,
+            None,
+        )
+    } else {
+        collect_modules_detailed_with_session(unit.source.clone(), &session)
+    }
+    .map_err(|error| error.render_human())?;
+    Ok(mixed_declarations(
+        &modules,
+        name,
+        (unit.kind == incan_driver::unit::UnitKind::Library).then_some(unit.package.as_str()),
+    )?)
+}
+
+/// Project the written Incan declarations from the shared source collection. The normal native declaration
+/// emitter consumes this plan header before Rust expansion, and native compilation binds the full plan to it.
+pub(crate) fn mixed_declarations(
+    modules: &[ParsedModule],
+    rust_crate: &str,
+    package: Option<&str>,
+) -> Result<MixedWrittenDeclarations, String> {
+    use crate::plan::{Function, Plan};
+    use incan_frontend::typechecker::TypeChecker;
+    use incan_mir_plan_native::PlanExport;
+    use std::collections::BTreeSet;
+
+    let mut names = BTreeSet::new();
+    let mut functions = Vec::new();
+    let mut exports = Vec::new();
+    let mut unsettled = Vec::new();
+    for module in modules {
+        let mut checker = TypeChecker::new();
+        checker.set_current_module_path(Some(module.path_segments.clone()));
+        checker.set_current_package_identity(package.map(str::to_owned));
+        checker.collect_written_declarations(&module.ast);
+        for declaration in &module.ast.declarations {
+            let Declaration::Function(function) = &declaration.node else {
+                continue;
+            };
+            let failure = |reason: &str| {
+                format!(
+                    "{}: Incan declaration `{}`: {reason}",
+                    module.file_path.display(),
+                    function.name
+                )
+            };
+            let header = checker
+                .declaration_view()
+                .function(declaration.span)
+                .ok_or_else(|| failure("written signature is unavailable"))?;
+            if !names.insert(function.name.as_str()) {
+                return Err(failure("the shared Rust crate needs a unique Incan declaration name"));
+            }
+            if package.is_some()
+                && let Some(identity) = &header.identity
+            {
+                exports.push(PlanExport {
+                    name: incan_semantics_core::encode_incan_symbol_identity(identity),
+                    path: format!("crate::{}", function.name),
+                });
+            }
+            let dependency = inferred_callback_dependency(module, function, rust_crate);
+            functions.push(mixed_function(
+                module,
+                function,
+                declaration.span,
+                header,
+                rust_crate,
+                dependency.is_some(),
+            )?);
+            if let Some(dependency) = dependency {
+                unsettled.push((function.name.clone(), dependency));
+            }
+        }
+    }
+    let span = functions
+        .first()
+        .map(|function: &Function| function.span.clone())
+        .ok_or("the mixed unit has no Incan function declarations")?;
+    let mut plan = Plan::new(Vec::new(), Vec::new(), functions, Vec::new(), span);
+    plan.exports = exports;
+    Ok(MixedWrittenDeclarations { plan, unsettled })
+}
+
+/// Use the same context-free carrier projection as ordinary lowering, and leave body-dependent parameters to
+/// the checked native signature comparison. An unresolved annotation never enters Rust name resolution.
+fn mixed_function(
+    module: &ParsedModule,
+    function: &incan_frontend::ast::FunctionDecl,
+    span: incan_frontend::ast::Span,
+    header: &incan_frontend::typechecker::FunctionBindingInfo,
+    rust_crate: &str,
+    unresolved_result: bool,
+) -> Result<crate::plan::Function, String> {
+    use crate::plan::{Function, Parameter, PlanType, SourceSpan};
+    use incan_frontend::typechecker::semantic_type_from_resolved;
+
+    let position = module.source_positions.position_for_offset(&module.source, span.start);
+    let location = SourceSpan {
+        file: incan_mir_plan_native::SpanFile::new(module.file_path.to_string_lossy().into_owned()),
+        line: i64::try_from(position.line).map_err(|error| error.to_string())?,
+        column: i64::try_from(position.column).map_err(|error| error.to_string())?,
+    };
+    let project = |ty: &incan_frontend::symbols::ResolvedType| {
+        let projected = incan_lowering::context_free_type(&semantic_type_from_resolved(ty))?;
+        if matches!(
+            projected,
+            PlanType::Unit | PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::String
+        ) {
+            Ok(projected)
+        } else {
+            Err("the written type needs additional native declaration evidence".to_owned())
+        }
+    };
+    let error = |reason: String| {
+        format!(
+            "{}:{}:{}: Incan declaration `{}` cannot settle its signature before Rust crate `{rust_crate}`: {reason}",
+            location.file.as_str(),
+            location.line,
+            location.column,
+            function.name
+        )
+    };
+    if header.is_async || !function.type_params.is_empty() || !function.decorators.is_empty() {
+        return Err(error(
+            "the declaration needs an async, generic, or decorated carrier".into(),
+        ));
+    }
+    let parameters = header
+        .params
+        .iter()
+        .map(|parameter| {
+            let ty = project(&parameter.ty).map_err(&error)?;
+            if parameter.is_mut || parameter.has_default {
+                return Err(error(
+                    "the parameter needs a mutable or default argument carrier".into(),
+                ));
+            }
+            Ok(Parameter {
+                name: parameter
+                    .name
+                    .clone()
+                    .ok_or_else(|| error("the parameter has no binding".into()))?,
+                ty,
+                span: location.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let result = if unresolved_result {
+        PlanType::Unit
+    } else {
+        project(&header.return_type).map_err(&error)?
+    };
+    Ok(Function::new(
+        function.name.clone(),
+        parameters,
+        result,
+        Vec::new(),
+        Vec::new(),
+        location,
+    ))
+}
+
+/// Find the named same-Loaf Rust input of a capturing callable result. Its environment type is determined by
+/// checking the function body, so the written callable shape alone cannot supply Rust's early declaration.
+fn inferred_callback_dependency(
+    module: &ParsedModule,
+    function: &incan_frontend::ast::FunctionDecl,
+    rust_crate: &str,
+) -> Option<String> {
+    use incan_frontend::ast::{Expr, Type};
+    use incan_frontend::ast_walk::any_expr_in_body;
+
+    if !matches!(function.return_type.node, Type::Function(..))
+        || !any_expr_in_body(&function.body, |expression| matches!(expression, Expr::Closure(..)))
+    {
+        return None;
+    }
+    for declaration in &module.ast.declarations {
+        let Declaration::Import(import) = &declaration.node else {
+            continue;
+        };
+        let ImportKind::RustFrom {
+            crate_name,
+            path,
+            items,
+            ..
+        } = &import.kind
+        else {
+            continue;
+        };
+        if crate_name != rust_crate {
+            continue;
+        }
+        for item in items {
+            let binding = item.alias.as_ref().unwrap_or(&item.name);
+            if any_expr_in_body(&function.body, |expression| {
+                matches!(expression, Expr::Call(callee, ..)
+                    if matches!(&callee.node, Expr::Ident(name) if name == binding))
+            }) {
+                return Some(
+                    std::iter::once(crate_name.as_str())
+                        .chain(path.iter().map(String::as_str))
+                        .chain([item.name.as_str()])
+                        .collect::<Vec<_>>()
+                        .join("::"),
+                );
+            }
+        }
+    }
+    None
+}
 
 /// Print the source graph's Rust crate requests without checking Rust items or selecting artifacts. Oven resolves
 /// these requests before checking; parsing uses the same module collection and dependency vocabulary as compilation.

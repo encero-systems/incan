@@ -101,6 +101,47 @@ pub(crate) fn item(kind: ast::ItemKind, span: Span) -> Box<ast::Item> {
 /// Names a crate-root module that holds one partition of a unit's planned callables.
 pub(crate) const PARTITION_MODULE_PREFIX: &str = "__incan_unit_";
 
+/// The private owner of compiler-generated mixed-crate definitions.
+pub(crate) const GENERATED_MODULE: &str = "__incan_generated";
+
+/// Reserve the owner before resolution. Its compiler-private children enter HIR after Incan body checking.
+fn generated_module(span: Span) -> Box<ast::Item> {
+    let mut module = item(
+        ast::ItemKind::Mod(
+            ast::Safety::Default,
+            ident(GENERATED_MODULE, span),
+            ast::ModKind::Loaded(
+                ThinVec::new(),
+                ast::Inline::Yes,
+                ast::ModSpans {
+                    inner_span: span,
+                    inject_use_span: span,
+                },
+            ),
+        ),
+        span,
+    );
+    module.vis.kind = ast::VisibilityKind::Inherited;
+    module
+}
+
+/// Project the written Incan declarations before Rust expansion using the ordinary native declaration emitter.
+pub(crate) fn mixed_items(
+    krate: &mut ast::Crate,
+    plan: &crate::plan::Plan,
+    attributes: &ast::attr::AttrIdGenerator,
+) -> Result<(), crate::error::PlanError> {
+    let span = krate.spans.inner_span;
+    for declaration in &plan.functions {
+        krate.items.push(function(plan, declaration, span)?);
+    }
+    krate
+        .items
+        .extend(crate::library_exports::items(plan, &[], attributes, span)?);
+    krate.items.push(generated_module(span));
+    Ok(())
+}
+
 /// One module holding a group of callables with every crate-root name in scope, re-exported at the crate root so
 /// each callable keeps its root path. Returns the module and its root re-export.
 pub(crate) fn partition_module(index: usize, items: Vec<Box<ast::Item>>, span: Span) -> [Box<ast::Item>; 2] {

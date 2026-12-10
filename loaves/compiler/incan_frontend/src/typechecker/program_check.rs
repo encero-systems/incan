@@ -8,6 +8,14 @@ use super::{
 };
 
 impl TypeChecker {
+    /// Make the current module's written bindings available before native imports are settled. Signature
+    /// inference and body checking run in the ordinary program pipeline once both languages have declared
+    /// their items.
+    pub fn collect_written_declarations(&mut self, program: &Program) {
+        self.collect_declarations_for_check(&program.declarations);
+        self.resolve_forward_type_references(&program.declarations);
+    }
+
     /// Collect concrete declarations first, then resolve aliases and partials in dependency order.
     ///
     /// Aliases may target partials and partials may target aliases, so two fixed phases are insufficient. Retrying
@@ -367,8 +375,7 @@ impl TypeChecker {
 
         // First pass: collect concrete declarations, then aliases and partials after their possible targets are
         // available. Signatures that named a type declared further down the module now resolve to it (#1780).
-        self.collect_declarations_for_check(&program.declarations);
-        self.resolve_forward_type_references(&program.declarations);
+        self.collect_written_declarations(program);
         self.record_local_nominal_type_param_bounds(&program.declarations);
         // Every declaration is collected, so the signatures' hashed type parameters can be inferred before any body
         // or call is checked (#1758).
