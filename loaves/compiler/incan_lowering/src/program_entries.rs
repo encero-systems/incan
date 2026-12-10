@@ -1106,6 +1106,22 @@ struct SelectedTest<'a> {
     frames: Vec<(String, String)>,
 }
 
+/// The ABI facts the ordered test roster validates from either source of declarations.
+pub(crate) struct TestEntryAbi<'a> {
+    pub(crate) has_parameters: bool,
+    pub(crate) output: &'a PlanType,
+    pub(crate) is_async: bool,
+}
+
+/// Visit declarations of one evaluator without consuming or validating any executable.
+type VisitTestEntry<'a> = dyn FnMut(TestEntryAbi<'_>) -> Result<(), String> + 'a;
+
+/// Program and test selections settled before native injection.
+pub(crate) struct ResolvedEntries {
+    pub(crate) tests: Vec<String>,
+    pub(crate) programs: Option<Vec<String>>,
+}
+
 impl<'a> PlanEntries<'a> {
     /// Select entry frames by checked owner and keep only their native names across the Plan fold.
     pub(crate) fn select(
@@ -1140,43 +1156,64 @@ impl<'a> PlanEntries<'a> {
         Ok(Self { tests, programs })
     }
 
-    /// Bind the selected names to their finalized native signatures and retain a complete program when present.
+    /// Apply the same checked entry binding to the callable declarations in a completed Plan.
     pub(crate) fn apply(self, mut plan: Plan) -> Result<Option<Plan>, String> {
-        plan.tests = collected_test_entries(&self.tests, &plan.functions, &plan.enums)?;
-        let Some(programs) = self.programs? else {
+        let entries = self.resolve(&plan.enums, |evaluator, visit| {
+            for function in plan.functions.iter().filter(|function| function.name == evaluator) {
+                visit(TestEntryAbi {
+                    has_parameters: !function.parameters.is_empty(),
+                    output: &function.return_type,
+                    is_async: function.is_async,
+                })?;
+            }
+            Ok(())
+        })?;
+        let Some(programs) = entries.programs else {
             return Ok(None);
         };
+        plan.tests = entries.tests;
         plan.programs = programs;
         Ok(Some(plan))
+    }
+
+    /// Bind the selected names to their native signatures, preserving collected test order and refusal priority.
+    pub(crate) fn resolve(
+        self,
+        enums: &[EnumDeclaration],
+        declarations: impl FnMut(&str, &mut VisitTestEntry<'_>) -> Result<(), String>,
+    ) -> Result<ResolvedEntries, String> {
+        let tests = collected_test_entries(&self.tests, enums, declarations)?;
+        Ok(ResolvedEntries {
+            tests,
+            programs: self.programs?,
+        })
     }
 }
 
 /// Resolve zero-argument tests returning None or Result[None, E]; rustc's test harness reports Err as failure.
 fn collected_test_entries(
     tests: &[SelectedTest<'_>],
-    functions: &[FunctionSlot],
     enums: &[EnumDeclaration],
+    mut declarations: impl FnMut(&str, &mut VisitTestEntry<'_>) -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
     let mut entries = Vec::new();
     for SelectedTest { name, frames } in tests {
         let mut found = false;
         for (native, evaluator) in frames {
-            for function in functions {
-                if function.name != *evaluator {
-                    continue;
-                }
-                if !function.parameters.is_empty() || !test_return_type(&function.return_type, enums) {
+            declarations(evaluator, &mut |abi| {
+                if abi.has_parameters || !test_return_type(abi.output, enums) {
                     return Err(format!(
                         "unsupported test signature for {name}: requires () -> None or Result[None, E]"
                     ));
                 }
-                if function.is_async {
+                if abi.is_async {
                     entries.push(async_test_name(native));
                 } else {
                     entries.push(native.clone());
                 }
                 found = true;
-            }
+                Ok(())
+            })?;
         }
         if !found {
             return Err(format!("unsupported collected test body {name}"));

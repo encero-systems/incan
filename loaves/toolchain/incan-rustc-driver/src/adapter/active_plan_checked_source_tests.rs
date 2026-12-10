@@ -190,6 +190,7 @@ fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::erro
 fn prepare_frames(
     directory: &Path,
     kind: &str,
+    tests: &[&str],
 ) -> Result<(Plan, Vec<CallableHeader>, Arc<CheckedFrames>), Box<dyn std::error::Error>> {
     let receipt = std::fs::read(directory.join("receipt"))?;
     let receipt: CheckedFixtureReceipt = postcard::from_bytes(&receipt)?;
@@ -222,6 +223,7 @@ fn prepare_frames(
         sources: vec![source],
         files: vec![file.to_owned()],
         recorded_layouts: Arc::new(layouts),
+        tests: tests.iter().map(|name| (*name).to_owned()).collect(),
         ..Default::default()
     };
     let (pending, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, kind)?;
@@ -252,6 +254,8 @@ fn prepare_frames(
         source_span(file, 1, 1),
     );
     plan.statics = tables.statics;
+    plan.tests = tables.tests;
+    plan.programs = tables.programs.ok_or("checked fixture has no program entry")?;
     Ok((
         plan,
         postcard::from_bytes(&encoded)?,
@@ -341,7 +345,7 @@ impl RustcCallbacks for CheckedQueries {
 
 /// Prepare the native session's declarations and tracked inputs from a sealed checked fixture.
 fn checked_fixture_callbacks(directory: &Path) -> Result<(Callbacks, Arc<CheckedFrames>), Box<dyn std::error::Error>> {
-    let (plan, declarations, checked) = prepare_frames(directory, "library")?;
+    let (plan, declarations, checked) = prepare_frames(directory, "library", &[])?;
     let mut requirements = NativeRequirements::from_declarations(
         NativeUnitDeclarations::from(&plan),
         declarations
@@ -446,8 +450,8 @@ fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Res
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
     issue_fixture(directory, source)?;
-    let (tables, headers, checked) = prepare_frames(directory, "library")?;
-    let eager = eager_fixture_plan(directory, source, "library")?;
+    let (tables, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan(directory, source, "library", &[])?;
     assert!(
         headers
             .iter()
@@ -521,8 +525,9 @@ fn integer_entry_wrapper_keeps_its_checked_evaluator_pending() -> Result<(), Box
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
     issue_fixture(directory, source)?;
-    let (tables, headers, checked) = prepare_frames(directory, "program")?;
-    let eager = eager_fixture_plan(directory, source, "program")?;
+    let (tables, headers, checked) = prepare_frames(directory, "program", &[])?;
+    let eager = eager_fixture_plan(directory, source, "program", &[])?;
+    assert_eq!(tables.programs, eager.programs);
     assert!(
         tables.externals == eager.externals,
         "checked prologue changed the native runtime declarations"
@@ -614,11 +619,17 @@ fn declared_closure_constructors_supply_the_native_callback_abi() -> Result<(), 
 }
 
 /// Compare the checked handoff with the current eager unit contract using the same physical source.
-fn eager_fixture_plan(directory: &Path, source: &str, kind: &str) -> Result<Plan, Box<dyn std::error::Error>> {
+fn eager_fixture_plan(
+    directory: &Path,
+    source: &str,
+    kind: &str,
+    tests: &[&str],
+) -> Result<Plan, Box<dyn std::error::Error>> {
     let source_file = directory.join("lease.incn");
     let inputs = SourceInputs {
         sources: vec![source.to_owned()],
         files: vec![source_file.to_str().ok_or("invalid checked fixture path")?.to_owned()],
+        tests: tests.iter().map(|name| (*name).to_owned()).collect(),
         ..Default::default()
     };
     let UnitPlanning::Complete(Some(plan)) = unit_plan(
@@ -645,8 +656,9 @@ fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(),
         let directory = tempfile::tempdir()?;
         let directory = directory.path();
         issue_fixture(directory, source)?;
-        let (tables, headers, checked) = prepare_frames(directory, "program")?;
-        let eager = eager_fixture_plan(directory, source, "program")?;
+        let (tables, headers, checked) = prepare_frames(directory, "program", &[])?;
+        let eager = eager_fixture_plan(directory, source, "program", &[])?;
+        assert_eq!(tables.programs, eager.programs);
         assert_eq!(tables.externals, eager.externals);
         assert!(headers.iter().map(|frame| frame.name.as_str()).eq([
             "__incan_async_body_main",
@@ -679,6 +691,33 @@ fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(),
             postcard::to_allocvec(&*eager.functions[0])?
         );
     }
+    Ok(())
+}
+
+/// Resolve requested sync and coroutine tests in collection order without opening their executable rows.
+#[test]
+fn checked_test_roster_uses_only_declared_entry_signatures() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def zeta() -> None:\n    return None\n\nasync def alpha() -> Result[None, str]:\n    return Ok(None)\n\ndef invalid() -> int:\n    return 17\n";
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let tests = ["alpha", "zeta"];
+    let (plan, headers, checked) = prepare_frames(directory, "test", &tests)?;
+    let eager = eager_fixture_plan(directory, source, "test", &tests)?;
+    assert_eq!(plan.tests, ["__incan_test_alpha", "zeta"]);
+    assert_eq!(plan.tests, eager.tests);
+    assert!(plan.programs.is_empty());
+    assert!(headers.iter().any(|frame| frame.name == "__incan_test_alpha"));
+    assert!(checked.spool.scopes.lock().map_err(|why| why.to_string())?.is_empty());
+
+    let tests = ["invalid", "omitted"];
+    let prepared = prepare_frames(directory, "test", &tests)
+        .err()
+        .ok_or("prepared test roster accepted int output")?;
+    let eager = eager_fixture_plan(directory, source, "test", &tests)
+        .err()
+        .ok_or("eager test roster accepted int output")?;
+    assert_eq!(prepared.to_string(), eager.to_string());
     Ok(())
 }
 
@@ -761,8 +800,8 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
     issue_fixture(directory, source)?;
-    let (tables, headers, checked) = prepare_frames(directory, "library")?;
-    let eager = eager_fixture_plan(directory, source, "library")?;
+    let (tables, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan(directory, source, "library", &[])?;
     assert_eq!(tables.statics, eager.statics);
     assert_eq!(tables.externals, eager.externals);
     assert_eq!(headers.len(), 3);

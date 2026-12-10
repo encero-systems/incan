@@ -25,7 +25,9 @@ use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
-use crate::program_entries::{async_entry_name, async_export_name, no_emitted_frames, ordinary_body};
+use crate::program_entries::{
+    PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames, ordinary_body,
+};
 use crate::static_storage::{declare_computed_cell, static_source_position};
 use crate::{LoweringError, SourceInputs};
 
@@ -69,6 +71,10 @@ pub struct OrdinaryDeclarationTables {
     pub statics: Vec<StaticCell>,
     /// Number of source enums, the placement base for callable declarations and their bodies.
     pub source_enums: i64,
+    /// Ordered native test entry names admitted from the requested checked evaluators.
+    pub tests: Vec<String>,
+    /// Ordered native program entries. A selected program with no entry supplies `None`.
+    pub programs: Option<Vec<String>>,
 }
 
 /// One checked unit's selected ordinary frame declarations and their shared prepared lowering inputs.
@@ -223,12 +229,35 @@ impl PreparedOrdinaryFrames {
             &mut inventories.externals,
             source_enums,
         )?;
+        let entries = PlanEntries::select(
+            &prepared.context,
+            &prepared.program.body_indices,
+            &owners[entry],
+            kind,
+            &inputs.tests,
+        )?
+        .resolve(&inventories.enums, |evaluator, visit| {
+            for (position, name) in prepared.owners().enumerate() {
+                if name == evaluator {
+                    let signature = prepared.signature(position).map_err(String::from)?;
+                    let output = fold_native_type(signature.return_type, source_enums)?;
+                    visit(TestEntryAbi {
+                        has_parameters: !signature.parameters.is_empty(),
+                        output: &output,
+                        is_async: signature.is_async,
+                    })?;
+                }
+            }
+            Ok(())
+        })?;
         let declarations = OrdinaryDeclarationTables {
             models: inventories.models,
             enums: inventories.enums,
             externals: inventories.externals,
             statics,
             source_enums,
+            tests: entries.tests,
+            programs: entries.programs,
         };
         Ok((prepared, declarations))
     }
