@@ -1,6 +1,7 @@
 """Thin OS process facilities with an opaque retained child handle for disposable service startup."""
 
 from rust::std::env import VarError, current_exe, var as launch_variable
+from rust::std::env::consts import OS
 from rust::std::fs import File
 from rust::std::io import Error, Read
 from rust::std::os::unix::process import CommandExt
@@ -10,8 +11,27 @@ from std.tempfile import TemporaryDirectory
 from files import open_stream
 from home_paths import home, release_directory
 from request_environment import issuing_executable, temporary_root
-from pub::incan_platform.children import ChildTerminal, OwnedChild, spawn_unmasked, terminal_from_status
+from pub::incan_platform.children import (
+    ChildTerminal, OwnedChild, capture_contained, spawn_unmasked, terminal_from_status,
+)
 from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
+
+
+pub model CompilerGrant:
+    """The coordinator's selected filesystem reach for this compiler process."""
+
+    pub read: list[str]
+    pub write: list[str]
+    pub execute: list[str]
+    pub directories: list[str] = []
+
+
+pub model CompilerContainment:
+    """Evidence from the foreground start, bound to its retained child and coordinator grant."""
+
+    pub pid: int
+    pub mechanism: str
+    pub grant: CompilerGrant
 
 
 pub model CompilerOutput:
@@ -20,6 +40,7 @@ pub model CompilerOutput:
     pub terminal: ChildTerminal
     pub stdout: bytes
     pub stderr: bytes
+    pub containment: Option[CompilerContainment] = None
 
     pub def exited(self) -> bool:
         """Whether the compiler reported an exit code, including an ordinary failure."""
@@ -28,8 +49,26 @@ pub model CompilerOutput:
             _ => return false
 
 
-pub def capture_compiler(mut command: BorrowedMut[Command]) -> Result[CompilerOutput, Error]:
-    """Capture a compiler's streams with its OS terminal, preserving the distinction between an exit and a signal."""
+pub def capture_compiler(
+    mut command: BorrowedMut[Command], grant: Option[CompilerGrant] = None,
+) -> Result[CompilerOutput, Error]:
+    """
+    Start and capture a foreground compiler. Its typed terminal distinguishes an exit code from a signal.
+
+    A governed request installs its complete grant before the compiler can run, and carries the enforcing
+    mechanism and the retained child's PID with its result.
+    """
+    if let Some(selected) = grant:
+        pid, output = capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)?
+        mut mechanism = "Landlock/seccomp"
+        if OS == "macos":
+            mechanism = "sandbox-exec"
+        return Ok(CompilerOutput(
+            terminal=terminal_from_status(output.status),
+            stdout=output.stdout,
+            stderr=output.stderr,
+            containment=Some(CompilerContainment(pid=int(pid), mechanism=mechanism, grant=selected)),
+        ))
     output = command.output()?
     return Ok(
         CompilerOutput(terminal=terminal_from_status(output.status), stdout=output.stdout, stderr=output.stderr),

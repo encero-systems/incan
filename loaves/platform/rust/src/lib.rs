@@ -22,6 +22,9 @@ use std::sync::OnceLock;
 pub use filesystem_status::{anonymous_input_clock, read_followed_status, volume_scratch};
 pub use process_boundary::{dial_nonblocking, peer_pid, process_stamp, spawn_unmasked, wait_socket, write_socket};
 
+pub use compiler_containment::contained_compiler;
+
+mod compiler_containment;
 mod process_boundary;
 
 #[cfg(target_os = "macos")]
