@@ -770,4 +770,5 @@ sum! { TypeRef {
     MutParam = 0x4319f9302d74 { inner: 0x33bf6fbd7cd8 },
     Ownership = 0xc7d3acc826a8 { mode: 0xe642b12901a6, inner: 0x33bf6fbd7cd8 },
     Trait = 0x28e3e479e087 { identity: 0x689f6a627384 },
+    SignatureParam = 0xd6efb2b632b2 { name: 0x82a3537ff0db, kind: 0x0b27c158feb3, has_default: 0x682a777c2328, is_mut: 0xc57d21c0f95b, inner: 0x33bf6fbd7cd8 },
 } }

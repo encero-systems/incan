@@ -13,7 +13,7 @@ use super::{
     ImplementationTraitBoundOriginInfo, ImplementationTypeParamExport, ImplementationTypeParamInfo,
     MemberVisibilityExport, MethodExport, ModelExport, NewtypeConstraintExport, NewtypeExport,
     ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport,
-    ParamExport, ParamKindExport, PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
+    ParamExport, PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
     PresetModelFieldExport, PresetValueExport, PropertyExport, ReceiverExport, StaticExport, TraitExport,
     TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef, ValueEnumBacking, ValueEnumValue,
     type_ref_from_resolved,
@@ -60,6 +60,7 @@ pub(super) fn rewrite_type_ref_names(
         TypeRef::Ownership { inner, .. }
         | TypeRef::TypeToken { inner }
         | TypeRef::Ref { inner }
+        | TypeRef::SignatureParam { inner, .. }
         | TypeRef::MutParam { inner } => {
             rewrite_type_ref_names(inner, owner_module_path, public_names, source_paths_by_leaf);
         }
@@ -388,24 +389,13 @@ pub fn params_from_checked(params: &[CallableParam], defaults: &[Option<CheckedP
                 name: param.name.clone()?,
                 ty: type_ref_from_resolved(&param.ty),
                 surface_type_name: param.surface_type_name.clone(),
-                kind: param_kind_from_ast(param.kind),
+                kind: param.kind.into(),
                 has_default,
                 is_mut: param.is_mut,
                 default,
             })
         })
         .collect()
-}
-
-/// Convert an AST parameter kind into a library-manifest parameter kind.
-pub(super) fn param_kind_from_ast(kind: crate::ast::ParamKind) -> ParamKindExport {
-    match kind {
-        crate::ast::ParamKind::Normal => ParamKindExport::Normal,
-        crate::ast::ParamKind::PositionalOnly => ParamKindExport::PositionalOnly,
-        crate::ast::ParamKind::KeywordOnly => ParamKindExport::KeywordOnly,
-        crate::ast::ParamKind::RestPositional => ParamKindExport::RestPositional,
-        crate::ast::ParamKind::RestKeyword => ParamKindExport::RestKeyword,
-    }
 }
 
 /// Map a checked method receiver onto its manifest export form.

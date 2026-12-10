@@ -4,7 +4,7 @@
 //! storage spellings are unchanged.
 
 use crate::crumb_rows::{ModelField, model_description};
-use crate::namespace_schema::namespace_descriptions;
+use crate::namespace_schema::namespace_descriptions_for_signature;
 use crate::plan_wire_rows::{enum_schema, variant_schema};
 use internal_models_bindings::Description;
 
@@ -167,8 +167,8 @@ fn shape_location() -> Description {
     )
 }
 
-/// The closed description closure of a checked callable publication.
-pub fn callable_descriptions() -> Vec<Description> {
+/// The closed description closure of a checked callable publication and the TypeRef slot it inherits.
+pub fn callable_descriptions(rich: bool) -> (Vec<Description>, usize) {
     let envelope = model_description(
         CALLABLE_PRODUCT,
         "callable_products.Publication",
@@ -177,7 +177,8 @@ pub fn callable_descriptions() -> Vec<Description> {
             ModelField::new(b"produc", "product", "record@37214867b828"),
         ],
     );
-    let mut descriptions = namespace_descriptions();
+    let mut descriptions = namespace_descriptions_for_signature(rich);
+    let type_ref = descriptions.len() - 1;
     descriptions.extend([
         envelope,
         shape_location(),
@@ -188,5 +189,5 @@ pub fn callable_descriptions() -> Vec<Description> {
         shape_function_export(),
         shape_stable_declaration_id(),
     ]);
-    descriptions
+    (descriptions, type_ref)
 }

@@ -11,9 +11,8 @@ use super::{
     CanonicalIdentityExport, EnumValueExport, EnumValueTypeExport, ExportIdentityKind, ExportIdentityProjection,
     FieldExport, FunctionExport, ImplementationTraitBoundOriginExport, LibraryExports, LibraryManifest,
     LibraryManifestError, MemberVisibilityExport, MethodExport, NewtypeConstraintExport, ParamDefaultExport,
-    ParamExport, ParamKindExport, PartialTargetKindExport, PresetValueExport, PropertyExport, ReceiverExport,
-    TypeBoundExport, TypeParamExport, TypeRef, VisitTypeRefs, params_from_checked,
-    resolved_type_from_manifest_type_ref,
+    ParamExport, PartialTargetKindExport, PresetValueExport, PropertyExport, ReceiverExport, TypeBoundExport,
+    TypeParamExport, TypeRef, VisitTypeRefs, params_from_checked, resolved_type_from_manifest_type_ref,
 };
 use crate::library_exports::{
     CheckedAliasExport, CheckedClassExport, CheckedConstExport, CheckedEnumExport, CheckedEnumVariant,
@@ -621,13 +620,7 @@ fn params(values: &[ParamExport]) -> Vec<CallableParam> {
             name: Some(value.name.clone()),
             ty: resolved_type_from_manifest_type_ref(&value.ty),
             surface_type_name: value.surface_type_name.clone(),
-            kind: match value.kind {
-                ParamKindExport::Normal => crate::ast::ParamKind::Normal,
-                ParamKindExport::PositionalOnly => crate::ast::ParamKind::PositionalOnly,
-                ParamKindExport::KeywordOnly => crate::ast::ParamKind::KeywordOnly,
-                ParamKindExport::RestPositional => crate::ast::ParamKind::RestPositional,
-                ParamKindExport::RestKeyword => crate::ast::ParamKind::RestKeyword,
-            },
+            kind: value.kind.into(),
             has_default: value.has_default,
             is_partial_preset: false,
             is_mut: value.is_mut,

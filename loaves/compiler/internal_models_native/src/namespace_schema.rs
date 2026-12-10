@@ -10,6 +10,8 @@ use internal_models_bindings::Description;
 pub const NAMESPACE_SCHEMA: &[u8] = b"\xdf\x0a\xd6\xe4\x38\x80";
 pub const NAMESPACE_MODULE_NAME: &[u8] = b"\x2c\x96\x84\xb9\x61\xb6";
 pub const NAMESPACE_MODULE_PATH: &[u8] = b"\x81\x51\x94\x99\x5b\xb8";
+/// The additional variant in the checked namespace's callable signature dictionary.
+pub(crate) const SIGNATURE_PARAM: u64 = 0xd6ef_b2b6_32b2;
 
 include!("namespace_schema/shapes_access_mode_to_primitive_type.rs");
 include!("namespace_schema/shapes_incan_type_to_type_ref.rs");
@@ -46,6 +48,11 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
 
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
+    namespace_descriptions_for_signature(true)
+}
+
+/// Keep the original reference dictionary when a namespace has no rich callable parameters.
+pub(crate) fn namespace_descriptions_for_signature(rich: bool) -> Vec<Description> {
     vec![
         shape_access_mode(),
         shape_api_alias(),
@@ -136,8 +143,13 @@ pub fn namespace_descriptions() -> Vec<Description> {
         shape_type_bound_export(),
         shape_type_component(),
         shape_type_param_export(),
-        shape_type_ref(),
+        shape_type_ref(rich),
     ]
+}
+
+/// Describe the one added TypeRef variant for namespaces and callable publications that use it.
+pub(crate) fn rich_type_ref_description() -> Description {
+    shape_type_ref(true)
 }
 
 /// The root selector of a checked namespace interface row.

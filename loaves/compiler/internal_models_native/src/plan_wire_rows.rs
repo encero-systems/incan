@@ -69,8 +69,15 @@ pub struct PreparedWireReader {
     pub(crate) root: Vec<u8>,
     pub(crate) dictionary: Vec<Vec<u8>>,
     pub(crate) name: String,
+    /// One alternate authenticated description and the position it can replace.
+    revision: Option<(usize, Vec<u8>)>,
 }
-crate::incan_debug::incan_debug!(PreparedWireReader { root, dictionary, name });
+crate::incan_debug::incan_debug!(PreparedWireReader {
+    root,
+    dictionary,
+    name,
+    revision
+});
 
 impl PreparedWireReader {
     /// Authenticate complete owned bytes against the compiler's closed reference dictionary. `slots` receives the
@@ -101,6 +108,9 @@ impl PreparedWireReader {
         for entry in &self.dictionary {
             request.supply(entry.clone());
         }
+        if let Some((_, older)) = &self.revision {
+            request.supply(older.clone());
+        }
         let (remaining_bytes, remaining_elements) = codec_allowance(budget);
         request.allow(remaining_bytes, remaining_elements, depth_allowance(budget));
         let row = request.admit();
@@ -125,12 +135,24 @@ impl PreparedWireReader {
                 self.name
             ));
         }
+        let mut original_revision = false;
+        let mut alternate_revision = false;
         for index in 0..row.description_count() {
             let slot = row.reference_index(index);
             if slot < 0 {
                 return Err(format!("{} requires referenced compiler descriptions", self.name));
             }
+            if let Some((original, _)) = &self.revision {
+                original_revision |= slot == record_length(*original);
+                alternate_revision |= slot == record_length(self.dictionary.len());
+            }
             slots.push(slot);
+        }
+        if self.revision.is_some() && original_revision == alternate_revision {
+            return Err(format!(
+                "{} requires exactly one accepted declaration revision",
+                self.name
+            ));
         }
         Ok(row)
     }
@@ -146,7 +168,16 @@ impl PreparedWireReader {
             root: root.to_vec(),
             dictionary,
             name: name.to_owned(),
+            revision: None,
         })
+    }
+
+    /// Admit exactly one of two published descriptions for the same nominal slot.
+    pub(crate) fn with_revision(mut self, original: usize, alternate: Description) -> Result<Self, String> {
+        let mut budget = operation_budget(0)?;
+        let encoded = encode_metadata(&alternate.metadata, &mut budget).map_err(|error| crumb_message(&error))?;
+        self.revision = Some((original, encoded));
+        Ok(self)
     }
 }
 

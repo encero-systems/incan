@@ -141,6 +141,33 @@ pub enum ParamKindExport {
     KeywordOnly,
 }
 
+impl From<crate::ast::ParamKind> for ParamKindExport {
+    /// Publish the checked parameter role on a declaration or on a nested callable signature.
+    fn from(kind: crate::ast::ParamKind) -> Self {
+        use crate::ast::ParamKind;
+        match kind {
+            ParamKind::Normal => Self::Normal,
+            ParamKind::PositionalOnly => Self::PositionalOnly,
+            ParamKind::KeywordOnly => Self::KeywordOnly,
+            ParamKind::RestPositional => Self::RestPositional,
+            ParamKind::RestKeyword => Self::RestKeyword,
+        }
+    }
+}
+
+impl From<ParamKindExport> for crate::ast::ParamKind {
+    /// Recover the same source role when a consumer reads a checked declaration.
+    fn from(kind: ParamKindExport) -> Self {
+        match kind {
+            ParamKindExport::Normal => Self::Normal,
+            ParamKindExport::PositionalOnly => Self::PositionalOnly,
+            ParamKindExport::KeywordOnly => Self::KeywordOnly,
+            ParamKindExport::RestPositional => Self::RestPositional,
+            ParamKindExport::RestKeyword => Self::RestKeyword,
+        }
+    }
+}
+
 /// Exported function signature metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionExport {

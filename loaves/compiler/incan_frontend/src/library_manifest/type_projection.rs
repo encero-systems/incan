@@ -62,6 +62,7 @@ impl VisitTypeRefs for TypeRef {
             Self::Ownership { inner, .. }
             | Self::TypeToken { inner }
             | Self::Ref { inner }
+            | Self::SignatureParam { inner, .. }
             | Self::MutParam { inner } => inner.visit_type_refs(visit),
             Self::Tuple { elements } => elements.visit_type_refs(visit),
             Self::Named { .. }

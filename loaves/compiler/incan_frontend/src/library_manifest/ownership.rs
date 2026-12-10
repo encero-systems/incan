@@ -336,7 +336,7 @@ pub(crate) fn mark_types(contract: Option<&OwnershipExport>, params: &mut [super
 fn component<'a>(ty: &'a mut TypeRef, path: &[usize]) -> Option<&'a mut TypeRef> {
     // Callable mutation is parameter metadata, not an extra semantic type child.
     let ty = match ty {
-        TypeRef::MutParam { inner } => inner.as_mut(),
+        TypeRef::MutParam { inner } | TypeRef::SignatureParam { inner, .. } => inner.as_mut(),
         other => other,
     };
     let Some((&index, rest)) = path.split_first() else {
@@ -372,7 +372,7 @@ fn markers(
     path: &mut Vec<usize>,
     output: &mut Vec<(Option<usize>, Vec<usize>, OwnershipMode)>,
 ) {
-    if let TypeRef::MutParam { inner } = ty {
+    if let TypeRef::MutParam { inner } | TypeRef::SignatureParam { inner, .. } = ty {
         markers(inner, parameter, path, output);
         return;
     }
