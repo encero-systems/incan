@@ -60,6 +60,8 @@ pub struct FrameDemandFacts {
     pub carriers: Vec<FrameCarrierRead>,
     /// Method targets with the checked local or type token that proves their receiver.
     pub members: Vec<FrameMemberRead>,
+    /// Primitive facades selected directly by checked calls, with their original byte offsets.
+    pub runtime_calls: Vec<(String, usize)>,
 }
 
 /// One checked method invocation's receiver selection.
@@ -105,7 +107,7 @@ static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
     let mut descriptions = executable_type_descriptions(false);
     descriptions.push(model_description(
         ROOT,
-        "incan.compiler.namespace-nominal-frames/2",
+        "incan.compiler.namespace-nominal-frames/3",
         &[ModelField::new(
             b"frames",
             "frames",
@@ -114,7 +116,8 @@ static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
                 "list<tuple<option<string>,option<enum@b0e0f36c4c22>,list<enum@b0e0f36c4c22>,boolean>>,",
                 "tuple<boolean,list<tuple<u64,u64>>,",
                 "list<tuple<i64,option<string>,list<enum@b0e0f36c4c22>,option<u64>,boolean>>,",
-                "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>>>>",
+                "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>,",
+                "list<tuple<string,u64>>>>>",
             ),
         )],
     ));

@@ -20,7 +20,7 @@ use crate::operand_borrows::borrow_slice_operand;
 use crate::options::assign_carrier;
 use crate::sequence_builtins::text_argument;
 use crate::text_plan::owned_literal;
-use crate::text_primitives::decode_utf8 as primitive_decode_utf8;
+use crate::text_primitives::{NUL_TERMINATED_UTF8, decode_utf8 as primitive_decode_utf8};
 use crate::tuples::tuple_fields;
 
 /// Preserve the checked bridge operation and exact native storage.
@@ -167,7 +167,7 @@ fn make_string(
 ) -> Result<(), String> {
     let text = text_argument(builder, arguments, 0, span)?;
     let local = output.local;
-    let path = "incan_stdlib_primitives::nul_terminated_utf8";
+    let path = NUL_TERMINATED_UTF8;
     external_call(builder, path, vec![PlanType::StringRef], ty, vec![text], output, span);
     builder.owned.push(local);
     Ok(())

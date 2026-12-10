@@ -6,6 +6,7 @@
 //! validation, and plan assembly; program entries, function frames and each construct's lowering live in their own
 //! modules.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -46,7 +47,10 @@ use crate::program_entries::{
     validate_program_entry_selection,
 };
 use crate::project::{project_context, project_context_parallel};
-use crate::runtime_calls::selected_runtime_requirements;
+use crate::runtime_calls::{
+    DeclaredRuntimeUse, RuntimeDeclarations, ordinary_runtime_requirements, ordinary_runtime_uses,
+    selected_runtime_requirements,
+};
 use crate::runtime_layouts::runtime_zip_carriers;
 use crate::runtime_requirements::{RuntimeRequirement, RuntimeRetention};
 use crate::static_link_exports::publish_static_accessors;
@@ -77,6 +81,8 @@ pub struct UnitContinuation {
     closed_carrier_signatures: ClosedCarrierSignatures,
     /// A suspended generic instance pass appended nominals after these layouts were settled.
     layout_inputs_grew: bool,
+    /// A declaration-owned runtime demand suspended the unit before it could open its ordinary frames.
+    ordinary: Option<OrdinaryInputs<'static>>,
     pub models: Vec<ModelDeclaration>,
     pub enums: Vec<EnumDeclaration>,
     pub functions: Vec<FunctionSlot>,
@@ -253,6 +259,7 @@ pub fn program_context(
     let comparisons = comparison_functions(constructor_view, module, intrinsics)?;
     Ok(ProgramContext {
         body_indices,
+        runtime: Arc::new(RuntimeDeclarations::new(module)),
         nominal_signatures: Arc::default(),
         member_owners: Arc::default(),
         display_functions: Arc::new(display),
@@ -283,7 +290,7 @@ pub struct Inventories {
     pub instances: Vec<Instance>,
 }
 
-/// Lower a checked unit once, preserving ordinary frames when exact runtime declarations need resolution.
+/// Lower a checked unit in declaration order, resolving declaration-owned runtime demands before ordinary frames.
 fn lowered_plan(
     modules: &[BodyIrModule],
     inputs: &UnitInputs<'_>,
@@ -291,9 +298,6 @@ fn lowered_plan(
     admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, crate::LoweringError> {
     let trace = traced("INCAN_TRACE_LOWERING");
-    let sources = inputs.sources;
-    let files = inputs.files;
-    // 1. Validate the checked inputs and prepare their shared layouts.
     let PreparedLowering {
         entry,
         source_context,
@@ -305,53 +309,19 @@ fn lowered_plan(
         closed_carrier_signatures,
         constructors,
         unions,
-        mut intrinsics,
-        mut inventories,
+        intrinsics,
+        inventories,
         mut program,
     } = prepared_lowering(modules, inputs, trace)?;
     program.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
-    let mut emitted_frames = no_emitted_frames();
-    // 2. Lower ordinary frames and static initializers exactly once.
-    let instance_products = instance_transport(
+    let products = instance_transport(
         &context,
         inputs.scalar_products.clone(),
         &scalar_bodies,
         inputs.record_report.clone(),
         inputs.overflow_checks,
     );
-    let ordinary = planning_stage("settle_ordinary_plan_frames");
-    lower_ordinary_bodies(
-        &context,
-        &mut program,
-        &owners,
-        sources,
-        files,
-        entry,
-        inputs.kind,
-        inputs.tests,
-        &mut intrinsics,
-        &mut inventories,
-        &mut emitted_frames,
-        &unions,
-        trace,
-        inputs.scalar_products.clone(),
-        &scalar_bodies,
-        inputs.record_report.as_deref(),
-        admissions,
-    )?;
-    drop(ordinary);
-    let statics = lower_computed_statics(
-        &context,
-        &mut program,
-        &unions,
-        sources,
-        files,
-        &owners,
-        &mut intrinsics,
-        &mut inventories,
-        0,
-    )?;
-    let requirements = selected_runtime_requirements(&context, &inventories.externals, &inventories.functions)?;
+    let owner_count = owners.len();
     let finishing = Finishing {
         template_constructors: Arc::new(template_constructors),
         constructors,
@@ -360,24 +330,146 @@ fn lowered_plan(
         context,
         program,
         entry_owner: owners[entry].clone(),
-        entry_file: files[entry].clone(),
+        entry_file: inputs.files[entry].clone(),
         owners,
-        sources: sources.to_vec(),
-        files: files.to_vec(),
+        sources: Cow::Borrowed(inputs.sources),
+        files: Cow::Borrowed(inputs.files),
         intrinsics,
         closed_carrier_signatures,
         inventories,
-        emitted_frames,
-        statics,
+        emitted_frames: no_emitted_frames(),
+        statics: Vec::new(),
         unions,
         retained_nominals: nominal_instances,
-        products: instance_products,
+        products,
     };
-    if !requirements.is_empty() {
-        return Ok(UnitAttempt::NeedsRuntime(finishing.into_continuation(), requirements));
+    finishing.start_ordinary(
+        OrdinaryInputs {
+            entry,
+            tests: Cow::Borrowed(inputs.tests),
+            owner_count,
+            declared_runtime: None,
+            scalar_bodies,
+            scalar_products: inputs.scalar_products.clone(),
+            report: inputs.record_report.as_deref().map(Cow::Borrowed),
+        },
+        inputs.kind,
+        trace,
+        admissions,
+    )
+}
+
+/// Inputs kept only until the unit opens its ordinary frame roster.
+struct OrdinaryInputs<'a> {
+    entry: usize,
+    tests: Cow<'a, [String]>,
+    owner_count: usize,
+    declared_runtime: Option<Vec<DeclaredRuntimeUse>>,
+    scalar_bodies: BTreeMap<CompilerNodeId, String>,
+    scalar_products: Option<String>,
+    report: Option<Cow<'a, str>>,
+}
+
+impl OrdinaryInputs<'_> {
+    /// Move the ordinary options across a runtime suspension without borrowing the caller's stack.
+    fn retain(self) -> OrdinaryInputs<'static> {
+        OrdinaryInputs {
+            entry: self.entry,
+            tests: Cow::Owned(self.tests.into_owned()),
+            owner_count: self.owner_count,
+            declared_runtime: self.declared_runtime,
+            scalar_bodies: self.scalar_bodies,
+            scalar_products: self.scalar_products,
+            report: self.report.map(|report| Cow::Owned(report.into_owned())),
+        }
     }
-    // 3. Complete instances and publish the plan when no declaration resolution is needed.
-    close_unit_frames(finishing, inputs.kind, trace)
+}
+
+impl Finishing<'_> {
+    /// Resolve runtime uses from the declaration producers, then settle the ordinary roster once.
+    fn start_ordinary(
+        mut self,
+        mut inputs: OrdinaryInputs<'_>,
+        kind: &str,
+        trace: bool,
+        admissions: &mut PlanAdmissions,
+    ) -> Result<UnitAttempt, crate::LoweringError> {
+        let requirements = selected_runtime_requirements(
+            &self.context,
+            &self.program,
+            &self.inventories.externals,
+            &self.inventories.functions,
+        )?;
+        let requirements = if requirements.is_empty() {
+            if inputs.declared_runtime.is_none() {
+                inputs.declared_runtime = Some(ordinary_runtime_uses(
+                    &self.context,
+                    &self.program,
+                    &self.owners[..inputs.owner_count],
+                    &self.sources,
+                    &self.files,
+                    &self.emitted_frames,
+                    kind,
+                )?);
+            }
+            ordinary_runtime_requirements(
+                &self.context,
+                &self.program,
+                inputs.declared_runtime.as_deref().unwrap_or_default(),
+            )?
+        } else {
+            requirements
+        };
+        if !requirements.is_empty() {
+            let mut continuation = self.into_continuation();
+            continuation.ordinary = Some(inputs.retain());
+            return Ok(UnitAttempt::NeedsRuntime(continuation, requirements));
+        }
+        let declared_externals = self.inventories.externals.len();
+        let declared_functions = self.inventories.functions.len();
+        let ordinary = planning_stage("settle_ordinary_plan_frames");
+        lower_ordinary_bodies(
+            &self.context,
+            &mut self.program,
+            &self.owners[..inputs.owner_count],
+            &self.sources,
+            &self.files,
+            inputs.entry,
+            kind,
+            &inputs.tests,
+            &mut self.intrinsics,
+            &mut self.inventories,
+            &mut self.emitted_frames,
+            &self.unions,
+            trace,
+            inputs.scalar_products,
+            &inputs.scalar_bodies,
+            inputs.report.as_deref(),
+            admissions,
+        )?;
+        drop(ordinary);
+        self.statics = lower_computed_statics(
+            &self.context,
+            &mut self.program,
+            &self.unions,
+            &self.sources,
+            &self.files,
+            &self.owners,
+            &mut self.intrinsics,
+            &mut self.inventories,
+            0,
+        )?;
+        let requirements = selected_runtime_requirements(
+            &self.context,
+            &self.program,
+            &self.inventories.externals[declared_externals..],
+            &self.inventories.functions[declared_functions..],
+        )?;
+        if !requirements.is_empty() {
+            return Ok(UnitAttempt::NeedsRuntime(self.into_continuation(), requirements));
+        }
+        close_unit_frames(self, kind, trace)
+    }
 }
 
 /// A unit's checked inputs prepared for lowering: its contexts, layout tables, inventories and plan roots.
@@ -477,7 +569,7 @@ fn prepared_lowering(
     })
 }
 
-impl Finishing {
+impl Finishing<'_> {
     /// The preserved lowering state that resumes once its runtime declarations are resolved.
     fn into_continuation(self) -> UnitContinuation {
         UnitContinuation {
@@ -486,8 +578,8 @@ impl Finishing {
             entry_owner: self.entry_owner,
             entry_file: self.entry_file,
             owners: self.owners,
-            sources: self.sources,
-            files: self.files,
+            sources: self.sources.into_owned(),
+            files: self.files.into_owned(),
             context: self.context,
             template_references: self.template_references,
             constructors: self.constructors,
@@ -497,6 +589,7 @@ impl Finishing {
             intrinsic_layouts: self.intrinsics,
             closed_carrier_signatures: self.closed_carrier_signatures,
             layout_inputs_grew: false,
+            ordinary: None,
             models: self.inventories.models,
             enums: self.inventories.enums,
             functions: self.inventories.functions,
@@ -537,7 +630,7 @@ fn rebase_emitted_frames(context: &BodyIrModule, previous: &EmittedFrames) -> Em
 }
 
 /// Everything one attempt carries into its completion.
-struct Finishing {
+struct Finishing<'a> {
     template_constructors: Arc<ConstructorIndex>,
     constructors: Arc<ConstructorIndex>,
     source_context: Arc<BodyIrModule>,
@@ -545,8 +638,8 @@ struct Finishing {
     context: Arc<BodyIrModule>,
     program: ProgramContext,
     owners: Vec<String>,
-    sources: Vec<String>,
-    files: Vec<String>,
+    sources: Cow<'a, [String]>,
+    files: Cow<'a, [String]>,
     entry_owner: String,
     entry_file: String,
     intrinsics: Vec<EnumDeclaration>,

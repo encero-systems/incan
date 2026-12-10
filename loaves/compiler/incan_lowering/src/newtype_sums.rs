@@ -10,6 +10,8 @@ use crate::frame::{Builder, external_call, place_type};
 use crate::options::result_layout;
 use crate::sequence_builtins::argument_type;
 
+pub(crate) const CHECKED_SUM_RESULT: &str = "incan_native_runtime::checked_sum_result";
+
 /// Add already projected integer or float payloads through the selected primitive operation.
 pub fn lower_newtype_sum_add(
     builder: &mut Builder,
@@ -91,7 +93,7 @@ pub fn lower_newtype_sum_extract(
     let operands = fixed_arguments(builder, arguments, span)?;
     let type_arguments = vec![target.clone(), error];
     let parameters = vec![input, PlanType::String];
-    let path = "incan_native_runtime::checked_sum_result";
+    let path = CHECKED_SUM_RESULT;
     instantiated_external_call(
         builder,
         path,

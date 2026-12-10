@@ -4,10 +4,11 @@ use incan_mir_plan_native::{EnumDeclaration, PlanType, ZipCarrier};
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
+use crate::body_index::BodyIndex;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
-use crate::runtime_calls::runtime_body;
+use crate::runtime_calls::RuntimeDeclarations;
 use crate::symbols::model_symbol;
 use crate::tuples::tuple_element;
 use crate::unions::collect_unions;
@@ -16,12 +17,14 @@ use crate::unions::collect_unions;
 pub fn runtime_zip_carriers(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
+    bodies: &BodyIndex,
+    runtime: &RuntimeDeclarations,
     intrinsics: &[EnumDeclaration],
 ) -> Result<Vec<ZipCarrier>, String> {
-    let Some(body) = runtime_body(module, "incan_native_runtime::zip_lists")? else {
+    let Some(body) = runtime.body(module, bodies, "incan_native_runtime::zip_lists")? else {
         return Ok(Vec::new());
     };
-    let owner = zip_result_identity(&body.return_type, &body)?;
+    let owner = zip_result_identity(&body.return_type, body)?;
     closed_zip_carriers(constructors, module, &owner, intrinsics)
 }
 

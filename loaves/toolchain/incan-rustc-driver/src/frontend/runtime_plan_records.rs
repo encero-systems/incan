@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use incan_lowering::{
-    RuntimeInputs, RuntimeRequirement, UnitAttempt, UnitContinuation, complete_recorded_runtime_plan,
+    PlanAdmissions, RuntimeInputs, RuntimeRequirement, UnitAttempt, UnitContinuation, complete_recorded_runtime_plan,
 };
 use incan_mir_plan_native::source_span;
 use incan_semantics_core::{decode_incan_symbol_identity, encode_incan_symbol_identity};
@@ -71,6 +71,7 @@ impl RuntimePlanRecords {
         mut requirements: Vec<RuntimeRequirement>,
         mut prepared: PreparedRuntimeRequirements,
         options: &RuntimeCompletion<'_>,
+        admissions: &mut PlanAdmissions,
     ) -> Result<UnitAttempt, Box<dyn std::error::Error>> {
         loop {
             let selected = apply_runtime_requirements(program, &requirements, prepared)?;
@@ -85,7 +86,7 @@ impl RuntimePlanRecords {
                 package_versions: &program.dependencies.package_versions,
                 dependency_diagnostics: &program.dependencies.diagnostics,
             };
-            let planning = complete_recorded_runtime_plan(preserved, &inputs).map_err(|error| {
+            let planning = complete_recorded_runtime_plan(preserved, &inputs, admissions).map_err(|error| {
                 options.receipt.deterministic();
                 super::checked_program::executable_diagnostics::lowering_refusal(error, program, options.loaves)
             })?;

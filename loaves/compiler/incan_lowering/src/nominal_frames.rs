@@ -95,11 +95,35 @@ impl<'a> NominalFrame<'a> {
                 }
             }
             Self::Authored(body) | Self::Instantiated { template: body, .. } => {
-                let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args| {
+                let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args, _| {
                     retain_member_call(self, callee, args, selected);
                     Ok(())
                 });
             }
+        }
+    }
+}
+
+/// Visit runtime calls in the checked straight-line prefix of an ordinary frame.
+///
+/// The prefix is independent of native constant propagation, short circuits and deferred executables. A branch
+/// or transfer can discard a call or change which frame owns it, so it ends this declaration projection.
+pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize)) {
+    use incan_semantics_core::body_ir::{Rvalue, StatementKind};
+
+    for statement in &body.block.stmts {
+        match &statement.kind {
+            StatementKind::Call { callee, args, .. } => {
+                for &path in crate::runtime_calls::checked_call_facades(callee, args) {
+                    visit(path, statement.span.start);
+                }
+            }
+            StatementKind::Assign {
+                rvalue: Rvalue::Match { .. } | Rvalue::Closure { .. } | Rvalue::Generator { .. },
+                ..
+            } => break,
+            StatementKind::Assign { .. } | StatementKind::Drop { .. } | StatementKind::Expr { .. } => {}
+            _ => break,
         }
     }
 }
@@ -121,7 +145,9 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let body = body?;
             let mut generic_calls = Vec::new();
             let mut member_reads = Vec::new();
-            let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args| {
+            let mut runtime_calls = Vec::new();
+            visit_runtime_calls(body, |path, start| runtime_calls.push((path.to_owned(), start)));
+            let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args, _| {
                 if let Some(read) = member_read(callee, args) {
                     member_reads.push(read);
                 }
@@ -140,6 +166,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     receiver_aliases: crate::class_inheritance::receiver_alias_edges(body),
                     carriers: crate::carrier_reads::record_carrier_reads(body),
                     members: member_reads,
+                    runtime_calls,
                 },
             })
         })
@@ -378,7 +405,7 @@ fn schedule_frame<'a>(
         }
         return Ok(());
     }
-    visit_nominal_calls(&body.block.stmts, &mut |callee, _| {
+    visit_nominal_calls(&body.block.stmts, &mut |callee, _, _| {
         if let Some(call) = GenericCall::from_callee(callee) {
             schedule(call, None)?;
         }

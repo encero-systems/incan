@@ -363,6 +363,7 @@ pub fn resume_unit_plan(
             package_versions: &inputs.package_versions,
             dependency_diagnostics: &inputs.dependency_diagnostics,
         },
+        &mut PlanAdmissions::default(),
     )?
     .finish(&inputs.tests, &inputs.linked_static_exports, published)
 }
@@ -371,8 +372,9 @@ pub fn resume_unit_plan(
 pub fn resume_selected_runtime_plan(
     continuation: UnitContinuation,
     inputs: &RuntimeInputs<'_>,
+    admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, LoweringError> {
-    lowering::resume_runtime_selection(continuation, inputs, true)
+    lowering::resume_runtime_selection(continuation, inputs, true, admissions)
 }
 
 /// Complete a recorded runtime batch within the current request's lowering attempt. The driver authenticated
@@ -380,8 +382,9 @@ pub fn resume_selected_runtime_plan(
 pub fn complete_recorded_runtime_plan(
     continuation: UnitContinuation,
     inputs: &RuntimeInputs<'_>,
+    admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, LoweringError> {
-    lowering::resume_runtime_selection(continuation, inputs, false)
+    lowering::resume_runtime_selection(continuation, inputs, false, admissions)
 }
 
 /// Collect every body's first refusal, or all of one selected body's, for the refusal census.

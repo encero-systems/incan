@@ -1,28 +1,145 @@
 //! Bind runtime operations to authenticated compiled frames or ordinary governed body instances.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
+use incan_lang::lang::builtins::BuiltinFnId;
 use incan_mir_plan_native::{
     CalleeKind, EnumDeclaration, ExternalFunction, Function, FunctionSlot, SourceSpan, TerminatorKind, source_span,
 };
-use incan_semantics_core::body_ir::{Body, BodyIrModule};
-use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin};
+use incan_semantics_core::body_ir::{
+    ArgumentElement, Body, BodyIrModule, CallableTarget, Callee as CheckedCallee, HelperOp,
+};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SymbolOrigin};
 
+use crate::body_index::BodyIndex;
+use crate::builtin_calls::{PRINTLN_TEXT, VALIDATE_NEWTYPE_CONSTRAINT, VALIDATE_RANGE};
+use crate::checked_values::location;
 use crate::classes::function_name;
 use crate::frame_instances::merge_externals;
 use crate::function_frames::frame_parameter_type;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::newtype_hooks::{CHECKED_NEWTYPE_FIELD_RESULT, CHECKED_NEWTYPE_RESULT};
+use crate::newtype_sums::CHECKED_SUM_RESULT;
+use crate::nominal_frames::visit_runtime_calls;
 use crate::nominal_instances::{NominalInstance, retain_frame_nominals};
 use crate::options::retain_body_carriers;
 use crate::plan_indices::plan_index;
 use crate::program_context::{ProgramContext, retain_nominal_tables};
+use crate::program_entries::{EmittedFrames, ordinary_body};
 use crate::runtime_arguments::{RuntimeTypes, runtime_argument};
 use crate::runtime_frames::runtime_frame_adapter;
 use crate::runtime_futures::retain_runtime_future_instances;
 use crate::runtime_requirements::RuntimeRequirement;
+use crate::text_primitives::checked_text_primitives;
 use crate::type_parameters::{Instance, instantiate, request_instance};
 use crate::unions::collect_unions;
+use crate::validation_errors::{MAKE_CODED_VALIDATION_ERROR, MAKE_VALIDATION_ERROR};
+
+/// Runtime facade declarations captured before executable frames are opened.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RuntimeDeclarations {
+    facades: BTreeMap<String, Result<usize, FacadeConflict>>,
+    compiled: BTreeMap<CanonicalSymbolId, Vec<usize>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FacadeConflict {
+    Owner,
+    Ambiguous,
+}
+
+impl RuntimeDeclarations {
+    /// Index only declarations under an admitted runtime package. Defer a malformed binding's refusal
+    /// until a checked operation selects its path.
+    pub(crate) fn new(module: &BodyIrModule) -> Self {
+        let mut facades: BTreeMap<String, Result<usize, FacadeConflict>> = BTreeMap::new();
+        for (position, binding) in module.runtime_callable_bindings.iter().enumerate() {
+            let Some(owner) = runtime_package(&binding.path) else {
+                continue;
+            };
+            let owned = matches!(&binding.canonical.origin, SymbolOrigin::Package { library, .. } if library == owner);
+            match facades.entry(binding.path.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(if owned {
+                        Ok(position)
+                    } else {
+                        Err(FacadeConflict::Owner)
+                    });
+                }
+                Entry::Occupied(mut slot) => {
+                    if let Ok(previous) = *slot.get() {
+                        if !owned {
+                            slot.insert(Err(FacadeConflict::Owner));
+                        } else if module.runtime_callable_bindings[previous].canonical != binding.canonical {
+                            slot.insert(Err(FacadeConflict::Ambiguous));
+                        }
+                    }
+                }
+            }
+        }
+        let mut compiled = BTreeMap::<_, Vec<usize>>::new();
+        if !facades.is_empty() {
+            let identities: BTreeSet<_> = facades
+                .values()
+                .filter_map(|candidate| candidate.as_ref().ok())
+                .map(|&position| &module.runtime_callable_bindings[position].canonical)
+                .collect();
+            for (position, declaration) in module.loaf_callables.iter().enumerate() {
+                if identities.contains(&declaration.canonical) {
+                    compiled
+                        .entry(declaration.canonical.clone())
+                        .or_default()
+                        .push(position);
+                }
+            }
+        }
+        Self { facades, compiled }
+    }
+
+    /// Lend the exact canonical identity from the declaration scope indexed on construction.
+    fn canonical<'a>(&self, module: &'a BodyIrModule, path: &str) -> Result<Option<&'a CanonicalSymbolId>, String> {
+        match self.facades.get(path) {
+            None => Ok(None),
+            Some(Ok(position)) => Ok(Some(&module.runtime_callable_bindings[*position].canonical)),
+            Some(Err(FacadeConflict::Owner)) => Err(format!("invalid runtime facade owner for {path}")),
+            Some(Err(FacadeConflict::Ambiguous)) => Err(format!("ambiguous public runtime facade {path}")),
+        }
+    }
+
+    /// Whether a checked body or an already compiled declaration answers this exact facade.
+    fn contains(&self, bodies: &BodyIndex, identity: &CanonicalSymbolId) -> bool {
+        !bodies.positions(identity).is_empty() || self.compiled.contains_key(identity)
+    }
+
+    /// Lend the single checked body declaration named by the selected public facade.
+    pub(crate) fn body<'a>(
+        &self,
+        module: &'a BodyIrModule,
+        bodies: &BodyIndex,
+        path: &str,
+    ) -> Result<Option<&'a Body>, String> {
+        let Some(identity) = self.canonical(module, path)? else {
+            return Ok(None);
+        };
+        let mut candidates = bodies
+            .positions(identity)
+            .iter()
+            .map(|&position| &module.bodies[position])
+            .filter(|body| body.type_parameters.is_empty());
+        let body = candidates.next();
+        if candidates.next().is_some() {
+            return Err(format!("ambiguous governed runtime declaration {path}"));
+        }
+        Ok(body)
+    }
+}
+
+/// Compiler-owned runtime packages whose published facade declarations may implement generated operations.
+fn runtime_package(path: &str) -> Option<&str> {
+    let (package, _) = path.split_once("::")?;
+    matches!(package, "incan_native_runtime" | "incan_stdlib_primitives").then_some(package)
+}
 
 /// One authenticated external signature and its selected compiled or governed implementation.
 #[derive(Clone, Debug)]
@@ -54,11 +171,102 @@ pub fn runtime_redirects() -> RuntimeRedirects {
 /// Collect only declarations demanded by the external calls and deferred coroutines already lowered for a unit.
 pub fn selected_runtime_requirements(
     module: &BodyIrModule,
+    program: &ProgramContext,
     externals: &[ExternalFunction],
     functions: &[FunctionSlot],
 ) -> Result<Vec<RuntimeRequirement>, String> {
+    if module.runtime_binding_scopes.is_empty() && module.runtime_callable_bindings.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut redirects = runtime_redirects();
-    defer_missing_runtime(module, externals, functions, &mut redirects)?;
+    defer_missing_runtime(module, program, externals, functions, &mut redirects)?;
+    Ok(redirects.missing)
+}
+
+/// Select the facades a checked operation names directly, in that operation's internal call order.
+pub(crate) fn checked_call_facades(callee: &CheckedCallee, arguments: &[ArgumentElement]) -> &'static [&'static str] {
+    match (callee, arguments.len()) {
+        (CheckedCallee::Function(CallableTarget::Named(target)), _)
+            if target.builtin == Some(BuiltinFnId::Print)
+                && target.type_args.is_empty()
+                && arguments.iter().all(|argument| argument.as_one().is_some()) =>
+        {
+            &[PRINTLN_TEXT]
+        }
+        (CheckedCallee::Helper(HelperOp::RangeValidate), 3) => &[VALIDATE_RANGE],
+        (CheckedCallee::Helper(HelperOp::NewtypeConstraintValidate), 3) => &[VALIDATE_NEWTYPE_CONSTRAINT],
+        (CheckedCallee::Helper(HelperOp::NewtypeHookExtract), 3) => &[CHECKED_NEWTYPE_RESULT],
+        (CheckedCallee::Helper(HelperOp::NewtypeFieldHookExtract), 3) => &[CHECKED_NEWTYPE_FIELD_RESULT],
+        (CheckedCallee::Helper(HelperOp::NewtypeSumExtract), 2) => &[CHECKED_SUM_RESULT],
+        (CheckedCallee::Helper(HelperOp::ValidationErrorNew), 1) => &[MAKE_VALIDATION_ERROR],
+        (CheckedCallee::Helper(HelperOp::ValidationErrorWithCode), 2) => &[MAKE_CODED_VALIDATION_ERROR],
+        _ => checked_text_primitives(callee),
+    }
+}
+
+/// A checked runtime use and the first exact source position that selected it.
+pub(crate) struct DeclaredRuntimeUse {
+    path: String,
+    span: SourceSpan,
+}
+
+/// Select ordinary runtime uses once. Only a nonrecorded frame lends its statements to the declaration projection.
+pub(crate) fn ordinary_runtime_uses(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    owners: &[String],
+    sources: &[String],
+    files: &[String],
+    emitted: &EmittedFrames,
+    kind: &str,
+) -> Result<Vec<DeclaredRuntimeUse>, String> {
+    if module.runtime_binding_scopes.is_empty() && program.runtime.facades.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut uses = Vec::new();
+    let mut paths = BTreeSet::new();
+    let module_bodies = program.body_indices.modules()?;
+    for (index, owner) in owners.iter().enumerate() {
+        let Some(positions) = module_bodies.get(owner) else {
+            continue;
+        };
+        for &position in positions {
+            let frame = &module.bodies[position];
+            if !ordinary_body(module, frame, emitted, kind) {
+                continue;
+            }
+            let mut retain = |path: &str, start| {
+                if !paths.contains(path) {
+                    paths.insert(path.to_owned());
+                    let span = location(&HirSourceSpan::new(start, start), &sources[index], &files[index]);
+                    uses.push(DeclaredRuntimeUse {
+                        path: path.into(),
+                        span,
+                    });
+                }
+            };
+            if let Some(record) = program.recorded.namespace_frame(frame)? {
+                for (path, start) in &record.facts.demands.runtime_calls {
+                    retain(path, *start);
+                }
+            } else {
+                visit_runtime_calls(frame, retain);
+            }
+        }
+    }
+    Ok(uses)
+}
+
+/// Resolve the stable ordinary demand roster against the runtime authority of this attempt.
+pub(crate) fn ordinary_runtime_requirements(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    uses: &[DeclaredRuntimeUse],
+) -> Result<Vec<RuntimeRequirement>, String> {
+    let mut redirects = runtime_redirects();
+    for usage in uses {
+        retain_runtime_requirement(module, program, &usage.path, &usage.span, &mut redirects)?;
+    }
     Ok(redirects.missing)
 }
 
@@ -128,6 +336,7 @@ fn settled_native(redirects: &RuntimeRedirects, external: &ExternalFunction) -> 
 /// Demand only selected external calls and deferred coroutine callees, before mutating their frame inventories.
 fn defer_missing_runtime(
     module: &BodyIrModule,
+    program: &ProgramContext,
     externals: &[ExternalFunction],
     functions: &[FunctionSlot],
     redirects: &mut RuntimeRedirects,
@@ -136,13 +345,13 @@ fn defer_missing_runtime(
         if settled_native(redirects, external) {
             continue;
         }
-        retain_runtime_requirement(module, &external.path, &external.span, redirects)?;
+        retain_runtime_requirement(module, program, &external.path, &external.span, redirects)?;
     }
     for function in functions {
         if let Some(callee) = &function.future_callee
             && let CalleeKind::Instantiated(path, _) = &callee.kind
         {
-            retain_runtime_requirement(module, path, &callee.span, redirects)?;
+            retain_runtime_requirement(module, program, path, &callee.span, redirects)?;
         }
     }
     Ok(())
@@ -151,6 +360,7 @@ fn defer_missing_runtime(
 /// Bind a demand through the checked public facade; a missing facade never acquires an invented identity.
 fn retain_runtime_requirement(
     module: &BodyIrModule,
+    program: &ProgramContext,
     path: &str,
     span: &SourceSpan,
     redirects: &mut RuntimeRedirects,
@@ -158,7 +368,7 @@ fn retain_runtime_requirement(
     if redirects.deferred.contains_key(path) {
         return Ok(());
     }
-    match runtime_canonical(module, path)? {
+    match program.runtime.canonical(module, path)? {
         None => {
             if sealed_runtime_path(module, path) {
                 redirects.deferred.insert(path.to_owned(), true);
@@ -171,27 +381,19 @@ fn retain_runtime_requirement(
             Ok(())
         }
         Some(identity) => {
-            if module
-                .bodies
-                .iter()
-                .any(|body| body.canonical.as_ref() == Some(&identity))
-                || module
-                    .loaf_callables
-                    .iter()
-                    .any(|declaration| declaration.canonical == identity)
-            {
+            if program.runtime.contains(&program.body_indices, identity) {
                 return Ok(());
             }
             redirects.deferred.insert(path.to_owned(), true);
             if redirects
                 .missing
                 .iter()
-                .any(|request| request.canonical.as_ref() == Some(&identity))
+                .any(|request| request.canonical.as_ref() == Some(identity))
             {
                 return Ok(());
             }
             redirects.missing.push(RuntimeRequirement {
-                canonical: Some(identity),
+                canonical: Some(identity.clone()),
                 path: path.to_owned(),
                 span: span.clone(),
             });
@@ -200,61 +402,98 @@ fn retain_runtime_requirement(
     }
 }
 
-/// Resolve an admitted lowering facade from its checked public export map, retaining provider ownership.
-pub fn runtime_canonical(module: &BodyIrModule, path: &str) -> Result<Option<CanonicalSymbolId>, String> {
-    let owner = if path.starts_with("incan_native_runtime::") {
-        "incan_native_runtime"
-    } else if path.starts_with("incan_stdlib_primitives::") {
-        "incan_stdlib_primitives"
-    } else {
-        return Ok(None);
-    };
-    let mut selected: Option<CanonicalSymbolId> = None;
-    for binding in &module.runtime_callable_bindings {
-        if binding.path != path {
-            continue;
-        }
-        match &binding.canonical.origin {
-            SymbolOrigin::Package { library, .. } if library == owner => {}
-            _ => return Err(format!("invalid runtime facade owner for {path}")),
-        }
-        match &selected {
-            Some(previous) => {
-                if *previous != binding.canonical {
-                    return Err(format!("ambiguous public runtime facade {path}"));
-                }
-            }
-            None => selected = Some(binding.canonical.clone()),
-        }
-    }
-    Ok(selected)
-}
-
-/// Select a unique published runtime declaration; another package's same-named body is never a candidate.
-pub fn runtime_body(module: &BodyIrModule, path: &str) -> Result<Option<Body>, String> {
-    let Some(canonical) = runtime_canonical(module, path)? else {
-        return Ok(None);
-    };
-    let mut found: Option<Body> = None;
-    for body in &module.bodies {
-        if body.type_parameters.is_empty() || body.canonical.as_ref() != Some(&canonical) {
-            continue;
-        }
-        if found.is_some() {
-            return Err(format!("ambiguous governed runtime declaration {path}"));
-        }
-        found = Some(body.clone());
-    }
-    Ok(found)
-}
-
 #[cfg(test)]
 mod tests {
     use incan_mir_plan_native::{ExternalFunction, FunctionSlot, PlanType, source_span};
-    use incan_semantics_core::body_ir::{BodyIrModule, RuntimeCallableBinding};
-    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
+    use incan_semantics_core::body_ir::{
+        ArgumentElement, Block, BodyIrModule, Callee, Constant, HelperOp, Operand, RuntimeCallableBinding, Statement,
+        StatementKind,
+    };
+    use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, SemanticSourceTargetKind};
+    use std::sync::Arc;
 
-    use super::{layout_runtime_requirements, selected_runtime_requirements};
+    use super::{
+        VALIDATE_RANGE, layout_runtime_requirements, ordinary_runtime_requirements, ordinary_runtime_uses,
+        selected_runtime_requirements,
+    };
+    use crate::body_index::body_index;
+    use crate::nominal_frames::namespace_nominal_frames;
+    use crate::nominal_records::RecordedLayouts;
+    use crate::program_context::synthetic_program_context;
+    use crate::program_entries::no_emitted_frames;
+    use crate::tests::bodies::empty_body;
+
+    /// A retained ordinary roster selects its checked runtime declaration before any executable row is opened.
+    #[test]
+    fn projected_ordinary_frame_selects_runtime_without_statements() -> Result<(), String> {
+        let mut entry = BodyIrModule::declarations_only("main".into());
+        entry.runtime_binding_scopes = vec![("incan_native_runtime".into(), Vec::new())];
+        let mut body = empty_body("compute");
+        body.direct_call_id = CompilerNodeId::declaration_span("main", 0, 27);
+        body.canonical = Some(CanonicalSymbolId::module_declaration(
+            vec!["main".into()],
+            "compute",
+            SemanticSourceTargetKind::Function,
+            HirSourceSpan::new(0, 27),
+        ));
+        let args = [0, 4, 1]
+            .into_iter()
+            .map(|value| ArgumentElement::One(Operand::Constant(Constant::Int(value))))
+            .collect();
+        body.block.stmts.push(Statement {
+            kind: StatementKind::Call {
+                destination: None,
+                callee: Callee::Helper(HelperOp::RangeValidate),
+                args,
+                may_panic: true,
+            },
+            span: HirSourceSpan::new(19, 24),
+        });
+        body.block.stmts.push(Statement {
+            kind: StatementKind::If {
+                cond: Operand::Constant(Constant::Bool(false)),
+                then_block: Block {
+                    scope: body.block.scope,
+                    stmts: vec![Statement {
+                        kind: StatementKind::Call {
+                            destination: None,
+                            callee: Callee::Helper(HelperOp::ValidationErrorNew),
+                            args: vec![ArgumentElement::One(Operand::Constant(Constant::Int(7)))],
+                            may_panic: false,
+                        },
+                        span: HirSourceSpan::new(26, 27),
+                    }],
+                },
+                else_block: None,
+            },
+            span: HirSourceSpan::new(25, 27),
+        });
+        entry.bodies.push(body);
+        let mut recorded = RecordedLayouts::default();
+        let facts = namespace_nominal_frames(&entry);
+        assert_eq!(facts[0].demands.runtime_calls, vec![(VALIDATE_RANGE.into(), 19)]);
+        recorded.record_plan_frames("main", Vec::new(), facts, "test".into())?;
+        entry.bodies[0].block.stmts.clear();
+        let mut program = synthetic_program_context(&entry, Arc::default());
+        program.body_indices = body_index(&entry);
+        program.recorded = Arc::new(recorded);
+        let uses = ordinary_runtime_uses(
+            &entry,
+            &program,
+            &["main".into()],
+            &["def compute():\n    range(4)\n".into()],
+            &["main.incn".into()],
+            &no_emitted_frames(),
+            "program",
+        )?;
+        let requirements = ordinary_runtime_requirements(&entry, &program, &uses)?;
+        assert_eq!(requirements.len(), 1);
+        assert_eq!(requirements[0].path, VALIDATE_RANGE);
+        assert_eq!(requirements[0].span, source_span("main.incn", 2, 5));
+        entry.runtime_binding_scopes[0].1.push(VALIDATE_RANGE.into());
+        assert!(ordinary_runtime_requirements(&entry, &program, &uses)?.is_empty());
+        Ok(())
+    }
 
     /// The entry's runtime facade table names `initialize_binding`, but nothing in the program calls it.
     #[test]
@@ -294,13 +533,45 @@ mod tests {
             })
             .collect();
         entry.runtime_binding_scopes = vec![("incan_native_runtime".into(), Vec::new())];
-        let first = selected_runtime_requirements(&entry, &calls, &[])?;
+        let program = synthetic_program_context(&entry, Arc::default());
+        let first = selected_runtime_requirements(&entry, &program, &calls, &[])?;
         let paths: Vec<&str> = first.iter().map(|request| request.path.as_str()).collect();
         assert_eq!(paths, vec![used, external]);
         entry.runtime_binding_scopes = vec![("incan_native_runtime".into(), vec![external.into()])];
-        let retry = selected_runtime_requirements(&entry, &calls, &[])?;
+        let retry = selected_runtime_requirements(&entry, &program, &calls, &[])?;
         assert_eq!(retry.len(), 1);
         assert!(retry[0].path == used && retry[0].canonical.is_none());
+
+        // A changed facade binds an exact declared owner. A malformed unselected declaration cannot refuse the unit.
+        let identity = CanonicalSymbolId {
+            origin: incan_semantics_core::SymbolOrigin::Package {
+                library: "incan_native_runtime".into(),
+                module_path: vec!["runtime".into()],
+            },
+            ..CanonicalSymbolId::module_declaration(
+                vec![],
+                "used",
+                SemanticSourceTargetKind::Function,
+                HirSourceSpan::new(0, 0),
+            )
+        };
+        entry.runtime_callable_bindings.push(RuntimeCallableBinding {
+            path: used.into(),
+            canonical: identity.clone(),
+        });
+        entry.runtime_callable_bindings.push(RuntimeCallableBinding {
+            path: "incan_native_runtime::unselected".into(),
+            canonical: CanonicalSymbolId::module_declaration(
+                vec!["unrelated".into()],
+                "unselected",
+                SemanticSourceTargetKind::Function,
+                HirSourceSpan::new(0, 0),
+            ),
+        });
+        let refreshed = synthetic_program_context(&entry, Arc::default());
+        let exact = selected_runtime_requirements(&entry, &refreshed, &calls, &[])?;
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].canonical.as_ref(), Some(&identity));
         Ok(())
     }
 }
@@ -350,6 +621,7 @@ pub fn retain_runtime_instances(
     // Defer missing declarations first, so no step below binds a call to a declaration this attempt lacks.
     defer_missing_runtime(
         module,
+        frames.program,
         &externals[external_start..],
         &functions[future_start..],
         redirects,
@@ -362,6 +634,7 @@ pub fn retain_runtime_instances(
     retain_runtime_future_instances(
         &constructors,
         module,
+        frames.program,
         &mut functions[future_start..],
         frames.instances,
         &intrinsics[..],
@@ -385,7 +658,13 @@ pub fn retain_runtime_instances(
         if runtime_redirect(redirects, &runtime_selection(&external)).is_some() {
             continue;
         }
-        if let Some(body) = runtime_body(module, &external.path)? {
+        if let Some(body) = governed
+            .frames
+            .program
+            .runtime
+            .body(module, &governed.frames.program.body_indices, &external.path)?
+            .cloned()
+        {
             retain_governed_body(module, &mut governed, functions, &external, &body, redirects)?;
             continue;
         }
@@ -393,6 +672,7 @@ pub fn retain_runtime_instances(
         let frame = RuntimeFrameCall {
             constructors: &constructors,
             module,
+            program: governed.frames.program,
             intrinsics: governed.intrinsics,
             unions: governed.unions,
         };
@@ -548,6 +828,7 @@ fn settle_native(redirects: &mut RuntimeRedirects, external: &ExternalFunction) 
 struct RuntimeFrameCall<'a> {
     constructors: &'a ConstructorIndex,
     module: &'a BodyIrModule,
+    program: &'a ProgramContext,
     intrinsics: &'a [EnumDeclaration],
     unions: &'a [IncanType],
 }
@@ -562,7 +843,7 @@ fn retain_runtime_frame_call(
 ) -> Result<bool, String> {
     // 1. Read the governed frame selected by the public facade's canonical identity.
     let module = tables.module;
-    let Some((frame, callee)) = runtime_callable_frame(module, &external.path)? else {
+    let Some((frame, callee)) = runtime_callable_frame(module, tables.program, &external.path)? else {
         return Ok(false);
     };
     let nominals = &module.nominal_declarations;
@@ -637,18 +918,22 @@ fn retain_runtime_adapter(functions: &mut Vec<FunctionSlot>, adapter: Function) 
     Ok(())
 }
 
-/// Select an authenticated own or compiled frame; private same-named dependencies never grant its ABI.
-fn runtime_callable_frame(module: &BodyIrModule, path: &str) -> Result<Option<(Body, CalleeKind)>, String> {
-    let Some(identity) = runtime_canonical(module, path)? else {
+/// Select an authenticated compiled frame after the caller has ruled out a checked body in this unit.
+fn runtime_callable_frame(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    path: &str,
+) -> Result<Option<(Body, CalleeKind)>, String> {
+    let Some(identity) = program.runtime.canonical(module, path)? else {
         return Ok(None);
     };
-    if let Some(frame) = own_runtime_frame(module, &identity)? {
-        let symbol = function_name(module, &frame);
-        return Ok(Some((frame, CalleeKind::Planned(symbol))));
-    }
+    let Some(positions) = program.runtime.compiled.get(identity) else {
+        return Ok(None);
+    };
     let mut found: Option<(Body, String)> = None;
-    for declaration in &module.loaf_callables {
-        if !declaration.type_parameters.is_empty() || declaration.canonical != identity {
+    for &position in positions {
+        let declaration = &module.loaf_callables[position];
+        if !declaration.type_parameters.is_empty() {
             continue;
         }
         let (Some(native), Some(candidate)) = (declaration.rust_path(), declaration.declaration_frame()) else {
@@ -664,21 +949,6 @@ fn runtime_callable_frame(module: &BodyIrModule, path: &str) -> Result<Option<(B
         }
     }
     Ok(found.map(|(frame, native)| (frame, CalleeKind::External(native))))
-}
-
-/// A runtime producer uses its own checked callable body, without importing an artifact of itself.
-fn own_runtime_frame(module: &BodyIrModule, identity: &CanonicalSymbolId) -> Result<Option<Body>, String> {
-    let mut found: Option<&Body> = None;
-    for body in &module.bodies {
-        if !body.type_parameters.is_empty() || body.canonical.as_ref() != Some(identity) {
-            continue;
-        }
-        if found.is_some() {
-            return Err("ambiguous runtime producer callable frame".into());
-        }
-        found = Some(body);
-    }
-    Ok(found.cloned())
 }
 
 /// Settle each exact external signature once; contradictory implementation selections remain refused.

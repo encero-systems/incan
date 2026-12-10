@@ -51,6 +51,10 @@ use crate::tuple_iterators::{enumerated_element, zip_call, zip_shape};
 use crate::validation_errors::lower_validation_error;
 use incan_semantics_core::body_ir::Operand as SourceOperand;
 
+pub(crate) const PRINTLN_TEXT: &str = "incan_native_runtime::println_text";
+pub(crate) const VALIDATE_RANGE: &str = "incan_native_runtime::validate_range";
+pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::validate_newtype_constraint";
+
 /// Keep exact f32 values finite at assignment and parameter boundaries, as legacy does.
 pub fn validate_exact_float(builder: &mut Builder, target: &Place, span: &SourceSpan) {
     if place_type(&builder.locals, target) == PlanType::F32 {
@@ -232,7 +236,7 @@ fn lower_print(
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
     }
-    let path = "incan_native_runtime::println_text";
+    let path = PRINTLN_TEXT;
     external_call(
         builder,
         path,
@@ -490,7 +494,7 @@ pub fn lower_runtime_helper(
             let int_triple = vec![PlanType::Int, PlanType::Int, PlanType::Int];
             external_call(
                 builder,
-                "incan_native_runtime::validate_range",
+                VALIDATE_RANGE,
                 int_triple,
                 PlanType::Unit,
                 operands,
@@ -507,7 +511,7 @@ pub fn lower_runtime_helper(
             let operands = fixed_arguments(builder, arguments, span)?;
             external_call(
                 builder,
-                "incan_native_runtime::validate_newtype_constraint",
+                VALIDATE_NEWTYPE_CONSTRAINT,
                 vec![PlanType::Bool, PlanType::String, PlanType::String],
                 PlanType::Unit,
                 operands,

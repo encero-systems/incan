@@ -40,7 +40,7 @@ impl Drop for HeldSnapshot {
 }
 
 /// An attempt over an empty unit: it has no generic instance to lower, so it completes.
-fn completing_attempt() -> Finishing {
+fn completing_attempt() -> Finishing<'static> {
     let module = Arc::new(BodyIrModule::declarations_only("app".into()));
     let constructors = Arc::new(ConstructorIndex::default());
     Finishing {
@@ -51,8 +51,8 @@ fn completing_attempt() -> Finishing {
         context: module.clone(),
         program: synthetic_program_context(&module, constructors),
         owners: Vec::new(),
-        sources: Vec::new(),
-        files: Vec::new(),
+        sources: Default::default(),
+        files: Default::default(),
         entry_owner: "app".into(),
         entry_file: "app.incn".into(),
         intrinsics: Vec::new(),
@@ -64,6 +64,46 @@ fn completing_attempt() -> Finishing {
         retained_nominals: Vec::new(),
         products: None,
     }
+}
+
+/// A declaration-owned runtime call suspends the unit with its ordinary roster still pending.
+#[test]
+fn runtime_declaration_suspends_before_ordinary_frames() -> Result<(), crate::LoweringError> {
+    let mut finishing = completing_attempt();
+    let path = "incan_native_runtime::initialize_binding";
+    Arc::make_mut(&mut finishing.context).runtime_binding_scopes = vec![("incan_native_runtime".into(), Vec::new())];
+    finishing
+        .inventories
+        .externals
+        .push(incan_mir_plan_native::ExternalFunction {
+            path: path.into(),
+            type_arguments: Vec::new(),
+            parameters: Vec::new(),
+            return_type: incan_mir_plan_native::PlanType::Unit,
+            span: incan_mir_plan_native::source_span("app.incn", 1, 1),
+        });
+    let outcome = finishing.start_ordinary(
+        super::OrdinaryInputs {
+            entry: 0,
+            tests: Default::default(),
+            owner_count: 0,
+            declared_runtime: None,
+            scalar_bodies: Default::default(),
+            scalar_products: None,
+            report: None,
+        },
+        "program",
+        false,
+        &mut crate::PlanAdmissions::default(),
+    )?;
+    let super::UnitAttempt::NeedsRuntime(continuation, requirements) = outcome else {
+        return Err("runtime declaration did not suspend ordinary planning".into());
+    };
+    assert!(continuation.ordinary.is_some());
+    assert!(continuation.emitted_frames.body_positions.is_empty());
+    assert_eq!(requirements.len(), 1);
+    assert_eq!(requirements[0].path, path);
+    Ok(())
 }
 
 /// A completed attempt takes one retry snapshot and has released it when it returns, while the attempt it returns is

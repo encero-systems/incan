@@ -13,6 +13,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType};
 use crate::body_index::{BodyIndex, empty_body_index};
 use crate::native_type_identity::{ConstructorIndex, extend_constructor_index};
 use crate::nominal_records::{DescribedNominals, RecordedLayouts};
+use crate::runtime_calls::RuntimeDeclarations;
 use crate::signature_lifetimes::NominalSignatures;
 
 /// One validated source body or SDK item rendering a retained nominal through a shared receiver.
@@ -26,6 +27,8 @@ pub struct DisplayFunction {
 #[derive(Clone)]
 pub struct ProgramContext {
     pub body_indices: BodyIndex,
+    /// Runtime facade declarations for the same checked scope as the body index.
+    pub(crate) runtime: Arc<RuntimeDeclarations>,
     /// Signature slots computed while nominal method frames still retain their declaration binders.
     pub(crate) nominal_signatures: Arc<NominalSignatures>,
     /// The request's existing authenticated checker names for closed member frame admission.
@@ -60,6 +63,7 @@ pub struct ProgramContext {
 pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<ConstructorIndex>) -> ProgramContext {
     ProgramContext {
         body_indices: empty_body_index(),
+        runtime: Arc::new(RuntimeDeclarations::new(module)),
         nominal_signatures: Arc::default(),
         member_owners: Arc::default(),
         display_functions: Arc::new(Vec::new()),

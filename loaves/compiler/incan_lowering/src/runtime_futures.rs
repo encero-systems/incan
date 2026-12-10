@@ -2,14 +2,15 @@
 
 use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, ExternalFunction, FunctionSlot, PlanType};
 use incan_semantics_core::IncanType;
-use incan_semantics_core::body_ir::{Body, BodyIrModule};
+use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::async_::evaluator_name;
 use crate::function_frames::frame_parameter_type;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::program_context::ProgramContext;
 use crate::runtime_arguments::{RuntimeTypes, runtime_argument};
-use crate::runtime_calls::{RuntimeRedirects, runtime_body, runtime_owned_slots};
+use crate::runtime_calls::{RuntimeRedirects, runtime_owned_slots};
 use crate::type_parameters::{Instance, instantiate, request_instance};
 
 /// Select governed async bodies behind boxing shims.
@@ -23,6 +24,7 @@ use crate::type_parameters::{Instance, instantiate, request_instance};
 pub fn retain_runtime_future_instances(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
+    program: &ProgramContext,
     functions: &mut [FunctionSlot],
     instances: &mut Vec<Instance>,
     intrinsics: &[EnumDeclaration],
@@ -41,12 +43,14 @@ pub fn retain_runtime_future_instances(
         }
         // A runtime that publishes no governed coroutine, as the Rust runtime does, keeps its native async function as
         // the boxing shim's callee.
-        if runtime_body(module, path)?.is_none() {
+        let Some(body) = program.runtime.body(module, &program.body_indices, path)? else {
             continue;
+        };
+        if !body.is_async || body.type_parameters.len() != types.len() {
+            return Err(format!("unsupported governed runtime future declaration for {path}"));
         }
         let (path, types, span) = (path.clone(), types.clone(), callee.span.clone());
         // 1. Close the retained source declaration's arguments.
-        let body = runtime_async_body(module, &path, types.len())?;
         let mut arguments = Vec::with_capacity(types.len());
         for argument in &types {
             let typed = RuntimeTypes {
@@ -68,8 +72,8 @@ pub fn retain_runtime_future_instances(
             return_type: function.return_type.clone(),
             span: span.clone(),
         };
-        let owned = runtime_owned_slots(&body, &external)?;
-        let closed = instantiate(&body, &arguments, &owned)?;
+        let owned = runtime_owned_slots(body, &external)?;
+        let closed = instantiate(body, &arguments, &owned)?;
         // 2. Verify the coroutine's exact captures and output before selecting its deferred evaluator.
         for (slot, parameter) in closed.params.iter().enumerate() {
             let expected = frame_parameter_type(
@@ -107,20 +111,7 @@ pub fn retain_runtime_future_instances(
             kind: CalleeKind::Planned(symbol),
             span,
         });
-        request_instance(instances, &body, arguments, owned, false);
+        request_instance(instances, body, arguments, owned, false);
     }
     Ok(())
-}
-
-/// Require a unique governed coroutine and its complete declared type binding before selecting its evaluator.
-fn runtime_async_body(module: &BodyIrModule, path: &str, arity: usize) -> Result<Body, String> {
-    match runtime_body(module, path)? {
-        Some(body) => {
-            if !body.is_async || body.type_parameters.len() != arity {
-                return Err(format!("unsupported governed runtime future declaration for {path}"));
-            }
-            Ok(body)
-        }
-        None => Err(format!("runtime publishes no governed async body for {path}")),
-    }
 }

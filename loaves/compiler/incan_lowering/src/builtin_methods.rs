@@ -43,7 +43,10 @@ use crate::strings::{emit_text_helper, emit_text_slice, text_method};
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::text_plan::owned_slice_text;
 use crate::text_positions;
-use crate::text_primitives::{copy_frozen_bytes, decode_utf8, encode_utf8};
+use crate::text_primitives::{
+    DECODE_REPLACEMENT_POLICY, INVALID_DECODER_OPTIONS, INVALID_UTF8_ERROR, VALIDATE_ENCODER_LABEL, copy_frozen_bytes,
+    decode_utf8, encode_utf8,
+};
 use crate::tuples::tuple_fields;
 
 /// Dispatch retained builtin registry members to text, numeric resize, or collection boundaries.
@@ -501,7 +504,7 @@ fn lower_primitive_decode(
     let policy = temporary(builder, policy_type.clone(), span);
     let labels = vec![PlanType::StringRef, PlanType::StringRef];
     let options = vec![encoding.clone(), errors.clone()];
-    let path = "incan_native_runtime::decode_replacement_policy";
+    let path = DECODE_REPLACEMENT_POLICY;
     external_call(
         builder,
         path,
@@ -521,7 +524,7 @@ fn lower_primitive_decode(
     let policy_owners = builder.owned.clone();
     builder.select(rejected);
     let error = temporary(builder, PlanType::ValidationError, span);
-    let path = "incan_native_runtime::invalid_decoder_options";
+    let path = INVALID_DECODER_OPTIONS;
     external_call(
         builder,
         path,
@@ -586,7 +589,7 @@ fn adapt_decoded(
     let detail = read_place(decoded_fields[1].clone(), true, span);
     external_call(
         builder,
-        "incan_native_runtime::invalid_utf8_error",
+        INVALID_UTF8_ERROR,
         vec![PlanType::String],
         PlanType::ValidationError,
         vec![detail],
@@ -628,7 +631,7 @@ fn lower_primitive_encode(
     let validated = temporary(builder, PlanType::Unit, span);
     external_call(
         builder,
-        "incan_native_runtime::validate_encoder_label",
+        VALIDATE_ENCODER_LABEL,
         vec![PlanType::StringRef],
         PlanType::Unit,
         vec![label],

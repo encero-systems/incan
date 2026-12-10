@@ -792,7 +792,14 @@ fn lower_compilation_plan(
             && let UnitAttempt::NeedsRuntime(preserved, requirements) = planning
         {
             program.dependencies.loaves = loaves;
-            planning = runtime_records.complete_matches(program, preserved, requirements, prepared, &completion)?;
+            planning = runtime_records.complete_matches(
+                program,
+                preserved,
+                requirements,
+                prepared,
+                &completion,
+                admissions,
+            )?;
         }
         match planning {
             UnitAttempt::NeedsRuntime(preserved, requirements) => {
@@ -867,7 +874,7 @@ fn plan_lowering_attempt(
                 package_versions: &program.dependencies.package_versions,
                 dependency_diagnostics: &program.dependencies.diagnostics,
             };
-            resume_selected_runtime_plan(preserved, &inputs)
+            resume_selected_runtime_plan(preserved, &inputs, admissions)
         }
         None => {
             let entry = program.entry.try_into()?;

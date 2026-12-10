@@ -10,6 +10,9 @@ use crate::frame::{Builder, place_type};
 use crate::options::result_layout;
 use crate::sequence_builtins::argument_type;
 
+pub(crate) const CHECKED_NEWTYPE_FIELD_RESULT: &str = "incan_native_runtime::checked_newtype_field_result";
+pub(crate) const CHECKED_NEWTYPE_RESULT: &str = "incan_native_runtime::checked_newtype_result";
+
 /// Validate the retained Result and dispatch the chosen fail-fast or sole-field extraction contract.
 pub fn lower_newtype_hook_result(
     builder: &mut Builder,
@@ -45,9 +48,9 @@ pub fn lower_newtype_hook_result(
     }
     let operands = fixed_arguments(builder, arguments, span)?;
     let path = if aggregate_field {
-        "incan_native_runtime::checked_newtype_field_result"
+        CHECKED_NEWTYPE_FIELD_RESULT
     } else {
-        "incan_native_runtime::checked_newtype_result"
+        CHECKED_NEWTYPE_RESULT
     };
     let type_arguments = vec![target.clone(), error];
     let parameters = vec![input, PlanType::String, PlanType::String];

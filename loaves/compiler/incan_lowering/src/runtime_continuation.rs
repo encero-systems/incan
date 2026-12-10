@@ -6,6 +6,7 @@ pub fn resume_runtime_selection(
     continuation: UnitContinuation,
     inputs: &crate::RuntimeInputs<'_>,
     validate_selection: bool,
+    admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, crate::LoweringError> {
     let count = inputs.selected.map_or(inputs.modules.len(), <[usize]>::len);
     let mut modules = Vec::with_capacity(count);
@@ -42,6 +43,7 @@ pub fn resume_runtime_selection(
         inputs.kind,
         inputs.package_versions,
         inputs.dependency_diagnostics,
+        admissions,
     )
 }
 
@@ -54,6 +56,7 @@ fn complete_runtime_plan(
     kind: &str,
     package_versions: &BTreeMap<String, String>,
     dependency_diagnostics: &Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
+    admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, crate::LoweringError> {
     let trace = traced("INCAN_TRACE_LOWERING");
     let source_files = runtime_source_files(modules)?;
@@ -90,6 +93,9 @@ fn complete_runtime_plan(
         previous_model_count,
         &mut inventories,
     )?;
+    if let Some(inputs) = c.ordinary.take() {
+        return restored_finishing(continuation, inventories).start_ordinary(inputs, kind, trace, admissions);
+    }
     let resolved_statics = lower_computed_statics(
         &c.context,
         &mut c.program,
@@ -103,7 +109,8 @@ fn complete_runtime_plan(
     )?;
     c.emitted_frames = rebase_emitted_frames(&c.context, &c.emitted_frames);
     c.statics.extend(resolved_statics);
-    let requirements = selected_runtime_requirements(&c.context, &inventories.externals, &inventories.functions)?;
+    let requirements =
+        selected_runtime_requirements(&c.context, &c.program, &inventories.externals, &inventories.functions)?;
     if !requirements.is_empty() {
         c.layout_inputs_grew = false;
         c.models = inventories.models;
@@ -113,31 +120,32 @@ fn complete_runtime_plan(
         c.instances = inventories.instances;
         return Ok(UnitAttempt::NeedsRuntime(continuation, requirements));
     }
-    close_unit_frames(
-        Finishing {
-            template_constructors: continuation.template_constructors,
-            constructors: continuation.constructors,
-            source_context: continuation.source_context,
-            template_references: continuation.template_references,
-            context: continuation.context,
-            program: continuation.program,
-            owners: continuation.owners,
-            sources: continuation.sources,
-            files: continuation.files,
-            entry_owner: continuation.entry_owner,
-            entry_file: continuation.entry_file,
-            intrinsics: continuation.intrinsic_layouts,
-            closed_carrier_signatures: continuation.closed_carrier_signatures,
-            inventories,
-            emitted_frames: continuation.emitted_frames,
-            statics: continuation.statics,
-            unions: continuation.unions,
-            retained_nominals: continuation.nominal_instances,
-            products: continuation.instance_products,
-        },
-        kind,
-        trace,
-    )
+    close_unit_frames(restored_finishing(continuation, inventories), kind, trace)
+}
+
+/// Rejoin the complete inventories with the continued checked declaration generation.
+fn restored_finishing(continuation: UnitContinuation, inventories: Inventories) -> Finishing<'static> {
+    Finishing {
+        template_constructors: continuation.template_constructors,
+        constructors: continuation.constructors,
+        source_context: continuation.source_context,
+        template_references: continuation.template_references,
+        context: continuation.context,
+        program: continuation.program,
+        owners: continuation.owners,
+        sources: Cow::Owned(continuation.sources),
+        files: Cow::Owned(continuation.files),
+        entry_owner: continuation.entry_owner,
+        entry_file: continuation.entry_file,
+        intrinsics: continuation.intrinsic_layouts,
+        closed_carrier_signatures: continuation.closed_carrier_signatures,
+        inventories,
+        emitted_frames: continuation.emitted_frames,
+        statics: continuation.statics,
+        unions: continuation.unions,
+        retained_nominals: continuation.nominal_instances,
+        products: continuation.instance_products,
+    }
 }
 
 /// Index each runtime module's source file by its Body IR module path; one module has one source.
@@ -161,7 +169,9 @@ fn extend_continuation_for_entry(
     entry: usize,
     package_versions: &BTreeMap<String, String>,
 ) -> Result<(bool, bool), String> {
-    let callables_changed = refresh_entry_context(Arc::make_mut(&mut c.context), modules[entry].module);
+    let entry_module = modules[entry].module;
+    let bindings_changed = c.context.runtime_callable_bindings != entry_module.runtime_callable_bindings;
+    let callables_changed = refresh_entry_context(Arc::make_mut(&mut c.context), entry_module);
     let additions = continuation_inputs(&c.source_context, &c.context, &c.owners, modules, entry)?;
     let added_context = !additions.modules.is_empty();
     if added_context {
@@ -194,6 +204,9 @@ fn extend_continuation_for_entry(
             &added.template_references,
             &added.nominal_instances,
         )?;
+    }
+    if bindings_changed || callables_changed || added_context {
+        c.program.runtime = Arc::new(RuntimeDeclarations::new(&c.context));
     }
     Ok((added_context, callables_changed))
 }

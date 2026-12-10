@@ -65,11 +65,11 @@ impl<'a> GenericCall<'a> {
 /// generator blocks contribute their own frames when lowered.
 pub(super) fn visit_nominal_calls<E>(
     statements: &[Statement],
-    visit: &mut impl FnMut(&Callee, &[ArgumentElement]) -> Result<(), E>,
+    visit: &mut impl FnMut(&Callee, &[ArgumentElement], usize) -> Result<(), E>,
 ) -> Result<(), E> {
     for statement in statements {
         match &statement.kind {
-            StatementKind::Call { callee, args, .. } => visit(callee, args)?,
+            StatementKind::Call { callee, args, .. } => visit(callee, args, statement.span.start)?,
             StatementKind::Assign {
                 rvalue: Rvalue::Match { arms, .. },
                 ..

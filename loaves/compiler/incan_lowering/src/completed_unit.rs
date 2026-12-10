@@ -7,6 +7,7 @@ pub struct ReadyUnit {
     constructors: Arc<ConstructorIndex>,
     retained_constructors: Arc<ConstructorIndex>,
     body_indices: BodyIndex,
+    runtime: Arc<RuntimeDeclarations>,
     recorded: Arc<crate::RecordedLayouts>,
     publication: Option<LibrarySource>,
     entry_owner: String,
@@ -28,7 +29,7 @@ struct LibrarySource {
 }
 
 /// Drain every frame the checked unit demands. A ready unit will neither read checked modules nor demand runtime again.
-fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<UnitAttempt, crate::LoweringError> {
+fn close_unit_frames(finishing: Finishing<'_>, kind: &str, trace: bool) -> Result<UnitAttempt, crate::LoweringError> {
     let original_nominal_count = finishing.context.nominal_declarations.len();
     trace_lowering(trace, "generic instances");
     let instance_work = planning_stage("settle_governed_instances");
@@ -64,6 +65,7 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
     drop(signatures);
     let retained_constructors = retained_program.constructors.clone();
     let body_indices = retained_program.body_indices.clone();
+    let runtime = Arc::clone(&retained_program.runtime);
     let recorded = Arc::clone(&retained_program.recorded);
     let publication = (kind == "library").then_some(LibrarySource {
         template_constructors,
@@ -80,6 +82,7 @@ fn close_unit_frames(finishing: Finishing, kind: &str, trace: bool) -> Result<Un
         constructors,
         retained_constructors,
         body_indices,
+        runtime,
         recorded,
         publication,
         entry_owner,
@@ -106,6 +109,7 @@ impl ReadyUnit {
             constructors,
             retained_constructors,
             body_indices,
+            runtime,
             recorded,
             publication,
             entry_owner,
@@ -132,8 +136,9 @@ impl ReadyUnit {
                 &facts,
             )?;
         }
-        let zip_carriers = runtime_zip_carriers(&retained_constructors, &context, &intrinsics)?;
-        drop(retained_constructors);
+        let zip_carriers =
+            runtime_zip_carriers(&retained_constructors, &context, &body_indices, &runtime, &intrinsics)?;
+        drop((retained_constructors, runtime));
         // Closed frames keep their native layouts. Source readers use the original declaration inventory.
         Arc::make_mut(&mut context)
             .nominal_declarations
@@ -193,7 +198,7 @@ impl ReadyUnit {
     }
 }
 
-impl Finishing {
+impl Finishing<'_> {
     /// Lower the generic instances the preserved ordinary frames demand. When they need runtime declarations, return
     /// the attempt as a continuation with its state from before them restored.
     fn lower_generic_instances(

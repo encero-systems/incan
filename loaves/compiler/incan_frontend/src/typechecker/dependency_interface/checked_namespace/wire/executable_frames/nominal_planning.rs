@@ -105,6 +105,7 @@ fn project_demands(demands: &FrameDemandFacts) -> Cell {
         <(usize, usize)>::project_list(&demands.receiver_aliases),
         Cell::List(demands.carriers.iter().map(project_carrier_read).collect()),
         Cell::List(demands.members.iter().map(project_member_read).collect()),
+        <(String, usize)>::project_list(&demands.runtime_calls),
     ])
 }
 
@@ -140,8 +141,13 @@ fn restore_demands(value: Cell) -> Result<FrameDemandFacts, String> {
     let Cell::Tuple(fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
-    let [generator, aliases, Cell::List(carriers), Cell::List(members)]: [_; 4] =
-        fields.try_into().map_err(|_| "invalid namespace frame demand fields")?
+    let [
+        generator,
+        aliases,
+        Cell::List(carriers),
+        Cell::List(members),
+        runtime_calls,
+    ]: [_; 5] = fields.try_into().map_err(|_| "invalid namespace frame demand fields")?
     else {
         return Err("invalid namespace frame demand fields".into());
     };
@@ -153,6 +159,7 @@ fn restore_demands(value: Cell) -> Result<FrameDemandFacts, String> {
             .map(restore_carrier_read)
             .collect::<Result<_, _>>()?,
         members: members.into_iter().map(restore_member_read).collect::<Result<_, _>>()?,
+        runtime_calls: Vec::<(String, usize)>::restore(runtime_calls)?,
     })
 }
 
@@ -272,6 +279,7 @@ mod tests {
                     super::FrameCarrierRead::MatchBinding(1),
                     super::FrameCarrierRead::Argument(IncanType::SelfType),
                 ],
+                runtime_calls: vec![("incan_stdlib_primitives::decode_utf8".into(), 5)],
                 members: vec![super::FrameMemberRead {
                     target: canonical.generated_member("borrow", SemanticSourceTargetKind::Method),
                     receiver: super::FrameMemberReceiver::Token(receiver),

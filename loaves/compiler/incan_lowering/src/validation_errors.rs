@@ -11,6 +11,9 @@ use crate::checked_values::scalar_place;
 use crate::frame::{Builder, external_call, place_type, read_place, temporary};
 use crate::sequence_builtins::argument_type;
 
+pub(crate) const MAKE_CODED_VALIDATION_ERROR: &str = "incan_native_runtime::make_coded_validation_error";
+pub(crate) const MAKE_VALIDATION_ERROR: &str = "incan_native_runtime::make_validation_error";
+
 /// Use checked owned String arguments and the actual runtime constructor, retaining normal and unwind ownership.
 pub fn lower_validation_error(
     builder: &mut Builder,
@@ -20,9 +23,9 @@ pub fn lower_validation_error(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let (count, path) = if coded {
-        (2, "incan_native_runtime::make_coded_validation_error")
+        (2, MAKE_CODED_VALIDATION_ERROR)
     } else {
-        (1, "incan_native_runtime::make_validation_error")
+        (1, MAKE_VALIDATION_ERROR)
     };
     if arguments.len() != count {
         return Err("invalid Body IR validation error constructor arity".into());
