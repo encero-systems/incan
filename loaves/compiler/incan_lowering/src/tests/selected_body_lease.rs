@@ -2,31 +2,39 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::Cursor;
 use std::sync::{Arc, Mutex, Weak};
 
-use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
+use incan_semantics_core::body_ir::{
+    Body, BodyIrModule, Constant, DefaultComputation, Operand, Statement, StatementKind,
+};
 use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
+    CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
+    SymbolNamespace, SymbolOrigin,
 };
 
 use super::bodies::empty_body;
 use crate::decorator_caches::DecoratorFrame;
 use crate::function_frames::FrameSelection;
 use crate::program_context::synthetic_program_context;
-use crate::{NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames};
+use crate::{
+    NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, SpooledExecutables, namespace_nominal_frames,
+};
 
 type ScopeWitness = Weak<BTreeMap<String, CanonicalSymbolId>>;
 
 /// Record each demand and observe its restored storage without keeping the body alive.
-#[derive(Debug, Default)]
-struct CheckedReader(Mutex<BTreeMap<CompilerNodeId, ScopeWitness>>);
+#[derive(Debug)]
+struct CheckedReader {
+    checked: Arc<SpooledExecutables<Cursor<Vec<u8>>>>,
+    observed: Mutex<BTreeMap<CompilerNodeId, ScopeWitness>>,
+}
 
 impl NamespaceExecutableSource for CheckedReader {
     /// Create a freshly restored allocation for the requested declaration and reject a second demand for it.
-    fn demand(&self, frame: &Body, _demand: NamespaceBodyDemand) -> Result<Body, String> {
-        let mut executable = frame.clone();
-        executable.named_type_identities = Arc::default();
-        let mut reads = self.0.lock().map_err(|error| error.to_string())?;
+    fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
+        let executable = self.checked.demand(frame, demand)?;
+        let mut reads = self.observed.lock().map_err(|error| error.to_string())?;
         if reads
             .insert(
                 frame.direct_call_id.clone(),
@@ -46,7 +54,7 @@ impl NamespaceExecutableSource for CheckedReader {
 }
 
 /// Set distinct direct-call and canonical addresses for a declaration of the same selected module.
-fn declaration(name: &str, start: usize) -> Body {
+fn declaration(name: &str, start: usize, result: i64) -> Body {
     let mut body = empty_body(name);
     let end = start + 10;
     body.direct_call_id = CompilerNodeId::declaration_span("app", start, end);
@@ -59,6 +67,13 @@ fn declaration(name: &str, start: usize) -> Body {
         scope_discriminant: None,
         declaration_span: body.span.clone(),
     });
+    body.return_type = IncanType::Primitive(IncanPrimitiveType::Int);
+    body.block.stmts.push(Statement {
+        kind: StatementKind::Return {
+            value: Some(Operand::Constant(Constant::Int(result))),
+        },
+        span: body.span,
+    });
     body
 }
 
@@ -66,10 +81,31 @@ fn declaration(name: &str, start: usize) -> Body {
 #[test]
 fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), String> {
     let mut module = BodyIrModule::declarations_only("app".into());
-    module.bodies = vec![declaration("first", 0), declaration("second", 11)];
-    let reader = Arc::new(CheckedReader::default());
+    module.bodies = vec![declaration("first", 0, 7), declaration("second", 11, 12)];
     let mut recorded = RecordedLayouts::default();
     recorded.record_plan_frames("app", Vec::new(), namespace_nominal_frames(&module), "test".into())?;
+    let mut bytes = Vec::new();
+    let lease = recorded
+        .spool_selected_authored(&mut bytes, &module.bodies)?
+        .ok_or("checked fixture had no frames to spool")?;
+    let encoded = postcard::to_allocvec(&lease).map_err(|why| why.to_string())?;
+    let reopened: crate::UnitBodySpool = postcard::from_bytes(&encoded).map_err(|why| why.to_string())?;
+    let mut settled = recorded.clone();
+    let source = reopened.install(&mut settled, Cursor::new(bytes))?;
+    let mut duplicate = Vec::new();
+    assert!(
+        settled
+            .spool_selected_authored(&mut duplicate, &module.bodies)?
+            .is_none()
+    );
+    assert!(duplicate.is_empty());
+    let reader = Arc::new(CheckedReader {
+        checked: source,
+        observed: Mutex::default(),
+    });
+    for body in &mut module.bodies {
+        body.block.stmts.clear();
+    }
     recorded.select_executable("app".into(), reader.clone())?;
     let mut program = synthetic_program_context(&module, Arc::default());
     program.recorded = Arc::new(recorded);
@@ -88,12 +124,12 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
     };
     let first = prepare(&module.bodies[0]);
     let second = prepare(&module.bodies[1]);
-    assert!(reader.0.lock().map_err(|error| error.to_string())?.is_empty());
+    assert!(reader.observed.lock().map_err(|error| error.to_string())?.is_empty());
 
-    for (prepared, expected, length) in [(second, &module.bodies[1], 1), (first, &module.bodies[0], 2)] {
+    for (prepared, expected, length, result) in [(second, &module.bodies[1], 1, 12), (first, &module.bodies[0], 2, 7)] {
         let opened = prepared.open(NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" })?;
         let witness = {
-            let reads = reader.0.lock().map_err(|error| error.to_string())?;
+            let reads = reader.observed.lock().map_err(|error| error.to_string())?;
             assert_eq!(reads.len(), length);
             reads
                 .get(&expected.direct_call_id)
@@ -103,6 +139,23 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
         assert!(witness.upgrade().is_some(), "open frame lost its checked storage");
         let (function, ..) = opened.lower().map_err(String::from)?;
         assert_eq!(function.name, expected.name);
+        assert!(
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.statements)
+                .any(|statement| matches!(
+                    &statement.kind,
+                    incan_mir_plan_native::StatementKind::Assign(_, value) if matches!(
+                        &value.kind,
+                        incan_mir_plan_native::RvalueKind::Use(operand) if matches!(
+                            operand.kind,
+                            incan_mir_plan_native::OperandKind::Literal(incan_mir_plan_native::Constant::Int(observed))
+                                if observed == result
+                        )
+                    )
+                ))
+        );
         assert!(witness.upgrade().is_none(), "lowering retained its checked input");
     }
     Ok(())

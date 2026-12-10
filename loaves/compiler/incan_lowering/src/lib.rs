@@ -204,7 +204,9 @@ pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use lowering::{ReadyUnit, UnitAttempt, UnitContinuation, UnitPlanning};
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
-pub use namespace_executable::{NamespaceBodyDemand, NamespaceExecutableSource};
+pub use namespace_executable::{
+    BodyExecution, NamespaceBodyDemand, NamespaceExecutableSource, SpooledExecutables, UnitBodySpool,
+};
 pub use nominal_frames::namespace_nominal_frames;
 pub use nominal_records::{PlanDependencySource, PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};

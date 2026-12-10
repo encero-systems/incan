@@ -243,9 +243,10 @@ impl RecordedLayouts {
         module: String,
         source: Arc<dyn crate::NamespaceExecutableSource>,
     ) -> Result<(), String> {
-        if !self.frames.contains_key(&module) || self.executables.insert(module, source).is_some() {
+        if !self.frames.contains_key(&module) || self.executables.contains_key(&module) {
             return Err("namespace executable has no unique selected planning roster".into());
         }
+        self.executables.insert(module, source);
         Ok(())
     }
 

@@ -34,25 +34,7 @@ impl NamespaceExecutableSource for SelectedExecutable {
     /// Rejoin the executable statements, panic sites and lexical scope tree to the prepared frame.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let source = self.frames.demand(frame, demand)?;
-        let mut body = frame.clone();
-        let source = source.into_owned();
-        body.block = source.block;
-        body.panic_facts = source.panic_facts;
-        body.scopes = source.scopes;
-        if has_deferred_declaration(frame) {
-            for (param, default) in body.params.iter_mut().zip(source.defaults) {
-                param.default = default;
-            }
-        }
-        if !Arc::ptr_eq(&body.named_type_identities, &source.named_type_identities) {
-            let extra = std::mem::replace(&mut body.named_type_identities, source.named_type_identities);
-            if extra.keys().any(|name| !body.named_type_identities.contains_key(name)) {
-                let bindings = Arc::make_mut(&mut body.named_type_identities);
-                for (name, identity) in extra.iter() {
-                    bindings.entry(name.clone()).or_insert_with(|| identity.clone());
-                }
-            }
-        }
+        let mut body = source.into_owned().rejoin(frame, has_deferred_declaration(frame));
         apply_body_call_rebindings(&mut body, &self.rebindings, true);
         Ok(body)
     }

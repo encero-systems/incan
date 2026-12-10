@@ -6,10 +6,8 @@ use std::sync::{Arc, OnceLock};
 
 use incan_frontend::checker_records::GraphNamespaceHeader;
 use incan_frontend::typechecker::executable_frames::GraphExecutableBodyRows;
-use incan_lowering::NamespaceBodyDemand;
-use incan_semantics_core::body_ir::{
-    Block, Body, BodyIrModule, CallableParamDefault, PanicFact, ScopeInfo, SharedIdentities,
-};
+use incan_lowering::{BodyExecution, NamespaceBodyDemand};
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use internal_models::NamespaceReference;
 
@@ -23,29 +21,6 @@ struct BodySlot {
     position: usize,
     canonical: Option<CanonicalSymbolId>,
     template: OnceLock<Result<BodyExecution, String>>,
-}
-
-/// The executable fields rejoined with the caller's current declaration and specialization.
-#[derive(Clone, Debug)]
-pub(super) struct BodyExecution {
-    pub(super) block: Block,
-    pub(super) panic_facts: Vec<PanicFact>,
-    pub(super) scopes: Vec<ScopeInfo>,
-    pub(super) defaults: Vec<CallableParamDefault>,
-    pub(super) named_type_identities: SharedIdentities,
-}
-
-impl From<Body> for BodyExecution {
-    /// Move only the executable fields the selected declaration needs from its original checked frame.
-    fn from(body: Body) -> Self {
-        Self {
-            block: body.block,
-            panic_facts: body.panic_facts,
-            scopes: body.scopes,
-            defaults: body.params.into_iter().map(|parameter| parameter.default).collect(),
-            named_type_identities: body.named_type_identities,
-        }
-    }
 }
 
 /// The request keeps the exact frame reference and only opens the indexed executable on the first body demand.
