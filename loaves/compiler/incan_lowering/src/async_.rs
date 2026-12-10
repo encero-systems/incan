@@ -3,7 +3,6 @@
 use incan_mir_plan_native::{
     Callee, CalleeKind, Carrier, EnumDeclaration, ExternalFunction, Function, Local, Operand, Parameter, Place,
     PlanType, Projection, SourceSpan, TerminatorKind, Unwind, block as plan_block, carrier_position,
-    place as plan_place,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
@@ -12,9 +11,10 @@ use incan_semantics_core::{
 
 use crate::call_arguments::stored_parameter_type_for_frame;
 use crate::classes::{frame_type, function_name, is_program_entry};
+use crate::entry_frames::AsyncRunner;
 use crate::explicit_arguments::direct_view_access;
 use crate::frame::{
-    Builder, cleanup_exit, drop_all_owned, forget_moved_arguments, forget_owned, place_type, read_place, terminate_call,
+    Builder, cleanup_exit, drop_all_owned, forget_moved_arguments, forget_owned, place_type, terminate_call,
 };
 use crate::layout_types::{mutable_receiver_type, native_source_type, shared_receiver_type};
 use crate::native_type_identity::ConstructorIndex;
@@ -354,22 +354,22 @@ impl AsyncEvaluator<'_> {
     }
 }
 
-/// Return the coroutine's checked output through the native function `entry_name`, preserving Result termination
-/// after executor setup: `main` for a program, the test wrapper for an async test.
-pub(crate) fn async_entry(
+/// Declare an async program or test entry from the checked output and the selected Result carrier.
+pub(crate) fn declare_async_entry(
     evaluator: AsyncEvaluator<'_>,
     intrinsics: &[EnumDeclaration],
     entry_name: &str,
-) -> Result<(Function, Function, ExternalFunction), String> {
+) -> Result<(AsyncRunner, BoxedFutureDeclaration), String> {
     let span = evaluator.span;
     let future = PlanType::Future(vec![evaluator.output.clone()]);
-    let constructor = boxed_future_constructor(
-        format!("__incan_{entry_name}_future"),
+    let constructor_name = format!("__incan_{entry_name}_future");
+    let constructor = BoxedFutureDeclaration::new(
+        constructor_name.clone(),
         CalleeKind::Planned(evaluator.name.to_owned()),
         Vec::new(),
         evaluator.output.clone(),
         span.clone(),
-    )?;
+    );
     let mut path = "incan_native_runtime::run_future_entry";
     let mut arguments = vec![future.clone()];
     if *evaluator.output != PlanType::Unit {
@@ -390,54 +390,6 @@ pub(crate) fn async_entry(
         arguments = vec![errors[0].clone(), future.clone()];
         path = "incan_native_runtime::run_result_future_entry";
     }
-    let call = |kind: CalleeKind, operands, destination: i64, target: i64| {
-        TerminatorKind::Call(
-            Callee {
-                kind,
-                span: span.clone(),
-            },
-            operands,
-            plan_place(destination, span),
-            target,
-            Unwind::Continue,
-        )
-    };
-    let blocks = vec![
-        plan_block(
-            Vec::new(),
-            call(CalleeKind::Planned(constructor.name.clone()), Vec::new(), 1, 1),
-            span,
-        ),
-        plan_block(
-            Vec::new(),
-            call(
-                CalleeKind::Instantiated(path.into(), arguments.clone()),
-                vec![read_place(plan_place(1, span), true, span)],
-                0,
-                2,
-            ),
-            span,
-        ),
-        plan_block(Vec::new(), TerminatorKind::Return, span),
-    ];
-    let locals = vec![
-        Local {
-            ty: evaluator.output.clone(),
-            span: span.clone(),
-        },
-        Local {
-            ty: future.clone(),
-            span: span.clone(),
-        },
-    ];
-    let entry = Function::new(
-        entry_name.to_string(),
-        Vec::new(),
-        evaluator.output.clone(),
-        locals,
-        blocks,
-        span.clone(),
-    );
     let external = ExternalFunction {
         path: path.into(),
         type_arguments: arguments,
@@ -445,7 +397,10 @@ pub(crate) fn async_entry(
         return_type: evaluator.output.clone(),
         span: span.clone(),
     };
-    Ok((entry, constructor, external))
+    Ok((
+        AsyncRunner::new(entry_name.to_owned(), constructor_name, external),
+        constructor,
+    ))
 }
 
 /// Use the same retained output ABI for source and SDK futures; construction identity stays with the call.

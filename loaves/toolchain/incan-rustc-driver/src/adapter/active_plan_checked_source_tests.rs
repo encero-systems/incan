@@ -561,3 +561,50 @@ fn eager_fixture_plan(directory: &Path, source: &str, kind: &str) -> Result<Plan
     };
     Ok(plan)
 }
+
+/// Declare the native executor and future wrapper before either variant of the checked async main opens.
+#[test]
+fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(), Box<dyn std::error::Error>> {
+    for source in [
+        "async def main() -> None:\n    return None\n",
+        "async def main() -> Result[None, str]:\n    return Ok(None)\n",
+    ] {
+        let directory = tempfile::tempdir()?;
+        let directory = directory.path();
+        issue_fixture(directory, source)?;
+        let (tables, headers, checked) = prepare_frames(directory, "program")?;
+        let eager = eager_fixture_plan(directory, source, "program")?;
+        assert_eq!(tables.externals, eager.externals);
+        assert!(headers.iter().map(|frame| frame.name.as_str()).eq([
+            "__incan_async_body_main",
+            "main",
+            "__incan_main_future",
+        ]));
+        for position in [2, 1] {
+            let product = checked.claim(position)?;
+            assert!(headers[position].matches(&product));
+            assert_eq!(
+                postcard::to_allocvec(&**product)?,
+                postcard::to_allocvec(&*eager.functions[position])?
+            );
+            assert!(checked.checked_input(0)?.is_some());
+        }
+        assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[2, 1]);
+        let mut pending = checked.pending.lock().map_err(|why| why.to_string())?;
+        let (mut evaluator, externals, requests, helpers) = pending.lower(
+            0,
+            NamespaceBodyDemand::OrdinaryFrame {
+                page_miss: "checked fixture",
+            },
+        )?;
+        assert!(requests.is_empty() && helpers.is_empty());
+        assert_eq!(externals.as_slice(), &tables.externals[1..]);
+        fold_native_frame(&mut evaluator, checked.source_enums)?;
+        assert!(headers[0].matches(&evaluator));
+        assert_eq!(
+            postcard::to_allocvec(&evaluator)?,
+            postcard::to_allocvec(&*eager.functions[0])?
+        );
+    }
+    Ok(())
+}

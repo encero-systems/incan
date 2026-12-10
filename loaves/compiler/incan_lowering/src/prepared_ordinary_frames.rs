@@ -12,10 +12,10 @@ use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
 use super::{PreparedLowering, prepared_lowering};
-use crate::async_::{BoxedFutureDeclaration, evaluator_name};
+use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::DecoratorFrame;
-use crate::entry_frames::IntegerEntry;
+use crate::entry_frames::{AsyncRunner, IntegerEntry};
 use crate::frame_instances::merge_externals;
 use crate::function_frames::{FrameDeclaration, FrameSelection, LoweredFrame};
 use crate::generators::{GeneratorConstructor, declare_generator_constructor};
@@ -23,7 +23,7 @@ use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
-use crate::program_entries::{async_export_name, no_emitted_frames, ordinary_body};
+use crate::program_entries::{async_entry_name, async_export_name, no_emitted_frames, ordinary_body};
 use crate::{LoweringError, SourceInputs};
 
 /// A checked frame's declaration inputs, lent without granting executable reads.
@@ -90,6 +90,7 @@ struct PendingFrame {
 enum OrdinaryRecipe {
     Checked(Result<FrameDeclaration, FrameRefusal>),
     BoxedFuture(BoxedFutureDeclaration),
+    AsyncRunner(AsyncRunner),
     IntegerEntry(IntegerEntry),
     GeneratorConstructor(Result<GeneratorConstructor, String>),
 }
@@ -101,6 +102,7 @@ impl OrdinaryRecipe {
             Self::BoxedFuture(export) => {
                 semantic_digest(&("incan.checked-future-constructor/1", export, overflow_checks))
             }
+            Self::AsyncRunner(entry) => semantic_digest(&("incan.checked-async-entry/1", entry, overflow_checks)),
             Self::IntegerEntry(entry) => semantic_digest(&("incan.checked-integer-entry/1", entry, overflow_checks)),
             Self::GeneratorConstructor(constructor) => semantic_digest(&(
                 "incan.checked-generator-constructor/1",
@@ -140,6 +142,7 @@ impl PreparedOrdinaryFrames {
         }
         let selected = inputs.unit(entry, kind);
         let PreparedLowering {
+            entry,
             context,
             mut program,
             intrinsics,
@@ -164,7 +167,7 @@ impl PreparedOrdinaryFrames {
             checked_witnesses: inputs.scalar_bodies.into_iter().collect(),
             pending: Vec::new(),
         };
-        prepared.declare(&owners, kind, &mut inventories.externals)?;
+        prepared.declare(&owners, entry, kind, &inputs.tests, &mut inventories.externals)?;
         fold_function_slots(
             &mut [],
             &mut inventories.models,
@@ -182,7 +185,14 @@ impl PreparedOrdinaryFrames {
     }
 
     /// Bind an ordinary owner once using its canonical module order and checked native frame name.
-    fn declare(&mut self, owners: &[String], kind: &str, externals: &mut Vec<ExternalFunction>) -> Result<(), String> {
+    fn declare(
+        &mut self,
+        owners: &[String],
+        entry_source: usize,
+        kind: &str,
+        tests: &[String],
+        externals: &mut Vec<ExternalFunction>,
+    ) -> Result<(), String> {
         let emitted = no_emitted_frames();
         let mut pending = Vec::new();
         let mut names = BTreeSet::new();
@@ -197,13 +207,12 @@ impl PreparedOrdinaryFrames {
                     continue;
                 }
                 let mut declaration = selected.declare(&self.intrinsics);
-                if let Ok(frame) = &mut declaration {
+                let prologue = if let Ok(frame) = &mut declaration {
                     selected.declare_locals(&self.intrinsics, frame)?;
-                    merge_externals(
-                        externals,
-                        frame.prologue_externals(&self.context, selected.source, selected.file),
-                    )?;
-                }
+                    frame.prologue_externals(&self.context, selected.source, selected.file)
+                } else {
+                    Vec::new()
+                };
                 let name: Arc<str> = match &declaration {
                     Ok(declaration) => Arc::from(declaration.native_owner()),
                     Err(_) => Arc::from(evaluator_name(&self.context, selected.body)),
@@ -228,6 +237,14 @@ impl PreparedOrdinaryFrames {
                     .and_then(|evaluator| {
                         async_export_name(&self.context, selected.body, kind)
                             .map(|name| evaluator.exported_constructor(name))
+                    });
+                let async_entry = declaration
+                    .as_ref()
+                    .ok()
+                    .and_then(FrameDeclaration::async_evaluator)
+                    .and_then(|evaluator| {
+                        async_entry_name(&self.context, selected.body, source == entry_source, tests)
+                            .map(|name| declare_async_entry(evaluator, &self.intrinsics, &name))
                     });
                 let entry = declaration.as_mut().ok().and_then(FrameDeclaration::take_integer_entry);
                 PendingFrame {
@@ -255,6 +272,25 @@ impl PreparedOrdinaryFrames {
                     }
                     .admit(&mut names, &mut pending)?;
                 }
+                if let Some(entry) = async_entry {
+                    let (runner, constructor) = entry?;
+                    merge_externals(externals, vec![runner.external().clone()])?;
+                    PendingFrame {
+                        name: Arc::from(runner.signature().name),
+                        body,
+                        source,
+                        declaration: Some(OrdinaryRecipe::AsyncRunner(runner)),
+                    }
+                    .admit(&mut names, &mut pending)?;
+                    PendingFrame {
+                        name: Arc::from(constructor.signature().name),
+                        body,
+                        source,
+                        declaration: Some(OrdinaryRecipe::BoxedFuture(constructor)),
+                    }
+                    .admit(&mut names, &mut pending)?;
+                }
+                merge_externals(externals, prologue)?;
                 if let Some(constructor) = constructor {
                     let name = match &constructor {
                         Ok(constructor) => Arc::from(constructor.name()),
@@ -307,6 +343,7 @@ impl PreparedOrdinaryFrames {
                 Ok(constructor.as_ref().map_err(Clone::clone)?.signature())
             }
             OrdinaryRecipe::BoxedFuture(export) => Ok(export.signature()),
+            OrdinaryRecipe::AsyncRunner(entry) => Ok(entry.signature()),
             OrdinaryRecipe::IntegerEntry(entry) => Ok(entry.signature()),
         }
     }
@@ -377,6 +414,9 @@ impl PreparedOrdinaryFrames {
             }
             OrdinaryRecipe::BoxedFuture(export) => {
                 return Ok((export.lower(), Vec::new(), Vec::new(), Vec::new()));
+            }
+            OrdinaryRecipe::AsyncRunner(entry) => {
+                return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
             }
             OrdinaryRecipe::IntegerEntry(entry) => {
                 return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));

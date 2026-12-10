@@ -16,11 +16,12 @@ use incan_semantics_core::{
 };
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
-use crate::async_::{AsyncEvaluator, BoxedFutureDeclaration, async_entry, async_test_name, evaluator_name};
+use crate::async_::{AsyncEvaluator, BoxedFutureDeclaration, async_test_name, declare_async_entry, evaluator_name};
 use crate::body_index::BodyIndex;
 use crate::body_positions::indexed_body_positions;
 use crate::checked_values::{indexed_location, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
+use crate::entry_frames::AsyncRunner;
 use crate::frame_instances::{
     ExternalIndex, FunctionNames, append_synthesized, external_index, frame_name_collision, function_names,
     merge_externals, merge_indexed, named_functions,
@@ -272,9 +273,10 @@ fn lower_ordinary_module_frames(
         let helper_count = synthesized.len();
         append_synthesized(&mut inventories.functions, names, synthesized)?;
         if let Some(entry) = wrappers.entry {
-            let (runner, constructor, runtime) = entry?;
-            inventories.functions.push(runner.into());
-            inventories.functions.push(constructor.into());
+            let (runner, constructor) = entry?;
+            let runtime = runner.external().clone();
+            inventories.functions.push(runner.lower().into());
+            inventories.functions.push(constructor.lower().into());
             merge_externals(&mut inventories.externals, vec![runtime])?;
         }
         append_generator_constructor(
@@ -1030,7 +1032,12 @@ fn selected_program_entries(context: &BodyIrModule, bodies: &BodyIndex) -> Resul
 }
 
 /// The native function that runs an async body under the executor: `main`, or a collected test's wrapper.
-fn async_entry_name(context: &BodyIrModule, body: &Body, in_entry: bool, tests: &[String]) -> Option<String> {
+pub(crate) fn async_entry_name(
+    context: &BodyIrModule,
+    body: &Body,
+    in_entry: bool,
+    tests: &[String],
+) -> Option<String> {
     if !body.is_async {
         return None;
     }
@@ -1050,7 +1057,7 @@ struct AsyncWrapperSelection {
     entry: Option<String>,
 }
 
-type AsyncEntry = (Function, Function, ExternalFunction);
+type AsyncEntry = (AsyncRunner, BoxedFutureDeclaration);
 
 /// Entries are committed in their original positions, so an earlier frame refusal still wins.
 struct AsyncWrappers {
@@ -1074,7 +1081,10 @@ impl AsyncWrapperSelection {
                 .export
                 .as_ref()
                 .map(|name| evaluator.exported_constructor(name.clone())),
-            entry: self.entry.as_ref().map(|name| async_entry(evaluator, intrinsics, name)),
+            entry: self
+                .entry
+                .as_ref()
+                .map(|name| declare_async_entry(evaluator, intrinsics, name)),
         }
     }
 }
