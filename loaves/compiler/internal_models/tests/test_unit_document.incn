@@ -24,6 +24,7 @@ pub def test_unit_document() -> Result[None, str]:
         "declared_features": [],
         "excluded_sources": ["src/other.incn"],
         "externs": [{"name": "e", "path": "/e"}],
+        "graph_rust_records": "/rust-records",
         "kind": "test",
         "loaves": [{"dir": "/loaves/l", "key": "key", "name": "l", "source_root": "/l/src", "standard": false, "toolchain_provided": true}],
         "not_prepared_loaves": [],

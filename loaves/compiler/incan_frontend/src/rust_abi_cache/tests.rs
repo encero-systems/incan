@@ -303,9 +303,11 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     assert_eq!(cache.full_item_restorations(), 0);
     assert!(cache.get(nominal_path)?.is_some());
     assert_eq!(cache.full_item_restorations(), 1);
+    let object_path = "dyn demo::Owner";
     let mut facts = NativeFacts::from([
         (alias_path.to_owned(), type_item(alias_path, Some(&alias.target), 2)),
         (nominal_path.to_owned(), type_item(nominal_path, None, 2)),
+        (object_path.to_owned(), type_item(object_path, None, 0)),
     ]);
     for (path, kind) in [
         (alias_path, LibraryDeclarationKind::TypeAlias),
@@ -341,6 +343,7 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     );
     assert_eq!(native.get_type_alias(nominal_path)?, Some(nominal));
     assert_eq!(native.get(alias_path)?.as_ref(), facts.items.get(alias_path));
+    assert_eq!(native.get(object_path)?.as_ref(), facts.items.get(object_path));
     Ok(())
 }
 

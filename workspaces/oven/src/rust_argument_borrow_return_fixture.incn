@@ -611,7 +611,8 @@ pub def verify_rust_source_edit_rebuild(binary: str, root: Path) -> Result[None,
     require_probe_output(executable, "43")?
     assert proof_count(edited, "source_reads")? == 1, edited_diagnostic
     assert proof_count(edited, "source_listings")? == 0, edited_diagnostic
-    require_retained_dependency_reader(edited, trace, pid, "build", physical, provider, {"value": "main"})?
+    # This Rust function's signature and consumer-visible body are unchanged. Reuse the provider's checked Incan.
+    require_retained_dependency_reader(edited, trace, pid, "build", physical, provider, {})?
     assert proof_count(edited, "unit_evaluations")? == 1, edited_diagnostic
     assert proof_count(edited, "native_bakes")? == 1, edited_diagnostic
     unchanged, _unchanged_pid = rust_source_probe_build(binary, physical, store, trace)?
