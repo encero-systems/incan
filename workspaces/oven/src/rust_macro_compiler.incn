@@ -89,7 +89,7 @@ pub def capture_rust_compiler(
     )?
     if let Some(receipt) = result.containment:
         trace(f"procedural macro compiler {receipt.pid} for {unit}, mechanism {receipt.mechanism}, artifacts {artifacts}")
-        if len(receipt.denied_reads) > 0:
+        if not result.terminal.succeeded() and len(receipt.denied_reads) > 0:
             names = ", ".join(selection.paths)
             paths = ", ".join(receipt.denied_reads)
             return Err(
