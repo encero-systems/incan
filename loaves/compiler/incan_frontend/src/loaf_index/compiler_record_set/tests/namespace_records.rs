@@ -107,12 +107,11 @@ fn check_path_rust_reexport_without_manifest() -> Result<(), Box<dyn std::error:
     let mut damaged: serde_json::Value = serde_json::from_slice(&std::fs::read(&facts_path)?)?;
     damaged["manifest_digest"] = serde_json::Value::String("0".repeat(64));
     std::fs::write(&facts_path, serde_json::to_vec(&damaged)?)?;
-    let loaves = Arc::new(open()?);
-    let Err(error) = check(&loaves, "pub::probe") else {
-        return Err("the checker accepted damaged install facts".into());
+    let Err(error) = open() else {
+        return Err("the index admitted a receipt naming a different publication".into());
     };
     assert!(
-        error.contains("sidecar names a different manifest or schema"),
+        error.to_string().contains("receipt names another manifest or schema"),
         "{error}"
     );
 
