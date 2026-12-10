@@ -2,7 +2,6 @@
 
 use std::io::{self, Write};
 
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 /// Count and fingerprint the byte prefixes an existing writer accepts.
@@ -44,10 +43,4 @@ impl<W: Write> Write for WireDigest<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
     }
-}
-
-/// Fingerprint postcard's exact byte stream without retaining a serialized copy of the value.
-pub fn postcard_wire_digest<T: Serialize>(value: &T) -> Result<(usize, [u8; 32]), String> {
-    let writer = postcard::to_io(value, WireDigest::new(io::sink())).map_err(|error| error.to_string())?;
-    Ok(writer.finish())
 }

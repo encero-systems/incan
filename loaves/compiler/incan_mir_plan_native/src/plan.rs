@@ -4,7 +4,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
-use incan_semantics_core::wire_digest::postcard_wire_digest;
+use incan_semantics_core::wire_digest::WireDigest;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::body::{BasicBlock, Callee, FieldMetadata, Local, Parameter};
@@ -129,7 +129,11 @@ impl FunctionSlot {
     pub fn positioned_digest(&self) -> Result<&[u8; 32], &str> {
         self.function
             .digest
-            .get_or_init(|| postcard_wire_digest(&self.function.body).map(|(_, digest)| digest))
+            .get_or_init(|| {
+                postcard::to_io(&self.function.body, WireDigest::new(std::io::sink()))
+                    .map(|writer| writer.finish().1)
+                    .map_err(|error| error.to_string())
+            })
             .as_ref()
             .map_err(String::as_str)
     }
