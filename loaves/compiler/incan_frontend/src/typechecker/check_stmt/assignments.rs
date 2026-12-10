@@ -197,7 +197,9 @@ impl TypeChecker {
         annotation: Option<&ResolvedType>,
         value_ty: &ResolvedType,
     ) -> Option<OwnershipMode> {
-        if !super::super::ownership_contracts::place_bindings::checked_place(&self.type_info, &assignment.value) {
+        if matches!(value_ty, ResolvedType::Never)
+            || !super::super::ownership_contracts::place_bindings::checked_place(&self.type_info, &assignment.value)
+        {
             return None;
         }
         match annotation {
