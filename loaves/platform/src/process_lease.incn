@@ -54,8 +54,8 @@ def publish_lease(directory: str, name: str, inherit: bool) -> Result[ProcessLea
     return Ok(ProcessLease(file=Rc.new(file), path=target))
 
 
-pub def held(path: str) -> Result[bool, str]:
-    """Check the operating-system lock and remove the published lease when no process holds it."""
+pub def held(path: str, reap: bool = true) -> Result[bool, str]:
+    """Check the operating-system lock. Unless observing read-only, remove the lease when no process holds it."""
     file = match open_lease(path, false):
         Ok(opened) => opened
         Err(error) =>
@@ -65,9 +65,10 @@ pub def held(path: str) -> Result[bool, str]:
     match flock(file.as_fd(), FlockOperation.NonBlockingLockExclusive):
         Ok(_) =>
             # A second reader may have opened this inode before the first reader removed its name.
-            if let Err(error) = remove_file(RustPath.new(path)):
-                if error.kind() != ErrorKind.NotFound:
-                    return Err(f"{path}: {error}")
+            if reap:
+                if let Err(error) = remove_file(RustPath.new(path)):
+                    if error.kind() != ErrorKind.NotFound:
+                        return Err(f"{path}: {error}")
             return Ok(false)
         Err(error) =>
             if error.kind() == ErrorKind.WouldBlock:
