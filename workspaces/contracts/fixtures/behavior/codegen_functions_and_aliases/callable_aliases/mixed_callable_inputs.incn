@@ -9,7 +9,7 @@ def take_and_read(taken: Path, read: Path) -> bool:
     return saved.is_some() and read.name() == "reader"
 
 
-def call_and_keep(callback: (Path, Path) -> bool) -> bool:
+def call_and_keep(callback: Callable[(Path, Path) -> bool]) -> bool:
     """Keep using the first path after passing both parameters to the callable."""
     path = Path("release")
     accepted = callback(path, Path("reader"))

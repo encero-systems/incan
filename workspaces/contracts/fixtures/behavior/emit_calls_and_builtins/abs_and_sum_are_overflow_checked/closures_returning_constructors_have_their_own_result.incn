@@ -1,6 +1,6 @@
 # Former case closures_returning_constructors_have_their_own_result: a closure returning Ok(...) or Err(...) has a complete Result result, None on the side it leaves open outside a Result function and that function's side inside one, and its own type on the side it builds; calling it, passing it to a generic callee and a list comprehension of constructors run
 
-def call[T, E](f: () -> Result[T, E]) -> Result[T, E]:
+def call[T, E](f: Callable[() -> Result[T, E]]) -> Result[T, E]:
     return f()
 
 

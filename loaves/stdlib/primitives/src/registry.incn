@@ -110,7 +110,7 @@ pub class Registry[K, T]:
         )
 
 
-pub def describe[K, T, F](registry: Registry[K, T], key: K, descriptor: T) -> (F) -> F:
+pub def describe[K, T, F](registry: Registry[K, T], key: K, descriptor: T) -> Callable[(F) -> F]:
     """
     Build the identity decorator used by a declaration-side `@describe` form.
 

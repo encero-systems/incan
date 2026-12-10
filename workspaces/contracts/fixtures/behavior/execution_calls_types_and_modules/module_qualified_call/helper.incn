@@ -45,7 +45,7 @@ pub def bump(value: int) -> int:
     return value + 1
 
 
-pub def keep(func: (int) -> int) -> (int) -> int:
+pub def keep(func: Callable[(int) -> int]) -> Callable[(int) -> int]:
     """Return one concrete callable after recording decoration."""
     println("concrete decorator")
     return func
@@ -57,7 +57,7 @@ pub def preserve[F](func: F) -> F:
     return func
 
 
-pub def factory[F](label: str) -> ((F) -> F):
+pub def factory[F](label: str) -> (Callable[(F) -> F]):
     """Return an identity decorator after recording factory evaluation."""
     println(label)
     return (func) => func

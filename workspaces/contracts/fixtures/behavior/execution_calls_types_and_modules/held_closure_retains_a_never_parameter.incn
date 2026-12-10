@@ -6,9 +6,9 @@
 
 from rust::std::process import exit
 
-def hold[T](witness: () -> T) -> (T) -> int:
+def hold[T](witness: Callable[() -> T]) -> Callable[(T) -> int]:
     """Use the witness type to bind a closure with that input type."""
-    held: (T) -> int = (value) => 7
+    held: Callable[(T) -> int] = (value) => 7
     return held
 
 def main() -> None:

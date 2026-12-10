@@ -4,7 +4,7 @@
 pub static __incan_decorated_target: int = 41
 
 
-def preserve[F]() -> ((F) -> F):
+def preserve[F]() -> (Callable[(F) -> F]):
     return (func) => func
 
 

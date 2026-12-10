@@ -47,7 +47,7 @@ pub fixed = partial first(value=1)
 pub second = alias first
 
 
-def preserve[F]() -> (F) -> F:
+def preserve[F]() -> Callable[(F) -> F]:
     return (func) => func
 
 
@@ -56,7 +56,7 @@ pub def decorated() -> int:
     return 1
 
 
-def observed[F]() -> (F) -> F:
+def observed[F]() -> Callable[(F) -> F]:
     """Make initialization of each imported generic instance visible to its consumer."""
     println("decorating generic")
     return (func) => func

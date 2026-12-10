@@ -48,7 +48,7 @@ pub def preserve_generic_alias_without_unrelated_bound[T, U](value: T) -> tuple[
     return (value, alias)
 
 
-pub def preserve_callable_alias[T, U](mapper: (T) -> U) -> tuple[(T) -> U, (T) -> U]:
+pub def preserve_callable_alias[T, U](mapper: Callable[(T) -> U]) -> tuple[Callable[(T) -> U], Callable[(T) -> U]]:
     alias = mapper
     return (mapper, alias)
 
@@ -58,7 +58,7 @@ pub def preserve_text_alias[T](text: str) -> str:
     return alias + text
 
 
-pub def preserve_callable_list_alias[T, U](mapper: (T) -> U) -> list[(T) -> U]:
+pub def preserve_callable_list_alias[T, U](mapper: Callable[(T) -> U]) -> list[Callable[(T) -> U]]:
     mappers = [mapper]
     alias = mappers
     marker = len(mappers)

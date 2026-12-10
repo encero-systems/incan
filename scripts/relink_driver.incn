@@ -953,7 +953,7 @@ pub def install_driver(
     built: Path,
     companion: Path,
     sysroot: str,
-    extract_records: (Path, str, Path) -> Result[None, str],
+    extract_records: Callable[(Path, str, Path) -> Result[None, str]],
     schema: str = "",
 ) -> Result[Path, str]:
     """
@@ -1043,7 +1043,7 @@ const STANDARD_RUST_LIBRARIES: FrozenList[str] = ["alloc", "core", "std"]
 
 
 def publish_standard_records(
-    directory: Path, driver: Path, sysroot: str, extract: (Path, str, Path) -> Result[None, str],
+    directory: Path, driver: Path, sysroot: str, extract: Callable[(Path, str, Path) -> Result[None, str]],
 ) -> Result[list[str], str]:
     """
     Publish one immutable group of Rust library record sets for the selected sysroot.

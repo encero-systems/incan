@@ -5,6 +5,6 @@ class Counter:
     pub value: int
 
 
-def escaped(counter: Borrowed[Counter]) -> () -> int:
-    read: () -> int = () => counter.value
+def escaped(counter: Borrowed[Counter]) -> Callable[() -> int]:
+    read: Callable[() -> int] = () => counter.value
     return read

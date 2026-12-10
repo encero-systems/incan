@@ -14,7 +14,7 @@ def square(x: int) -> int:
     return x * x
 
 # A higher-order function that accepts a function reference
-def apply_transform(func: (int) -> int, value: int) -> int:
+def apply_transform(func: Callable[(int) -> int], value: int) -> int:
     """Apply a supplied unary function to one integer."""
     return func(value)
 
@@ -57,7 +57,7 @@ def test_callable_syntax() -> list[int]:
     return combined
 
 # Multi-parameter function type
-def apply_binary(func: (int, int) -> int, a: int, b: int) -> int:
+def apply_binary(func: Callable[(int, int) -> int], a: int, b: int) -> int:
     """Invoke a supplied binary function with two integer arguments."""
     return func(a, b)
 
@@ -80,7 +80,7 @@ def constant() -> int:
     """Provide a fixed integer through a callable that needs no arguments."""
     return 42
 
-def invoke_zero_param(func: () -> int) -> int:
+def invoke_zero_param(func: Callable[() -> int]) -> int:
     """Invoke a supplied function without supplying arguments."""
     return func()
 

@@ -10,7 +10,7 @@ pub from trait_contracts import ForwardedUnary
 pub from rust::std::fmt import Debug as NativeDebug
 
 
-pub def apply_unary[F with Unary[(int) -> int]](operation: F, value: int) -> int:
+pub def apply_unary[F with Unary[Callable[(int) -> int]]](operation: F, value: int) -> int:
     """Keep a renamed standard callable's checked owner through provider publication."""
     return operation(value)
 
@@ -27,7 +27,7 @@ pub def build(size: int, label: str = "flat") -> str:
 pub default_build = partial build(size=3)
 
 
-def preserve[F]() -> (F) -> F:
+def preserve[F]() -> Callable[(F) -> F]:
     """Keep the complete checked callable signature through decoration."""
     return (function) => function
 

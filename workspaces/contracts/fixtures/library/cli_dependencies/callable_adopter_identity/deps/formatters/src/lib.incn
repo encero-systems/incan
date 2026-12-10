@@ -2,7 +2,7 @@ from std.traits.callable import Callable as Format
 
 
 @derive(Clone)
-pub model RowFormatter with Format[(int, int, int) -> str]:
+pub model RowFormatter with Format[Callable[(int, int, int) -> str]]:
     pub separator: str
 
     def __call__(self, a: int, b: int, c: int) -> str:

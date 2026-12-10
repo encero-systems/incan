@@ -16,7 +16,7 @@ def consume(item: Mutex[int]) -> bool:
     return saved.is_some()
 
 
-def call_and_keep(predicate: (Mutex[int]) -> bool) -> bool:
+def call_and_keep(predicate: Callable[(Mutex[int]) -> bool]) -> bool:
     """Use the original owner after the call through the predicate."""
     item = Mutex.new(7)
     accepted = predicate(item)

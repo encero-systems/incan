@@ -1262,6 +1262,8 @@ mod diagnostic_test_support;
 #[cfg(test)]
 mod diagnostic_types_tests;
 #[cfg(test)]
+pub(crate) use diagnostic_types_tests::published_prelude::published_prelude;
+#[cfg(test)]
 mod nominal_scope_tests;
 #[cfg(test)]
 mod standard_trait_default_tests;

@@ -32,7 +32,7 @@ pub model Selector with Picker:
         return self.id
 
 
-pub def apply[F with Mapper[(int) -> int]](f: F, value: int) -> int:
+pub def apply[F with Mapper[Callable[(int) -> int]]](f: F, value: int) -> int:
     return f(value)
 
 

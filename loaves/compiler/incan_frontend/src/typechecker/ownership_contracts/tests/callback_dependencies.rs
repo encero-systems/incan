@@ -12,7 +12,7 @@ enum TomlError:
 
 def exercise[T](
     text: Borrowed[str],
-    select: (Borrowed[str]) -> Result[T, TomlError],
+    select: Callable[(Borrowed[str]) -> Result[T, TomlError]],
     proof: Owned[int] = 0,
 ) -> Result[Option[T], TomlError]:
     return Ok(Some(select(text)?))
@@ -21,12 +21,12 @@ const BORROWED_RESULT: &str = r#"
 class View:
     pub value: Borrowed[str]
 
-def exercise(text: Borrowed[str], select: (Borrowed[str]) -> Result[View, str], proof: Owned[int] = 0) -> Result[int, str]:
+def exercise(text: Borrowed[str], select: Callable[(Borrowed[str]) -> Result[View, str]], proof: Owned[int] = 0) -> Result[int, str]:
     selected = select(text)?
     return Ok(len(selected.value))
 "#;
 const TEXT: &str = r#"
-def exercise(base: Borrowed[str], select: (str) -> Result[int, str], proof: Owned[int] = 0) -> Result[int, str]:
+def exercise(base: Borrowed[str], select: Callable[(str) -> Result[int, str]], proof: Owned[int] = 0) -> Result[int, str]:
     selected = base + "/x"
     result = select(selected)
     return result

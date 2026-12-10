@@ -727,7 +727,7 @@ fn signature_block_refuses_open_payload_variant_fresh_ordinary_route() -> Result
 #[test]
 fn signature_block_refuses_payload_variant_callback_fresh_ordinary_route() -> Result<(), Box<dyn std::error::Error>> {
     require_unavailable(
-        "enum Projection:\n    Named(str)\ndef invoke(factory: (str) -> Projection) -> Projection:\n    return factory(\"value\")\ndef inspect(seed: Owned[int]) -> Projection:\n    return invoke(Projection.Named)\n",
+        "enum Projection:\n    Named(str)\ndef invoke(factory: Callable[(str) -> Projection]) -> Projection:\n    return factory(\"value\")\ndef inspect(seed: Owned[int]) -> Projection:\n    return invoke(Projection.Named)\n",
         "inspect",
         "ordinary argument requires inferred access or mutable binding facts",
         "Projection.Named",

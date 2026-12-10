@@ -617,7 +617,7 @@ fn explicit_calls_checked_cases() {
 const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
     SourceRow {
         name: "held_owned_input_reports_the_same_transfer_as_a_direct_call",
-        source: "def use(take: (Owned[str]) -> None, value: str) -> str:\n    take(value)\n    return value\n",
+        source: "def use(take: Callable[(Owned[str]) -> None], value: str) -> str:\n    take(value)\n    return value\n",
         check: |_source, indirect| {
             let direct = checked(
                 "def take(value: Owned[str]) -> None:\n    pass\ndef use(value: str) -> str:\n    take(value)\n    return value\n",
@@ -641,7 +641,7 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
     },
     SourceRow {
         name: "a_shared_closure_cannot_keep_an_input_without_clone",
-        source: "def use() -> None:\n    hold: (Borrowed[Generator[int]]) -> Generator[int] = (value) => value\n",
+        source: "def use() -> None:\n    hold: Callable[(Borrowed[Generator[int]]) -> Generator[int]] = (value) => value\n",
         check: |_source, closure| {
             let direct = checked("def keep(value: Borrowed[Generator[int]]) -> Generator[int]:\n    return value\n")?;
             let message = |checker: &TypeChecker| {
@@ -658,7 +658,7 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
     },
     SourceRow {
         name: "a_shared_callable_cannot_take_a_declared_owner",
-        source: "def take(value: Owned[str]) -> None:\n    pass\ndef use() -> None:\n    callback: (Borrowed[str]) -> None = take\n",
+        source: "def take(value: Owned[str]) -> None:\n    pass\ndef use() -> None:\n    callback: Callable[(Borrowed[str]) -> None] = take\n",
         check: |_source, checker| {
             assert!(
                 checker

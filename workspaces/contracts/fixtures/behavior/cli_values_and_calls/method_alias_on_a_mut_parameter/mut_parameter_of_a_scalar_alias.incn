@@ -12,7 +12,7 @@ def half(mut r: Ratio) -> float:
     return r / 2.0
 
 
-def pick() -> (int) -> int:
+def pick() -> Callable[(int) -> int]:
     return step
 
 

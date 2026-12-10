@@ -167,7 +167,7 @@ def three() -> int:
 
 def run() -> int:
     explicit = select[slot](3)
-    let select: list[() -> int] = [three]
+    let select: list[Callable[() -> int]] = [three]
     slot = 0
     return explicit + select[slot]()
 "#;

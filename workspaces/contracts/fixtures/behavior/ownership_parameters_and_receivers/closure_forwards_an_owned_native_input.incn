@@ -18,13 +18,13 @@ class Forwarder:
     @staticmethod
     pub def forward_explicit_input() -> None:
         """Forward an input using the callback type's written ownership mode."""
-        explicit: (Owned[Mutex[int]]) -> None = (item) => consume(item)
+        explicit: Callable[(Owned[Mutex[int]]) -> None] = (item) => consume(item)
         explicit(Mutex.new(7))
 
 
 def forward_inferred_input() -> None:
     """Forward an input using the plain callback type's inferred passing mode."""
-    inferred: (Mutex[int]) -> None = (item) => consume(item)
+    inferred: Callable[(Mutex[int]) -> None] = (item) => consume(item)
     inferred(Mutex.new(9))
 
 
@@ -49,16 +49,16 @@ def main() -> None:
     Forwarder.forward_explicit_input()
     forward_inferred_input()
 
-    observe: (Owned[Mutex[int]]) -> None = (item) => println(item.is_poisoned())
+    observe: Callable[(Owned[Mutex[int]]) -> None] = (item) => println(item.is_poisoned())
     observe(Mutex.new(1))
 
     marker = 9
-    observe_capture: (Owned[Mutex[int]]) -> None = (item) => print_marker(item, marker)
+    observe_capture: Callable[(Owned[Mutex[int]]) -> None] = (item) => print_marker(item, marker)
     observe_capture(Mutex.new(2))
 
     resource = Mutex.new(3)
-    consume_capture: () -> None = () => print_poisoned(resource)
+    consume_capture: Callable[() -> None] = () => print_poisoned(resource)
     consume_capture()
 
-    mixed: (Owned[Mutex[int]], Mutex[int]) -> None = (first, second) => consume_both(first, second)
+    mixed: Callable[(Owned[Mutex[int]], Mutex[int]) -> None] = (first, second) => consume_both(first, second)
     mixed(Mutex.new(4), Mutex.new(5))

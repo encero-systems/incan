@@ -49,7 +49,7 @@ def capture[F](func: F) -> F:
     return func
 
 
-def instrumented[F]() -> ((F) -> F):
+def instrumented[F]() -> (Callable[(F) -> F]):
     """
     Build the decorator that catalogs whichever operation it is applied to.
 

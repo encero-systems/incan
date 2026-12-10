@@ -242,7 +242,7 @@ fn rust_reference_spellings_are_refused_at_every_annotation_position() -> Result
             "Borrowed[str]",
         ),
         (
-            "def callback(read: ({borrow:int}) -> int) -> int:\n    return 0\n",
+            "def callback(read: Callable[({borrow:int}) -> int]) -> int:\n    return 0\n",
             "Borrowed[int]",
         ),
         ("type Input = {borrow:int}\n", "Borrowed[int]"),
@@ -289,7 +289,7 @@ fn rust_reference_spellings_are_refused_at_every_annotation_position() -> Result
 #[test]
 fn nested_borrows_check_as_their_reference_twins() -> Result<(), Box<dyn std::error::Error>> {
     let callback = format!(
-        "{ITEM}def apply(select: ({{borrow:Item}}, int) -> int, item: Item) -> int:\n    return select(item, 1)\n\ndef pick(item: {{borrow:Item}}, step: int) -> int:\n    return item.count + step\n\ndef main() -> int:\n    item = Item(name=\"a\", count=1)\n    return apply(pick, item) + apply((it, step) => len(it.label()) + step, item)\n"
+        "{ITEM}def apply(select: Callable[({{borrow:Item}}, int) -> int], item: Item) -> int:\n    return select(item, 1)\n\ndef pick(item: {{borrow:Item}}, step: int) -> int:\n    return item.count + step\n\ndef main() -> int:\n    item = Item(name=\"a\", count=1)\n    return apply(pick, item) + apply((it, step) => len(it.label()) + step, item)\n"
     );
     let checker = check_twins(&callback)?;
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
@@ -316,8 +316,8 @@ fn loan_conflicts_outside_the_proof_are_refused_in_both_spellings() -> Result<()
     for body in [
         "def invalid(mut value: {borrow_mut:str}) -> None:\n    println(value, replace(value))\n",
         "def invalid(mut value: {borrow_mut:str}) -> None:\n    mut view: {borrow_mut:str} = value\n    println(view, replace(view))\n",
-        "def conflict(start: int) -> int:\n    mut owned = start + 1\n    view: {borrow:int} = owned\n    read: () -> int = () => view + 1\n    owned += 10\n    return read()\n",
-        "class Counter:\n    pub value: int\n    pub name: str\n\ndef overlap(mut counter: {borrow_mut:Counter}) -> int:\n    name: {borrow:str} = counter.name\n    read: () -> int = () => len(name)\n    counter.name = \"changed\"\n    return read()\n",
+        "def conflict(start: int) -> int:\n    mut owned = start + 1\n    view: {borrow:int} = owned\n    read: Callable[() -> int] = () => view + 1\n    owned += 10\n    return read()\n",
+        "class Counter:\n    pub value: int\n    pub name: str\n\ndef overlap(mut counter: {borrow_mut:Counter}) -> int:\n    name: {borrow:str} = counter.name\n    read: Callable[() -> int] = () => len(name)\n    counter.name = \"changed\"\n    return read()\n",
     ] {
         let checker = check_twins(&format!("{replace}{body}"))?;
         assert!(
@@ -494,7 +494,7 @@ const TWIN_CASES: &[SourceRow<TypeChecker>] = &[
     // borrowed parameters takes owned locals on both dependency routes.
     SourceRow {
         name: "callable_and_imported_borrows_check_as_their_reference_twins",
-        source: "def compare(left: {borrow:float}, right: {borrow:float}) -> int:\n    return 0\n\ndef apply(order: ({borrow:float}, {borrow:float}) -> int) -> int:\n    return 0\n\ndef main() -> int:\n    return apply(compare)\n",
+        source: "def compare(left: {borrow:float}, right: {borrow:float}) -> int:\n    return 0\n\ndef apply(order: Callable[({borrow:float}, {borrow:float}) -> int]) -> int:\n    return 0\n\ndef main() -> int:\n    return apply(compare)\n",
         check: |_source, checker| {
             assert!(checker.errors.is_empty(), "{:?}", checker.errors);
             let provider = "pub model Entry:\n    pub count: int\n\npub def total(values: {borrow:list[Entry]}) -> int:\n    return len(values)\n\npub def bump(mut counter: {borrow_mut:Entry}) -> None:\n    counter.count += 1\n";
@@ -672,7 +672,7 @@ const TWIN_CASES: &[SourceRow<TypeChecker>] = &[
     // lend has ended, and a closure over a local borrow whose owner is edited only after the closure's last call.
     SourceRow {
         name: "separate_loans_outside_the_proof_are_accepted",
-        source: "{COUNTER}def bump(mut counter: {borrow_mut:Counter}) -> None:\n    counter.value += 1\n\ndef peek(counter: {borrow:Counter}) -> int:\n    return counter.value\n\ndef twice(mut counter: {borrow_mut:Counter}) -> int:\n    bump(counter)\n    bump(counter)\n    return peek(counter)\n\ndef main() -> int:\n    mut owned = 1\n    view: {borrow:int} = owned\n    read: () -> int = () => view + 1\n    total = read()\n    owned += 10\n    mut counter = Counter(value=0)\n    bump(counter)\n    return total + owned + twice(counter)\n",
+        source: "{COUNTER}def bump(mut counter: {borrow_mut:Counter}) -> None:\n    counter.value += 1\n\ndef peek(counter: {borrow:Counter}) -> int:\n    return counter.value\n\ndef twice(mut counter: {borrow_mut:Counter}) -> int:\n    bump(counter)\n    bump(counter)\n    return peek(counter)\n\ndef main() -> int:\n    mut owned = 1\n    view: {borrow:int} = owned\n    read: Callable[() -> int] = () => view + 1\n    total = read()\n    owned += 10\n    mut counter = Counter(value=0)\n    bump(counter)\n    return total + owned + twice(counter)\n",
         check: |_source, checker| {
             assert!(checker.errors.is_empty(), "{:?}", checker.errors);
             Ok(())

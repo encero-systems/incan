@@ -13,7 +13,7 @@ def update(mut value: BorrowedMut[str]) -> None:
     pass
 
 
-def forward[T](callback: (Owned[T]) -> None, value: Owned[T]) -> None:
+def forward[T](callback: Callable[(Owned[T]) -> None], value: Owned[T]) -> None:
     callback(value)
 
 

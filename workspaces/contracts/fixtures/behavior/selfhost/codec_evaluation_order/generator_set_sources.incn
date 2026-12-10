@@ -6,7 +6,7 @@ def expand(value: int) -> set[int]:
     return {value, value, value + 10}
 
 
-def flattened(expansion: (int) -> set[int]) -> Generator[int]:
+def flattened(expansion: Callable[(int) -> set[int]]) -> Generator[int]:
     """Evaluate each nested source once when its outer value is polled."""
     return (item for value in [1, 2] for item in expansion(value))
 

@@ -8,5 +8,5 @@ from pub::counterfeit import apply_custom
 
 
 def main() -> None:
-    operation: (int) -> int = (value) => value + 1
+    operation: Callable[(int) -> int] = (value) => value + 1
     println(apply_custom(operation, 40))

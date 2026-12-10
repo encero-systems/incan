@@ -3,7 +3,7 @@
 model Registry:
     """Retain callable tuple entries in ordinary owned list storage."""
 
-    entries: list[tuple[str, () -> str, str]]
+    entries: list[tuple[str, Callable[() -> str], str]]
 
     def read(self, index: int) -> str:
         """Copy the function pointer out of the selected tuple and invoke it."""

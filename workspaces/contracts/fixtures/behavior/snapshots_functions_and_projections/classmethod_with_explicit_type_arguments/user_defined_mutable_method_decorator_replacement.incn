@@ -14,7 +14,7 @@ def grow(mut counter: Counter, by: int) -> int:
     return counter.value
 
 
-def doubled(func: (mut Counter, int) -> int) -> (mut Counter, int) -> int:
+def doubled(func: Callable[(mut Counter, int) -> int]) -> Callable[(mut Counter, int) -> int]:
     return grow
 
 

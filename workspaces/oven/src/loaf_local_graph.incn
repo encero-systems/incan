@@ -273,7 +273,9 @@ pub model IssuedSourceResolver:
     """One admitted source selection bound to this activation session's issuer and request graph."""
 
     pub selection: IssuedSourceSelection
-    pub select: (IssuedSourceSelection, LocalDemand, RustDependencyDeclaration, list[str], bool) -> Result[Path, str]
+    pub select: Callable[
+        (IssuedSourceSelection, LocalDemand, RustDependencyDeclaration, list[str], bool) -> Result[Path, str]
+    ]
 
 
 pub def unique(values: list[str]) -> list[str]:

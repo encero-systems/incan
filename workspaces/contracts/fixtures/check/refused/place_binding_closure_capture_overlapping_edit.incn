@@ -7,7 +7,7 @@ class Cart:
 
 def overlap(mut cart: Cart) -> int:
     items = cart.items
-    size: () -> int = () => len(items)
+    size: Callable[() -> int] = () => len(items)
     cart.items.append("plum")
     return size()
 

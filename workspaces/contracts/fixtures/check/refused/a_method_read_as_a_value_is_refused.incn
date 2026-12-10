@@ -10,5 +10,5 @@ model Reader:
 
 def main() -> None:
     reader = Reader(enabled=true)
-    predicate: (int) -> bool = reader.accepts
+    predicate: Callable[(int) -> bool] = reader.accepts
     println(predicate(7))

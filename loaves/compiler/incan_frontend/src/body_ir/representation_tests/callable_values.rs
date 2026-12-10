@@ -7,11 +7,11 @@ fn function_values_select_an_indirect_call_target() -> Result<(), Box<dyn std::e
 def three() -> int:
     return 3
 
-static MAKE: () -> int = three
-static HOLD: (int) -> int = (value) => value
+static MAKE: Callable[() -> int] = three
+static HOLD: Callable[(int) -> int] = (value) => value
 
 model Callback:
-    call: (int) -> int
+    call: Callable[(int) -> int]
 
 def stored_local() -> int:
     f = three
@@ -32,7 +32,7 @@ def borrowed_callable(callback: Callback) -> int:
     return (transform)(3)
 
 def indexed_value(slot: int) -> int:
-    fs: list[() -> int] = [three]
+    fs: list[Callable[() -> int]] = [three]
     return (fs[slot])()
 "#;
     let (_, _, module) = super::checked_seed(source)?;

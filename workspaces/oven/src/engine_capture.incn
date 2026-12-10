@@ -432,7 +432,7 @@ pub def capture_with(
     request: CaptureRequest,
     previous: Option[BuildEpoch],
     admitted: AdmittedHome,
-    reader: (Path) -> Result[bytes, str],
+    reader: Callable[(Path) -> Result[bytes, str]],
     probe_only: bool = false,
 ) -> Result[CaptureResult, str]:
     """
@@ -475,7 +475,7 @@ model Capture:
     """One capture in progress: what it found so far and the work it did."""
 
     admitted: AdmittedHome
-    reader: (Path) -> Result[bytes, str]
+    reader: Callable[(Path) -> Result[bytes, str]]
     probe_only: bool
     after_projection: bool
     readings: Dict[str, SourceReading] = {}

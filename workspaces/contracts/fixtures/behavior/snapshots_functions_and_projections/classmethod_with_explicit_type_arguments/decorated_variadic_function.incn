@@ -1,6 +1,6 @@
 # Former case decorated_variadic_function: a decorator factory applied to a function with rest and keyword-rest parameters leaves it callable with spread and keyword arguments
 
-def preserve[F]() -> ((F) -> F):
+def preserve[F]() -> (Callable[(F) -> F]):
     return (func) => func
 
 

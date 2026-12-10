@@ -17,7 +17,7 @@ def keep[F with (Clone, Callable[(int) -> int])](callback: F) -> Adapter[F]:
     return Adapter(callback=callback)
 
 
-def pair[T, U](callback: (T) -> U) -> tuple[(T) -> U, (T) -> U]:
+def pair[T, U](callback: Callable[(T) -> U]) -> tuple[Callable[(T) -> U], Callable[(T) -> U]]:
     alias = callback
     return (callback, alias)
 

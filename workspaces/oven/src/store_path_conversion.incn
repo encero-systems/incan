@@ -133,7 +133,7 @@ pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
 
 pub def collect_records(
     root: Path,
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     payloads: bool = true,
 ) -> Result[Reclaimed, StoreError]:
     """Collect unreachable records while Oven supplies the owning payload codec."""

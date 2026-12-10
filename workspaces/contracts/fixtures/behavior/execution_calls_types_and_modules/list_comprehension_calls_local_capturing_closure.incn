@@ -5,7 +5,7 @@
 
 def transform(values: list[int], offset: int) -> list[int]:
     """Collect a list comprehension that calls a local closure for each item."""
-    shift: (int) -> int = (value) => offset + value
+    shift: Callable[(int) -> int] = (value) => offset + value
     return [shift(value) for value in values]
 
 

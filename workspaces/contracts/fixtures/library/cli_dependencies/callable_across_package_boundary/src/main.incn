@@ -21,22 +21,22 @@ from std.traits.callable import Callable as DirectUnary
 import std.traits.callable as callable_traits
 
 
-def apply_forwarded[F with Unary[(int) -> int]](operation: F, value: int) -> int:
+def apply_forwarded[F with Unary[Callable[(int) -> int]]](operation: F, value: int) -> int:
     """A forwarded alias still selects the standard callable declaration."""
     return operation(value)
 
 
-def apply_transitive[F with ForwardedUnary[(int) -> int]](operation: F, value: int) -> int:
+def apply_transitive[F with ForwardedUnary[Callable[(int) -> int]]](operation: F, value: int) -> int:
     """A local facade and compiled provider retain the original callable trait."""
     return operation(value)
 
 
-def render_forwarded[F with ForwardedUnary[(int) -> str]](operation: F, value: int) -> str:
+def render_forwarded[F with ForwardedUnary[Callable[(int) -> str]]](operation: F, value: int) -> str:
     """Keep input and result type arguments distinct through the forwarded trait."""
     return operation(value)
 
 
-def apply_direct[F with DirectUnary[(int) -> int]](operation: F, value: int) -> int:
+def apply_direct[F with DirectUnary[Callable[(int) -> int]]](operation: F, value: int) -> int:
     """A direct alias preserves the same contextual closure contract."""
     return operation(value)
 
@@ -53,7 +53,7 @@ def consume[R with BinaryReader](input: R) -> Result[None, str]:
     return Ok(None)
 
 
-def apply(step: (mut Counter, int) -> int, mut counter: Counter) -> int:
+def apply(step: Callable[(mut Counter, int) -> int], mut counter: Counter) -> int:
     return step(counter, 3)
 
 

@@ -6,7 +6,7 @@
 from rust::std::vec import Vec as ProviderHandle
 
 
-def preserve[F]() -> ((F) -> F):
+def preserve[F]() -> (Callable[(F) -> F]):
     return (function) => function
 
 
@@ -14,7 +14,7 @@ def adapted(value: int) -> int:
     return value
 
 
-def to_int(function: (ProviderHandle[tuple[BorrowedMut[int], BorrowedMut[int]]]) -> int) -> ((int) -> int):
+def to_int(function: Callable[(ProviderHandle[tuple[BorrowedMut[int], BorrowedMut[int]]]) -> int]) -> (Callable[(int) -> int]):
     return adapted
 
 

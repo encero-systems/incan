@@ -29,7 +29,7 @@ model ObservedProduct:
 
 pub def realize_compiled_units(
     prepared: list[PreparedUnit], compiled: Dict[str, CompiledRustFacet], store: Path, rustc: str,
-    identify: (str, str) -> Result[Tuple[str, str], str], installed: Option[BootstrapInstalled],
+    identify: Callable[(str, str) -> Result[Tuple[str, str], str]], installed: Option[BootstrapInstalled],
 ) -> Result[list[RealizedUnit], str]:
     """Keep actual compiler-observed externs separate from the lock's independent graph comparison."""
     if len(prepared) != len(compiled):
@@ -68,7 +68,7 @@ def reused_edges(
 
 def produced_libraries(
     prepared: list[PreparedUnit], compiled: Dict[str, CompiledRustFacet], store: Path, rustc: str,
-    identify: (str, str) -> Result[Tuple[str, str], str],
+    identify: Callable[(str, str) -> Result[Tuple[str, str], str]],
 ) -> Result[Dict[str, ObservedProduct], str]:
     """Verify every completed library product and index it by the locator the actual compiler selected."""
     mut products: Dict[str, ObservedProduct] = {}

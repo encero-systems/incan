@@ -137,7 +137,8 @@ fn a_value_of_a_type_parameter_called_is_refused() -> Result<(), Box<dyn std::er
 /// A callable static takes and returns the same types through an import, a module name, and a module alias.
 #[test]
 fn callable_module_members_keep_their_checked_signature() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = "pub def echo(value: int) -> int:\n    return value\n\npub static APPLY: (int) -> int = echo\n";
+    let provider =
+        "pub def echo(value: int) -> int:\n    return value\n\npub static APPLY: Callable[(int) -> int] = echo\n";
     let provider_program = parse(provider)?;
     let imports = [("helpers", &provider_program)];
     for (import, callee) in [

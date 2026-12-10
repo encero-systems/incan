@@ -12,11 +12,11 @@ def parse(box: Box, value: int) -> int:
     return box.value + value
 
 
-def as_int(func: (Box, int) -> str) -> (Box, int) -> int:
+def as_int(func: Callable[(Box, int) -> str]) -> Callable[(Box, int) -> int]:
     return parse
 
 
-def labeled(name: str) -> ((Box, int) -> str) -> (Box, int) -> int:
+def labeled(name: str) -> Callable[(Callable[(Box, int) -> str]) -> Callable[(Box, int) -> int]]:
     return as_int
 
 

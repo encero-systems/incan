@@ -6,7 +6,7 @@
 def after_last_call(start: int) -> int:
     mut owned = start + 1
     view: Borrowed[int] = owned
-    read: () -> int = () => view + 1
+    read: Callable[() -> int] = () => view + 1
     seen = read()
     owned += 10
     return seen + owned
@@ -15,7 +15,7 @@ def after_last_call(start: int) -> int:
 def twice(start: int) -> int:
     owned = start * 2
     view: Borrowed[int] = owned
-    add: (int) -> int = (step) => view + step
+    add: Callable[(int) -> int] = (step) => view + step
     return add(1) + add(2) - owned
 
 

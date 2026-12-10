@@ -954,7 +954,7 @@ mod contribution_tests {
     /// one declaration must not remove another contributor's membership, and a direct call alone is not a value use.
     #[test]
     fn source_contributions_preserve_value_use_membership() -> Result<(), Box<dyn std::error::Error>> {
-        let source = "def apply(callback: (int) -> int, value: int) -> int:\n    return callback(value)\ndef direct(value: int) -> int:\n    return value\ndef caller() -> int:\n    return apply(direct, 1)\ndef another() -> (int) -> int:\n    return direct\n";
+        let source = "def apply(callback: Callable[(int) -> int], value: int) -> int:\n    return callback(value)\ndef direct(value: int) -> int:\n    return value\ndef caller() -> int:\n    return apply(direct, 1)\ndef another() -> Callable[(int) -> int]:\n    return direct\n";
         let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut callees = HashMap::<String, usize>::new();

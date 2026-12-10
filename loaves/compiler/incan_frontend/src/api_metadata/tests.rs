@@ -18,10 +18,32 @@ fn validate_docstrings(metadata: CheckedApiMetadata) -> Result<Vec<super::ApiDoc
     validate_checked_api_docstrings(&[metadata], |_| Ok(&checked))
 }
 
+/// Collect callable-independent metadata with an isolated checker.
 fn metadata_for(source: &str) -> Result<CheckedApiMetadata, Vec<crate::diagnostics::CompileError>> {
+    metadata_with(source, TypeChecker::new())
+}
+
+/// Admit the published standard callable before checking an authored callable annotation.
+fn metadata_with_callable_prelude(source: &str) -> Result<CheckedApiMetadata, String> {
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let loaves = typechecker::published_prelude(
+        "pub trait Callable[Signature]:\n    pass\n",
+        "traits.callable",
+        directory.path(),
+    )
+    .map_err(|error| error.to_string())?;
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(loaves);
+    metadata_with(source, checker).map_err(|errors| format!("{errors:?}"))
+}
+
+/// Preserve the checked declarations from the supplied fixture environment.
+fn metadata_with(
+    source: &str,
+    mut checker: TypeChecker,
+) -> Result<CheckedApiMetadata, Vec<crate::diagnostics::CompileError>> {
     let tokens = lexer::lex(source)?;
     let program = parser::parse(&tokens)?;
-    let mut checker = typechecker::TypeChecker::new();
     checker.check_test_program(&program)?;
     Ok(collect_checked_api_metadata(
         &program,
@@ -293,7 +315,7 @@ pub def avg(values: List[float]) -> float:
 #[test]
 fn checked_api_metadata_preserves_decorated_function_source_signature() -> Result<(), String> {
     let source = r#"
-def keep(func: (int) -> int) -> (int) -> int:
+def keep(func: Callable[(int) -> int]) -> Callable[(int) -> int]:
     return func
 
 @keep
@@ -305,7 +327,7 @@ pub def decorated(value: int) -> int:
     """
     return value
 "#;
-    let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
+    let metadata = metadata_with_callable_prelude(source)?;
     let function = metadata
         .declarations
         .iter()
@@ -339,7 +361,7 @@ fn checked_api_metadata_preserves_generic_decorator_factory_source_signature() -
 model ColumnExpr:
     name: str
 
-def registered[F](name: str) -> ((F) -> F):
+def registered[F](name: str) -> (Callable[(F) -> F]):
     return (func) => func
 
 @registered("incql.functions.col")
@@ -351,7 +373,7 @@ pub def col(name: str) -> ColumnExpr:
     """
     return ColumnExpr(name=name)
 "#;
-    let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
+    let metadata = metadata_with_callable_prelude(source)?;
     let function = metadata
         .declarations
         .iter()
@@ -441,14 +463,14 @@ def extension_mapping(name: str, anchor: str) -> str:
 def deterministic_spec(kind: str, lifecycle: FunctionLifecycle, mapping: str) -> str:
     return kind
 
-def registered[F](spec: str) -> ((F) -> F):
+def registered[F](spec: str) -> (Callable[(F) -> F]):
     return (func) => func
 
 @registered(deterministic_spec("scalar", FunctionLifecycle(since="v0.3", changed=[], deprecated=None), extension_mapping("equal", EQUAL_FUNCTION_ANCHOR)))
 pub def eq(left: ColumnExpr, right: ColumnExpr) -> ColumnExpr:
     return left
 "#;
-    let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
+    let metadata = metadata_with_callable_prelude(source)?;
     let function = metadata
         .declarations
         .iter()
@@ -540,14 +562,14 @@ model Holder:
 def holder() -> Holder:
     return Holder(value="equal")
 
-def registered[F](name: str) -> ((F) -> F):
+def registered[F](name: str) -> (Callable[(F) -> F]):
     return (func) => func
 
 @registered(holder().value)
 pub def eq(left: int, right: int) -> int:
     return left
 "#;
-    let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
+    let metadata = metadata_with_callable_prelude(source)?;
     let function = metadata
         .declarations
         .iter()

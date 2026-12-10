@@ -78,7 +78,7 @@ fn absent_standard_trait_method_preserves_checked_nominal_scope() -> Result<(), 
 /// declaration, and so is a name bound from its result, as in a program's trait (#3894).
 #[test]
 fn standard_trait_default_calls_on_self_are_typed_by_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "pub trait Source[T]:\n    def __next__(mut self) -> Option[T]: ...\n\n    def first(mut self) -> Option[T]:\n        match self.__next__():\n            Some(item) => return Some(item)\n            None => return None\n\n    def fold[U](mut self, init: U, f: (U, T) -> U) -> U:\n        mut acc = init\n        while true:\n            match self.__next__():\n                Some(item) =>\n                    acc = f(acc, item)\n                None => return acc\n\n    def reduce[U](mut self, init: U, f: (U, T) -> U) -> U:\n        return self.fold(init, f)\n";
+    let source = "pub trait Source[T]:\n    def __next__(mut self) -> Option[T]: ...\n\n    def first(mut self) -> Option[T]:\n        match self.__next__():\n            Some(item) => return Some(item)\n            None => return None\n\n    def fold[U](mut self, init: U, f: Callable[(U, T) -> U]) -> U:\n        mut acc = init\n        while true:\n            match self.__next__():\n                Some(item) =>\n                    acc = f(acc, item)\n                None => return acc\n\n    def reduce[U](mut self, init: U, f: Callable[(U, T) -> U]) -> U:\n        return self.fold(init, f)\n";
     let parsed = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["std".to_string(), "probe".to_string()]));

@@ -86,7 +86,7 @@ pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
 
 pub def collect_records(
     root: Path,
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     payloads: bool = true,
 ) -> Result[Reclaimed, StoreError]:
     """
@@ -108,7 +108,7 @@ pub def collect_records(
 
 
 def collect_scoped(
-    root: Path, references: (str, bytes) -> Result[list[str], StoreError], payloads: bool,
+    root: Path, references: Callable[(str, bytes) -> Result[list[str], StoreError]], payloads: bool,
 ) -> Result[Reclaimed, StoreError]:
     """Trace and sweep within one scope shared by all marking passes."""
     # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
@@ -240,7 +240,7 @@ def live_snapshots(root: Path, mut marked: Marked) -> Result[list[Snapshot], Sto
 def mark_snapshot(
     mut marked: Marked,
     view: Snapshot,
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
 ) -> Result[None, StoreError]:
     """Trace the view's own frames and the exact parent root promised to a live layered reader."""
     token = lease_token(view)
@@ -320,7 +320,7 @@ pub def inspect_payloads(
     root: Path,
     prefixes: list[str],
     expiring_home_keys: set[str],
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
 ) -> Result[list[StoredPayload], StoreError]:
     """
     Attribute physical payloads to current records, live historical snapshots or in-flight preparation.
@@ -350,7 +350,7 @@ def read_historical_parent(
     selected: Snapshot,
     prefixes: list[str],
     expiring_home_keys: set[str],
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
 ) -> Result[None, StoreError]:
     """Keep the original witness when a historical editor inherits an older parent unit."""
     parent = layer_parent(selected)
@@ -365,7 +365,7 @@ def read_payload_references(
     view: Snapshot,
     prefixes: list[str],
     expiring_home_keys: set[str],
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     historical: bool,
 ) -> Result[None, StoreError]:
     """Decode only payload-owning families and retain a witness for each digest."""

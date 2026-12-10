@@ -18,7 +18,7 @@ from pub::facade import show_ace as facade_ace
 import pub::facade as renamed
 
 
-def apply(f: (int) -> int, value: int) -> int:
+def apply(f: Callable[(int) -> int], value: int) -> int:
     """Invoke the selected provider's callable value."""
     return f(value)
 

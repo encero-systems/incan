@@ -6,13 +6,13 @@
 
 def nested(values: list[int], offset: int) -> list[int]:
     """Create and consume the inner generator while the outer generator is running."""
-    shift: (int) -> int = (value) => offset + value
+    shift: Callable[(int) -> int] = (value) => offset + value
     return ((shift(other) for other in [value]).sum() for value in values).collect()
 
 
 def later_clause(values: list[int], offset: int) -> list[int]:
     """Call the closure in the step for a later generator clause."""
-    shift: (int) -> int = (value) => offset + value
+    shift: Callable[(int) -> int] = (value) => offset + value
     return (shift(value + inner) for value in values for inner in [0]).collect()
 
 

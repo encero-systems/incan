@@ -911,7 +911,7 @@ mod tests {
     /// A callable's mut marker does not shift its explicit ownership component path.
     #[test]
     fn nested_mutable_callable_modes_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        let source = "pub def accept(action: (mut Owned[str]) -> str) -> None:\n    pass\n";
+        let source = "pub def accept(action: Callable[(mut Owned[str]) -> str]) -> None:\n    pass\n";
         let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();

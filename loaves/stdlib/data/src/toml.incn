@@ -186,8 +186,8 @@ pub class TomlValue:
             name = document.get[str]("project.name")?
             targets = document.get[list[str]]("project.targets")?
         """
-        match self._lookup_with[T](path, (owner, item, selected) => owner._read_at[T](item, selected))?:
-            Some(value) => return Ok(value)
+        match self._locate(path)?:
+            Some((item, selected)) => return self._read_at[T](item, selected)
             None => return Err(self._error(TomlErrorKind.Missing, "missing TOML value", self._joined_path(path), None))
 
     pub def get_optional[T with (DeserializeOwned, RustSerialize)](self, path: str) -> Result[Option[T], TomlError]:
@@ -200,7 +200,9 @@ pub class TomlValue:
         Example:
             version = document.get_optional[str]("project.version")?
         """
-        return self._lookup_with[T](path, (owner, item, selected) => owner._read_at[T](item, selected))
+        match self._locate(path)?:
+            Some((item, selected)) => return Ok(Some(self._read_at[T](item, selected)?))
+            None => return Ok(None)
 
     pub def get_key[T with (DeserializeOwned, RustSerialize)](self, key: str) -> Result[T, TomlError]:
         """Read one required literal table key; dots and brackets in `key` have no special meaning."""
@@ -304,17 +306,15 @@ pub class TomlValue:
 
     def _lookup(self, path: str) -> Result[Option[TomlValue], TomlError]:
         """Create an owned public snapshot only after borrowed path selection has succeeded."""
-        return self._lookup_with[TomlValue](path, (owner, item, selected) => owner._snapshot_at(item, selected))
+        match self._locate(path)?:
+            Some((item, selected)) => return Ok(Some(self._snapshot_at(item, selected)?))
+            None => return Ok(None)
 
     def _snapshot_at(self, item: Borrowed[SpannedItem], path: str) -> Result[TomlValue, TomlError]:
         """Copy only the selected node when the public contract requests an owned dynamic snapshot."""
         return Ok(TomlValue(_item=item.clone(), _source=self._source.clone(), _path=path))
 
-    def _lookup_with[T](
-        self,
-        path: str,
-        select: (Borrowed[TomlValue], Borrowed[SpannedItem], str) -> Result[T, TomlError],
-    ) -> Result[Option[T], TomlError]:
+    def _locate(self, path: str) -> Result[Option[tuple[SpannedItem, str]], TomlError]:
         """Validate a table-only path before traversal so absence cannot hide malformed syntax."""
         keys = path.split(".")
         for key in keys:
@@ -327,20 +327,14 @@ pub class TomlValue:
                         None,
                     ),
                 )
-        return self._traverse_with[T](self._item, keys, select)
+        return self._traverse(self._item, keys)
 
-    def _traverse_with[T](
+    def _traverse(
         self,
         item: Borrowed[SpannedItem],
         keys: list[str],
-        select: (Borrowed[TomlValue], Borrowed[SpannedItem], str) -> Result[T, TomlError],
-    ) -> Result[Option[T], TomlError]:
-        """
-        Consume a borrowed selection within its owner's lifetime, creating only the requested result.
-
-        The explicit shared input retains the cursor's owner until native Body IR carries inferred cursor borrows
-        (#2256).
-        """
+    ) -> Result[Option[tuple[SpannedItem, str]], TomlError]:
+        """Walk the table path and return the selected node with its document path, or `None` when a key is absent."""
         mut current = item.clone()
         mut selected_path = self._path.clone()
         for key in keys:
@@ -357,7 +351,7 @@ pub class TomlValue:
             match current.get(key):
                 Some(child) => current = child
                 None => return Ok(None)
-        return Ok(Some(select(self, current, selected_path)?))
+        return Ok(Some((current, selected_path)))
 
     def _lookup_key(self, key: str) -> Result[Option[TomlValue], TomlError]:
         """Distinguish an absent table member from an incompatible intermediate value."""

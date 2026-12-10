@@ -146,7 +146,7 @@ def qualified_html() -> web.Html:
 
 async def main() -> None:
     """Print the fixture values in the expected order."""
-    operation: (int) -> int = module_bump
+    operation: Callable[(int) -> int] = module_bump
     println(MODULE_NUMBER)
     println(operation(41))
     println(h.bump(1))

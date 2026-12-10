@@ -4,6 +4,6 @@
 def conflict(start: int) -> int:
     mut owned = start + 1
     view: Borrowed[int] = owned
-    read: () -> int = () => view + 1
+    read: Callable[() -> int] = () => view + 1
     owned += 10
     return read()

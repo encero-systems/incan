@@ -57,33 +57,33 @@ pub model StorePathStat:
 pub model StorePathOps:
     """The complete placement seam used by store paths and no higher-level store policy."""
 
-    pub join: (StoreContextRef, str, str) -> str
-    pub parent: (StoreContextRef, str) -> str
-    pub name: (StoreContextRef, str) -> str
-    pub exists: (StoreContextRef, str) -> bool
-    pub is_file: (StoreContextRef, str) -> bool
-    pub is_directory: (StoreContextRef, str) -> bool
-    pub is_symlink: (StoreContextRef, str) -> bool
-    pub create_directory: (StoreContextRef, str, bool, bool) -> Result[None, str]
-    pub read_all: (StoreContextRef, str) -> Result[bytes, str]
-    pub write_all: (StoreContextRef, str, bytes) -> Result[None, str]
-    pub write_segment: (StoreContextRef, str, SegmentData) -> Result[str, str]
-    pub children: (StoreContextRef, str) -> Result[list[str], str]
-    pub length: (StoreContextRef, str) -> Result[int, str]
-    pub copy: (StoreContextRef, str, str) -> Result[None, str]
-    pub set_readonly: (StoreContextRef, str, bool) -> Result[None, str]
-    pub remove: (StoreContextRef, str) -> Result[None, str]
-    pub remove_tree: (StoreContextRef, str) -> Result[None, str]
-    pub replace: (StoreContextRef, str, str) -> Result[None, str]
-    pub sync: (StoreContextRef, str) -> Result[None, str]
-    pub sync_ordered: (StoreContextRef, str) -> Result[None, str]
-    pub barrier: (StoreContextRef, str) -> Result[None, str]
-    pub map_read: (StoreContextRef, str) -> Result[MappedFile, str]
-    pub file_generation: (StoreContextRef, str) -> Result[Option[str], str]
-    pub lock_shared: (StoreContextRef, str) -> Result[LockGuard, str]
-    pub lock_exclusive: (StoreContextRef, str) -> Result[LockGuard, str]
-    pub try_lock_exclusive: (StoreContextRef, str) -> Result[Option[LockGuard], str]
-    pub digest: (StoreContextRef, str, str) -> Result[bytes, str]
+    pub join: Callable[(StoreContextRef, str, str) -> str]
+    pub parent: Callable[(StoreContextRef, str) -> str]
+    pub name: Callable[(StoreContextRef, str) -> str]
+    pub exists: Callable[(StoreContextRef, str) -> bool]
+    pub is_file: Callable[(StoreContextRef, str) -> bool]
+    pub is_directory: Callable[(StoreContextRef, str) -> bool]
+    pub is_symlink: Callable[(StoreContextRef, str) -> bool]
+    pub create_directory: Callable[(StoreContextRef, str, bool, bool) -> Result[None, str]]
+    pub read_all: Callable[(StoreContextRef, str) -> Result[bytes, str]]
+    pub write_all: Callable[(StoreContextRef, str, bytes) -> Result[None, str]]
+    pub write_segment: Callable[(StoreContextRef, str, SegmentData) -> Result[str, str]]
+    pub children: Callable[(StoreContextRef, str) -> Result[list[str], str]]
+    pub length: Callable[(StoreContextRef, str) -> Result[int, str]]
+    pub copy: Callable[(StoreContextRef, str, str) -> Result[None, str]]
+    pub set_readonly: Callable[(StoreContextRef, str, bool) -> Result[None, str]]
+    pub remove: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub remove_tree: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub replace: Callable[(StoreContextRef, str, str) -> Result[None, str]]
+    pub sync: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub sync_ordered: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub barrier: Callable[(StoreContextRef, str) -> Result[None, str]]
+    pub map_read: Callable[(StoreContextRef, str) -> Result[MappedFile, str]]
+    pub file_generation: Callable[(StoreContextRef, str) -> Result[Option[str], str]]
+    pub lock_shared: Callable[(StoreContextRef, str) -> Result[LockGuard, str]]
+    pub lock_exclusive: Callable[(StoreContextRef, str) -> Result[LockGuard, str]]
+    pub try_lock_exclusive: Callable[(StoreContextRef, str) -> Result[Option[LockGuard], str]]
+    pub digest: Callable[(StoreContextRef, str, str) -> Result[bytes, str]]
 
 
 @derive(Clone)
