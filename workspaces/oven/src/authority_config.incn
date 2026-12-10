@@ -1,0 +1,40 @@
+"""The user and organization configuration locations that supply external Oven authority."""
+
+from rust::std::env::consts import OS
+from std.fs import Path
+from home_paths import home
+
+
+pub def user_config() -> Result[Path, str]:
+    """The current user's Oven-controlled configuration file."""
+    return Ok(home()?.joinpath("config.toml"))
+
+
+pub def organization_config() -> Option[Path]:
+    """The read-only host-wide organization configuration file on supported desktop and server hosts."""
+    if OS == "macos":
+        return Some(Path("/Library/Application Support/Incan/config.toml"))
+    if OS == "linux":
+        return Some(Path("/etc/incan/config.toml"))
+    return None
+
+
+pub def refuse_project_config(file: Path, project_root: Option[Path], authority: str = "trust") -> Result[None, str]:
+    """Reject an authority source located inside the project whose code the decision would authorize."""
+    if let Some(root) = project_root:
+        configured = authority_location(file)?
+        project = authority_location(root)?
+        if configured.0 == project.0 or configured.0.startswith(project.0 + "/"):
+            return Err(f"{file.0}: {authority} configuration must not be inside the consuming project {project.0}")
+    return Ok(None)
+
+
+pub def authority_location(path: Path) -> Result[Path, str]:
+    """An absolute physical spelling, resolving the deepest existing ancestor when the final path is not yet made."""
+    absolute = path.absolute().map_err((error) => f"cannot {error.message()}")?
+    if absolute.exists():
+        return absolute.resolve().map_err((error) => f"cannot {error.message()}")
+    parent = absolute.parent()
+    if parent.0 == absolute.0:
+        return Ok(absolute)
+    return Ok(authority_location(parent)?.joinpath(absolute.name()))

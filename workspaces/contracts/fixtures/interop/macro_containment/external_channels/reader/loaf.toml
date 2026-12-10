@@ -1,0 +1,7 @@
+[project]
+name = "macro_external_channels_reader"
+version = "1.0.0"
+
+[rust]
+type = "proc-macro"
+edition = "2024"

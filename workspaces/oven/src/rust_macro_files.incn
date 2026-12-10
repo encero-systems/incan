@@ -1,0 +1,23 @@
+"""Validate Loaf-owned paths declared as procedural macro inputs."""
+
+from std.fs import Path
+from source_archive_codec import path_problem
+
+
+pub def checked_macro_inputs(project: Path, names: list[str]) -> Result[list[str], str]:
+    """Bind the normalized manifest entries to regular files beneath the same physical owner."""
+    if len(names) == 0:
+        return Ok([])
+    owner = project.resolve().map_err((error) => error.message())?
+    mut paths: list[str] = []
+    for name in names:
+        if let Some(reason) = path_problem(name):
+            return Err(f"{name}: {reason}")
+        path = owner.joinpath(name)
+        physical = path.resolve().map_err((error) => error.message())?
+        if not path.is_file() or physical.0 != path.0:
+            return Err(f"{path.0}: procedural macro input must be an owner-relative regular file without symlinks")
+        if physical.0 in paths:
+            return Err(f"{path.0}: procedural macro input is declared more than once")
+        paths.append(physical.0)
+    return Ok(sorted(paths))

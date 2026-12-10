@@ -1,0 +1,9 @@
+[project]
+name = "macro_declared_read_consumer"
+version = "1.0.0"
+
+[dependencies]
+reader = { loaf = "macro_declared_read_reader", path = "../reader" }
+
+[rust.source]
+inputs = ["value.txt"]

@@ -1,6 +1,9 @@
 """Validate Rust library reuse against rustc's recorded file and environment dependencies."""
 
 from rust::std::mem import take
+from rust_macro_inputs import declared_macro_inputs, macro_artifacts, macro_source_files
+pub from rust_macro_inputs import extern_paths
+from macro_policy import MacroMode
 from std.fs import Path
 pub from pub::incan_platform.native_source_evidence import dependency_inputs
 from files import read, write
@@ -23,6 +26,15 @@ from target_selection import build_host
 const STALE_SCAN: str = "unit identity refused: no current dependency scan"
 const CODEGEN_DOMAIN: str = "incan.oven.rust-codegen/2"
 const LIBRARY_CODEGEN_DOMAIN: str = "incan.oven.rust-library-codegen/1"
+pub const RELAXED_MACRO_REFUSAL: str = "unit identity refused: procedural macro mode has unobserved inputs"
+
+
+pub def has_macro_grant(key: Key) -> bool:
+    """Whether reuse of this key requires the governed compiler receipt retained with the product."""
+    for part in key.parts:
+        if part.startswith("macro-authority "):
+            return true
+    return false
 
 
 pub def library_key(
@@ -72,15 +84,20 @@ def observed_library_key(
         return Err(f"{STALE_SCAN}: none is recorded")
     text = read(dependencies)?
     paths, variables = dependency_inputs(text)?
-    selected = source_paths(project, dependencies, arguments, paths)?
+    mut selected = source_paths(project, dependencies, arguments, paths)?
     if source_root != "":
         require_source_root(project, Path(source_root), selected)?
     mut ledger = load_ledger(directory.joinpath("observations.crumb"))
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?
-    # 2. Reconcile the exact observed inputs through the same unit identity function for libraries and binaries.
-    key = reconciled_rust_key(
+    # 2. Reconcile the entire authorized native read set through the same unit identity function.
+    macros = macro_artifacts(project, extern_paths(arguments), toolchain)?
+    if let Some(selection) = macros:
+        if selection.authority.mode == MacroMode.Governed:
+            selected.extend(declared_macro_inputs(project)?)
+            selected.extend(macro_source_files(project, arguments)?)
+    mut key = reconciled_rust_key(
         project,
         directory,
         selected,
@@ -92,6 +109,14 @@ def observed_library_key(
         ledger,
         content_symbols,
     )?
+    if let Some(macros) = macros:
+        if macros.authority.mode == MacroMode.Governed and key.digest != "":
+            boundary = fingerprint(["incan.oven.macro-governed/1", build_host()] + sorted(macros.digests))?
+            key.digest = "sha256:" + fingerprint([key.digest, boundary])?
+            key.parts.append(f"macro-authority {boundary}")
+        elif macros.authority.mode != MacroMode.Governed:
+            mode = macros.authority.mode.value()
+            key.refusal = f"{RELAXED_MACRO_REFUSAL} ({mode})"
     # 3. Retain observations separately from the portable identity.
     ledger.save()?
     return Ok(key)
@@ -448,14 +473,6 @@ def authored_files(root: Path, mut visited: set[str]) -> Result[list[str], str]:
         paths.extend(authored_files(entry, visited)?)
     return Ok(paths)
 
-
-pub def extern_paths(arguments: list[str]) -> list[str]:
-    """Extract named native libraries; rustc's built-in `proc_macro` has no artifact argument."""
-    mut paths: list[str] = []
-    for index in range(1, len(arguments)):
-        if arguments[index - 1] == "--extern" and "=" in arguments[index]:
-            paths.append("=".join(arguments[index].split("=")[1:]))
-    return paths
 
 
 def environment_inputs(

@@ -1,0 +1,124 @@
+"""Compile a Rust library and its checked graph with an owner-selected output boundary."""
+
+from rust::std::process import id
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from bakery import forget_view
+from codegen import rust_incremental_arguments
+from loaf_local_graph import LocalFacet
+from observation import trace
+from publication import place
+from rust_macro_inputs import macro_artifacts
+from rust_build import (
+    RustBuild, artifact_context, extern_artifacts, incremental_directory, invoke_rust_source, invoke_rustc,
+    materialized_arguments, source_scope_arguments,
+)
+from rust_freshness import (
+    compilation_observations, dependency_arguments, inputs_unchanged, relocate_dependencies, session_environment_arguments,
+)
+from rust_library_identity import rust_library_producer_key
+from rust_library_items import publish_rust_graph
+from rust_macro_compiler import MACRO_COMPILER_RECEIPT
+from rust_manifest import RustFacet
+from rust_publisher_inputs import publisher_paths
+from toolchain import Toolchain
+
+
+pub def compile_rust_producer(
+    facet: LocalFacet,
+    declared: RustFacet,
+    directory: Path,
+    arguments: list[str],
+    environment: Dict[str, str],
+    request: RustBuild,
+    toolchain: Toolchain,
+) -> Result[Path, str]:
+    """
+    Compile a Rust library and its graph, confining a macro host's writes to its producer-owned scratch.
+
+    1. Discover the native inputs in their original working directory.
+    2. Compile with the same input selection, checking movement of the source and artifact evidence.
+    3. Admit only the complete library, dependency file, graph and compiler receipt into the selected view.
+    """
+    forget_view(directory)?
+    linked = publisher_paths(extern_artifacts(arguments), request.publisher)
+    mut scratch: Option[TemporaryDirectory] = None
+    mut output = directory.clone()
+    mut invocation = arguments.clone()
+    if macro_artifacts(Path(facet.project), extern_artifacts(arguments), toolchain)? is not None:
+        stage = io_result(TemporaryDirectory.try_new_with(".rust-macro-", "", Some(directory)))?
+        output = stage.path()
+        invocation = redirect_outputs(arguments, output)
+        scratch = Some(stage)
+    dependencies = output.joinpath("library.d")
+    discovered = dependency_arguments(invocation, dependencies) + ["--sysroot", toolchain.sysroot]
+    invoke_rust_source(
+        facet.project, declared.source_root, request.rustc, discovered, environment, false, declared.crate_name, toolchain,
+    )?
+    observations = compilation_observations(Path(facet.project), dependencies, arguments, linked, toolchain)?
+    identified = rust_library_producer_key(
+        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
+        dep_info=Some(dependencies),
+    )?
+    trace(f"unit {declared.crate_name} rust: compiled identity={identified.digest} (not baked) {identified.refusal}")
+    pending = output.joinpath(f"{declared.crate_name}.incngraph.{id()}.pending")
+    incremental = rust_incremental_arguments(incremental_directory(request, facet, "library"), arguments)
+    session = session_environment_arguments(dependencies)?
+    scope = source_scope_arguments(declared.source_root)
+    graph_arguments = ["--rust-compile-codegraph", pending.0, facet.project] + scope + session + [
+        "--sysroot", toolchain.sysroot,
+    ] + incremental + materialized_arguments(invocation, identified)
+    receipt = output.joinpath(MACRO_COMPILER_RECEIPT)
+    invoke_rustc(
+        toolchain.driver, graph_arguments, environment, false, declared.crate_name, Some(toolchain), Some(receipt),
+    )?
+    current = rust_library_producer_key(
+        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
+        dep_info=Some(dependencies),
+    )?
+    if current.digest != identified.digest or not inputs_unchanged(
+        dependencies, observations, Some(Path(facet.project)), arguments,
+    )?:
+        return Err(f"Rust producer inputs changed while compiling {declared.crate_name}")
+    context = artifact_context(facet, declared, request.profile)?
+    artifact = match library_artifact(output, declared.crate_name, context, declared.kind)?:
+        None => return Err(f"rustc wrote no library for {declared.crate_name} into {output.0}")
+        Some(path) => path
+    relocate_dependencies(dependencies, Path(facet.project))?
+    graph = directory.joinpath(f"{declared.crate_name}.incngraph")
+    publish_rust_graph(pending, graph)?
+    if scratch is not None:
+        place(dependencies, directory.joinpath(dependencies.name()))?
+        place(artifact, directory.joinpath(artifact.name()))?
+        if receipt.is_file():
+            place(receipt, directory.joinpath(receipt.name()))?
+    return Ok(directory.joinpath(artifact.name()))
+
+
+def redirect_outputs(arguments: list[str], output: Path) -> list[str]:
+    """Keep the original compiler inputs and move its out directory and dependency file into owned scratch."""
+    mut result: list[str] = []
+    mut previous = ""
+    for argument in arguments:
+        if previous == "--out-dir":
+            result.append(output.0)
+        elif previous == "--emit" and argument.startswith("link,dep-info="):
+            result.append("link,dep-info=" + output.joinpath("library.d").0)
+        else:
+            result.append(argument)
+        previous = argument
+    return result
+
+
+pub def library_artifact(directory: Path, crate_name: str, unit: str, kind: str) -> Result[Option[Path], str]:
+    """Find the selected library kind before and after compilation, ignoring artifacts from a previous kind."""
+    for candidate in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        name = candidate.name()
+        if not name.startswith(f"lib{crate_name}-{unit}."):
+            continue
+        if kind in ["lib", "rlib"] and name.endswith(".rlib"):
+            return Ok(Some(candidate))
+        if kind not in ["lib", "rlib"] and (name.endswith(".dylib") or name.endswith(".so")):
+            return Ok(Some(candidate))
+    return Ok(None)

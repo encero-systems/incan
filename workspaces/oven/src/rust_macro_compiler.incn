@@ -1,0 +1,229 @@
+"""Oven's process-wide selection for foreground Rust macro expansion."""
+
+from rust::std::env::consts import OS
+from rust::std::process import Command
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import NamedTemporaryFile
+from apple_sdk import selected_sdk
+from core_process import CompilerGrant, CompilerOutput, capture_compiler, set_environment
+from macro_policy import MacroMode
+from files import json_text
+from publication import place
+from pub::incan_platform.error_text import io_result
+from observation import trace
+from rust_macro_inputs import MacroArtifacts, declared_macro_inputs, extern_paths, macro_artifacts, macro_source_files
+from rust_target import decoded, run_text
+from scratch import scratch_directory
+from toolchain import Toolchain, load_toolchain
+from unit_freshness import fingerprint
+
+pub const MACRO_COMPILER_RECEIPT: str = "macro-compiler.json"
+
+
+pub def capture_rust_compiler(
+    mut command: BorrowedMut[Command], program: str, arguments: list[str], environment: Dict[str, str],
+    unit: str, selected: Option[Toolchain] = None, extra_reads: list[str] = [], receipt_path: Option[Path] = None,
+) -> Result[CompilerOutput, str]:
+    """
+    Start rustc, a scoped driver or Clippy under one process-wide decision when its exact externs name native macros.
+
+    1. Identify the selected macro artifact bytes and apply only external mode policy.
+    2. Establish the governed filesystem grant and explicit compiler environment before spawning.
+    3. Preserve the compiler terminal, augment a reported OS refusal and trace the child-bound evidence.
+    """
+    externs = extern_paths(arguments)
+    if len(externs) == 0:
+        return capture_compiler(command).map_err((error) => str(error))
+    project = Path(environment.get("CARGO_MANIFEST_DIR", ""))
+    toolchain = match selected:
+        Some(value) => value
+        None => load_toolchain()?
+    selection = match macro_artifacts(project, externs, toolchain)?:
+        None => return capture_compiler(command).map_err((error) => str(error))
+        Some(value) => value
+    if project.0 == "":
+        return Err(f"{unit}: no consuming project for procedural macro authority")
+    authority = selection.authority
+    artifacts = selection.digests
+    selection_note = f"macro mode {authority.mode.value()} for {unit}, artifacts {artifacts}"
+    trace(f"{selection_note}, policy {authority.sources}")
+    if authority.mode != MacroMode.Governed:
+        result = capture_compiler(command).map_err((error) => str(error))?
+        write_macro_receipt(receipt_path, selection, unit, program, arguments, result)?
+        return Ok(result)
+    temporary = scratch_directory()?
+    scratch = temporary.path()
+    mut inputs = selected_reads(project, arguments, selection.native_reads, environment, toolchain)? + [
+        path for path in extra_reads if not path.startswith("--") and Path(path).exists()
+    ]
+    writes = output_directories(arguments)? + [scratch.0]
+    mut settings = environment.clone()
+    settings["TMPDIR"] = scratch.0
+    settings["PATH"] = "/usr/bin:/bin"
+    if OS == "macos":
+        sdk = selected_sdk(toolchain.sysroot)?
+        if sdk != "":
+            settings["SDKROOT"] = sdk
+    set_environment(command, settings)
+    command.current_dir(project.0)
+    mut execution = [program]
+    for argument in arguments:
+        for option in ["linker=", "link-arg=--ld-path="]:
+            if argument.startswith(option):
+                path = argument[len(option):]
+                if path.startswith("/") and Path(path).is_file():
+                    execution.append(path)
+    if len(execution) == 1 and links_executable(arguments):
+        execution.extend(select_host_linker(command, toolchain.sysroot)?)
+    if OS == "macos":
+        # Xcode’s linker maps its own libraries from the selected toolchain beside its executable.
+        for executable in execution[1:]:
+            runtime = Path(executable).parent().parent().joinpath("lib")
+            if runtime.is_dir() and runtime.0 not in inputs:
+                inputs.append(runtime.0)
+    directories = [Path(path).parent().0 for path in selection.native_reads]
+    grant = CompilerGrant(read=inputs, directories=directories, write=writes, execute=execution)
+    result = capture_compiler(command, Some(grant)).map_err(
+        (error) => f"{unit}: cannot start a governed procedural macro compiler: {error}",
+    )?
+    if let Some(receipt) = result.containment:
+        trace(f"procedural macro compiler {receipt.pid} for {unit}, mechanism {receipt.mechanism}, artifacts {artifacts}")
+        if len(receipt.denied_reads) > 0:
+            names = ", ".join(selection.paths)
+            paths = ", ".join(receipt.denied_reads)
+            return Err(
+                f"{unit}: procedural macro read outside the reach for {names}. "
+                + f"Landlock recorded a refused read of {paths}. "
+                + "Declare a required file under [rust.source] inputs in loaf.toml.\n" + decoded(result.stderr),
+            )
+    if not result.terminal.succeeded():
+        detail = decoded(result.stderr)
+        if "(os error 1)" in detail or "(os error 13)" in detail:
+            names = ", ".join(selection.paths)
+            return Err(
+                f"{unit}: procedural macro operation outside the reach for {names}. "
+                + "The compiler reported the operating system refusal below. "
+                + "Declare a required file under [rust.source] inputs in loaf.toml.\n"
+                + detail,
+            )
+    write_macro_receipt(receipt_path, selection, unit, program, arguments, result)?
+    return Ok(result)
+
+
+def write_macro_receipt(
+    destination: Option[Path], artifacts: MacroArtifacts, unit: str, compiler: str, arguments: list[str],
+    result: CompilerOutput,
+) -> Result[None, str]:
+    """Record the parent's mode selection and successful governed process with the outputs it produced."""
+    if let Some(path) = destination:
+        if result.terminal.succeeded():
+            mut fields = {
+                "schema": JsonValue.string("incan.oven.macro-compiler/1"),
+                "unit": JsonValue.string(unit),
+                "compiler": JsonValue.string(compiler),
+                "invocation": JsonValue.string(fingerprint([compiler] + arguments)?),
+                "diagnostics": JsonValue.string(fingerprint([decoded(result.stderr)])?),
+                "mode": JsonValue.string(artifacts.authority.mode.value()),
+                "macros": JsonValue.array([JsonValue.string(item) for item in artifacts.digests]),
+                "policy": JsonValue.array([JsonValue.string(item) for item in artifacts.authority.sources]),
+                "terminal": JsonValue.string(result.terminal.describe()),
+            }
+            if let Some(receipt) = result.containment:
+                fields["pid"] = JsonValue.int(receipt.pid)
+                fields["mechanism"] = JsonValue.string(receipt.mechanism)
+                fields["channels"] = JsonValue.array([JsonValue.string(name) for name in ["stdin", "stdout", "stderr"]])
+                fields["read"] = JsonValue.array([JsonValue.string(item) for item in receipt.grant.read])
+                fields["directories"] = JsonValue.array([JsonValue.string(item) for item in receipt.grant.directories])
+                fields["write"] = JsonValue.array([JsonValue.string(item) for item in receipt.grant.write])
+                fields["execute"] = JsonValue.array([JsonValue.string(item) for item in receipt.grant.execute])
+            staged = io_result(NamedTemporaryFile.try_new_with(".macro-receipt-", "", Some(path.parent())))?
+            staged.path().write_text(json_text(JsonValue.object(fields))?, "utf-8", "strict", None).map_err(
+                (error) => error.message(),
+            )?
+            place(staged.path(), path)?
+    return Ok(None)
+
+
+def selected_reads(
+    project: Path, arguments: list[str], externs: list[str], environment: Dict[str, str], toolchain: Toolchain,
+) -> Result[list[str], str]:
+    """Collect exact source and native input paths plus the selected compiler's host runtime."""
+    mut reads = [toolchain.sysroot] + externs + declared_macro_inputs(project)?
+    reads.extend(macro_source_files(project, arguments)?)
+    sdk = selected_sdk(toolchain.sysroot)?
+    if sdk != "":
+        reads.append(sdk)
+    out = environment.get("OUT_DIR", "")
+    if out != "" and Path(out).is_dir():
+        reads.append(out)
+    mut system = ["/usr/lib", "/dev/null", "/dev/urandom"]
+    if OS == "macos":
+        system.extend(["/System/Library"])
+    elif OS == "linux":
+        system.extend(["/lib", "/lib64", "/usr/lib64", "/etc/ld.so.cache"])
+    reads.extend([path for path in system if Path(path).exists()])
+    return Ok(sorted(reads))
+
+
+def links_executable(arguments: list[str]) -> bool:
+    """Whether rustc links a binary or shared library rather than discovering or analyzing its inputs."""
+    if "--rust-codegraph" in arguments:
+        return false
+    mut link = true
+    mut kind = ""
+    for index in range(1, len(arguments)):
+        if arguments[index - 1] == "--emit":
+            link = arguments[index] == "link" or arguments[index].startswith("link,")
+        elif arguments[index - 1] == "--crate-type":
+            kind = arguments[index]
+    return link and kind in ["bin", "proc-macro", "dylib", "cdylib"]
+
+
+def select_host_linker(mut command: BorrowedMut[Command], sysroot: str) -> Result[list[str], str]:
+    """Name the native linker executables before the kernel fixes the grant for the compiler process."""
+    if OS == "macos":
+        sdk = selected_sdk(sysroot)?
+        settings = [("SDKROOT", sdk)]
+        cc = run_text("/usr/bin/xcrun", ["--sdk", "macosx", "--find", "cc"], settings)?.strip()
+        ld = run_text(cc, ["-print-prog-name=ld"], settings)?.strip()
+        if not cc.startswith("/") or not ld.startswith("/") or not Path(cc).is_file() or not Path(ld).is_file():
+            return Err("cannot select the macOS link executables for the governed compiler")
+        command.args(["-C", f"linker={cc}", "-C", f"link-arg=--ld-path={ld}"])
+        return Ok([cc, ld])
+    if OS == "linux":
+        cc = "/usr/bin/cc"
+        if not Path(cc).is_file():
+            return Err("cannot select the Linux C linker driver for the governed compiler")
+        mut executables = [cc]
+        for tool in ["collect2", "ld"]:
+            reported = run_text(cc, [f"-print-prog-name={tool}"], [("PATH", "/usr/bin:/bin")])?.strip()
+            path = match reported.startswith("/"):
+                true => reported
+                false => "/usr/bin/" + reported
+            if Path(path).is_file():
+                executables.append(path)
+        return Ok(executables)
+    return Ok([])
+
+
+def output_directories(arguments: list[str]) -> Result[list[str], str]:
+    """Identify output locations explicitly selected by Oven for this compiler invocation."""
+    mut writes: set[str] = set()
+    for index in range(1, len(arguments)):
+        previous = arguments[index - 1]
+        argument = arguments[index]
+        if previous == "--out-dir":
+            writes.add(argument)
+        elif previous in ["-o", "--rust-codegraph", "--rust-compile-codegraph"]:
+            writes.add(Path(argument).parent().0)
+        elif previous == "-C" and argument.startswith("incremental="):
+            root = Path(argument[len("incremental="):])
+            root.mkdir(true, true).map_err((error) => error.message())?
+            writes.add(root.0)
+        elif previous == "--emit":
+            for emission in argument.split(","):
+                if "=" in emission:
+                    path = "=".join(emission.split("=")[1:])
+                    writes.add(Path(path).parent().0)
+    return Ok(sorted([path for path in writes]))

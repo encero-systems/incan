@@ -18,6 +18,7 @@ from pub::incan_platform.trace import Operation
 from jec import begin, record, text_size
 from c_facet import parse_c_facet
 from c_interop import parse_c_targets
+from manifest_fields import RUST_MACRO_INPUTS, string_list
 from manifest_fields import allowed, flag, required, requirement
 from manifest_dependencies import parse_dependencies, parse_providers
 from manifest_environments import parse_environment_dependencies
@@ -225,8 +226,13 @@ def intent_from_document(
                 detail = "the Incan source root was already selected by [incan.source]"
                 return Err(refusal(manifest, field, IntakeErrorKind.Invalid, detail))
             source_root = Some(required(build, "source-root", manifest, ["build", "source-root"])?)
+    mut rust_macro_inputs: list[str] = []
     if "rust" in root:
         rust_facet = table(root["rust"], manifest, ["rust"])?
+        if "source" in rust_facet:
+            section = table(rust_facet["source"], manifest, ["rust", "source"])?
+            if RUST_MACRO_INPUTS in section:
+                rust_macro_inputs = string_list(section[RUST_MACRO_INPUTS], manifest, ["rust", "source", RUST_MACRO_INPUTS])?
         if "name" in rust_facet:
             rust_name = required(rust_facet, "name", manifest, ["rust", "name"])?
         if "type" in rust_facet:
@@ -246,6 +252,7 @@ def intent_from_document(
             rust_name=rust_name,
             rust_type=rust_type,
             rust_build_script=rust_build_script,
+            rust_macro_inputs=rust_macro_inputs,
             environment_rust_inputs=environment_rust_inputs,
             environment_local_dependencies=environment_local_dependencies,
             features=features,

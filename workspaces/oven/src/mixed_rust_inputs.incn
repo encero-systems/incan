@@ -4,12 +4,12 @@ from std.fs import Path
 from std.json import JsonValue
 from files import json_text, make_directory, read
 from graph_rust_inputs import discover
+from mixed_macro_compiler import feature_arguments, mixed_read_files, selection_arguments
 from publication import publish
 from pub::incan_platform.error_text import io_result
-from rust_freshness import library_key
+from rust_freshness import RELAXED_MACRO_REFUSAL, library_key
 from rust_manifest import RustFacet, package_environment
 from scratch import scratch_directory
-from target_selection import cross_target
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key, compiler_fingerprint, fingerprint
@@ -47,15 +47,18 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
             _ = discover(
                 project, private.path(), arguments, environment, false, toolchain, selected.source_root,
                 incan_declarations=[description.0] + captured_source_arguments(toolchain),
+                extra_reads=mixed_read_files(unit, toolchain, description)?,
             )?
             key = observed(unit, toolchain, selected, pending, arguments, environment, compiler)?
-            if key.refusal != "":
+            if key.refusal != "" and not key.refusal.startswith(RELAXED_MACRO_REFUSAL):
                 return Err(key.refusal)
-            publish(recorded, read(pending)?)?
-            publish(stamp, key.digest)?
+            if key.refusal == "":
+                publish(recorded, read(pending)?)?
+                publish(stamp, key.digest)?
         # 3. Nothing in the portable key depends on where Oven stored the observations.
         mut ready = unit.clone()
         ready.mixed_rust_digest = key.digest
+        ready.mixed_rust_refusal = key.refusal
         return Ok(ready)
     return Ok(unit)
 
@@ -84,6 +87,7 @@ pub def mixed_rust_arguments(
     return Ok([])
 
 
+
 pub def verify_mixed_rust(unit: UnitDescription, toolchain: Toolchain, output: Path) -> Result[None, str]:
     """Prove the linked Rust crate selected the same inputs as its scoped dependency discovery."""
     if let Some(selected) = unit.mixed_rust:
@@ -93,8 +97,8 @@ pub def verify_mixed_rust(unit: UnitDescription, toolchain: Toolchain, output: P
             unit, toolchain, selected, dependency_path(output), selection_arguments(unit, selected),
             package_environment(unit.project_root, selected, selected.crate_name), compiler_fingerprint(toolchain)?,
         )?
-        if key.refusal != "":
-            return Err(key.refusal)
+        if key.refusal != unit.mixed_rust_refusal:
+            return Err(f"Rust macro authority changed while compiling {unit.package}")
         if key.digest != unit.mixed_rust_digest:
             return Err(f"Rust source reach changed while compiling {unit.package}")
     return Ok(None)
@@ -104,31 +108,6 @@ def dependency_path(output: Path) -> Path:
     """The compiler records dependency evidence beside its staged mixed artifact."""
     return Path(output.0 + ".rust.d")
 
-
-def feature_arguments(unit: UnitDescription) -> list[str]:
-    """Use the package features already selected for the Incan half of this compilation."""
-    mut arguments: list[str] = []
-    for feature in unit.active_features:
-        arguments.extend(["--cfg", f"feature=\"{feature}\""])
-    return arguments
-
-
-def selection_arguments(unit: UnitDescription, selected: RustFacet) -> list[str]:
-    """Frame the same Rust input, crate kind and dependency bindings for its dep-info request."""
-    kind = match unit.kind:
-        "program" => "bin"
-        _ => "lib"
-    mut arguments = [selected.library, "--crate-name", selected.crate_name, "--crate-type", kind]
-    arguments.extend(["--edition", selected.edition] + feature_arguments(unit))
-    if unit.profile == "release":
-        arguments.extend(["-C", "opt-level=3"])
-    for native in unit.externs:
-        arguments.extend(["--extern", f"{native.name}={native.path}"])
-    for directory in unit.search:
-        arguments.extend(["-L", f"dependency={directory}"])
-    if cross_target() != "":
-        arguments.extend(["--target", cross_target()])
-    return arguments
 
 
 def selector_of(unit: UnitDescription, selected: RustFacet) -> Result[str, str]:

@@ -4,13 +4,14 @@ from std.fs import Path
 from macro_policy import MacroAuthority, macro_authority
 from native_closure_input import native_bindings
 from native_references import closure_reference, native_anchors
-from registry_units import RegistryUnit, is_dynamic_library, sole_library
-from rust_registry import read_registry_units
+from files import read_json
+from json_fields import required_items, required_text
+from registry_units import is_dynamic_library
 from toolchain import Toolchain
-from observation import Ledger
+from observation import load_ledger
 from retained_readings import installed_digest
 from manifest_fields import RUST_MACRO_INPUTS
-from source_archive_codec import path_problem
+from rust_macro_files import checked_macro_inputs
 from toml_fields import optional_strings, read_manifest
 
 
@@ -20,21 +21,8 @@ pub def declared_macro_inputs(project: Path) -> Result[list[str], str]:
         return Ok([])
     manifest = read_manifest(project)?
     names = optional_strings(manifest, "rust.source." + RUST_MACRO_INPUTS)?.unwrap_or([])
-    if len(names) == 0:
-        return Ok([])
-    owner = project.resolve().map_err((error) => error.message())?
-    mut paths: list[str] = []
-    for name in names:
-        if let Some(reason) = path_problem(name):
-            return Err(f"{name}: {reason}")
-        path = owner.joinpath(name)
-        physical = path.resolve().map_err((error) => error.message())?
-        if not path.is_file() or physical.0 != path.0:
-            return Err(f"{path.0}: procedural macro input must be an owner-relative regular file without symlinks")
-        if physical.0 in paths:
-            return Err(f"{path.0}: procedural macro input is declared more than once")
-        paths.append(physical.0)
-    return Ok(sorted(paths))
+    return checked_macro_inputs(project, names)
+
 
 
 pub model MacroArtifacts:
@@ -68,8 +56,8 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain) -> Result[list
     retain the edge identities in their frozen graph, and local producers publish the same bindings in native.json.
     """
     registry = Path(toolchain.registry_units)
-    mut entries: Dict[str, RegistryUnit] = {}
-    mut by_artifact: Dict[str, str] = {}
+    mut entries: Dict[str, str] = {}
+    mut dependencies: Dict[str, list[str]] = {}
     mut loaded = false
     mut visited: set[str] = set()
     mut pending = externs.clone()
@@ -82,18 +70,16 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain) -> Result[list
             continue
         if registry.is_file() and artifact.startswith(registry.parent().0 + "/"):
             if not loaded:
-                units = read_registry_units(registry, use_project_lock=false)?
-                for unit in units.units:
-                    entries[unit.identity()] = unit
-                    if unit.artifact != "":
-                        by_artifact[unit.artifact] = unit.identity()
+                artifacts, edges = installed_native_edges(registry)?
+                entries = artifacts
+                dependencies = edges
                 loaded = true
-            if artifact in by_artifact:
-                entry = entries[by_artifact[artifact]]
-                for dependency in entry.dependencies:
-                    if dependency not in entries:
-                        return Err(f"{artifact}: absent locked Rust dependency {dependency}")
-                    pending.append(sole_library(entries[dependency])?)
+            if artifact not in dependencies and artifact in entries.values():
+                return Err(f"{artifact}: the installed Rust dependency has no locked native reach")
+            for dependency in dependencies.get(artifact, []):
+                if dependency not in entries:
+                    return Err(f"{artifact}: absent locked Rust dependency {dependency}")
+                pending.append(entries[dependency])
             continue
         parent = Path(artifact).parent()
         closure = parent.joinpath("native.json")
@@ -104,8 +90,25 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain) -> Result[list
     return Ok(sorted([path for path in visited]))
 
 
-pub def macro_source_files(project: Path, arguments: list[str], mut ledger: Ledger) -> Result[list[str], str]:
+def installed_native_edges(registry: Path) -> Result[tuple[Dict[str, str], Dict[str, list[str]]], str]:
+    """Project exact artifact paths and producer edges from the selected installation's admitted registry closure."""
+    document = read_json(registry)?
+    anchors = native_anchors()?
+    mut paths: Dict[str, str] = {}
+    mut edges: Dict[str, list[str]] = {}
+    for unit in required_items(document, "units")?:
+        identity = required_text(unit, "entry")?
+        reference = required_text(unit, "artifact")?
+        artifact = closure_reference(registry.parent(), reference, anchors)?
+        paths[identity] = artifact
+        if unit.contains_key("dependencies"):
+            edges[artifact] = [required_text(edge, "entry")? for edge in required_items(unit, "dependencies")?]
+    return Ok((paths, edges))
+
+
+pub def macro_source_files(project: Path, arguments: list[str]) -> Result[list[str], str]:
     """Name the Rust sources in the selected crate's authored reach, refusing aliases outside its owner."""
+    mut ledger = load_ledger(Path(""), ".rs")
     root = project.resolve().map_err((error) => error.message())?
     mut roots: set[str] = set()
     for argument in arguments:
@@ -122,3 +125,12 @@ pub def macro_source_files(project: Path, arguments: list[str], mut ledger: Ledg
                 return Err(f"{file}: Rust macro source reach contains a symbolic link")
             paths.append(file)
     return Ok(paths)
+
+
+pub def extern_paths(arguments: list[str]) -> list[str]:
+    """Extract named native libraries; rustc's built-in `proc_macro` has no artifact argument."""
+    mut paths: list[str] = []
+    for index in range(1, len(arguments)):
+        if arguments[index - 1] == "--extern" and "=" in arguments[index]:
+            paths.append("=".join(arguments[index].split("=")[1:]))
+    return paths

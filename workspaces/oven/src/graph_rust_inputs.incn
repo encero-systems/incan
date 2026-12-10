@@ -4,7 +4,7 @@ from rust::std::process import Command
 from std.fs import Path
 from bakery import bakery, fact_file, find, lookup
 from driver_command import driver_command
-from core_process import capture_compiler
+from rust_macro_compiler import capture_rust_compiler
 from rust_target import decoded
 from files import make_directory, read
 from home import home
@@ -67,10 +67,13 @@ pub def discover(
     toolchain: Toolchain,
     source_root: str,
     incan_declarations: list[str] = [],
+    extra_reads: list[str] = [],
 ) -> Result[bool, str]:
     """Obtain rustc's real dep-info before naming an export; a normal refusal still receives its graph diagnostic."""
-    mut command = Command.new(rust_compiler(toolchain))
+    mut program = rust_compiler(toolchain)
+    mut command = Command.new(program)
     if source_root != "":
+        program = toolchain.driver
         command = driver_command(toolchain, rust_request=true)?
         command.args(["--rust-scoped", project.0, source_root])
         if len(incan_declarations) > 0:
@@ -80,9 +83,14 @@ pub def discover(
         command.env("RUSTC_BOOTSTRAP", "1")
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
-    for argument in dependency_arguments(arguments, directory.joinpath("inputs.d")) + ["--sysroot", toolchain.sysroot]:
-        command.arg(argument)
-    result = capture_compiler(command).map_err((error) => str(error))?
+    invocation = dependency_arguments(arguments, directory.joinpath("inputs.d")) + ["--sysroot", toolchain.sysroot]
+    command.args(invocation)
+    mut settings = environment.clone()
+    if unstable:
+        settings["RUSTC_BOOTSTRAP"] = "1"
+    result = capture_rust_compiler(
+        command, program, invocation, settings, project.0, Some(toolchain), extra_reads=extra_reads,
+    )?
     if not result.exited():
         return Err(f"Rust graph dependency discovery of {project.0} was interrupted ({result.terminal.describe()})")
     if len(incan_declarations) > 0 and not result.terminal.succeeded():

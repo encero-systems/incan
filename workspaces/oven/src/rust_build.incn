@@ -16,7 +16,7 @@ from std.encoding.hex import hexlify
 from bakery_records import FactFile
 from codegen import rust_arguments, unit_metadata
 from driver_command import driver_command
-from core_process import capture_compiler
+from rust_macro_compiler import capture_rust_compiler
 from request_directory import compiler_command
 from request_environment import rust_environment
 from git_store import GitStore
@@ -819,14 +819,15 @@ pub def invoke_rust_source(
     unstable: bool,
     unit: str,
     toolchain: Toolchain,
+    receipt_path: Option[Path] = None,
 ) -> Result[None, str]:
     """Use the ordinary invocation, with rustc's source loader bound when a facet declares a root."""
     if source_root == "":
-        return invoke_rustc(rustc, arguments, environment, unstable, unit)
+        return invoke_rustc(rustc, arguments, environment, unstable, unit, receipt_path=receipt_path)
     mut scoped = ["--rust-scoped", project, source_root] + arguments
     if "--sysroot" not in arguments:
         scoped.extend(["--sysroot", toolchain.sysroot])
-    return invoke_rustc(toolchain.driver, scoped, environment, unstable, unit, Some(toolchain))
+    return invoke_rustc(toolchain.driver, scoped, environment, unstable, unit, Some(toolchain), receipt_path)
 
 
 pub def invoke_rustc(
@@ -836,6 +837,7 @@ pub def invoke_rustc(
     unstable: bool,
     unit: str,
     driver: Option[Toolchain] = None,
+    receipt_path: Option[Path] = None,
 ) -> Result[None, str]:
     """
     Run the pinned rustc for one unit; a failure carries rustc's diagnostics.
@@ -861,7 +863,15 @@ pub def invoke_rustc(
     command.env_remove("RUSTC_BOOTSTRAP")
     if unstable or dual:
         command.env("RUSTC_BOOTSTRAP", "1")
-    match capture_compiler(command):
+    invocation = match dual:
+        true => arguments + ["-Zdual-proc-macros"]
+        false => arguments
+    mut selected_environment = environment.clone()
+    if unstable or dual:
+        selected_environment["RUSTC_BOOTSTRAP"] = "1"
+    match capture_rust_compiler(
+        command, rustc, invocation, selected_environment, unit, driver, receipt_path=receipt_path,
+    ):
         Err(error) => return Err(f"cannot run {rustc}: {error}")
         Ok(result) =>
             if result.terminal.succeeded():

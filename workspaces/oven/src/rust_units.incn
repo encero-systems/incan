@@ -20,7 +20,7 @@ from request_environment import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from view_lock import read_view_lock
-from codegen import macro_link_arguments, remap_arguments, rust_incremental_arguments, rust_metadata
+from codegen import macro_link_arguments, remap_arguments, rust_metadata
 from files import json_text, read
 from home import dependency_artifact_dir, standard_artifact_dir, standard_packages
 from intake import library_source, ManifestReader
@@ -36,26 +36,29 @@ from rust_target import target_configuration
 from toml_fields import read_manifest, required_string
 from toolchain import NativeCrate, Toolchain
 from unit_freshness import Key, artifact_identity, fingerprint, record, reusable, staleness
+from rust_freshness import has_macro_grant
+from rust_macro_compiler import MACRO_COMPILER_RECEIPT
 from rust_freshness import (
     compilation_observations,
-    dependency_arguments,
     graph_arguments,
     inputs_unchanged,
-    relocate_dependencies,
-    session_environment_arguments,
 )
 from rust_library_identity import installed_symbols, recorded_symbols, rust_library_producer_key
 pub from rust_library_identity import rust_library_graph_key
 from rust_library_items import graph_members, publish_rust_graph, record_graph_observation
 from rust_portable import portable_reusable, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
-from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust, stored_library, view_prior_evidence
+from rust_bakery import (
+    baked_rust, claim_rust, macro_library_evidence, rust_store, rust_unit_name, seal_rust, stored_library, view_prior_evidence,
+)
+from rust_producer import compile_rust_producer
+pub from rust_producer import library_artifact
 from compiler_observations import select_compiler_observations
 from compiler_worker import collect_console
 from installed_sources import differing_crates, mismatch
 from source_security import validate_native_sources
 from compile_time_trust import combine as combine_trust, decide, decide_registry
-from bakery import bakery, bind_library_fact, fact_member, forget_view, rebind_refreshed_file
+from bakery import bakery, bind_library_fact, fact_member, rebind_refreshed_file
 from bakery_records import FactFile
 from provider_call_shapes import PROVIDER_CALL_SHAPES
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
@@ -72,9 +75,7 @@ from rust_build import (
     facet_search,
     rust_library_view,
     incan_artifacts,
-    incremental_directory,
     invoke_rustc,
-    invoke_rust_source,
     library_arguments,
     linking,
     linking_with_profile,
@@ -608,11 +609,12 @@ pub def publish_native_inputs(
     unit: BuiltUnit,
 ) -> Result[None, str]:
     """Record a new producer's selected inputs, anchored in the current home, without rewriting a reused producer."""
-    if unit.reused:
+    path = Path(unit.directory).joinpath("native.json")
+    if unit.reused and path.is_file():
         return Ok(None)
     bindings = facet_bindings(facet, built, request.registry)?
     document = rust_native_document(bindings, search + [unit.directory], native_anchors()?)
-    return publish(Path(unit.directory).joinpath("native.json"), json_text(document)?)
+    return publish(path, json_text(document)?)
 
 
 pub def compile_library(
@@ -938,7 +940,7 @@ def compile_local_rust_library(
     view_prior_evidence(store, name, directory, dependencies)?
     if let Some(native) = baked_key(facet, directory, arguments, environment, request, toolchain, declared.source_root)?:
         identity = rust_library_graph_key(native, toolchain.driver)?.digest
-        if baked_rust(store, identity, directory, facet.project, name)?:
+        if baked_rust(store, identity, directory, facet.project, name, has_macro_grant(native))?:
             match library_artifact(directory, declared.crate_name, context, declared.kind)?:
                 None => pass
                 Some(artifact) =>
@@ -979,6 +981,7 @@ def compile_local_rust_library(
         outputs = [artifact] + graph_members(graph) + [dependencies]
         record_portable(directory, key, outputs)?
         portable = directory.joinpath("library.portable-inputs")
+        evidence = macro_library_evidence(directory, key, portable)?
         seal_rust(
             store,
             identity,
@@ -987,7 +990,7 @@ def compile_local_rust_library(
             key.provenance,
             directory,
             outputs,
-            [portable],
+            evidence,
             facet.project,
             linked,
         )?
@@ -1048,6 +1051,8 @@ def refresh_baked_rust_graph(
     )?
     if native.refusal != "" or not portable_reusable(directory, native, prior_outputs)?:
         return Ok(None)
+    if has_macro_grant(native) and not directory.joinpath(MACRO_COMPILER_RECEIPT).is_file():
+        return Ok(None)
 
     written = retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, native)?
     current = rust_library_producer_key(
@@ -1059,6 +1064,7 @@ def refresh_baked_rust_graph(
     record_portable(directory, native, outputs, Some(written))?
     identity = rust_library_graph_key(native, toolchain.driver)?.digest
     portable = directory.joinpath("library.portable-inputs")
+    evidence = macro_library_evidence(directory, native, portable)?
     seal_rust(
         store,
         identity,
@@ -1067,7 +1073,7 @@ def refresh_baked_rust_graph(
         native.provenance,
         directory,
         outputs,
-        [portable],
+        evidence,
         facet.project,
         linked,
     )?
@@ -1115,72 +1121,6 @@ def baked_key(
                 trace(f"unit {facet.project}: dependency evidence names no baked identity: {key.refusal}")
                 return Ok(None)
             return Ok(Some(key))
-
-
-def compile_rust_producer(
-    facet: LocalFacet,
-    declared: RustFacet,
-    directory: Path,
-    arguments: list[str],
-    environment: Dict[str, str],
-    request: RustBuild,
-    toolchain: Toolchain,
-) -> Result[Path, str]:
-    """Compile a Rust library and its checked graph into `directory`, refusing inputs that changed meanwhile."""
-    forget_view(directory)?
-    dependencies = directory.joinpath("library.d")
-    graph = directory.joinpath(f"{declared.crate_name}.incngraph")
-    context = artifact_context(facet, declared, request.profile)?
-    linked = publisher_paths(extern_artifacts(arguments), request.publisher)
-    discovered = dependency_arguments(arguments, dependencies) + ["--sysroot", toolchain.sysroot]
-    invoke_rust_source(
-        facet.project, declared.source_root, request.rustc, discovered, environment, false, declared.crate_name, toolchain,
-    )?
-    observations = compilation_observations(Path(facet.project), dependencies, arguments, linked, toolchain)?
-    identified = rust_library_producer_key(
-        facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
-    )?
-    trace(f"unit {declared.crate_name} rust: compiled identity={identified.digest} (not baked) {identified.refusal}")
-    pending = directory.joinpath(f"{declared.crate_name}.incngraph.{id()}.pending")
-    scratch = incremental_directory(request, facet, "library")
-    incremental = rust_incremental_arguments(scratch, arguments)
-    session = session_environment_arguments(dependencies)?
-    scope = source_scope_arguments(declared.source_root)
-    graph_arguments = ["--rust-compile-codegraph", pending.0, facet.project] + scope + session + [
-        "--sysroot", toolchain.sysroot,
-    ] + incremental + materialized_arguments(
-        arguments,
-        identified,
-    )
-    invoke_rustc(toolchain.driver, graph_arguments, environment, false, declared.crate_name, Some(toolchain))?
-    # 3. Publish the graph and keep dependency evidence independent of the checkout.
-    relocate_dependencies(dependencies, Path(facet.project))?
-    publish_rust_graph(pending, graph)?
-    match library_artifact(directory, declared.crate_name, context, declared.kind)?:
-        None => return Err(f"rustc wrote no library for {declared.crate_name} into {directory.0}")
-        Some(artifact) =>
-            key = rust_library_producer_key(
-                facet, directory, arguments, environment, request, toolchain, source_root=declared.source_root,
-            )?
-            if (
-                key.digest != identified.digest
-                or not inputs_unchanged(dependencies, observations, Some(Path(facet.project)), arguments)?
-            ):
-                return Err(f"Rust producer inputs changed while compiling {declared.crate_name}")
-            return Ok(artifact)
-
-
-pub def library_artifact(directory: Path, crate_name: str, unit: str, kind: str) -> Result[Option[Path], str]:
-    """Find the selected library kind before and after compilation, ignoring artifacts from a previous kind."""
-    for candidate in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
-        name = candidate.name()
-        if not name.startswith(f"lib{crate_name}-{unit}."):
-            continue
-        if kind in ["lib", "rlib"] and name.endswith(".rlib"):
-            return Ok(Some(candidate))
-        if kind not in ["lib", "rlib"] and (name.endswith(".dylib") or name.endswith(".so")):
-            return Ok(Some(candidate))
-    return Ok(None)
 
 
 def compile_incan_library(

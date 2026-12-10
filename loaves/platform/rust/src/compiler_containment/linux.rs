@@ -211,6 +211,8 @@ fn filter() -> io::Result<Vec<libc::sock_filter>> {
         libc::SYS_mq_open,
         libc::SYS_mq_unlink,
         libc::SYS_kill,
+        libc::SYS_tkill,
+        libc::SYS_tgkill,
         libc::SYS_pidfd_send_signal,
         libc::SYS_rt_sigqueueinfo,
         libc::SYS_rt_tgsigqueueinfo,

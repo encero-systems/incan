@@ -1,0 +1,9 @@
+# behavior: A Rust macro cannot reach Internet or Unix sockets or an external home file (#1486)
+# hosts: linux, macos
+# expect-stdout:
+#   41
+
+from rust::consumer import value
+
+def main() -> None:
+    println(value())

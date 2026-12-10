@@ -643,6 +643,7 @@ pub def unit_key_with(
             parts=key.parts,
             codegen=key.codegen,
             provenance=[unit.project_root, unit.source],
+            refusal=unit.mixed_rust_refusal,
             descriptor=descriptor,
             compiler=key.compiler,
             replay=replay,

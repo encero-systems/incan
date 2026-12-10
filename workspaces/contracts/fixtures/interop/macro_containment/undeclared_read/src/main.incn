@@ -1,0 +1,11 @@
+# behavior: A Rust macro's undeclared file read is refused and identifies the path (#1486)
+# hosts: linux, macos
+# expect-exit: 1
+# expect-stderr-contains:
+#   outside the reach
+#   consumer/value.txt
+
+from rust::consumer import value
+
+def main() -> None:
+    println(value())

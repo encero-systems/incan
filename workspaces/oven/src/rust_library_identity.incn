@@ -59,6 +59,7 @@ pub def rust_library_producer_key(
     toolchain: Toolchain,
     recorded: Option[RustLibrarySymbols] = None,
     source_root: str = "",
+    dep_info: Option[Path] = None,
 ) -> Result[Key, str]:
     """
     Reconcile a Rust library against the actual compiler and exact inputs, independently of installed Incan Loaves.
@@ -80,7 +81,7 @@ pub def rust_library_producer_key(
     mut key = library_key(
         Path(facet.project),
         directory,
-        directory.joinpath("library.d"),
+        dep_info.unwrap_or(directory.joinpath("library.d")),
         producer_arguments(arguments) + [f"domain={facet.domain.value()}"],
         environment,
         publisher_paths(extern_artifacts(arguments), request.publisher),

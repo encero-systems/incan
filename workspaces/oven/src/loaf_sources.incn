@@ -15,6 +15,7 @@ from std.toml import TomlValue
 from clove_units import expanded
 from manifest_models import ProjectIntent
 from observation import Ledger, load_ledger
+from rust_macro_files import checked_macro_inputs
 from source_archive_codec import TarEntry, checked_paths
 
 
@@ -113,7 +114,8 @@ pub def loaf_sources(selection: LoafSelection) -> Result[list[str], str]:
     for entry in entries:
         declared = intent.contract_models + intent.c_headers
         files.extend(unit_source_files(entry, selection.source_root, root.0, declared, incan)?)
-    # 3. The Rust tree is what membership capture watches.
+    # 3. Rust's source inventory and every explicit macro input travel with the producer's manifest.
+    files.extend(checked_macro_inputs(root, intent.rust_macro_inputs)?)
     if let Some(tree) = rust_source_tree(root, selection.rust_root):
         mut crate_ledger = load_ledger(Path(""), ".rs")
         files.extend(crate_ledger.sources(tree, true)?)

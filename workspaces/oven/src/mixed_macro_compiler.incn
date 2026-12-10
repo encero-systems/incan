@@ -1,0 +1,80 @@
+"""Frame the compiler grant for the Rust half of a mixed unit."""
+
+from rust::std::process import Command
+from std.fs import Path
+from core_process import CompilerOutput, capture_compiler
+from loaf_sources import unit_source_files
+from observation import load_ledger
+from rust_macro_compiler import MACRO_COMPILER_RECEIPT, capture_rust_compiler
+from rust_macro_inputs import macro_artifacts
+from rust_manifest import RustFacet, package_environment
+from target_selection import cross_target
+from toolchain import Toolchain
+from unit import UnitDescription
+
+
+pub def mixed_macro_process(unit: UnitDescription, toolchain: Toolchain) -> Result[bool, str]:
+    """Whether the mixed compilation must start fresh with one macro authority decision."""
+    if unit.mixed_rust is None:
+        return Ok(false)
+    project = Path(unit.project_root)
+    artifacts = macro_artifacts(project, [native.path for native in unit.externs], toolchain)?
+    return Ok(artifacts is not None)
+
+
+pub def capture_mixed_compiler(
+    mut command: BorrowedMut[Command], unit: UnitDescription, toolchain: Toolchain, descriptor: Path, output: Path,
+) -> Result[CompilerOutput, str]:
+    """Start an integrated Rust and Incan compilation under the same macro grant as its dependency discovery."""
+    if let Some(selected) = unit.mixed_rust:
+        if mixed_macro_process(unit, toolchain)?:
+            reads = mixed_read_files(unit, toolchain, descriptor)?
+            flags = selection_arguments(unit, selected) + ["--out-dir", output.parent().0]
+            settings = package_environment(unit.project_root, selected, selected.crate_name)
+            return capture_rust_compiler(
+                command, toolchain.driver, flags, settings, unit.package, Some(toolchain), extra_reads=reads,
+                receipt_path=Some(output.parent().joinpath(MACRO_COMPILER_RECEIPT)),
+            )
+    return capture_compiler(command).map_err((error) => str(error))
+
+
+pub def mixed_read_files(unit: UnitDescription, toolchain: Toolchain, descriptor: Path) -> Result[list[str], str]:
+    """Select the description and its declared Incan-side compiler inputs for a mixed process."""
+    mut ledger = load_ledger(Path(""))
+    mut reads = unit_source_files(
+        unit.source, unit.source_root, unit.project_root, unit.contract_models + unit.c_headers, ledger,
+    )?
+    reads.extend([descriptor.0] + [loaf.dir for loaf in unit.loaves] + toolchain.rust_abi)
+    reads.extend([native.path for native in toolchain.externs])
+    if toolchain.captured_source_directory != "":
+        reads.append(toolchain.captured_source_directory)
+    if let Some(records) = toolchain.compiler_records:
+        if records.directory != "":
+            reads.append(records.directory)
+    return Ok(reads)
+
+
+pub def feature_arguments(unit: UnitDescription) -> list[str]:
+    """Use the package features already selected for the Incan half of this compilation."""
+    mut arguments: list[str] = []
+    for feature in unit.active_features:
+        arguments.extend(["--cfg", f"feature=\"{feature}\""])
+    return arguments
+
+
+pub def selection_arguments(unit: UnitDescription, selected: RustFacet) -> list[str]:
+    """Frame the same Rust input, crate kind and dependency bindings for its dep-info request."""
+    kind = match unit.kind:
+        "program" => "bin"
+        _ => "lib"
+    mut arguments = [selected.library, "--crate-name", selected.crate_name, "--crate-type", kind]
+    arguments.extend(["--edition", selected.edition] + feature_arguments(unit))
+    if unit.profile == "release":
+        arguments.extend(["-C", "opt-level=3"])
+    for native in unit.externs:
+        arguments.extend(["--extern", f"{native.name}={native.path}"])
+    for directory in unit.search:
+        arguments.extend(["-L", f"dependency={directory}"])
+    if cross_target() != "":
+        arguments.extend(["--target", cross_target()])
+    return arguments

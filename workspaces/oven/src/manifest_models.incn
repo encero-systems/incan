@@ -98,6 +98,8 @@ pub model ProjectIntent:
     pub rust_type: str = ""
     # Whether the Rust facet declares build-time behavior. Intake admits `false`; `true` needs an exact bound fact.
     pub rust_build_script: bool = false
+    # Extra owner-relative files the Rust compiler's procedural macros may read.
+    pub rust_macro_inputs: list[str] = []
     # Fully normalized Rust-facet dependency slots for each root environment after production overrides are applied.
     pub environment_rust_inputs: Dict[str, list[RustInputRequest]] = {}
     # The selected local edges for an environment that changes production dependency intent.

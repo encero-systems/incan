@@ -7,11 +7,12 @@ from bakery import bakery, claim, fact_file, find
 from features import FeatureRequest
 from git_store import GitStore
 from driver_command import driver_command
-from core_process import capture_compiler
+from rust_macro_compiler import capture_rust_compiler
 from graph_cache import GraphUnit, content_facts, is_unchecked, publish_unchecked
 from graph_exports import exported, pending_export, publish_export
 from intake import entry_source
 from incan_units import program_binary
+from mixed_macro_compiler import capture_mixed_compiler
 from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
 from graph_rust_inputs import (
     discover,
@@ -243,7 +244,7 @@ def observe_mixed(unit: UnitDescription, toolchain: Toolchain, graph: Path) -> R
     options = captured_source_arguments(toolchain) + mixed_rust_arguments(unit, output, Some(graph), Some(incan_graph))?
     mut command = driver_command(toolchain)?
     command.args(arguments + options)
-    result = capture_compiler(command).map_err((error) => str(error))?
+    result = capture_mixed_compiler(command, unit, toolchain, descriptor, output)?
     if not result.exited():
         return Err(f"Mixed Rust graph analysis of {unit.project_root} was interrupted ({result.terminal.describe()})")
     if not result.terminal.succeeded():
@@ -400,7 +401,10 @@ def observe(
         command.arg(argument)
     trace(f"graph analyzing Rust {unit_name}")
     started = Instant.now()
-    result = capture_compiler(command).map_err((error) => str(error))?
+    mut settings = environment.clone()
+    if unstable:
+        settings["RUSTC_BOOTSTRAP"] = "1"
+    result = capture_rust_compiler(command, toolchain.driver, analysis + arguments, settings, unit_name, Some(toolchain))?
     trace(f"graph analyzed Rust {unit_name}: {started.elapsed().as_millis()} ms")
     # 2. A normal refusal leaves its diagnostic with this requester; interrupted analysis cannot become a fact.
     if not result.exited():

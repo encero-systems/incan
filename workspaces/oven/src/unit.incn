@@ -105,6 +105,8 @@ pub model UnitDescription:
     # The shared Rust source selection and reconciled compiler reads stay in Oven's request.
     pub mixed_rust: Option[RustFacet] = None
     pub mixed_rust_digest: str = ""
+    # A relaxed expansion can execute but carries no proof of the complete inputs needed for reuse.
+    pub mixed_rust_refusal: str = ""
     pub kind: str = "program"
     # The selected ordinary library's Oven-owned output contract; it does not change the compiler's descriptor wire.
     pub library_publication: str = ""

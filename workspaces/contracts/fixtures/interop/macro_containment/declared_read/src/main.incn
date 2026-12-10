@@ -1,0 +1,9 @@
+# behavior: A Rust macro can read a file the consuming Loaf declares (#1486)
+# hosts: linux, macos
+# expect-stdout:
+#   41
+
+from rust::consumer import value
+
+def main() -> None:
+    println(value())

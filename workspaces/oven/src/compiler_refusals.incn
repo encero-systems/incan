@@ -25,7 +25,8 @@ from driver_command import driver_command
 from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch, show_compiler_warnings
 from files import json_text, open_stream, read_bytes
 from observation import trace
-from core_process import capture_command, status_code
+from core_process import CompilerOutput, capture_command, status_code
+from mixed_macro_compiler import capture_mixed_compiler, mixed_macro_process
 from pub::incan_platform.children import ChildTerminal
 from publication import publish_binary
 from toolchain import Toolchain
@@ -73,6 +74,12 @@ pub def compile_or_replay(
     2. Compile through the resident worker, or one compiler process, with a fresh, private certification path.
     3. Publish a certified refusal only if the complete input identity is still unchanged.
     """
+    # Mixed macro expansion has a process-wide grant. A resident or refusal replay does not carry that grant.
+    if mixed_macro_process(unit, toolchain)?:
+        mut command = driver_command(toolchain)?
+        command.args(invocation + options)
+        captured = capture_mixed_compiler(command, unit, toolchain, Path(invocation[1]), Path(invocation[3]))?
+        return show(completion(captured), toolchain.console)
     # 1. Replay a complete matching refusal unless a caller requested compiler side effects.
     refused = refusal_identity(key, selected_rust)?
     cacheable = key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
@@ -302,12 +309,15 @@ def cold_completion(toolchain: Toolchain, arguments: list[str]) -> Result[Comple
     captured = capture_command(command, toolchain.driver)?
     record(Operation.DriverSpawn, invocation_key(arguments), clock)
     observe_plan_module_dispatch(arguments, "cold")
+    return Ok(completion(captured))
+
+
+def completion(captured: CompilerOutput) -> Completion:
+    """Project the typed process terminal and captured streams into the compiler outcome."""
     match captured.terminal:
         ChildTerminal.Exited(code) =>
-            return Ok(
-                Completion(code=status_code(code), exited=true, output=captured.stdout, error=captured.stderr),
-            )
-        _ => return Ok(Completion(code=1, exited=false, output=captured.stdout, error=captured.stderr))
+            return Completion(code=status_code(code), exited=true, output=captured.stdout, error=captured.stderr)
+        _ => return Completion(code=1, exited=false, output=captured.stdout, error=captured.stderr)
 
 
 def fresh_certificate(store: Path, identity: str, warnings: bool = false) -> Result[Path, str]:

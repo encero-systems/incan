@@ -28,6 +28,14 @@ incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/inc
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_frontend = { loaf = "incan_frontend", path = "../../compiler/incan_frontend" }
 
+# The driver test harness embeds these Plan selection records with include_bytes!.
+[rust.source]
+inputs = [
+    "tests/fixtures/plan_module_selection/70726f6265.incnmodule.positioned",
+    "tests/fixtures/plan_module_selection/selection-a.crumb",
+    "tests/fixtures/plan_module_selection/selection-b.crumb",
+]
+
 [[rust.bin]]
 name = "incan-rustc-driver"
 path = "src/main.rs"

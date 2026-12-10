@@ -1,0 +1,6 @@
+[project]
+name = "macro_undeclared_read_consumer"
+version = "1.0.0"
+
+[dependencies]
+reader = { loaf = "macro_undeclared_read_reader", path = "../reader" }

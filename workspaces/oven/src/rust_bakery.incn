@@ -15,6 +15,9 @@ from bakery_roots import register_root
 from files import make_directory
 from observation import trace
 from rust_build import BuiltUnit
+from rust_macro_compiler import MACRO_COMPILER_RECEIPT
+from rust_freshness import has_macro_grant
+from unit_freshness import Key
 from unit_freshness import fingerprint
 from unit_publication import record_payload, record_path
 
@@ -72,7 +75,11 @@ pub def view_prior_evidence(
                 None => false
             if fact.identity != identity or fact.name != name or fact.kind != "rust binary" or len(fact.reaches) != 0:
                 return Err(f"bakery {identity[:12]}: invalid binary evidence identity for {name}")
-            if len(fact.files) != 2 or not program or not scan:
+            receipt = fact_member(fact, f"{binary}.{MACRO_COMPILER_RECEIPT}")
+            expected = match receipt:
+                Some(_) => 3
+                None => 2
+            if len(fact.files) != expected or not program or not scan:
                 return Err(f"bakery {identity[:12]}: invalid binary evidence members for {name}")
             view(store, fact, scan_name, evidence)?
         None => _ = view_directory(store, fact, directory)?
@@ -80,11 +87,15 @@ pub def view_prior_evidence(
     return Ok(None)
 
 
-pub def baked_rust(store: Path, identity: str, directory: Path, project: str, name: str) -> Result[bool, str]:
+pub def baked_rust(
+    store: Path, identity: str, directory: Path, project: str, name: str, requires_macro_receipt: bool = false,
+) -> Result[bool, str]:
     """View the baked unit of `identity` into `directory` as `name`'s current result; false when it is not baked."""
     match find(store, identity)?:
         None => return Ok(false)
         Some(fact) =>
+            if requires_macro_receipt and fact_member(fact, MACRO_COMPILER_RECEIPT) is None:
+                return Err(f"{name}: governed Rust product has no procedural macro compiler receipt")
             register_root(store, project, name, [identity])?
             view_directory(store, fact, directory)?
             return Ok(true)
@@ -133,3 +144,13 @@ def clone_into(source: Path, directory: Path) -> Result[None, str]:
 pub def rust_store() -> Result[Path, str]:
     """The bakery Rust units are baked in."""
     return bakery()
+
+
+pub def macro_library_evidence(directory: Path, key: Key, producer: Path) -> Result[list[Path], str]:
+    """Seal the original governed compiler receipt beside the Rust producer proof."""
+    if not has_macro_grant(key):
+        return Ok([producer])
+    receipt = directory.joinpath(MACRO_COMPILER_RECEIPT)
+    if not receipt.is_file():
+        return Err(f"{directory.0}: governed Rust producer has no procedural macro compiler receipt")
+    return Ok([producer, receipt])
