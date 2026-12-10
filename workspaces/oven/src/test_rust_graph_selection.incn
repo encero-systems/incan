@@ -26,6 +26,7 @@ enum SourceScopeCase:
     """The source-boundary behavior exercised in a private project."""
 
     LiteralInclude
+    ComputedInclude
     ExternalLibraryModule
     ExternalBinaryModule
 
@@ -43,6 +44,11 @@ pub def test_a_retained_resident_uses_the_callers_rust_iteration_policy() -> Res
 pub def test_a_declared_rust_include_is_rebuilt_with_the_included_file() -> Result[None, str]:
     """The Rust graph and linked library use a literal include under the selected root, and see an edit to it."""
     return source_scope_case(SourceScopeCase.LiteralInclude)
+
+
+pub def test_a_computed_rust_include_cannot_substitute_for_a_literal_path() -> Result[None, str]:
+    """The selected path needs a literal at each include invocation, including a repeated read of one file."""
+    return source_scope_case(SourceScopeCase.ComputedInclude)
 
 
 pub def test_a_declared_rust_library_refuses_a_module_outside_its_root() -> Result[None, str]:
@@ -67,6 +73,7 @@ def source_scope_case(test_case: SourceScopeCase) -> Result[None, str]:
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     result = match test_case:
         SourceScopeCase.LiteralInclude => verify_rust_include(binary, project, store)
+        SourceScopeCase.ComputedInclude => verify_computed_include(binary, project, store)
         SourceScopeCase.ExternalLibraryModule => verify_external_module(binary, project, store)
         SourceScopeCase.ExternalBinaryModule => verify_external_binary_module(binary, project, store)
     if store.joinpath("CURRENT").is_file():
@@ -88,6 +95,37 @@ def verify_rust_include(binary: str, project: Path, store: Path) -> Result[None,
     assert edited.stdout == "19\n", edited.stdout
     exported = run_command(binary, project, store, [arg for arg in QUERY])?
     assert "value.rs" in exported.stdout, exported.stdout
+    return Ok(None)
+
+
+def verify_computed_include(binary: str, project: Path, store: Path) -> Result[None, str]:
+    """Build with literal paths, then refuse all three builtin includes that compute those paths."""
+    source = project.joinpath("rust/src/lib.rs")
+    write(project.joinpath("rust/src/value.rs"), "pub fn receipt_value() -> i64 { 20 }\n")?
+    write(project.joinpath("rust/src/empty.rs"), "")?
+    literal = (
+        'include!(r"value.rs");\n'
+        + 'include!("empty.rs");\n'
+        + 'const _: &str = include_str!("value.rs");\n'
+        + 'const _: &[u8] = include_bytes!["value.rs",];\n'
+        + '#[cfg(any())]\ninclude!(concat!("unselected", ".rs"));\n'
+    )
+    arguments = ["run", "src/main.incn"]
+    write(source, literal)?
+    initial = run_command(binary, project, store, arguments)?
+    assert initial.stdout == "20\n", initial.stdout
+    for invocation, edited, name in [
+        ('include!("empty.rs")', 'include!(concat!("empty", ".rs"))', "empty.rs"),
+        ('include_str!("value.rs")', 'include_str!(concat!("value", ".rs"))', "value.rs"),
+        ('include_bytes!["value.rs",]', 'include_bytes!(concat!("value", ".rs"))', "value.rs"),
+    ]:
+        write(source, literal.replace(invocation, edited))?
+        match run_command(binary, project, store, arguments):
+            Ok(_) => return Err(f"rustc accepted {edited}")
+            Err(reason) =>
+                assert "Rust source reach is incomplete" in reason, reason
+                assert edited in reason, reason
+                assert f"/{name}`" in reason, reason
     return Ok(None)
 
 

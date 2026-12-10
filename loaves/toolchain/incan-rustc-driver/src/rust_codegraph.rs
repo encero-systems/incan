@@ -447,8 +447,8 @@ struct Observer {
 impl rustc_driver::Callbacks for Observer {
     /// Give hand-written Rust invocations the same opt-in phase diagnostics as Incan's native boundary.
     fn config(&mut self, config: &mut interface::Config) {
-        if let Some(scope) = self.scope.take() {
-            config.file_loader = Some(Box::new(scope));
+        if let Some(scope) = &self.scope {
+            config.file_loader = Some(Box::new(scope.clone()));
         }
         for (name, value) in self.environment.drain(..) {
             config.opts.logical_env.entry(name).or_insert(value);
@@ -458,6 +458,14 @@ impl rustc_driver::Callbacks for Observer {
         if self.codegen {
             config.override_queries = Some(|_session, providers| crate::native_timing::provide_codegen(providers));
         }
+    }
+
+    /// Check selected include invocations before rustc can publish dep-info, metadata, or code.
+    fn after_expansion(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
+        if let Some(scope) = &self.scope {
+            crate::rust_source_reach::verify(tcx, scope);
+        }
+        rustc_driver::Compilation::Continue
     }
 
     /// Extract only after name resolution and type checking succeeded; method targets come from typeck results.

@@ -13,6 +13,7 @@ from codegen import (
 from darwin_executable import normalize_release_executable
 from files import remove
 from loaf_local_graph import LocalFacet
+from compiler_facts import fact_identity
 from observation import trace, trace_boundary
 from publication import place
 from unit_freshness import Key, fingerprint
@@ -334,6 +335,11 @@ def binary_key(
     that is absent or stale names no identity, so the caller scans before anything is hashed.
     """
     facts = arguments + [f"domain={facet.domain.value()}", f"unstable={binary.unstable()}"] + binary.access.identity_lines()
+    toolchain = selected_toolchain(request)?
+    mut compiler = link.identity.clone()
+    if source_root != "":
+        # A scoped binary also consumes the driver's source-reach verdict.
+        compiler = fingerprint([compiler, fact_identity(Path(toolchain.driver))?])?
     key = library_key(
         Path(facet.project),
         directory,
@@ -341,8 +347,8 @@ def binary_key(
         facts,
         link.environment,
         [],
-        selected_toolchain(request)?,
-        link.identity,
+        toolchain,
+        compiler,
         source_root=source_root,
     )?
     if link.refusal != "":
