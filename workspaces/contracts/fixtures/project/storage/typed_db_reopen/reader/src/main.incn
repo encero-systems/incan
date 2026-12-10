@@ -2,15 +2,16 @@ from std import db
 from std.fs import Path
 
 
-model Invoice [renamed_from { name="writer.Invoice" }]:
+pub model Invoice:
     pub amount: int
     pub buyer [renamed_from="customer"]: str
     pub memo: Option[str]
 
 
-pub def load(database: db.Database) -> Result[None, db.DbError]:
+def main() -> Result[None, db.DbError]:
     """Read the exact row from the prior process under a compatible schema."""
-    identity = Path("record-id").read_text().map_err(
+    database = db.open(Path("rows.db"))
+    identity = Path("record-id").read_text("utf-8", "strict").map_err(
         (_) => db.DbError(kind=db.DbFailure.Io, operation="read fixture identity", object="record-id"),
     )?
     # --8<-- [start:read]
@@ -25,4 +26,5 @@ pub def load(database: db.Database) -> Result[None, db.DbError]:
         _ => assert false
     reader.close()
     # --8<-- [end:read]
+    println("typed rows agree")
     return Ok(None)

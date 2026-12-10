@@ -1,26 +1,82 @@
 # behavior: fresh processes read the same typed rows after a compatible rename, reorder and optional addition, and transaction abort leaves the published snapshot unchanged
 # fresh-project:
 # cli-commands:
-#   run src/main.incn -- write
-#   run src/main.incn -- read
+#   run src/main.incn
+#   run reader/src/main.incn
 # expect-stdout:
 #   typed rows agree
 
-from rust::std::env import args
 from std import db
 from std.fs import Path
-from writer import save
-from reader import load
+from std.primitives.crumb import CrumbError, operation_budget
+from std.primitives.crumb.encoding_buffer import EncodingBuffer
+
+
+pub model Invoice:
+    pub customer: str
+    pub amount: int
 
 
 def main() -> Result[None, db.DbError]:
-    """Run each half in its own process against the same directory."""
-    mut arguments = args()
-    _ = arguments.next()
+    """Publish a row, verify a staged edit, then close without publishing it."""
     database = db.open(Path("rows.db"))
-    if arguments.next() == Some("write"):
-        save(database)?
-    else:
-        load(database)?
+    # --8<-- [start:write]
+    mut store = database.acquire()?
+    invoices = store.family[Invoice]("invoices")?
+    mut writer = database.write().acquire()?
+    _ = writer.declare(invoices)?
+    record = writer.insert(invoices, Invoice(customer="Ada", amount=37))?
+
+    mut pending = database.transaction().acquire()?
+    pending.put(invoices, record, Invoice(customer="Ada", amount=41))?
+    match pending.get(invoices, record)?:
+        db.RecordState.Present(staged) => assert staged.value.amount == 41
+        _ => assert false
+    pending.abort()
+    check_grants(database, invoices, record)?
+    writer.close()
+    store.close()
+    # --8<-- [end:write]
+    _ = Path("record-id").write_text(record.identity(), "utf-8", "strict", "").map_err(
+        (_) => db.DbError(kind=db.DbFailure.Io, operation="write fixture identity", object="record-id"),
+    )?
     println("typed rows agree")
     return Ok(None)
+
+
+def check_grants(
+    database: db.Database, invoices: db.Family[Invoice], record: db.RecordId[Invoice],
+) -> Result[None, db.DbError]:
+    """Require independent authority for a claim and refuse a different revision coordinate."""
+    reader = database.read().acquire()?
+    mut budget = operation_budget().map_err(codec_failure)?
+    permit = reader.grant(invoices, record, budget)?
+    encoded = permit.claim_bytes(budget).map_err(codec_failure)?
+    bytes_before, steps_before = budget.codec_allowance()
+    claim = db.read_claim[Invoice](encoded, budget)?
+    bytes_after, steps_after = budget.codec_allowance()
+    assert bytes_after < bytes_before and steps_after < steps_before
+    assert claim.identity() == record.identity()
+    admitted = db.reconstruct_grant(claim, permit, budget)?
+    result = admitted.read(invoices)?
+    assert result.value.amount == 37
+
+    last = len(encoded) - 1
+    mut replacement = 48
+    if encoded[last] == 48u8:
+        replacement = 49
+    mut pending = EncodingBuffer.create()
+    pending.append(encoded[:last], budget).map_err(codec_failure)?
+    pending.octet(replacement, budget).map_err(codec_failure)?
+    forged = db.read_claim[Invoice](pending.finish(budget).map_err(codec_failure)?, budget)?
+    assert forged.identity() == claim.identity()
+    assert forged.revision_identity() != claim.revision_identity()
+    match db.reconstruct_grant(forged, permit, budget):
+        Err(error) => assert error.kind == db.DbFailure.Access
+        Ok(_) => assert false
+    return Ok(None)
+
+
+def codec_failure(error: CrumbError) -> db.DbError:
+    """Preserve the Crumb error if a reference fixture cannot be prepared."""
+    return db.DbError(kind=db.DbFailure.Codec, operation="reference fixture", object="", cause=Some(error))

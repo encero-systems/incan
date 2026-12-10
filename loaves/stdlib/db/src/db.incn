@@ -20,16 +20,17 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.encoding_buffer import EncodingBuffer
 from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
 from std.primitives.crumb.typed_cells import as_crumb, model_key
-from std.primitives.crumb.typed_value import decode_view, describe, encode
+from std.primitives.crumb.typed_value import decode_view, describe, encode_bytes
 from std.primitives.hex import hexlify
-from std.primitives.reflection import Reconstruct, ShapeInfo
+from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
+from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedFile, MappedView
 from crate.schema import check_descriptor, descriptor_bytes
 
 
 const FORMAT_NAME: str = "DB_FORMAT"
-const CLAIM_PREFIX: bytes = b"DBRG\x01"
-const FORMAT_BYTES: bytes = b"incan.std.db/1\n"
+const CLAIM_PREFIX: FrozenBytes = b"DBRG\x01"
+const FORMAT_BYTES: FrozenBytes = b"incan.std.db/1\n"
 static memory_serial: int = 0
 
 
@@ -69,6 +70,15 @@ pub model DbError:
 pub type OperationError = DbError
 
 
+model FamilyState[M]:
+    """The checked construction inputs for an acquired Family."""
+
+    pub store: str
+    pub label: str
+    pub prefix: str
+    pub model_descriptor: Description
+
+
 pub model Family[T]:
     """A family name in one store and its checked model descriptor."""
 
@@ -76,6 +86,16 @@ pub model Family[T]:
     label: str
     prefix: str
     model_descriptor: Description
+
+    @staticmethod
+    pub def capture(state: FamilyState[T]) -> Self:
+        """Retain the module's checked construction inputs."""
+        return Family(
+            store=state.store,
+            label=state.label,
+            prefix=state.prefix,
+            model_descriptor=state.model_descriptor,
+        )
 
     pub def store_identity(self) -> str:
         """Return the originating store identity."""
@@ -94,12 +114,29 @@ pub model Family[T]:
         return self.model_descriptor
 
 
+model RecordIdState[M]:
+    """The checked construction inputs for an acquired RecordId."""
+
+    pub store: str
+    pub family: str
+    pub key: str
+
+
 pub model RecordId[T]:
     """The stable identity of one record, scoped to its originating store and family."""
 
     store: str
     family: str
     key: str
+
+    @staticmethod
+    pub def capture(state: RecordIdState[T]) -> Self:
+        """Retain the module's checked construction inputs."""
+        return RecordId(
+            store=state.store,
+            family=state.family,
+            key=state.key,
+        )
 
     pub def identity(self) -> str:
         """Return the record identity within its family."""
@@ -142,12 +179,22 @@ pub model Database:
     root: StorePath
     placement: Placement
 
+    @staticmethod
+    pub def at_path(path: Path) -> Database:
+        """Describe acquisition of a persistent directory."""
+        return Database(root=disk_root(path.0), placement=Placement.Disk)
+
+    @staticmethod
+    pub def in_memory() -> Database:
+        """Create an isolated memory placement."""
+        return Database(root=memory_root(), placement=Placement.Memory)
+
     pub def acquire(self) -> Result[Store, DbError]:
         """Open this store and validate its format before admitting operations."""
         identity = match self.placement:
             Placement.Disk => open_disk(self.root)?
             Placement.Memory => self.root.placement
-        return Ok(Store(root=Some(self.root), identity=identity, placement=self.placement))
+        return Ok(Store.capture(StoreState(root=Some(self.root), identity=identity, placement=self.placement)))
 
     pub def read(self, view: str = HOME_VIEW) -> ReadScope:
         """Select a lazy acquisition of one immutable read snapshot."""
@@ -164,12 +211,20 @@ pub model Database:
 
 pub def open(path: Path) -> Database:
     """Describe acquisition of a persistent database directory."""
-    return Database(root=disk_root(path.0), placement=Placement.Disk)
+    return Database.at_path(path)
 
 
 pub def memory() -> Database:
     """Describe an isolated store whose records reside in memory."""
-    return Database(root=memory_root(), placement=Placement.Memory)
+    return Database.in_memory()
+
+
+model StoreState:
+    """The checked construction inputs for an acquired Store."""
+
+    pub root: Option[StorePath]
+    pub identity: str
+    pub placement: Placement
 
 
 pub model Store:
@@ -178,6 +233,15 @@ pub model Store:
     root: Option[StorePath]
     identity: str
     placement: Placement
+
+    @staticmethod
+    pub def capture(state: StoreState) -> Store:
+        """Retain the module's checked construction inputs."""
+        return Store(
+            root=state.root,
+            identity=state.identity,
+            placement=state.placement,
+        )
 
     pub def format(self) -> str:
         """Return the database format identity."""
@@ -191,7 +255,7 @@ pub model Store:
         """Release this root handle."""
         self.root = None
 
-    pub def family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]:
+    pub def family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]:
         """Construct a typed family handle. Declaration is an explicit transaction operation."""
         _ = self.open_root("family")?
         return family_for[T](self.identity, name)
@@ -201,19 +265,28 @@ pub model Store:
         root = self.open_root("view")?
         selected = snapshot_store(root, name).map_err((error) => store_error("view", error))?
         ensure_view(selected).map_err((error) => store_error("view", error))?
-        return Ok(View(root=root, identity=self.identity, placement=self.placement, name=name))
+        return Ok(View.capture(ViewState(root=root, identity=self.identity, placement=self.placement, name=name)))
 
     pub def fork(self, source: Snapshot, name: str) -> Result[View, DbError]:
         """Create a new view sharing the selected snapshot's immutable pages."""
         root = self.open_root("fork")?
         source.fork_into(self.identity, name)?
-        return Ok(View(root=root, identity=self.identity, placement=self.placement, name=name))
+        return Ok(View.capture(ViewState(root=root, identity=self.identity, placement=self.placement, name=name)))
 
     def open_root(self, operation: str) -> Result[StorePath, DbError]:
         """Require a live root before acquiring another resource."""
         match self.root:
             Some(root) => return Ok(root)
             None => return Err(failure(DbFailure.Closed, operation, self.identity))
+
+
+model ViewState:
+    """The checked construction inputs for an acquired View."""
+
+    pub root: StorePath
+    pub identity: str
+    pub placement: Placement
+    pub name: str
 
 
 pub model View:
@@ -224,15 +297,32 @@ pub model View:
     placement: Placement
     name: str
 
+    @staticmethod
+    pub def capture(state: ViewState) -> View:
+        """Retain the module's checked construction inputs."""
+        return View(
+            root=state.root,
+            identity=state.identity,
+            placement=state.placement,
+            name=state.name,
+        )
+
     pub def snapshot(self) -> Result[Snapshot, DbError]:
         """Acquire the immutable selection published for this view."""
         selected = snapshot_store(self.root, self.name).map_err((error) => store_error("snapshot", error))?
-        return Ok(Snapshot(selection=Some(selected), identity=self.identity))
+        return Ok(Snapshot.capture(SnapshotState(selection=Some(selected), identity=self.identity)))
 
     pub def begin(self) -> Result[Transaction, DbError]:
         """Begin a compared transaction on the view's current selection."""
         selected = snapshot_store(self.root, self.name).map_err((error) => store_error("begin", error))?
-        return Ok(Transaction(base=Some(selected), identity=self.identity, placement=self.placement))
+        return Ok(Transaction.capture(TransactionState(base=Some(selected), identity=self.identity, placement=self.placement)))
+
+
+model SnapshotState:
+    """The checked construction inputs for an acquired Snapshot."""
+
+    pub selection: Option[StoreSnapshot]
+    pub identity: str
 
 
 pub model Snapshot:
@@ -241,11 +331,19 @@ pub model Snapshot:
     selection: Option[StoreSnapshot]
     identity: str
 
+    @staticmethod
+    pub def capture(state: SnapshotState) -> Snapshot:
+        """Retain the module's checked construction inputs."""
+        return Snapshot(
+            selection=state.selection,
+            identity=state.identity,
+        )
+
     pub def close(mut self) -> None:
         """Release this snapshot's lease."""
         self.selection = None
 
-    pub def family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]:
+    pub def family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]:
         """Select a checked family descriptor under this snapshot."""
         family = family_for[T](self.identity, name)?
         check_family(self.selected("family")?, family)?
@@ -256,14 +354,14 @@ pub model Snapshot:
         _ = self.selected("record identity")?
         return scoped_id(self.identity, family, identity)
 
-    pub def get[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]:
+    pub def get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]:
         """Read a record and its selected revision under the immutable snapshot."""
         selected = self.selected("get")?
         key = checked_key(self.identity, family, record, "get")?
         check_family(selected, family)?
         return read_selected(selected, key, record)
 
-    pub def grant[T with Reconstruct](
+    pub def grant[T with (Reconstruct, Walk)](
         self, family: Family[T], record: RecordId[T], mut budget: Budget,
     ) -> Result[RevisionRef[T], DbError]:
         """Retain the exact selected revision as a locally authorized reference."""
@@ -274,9 +372,11 @@ pub model Snapshot:
         found = lookup_binding_metadata(selected, key).map_err((error) => store_error("grant", error))?
         match found:
             BindingLookup.Present(binding) =>
-                return Ok(RevisionRef[T](
-                    record=record, revision=binding.revision, selector=account, snapshot=self,
-                ))
+                coordinates = GrantCoordinates(
+                    store=self.identity, family=family.namespace(), record=record.identity(),
+                    revision=binding.revision, selector=account,
+                )
+                return Ok(RevisionRef[T](permit=RevisionPermit.capture(coordinates, self)))
             _ => return Err(failure(DbFailure.Unavailable, "grant", key))
 
     pub def fork_into(self, store_identity: str, name: str) -> Result[None, DbError]:
@@ -294,8 +394,8 @@ pub model Snapshot:
 pub model ReadScope:
     """A lazy request for an immutable read selection."""
 
-    database: Database
-    view: str
+    pub database: Database
+    pub view: str
 
     pub def acquire(self) -> Result[Snapshot, DbError]:
         """Open the database and retain its selected read snapshot."""
@@ -306,20 +406,28 @@ pub model ReadScope:
 pub model WriteScope:
     """A lazy request for independent modifying operations."""
 
-    database: Database
-    view: str
+    pub database: Database
+    pub view: str
 
     pub def acquire(self) -> Result[Writer, DbError]:
         """Open the database and retain the view for future operations."""
         store = self.database.acquire()?
-        return Ok(Writer(selected=Some(store.view(self.view)?)))
+        return Ok(Writer.capture(WriterState(selected=Some(store.view(self.view)?))))
+
+
+model TransactionState:
+    """The checked construction inputs for an acquired Transaction."""
+
+    pub base: Option[StoreSnapshot]
+    pub identity: str
+    pub placement: Placement
 
 
 pub model TransactionScope:
     """A lazy request for a grouped read/write transaction."""
 
-    database: Database
-    view: str
+    pub database: Database
+    pub view: str
 
     pub def acquire(self) -> Result[Transaction, DbError]:
         """Begin a transaction on the published view."""
@@ -327,25 +435,38 @@ pub model TransactionScope:
         return store.view(self.view)?.begin()
 
 
+model WriterState:
+    """The checked construction inputs for an acquired Writer."""
+
+    pub selected: Option[View]
+
+
 pub model Writer:
     """A view selector whose successful modifying operations each publish independently."""
 
     selected: Option[View]
 
-    pub def declare[T with Reconstruct](self, family: Family[T]) -> Result[CommitReceipt, DbError]:
+    @staticmethod
+    pub def capture(state: WriterState) -> Writer:
+        """Retain the module's checked construction inputs."""
+        return Writer(
+            selected=state.selected,
+        )
+
+    pub def declare[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[CommitReceipt, DbError]:
         """Commit one family declaration."""
         mut pending = self.begin()?
         pending.declare(family)?
         return pending.commit()
 
-    pub def insert[T with Reconstruct](self, family: Family[T], value: T) -> Result[RecordId[T], DbError]:
+    pub def insert[T with (Reconstruct, Walk)](self, family: Family[T], value: T) -> Result[RecordId[T], DbError]:
         """Publish one new record and return its stable identity."""
         mut pending = self.begin()?
         record = pending.insert(family, value)?
         _ = pending.commit()?
         return Ok(record)
 
-    pub def put[T with Reconstruct](
+    pub def put[T with (Reconstruct, Walk)](
         self, family: Family[T], record: RecordId[T], value: T,
     ) -> Result[CommitReceipt, DbError]:
         """Publish one replacement revision."""
@@ -353,7 +474,7 @@ pub model Writer:
         pending.put(family, record, value)?
         return pending.commit()
 
-    pub def delete[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[CommitReceipt, DbError]:
+    pub def delete[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[CommitReceipt, DbError]:
         """Publish one tombstone."""
         mut pending = self.begin()?
         pending.delete(family, record)?
@@ -378,12 +499,17 @@ pub model Transaction:
     placement: Placement
     pending: dict[str, Rc[Write]] = {}
 
-    pub def family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]:
+    @staticmethod
+    pub def capture(state: TransactionState) -> Transaction:
+        """Open an empty transaction on the module's leased base selection."""
+        return Transaction(base=state.base, identity=state.identity, placement=state.placement)
+
+    pub def family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]:
         """Construct a family bound to this transaction's store."""
         _ = self.selected("family")?
         return family_for[T](self.identity, name)
 
-    pub def declare[T with Reconstruct](mut self, family: Family[T]) -> Result[None, DbError]:
+    pub def declare[T with (Reconstruct, Walk)](mut self, family: Family[T]) -> Result[None, DbError]:
         """Stage a descriptor after checking compatibility with the current declaration."""
         base = self.selected("declare")?
         check_store(self.identity, family.store_identity(), "declare", family.name())?
@@ -402,25 +528,25 @@ pub model Transaction:
         self.stage(key, KIND_VALUE, value, EXPECT_ANY)
         return Ok(None)
 
-    pub def insert[T with Reconstruct](mut self, family: Family[T], value: T) -> Result[RecordId[T], DbError]:
+    pub def insert[T with (Reconstruct, Walk)](mut self, family: Family[T], value: T) -> Result[RecordId[T], DbError]:
         """Stage one new record with an independent logical identity."""
         identity = fresh_record_id(self.placement)?
         record = scoped_id(self.identity, family, identity)?
         self.stage_value(family, record, value, EXPECT_ABSENT)?
         return Ok(record)
 
-    pub def put[T with Reconstruct](mut self, family: Family[T], record: RecordId[T], value: T) -> Result[None, DbError]:
+    pub def put[T with (Reconstruct, Walk)](mut self, family: Family[T], record: RecordId[T], value: T) -> Result[None, DbError]:
         """Stage a replacement visible to subsequent reads in this transaction."""
         return self.stage_value(family, record, value, EXPECT_ANY)
 
-    pub def delete[T with Reconstruct](mut self, family: Family[T], record: RecordId[T]) -> Result[None, DbError]:
+    pub def delete[T with (Reconstruct, Walk)](mut self, family: Family[T], record: RecordId[T]) -> Result[None, DbError]:
         """Stage a tombstone visible to subsequent reads in this transaction."""
         self.admit_family(family)?
         key = checked_key(self.identity, family, record, "delete")?
         self.stage(key, KIND_TOMBSTONE, b"", EXPECT_ANY)
         return Ok(None)
 
-    pub def get[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]:
+    pub def get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]:
         """Read staged writes or deletions before the selected base revision."""
         self.admit_family(family)?
         key = checked_key(self.identity, family, record, "get")?
@@ -441,13 +567,13 @@ pub model Transaction:
         identity = pending.id
         self.abort()
         published = commit_strict(pending).map_err((error) => publication_error(identity, error))?
-        return Ok(CommitReceipt(
+        return Ok(CommitReceipt.capture(CommitReceiptState(
             transaction=identity,
             base_generation=selected.generation,
             generation=published.generation,
             placement=self.placement,
-            selection=Snapshot(selection=Some(published), identity=self.identity),
-        ))
+            selection=Snapshot.capture(SnapshotState(selection=Some(published), identity=self.identity)),
+        )))
 
     pub def abort(mut self) -> None:
         """Release the unpublished operations and the base snapshot."""
@@ -460,15 +586,15 @@ pub model Transaction:
             Some(selection) => return Ok(selection)
             None => return Err(failure(DbFailure.Closed, operation, self.identity))
 
-    def stage_value[T with Reconstruct](
+    def stage_value[T with (Reconstruct, Walk)](
         mut self, family: Family[T], record: RecordId[T], value: T, precondition: int,
     ) -> Result[None, DbError]:
         """Validate and encode a complete row before changing staged state."""
         self.admit_family(family)?
         key = checked_key(self.identity, family, record, "put")?
         mut budget = operation_budget().map_err((error) => codec_error("put", key, error))?
-        data = encode(value, budget).map_err((error) => codec_error("put", key, error))?
-        self.stage(key, KIND_VALUE, data.bytes(), precondition)
+        data = encode_bytes(value, budget).map_err((error) => codec_error("put", key, error))?
+        self.stage(key, KIND_VALUE, data, precondition)
         return Ok(None)
 
     def admit_family[T](self, family: Family[T]) -> Result[None, DbError]:
@@ -494,6 +620,16 @@ pub model Transaction:
         self.pending[key] = Rc.new(Write(key=key, kind=kind, value=value, expect=expect))
 
 
+model CommitReceiptState:
+    """The checked construction inputs for an acquired CommitReceipt."""
+
+    pub transaction: str
+    pub base_generation: int
+    pub generation: int
+    pub placement: Placement
+    pub selection: Snapshot
+
+
 pub model CommitReceipt:
     """The identity and prior and successor generations of one publication."""
 
@@ -502,6 +638,17 @@ pub model CommitReceipt:
     pub generation: int
     pub placement: Placement
     selection: Snapshot
+
+    @staticmethod
+    pub def capture(state: CommitReceiptState) -> CommitReceipt:
+        """Retain the module's checked construction inputs."""
+        return CommitReceipt(
+            transaction=state.transaction,
+            base_generation=state.base_generation,
+            generation=state.generation,
+            placement=state.placement,
+            selection=state.selection,
+        )
 
     pub def snapshot(self) -> Snapshot:
         """Return the published immutable selection and its retained lease."""
@@ -526,63 +673,103 @@ pub model ReferenceClaim[T]:
         return self.revision
 
 
-pub model RevisionRef[T with Reconstruct]:
-    """A locally granted reference holding the exact revision's snapshot lease."""
+model GrantCoordinates:
+    """Coordinates admitted independently of the untrusted claim's contents."""
 
-    record: RecordId[T]
-    revision: str
-    selector: bytes
+    pub store: str
+    pub family: str
+    pub record: str
+    pub revision: str
+    pub selector: bytes
+
+
+class RevisionPermit:
+    """Authority minted from a snapshot lookup, with no public access to the snapshot itself."""
+
+    coordinates: GrantCoordinates
     snapshot: Snapshot
 
-    pub def read(self, family: Family[T]) -> Result[RecordVersion[T], DbError]:
-        """Read the exact retained revision under the granted snapshot."""
-        match self.snapshot.get(family, self.record)?:
+    @staticmethod
+    pub def capture(coordinates: GrantCoordinates, snapshot: Snapshot) -> Self:
+        """Retain the exact coordinates from the module's checked lookup and its lease."""
+        return RevisionPermit(coordinates=coordinates, snapshot=snapshot)
+
+    pub def read[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[RecordVersion[T], DbError]:
+        """Require the grant's family and model before reading its one selected revision."""
+        key = self.coordinates.record
+        mut budget = operation_budget().map_err((error) => codec_error("reference", key, error))?
+        selector = model_key(ShapeInfo.of[T](), budget).map_err((error) => codec_error("reference", key, error))?
+        if family.store_identity() != self.coordinates.store or family.namespace() != self.coordinates.family:
+            return Err(failure(DbFailure.Access, "reference", key))
+        if selector != self.coordinates.selector:
+            return Err(failure(DbFailure.Access, "reference", key))
+        record = self.snapshot.record_id(family, key)?
+        match self.snapshot.get(family, record)?:
             RecordState.Present(version) =>
-                if version.revision == self.revision:
+                if version.revision == self.coordinates.revision:
                     return Ok(version)
             _ => pass
-        return Err(failure(DbFailure.Unavailable, "reference", self.record.identity()))
+        return Err(failure(DbFailure.Unavailable, "reference", key))
 
-    pub def reconstruct(self, claim: ReferenceClaim[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]:
-        """Return this grant after verifying all coordinates of the supplied claim."""
+    pub def verify[T with (Reconstruct, Walk)](self, claim: ReferenceClaim[T], mut budget: Budget) -> Result[None, DbError]:
+        """Accept only the grant's exact coordinates through the requested model."""
         budget.charge_elements(5).map_err((error) => codec_error("reconstruct grant", claim.record, error))?
         for size in [len(claim.selector), len(claim.store), len(claim.family), len(claim.record), len(claim.revision)]:
             budget.charge_bytes(size).map_err((error) => codec_error("reconstruct grant", claim.record, error))?
+        selector = model_key(ShapeInfo.of[T](), budget).map_err((error) => codec_error("reconstruct grant", claim.record, error))?
         if (
-            claim.store != self.record.store_identity() or claim.family != self.record.family_identity()
-            or claim.record != self.record.identity() or claim.revision != self.revision
-            or claim.selector != self.selector
+            claim.store != self.coordinates.store or claim.family != self.coordinates.family
+            or claim.record != self.coordinates.record or claim.revision != self.coordinates.revision
+            or claim.selector != self.coordinates.selector or claim.selector != selector
         ):
             return Err(failure(DbFailure.Access, "reconstruct grant", claim.record))
-        return Ok(self)
+        return Ok(None)
 
     pub def claim_bytes(self, mut budget: Budget) -> Result[bytes, CrumbError]:
         """Encode the reference's portable coordinates in a canonical claim frame."""
         mut output = EncodingBuffer.create()
-        output.append(CLAIM_PREFIX, budget)?
-        output.frame(self.selector, budget)?
-        coordinates = [
-            self.record.store_identity(), self.record.family_identity(), self.record.identity(), self.revision,
-        ]
-        for coordinate in coordinates:
+        output.append(copy_frozen_bytes(CLAIM_PREFIX), budget)?
+        coordinates = self.coordinates
+        output.frame(coordinates.selector, budget)?
+        values = [coordinates.store, coordinates.family, coordinates.record, coordinates.revision]
+        for coordinate in values:
             for _ in range(4):
                 budget.charge_bytes(len(coordinate))?
             output.frame(coordinate.encode("utf-8"), budget)?
         return output.finish(budget)
 
 
-pub def read_claim[T with Reconstruct](data: bytes, mut budget: Budget) -> Result[ReferenceClaim[T], DbError]:
+pub model RevisionRef[T with (Reconstruct, Walk)]:
+    """A locally granted reference holding the exact revision's snapshot lease."""
+
+    pub permit: RevisionPermit
+
+    pub def read(self, family: Family[T]) -> Result[RecordVersion[T], DbError]:
+        """Read the exact retained revision under this grant."""
+        return self.permit.read(family)
+
+    pub def reconstruct(self, claim: ReferenceClaim[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]:
+        """Return this grant after verifying every coordinate of the supplied claim."""
+        self.permit.verify(claim, budget)?
+        return Ok(self)
+
+    pub def claim_bytes(self, mut budget: Budget) -> Result[bytes, CrumbError]:
+        """Encode the reference's portable coordinates in a canonical claim frame."""
+        return self.permit.claim_bytes(budget)
+
+
+pub def read_claim[T with (Reconstruct, Walk)](data: bytes, mut budget: Budget) -> Result[ReferenceClaim[T], DbError]:
     """Decode one complete canonical claim with the caller's allowance."""
     budget.charge_bytes(len(data)).map_err((error) => codec_error("read claim", "", error))?
     view = view_bytes(data, "read claim", "")?
     return decode_claim[T](view, budget).map_err((error) => codec_error("read claim", "", error))
 
 
-def decode_claim[T with Reconstruct](view: MappedView, mut budget: Budget) -> Result[ReferenceClaim[T], CrumbError]:
+def decode_claim[T with (Reconstruct, Walk)](view: MappedView, mut budget: Budget) -> Result[ReferenceClaim[T], CrumbError]:
     """Validate the typed model selector and each coordinate without resolving a stored reference."""
     mut cursor = EncodingCursor.create(view).map_err(as_crumb)?
     header = cursor.take(len(CLAIM_PREFIX), budget).map_err(as_crumb)?
-    if copied(header, 0, budget).map_err(as_crumb)? != CLAIM_PREFIX:
+    if copied(header, 0, budget).map_err(as_crumb)? != copy_frozen_bytes(CLAIM_PREFIX):
         return Err(CrumbError.invalid_input("reference claim profile"))
     target = cursor.frame(budget).map_err(as_crumb)?
     selector = copied(target, cursor.absolute() - target.len(), budget).map_err(as_crumb)?
@@ -600,7 +787,7 @@ def decode_claim[T with Reconstruct](view: MappedView, mut budget: Budget) -> Re
     ))
 
 
-pub def reconstruct_grant[T with Reconstruct](
+pub def reconstruct_grant[T with (Reconstruct, Walk)](
     claim: ReferenceClaim[T], permitted: RevisionRef[T], mut budget: Budget,
 ) -> Result[RevisionRef[T], DbError]:
     """Reconstruct only the exact independently granted reference."""
@@ -614,22 +801,24 @@ def open_disk(root: StorePath) -> Result[str, DbError]:
         return Err(failure(DbFailure.Format, "open", root.value))
     if not root.exists():
         root.store_mkdir(false, false).map_err((_) => failure(DbFailure.Io, "create", root.value))?
-        place_synced(marker, FORMAT_BYTES).map_err((error) => store_error("create", error))?
-    if not root.is_directory() or not marker.is_file():
+        place_synced(marker, copy_frozen_bytes(FORMAT_BYTES)).map_err((error) => store_error("create", error))?
+    if not root.is_dir() or not marker.is_file():
         return Err(failure(DbFailure.Format, "open", root.value))
-    if marker.store_read_bytes().map_err((_) => failure(DbFailure.Io, "open", root.value))? != FORMAT_BYTES:
+    if marker.store_read_bytes().map_err((_) => failure(DbFailure.Io, "open", root.value))? != copy_frozen_bytes(FORMAT_BYTES):
         return Err(failure(DbFailure.Format, "open", root.value))
     check_format(root).map_err((error) => store_error("open", error))?
     return store_identity(root).map_err((error) => store_error("open", error))
 
 
-def family_for[T with Reconstruct](identity: str, name: str) -> Result[Family[T], DbError]:
+def family_for[T with (Reconstruct, Walk)](identity: str, name: str) -> Result[Family[T], DbError]:
     """Associate one nonempty name and its checked descriptor with a store."""
     if name == "":
         return Err(failure(DbFailure.Scope, "family", name))
     mut budget = operation_budget().map_err((error) => codec_error("family", name, error))?
     descriptor = describe[T](budget).map_err((error) => codec_error("family", name, error))?
-    return Ok(Family[T](store=identity, label=name, prefix=hexlify(name.encode("utf-8")), model_descriptor=descriptor))
+    return Ok(Family.capture(FamilyState[T](
+        store=identity, label=name, prefix=hexlify(name.encode("utf-8")), model_descriptor=descriptor,
+    )))
 
 
 def schema_key(prefix: str) -> str:
@@ -653,7 +842,7 @@ def scoped_id[T](identity: str, family: Family[T], key: str) -> Result[RecordId[
     check_store(identity, family.store_identity(), "record identity", family.name())?
     if key == "":
         return Err(failure(DbFailure.Scope, "record identity", family.name()))
-    return Ok(RecordId[T](store=identity, family=family.namespace(), key=key))
+    return Ok(RecordId.capture(RecordIdState[T](store=identity, family=family.namespace(), key=key)))
 
 
 def checked_key[T](identity: str, family: Family[T], record: RecordId[T], op: str) -> Result[str, DbError]:
@@ -695,7 +884,7 @@ def view_bytes(data: bytes, op: str, key: str) -> Result[MappedView, DbError]:
         None => return Err(failure(DbFailure.Corruption, op, key))
 
 
-def read_selected[T with Reconstruct](
+def read_selected[T with (Reconstruct, Walk)](
     selected: StoreSnapshot, key: str, record: RecordId[T],
 ) -> Result[RecordState[T], DbError]:
     """Return the exact committed state at an authenticated binding."""
@@ -708,7 +897,7 @@ def read_selected[T with Reconstruct](
             return Ok(RecordState.Present(RecordVersion(record=record, revision=found.revision, value=value)))
 
 
-def decode_row[T with Reconstruct](data: MappedView, key: str) -> Result[T, DbError]:
+def decode_row[T with (Reconstruct, Walk)](data: MappedView, key: str) -> Result[T, DbError]:
     """Reconstruct one complete value using the checked model's Crumb codec."""
     mut budget = operation_budget().map_err((error) => codec_error("get", key, error))?
     return decode_view[T](data, budget).map_err((error) => codec_error("get", key, error))

@@ -1,4 +1,7 @@
 [project]
 name = "fixtures/typed-db-reopen"
 version = "0.1.0"
-registry-id = "loaves.pub"
+registry-id = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+[project.scripts]
+main = "src/main.incn"

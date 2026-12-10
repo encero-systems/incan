@@ -5,4 +5,4 @@ license = "Apache-2.0"
 private = true
 
 [dependencies]
-incan_platform = { loaf = "incan_platform", path = "../../platform" }
+incan_platform = { path = "../../platform" }

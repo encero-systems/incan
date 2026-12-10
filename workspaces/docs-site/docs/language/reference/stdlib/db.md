@@ -23,7 +23,7 @@
 | `Store.format(self) -> str` | Return `"incan.std.db/1"`. |
 | `Store.storage(self) -> Placement` | Return the selected placement. |
 | `Store.close(mut self) -> None` | Release this handle. Existing snapshots retain their selections. |
-| `Store.family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]` | Bind `T` to a nonempty family name in this store. Family publication is explicit. |
+| `Store.family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]` | Bind `T` to a nonempty family name in this store. Family publication is explicit. |
 | `Store.view(self, name: str) -> Result[View, DbError]` | Open a named view, registering an empty view if the name is absent. |
 | `Store.fork(self, source: Snapshot, name: str) -> Result[View, DbError]` | Register a new view with the exact contents selected by `source`. An existing name returns `db.conflict`. |
 | `View.snapshot(self) -> Result[Snapshot, DbError]` | Pin the published selection at acquisition. |
@@ -33,7 +33,7 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 ## Families and point reads
 
-`Family[T]` binds a model and its stored field types to a name within a store. `T` must provide `Reconstruct` and a closed persistent record selector. A compatible description can rename a field using its earliest name, reorder fields, and add an optional field. A missing required field or incompatible written field type returns `db.schema` during family admission. Model and field identities follow the [stored-type selector contract](reflection.md#stored-type-selectors).
+`Family[T]` binds a model and its stored field types to a name within a store. `T` must provide `Reconstruct` and `Walk` and a closed persistent record selector. A compatible description can rename a field using its earliest name, reorder fields, and add an optional field. A missing required field or incompatible written field type returns `db.schema` during family admission. Model and field identities follow the [stored-type selector contract](reflection.md#stored-type-selectors).
 
 `Family[T].name(self) -> str` returns the declared name, `store_identity(self) -> str` the store identity, `namespace(self) -> str` the family scope, and `descriptor(self) -> Description` the checked Crumb model descriptor.
 
@@ -41,9 +41,9 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 | Signature | Contract |
 | --- | --- |
-| `Snapshot.family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]` | Check the named family's committed descriptor. |
+| `Snapshot.family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]` | Check the named family's committed descriptor. |
 | `Snapshot.record_id[T](self, family: Family[T], identity: str) -> Result[RecordId[T], DbError]` | Bind a nonempty identity to a family in this store. |
-| `Snapshot.get[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the scoped identity from the pinned selection. |
+| `Snapshot.get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the scoped identity from the pinned selection. |
 | `Snapshot.close(mut self) -> None` | Release this reader's selection. |
 | `Snapshot.fork_into(self, store_identity: str, name: str) -> Result[None, DbError]` | Register a new view of this selection under its originating store. |
 
@@ -53,7 +53,7 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 A successful modifying operation on `Writer` publishes independently. `Transaction` groups operations against one base selection, including reads of its own staged values and tombstones. A changed base view returns `db.conflict` at commit. A commit attempt ends the transaction. An unfinished transaction releases its unpublished changes on abort or scope exit.
 
-The methods below use `T with Reconstruct`.
+The methods below use `T with (Reconstruct, Walk)`.
 
 | Signature | Writer result | Transaction result |
 | --- | --- | --- |
@@ -65,8 +65,8 @@ The methods below use `T with Reconstruct`.
 | Signature | Contract |
 | --- | --- |
 | `Writer.close(mut self) -> None` | Release the independent writer's view handle. |
-| `Transaction.family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]` | Construct a handle for the named family in the transaction's store. |
-| `Transaction.get[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the latest staged state, then the base selection. |
+| `Transaction.family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]` | Construct a handle for the named family in the transaction's store. |
+| `Transaction.get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the latest staged state, then the base selection. |
 | `Transaction.commit(mut self) -> Result[CommitReceipt, DbError]` | Publish the staged descriptor and record changes together. |
 | `Transaction.abort(mut self) -> None` | Release unpublished changes and the base snapshot. |
 | `CommitReceipt.snapshot(self) -> Snapshot` | Return a handle to the published selection. |
@@ -77,14 +77,14 @@ The methods below use `T with Reconstruct`.
 
 | Signature | Contract |
 | --- | --- |
-| `Snapshot.grant[T with Reconstruct](self, family: Family[T], record: RecordId[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Grant a reference to the exact live revision in the pinned selection. |
+| `Snapshot.grant[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Grant a reference to the exact live revision in the pinned selection. |
 | `RevisionRef[T].read(self, family: Family[T]) -> Result[RecordVersion[T], DbError]` | Read the exact revision under the reference's retained selection. |
 | `RevisionRef[T].claim_bytes(self, mut budget: Budget) -> Result[bytes, CrumbError]` | Encode the typed coordinates as one complete claim frame. |
-| `read_claim[T with Reconstruct](data: bytes, mut budget: Budget) -> Result[ReferenceClaim[T], DbError]` | Parse the claim and check its model selector and canonical framing without following any reference. |
+| `read_claim[T with (Reconstruct, Walk)](data: bytes, mut budget: Budget) -> Result[ReferenceClaim[T], DbError]` | Parse the claim and check its model selector and canonical framing without following any reference. |
 | `ReferenceClaim[T].identity(self) -> str` | Return the claimed record identity. |
 | `ReferenceClaim[T].revision_identity(self) -> str` | Return the claimed revision. |
 | `RevisionRef[T].reconstruct(self, claim: ReferenceClaim[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Verify a claim against this grant and return the grant on a match. |
-| `reconstruct_grant[T with Reconstruct](claim: ReferenceClaim[T], permitted: RevisionRef[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Require the claim's store, family, model, record and revision to match the supplied live grant. A mismatch returns `db.access`. |
+| `reconstruct_grant[T with (Reconstruct, Walk)](claim: ReferenceClaim[T], permitted: RevisionRef[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Require the claim's store, family, model, record and revision to match the supplied live grant. A mismatch returns `db.access`. |
 
 `ReferenceClaim[T]` holds `selector: bytes`, `store: str`, `family: str`, `record: str`, and `revision: str`. Claim reads and grant reconstruction charge the supplied [Crumb budget](crumb.md#request-budget).
 
@@ -112,11 +112,11 @@ The methods below use `T with Reconstruct`.
 With `database: Database` and a scoped `Invoice` model with `customer: str` and `amount: int`, these operations publish one invoice with `amount == 37`.
 
 ```incan
---8<-- "project/storage/typed_db_reopen/src/writer.incn:write"
+--8<-- "project/storage/typed_db_reopen/src/main.incn:write"
 ```
 
 With the same database, its written identity, and a compatible `Invoice` model declaring `buyer [renamed_from="customer"]: str` and `memo: Option[str]`, the read returns `buyer == "Ada"` and `memo is None`.
 
 ```incan
---8<-- "project/storage/typed_db_reopen/src/reader.incn:read"
+--8<-- "project/storage/typed_db_reopen/reader/src/main.incn:read"
 ```
