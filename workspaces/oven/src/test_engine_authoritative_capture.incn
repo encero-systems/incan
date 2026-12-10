@@ -19,6 +19,7 @@ from engine_replies import refusal_code, send
 from engine_wire import RefusalKind, joined, scalar
 from files import make_directory, parse_json, read, write
 from git_fixtures import GitFixture, route
+from lowering_record_fixtures import stop_example_engine
 from project_lock import LockCommand, lock_project
 from request_environment import oven_environment
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
@@ -348,30 +349,37 @@ pub def test_a_git_dependency_runs_and_reruns_through_the_engine(mut env: TestEn
     write(project.joinpath("loaf.toml"), f"{manifest}\n[dependencies]\n{dependency}\n")?
     source = project.joinpath("src/main.incn")
     write(source, "from pub::helper import greeting\n\ndef main() -> None:\n    println(greeting())\n")?
+    # The ordinary caller prepares the pinned tree in the same store before sending a capture request.
+    store = root.joinpath("bakery")
+    env.set("INCAN_BAKERY", store.0)
     _ = lock_project(LockCommand(path=project.0))?
     locked = read(project.joinpath("oven.lock"))?
-    store = root.joinpath("bakery")
-    make_directory(store)?
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    mut child = launch_service(binary, store, identity)?
-    mut channel = await_service(store, identity)?
-    channel.transport.wait_at_most(600)
-    result = git_runs(channel, store, source, repository, root.joinpath("gone"), locked)
-    channel.transport.close()?
-    await_exit(child, true)?
-    return result
+    result = git_runs(binary, store, source, repository, root.joinpath("gone"), locked)
+    stopped = stop_example_engine(binary, store)
+    result?
+    return stopped
 
 
 def git_runs(
-    mut channel: Channel, store: Path, source: Path, repository: GitFixture, gone: Path, locked: str,
+    binary: str, store: Path, source: Path, repository: GitFixture, gone: Path, locked: str,
 ) -> Result[None, str]:
     """Run the program, move the repository away, run it again, and require the same output and the same lock."""
-    _ = completed_request(channel, store, source, 1, b"from git\n")?
+    run_locked_git_program(binary, store, source)?
     _ = io_result(repository.root.rename(gone))?
-    _ = completed_request(channel, store, source, 2, b"from git\n")?
+    run_locked_git_program(binary, store, source)?
     lock = source.parent().parent().joinpath("oven.lock")
     assert read(lock)? == locked, "a run through the engine changed the lock"
+    return Ok(None)
+
+
+def run_locked_git_program(binary: str, store: Path, source: Path) -> Result[None, str]:
+    """Use the CLI's normal project admission before entering the resident engine with the pinned tree."""
+    mut command = Command.new(binary)
+    command.args(["run", source.0, "--locked"]).env("INCAN_BAKERY", store.0)
+    outcome = command.output().map_err((error) => str(error))?
+    assert outcome.status.success(), outcome.stderr.decode("utf-8", "replace").unwrap_or("")
+    assert outcome.stdout == b"from git\n"
+    assert outcome.stderr == b""
     return Ok(None)
 
 
