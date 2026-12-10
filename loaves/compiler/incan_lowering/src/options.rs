@@ -659,6 +659,7 @@ fn retain_carrier_with_inventory(
             declaration.carrier = carrier;
             declaration.semantic_key = Some(semantic_key);
             declaration.source_type = ty.to_string();
+            declaration.closure_items = carrier_closure_items(&declaration);
             declarations.push(declaration);
         }
         IncanType::Function { params, return_type } => {
@@ -673,6 +674,18 @@ fn retain_carrier_with_inventory(
         _ => {}
     }
     Ok(())
+}
+
+/// Name one private callable object alias for each owning callable a carrier's payloads hold, in payload order.
+fn carrier_closure_items(declaration: &EnumDeclaration) -> Vec<String> {
+    declaration
+        .variants
+        .iter()
+        .flat_map(|variant| variant.fields.iter())
+        .enumerate()
+        .filter(|(_, field)| matches!(field, PlanType::Closure(_)))
+        .map(|(index, _)| format!("{}_callable_{index}", declaration.name))
+        .collect()
 }
 
 /// Evaluate an owned replacement before dropping its old field, keeping the enclosing owner initialized.
@@ -725,6 +738,7 @@ pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceS
         | PlanType::EnumRef(..)
         | PlanType::ValidationErrorRef => return Ok(read_place(place, false, span)),
         PlanType::Tuple(_) => return clone_tuple_operand(builder, place, span),
+        PlanType::Closure(signature) => return crate::callable_values::cloned_closure(builder, place, signature, span),
         _ => {}
     }
     let reference_type = match &ty {
