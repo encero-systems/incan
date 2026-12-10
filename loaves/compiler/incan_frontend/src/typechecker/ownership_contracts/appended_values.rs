@@ -3,20 +3,21 @@
 //!
 //! Expression checking moves a new value into the list and retains the append of a local binding whose type is neither
 //! `Copy` nor `Clone`. When the body's statements are all checked, that append moves the binding when the body owns it
-//! and nothing can observe the move: a local that a call result initializes and nothing writes again, or the payload a
-//! match arm binds from a call result, declared on the same pass of every loop around the append and not used after it,
+//! and nothing can observe the move: a local initialized by a newly owned value, or the payload a match arm binds from
+//! one, or a transferred parameter. The binding must be declared on the same pass of every loop around the append,
+//! never reassigned or used again,
 //! captured by no closure, and viewed by nothing the body keeps. Every other append copies its value, which needs
 //! `Clone`, and is refused, naming the later use, the loop that repeats the append, the closure or the view where there
 //! is one (#1821, #3894).
 //!
-//! This walk sees less than the ownership flow that decides an `Owned[T]` input: it does not take a loop item or an
-//! `Owned[T]` parameter, and it refuses a binding a closure names instead of asking when the closure runs. The flow
+//! This walk sees less than the ownership flow that decides an `Owned[T]` input: it does not take a loop item, and
+//! it refuses a binding a closure names instead of asking when the closure runs. The flow
 //! cannot decide the append yet: it stops at a call on `self` of a trait method declared without a body, which every
 //! standard iterator default makes (`self.__next__()`).
 
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
-use super::TypeChecker;
+use super::{TypeChecker, source::CallableSource};
 use crate::ast::{AssignmentStmt, BindingKind, Expr, MatchArm, MatchBody, Span, Spanned, Statement};
 use crate::diagnostics::{CompileError, errors};
 use crate::symbols::ResolvedType;
@@ -45,8 +46,8 @@ enum Site<'a> {
 }
 
 impl TypeChecker {
-    /// Retain the append at `append` of a local binding for the end of its body. Return `false` when the value is not
-    /// a local binding of a callable body, which the caller refuses at once.
+    /// Retain the append at `append` of an ordinary binding or parameter for the end of its body. Other values
+    /// cannot use the binding's last-use transfer proof.
     pub(in crate::typechecker) fn retain_appended_binding(
         &mut self,
         append: Span,
@@ -59,7 +60,12 @@ impl TypeChecker {
         let Some(binding) = self
             .type_info
             .resolved_identity(value.span)
-            .filter(|binding| binding.kind == SemanticSourceTargetKind::Local)
+            .filter(|binding| {
+                matches!(
+                    binding.kind,
+                    SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter
+                )
+            })
             .cloned()
         else {
             return false;
@@ -74,9 +80,13 @@ impl TypeChecker {
     }
 
     /// Move or refuse every append retained while the statements of the callable `body` were checked.
-    pub(in crate::typechecker) fn settle_appended_bindings(&mut self, body: &[Spanned<Statement>]) {
+    pub(in crate::typechecker) fn settle_appended_bindings(
+        &mut self,
+        body: &[Spanned<Statement>],
+        callable: Option<CallableSource<'_>>,
+    ) {
         for (append, appended) in std::mem::take(&mut self.appended_bindings) {
-            if let Some(refusal) = self.appended_binding_refusal(body, append, &appended) {
+            if let Some(refusal) = self.appended_binding_refusal(body, callable, append, &appended) {
                 self.errors.push(refusal);
             }
         }
@@ -86,6 +96,7 @@ impl TypeChecker {
     fn appended_binding_refusal(
         &self,
         body: &[Spanned<Statement>],
+        callable: Option<CallableSource<'_>>,
         append: Span,
         appended: &AppendedBinding,
     ) -> Option<CompileError> {
@@ -93,7 +104,9 @@ impl TypeChecker {
         let name = appended.binding.declaration_name.as_str();
         let declared = appended.binding.declaration_span.start;
         let mut append_loops = None;
-        let mut declaration = None;
+        let mut declaration = self
+            .owns_append_parameter(callable, &appended.binding)
+            .then(|| (true, Vec::new()));
         walk_statements(body, &mut Vec::new(), &mut |site, loops| {
             match site {
                 Site::Expression(expression) if expression.span == append => append_loops = Some(loops.to_vec()),
@@ -135,6 +148,22 @@ impl TypeChecker {
                 view,
                 format!("this keeps a view of '{name}' that may outlive the append"),
             )
+        })
+    }
+
+    /// An ordinary immutable input can infer transfer at its final use. Explicit inputs have their own flow proof;
+    /// the canonical parameter slot identifies them even when the body binding sees a bare `T`.
+    fn owns_append_parameter(&self, callable: Option<CallableSource<'_>>, binding: &CanonicalSymbolId) -> bool {
+        if binding.kind != SemanticSourceTargetKind::Parameter {
+            return false;
+        }
+        let (Some(callable), Some(owner)) = (callable, self.current_body_identity()) else {
+            return false;
+        };
+        callable.params().iter().enumerate().any(|(slot, input)| {
+            !input.node.is_mut
+                && self.type_info.resolved_write_identity(input.span, &input.node.name) == Some(binding)
+                && self.callable_parameter_mode(owner, slot).is_none()
         })
     }
 
@@ -207,10 +236,20 @@ impl TypeChecker {
             .collect()
     }
 
-    /// Whether `value` is a value the body owns outright: a call or constructor result that is not a borrow.
+    /// Whether `value` provides its own storage. A successful `?` transfers the payload out of the checked Result
+    /// before the pattern binds it. A success payload carrying a view still borrows its original storage.
     fn owns_value(&self, value: &Spanned<Expr>) -> bool {
         match &value.node {
             Expr::Paren(inner) => self.owns_value(inner),
+            Expr::Try(inner) => self
+                .type_info
+                .expr_type(inner.span)
+                .and_then(ResolvedType::result_ok_type)
+                .is_some_and(|ty| {
+                    *ty != ResolvedType::Unknown
+                        && !self.type_holds_borrow(ty)
+                        && !self.type_holds_native_signature_loan(ty)
+                }),
             Expr::Call(..) | Expr::MethodCall(..) | Expr::Constructor(..) => {
                 self.type_info.expr_type(value.span).is_some_and(|ty| {
                     !matches!(

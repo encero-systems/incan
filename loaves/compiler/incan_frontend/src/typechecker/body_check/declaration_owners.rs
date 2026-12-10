@@ -168,14 +168,17 @@ impl TypeChecker {
         )
         .entered();
         self.record_check_work("body", "callable", span);
+        let errors_before_statements = self.errors.len();
         #[cfg(test)]
         if self.legacy_body_checking {
             self.retain_callable_input_bindings(ownership_source);
             let previous_native_result = self.enter_native_result_body(ownership_source);
             self.check_callable_body_in_frame(body, is_async, context);
             self.native_result_reach = previous_native_result;
-            self.settle_appended_bindings(body);
-            self.record_explicit_input_flow(ownership_source, span);
+            self.settle_appended_bindings(body, Some(ownership_source));
+            if self.errors.len() == errors_before_statements {
+                self.record_explicit_input_flow(ownership_source, span);
+            }
             self.record_mutation_flow(span);
             return None;
         }
@@ -185,8 +188,11 @@ impl TypeChecker {
         let previous_native_result = self.enter_native_result_body(ownership_source);
         self.check_callable_body_in_frame(body, is_async, context);
         self.native_result_reach = previous_native_result;
-        self.settle_appended_bindings(body);
-        self.record_explicit_input_flow(ownership_source, span);
+        self.settle_appended_bindings(body, Some(ownership_source));
+        // A refused statement has no executable ownership effects to project into the rest of the body.
+        if self.errors.len() == errors_before_statements {
+            self.record_explicit_input_flow(ownership_source, span);
+        }
         self.record_mutation_flow(span);
         if let Some(layout) = records::CallableScopeLayout::capture(&self.symbols, first_child) {
             self.callable_scope_layouts.insert(span, layout);
@@ -222,13 +228,13 @@ impl TypeChecker {
         #[cfg(test)]
         if self.legacy_body_checking {
             self.check_property_body_in_frame(body);
-            self.settle_appended_bindings(body);
+            self.settle_appended_bindings(body, None);
             self.record_property_place_bindings(body, span);
             return;
         }
         let scope = BodyCheckScope::enter(self);
         self.check_property_body_in_frame(body);
-        self.settle_appended_bindings(body);
+        self.settle_appended_bindings(body, None);
         self.record_property_place_bindings(body, span);
         let mut local = scope.finish(self);
         local.owner = span;
