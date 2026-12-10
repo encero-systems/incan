@@ -1,0 +1,17 @@
+# behavior: Generic and qualified calls accept a closed trait impl from an ordinary Rust dependency (#4177).
+# expect-stdout:
+#   true
+#   true
+
+from rust::proof_generic import Select
+
+
+def bound[T with Select[int]](value: T) -> bool:
+    """Require the ordinary dependency's closed trait instance."""
+    return true
+
+
+def main() -> None:
+    """Run both call boundaries against the dependency's implementation."""
+    println(bound(7))
+    println(Select.accepts(7, 7))
