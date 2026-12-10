@@ -23,7 +23,7 @@ use crate::nominal_instances::retain_frame_nominals;
 use crate::nominal_records::{PlanDependencySource, product_nominal_table, sync_product_models, unit_product_nominals};
 use crate::program_context::{retain_nominal_tables, synthetic_program_context};
 use crate::symbols::model_symbol;
-use crate::type_parameters::{Instance, merge_instance_requests};
+use crate::type_parameters::{Instance, instantiate, instantiate_declaration, merge_instance_requests};
 
 fn function_identity(name: &str, start: usize, end: usize) -> CanonicalSymbolId {
     CanonicalSymbolId::module_declaration(
@@ -166,6 +166,16 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
     let mut one = empty_body("pick");
     one.canonical = Some(function_identity("pick", 0, 10));
     one.type_parameters = vec!["T".into()];
+    one.block.stmts.push(Statement {
+        kind: StatementKind::Return { value: None },
+        span: one.span,
+    });
+    let concrete = [IncanType::Primitive(IncanPrimitiveType::Int)];
+    let executable = instantiate(&one, &concrete, &[])?;
+    let declaration = instantiate_declaration(&one, &concrete, &[])?;
+    assert!(!executable.block.stmts.is_empty());
+    assert!(declaration.block.stmts.is_empty());
+    assert_eq!(declaration, executable.declaration_view());
     let mut two = empty_body("pick");
     two.canonical = Some(function_identity("pick", 12, 28));
     two.span = HirSourceSpan::new(12, 28);

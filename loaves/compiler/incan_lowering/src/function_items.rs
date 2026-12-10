@@ -17,7 +17,7 @@ use crate::frame::Builder;
 use crate::generators::{generator_type, is_generator_type};
 use crate::layout_types::native_source_type;
 use crate::slice_inputs::read_only_list_slot;
-use crate::type_parameters::{instantiate, instantiate_parameter, request_instance, substitute};
+use crate::type_parameters::{instantiate_declaration, instantiate_parameter, request_instance, substitute};
 
 /// A function item: its plan symbol, its `FunctionItem` carrier and its checked declaration name.
 pub type FunctionItem = (String, PlanType, String);
@@ -181,15 +181,15 @@ fn instantiated_item_signature(
     span: &SourceSpan,
 ) -> Result<(String, PlanType), String> {
     if target.type_args.is_empty() {
-        return item_signature(module, builder, parameters, body, span, None);
+        return item_signature(module, builder, parameters, body, body, span, None);
     }
     let mut arguments = Vec::with_capacity(target.type_args.len());
     for argument in &target.type_args {
         arguments.push(substitute(argument, &builder.type_parameters, &builder.type_arguments)?);
     }
-    let closed = instantiate(body, &arguments, &[])?;
+    let closed = instantiate_declaration(body, &arguments, &[])?;
     request_instance(&mut builder.instances, body, arguments, Vec::new(), false);
-    item_signature(module, builder, parameters, &closed, span, None)
+    item_signature(module, builder, parameters, &closed, body, span, None)
 }
 
 /// Read a compiled function value's signature from its Loaf declaration, without requiring its implementation.
@@ -305,6 +305,7 @@ fn item_signature(
     builder: &mut Builder,
     parameters: &[CallableParam],
     body: &Body,
+    template: &Body,
     span: &SourceSpan,
     selected_name: Option<String>,
 ) -> Result<(String, PlanType), String> {
@@ -312,7 +313,7 @@ fn item_signature(
         return Err("invalid Body IR function-item parameter count".into());
     }
     let mut signature = Vec::with_capacity(parameters.len() + 1);
-    let generator = builder.program.recorded.is_generator(body)?;
+    let generator = builder.program.recorded.is_generator(template)?;
     for (index, parameter) in parameters.iter().enumerate() {
         let declared = &body.params[index];
         if parameter.input_access != declared.input_access {
@@ -407,7 +408,7 @@ fn original_function_item(
         return Err("unsupported Body IR module decorator with type parameters".into());
     }
     let original_name = format!("{}__incan_original", evaluator_name(module, body));
-    item_signature(module, builder, parameters, body, span, Some(original_name))
+    item_signature(module, builder, parameters, body, body, span, Some(original_name))
 }
 
 /// Select a cached instantiation's original only inside its authenticated closed initializer frame.
@@ -426,7 +427,15 @@ fn initialized_original_function_item(
         return Err("unsupported Body IR original callable outside its closed decorator initializer".into());
     }
     let arguments = builder.type_arguments.clone();
-    let closed = instantiate(original, &arguments, &[])?;
+    let closed = instantiate_declaration(original, &arguments, &[])?;
     let original_name = format!("{}__incan_original", evaluator_name(module, &closed));
-    item_signature(module, builder, parameters, &closed, span, Some(original_name))
+    item_signature(
+        module,
+        builder,
+        parameters,
+        &closed,
+        original,
+        span,
+        Some(original_name),
+    )
 }

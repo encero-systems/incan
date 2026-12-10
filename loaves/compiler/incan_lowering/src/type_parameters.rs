@@ -250,10 +250,30 @@ fn validate_instantiation(body: &Body, arguments: &[IncanType]) -> Result<(), St
 
 /// Close checked types and preserve the value ABI of captured callables passed to original generic parameters.
 pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &[i64]) -> Result<Body, String> {
+    instantiate_frame(body, arguments, owned_callable_slots, Body::clone)
+}
+
+/// Close the same checked type bindings without copying the template's executable block into a signature reader.
+pub fn instantiate_declaration(
+    body: &Body,
+    arguments: &[IncanType],
+    owned_callable_slots: &[i64],
+) -> Result<Body, String> {
+    instantiate_frame(body, arguments, owned_callable_slots, Body::declaration_view)
+}
+
+/// Apply substitutions to the selected declaration or executable, preserving the original type and refusal order.
+fn instantiate_frame(
+    body: &Body,
+    arguments: &[IncanType],
+    owned_callable_slots: &[i64],
+    select: impl FnOnce(&Body) -> Body,
+) -> Result<Body, String> {
     validate_instantiation(body, arguments)?;
     let names = &body.type_parameters;
     let storage = callable_storage_arguments(body, arguments, owned_callable_slots)?;
-    let mut result = retain_owned_callable_storage(body, owned_callable_slots, &storage)?;
+    let mut result = select(body);
+    retain_owned_callable_storage(body, &mut result, owned_callable_slots, &storage)?;
     result.trait_default_instantiation = close_trait_environment(&body.trait_default_instantiation, names, arguments)?;
     for local in &mut result.locals {
         local.ty = instantiated_local_type(body, &local.ty, &storage)?;
@@ -475,10 +495,15 @@ fn owned_callable_argument(argument: &IncanType) -> Result<IncanType, String> {
 }
 
 /// Preserve selected pointer storage and retain environments only for verified generic owners and their aliases.
-fn retain_owned_callable_storage(original: &Body, slots: &[i64], arguments: &[IncanType]) -> Result<Body, String> {
-    let mut result = retain_pointer_callable_storage(original, arguments)?;
+fn retain_owned_callable_storage(
+    original: &Body,
+    result: &mut Body,
+    slots: &[i64],
+    arguments: &[IncanType],
+) -> Result<(), String> {
+    retain_pointer_callable_storage(original, result, arguments)?;
     if slots.is_empty() {
-        return Ok(result);
+        return Ok(());
     }
     let mut names = Vec::new();
     for slot in slots {
@@ -512,12 +537,11 @@ fn retain_owned_callable_storage(original: &Body, slots: &[i64], arguments: &[In
         retained.closure_holding_return = true;
     }
     result.callable_representation = Some(retained);
-    Ok(result)
+    Ok(())
 }
 
 /// Keep a checked pointer instantiation concrete; environment-capable source parameters retain their shared ABI.
-fn retain_pointer_callable_storage(original: &Body, arguments: &[IncanType]) -> Result<Body, String> {
-    let mut result = original.clone();
+fn retain_pointer_callable_storage(original: &Body, result: &mut Body, arguments: &[IncanType]) -> Result<(), String> {
     let pointers: Vec<LocalId> = original
         .locals
         .iter()
@@ -525,7 +549,7 @@ fn retain_pointer_callable_storage(original: &Body, arguments: &[IncanType]) -> 
         .map(|local| local.id)
         .collect();
     if pointers.is_empty() {
-        return Ok(result);
+        return Ok(());
     }
     let Some(representation) = &result.callable_representation else {
         return Err("unsupported Body IR generic callable without representation facts".into());
@@ -537,7 +561,7 @@ fn retain_pointer_callable_storage(original: &Body, arguments: &[IncanType]) -> 
         retained.closure_holding_return = false;
     }
     result.callable_representation = Some(retained);
-    Ok(result)
+    Ok(())
 }
 
 /// Recognize a generic value's checked pointer argument; an authored callable keeps its environment capability.

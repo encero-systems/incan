@@ -121,6 +121,43 @@ pub struct Body {
 }
 
 impl Body {
+    /// Copy the callable declaration and its default-argument inputs without reading its executable frame.
+    ///
+    /// The original still owns the statement block, lexical scope tree, and panic sites. Consumers of the
+    /// declaration take execution-shape facts such as generator ownership from that original or its checked record.
+    pub fn declaration_view(&self) -> Self {
+        Self {
+            nominal_instantiation: self.nominal_instantiation.clone(),
+            trait_default_instantiation: self.trait_default_instantiation.clone(),
+            type_parameters: self.type_parameters.clone(),
+            decl_id: self.decl_id.clone(),
+            direct_call_id: self.direct_call_id.clone(),
+            canonical: self.canonical.clone(),
+            implements: self.implements.clone(),
+            name: self.name.clone(),
+            span: self.span,
+            return_type: self.return_type.clone(),
+            callable_representation: self.callable_representation.clone(),
+            checked_input_profile: self.checked_input_profile.clone(),
+            explicit_input_bindings: self.explicit_input_bindings.clone(),
+            returned_view: self.returned_view.clone(),
+            named_type_identities: std::sync::Arc::clone(&self.named_type_identities),
+            locals: self.locals.clone(),
+            params: self.params.clone(),
+            param_locals: self.param_locals.clone(),
+            scopes: Vec::new(),
+            block: Block {
+                scope: self.block.scope,
+                stmts: Vec::new(),
+            },
+            runtime_requirements: self.runtime_requirements.clone(),
+            panic_facts: Vec::new(),
+            is_async: self.is_async,
+            retired_rust_facade_wire: self.retired_rust_facade_wire.clone(),
+            native_attributes: self.native_attributes.clone(),
+        }
+    }
+
     /// Borrow the declaring nominal receiver that closes an instance signature.
     pub fn declaring_receiver_type(&self) -> Option<&IncanType> {
         declaring_receiver_type(&self.locals)
