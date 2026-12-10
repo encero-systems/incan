@@ -155,6 +155,7 @@ mod unit_key_tests {
 }
 
 /// A checked module enters its own initializer or the one published by its declaring Loaf.
+#[derive(serde::Serialize)]
 pub(crate) enum ModuleInitializationCall {
     Local(String),
     Linked(String),

@@ -29,6 +29,7 @@ use crate::program_context::ProgramContext;
 use crate::program_entries::{
     PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames, ordinary_body,
 };
+use crate::static_link_exports::{ScalarAccessor, declare_static_accessors};
 use crate::static_storage::{LiteralStatic, declare_computed_cell, static_source_position};
 use crate::{LoweringError, SourceInputs};
 
@@ -110,6 +111,7 @@ enum OrdinaryRecipe {
     AsyncRunner(AsyncRunner),
     ModuleInitializer(ModuleInitializer),
     LiteralStatic(LiteralStatic),
+    ScalarAccessor(ScalarAccessor),
     IntegerEntry(IntegerEntry),
     GeneratorConstructor(Result<GeneratorConstructor, String>),
 }
@@ -156,7 +158,8 @@ impl FrameAddress {
 
 impl OrdinaryRecipe {
     /// Identify a generated executable by its complete declaration and profile, independently of its source body.
-    fn generated_input(&self, module: &BodyIrModule, overflow_checks: bool) -> Result<Option<String>, String> {
+    fn generated_input(&self, module: &BodyIrModule, program: &ProgramContext) -> Result<Option<String>, String> {
+        let overflow_checks = program.overflow_checks;
         let digest = match self {
             Self::BoxedFuture(export) => {
                 semantic_digest(&("incan.checked-future-constructor/1", export, overflow_checks))
@@ -166,6 +169,7 @@ impl OrdinaryRecipe {
                 semantic_digest(&("incan.checked-module-initializer/1", entry, overflow_checks))
             }
             Self::LiteralStatic(entry) => return entry.input(module, overflow_checks).map(Some),
+            Self::ScalarAccessor(accessor) => return accessor.input(program).map(Some),
             Self::IntegerEntry(entry) => semantic_digest(&("incan.checked-integer-entry/1", entry, overflow_checks)),
             Self::GeneratorConstructor(constructor) => semantic_digest(&(
                 "incan.checked-generator-constructor/1",
@@ -197,7 +201,7 @@ impl PreparedOrdinaryFrames {
     /// their executable rows. Computed statics, synthesized wrappers and closed instances have their own producers.
     pub fn prepare(
         modules: &[BodyIrModule],
-        inputs: SourceInputs,
+        mut inputs: SourceInputs,
         entry: i64,
         kind: &str,
     ) -> Result<(Self, OrdinaryDeclarationTables), LoweringError> {
@@ -228,19 +232,13 @@ impl PreparedOrdinaryFrames {
             program,
             intrinsics,
             unions,
-            files: inputs.files,
-            checked_witnesses: inputs.scalar_bodies.into_iter().collect(),
+            files: std::mem::take(&mut inputs.files),
+            checked_witnesses: std::mem::take(&mut inputs.scalar_bodies).into_iter().collect(),
             pending: Vec::new(),
         };
-        let (statics, selected_bodies) = prepared.declare(
-            (&owners, &inputs.sources),
-            entry,
-            kind,
-            &inputs.tests,
-            &mut inventories.externals,
-            roots,
-        )?;
-        let library = if kind == "library" {
+        let (statics, selected_bodies, static_exports) =
+            prepared.declare(&owners, entry, kind, &inputs, &mut inventories.externals, roots)?;
+        let mut library = if kind == "library" {
             publish_local_layouts(&mut inventories.models, &mut inventories.enums);
             LibraryDeclarationInputs {
                 constructors: &template_constructors,
@@ -256,6 +254,7 @@ impl PreparedOrdinaryFrames {
         } else {
             LibraryDeclarations::default()
         };
+        library.exports.extend(static_exports);
         inventories.enums.extend(prepared.intrinsics.iter().cloned());
         if kind == "library" {
             publish_local_layouts(&mut [], &mut inventories.enums[source_enum_count..]);
@@ -316,13 +315,15 @@ impl PreparedOrdinaryFrames {
     /// Bind an ordinary owner once using its canonical module order and checked native frame name.
     fn declare(
         &mut self,
-        (owners, sources): (&[String], &[String]),
+        owners: &[String],
         entry_source: usize,
         kind: &str,
-        tests: &[String],
+        inputs: &SourceInputs,
         externals: &mut Vec<ExternalFunction>,
         roots: Vec<GeneratedRoot>,
-    ) -> Result<(Vec<StaticCell>, Vec<usize>), String> {
+    ) -> Result<(Vec<StaticCell>, Vec<usize>, Vec<PlanExport>), String> {
+        let sources = &inputs.sources;
+        let tests = &inputs.tests;
         let emitted = no_emitted_frames();
         let mut pending = Vec::new();
         let mut selected_bodies = Vec::new();
@@ -444,8 +445,26 @@ impl PreparedOrdinaryFrames {
             }
         }
         let statics = self.declare_statics(owners, sources, externals, &mut names, &mut pending)?;
+        let mut exports = Vec::new();
+        if kind == "library" {
+            declare_static_accessors(
+                &self.program,
+                &inputs.linked_static_exports,
+                &self.files[entry_source],
+                &mut exports,
+                |accessor| {
+                    merge_externals(externals, accessor.externals(&self.program)?)?;
+                    PendingFrame {
+                        name: Arc::from(accessor.signature().name),
+                        source: entry_source,
+                        declaration: Some(OrdinaryRecipe::ScalarAccessor(accessor)),
+                    }
+                    .admit(&mut names, &mut pending)
+                },
+            )?;
+        }
         self.pending = pending;
-        Ok((statics, selected_bodies))
+        Ok((statics, selected_bodies, exports))
     }
 
     /// Declare cells and their initializer recipes without materializing either literal or computed storage.
@@ -622,6 +641,7 @@ impl PreparedOrdinaryFrames {
             OrdinaryRecipe::IntegerEntry(entry) => Ok(entry.signature()),
             OrdinaryRecipe::ModuleInitializer(entry) => Ok(entry.signature()),
             OrdinaryRecipe::LiteralStatic(entry) => Ok(entry.signature()),
+            OrdinaryRecipe::ScalarAccessor(entry) => Ok(entry.signature()),
         }
     }
 
@@ -649,7 +669,7 @@ impl PreparedOrdinaryFrames {
             .declaration
             .as_ref()
             .ok_or("ordinary frame was already claimed")?;
-        if let Some(digest) = recipe.generated_input(&self.context, self.program.overflow_checks)? {
+        if let Some(digest) = recipe.generated_input(&self.context, &self.program)? {
             return Ok(Some(digest));
         }
         let OrdinaryRecipe::Checked(address, _) = recipe else {
@@ -714,6 +734,10 @@ impl PreparedOrdinaryFrames {
             }
             OrdinaryRecipe::IntegerEntry(entry) => {
                 return Ok((entry.lower(), Vec::new(), Vec::new(), Vec::new()));
+            }
+            OrdinaryRecipe::ScalarAccessor(entry) => {
+                let (accessor, runtime) = entry.lower(&self.program)?;
+                return Ok((accessor, runtime, Vec::new(), Vec::new()));
             }
         };
         let name = Arc::clone(name);

@@ -214,6 +214,28 @@ fn issue_fixture_module(
     Ok(())
 }
 
+/// Choose producer bindings from the checked storage declarations without opening the checked rows.
+fn fixture_static_exports(
+    kind: &str,
+    module: &BodyIrModule,
+) -> Arc<BTreeMap<incan_semantics_core::CanonicalSymbolId, incan_semantics_core::body_ir::LinkedStaticAccessors>> {
+    use incan_semantics_core::body_ir::LinkedStaticAccessors;
+
+    if kind != "library" {
+        return Arc::default();
+    }
+    Arc::new(
+        module
+            .static_declarations
+            .iter()
+            .filter_map(|declaration| {
+                LinkedStaticAccessors::for_declaration(declaration)
+                    .map(|accessors| (declaration.canonical.clone(), accessors))
+            })
+            .collect(),
+    )
+}
+
 /// Reopen the same checked owners and layouts without running the checker or decoding an executable frame.
 fn prepare_frames(
     directory: &Path,
@@ -249,6 +271,7 @@ fn prepare_frames(
         sources: vec![source],
         files: vec![file.to_owned()],
         recorded_layouts: Arc::new(layouts),
+        linked_static_exports: fixture_static_exports(kind, &module),
         tests: tests.iter().map(|name| (*name).to_owned()).collect(),
         ..Default::default()
     };
@@ -672,6 +695,7 @@ fn eager_fixture_plan_for(
         sources: vec![source.to_owned()],
         files: vec![source_file.to_str().ok_or("invalid checked fixture path")?.to_owned()],
         tests: tests.iter().map(|name| (*name).to_owned()).collect(),
+        linked_static_exports: fixture_static_exports(kind, &module),
         ..Default::default()
     };
     let UnitPlanning::Complete(Some(plan)) = unit_plan(
@@ -716,6 +740,49 @@ fn checked_library_declares_exact_native_templates_and_exports() -> Result<(), B
         postcard::to_allocvec(&**function)?,
         postcard::to_allocvec(&*eager.functions[0])?
     );
+    Ok(())
+}
+
+/// Describe producer storage aliases and wrappers before any native Loaf body opens.
+#[test]
+fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "pub static COUNT: int = 17\n",
+        "pub static NAME: str = \"incan\"\n",
+        "pub static MEMBERS: set[int] = {1, 2}\n",
+        "pub static ITEMS: list[int] = [3]\n",
+        "pub def answer(value: int) -> int:\n    return value\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    let check = || check_fixture_for(source, Some("probe"));
+    issue_fixture_module(directory, source, check()?)?;
+    let (plan, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan_for(directory, source, "library", &[], check()?)?;
+    assert_eq!(plan.exports.len(), 11);
+    assert_eq!(plan.exports, eager.exports);
+    assert_eq!(plan.statics, eager.statics);
+    assert_eq!(plan.externals, eager.externals);
+    let accessors: Vec<_> = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, header)| {
+            header.name.starts_with("__incan_static_load_") || header.name.starts_with("__incan_static_store_")
+        })
+        .collect();
+    assert_eq!(accessors.len(), 6);
+    for (position, header) in accessors.into_iter().rev() {
+        assert!(checked.checked_input(position)?.is_some());
+        let product = checked.claim(position)?;
+        assert!(header.matches(&product));
+        let expected = eager
+            .functions
+            .iter()
+            .find(|frame| frame.name == header.name)
+            .ok_or("missing eager static accessor")?;
+        assert_eq!(postcard::to_allocvec(&**product)?, postcard::to_allocvec(&**expected)?);
+    }
+    assert!(checked.spool.scopes.lock().map_err(|why| why.to_string())?.is_empty());
     Ok(())
 }
 
