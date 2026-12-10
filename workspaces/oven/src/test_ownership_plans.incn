@@ -843,6 +843,7 @@ def scale(value: int, factor: int = 2) -> int:
 def main() -> None:
     holder = Holder(callback=scale)
     println(holder.callback(factor=4, value=2))
+    println(holder.callback(value=2))
 """
 
 
@@ -850,7 +851,7 @@ pub def test_stateless_stored_callables_need_no_environment_allocation() -> Resu
     """Named functions and noncapturing closures enter the same view through a zero-capture constructor."""
     shared = plan_report("stateless_stored_callables", STATELESS_STORED_CALLABLES, "10")?
     mutable_view = plan_report("stateless_mutable_callables", STATELESS_MUTABLE_CALLABLES, "10")?
-    omittable = plan_report("stateless_omittable_callable", STATELESS_OMITTABLE_CALLABLE, "8")?
+    omittable = plan_report("stateless_omittable_callable", STATELESS_OMITTABLE_CALLABLE, "8\n4")?
     assert_stateless_callable_constructors(shared, 2)?
     assert_stateless_callable_constructors(mutable_view, 2)?
     assert_stateless_callable_constructors(omittable, 1)?

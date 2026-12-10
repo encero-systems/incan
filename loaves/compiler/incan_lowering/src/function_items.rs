@@ -1,7 +1,9 @@
 //! Function items: a named read of a checked function, authenticated against its declaration and closed signature.
 //! These are the function-item steps of the Incan `closures` module.
 
-use incan_mir_plan_native::{Callee, CalleeKind, ExternalFunction, PlanType, SourceSpan};
+use std::borrow::Cow;
+
+use incan_mir_plan_native::{Callee, CalleeKind, ExternalFunction, Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParam, CallableParamDefault, CallableTarget,
     Callee as SourceCallee, DecoratedBinding, DecoratedInitialization, LoafCallable, NamedCallableTarget, Rvalue,
@@ -14,7 +16,7 @@ use crate::body_index::BodyIndex;
 use crate::call_arguments::{call_parameter_type, lends_list_slice};
 use crate::classes::{parameter_local_index, receiver_mode};
 use crate::closures::{packed_input, return_representation};
-use crate::defaults::{DefaultCall, default_arguments, library_default_arguments};
+use crate::defaults::{DefaultCall, default_arguments, evaluate_default, library_default, library_default_arguments};
 use crate::frame::Builder;
 use crate::generators::{generator_type, is_generator_type};
 use crate::layout_types::native_source_type;
@@ -29,11 +31,77 @@ pub type FunctionItem = (String, PlanType, String);
 pub(crate) struct ItemDefaultSource {
     declaration: CanonicalSymbolId,
     arguments: Vec<IncanType>,
-    provider: bool,
+    provider_item: Option<String>,
+}
+
+/// One verified declaration supplies every omitted slot of a named item.
+pub(crate) enum ItemDefaults<'a> {
+    Body(Cow<'a, Body>),
+    Provider(&'a LoafCallable),
+}
+
+impl<'a> ItemDefaults<'a> {
+    /// Fetch the exact source template selected when the item was created, closing its binders once.
+    pub(crate) fn resolve(
+        module: &'a BodyIrModule,
+        builder: &Builder,
+        source: &ItemDefaultSource,
+    ) -> Result<Self, String> {
+        if let Some(item) = &source.provider_item {
+            let declaration = module
+                .loaf_callables
+                .iter()
+                .find(|declaration| declaration.canonical == source.declaration && &declaration.item == item)
+                .ok_or("missing provider function item default source")?;
+            return Ok(Self::Provider(declaration));
+        }
+        let position = builder
+            .program
+            .body_indices
+            .unique(&source.declaration)
+            .ok_or("missing checked function item default frame")?;
+        let body = &module.bodies[position];
+        let body = if source.arguments.is_empty() {
+            Cow::Borrowed(body)
+        } else {
+            Cow::Owned(instantiate(body, &source.arguments, &[])?)
+        };
+        Ok(Self::Body(body))
+    }
+
+    /// Evaluate this declaration's default when the caller's slot has no supplied value.
+    pub(crate) fn evaluate(
+        &self,
+        module: &BodyIrModule,
+        builder: &mut Builder,
+        slot: usize,
+        ty: &PlanType,
+        span: &SourceSpan,
+    ) -> Result<Operand, String> {
+        let declaration = match self {
+            Self::Body(body) => body.as_ref(),
+            Self::Provider(provider) => match provider.declaration_frame() {
+                Some(frame) if frame.canonical.as_ref() == Some(&provider.canonical) => frame,
+                Some(_) => return Err("invalid Body IR Loaf default frame identity".into()),
+                None => {
+                    let default = provider
+                        .parameter_defaults
+                        .get(slot)
+                        .ok_or("missing provider default slot")?;
+                    return library_default(builder, default, ty, span);
+                }
+            },
+        };
+        if declaration.params.get(slot).is_none() {
+            return Err("invalid Body IR named item default slot".into());
+        }
+        let owned = crate::explicit_arguments::reference_contract(ty).is_err();
+        evaluate_default(module, builder, declaration, slot, ty, span, owned)
+    }
 }
 
 /// Add default authority only for the item whose checked declaration the current reference selected.
-fn save_item_defaults(builder: &mut Builder, item: &str, source: ItemDefaultSource) -> Result<(), String> {
+pub(crate) fn save_item_defaults(builder: &mut Builder, item: &str, source: ItemDefaultSource) -> Result<(), String> {
     use std::collections::btree_map::Entry;
     match builder.item_defaults.entry(item.to_owned()) {
         Entry::Vacant(slot) => {
@@ -54,39 +122,25 @@ pub(crate) fn item_default_arguments(
     arguments: &[ArgumentElement],
     types: &[PlanType],
     span: &SourceSpan,
-) -> Result<Vec<incan_mir_plan_native::Operand>, String> {
-    use std::borrow::Cow;
-
+) -> Result<Vec<Operand>, String> {
     let source = builder
         .item_defaults
         .get(item)
         .cloned()
         .ok_or("missing checked function item default source")?;
-    if source.provider {
-        let declaration = module
-            .loaf_callables
-            .iter()
-            .find(|declaration| declaration.canonical == source.declaration && declaration.item == item)
-            .ok_or("missing provider function item default source")?;
-        return library_default_arguments(module, builder, declaration, binding, arguments, types, span, 0);
+    match ItemDefaults::resolve(module, builder, &source)? {
+        ItemDefaults::Body(body) => {
+            let default = DefaultCall {
+                body: &body,
+                parameter_offset: 0,
+                owned: false,
+            };
+            default_arguments(module, builder, binding, arguments, types, &default, span)
+        }
+        ItemDefaults::Provider(declaration) => {
+            library_default_arguments(module, builder, declaration, binding, arguments, types, span, 0)
+        }
     }
-    let position = builder
-        .program
-        .body_indices
-        .unique(&source.declaration)
-        .ok_or("missing checked function item default frame")?;
-    let body = &module.bodies[position];
-    let body = if source.arguments.is_empty() {
-        Cow::Borrowed(body)
-    } else {
-        Cow::Owned(instantiate(body, &source.arguments, &[])?)
-    };
-    let default = DefaultCall {
-        body: &body,
-        parameter_offset: 0,
-        owned: false,
-    };
-    default_arguments(module, builder, binding, arguments, types, &default, span)
 }
 
 /// Retain a function item's exact signature and declaration name from its checked named-read or original identity.
@@ -244,7 +298,7 @@ fn function_item_identity(
                 ItemDefaultSource {
                     declaration: identity.clone(),
                     arguments: Vec::new(),
-                    provider: true,
+                    provider_item: Some(declaration.item.clone()),
                 },
             )?;
         }
@@ -290,7 +344,7 @@ fn instantiated_item_signature(
             ItemDefaultSource {
                 declaration,
                 arguments,
-                provider: false,
+                provider_item: None,
             },
         )?;
     }

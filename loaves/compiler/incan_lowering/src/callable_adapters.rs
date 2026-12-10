@@ -27,7 +27,7 @@ enum ForwardedCallable {
     Held(PlanType),
 }
 
-/// Forward a checked named item only when its native input frame differs from the explicit destination.
+/// Forward a checked named item only when its native input frame differs from the destination.
 /// A matching frame keeps the original function item, including its identity and every invocation.
 pub(crate) fn adapt_item(
     builder: &mut Builder,
@@ -43,12 +43,15 @@ pub(crate) fn adapt_item(
     else {
         return Ok(item);
     };
-    if !params.iter().any(|parameter| {
-        matches!(
-            parameter.input_access,
-            IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
-        )
-    }) {
+    let defaults = builder.item_defaults.get(&item.0);
+    if defaults.is_none()
+        && !params.iter().any(|parameter| {
+            matches!(
+                parameter.input_access,
+                IncanInputAccess::Owned | IncanInputAccess::Shared | IncanInputAccess::InferredShared
+            )
+        })
+    {
         return Ok(item);
     }
     let wanted = callable_signature(&place_type(&builder.locals, destination))?;
@@ -56,6 +59,7 @@ pub(crate) fn adapt_item(
     if wanted == actual {
         return Ok(item);
     }
+    let defaults = defaults.cloned();
     let accesses = params
         .iter()
         .map(|parameter| parameter.input_access)
@@ -74,6 +78,9 @@ pub(crate) fn adapt_item(
         span,
     )?;
     builder.synthesized.push(forwarded);
+    if let Some(defaults) = defaults {
+        crate::function_items::save_item_defaults(builder, &name, defaults)?;
+    }
     Ok((name.clone(), PlanType::FunctionItem(name, wanted), item.2))
 }
 

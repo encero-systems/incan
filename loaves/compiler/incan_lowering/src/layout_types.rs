@@ -9,10 +9,11 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{EnumDeclaration as SourceEnumDeclaration, NominalDeclaration};
 use incan_semantics_core::{
-    IncanCallableParam, IncanCallableParamKind, IncanType, MUTABLE_CALLABLE_STORAGE, RuntimeBuiltinType,
-    SemanticSourceTargetKind,
+    IncanCallableParam, IncanCallableParamKind, IncanType, MUTABLE_CALLABLE_STORAGE, OPTIONAL_CALLABLE_INPUT,
+    RuntimeBuiltinType, SemanticSourceTargetKind,
 };
 
+use crate::callable_optionals::optional_input;
 use crate::closures::semantic_input;
 use crate::compiler_record_adapters::{authored_plan_symbol_id, semantic_key_matches_native};
 use crate::decls::{has_derive, library_enum_item, library_item};
@@ -164,7 +165,8 @@ pub fn native_source_type(
     model_type(constructors, nominals, ty, "")
 }
 
-/// The generic constructors with a native layout of their own; anything else is a nominal or a refusal.
+/// The generic constructors with a native layout of their own. An erased callable packs each omittable input with
+/// its own presence bit, while the implementation's direct function signature uses its ordinary parameter types.
 fn generic_source_type(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
@@ -181,13 +183,23 @@ fn generic_source_type(
     if matches!(base, OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE)
         && let [contract] = arguments
     {
-        return match resolve(contract)? {
-            PlanType::FunctionPointer(signature) if base == MUTABLE_CALLABLE_STORAGE => {
-                Ok(Some(PlanType::ExclusiveClosure(signature)))
-            }
-            PlanType::FunctionPointer(signature) => Ok(Some(PlanType::Closure(signature))),
-            _ => Err("invalid owned callable storage signature".into()),
+        let IncanType::Function { params, .. } = contract else {
+            return Err("invalid owned callable storage signature".into());
         };
+        let PlanType::FunctionPointer(mut signature) = resolve(contract)? else {
+            return Err("invalid native owned callable storage signature".into());
+        };
+        for (physical, parameter) in signature.iter_mut().zip(params) {
+            if parameter.has_default {
+                *physical = resolve(&optional_input(parameter.ty.clone()))?;
+            }
+        }
+        let callable = if base == MUTABLE_CALLABLE_STORAGE {
+            PlanType::ExclusiveClosure(signature)
+        } else {
+            PlanType::Closure(signature)
+        };
+        return Ok(Some(callable));
     }
     if base == callables::RESULT_PROJECTION
         && let [receiver] = arguments
@@ -650,10 +662,10 @@ fn hashed_leaf(
     hashed_element(nominals, ty)
 }
 
-/// Only Option, Result and Union can name a retained intrinsic carrier.
+/// Only Option, Result, Union and callable input presence can name a retained intrinsic carrier.
 fn intrinsic_carrier(ty: &IncanType) -> bool {
     match ty {
-        IncanType::Generic { base, .. } => standard_carrier(base) || ty.is_union(),
+        IncanType::Generic { base, .. } => standard_carrier(base) || ty.is_union() || base == OPTIONAL_CALLABLE_INPUT,
         _ => false,
     }
 }

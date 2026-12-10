@@ -19,9 +19,10 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, LoafCallable, Operand, OwnershipFact, Place as SourcePlace, StaticInitializer,
 };
 use incan_semantics_core::body_ir::{Constant as SourceConstant, Pattern, ResultVariantKind};
-use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin, generic};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, OPTIONAL_CALLABLE_INPUT, SymbolOrigin, generic};
 
 use crate::body_index::BodyIndex;
+use crate::callable_optionals::optional_input;
 use crate::carrier_operands::boundary_plan_operand;
 use crate::carrier_reads::{CarrierRead, visit_carrier_reads};
 use crate::checked_values::scalar_place;
@@ -578,8 +579,16 @@ fn retain_carrier_with_inventory(
             for argument in args {
                 retain_carrier_with_inventory(constructors, module, declarations, argument, file, inventory)?;
             }
+            if let IncanType::Function { params, .. } = ty.callable_view_signature()
+                && !matches!(ty, IncanType::Function { .. })
+            {
+                for parameter in params.iter().filter(|parameter| parameter.has_default) {
+                    let optional = optional_input(parameter.ty.clone());
+                    retain_carrier_with_inventory(constructors, module, declarations, &optional, file, inventory)?;
+                }
+            }
             let kind = collection_type(base);
-            let is_option = kind == Some(CollectionTypeId::Option);
+            let is_option = kind == Some(CollectionTypeId::Option) || base == OPTIONAL_CALLABLE_INPUT;
             let is_result = kind == Some(CollectionTypeId::Result);
             if !is_option && !is_result && !ty.is_union() {
                 return Ok(());

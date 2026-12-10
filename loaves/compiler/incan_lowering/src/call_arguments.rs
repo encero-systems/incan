@@ -217,7 +217,7 @@ pub fn ordered_slot_operands(
         ArgumentBinding::Resolved {
             arguments,
             defaulted_slots,
-        } => resolved_slot_operands(builder, arguments, defaulted_slots.len(), elements, types, span, policy),
+        } => resolved_slot_operands(builder, arguments, defaulted_slots, elements, types, span, policy),
         ArgumentBinding::ResolvedDeclarationOrder {
             arguments,
             defaulted_slots,
@@ -227,7 +227,7 @@ pub fn ordered_slot_operands(
                     return Err("unsupported Body IR binding outside declaration order".into());
                 }
             }
-            resolved_slot_operands(builder, arguments, defaulted_slots.len(), elements, types, span, policy)
+            resolved_slot_operands(builder, arguments, defaulted_slots, elements, types, span, policy)
         }
         ArgumentBinding::UnresolvedPositional => {
             if !policy.positional || elements.len() - policy.offset != count {
@@ -255,18 +255,18 @@ pub fn ordered_slot_operands(
     }
 }
 
-/// Pass already evaluated resolved values by slot, preserving the ownership order their binding variant records.
+/// Pass evaluated values by slot and pack omission only where an erased callable accepts an absent argument.
 fn resolved_slot_operands(
     builder: &mut Builder,
     bindings: &[BoundArgument],
-    default_count: usize,
+    defaulted_slots: &[usize],
     elements: &[ArgumentElement],
     types: &[PlanType],
     span: &SourceSpan,
     policy: &SlotPolicy,
 ) -> Result<Vec<Operand>, String> {
     let count = types.len();
-    if default_count != 0 || bindings.len() != elements.len() - policy.offset || bindings.len() != count {
+    if bindings.len() != elements.len() - policy.offset || bindings.len() + defaulted_slots.len() != count {
         return Err("unsupported Body IR defaulted or incomplete ArgumentBinding".into());
     }
     let mut operands: Vec<Operand> = (0..count).map(|_| literal(Constant::Unit, span)).collect();
@@ -285,10 +285,20 @@ fn resolved_slot_operands(
             None => return Err("unsupported Body IR named or spread ArgumentElement".into()),
         }
     }
+    for &slot in defaulted_slots {
+        if slot >= count || occupied.contains(&slot) {
+            return Err("invalid Body IR default argument slot map".into());
+        }
+        let Some((owner, _)) = crate::callable_optionals::optional_slot(builder, &types[slot]) else {
+            return Err("unsupported Body IR defaulted or incomplete ArgumentBinding".into());
+        };
+        occupied.push(slot);
+        operands[slot] = crate::callable_optionals::pack_optional_slot(builder, &types[slot], owner, None, span);
+    }
     Ok(operands)
 }
 
-/// Honor explicit input authority before ordinary collection borrowing, callable adaptation, or boundary coercion.
+/// Preserve checked input access and pack present inputs at an erased callable's omittable slots.
 pub fn call_argument_operand(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -297,6 +307,16 @@ pub fn call_argument_operand(
     owned: bool,
     input_access: IncanInputAccess,
 ) -> Result<Operand, String> {
+    if let Some((owner, payload)) = crate::callable_optionals::optional_slot(builder, ty) {
+        let value = call_argument_operand(builder, value, &payload, span, owned, input_access)?;
+        return Ok(crate::callable_optionals::pack_optional_slot(
+            builder,
+            ty,
+            owner,
+            Some(value),
+            span,
+        ));
+    }
     let _ = owned;
     if input_access != IncanInputAccess::Inferred {
         return explicit_argument_operand(builder, value, ty, span, input_access);

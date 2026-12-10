@@ -1,0 +1,37 @@
+# behavior: a consumer refuses incompatible callable names, required slots, and argument modes from a checked Loaf
+# expect-diagnostic: INCAN-T0001
+
+from pub::formatters import Counter, Holder, accept, accept_rest
+
+
+def different_keyword(value: str, limit: int = 4) -> str:
+    return value
+
+
+def required_limit(text: str, limit: int) -> str:
+    return text
+
+
+def required_extra(text: str, limit: int = 4, *, suffix: str) -> str:
+    return text + suffix
+
+
+def positional_text(text: str, /, limit: int = 4) -> str:
+    return text[:limit]
+
+
+def no_keyword_rest(*values: int) -> int:
+    return len(values)
+
+
+def main() -> None:
+    accept(different_keyword)
+    accept(required_limit)
+    accept(required_extra)
+    accept(positional_text)
+    accept_rest(no_keyword_rest)
+    Holder(render=different_keyword)
+    Holder(render=required_limit)
+    Holder(render=required_extra)
+    Holder(render=positional_text)
+    Counter(count=no_keyword_rest)

@@ -567,7 +567,7 @@ fn bind_closure_parameters(
 }
 
 /// Name a lifted function's arguments in order.
-fn argument_parameters(arguments: &[PlanType], span: &SourceSpan) -> Vec<Parameter> {
+pub(crate) fn argument_parameters(arguments: &[PlanType], span: &SourceSpan) -> Vec<Parameter> {
     arguments
         .iter()
         .enumerate()
@@ -643,6 +643,7 @@ pub fn lifted_frame(
         in_place_items: Vec::new(),
         partial_callables: Vec::new(),
         item_defaults: std::collections::BTreeMap::new(),
+        optional_adapters: Vec::new(),
         scalar_closures: Vec::new(),
         unproven_closures: Vec::new(),
         closure_drop: Vec::new(),
@@ -692,6 +693,9 @@ pub fn lifted_frame(
 pub fn adopt_lifted(builder: &mut Builder, lifted: &Builder) {
     builder.externals.extend(lifted.externals.iter().cloned());
     merge_instance_requests(&mut builder.instances, &lifted.instances);
+    builder
+        .optional_adapters
+        .extend(lifted.optional_adapters.iter().cloned());
 }
 
 /// Build a generator expression as legacy's lazy adapter chain over its eagerly evaluated first source.

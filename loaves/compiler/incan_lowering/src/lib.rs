@@ -32,6 +32,7 @@ mod call_arguments;
 mod callable_adapters;
 mod callable_calls;
 mod callable_methods;
+mod callable_optionals;
 mod callable_values;
 mod calls;
 mod carrier_operands;

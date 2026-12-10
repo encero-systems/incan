@@ -1,0 +1,17 @@
+pub type Renderer = Callable[(text: str, limit: int = ...) -> str]
+
+
+pub model Holder:
+    pub render: Renderer
+
+
+pub model Counter:
+    pub count: Callable[(*values: int, **options: str) -> int]
+
+
+pub def accept[F with Callable[(text: str, limit: int = ...) -> str]](callback: F) -> None:
+    pass
+
+
+pub def accept_rest[F with Callable[(*values: int, **options: str) -> int]](callback: F) -> None:
+    pass

@@ -148,6 +148,7 @@ pub fn lower_function(
     lower_frame_block(module, &mut builder, body)?;
     finish_body_frame(&mut builder, &return_type, &span)?;
     // 3. Retain the completed frame and any producer or program entry wrappers.
+    crate::callable_optionals::retain_optional_adapters(module, &mut builder)?;
     let mut function = Function::new(
         builder.name.clone(),
         parameters,
@@ -378,6 +379,7 @@ fn body_builder(
         in_place_items: Vec::new(),
         partial_callables: Vec::new(),
         item_defaults: std::collections::BTreeMap::new(),
+        optional_adapters: Vec::new(),
         scalar_closures: Vec::new(),
         unproven_closures: Vec::new(),
         closure_drop: Vec::new(),

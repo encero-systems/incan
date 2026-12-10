@@ -231,7 +231,7 @@ fn omitted_slots(binding: &ArgumentBinding, count: usize) -> Result<Vec<usize>, 
 }
 
 /// Pass a stdlib default, which a crate-call record holds only as a closed constant with no statements to run.
-fn library_default(
+pub(crate) fn library_default(
     builder: &mut Builder,
     default: &CallableParamDefault,
     ty: &PlanType,
@@ -264,8 +264,8 @@ fn unreachable_slot(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> 
 
 /// Isolate default-local identities from caller locals and drop temporary owners after extracting the result.
 ///
-/// With `owned`, the result moves into the slot that stores it. A reference parameter lends fresh default storage
-/// through the invocation that receives it.
+/// With `owned`, the result moves into the slot that stores it. A callable adapter may own the value an inferred
+/// shared parameter will borrow. A reference parameter lends fresh default storage through its invocation.
 pub fn evaluate_default(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -275,7 +275,10 @@ pub fn evaluate_default(
     span: &SourceSpan,
     owned: bool,
 ) -> Result<Operand, String> {
-    let access = body.params[index].input_access;
+    let access = match body.params[index].input_access {
+        IncanInputAccess::InferredShared if owned && reference_contract(ty).is_err() => IncanInputAccess::Inferred,
+        access => access,
+    };
     if matches!(access, IncanInputAccess::Shared | IncanInputAccess::Exclusive) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }

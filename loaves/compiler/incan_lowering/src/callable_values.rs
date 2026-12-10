@@ -520,15 +520,26 @@ pub(crate) fn callable_argument(
             callable_object(builder, owner, signature, span)
         };
     }
-    if callable_signature(&source)? != signature {
+    let adapter = if let PlanType::FunctionItem(name, inputs_and_result) = &source {
+        crate::callable_optionals::adapt_named_item(builder, name, inputs_and_result, signature, false, span)?
+    } else {
+        None
+    };
+    if adapter.is_none() && callable_signature(&source)? != signature {
         return Err("invalid Body IR callable argument signature".into());
     }
     let drop_after_call = read.last_use
         && read.place.projection.is_empty()
         && place.local > builder.parameter_count
         && builder.closure_releases_only_storage(place.local);
-    let owner = match source {
-        PlanType::FunctionItem(..) => {
+    let owner = match (adapter, source) {
+        (Some(adapted), _) => {
+            let incan_mir_plan_native::OperandKind::Move(owner) = adapted.kind else {
+                return Err("invalid Body IR callable adapter without an owned environment".into());
+            };
+            owner
+        }
+        (None, PlanType::FunctionItem(..)) => {
             let pointer = temporary(builder, PlanType::FunctionPointer(signature.to_vec()), span);
             builder.emit(plan_assign(
                 pointer.clone(),
@@ -537,7 +548,7 @@ pub(crate) fn callable_argument(
             ));
             pointer_callable_owner(builder, pointer, signature, false, span)?
         }
-        PlanType::FunctionPointer(_) => pointer_callable_owner(builder, place, signature, false, span)?,
+        (None, PlanType::FunctionPointer(_)) => pointer_callable_owner(builder, place, signature, false, span)?,
         _ => place,
     };
     if mode != CallableArgumentMode::Shared {
@@ -674,6 +685,12 @@ pub fn callable_view_value(
         return unsize_callable(builder, value, source, target, span);
     }
     if let PlanType::FunctionItem(name, inputs_and_result) = &source
+        && let Some(adapted) =
+            crate::callable_optionals::adapt_named_item(builder, name, inputs_and_result, signature, exclusive, span)?
+    {
+        return Ok(adapted);
+    }
+    if let PlanType::FunctionItem(name, inputs_and_result) = &source
         && inputs_and_result == signature
         && !builder.externals.iter().any(|declaration| declaration.path == *name)
     {
@@ -709,7 +726,7 @@ pub fn callable_view_value(
 }
 
 /// Keep the same environment layout family when the checked destination changes its invocation access.
-fn callable_storage(signature: &[PlanType], exclusive: bool) -> PlanType {
+pub(crate) fn callable_storage(signature: &[PlanType], exclusive: bool) -> PlanType {
     if exclusive {
         PlanType::ExclusiveClosure(signature.to_vec())
     } else {

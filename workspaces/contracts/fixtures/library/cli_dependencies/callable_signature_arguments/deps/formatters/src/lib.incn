@@ -7,3 +7,11 @@ pub model Holder:
 
 pub def render_through[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:
     return renderer("hello", limit=3)
+
+
+pub model Counter:
+    pub count: Callable[(*values: int, **options: str) -> int]
+
+
+pub def count_through[F with Callable[(*values: int, **options: str) -> int]](mut count: F) -> int:
+    return count(1, 2, label="example")

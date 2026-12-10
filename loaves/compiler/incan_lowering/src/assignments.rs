@@ -143,6 +143,7 @@ pub fn assignment_place(builder: &mut Builder, destination: &SourcePlace, span: 
 }
 
 /// Handle callable and iteration bindings before assigning an ordinary stored value with checked ownership.
+/// A projected callable keeps the field's erased signature and transfers its replacement as an ordinary owner.
 pub fn lower_local_assignment(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -163,7 +164,10 @@ pub fn lower_local_assignment(
         return Err("unsupported Body IR mutation of borrowed list iteration item".into());
     }
     if target.projection != Projection::Whole
-        && let PlanType::Closure(_) = &place_type(&builder.locals, &target)
+        && matches!(
+            place_type(&builder.locals, &target),
+            PlanType::Closure(_) | PlanType::ExclusiveClosure(_)
+        )
         && let Rvalue::Use(operand) = value
     {
         let expected = place_type(&builder.locals, &target);

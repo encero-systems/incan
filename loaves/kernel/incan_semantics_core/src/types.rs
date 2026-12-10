@@ -19,6 +19,9 @@ pub const OWNED_CALLABLE_STORAGE: &str = "<owned-callable>";
 /// A checked stored callable whose invocation requires mutable access.
 pub const MUTABLE_CALLABLE_STORAGE: &str = "<mutable-callable>";
 
+/// Native presence carries one omittable erased-call input. An authored Option remains an ordinary argument type.
+pub const OPTIONAL_CALLABLE_INPUT: &str = "<callable-optional>";
+
 /// Read the arity of a Rust tuple type spelling, or `None` when the shape cannot be established.
 ///
 /// This is the single place the compiler decides whether an interop value is destructurable, shared by the
