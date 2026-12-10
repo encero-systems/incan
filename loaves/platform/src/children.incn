@@ -6,10 +6,15 @@ owner enforces and end in one typed terminal.
 from rust::std::cell import RefCell
 from rust::std::io import Error
 from rust::std::os::unix::process import CommandExt, ExitStatusExt
-from rust::std::process import Child, Command, ExitStatus
+from rust::std::process import Child, Command, ExitStatus, Output
 from rust::std::rc import Rc
 from rust::std::time import Instant
-from rust::incan_platform_clock import kill_process_group, retain_child as native_retain, spawn_unmasked as native_spawn
+from rust::incan_platform_clock import (
+    contained_compiler,
+    kill_process_group,
+    retain_child as native_retain,
+    spawn_unmasked as native_spawn,
+)
 from crate.probes import TreeUsage, process_tree_usage
 
 # The signal an owner's kill sends, as a killed child's status reports it.
@@ -215,6 +220,18 @@ pub def retain_child(child: Child) -> Result[None, str]:
 pub def spawn_unmasked(mut command: BorrowedMut[Command]) -> Result[Child, Error]:
     """Start this child with an empty signal mask even if the calling thread blocks signals."""
     return native_spawn(command)
+
+
+pub def capture_contained(
+    mut command: BorrowedMut[Command], read: list[str], directories: list[str], write: list[str], execute: list[str],
+) -> Result[tuple[u32, Output], Error]:
+    """Collect a child after installing the coordinator's filesystem grant and isolating its IPC channels."""
+    return contained_compiler(command, read, directories, write, execute)
+
+
+pub def terminal_from_status(status: ExitStatus) -> ChildTerminal:
+    """Settle an OS exit status from a child its owner did not end."""
+    return terminal_of(status, None)
 
 
 def terminal_of(status: ExitStatus, reason: Option[ChildTerminal]) -> ChildTerminal:
