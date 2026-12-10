@@ -167,7 +167,7 @@ impl TypeChecker {
         self.retain_qualified_assignment_storage(assign, span);
         self.record_explicit_local_mode(assign, explicit_mode, is_mutable);
         if let Some(mode) = place_mode {
-            self.record_place_mode(assign, mode, &ty, is_mutable);
+            self.record_inferred_place_mode(&assign.name, assign.name_span, mode, &ty, is_mutable);
         }
         if local_borrow_of_value {
             self.record_native_local_borrow(assign, ty, is_mutable);
@@ -225,21 +225,21 @@ impl TypeChecker {
     }
 
     /// Retain the requested permission at the canonical declaration. The graph proves its source and lifetime.
-    fn record_place_mode(
+    pub(in crate::typechecker) fn record_inferred_place_mode(
         &mut self,
-        assignment: &AssignmentStmt,
+        name: &str,
+        binding: Span,
         mode: OwnershipMode,
         ty: &ResolvedType,
         writable: bool,
     ) {
         let (Some(owner), Some(identity)) = (
             self.current_body_identity().cloned(),
-            self.type_info
-                .resolved_write_identity(assignment.name_span, &assignment.name),
+            self.type_info.resolved_write_identity(binding, name),
         ) else {
             return;
         };
-        if identity.declaration_span == assignment.name_span {
+        if identity.declaration_span == binding {
             self.type_info.protocols.explicit_local_modes.insert(
                 identity.clone(),
                 super::ownership_contracts::LocalMode {
@@ -247,7 +247,7 @@ impl TypeChecker {
                     mode,
                     value_type: ty.clone(),
                     writable,
-                    annotation: assignment.name_span,
+                    annotation: binding,
                 },
             );
         }
