@@ -230,6 +230,10 @@ impl<'a> StoredDispatch<'a> {
                 let reference_type = PlanType::ModelRef(*owner, name.clone());
                 let reference = stored_argument(builder, argument, &reference_type, span)?;
                 crate::builtin_calls::clone_model_reference(builder, reference, *owner, name, span)
+            } else if self.protocol == slots::WALKER
+                && let Some(view) = walker_view(builder, member, argument, ty, span)?
+            {
+                view
             } else {
                 stored_argument(builder, argument, ty, span)
                     .map_err(|detail| format!("{}.{member} input {}: {detail}", self.protocol, index + 1))?
@@ -263,6 +267,82 @@ pub(super) fn native_type(builder: &Builder, ty: &IncanType) -> Result<PlanType,
         &builder.intrinsics,
         "",
     )
+}
+
+/// Lend owned and baked scalars through the checked Walker view, whose iterator owns only its position.
+/// The source place remains live throughout the callback.
+fn walker_view(
+    builder: &mut Builder,
+    member: &str,
+    source: &Place,
+    expected: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<Operand>, String> {
+    let source_type = place_type(&builder.locals, source);
+    let view_type = reference_contract(expected).map_or_else(|_| expected.clone(), |(referent, _)| referent);
+    if !matches!(view_type, PlanType::Model(..)) {
+        return Ok(None);
+    }
+    let (path, type_arguments, slice_type, view) = match member {
+        slots::STR => (
+            "str::chars",
+            Vec::new(),
+            PlanType::StrRef,
+            walker_text_slice(builder, source, &source_type, span)?,
+        ),
+        slots::BYTES => (
+            "[]::iter",
+            vec![PlanType::U8],
+            PlanType::SliceRef(vec![PlanType::U8]),
+            crate::frozen_list_equality::bytes_view(builder, source.clone(), &source_type, span)?,
+        ),
+        _ => return Ok(None),
+    };
+    let view_place = temporary(builder, view_type.clone(), span);
+    instantiated_external_call(
+        builder,
+        path,
+        type_arguments,
+        vec![slice_type],
+        view_type,
+        vec![view],
+        view_place.clone(),
+        span,
+    )?;
+    stored_argument(builder, &view_place, expected, span).map(Some)
+}
+
+/// Lend the same native text slice from an owned string or a baked frozen wrapper without allocating.
+fn walker_text_slice(
+    builder: &mut Builder,
+    source: &Place,
+    source_type: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    match source_type {
+        PlanType::String | PlanType::StringRef => {
+            let reference = stored_argument(builder, source, &PlanType::StringRef, span)?;
+            Ok(crate::operand_borrows::string_reference_slice(builder, reference, span))
+        }
+        PlanType::StrRef => Ok(read_place(source.clone(), false, span)),
+        PlanType::FrozenStr => {
+            let reference_type = PlanType::ScalarRef(vec![PlanType::FrozenStr]);
+            let reference = stored_argument(builder, source, &reference_type, span)?;
+            let view = temporary(builder, PlanType::StrRef, span);
+            instantiated_external_call(
+                builder,
+                "incan_std_primitives::frozen::FrozenStr::as_str",
+                Vec::new(),
+                vec![reference_type],
+                PlanType::StrRef,
+                vec![reference],
+                view.clone(),
+                span,
+            )?;
+            Ok(read_place(view, false, span))
+        }
+        _ => Err("invalid stored text view carrier".into()),
+    }
 }
 
 /// Fill a selected input by reborrowing its place or reading a copyable scalar or immutable handle.

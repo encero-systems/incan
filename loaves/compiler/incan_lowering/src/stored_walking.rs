@@ -587,8 +587,10 @@ impl WalkFrame<'_> {
         }
         let (slot, requested) = match native {
             PlanType::Bool => (slots::BOOL, PlanType::Bool),
-            PlanType::String => (slots::STR, PlanType::String),
-            PlanType::List(incan_mir_plan_native::ListLeaf::U8, 1) => (slots::BYTES, native.clone()),
+            PlanType::String | PlanType::FrozenStr => (slots::STR, native.clone()),
+            PlanType::List(incan_mir_plan_native::ListLeaf::U8, 1) | PlanType::FrozenBytes => {
+                (slots::BYTES, native.clone())
+            }
             PlanType::U128 => (slots::UNSIGNED, native.clone()),
             PlanType::Float | PlanType::F32 | PlanType::F64 => (slots::FLOAT, PlanType::F64),
             ref native if numeric_carrier(native) => (slots::INTEGER, PlanType::I128),

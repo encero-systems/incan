@@ -184,7 +184,12 @@ fn compare_elements(builder: &mut Builder, left: Place, right: Place, span: &Sou
 }
 
 /// Lend either a static frozen byte payload or owned byte vector as the same unsigned byte slice.
-fn bytes_view(builder: &mut Builder, value: Place, ty: &PlanType, span: &SourceSpan) -> Result<Operand, String> {
+pub(super) fn bytes_view(
+    builder: &mut Builder,
+    value: Place,
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
     if *ty == PlanType::FrozenBytes {
         let reference_type = PlanType::ScalarRef(vec![ty.clone()]);
         let reference = temporary(builder, reference_type.clone(), span);
