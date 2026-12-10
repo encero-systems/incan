@@ -878,7 +878,7 @@ fn checked_preflight_declares_the_selected_field_table() -> Result<(), Box<dyn s
     let directory = tempfile::tempdir()?;
     let path = directory.path();
     issue_fixture_module(path, source, module.clone())?;
-    let (plan, headers, checked_frames) = prepare_frames(path, "library", &[])?;
+    let (plan, mut headers, checked_frames) = prepare_frames(path, "library", &[])?;
     let requirements = NativeRequirements::from_declarations(
         NativeUnitDeclarations::from(&plan),
         headers
@@ -898,6 +898,16 @@ fn checked_preflight_declares_the_selected_field_table() -> Result<(), Box<dyn s
             .map_err(|why| why.to_string())?
             .is_empty()
     );
+    let (position, header) = headers
+        .iter_mut()
+        .enumerate()
+        .find(|(_, header)| !header.native_effects.is_empty())
+        .ok_or("missing native field-table declaration")?;
+    let placed = checked_frames.claim_from(position, &plan)?;
+    header.verify_effects(&placed)?;
+    header.native_effects.clear();
+    let refusal = header.verify_effects(&placed);
+    assert!(matches!(refusal, Err(reason) if reason.contains("undeclared native operation FieldMetadata")));
     let eager = eager_fixture_plan_for(path, source, "library", &[], module)?;
     assert_eq!(
         requirements.field_metadata,

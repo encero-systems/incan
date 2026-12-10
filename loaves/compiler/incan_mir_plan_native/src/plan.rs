@@ -121,6 +121,15 @@ impl Deref for PositionedFunction {
     }
 }
 
+impl PositionedFunction {
+    /// Lend the effects indexed during placement. A wire product builds its process-local index on first use.
+    pub fn native_uses(&self) -> impl Iterator<Item = NativeBodyUse<'_>> {
+        self.uses
+            .get_or_init(|| NativeBodyUseIndex::for_body(&self.body))
+            .uses(&self.body)
+    }
+}
+
 impl FunctionSlot {
     /// Share the immutable function with a downstream reader that has no use for its mutable placement slot.
     pub fn share_body(&self) -> Arc<PositionedFunction> {
@@ -143,11 +152,7 @@ impl FunctionSlot {
     /// Lend only the declaration effects indexed under this exact placement. An independently restored wire
     /// product establishes the same process-local index once, because it carries no in-memory placement facts.
     pub fn native_uses(&self) -> impl Iterator<Item = NativeBodyUse<'_>> {
-        let body = &self.function.body;
-        self.function
-            .uses
-            .get_or_init(|| NativeBodyUseIndex::for_body(body))
-            .uses(body)
+        self.function.native_uses()
     }
 
     /// Attach the declaration index computed while folding this immutable native product.

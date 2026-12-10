@@ -3,9 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use incan_lowering::{NamespaceBodyDemand, OrdinaryDeclarationTables, PreparedOrdinaryFrames};
-use incan_mir_plan_native::{
-    FunctionSlot, Plan, PlanType, PositionedFunction, SourceSpan, fold_native_product, fold_native_type,
-};
+use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, SourceSpan, fold_native_product, fold_native_type};
 
 use super::NativeBodySource;
 use crate::native_declarations::{CallableHeader, DeclarationInputs};
@@ -99,7 +97,7 @@ impl NativeBodySource for CheckedBodyProvider {
 
     /// Consume the selected owner, release checked storage, and verify its native declaration requirements.
     fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
-        let (mut function, mut externals, instances, helpers) = self
+        let (function, mut externals, instances, helpers) = self
             .pending
             .lock()
             .map_err(|why| why.to_string())?
@@ -116,7 +114,7 @@ impl NativeBodySource for CheckedBodyProvider {
         if !helpers.is_empty() {
             return Err("checked body produced a helper outside its declared roster".into());
         }
-        fold_native_product(&mut function, &mut externals, self.source_enums)?;
+        let placed = fold_native_product(function, &mut externals, self.source_enums)?;
         for used in &externals {
             if !declarations.externals_for(&used.path).any(|declared| {
                 declared.parameters == used.parameters
@@ -129,6 +127,6 @@ impl NativeBodySource for CheckedBodyProvider {
                 ));
             }
         }
-        Ok(FunctionSlot::from(function).share_body())
+        Ok(placed.share_body())
     }
 }

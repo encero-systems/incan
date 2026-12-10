@@ -78,18 +78,22 @@ pub fn fold_native_frame(function: &mut Function, source_enums: i64) -> Result<(
     fold_function(function, &mut folding_remap(source_enums), None)
 }
 
-/// Place one checked executable and the external ABI equations its lowering selected under a single carrier map.
+/// Place one checked executable and its external ABI equations. Index the selected effects during the same
+/// carrier fold so the native consumer can verify them without traversing the executable again.
 pub fn fold_native_product(
-    function: &mut Function,
+    mut function: Function,
     externals: &mut [ExternalFunction],
     source_enums: i64,
-) -> Result<(), String> {
+) -> Result<FunctionSlot, String> {
     let mut remap = folding_remap(source_enums);
-    fold_function(function, &mut remap, None)?;
+    let mut uses = NativeBodyUseIndex::default();
+    fold_function(&mut function, &mut remap, Some(&mut uses))?;
     for external in externals {
         fold_external(external, &mut remap)?;
     }
-    Ok(())
+    let slot = FunctionSlot::from(function);
+    slot.attach_native_uses(uses);
+    Ok(slot)
 }
 
 /// Place a declared ABI type independently of a native executable.

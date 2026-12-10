@@ -1,7 +1,8 @@
 //! Indexed declarations shared by compact preflight and the rustc adapter.
 
 use incan_mir_plan_native::{
-    FunctionSlot, GenericLoan, Local, NativeBodyUse, ZipCarrier, fold_native_callee, fold_native_type,
+    FunctionSlot, GenericLoan, Local, NativeBodyUse, PositionedFunction, ZipCarrier, fold_native_callee,
+    fold_native_type,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -171,6 +172,31 @@ impl CallableHeader {
             && self.signature_lifetimes == function.signature_lifetimes
             && self.generic_loans == function.generic_loans
             && self.retained_result_source == function.retained_result_source
+    }
+
+    /// Verify that every placed native effect belongs to this checked owner. Metadata injection has already
+    /// taken place, so an effect that had no declaration cannot grant new authority at executable demand.
+    pub(crate) fn verify_effects(&self, product: &PositionedFunction) -> Result<(), String> {
+        for effect in product.native_uses() {
+            match effect {
+                NativeBodyUse::Call(callee)
+                    if self
+                        .injected_call
+                        .iter()
+                        .chain(&self.native_effects)
+                        .any(|declared| declared.kind == callee.kind) => {}
+                NativeBodyUse::Call(callee) => {
+                    return Err(format!(
+                        "checked body selected an undeclared native operation {:?}",
+                        callee.kind
+                    ));
+                }
+                NativeBodyUse::RustItem(path) => {
+                    return Err(format!("checked body selected an undeclared native Rust item `{path}`"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

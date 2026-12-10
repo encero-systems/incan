@@ -622,11 +622,12 @@ impl PlanReader {
             headers, validation, ..
         } = &self.declarations
         {
-            if !headers.get(position).is_some_and(|header| header.matches(&body)) {
+            let Some(header) = headers.get(position).filter(|header| header.matches(&body)) else {
                 return Err(invalid(
                     "native executable disagrees with its selected declaration".into(),
                 ));
-            }
+            };
+            header.verify_effects(&body).map_err(invalid)?;
             validation.verify(&declarations, &body)?;
         }
         Ok(body)
