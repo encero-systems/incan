@@ -19,6 +19,7 @@ pub model Invoice:
 
 def main() -> Result[None, db.DbError]:
     """Publish a row, verify a staged edit, then close without publishing it."""
+    verify_crumb_conversion()?
     database = db.open(Path("rows.db"))
     # --8<-- [start:write]
     mut store = database.acquire()?
@@ -41,6 +42,15 @@ def main() -> Result[None, db.DbError]:
         (_) => db.DbError(kind=db.DbFailure.Io, operation="write fixture identity", object="record-id"),
     )?
     println("typed rows agree")
+    return Ok(None)
+
+
+def verify_crumb_conversion() -> Result[None, db.DbError]:
+    """Convert a declared model through both automatic Crumb members."""
+    original = Invoice(customer="Ada", amount=37)
+    encoded = original.crumble().map_err(codec_failure)?
+    restored = Invoice.from_crumb(encoded).map_err(codec_failure)?
+    assert restored.customer == "Ada" and restored.amount == 37
     return Ok(None)
 
 

@@ -1,6 +1,5 @@
 # behavior: typed Crumb names exhausted allowances, truncated list indexes and nonminimal envelope lengths
 # expect-stdout-contains:
-#   test_crumb_untrusted.incn::test_model_crumb_roundtrip PASSED
 #   test_crumb_untrusted.incn::test_typed_read_refuses_invalid_frames PASSED
 
 from std.primitives.crumb import Budget, CrumbError, CrumbFailure, EncodedCrumb
@@ -9,24 +8,6 @@ from std.primitives.crumb.typed_cells import TypedCellSource
 from std.primitives.crumb.types import ContainerKind, ScalarKind, TypeNode
 from std.primitives.reflection import SequenceKind, Source
 from std.primitives.views import MappedFile
-
-
-model Observation:
-    value: int
-    name: str
-
-    pub def agrees(self, value: int, name: str) -> bool:
-        """Compare both restored fields, including the private text."""
-        return self.value == value and self.name == name
-
-
-def test_model_crumb_roundtrip() -> Result[None, CrumbError]:
-    """Convert a supported model through its automatic Crumb members."""
-    original = Observation(value=37, name="first")
-    encoded = original.crumble()?
-    restored = Observation.from_crumb(encoded)?
-    assert restored.agrees(37, "first")
-    return Ok(None)
 
 
 def test_typed_read_refuses_invalid_frames() -> Result[None, str]:

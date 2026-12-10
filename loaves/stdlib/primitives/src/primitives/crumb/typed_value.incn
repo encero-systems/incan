@@ -21,12 +21,22 @@ pub trait Crumb with Reconstruct:
 
     def crumble(self) -> Result[EncodedCrumb, CrumbError]:
         """Encode this value with the single-value allowance."""
-        return encode[Self](self, operation_budget()?)
+        return encode_crumb[Self](self)
 
     @staticmethod
     def from_crumb(value: EncodedCrumb) -> Result[Self, CrumbError]:
         """Reconstruct the requested type with the single-value allowance."""
-        return decode[Self](value, operation_budget()?)
+        return decode_crumb[Self](value)
+
+
+def encode_crumb[T with Crumb](value: T) -> Result[EncodedCrumb, CrumbError]:
+    """Use Crumb's traversal guarantee with the default allowance."""
+    return encode[T](value, operation_budget()?)
+
+
+def decode_crumb[T with Crumb](value: EncodedCrumb) -> Result[T, CrumbError]:
+    """Use Crumb's reconstruction guarantee with the default allowance."""
+    return decode[T](value, operation_budget()?)
 
 
 pub class EncodedCrumb:
