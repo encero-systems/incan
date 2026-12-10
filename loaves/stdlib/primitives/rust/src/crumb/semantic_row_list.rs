@@ -23,6 +23,7 @@ pub struct IndexedRowList {
 }
 
 /// A checked row extent and its matching description in the admitted reference dictionary.
+#[derive(Clone)]
 struct RecordLocation {
     range: Range<usize>,
     slot: usize,
@@ -69,27 +70,7 @@ impl RowRequest {
         }
         let outer = root_record(&mut body, &dictionary, root, budget)?;
         let nested = nested_record(backing, &dictionary, &outer, record, budget)?;
-        let row = select_field(
-            &dictionary[nested.slot],
-            &backing[nested.range.clone()],
-            nested.range.start,
-            list,
-            budget,
-        )?;
-        let (raw, origin) = required_cell(&row, list, nested.range.start)?;
-        let Node::Container(kind, arguments) = &row.field.storage else {
-            return Err(at("invalid_selector", origin).in_field(list));
-        };
-        let [element] = arguments.as_slice() else {
-            return Err(at("invalid_selector", origin).in_field(list));
-        };
-        if kind != "list" {
-            return Err(at("invalid_selector", origin).in_field(list));
-        }
-        let mut cursor = Span::new(raw, origin);
-        let count = cursor.length(budget)?;
-        let index = read_index(&mut cursor, count, budget)?.location();
-        let element = element.clone();
+        let (index, element) = locate_list(backing, &dictionary, &nested, list, budget)?;
         Ok(IndexedRowList {
             data: self.data.clone(),
             dictionary,
@@ -155,6 +136,37 @@ fn nested_record(
     })
 }
 
+/// Admit a list directory under an already checked record and shared schema dictionary.
+fn locate_list(
+    backing: &[u8],
+    dictionary: &[Stored],
+    nested: &RecordLocation,
+    list: &[u8],
+    budget: &mut Budget,
+) -> Positioned<(CellIndexLocation, Node)> {
+    let row = select_field(
+        &dictionary[nested.slot],
+        &backing[nested.range.clone()],
+        nested.range.start,
+        list,
+        budget,
+    )?;
+    let (raw, origin) = required_cell(&row, list, nested.range.start)?;
+    let Node::Container(kind, arguments) = &row.field.storage else {
+        return Err(at("invalid_selector", origin).in_field(list));
+    };
+    let [element] = arguments.as_slice() else {
+        return Err(at("invalid_selector", origin).in_field(list));
+    };
+    if kind != "list" {
+        return Err(at("invalid_selector", origin).in_field(list));
+    }
+    let mut cursor = Span::new(raw, origin);
+    let count = cursor.length(budget)?;
+    let index = read_index(&mut cursor, count, budget)?.location();
+    Ok((index, element.clone()))
+}
+
 /// An indexed path can pass only through required cells because absence changes the typed storage.
 fn required_cell<'a>(
     selected: &super::row_cells::Selected<'a>,
@@ -180,22 +192,53 @@ impl IndexedRowList {
         self.len() == 0
     }
 
+    /// Index another list in the same record behind the same admitted backing and dictionary.
+    pub fn index_sibling(&self, list: &[u8], bytes: i64, elements: i64, depth: i64) -> Result<Self, RowRead> {
+        let (limits, mut budget) = allowance(bytes, elements, depth);
+        let (index, element) = locate_list(self.data.as_ref(), &self.dictionary, &self.nested, list, &mut budget)
+            .map_err(|why| finish(Err(why), limits, &budget))?;
+        Ok(Self {
+            data: self.data.clone(),
+            dictionary: Arc::clone(&self.dictionary),
+            root: self.root.clone(),
+            nested: self.nested.clone(),
+            index,
+            element,
+        })
+    }
+
     /// Restore one field of the root or nested record under the caller's remaining allowance.
     pub fn read_field(&self, nested: bool, identity: &[u8], bytes: i64, elements: i64, depth: i64) -> RowRead {
         let (limits, mut budget) = allowance(bytes, elements, depth);
         let location = if nested { &self.nested } else { &self.root };
         let origin = location.range.start;
-        let result = select_field(
-            &self.dictionary[location.slot],
+        let result = read_known_field(
+            &self.dictionary,
+            location.slot,
             &self.data.as_ref()[location.range.clone()],
             origin,
             identity,
             &mut budget,
-        )
-        .and_then(|field| {
-            let value = read_selected(&field, identity, &self.dictionary, &mut budget)?;
-            cell_items(&field.field.storage, &value, &self.dictionary, origin)
-        });
+        );
+        finish(result, limits, &budget)
+    }
+
+    /// Restore a selected field of one list record without opening another element or the record's sibling fields.
+    pub fn read_item_field(&self, position: usize, identity: &[u8], bytes: i64, elements: i64, depth: i64) -> RowRead {
+        let (limits, mut budget) = allowance(bytes, elements, depth);
+        let result = self
+            .index
+            .within(self.data.as_ref())
+            .selected(position, &mut budget)
+            .and_then(|(raw, origin)| {
+                let root = closed_selector_charged(&self.element, &mut budget).place(origin)?;
+                let slot = self
+                    .dictionary
+                    .iter()
+                    .position(|entry| entry.record && entry.key == root)
+                    .ok_or_else(|| at("invalid_selector", origin).in_field(identity))?;
+                read_known_field(&self.dictionary, slot, raw, origin, identity, &mut budget)
+            });
         finish(result, limits, &budget)
     }
 
@@ -212,4 +255,18 @@ impl IndexedRowList {
             });
         finish(result, limits, &budget)
     }
+}
+
+/// Read one field under the same schema and span rules for a selected parent or list item.
+fn read_known_field(
+    dictionary: &[Stored],
+    slot: usize,
+    data: &[u8],
+    origin: usize,
+    identity: &[u8],
+    budget: &mut Budget,
+) -> Positioned<RowRead> {
+    let field = select_field(&dictionary[slot], data, origin, identity, budget)?;
+    let value = read_selected(&field, identity, dictionary, budget)?;
+    cell_items(&field.field.storage, &value, dictionary, origin)
 }
