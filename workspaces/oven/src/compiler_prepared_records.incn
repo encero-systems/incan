@@ -249,10 +249,12 @@ pub class PreparedBodyRecordSource with RecordSource:
         return self.select_value(scope, request, value, Some(hexlify(sha256.digest(physical))))
 
     def select_value(
-        self, scope: Borrowed[ReadScope], request: Borrowed[RecordRequest], value: Borrowed[bytes],
+        self, scope: Borrowed[ReadScope], request: Borrowed[RecordRequest], value: bytes,
         revision: Option[str],
     ) -> RecordRead:
         """Hash the complete logical value in place and own only the selected bytes returned to the caller."""
+        # The value comes in owned because the 0.6.0-dev.14 seed builds Oven and cannot lend a borrowed `bytes` to
+        # `sha256.digest`. Once the dev.15 bundle is the seed, from dev.16 on, it can be `Borrowed[bytes]` again.
         selected = match selected_record_bytes(value, request):
             Some(result) => result
             None => return RecordRead.Failed(ReadFault.InvalidEvidence)
