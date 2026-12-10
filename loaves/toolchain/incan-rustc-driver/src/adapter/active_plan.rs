@@ -3,8 +3,8 @@
 use super::query_inputs::{ExternalSite, QueryInputs};
 use super::{Arc, DriverError, Path, Plan, TyCtxt};
 use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
-use crate::native_requirements::InjectedBody;
-use incan_mir_plan_native::{AdmittedDefinition, Function, GenericLoan, PositionedFunction};
+use crate::native_requirements::{InjectedBody, LiftedClosure};
+use incan_mir_plan_native::{AdmittedDefinition, Callee, Function, GenericLoan, PositionedFunction};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use std::collections::hash_map::Entry;
@@ -51,10 +51,55 @@ impl DefinitionInput {
 /// One native query owner's signature inputs and constructor role survive its executable body.
 pub(super) struct NativeQueryOwner {
     pub(super) name: String,
-    pub(super) is_async: bool,
-    pub(super) boxes_future: bool,
+    is_async: bool,
+    boxes_future: bool,
     pub(super) retained_result_source: i64,
     pub(super) generic_loans: Vec<GenericLoan>,
+}
+
+/// Exact input to the stock MIR boundary for the requested native definition.
+#[derive(serde::Serialize)]
+pub(super) enum MirSource<'a> {
+    /// rustc owns this body, including ordinary constructor scaffolding.
+    Stock,
+    /// The selected Incan product supplies the frame. A captured generator also needs its injected environment.
+    Frame { generator: Option<&'a Callee> },
+    /// The executable frame belongs to the primary coroutine inside its stock constructor.
+    Coroutine,
+    /// The injected environment calls the declared generator producer.
+    GeneratorCallback(&'a Callee),
+    /// The injected environment calls the lifted closure using its declared capture ABI.
+    ClosureCallback(&'a LiftedClosure),
+}
+
+impl NativeQueryOwner {
+    /// Select the body reader without opening an executable. A stock constructor and its injected child can have
+    /// distinct inputs even though they share a declaration.
+    pub(super) fn mir_source<'a>(&self, injected: Option<&'a InjectedBody>, child: bool) -> MirSource<'a> {
+        let generator = injected.and_then(|roles| roles.generator.as_ref());
+        let closure = injected.and_then(|roles| roles.closure.as_ref());
+        if child {
+            if self.is_async {
+                MirSource::Coroutine
+            } else if let Some(generator) = generator {
+                MirSource::GeneratorCallback(generator)
+            } else if let Some(closure) = closure {
+                MirSource::ClosureCallback(closure)
+            } else {
+                MirSource::Stock
+            }
+        } else if self.is_async || self.boxes_future || closure.is_some() || injected.is_some_and(|roles| roles.shared)
+        {
+            MirSource::Stock
+        } else {
+            MirSource::Frame { generator }
+        }
+    }
+
+    /// Whether either definition will consume the owner's positioned product.
+    pub(super) fn has_executable(&self, injected: Option<&InjectedBody>) -> bool {
+        self.is_async || matches!(self.mir_source(injected, false), MirSource::Frame { .. })
+    }
 }
 
 impl From<&Function> for NativeQueryOwner {
@@ -101,11 +146,11 @@ impl PlanReader {
             .functions
             .iter()
             .map(|function| {
-                let roles = injected_bodies.get(&function.name);
-                let stock = function.future_callee.is_some()
-                    || roles.is_some_and(|roles| roles.closure.is_some() || roles.shared);
-                let body = (function.is_async || !stock).then(|| function.share_body());
-                (NativeQueryOwner::from(&**function), body)
+                let owner = NativeQueryOwner::from(&**function);
+                let body = owner
+                    .has_executable(injected_bodies.get(&function.name))
+                    .then(|| function.share_body());
+                (owner, body)
             })
             .unzip();
         let mut reader = Self {
@@ -404,14 +449,6 @@ impl PlanReader {
         Ok(inputs)
     }
 
-    /// Find one active function by its indexed name and borrow the existing slot's value.
-    pub(super) fn function(&self, name: &str) -> Option<&crate::plan::Function> {
-        self.indexes
-            .function(name)
-            .and_then(|position| self.plan.functions.get(position))
-            .map(|slot| &**slot)
-    }
-
     /// End the preflight reader's lease after validation, metadata refinement and reporting have finished.
     pub(super) fn release_preflight_bodies(&mut self) -> Result<(), DriverError> {
         let plan = Arc::get_mut(&mut self.plan)
@@ -442,6 +479,11 @@ impl PlanReader {
     /// Resolve a checked definition's generated environment without inspecting its executable blocks.
     pub(super) fn injected_body(&self, name: &str) -> Option<&InjectedBody> {
         self.injected_bodies.get(name)
+    }
+
+    /// Lend the owners in the same order used to index the executable leases.
+    pub(super) fn query_owners(&self) -> impl Iterator<Item = &NativeQueryOwner> {
+        self.query_owners.iter()
     }
 
     /// Select the checked external signature used for disambiguation or a call site's const-argument equation.
@@ -814,21 +856,27 @@ mod tests {
             "def answer(captured: int) -> int:\n    return 42\n\ndef independent() -> int:\n    return 7\n",
         )?;
         let output = directory.path().join("liblease_orders.rlib");
+        let report = directory.path().join("records");
+        std::fs::create_dir(&report)?;
         let args = compilation_arguments("lease_orders", &output, &identity, UnitKind::Library, false, &[]);
         let mut previous = None;
         for order in [["answer", "independent"], ["independent", "answer"]] {
             let plan = lease_test_plan(&source);
+            let names: Vec<_> = plan.functions.iter().map(|frame| frame.name.as_str()).collect();
+            std::fs::write(report.join(NATIVE_DEFINITIONS), definitions(&names)?)?;
             let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
             super::super::validate_compile_plan(&plan, &indexes, UnitKind::Library, "lease_orders")?;
             let mut requirements = crate::native_requirements::NativeRequirements::from_plan(&plan);
-            let reader = PlanReader::for_unit(
+            let mut reader = PlanReader::for_unit(
                 Arc::new(plan),
                 indexes,
                 std::mem::take(&mut requirements.injected_bodies),
-                None,
+                Some(&report),
                 Vec::new(),
                 false,
             )?;
+            assert!(reader.has_record_inputs(), "the request-order test lost tracked inputs");
+            reader.issue_query_inputs()?;
             let mut callbacks = OrderedProducts {
                 native: Callbacks {
                     features: Vec::new(),

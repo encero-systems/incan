@@ -1,5 +1,6 @@
 //! Planned native types, the active plan, refusals, and the native alias, signature and MIR queries.
 
+use super::active_plan::MirSource;
 use super::{
     Arc, Body, COMPILATION, Carrier, DriverError, FAILURE, LocalDefId, PlanError, PlanReader, Steal, Ty, TyCtxt,
     bodies, callees, types,
@@ -244,38 +245,32 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
     };
     super::query_report::evaluated(tcx, def.to_def_id(), DepKind::mir_built);
-    plan.query_inputs.track_body(tcx, &function.name);
-    let injected = plan.injected_body(&function.name);
-    let generator = injected.and_then(|injected| injected.generator.as_ref());
-    let lifted = injected.and_then(|injected| injected.closure.as_ref());
-    let shared = injected.is_some_and(|injected| injected.shared);
-    let executes_body = if closure_owner.is_some() {
-        function.is_async
-    } else {
-        !function.is_async && !function.boxes_future && lifted.is_none() && !shared
-    };
-    let lease = executes_body.then(|| {
-        plan.take_body(position, function)
-            .unwrap_or_else(|error| refuse(tcx, error))
-    });
-    let body = if let Some(frame) = lease.as_deref() {
-        if closure_owner.is_some() {
-            crate::coroutines::body(tcx, def, frame)
-        } else if let Some(generator) = generator {
-            crate::captured_generators::constructor(tcx, def, frame, generator)
-        } else {
-            bodies::body(tcx, def, frame)
+    let source = function.mir_source(plan.injected_body(&function.name), closure_owner.is_some());
+    let mut lease = None;
+    let body = match source {
+        MirSource::Stock => return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def),
+        MirSource::Frame { .. } | MirSource::Coroutine => {
+            plan.query_inputs.track_body(tcx, &function.name);
+            let frame = lease.insert(
+                plan.take_body(position, function)
+                    .unwrap_or_else(|error| refuse(tcx, error)),
+            );
+            match source {
+                MirSource::Coroutine => crate::coroutines::body(tcx, def, frame),
+                MirSource::Frame {
+                    generator: Some(generator),
+                } => crate::captured_generators::constructor(tcx, def, frame, generator),
+                _ => bodies::body(tcx, def, frame),
+            }
         }
-    } else if closure_owner.is_some() {
-        if let Some(generator) = generator {
+        MirSource::GeneratorCallback(generator) => {
+            plan.query_inputs.track_callback(tcx, &function.name);
             crate::captured_generators::callback(tcx, def, &function.name, generator)
-        } else if let Some(closure) = lifted {
-            crate::closures::callback(tcx, def, &function.name, closure)
-        } else {
-            return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
         }
-    } else {
-        return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
+        MirSource::ClosureCallback(closure) => {
+            plan.query_inputs.track_callback(tcx, &function.name);
+            crate::closures::callback(tcx, def, &function.name, closure)
+        }
     };
     match body {
         Ok(body) => {

@@ -1,8 +1,10 @@
 //! Separate HIR owners for Plan inputs that must invalidate independently.
 
+use super::active_plan::MirSource;
 use super::{PlanReader, TyCtxt, ast, declarations};
 use crate::plan::{ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::semantic_digest::semantic_digest;
+use incan_semantics_core::wire_digest::WireDigest;
 use rustc_hir::OwnerId;
 use rustc_hir::def::DefKind;
 use rustc_span::{Span, Symbol};
@@ -36,23 +38,35 @@ impl QueryInputs {
         if !plan.has_record_inputs() {
             return Ok(inputs);
         }
-        for function in &plan.functions {
-            let input = plan
-                .function_input(&function.name)
-                .ok_or_else(|| format!("missing native body input for {}", function.name))?;
-            let placed = hex::encode(
-                function
-                    .positioned_digest()
-                    .map_err(|error| format!("cannot fingerprint placed native body {}: {error}", function.name))?,
-            );
-            let body = match input.checked_body() {
-                Some(checked) => digest(&(checked, &placed))?,
-                None => placed,
-            };
-            inputs.fingerprints.insert(body_name(&function.name), body);
+        for (owner, function) in plan.query_owners().zip(&plan.functions) {
+            let injected = plan.injected_body(&owner.name);
+            if owner.has_executable(injected) {
+                let input = plan
+                    .function_input(&owner.name)
+                    .ok_or_else(|| format!("missing native body input for {}", owner.name))?;
+                let placed =
+                    hex::encode(function.positioned_digest().map_err(|error| {
+                        format!("cannot fingerprint placed native body {}: {error}", function.name)
+                    })?);
+                let body = match input.checked_body() {
+                    Some(checked) => digest(&(checked, &placed))?,
+                    None => placed,
+                };
+                inputs.fingerprints.insert(body_name(&owner.name), body);
+            }
+            if let callback @ (MirSource::GeneratorCallback(_) | MirSource::ClosureCallback(_)) =
+                owner.mir_source(injected, true)
+            {
+                // A callback's source locations affect its emitted MIR even when its evaluator and ABI match.
+                let writer = postcard::to_io(&callback, WireDigest::new(std::io::sink()))
+                    .map_err(|error| format!("cannot fingerprint native callback {}: {error}", owner.name))?;
+                inputs
+                    .fingerprints
+                    .insert(callback_name(&owner.name), hex::encode(writer.finish().1));
+            }
             inputs.fingerprints.insert(
-                signature_name(&function.name),
-                digest(&(&function.generic_loans, function.retained_result_source))?,
+                signature_name(&owner.name),
+                digest(&(&owner.generic_loans, owner.retained_result_source))?,
             );
         }
         for external in &plan.externals {
@@ -148,10 +162,17 @@ impl QueryInputs {
         tcx.hir_attr_map(*owner);
     }
 
-    /// Read the authenticated body input for an ordinary function or its injected closure or coroutine.
+    /// Read the authenticated executable input for an ordinary function or its injected coroutine.
     pub(super) fn track_body(&self, tcx: TyCtxt<'_>, name: &str) {
         if !self.fingerprints.is_empty() {
             self.track(tcx, &body_name(name));
+        }
+    }
+
+    /// Track just the declared environment and selected evaluator for an injected native callback.
+    pub(super) fn track_callback(&self, tcx: TyCtxt<'_>, name: &str) {
+        if !self.fingerprints.is_empty() {
+            self.track(tcx, &callback_name(name));
         }
     }
 
@@ -180,6 +201,11 @@ impl QueryInputs {
 /// The function's executable identity is independent of its signature adjustment.
 fn body_name(name: &str) -> String {
     format!("body_{name}")
+}
+
+/// Give an injected native callback its own input, independent of the enclosing executable and signature.
+fn callback_name(name: &str) -> String {
+    format!("callback_{name}")
 }
 
 /// Name a slot for Plan-only signature adjustments, distinct from executable input.
