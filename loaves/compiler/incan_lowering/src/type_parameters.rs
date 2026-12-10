@@ -12,6 +12,7 @@ use incan_semantics_core::{
     native_array_type,
 };
 
+use crate::generic_callable_defaults::GenericCallableDefault;
 use crate::native_type_identity::{ConstructorIndex, OWNED_CALLABLE_STORAGE};
 use crate::plan_indices::table_position;
 use crate::symbols::type_component;
@@ -21,7 +22,13 @@ use crate::symbols::type_component;
 pub const UNBOUND_TYPE_PARAMETER: &str = "unsupported Body IR unbound type parameter";
 
 /// Canonical declaration, closed arguments, owned callable slots and execution role form the exact queue key.
-type InstanceKey = (Option<CanonicalSymbolId>, Vec<IncanType>, Vec<i64>, bool);
+type InstanceKey = (
+    Option<CanonicalSymbolId>,
+    Vec<IncanType>,
+    Vec<i64>,
+    bool,
+    Vec<GenericCallableDefault>,
+);
 
 /// One retained declaration and checked arguments; original-callable requests select the retained source role.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +38,8 @@ pub struct Instance {
     pub owned_callable_slots: Vec<i64>,
     /// Ordinary recursive calls still request the visible wrapper, even from a retained original.
     pub original_callable: bool,
+    /// Declaration defaults selected by direct invocations of immutable named callable arguments.
+    pub(crate) callable_defaults: Vec<GenericCallableDefault>,
 }
 
 /// A request's locals and the independently checked receiver and adoption bindings. Two receiver instantiations
@@ -45,7 +54,7 @@ type InstanceShape = (
 #[derive(Default)]
 pub struct InstanceQueue {
     pub pending: VecDeque<Instance>,
-    pub seen: BTreeMap<InstanceKey, Vec<InstanceShape>>,
+    seen: BTreeMap<InstanceKey, Vec<InstanceShape>>,
 }
 
 impl InstanceQueue {
@@ -56,6 +65,7 @@ impl InstanceQueue {
             request.arguments.clone(),
             request.owned_callable_slots.clone(),
             request.original_callable,
+            request.callable_defaults.clone(),
         );
         let shape = (
             request.body.locals.clone(),
@@ -92,10 +102,29 @@ pub fn request_instance(
     owned_callable_slots: Vec<i64>,
     original_callable: bool,
 ) {
-    if instances
-        .iter()
-        .any(|retained| instance_matches(retained, body, &arguments, &owned_callable_slots, original_callable))
-    {
+    request_instance_with_defaults(
+        instances,
+        body,
+        arguments,
+        owned_callable_slots,
+        original_callable,
+        Vec::new(),
+    );
+}
+
+/// Retain a checked frame and the exact callable defaults its own body can invoke.
+pub(crate) fn request_instance_with_defaults(
+    instances: &mut Vec<Instance>,
+    body: &Body,
+    arguments: Vec<IncanType>,
+    owned_callable_slots: Vec<i64>,
+    original_callable: bool,
+    callable_defaults: Vec<GenericCallableDefault>,
+) {
+    if instances.iter().any(|retained| {
+        instance_matches(retained, body, &arguments, &owned_callable_slots, original_callable)
+            && retained.callable_defaults == callable_defaults
+    }) {
         return;
     }
     instances.push(Instance {
@@ -103,18 +132,20 @@ pub fn request_instance(
         arguments,
         owned_callable_slots,
         original_callable,
+        callable_defaults,
     });
 }
 
 /// Merge independent request lists in first-occurrence order, retaining each checked frame once.
 pub fn merge_instance_requests(instances: &mut Vec<Instance>, additions: &[Instance]) {
     for added in additions {
-        request_instance(
+        request_instance_with_defaults(
             instances,
             &added.body,
             added.arguments.clone(),
             added.owned_callable_slots.clone(),
             added.original_callable,
+            added.callable_defaults.clone(),
         );
     }
 }

@@ -27,11 +27,11 @@ use crate::type_parameters::{instantiate, instantiate_parameter, request_instanc
 pub type FunctionItem = (String, PlanType, String);
 
 /// The authenticated source of a named item's defaults. The selected arguments close the owning declaration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ItemDefaultSource {
-    declaration: CanonicalSymbolId,
-    arguments: Vec<IncanType>,
-    provider_item: Option<String>,
+    pub(crate) declaration: CanonicalSymbolId,
+    pub(crate) arguments: Vec<IncanType>,
+    pub(crate) provider_item: Option<String>,
 }
 
 /// One verified declaration supplies every omitted slot of a named item.

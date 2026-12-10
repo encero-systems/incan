@@ -9,6 +9,14 @@ pub def render_through[F with Callable[(text: str, /, *, limit: int = ...) -> st
     return renderer("hello", limit=3)
 
 
+pub def render_default[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:
+    return renderer("hello")
+
+
+pub def slice_published(text: str, /, *, limit: int = 2) -> str:
+    return text[:limit]
+
+
 pub model Counter:
     pub count: Callable[(*values: int, **options: str) -> int]
 

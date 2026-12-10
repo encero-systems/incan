@@ -26,6 +26,7 @@ use crate::explicit_arguments::validate_source_input_call;
 use crate::frame::{
     Builder, drop_owned, forget_moved_arguments, place_type, read_place, temporary, terminate_call, value_type,
 };
+use crate::generic_callable_defaults::{name_default_instance, named_default_suppliers};
 use crate::generic_callables::owned_callable_slots;
 use crate::layout_types::native_source_type;
 use crate::list_methods::call_destination;
@@ -38,7 +39,9 @@ use crate::reflection::lower_static_field_metadata;
 use crate::statements::is_nominal_type;
 use crate::string_conversion::string_conversion_callee;
 use crate::traits::{close_trait_dispatch_arguments, instantiate_type, instantiated_for_adoption, is_lazy_method_body};
-use crate::type_parameters::{indexed_static_type_arguments, instantiate, request_instance, substitute};
+use crate::type_parameters::{
+    indexed_static_type_arguments, instantiate, request_instance, request_instance_with_defaults, substitute,
+};
 use crate::validated_constructors::lower_validated_constructor;
 use crate::value_enum_methods::{lower_value_enum_from_value, lower_value_enum_ordinal_encoding};
 use crate::value_enums::value_enum_from_value_owner;
@@ -181,12 +184,14 @@ fn lower_type_parameter_call(
     let closed = checked_type_arguments(builder, &indexed)?;
     let typed_body = instantiate(body, &closed, &[])?;
     let owned = owned_callable_slots(builder, body, &typed_body, arguments, &target.binding, 0)?;
-    let concrete_body = if owned.is_empty() {
+    let mut concrete_body = if owned.is_empty() {
         typed_body
     } else {
         instantiate(body, &closed, &owned)?
     };
-    request_instance(&mut builder.instances, body, closed, owned, false);
+    let callable_defaults = named_default_suppliers(module, builder, body, arguments, &target.binding)?;
+    name_default_instance(&mut concrete_body, &callable_defaults)?;
+    request_instance_with_defaults(&mut builder.instances, body, closed, owned, false, callable_defaults);
     lower_local_call(module, builder, target, &concrete_body, arguments, destination, span)
 }
 

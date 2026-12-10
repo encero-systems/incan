@@ -13,6 +13,36 @@ pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_INSTANCE_REQUEST: Shape = Sha
     ]),
 };
 
+pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_CALLABLE_DEFAULT_INSTANCE: Shape = Shape {
+    selector: b"\xce\x30\x4c\xfd\xe4\x96\x00",
+    path: "incan.native-plan/5.layout_type_records.StoredCallableDefaultInstance",
+    body: ShapeBody::Record(&[
+        field(b"\x5e\x8c\x03\xa9\x4c\x78", "instance", "record@7818c1b26b0b"),
+        field(
+            b"\x03\x38\xc7\xb5\x82\xb1",
+            "default_sources",
+            "list<record@a05702a9e344>",
+        ),
+    ]),
+};
+
+pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_CALLABLE_DEFAULT_SOURCE: Shape = Shape {
+    selector: b"\xa0\x57\x02\xa9\xe3\x44\x00",
+    path: "incan.native-plan/5.layout_type_records.StoredCallableDefaultSource",
+    body: ShapeBody::Record(&[
+        field(b"\x65\x58\x83\x83\x31\xb7", "slot", "i64"),
+        field(b"\x95\x5e\xd1\x0b\x73\xd6", "supplier", "string"),
+        field(
+            b"\x03\x69\xad\x2f\x39\x16",
+            "supplier_type_arguments",
+            "list<enum@d306f4a06aec>",
+        ),
+        field(b"\xf3\x49\x12\xa1\xd0\xfc", "omitted", "list<i64>"),
+        field(b"\xba\x1c\x56\x6a\x4b\xad", "witness", "string"),
+        field(b"\x96\xbd\xf6\x72\xf1\xa8", "provider_item", "option<string>"),
+    ]),
+};
+
 pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CARRIER: Shape = Shape {
     selector: b".\x04\x85d\xff\xe2\x00",
     path: "incan.native-plan/5.layout_type_records.StoredLayoutCarrier",

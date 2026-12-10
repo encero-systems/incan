@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_mir_plan_native::{
-    CHECKED_MEMBER_INSTANCE, ExternalFunction, Function, UnitNominals, decode_instance_request, encode_instance_request,
+    CHECKED_MEMBER_INSTANCE, CallableDefaultInstanceRecord, ExternalFunction, Function, UnitNominals,
+    decode_callable_default_instance, decode_instance_request, encode_callable_default_instance,
+    encode_instance_request,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -21,6 +23,7 @@ use internal_models_native::compiler_records::RUNTIME_INSTANCE_IDENTITY;
 use sha2::{Digest, Sha256};
 
 use crate::compiler_record_adapters::{checked_type, checked_type_matches_native, native_checked_type};
+use crate::generic_callable_defaults::{encode_supplier, restore_supplier};
 use crate::nominal_frames::closed_type;
 use crate::nominal_records::retain_named_scalar;
 use crate::plan_product_inputs::{
@@ -30,7 +33,7 @@ use crate::plan_product_inputs::{
 use crate::program_context::ProgramContext;
 use crate::scalar_store::{ProductEvent, report_scalar, report_scalar_refusal, reported, retained_scalar};
 use crate::trace_channel::frame_product;
-use crate::type_parameters::{Instance, request_instance};
+use crate::type_parameters::{Instance, request_instance_with_defaults};
 
 /// Separates a closed instance's request identity from its generic body's checked witness in the product key.
 const INSTANCE_FUNCTION: &str = "incan.instance-function/2";
@@ -103,12 +106,21 @@ fn encode_named_request(request: &Instance, declaration: &str) -> Result<Vec<u8>
         }
         arguments.push(argument);
     }
-    encode_instance_request(
-        declaration,
-        &arguments,
-        &request.owned_callable_slots,
-        request.original_callable,
-    )
+    if request.callable_defaults.is_empty() {
+        return encode_instance_request(
+            declaration,
+            &arguments,
+            &request.owned_callable_slots,
+            request.original_callable,
+        );
+    }
+    encode_callable_default_instance(CallableDefaultInstanceRecord {
+        declaration: declaration.to_owned(),
+        arguments,
+        owned_callable_slots: request.owned_callable_slots.clone(),
+        original_callable: request.original_callable,
+        default_sources: request.callable_defaults.iter().map(encode_supplier).collect(),
+    })
 }
 
 /// Encode each request against the one checker-qualified table for this invocation.
@@ -274,7 +286,27 @@ pub fn restore_requests(
 ) -> Option<Vec<Instance>> {
     let mut restored = Vec::new();
     for row in encoded {
-        let (declaration, authored, slots, original) = decode_instance_request(row).ok()?;
+        let (declaration, authored, slots, original, defaults) = match decode_instance_request(row) {
+            Ok((declaration, authored, slots, original)) => (declaration, authored, slots, original, Vec::new()),
+            Err(_) => {
+                let record = decode_callable_default_instance(row).ok()?;
+                let defaults = record
+                    .default_sources
+                    .into_iter()
+                    .map(|source| restore_supplier(context, program, source))
+                    .collect::<Option<Vec<_>>>()?;
+                if defaults.windows(2).any(|pair| pair[0].slot >= pair[1].slot) {
+                    return None;
+                }
+                (
+                    record.declaration,
+                    record.arguments,
+                    record.owned_callable_slots,
+                    record.original_callable,
+                    defaults,
+                )
+            }
+        };
         let position = if let Some(member) = declaration.strip_prefix(DEPENDENCY_MEMBER_REQUEST) {
             let (identity, frame) = member.rsplit_once('|')?;
             let identity = decode_incan_symbol_identity(identity).ok()??;
@@ -289,7 +321,11 @@ pub fn restore_requests(
         for ty in &authored {
             arguments.push(native_checked_type(ty).ok()?);
         }
-        request_instance(&mut restored, &context.bodies[position], arguments, slots, original);
+        let body = &context.bodies[position];
+        if defaults.iter().any(|source| source.slot >= body.params.len()) {
+            return None;
+        }
+        request_instance_with_defaults(&mut restored, body, arguments, slots, original, defaults);
     }
     Some(restored)
 }
@@ -471,7 +507,11 @@ fn dependency_witness(body: &Body, program: &ProgramContext) -> Result<Option<st
 }
 
 /// Restore one uniquely matching overload. Older unsigned requests require a unique declaration.
-fn template_position(context: &BodyIrModule, program: Option<&ProgramContext>, declaration: &str) -> Option<usize> {
+pub(crate) fn template_position(
+    context: &BodyIrModule,
+    program: Option<&ProgramContext>,
+    declaration: &str,
+) -> Option<usize> {
     let name = declaration.split('|').next().unwrap_or_default();
     if let Some(program) = program.filter(|program| program.body_indices.count == context.bodies.len()) {
         let mut positions = program

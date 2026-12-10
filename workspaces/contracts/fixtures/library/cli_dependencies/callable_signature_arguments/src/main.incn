@@ -5,8 +5,10 @@
 #   hell
 #   3
 #   3
+#   hell
+#   he
 
-from pub::formatters import Counter, Holder, count_through, render_through
+from pub::formatters import Counter, Holder, count_through, render_default, render_through, slice_published
 
 
 def slice(text: str, /, *, limit: int = 4) -> str:
@@ -25,3 +27,5 @@ def main() -> None:
     println(count_through(count))
     counter = Counter(count=count)
     println(counter.count(1, 2, label="example"))
+    println(render_default(slice))
+    println(render_default(slice_published))

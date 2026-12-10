@@ -398,6 +398,10 @@ impl TypeChecker {
                     .map(move |decorator| (decorator.span, function.name.as_str()))
             })
             .collect();
+        self.record_decorator_identity_results(
+            functions.values().flat_map(|function| &function.decorators),
+            &functions,
+        );
 
         // ---- Context: the decorator chains of `self` methods ----
         let mut plan = ReceiverPlan::default();
@@ -411,6 +415,7 @@ impl TypeChecker {
                 _ => continue,
             };
             for method in methods {
+                self.record_decorator_identity_results(&method.node.decorators, &functions);
                 if method.node.receiver == Some(Receiver::Mutable) {
                     continue;
                 }
@@ -446,6 +451,96 @@ impl TypeChecker {
                 },
             );
         }
+    }
+
+    /// Prove which erased decorators preserve the input's exact callable value. Their initializer evaluates the
+    /// application with its ordinary effects and can retain the original function item in module storage.
+    fn record_decorator_identity_results<'a>(
+        &mut self,
+        decorators: impl IntoIterator<Item = &'a Spanned<Decorator>>,
+        functions: &HashMap<Span, &FunctionDecl>,
+    ) {
+        for decorator in decorators {
+            let Some(application) = self
+                .type_info
+                .declarations
+                .body_ir_decorator_applications
+                .get(&decorator.span)
+            else {
+                continue;
+            };
+            let callable = application
+                .callable_type
+                .stored_callable_signature()
+                .unwrap_or(&application.callable_type);
+            let ResolvedType::Function(parameters, _) = callable else {
+                continue;
+            };
+            let [accepted] = parameters.as_slice() else {
+                continue;
+            };
+            if !matches!(
+                accepted.ty.stored_callable_signature().unwrap_or(&accepted.ty),
+                ResolvedType::Function(..)
+            ) {
+                continue;
+            }
+            let Some(selected) = self.local_function_declaration_span(decorator.span) else {
+                continue;
+            };
+            let retains_item = if decorator.node.is_call {
+                self.known_callable_return_values(selected, functions)
+                    .is_some_and(|returned| {
+                        returned.iter().all(|value| {
+                            self.local_function_declaration_span(value.span)
+                                .is_some_and(|span| self.returns_own_callable_input(span, functions))
+                        })
+                    })
+            } else {
+                self.returns_own_callable_input(selected, functions)
+            };
+            if retains_item {
+                self.type_info
+                    .declarations
+                    .body_ir_decorator_identity_results
+                    .insert(decorator.span);
+            }
+        }
+    }
+
+    /// Read the complete set of observed returns from a local declaration whose execution has no decorator layer.
+    fn known_callable_return_values(
+        &self,
+        span: Span,
+        functions: &HashMap<Span, &FunctionDecl>,
+    ) -> Option<&[ReturnedValue]> {
+        let declaration = functions.get(&span)?;
+        if declaration.is_async() || !declaration.decorators.is_empty() {
+            return None;
+        }
+        self.receiver_plan_inputs
+            .returned_values
+            .get(&span)
+            .filter(|returned| !returned.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    /// Require every normal return to read the identical immutable parameter resolved in this declaration.
+    fn returns_own_callable_input(&self, span: Span, functions: &HashMap<Span, &FunctionDecl>) -> bool {
+        let Some([parameter]) = functions.get(&span).map(|declaration| declaration.params.as_slice()) else {
+            return false;
+        };
+        !parameter.node.is_mut
+            && self
+                .known_callable_return_values(span, functions)
+                .is_some_and(|returned| {
+                    returned.iter().all(|value| {
+                        self.type_info.resolved_identity(value.span).is_some_and(|identity| {
+                            identity.kind == SemanticSourceTargetKind::Parameter
+                                && identity.declaration_span == parameter.span
+                        })
+                    })
+                })
     }
 
     /// Plan one decorator of a `self` method: the decorator or factory itself, the decorators a factory returns, and

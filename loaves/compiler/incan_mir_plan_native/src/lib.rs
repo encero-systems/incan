@@ -51,8 +51,9 @@ pub use records::interface_parts::{
     interface_module_id, interface_modules, valid_interface_digest,
 };
 pub use records::layout::{
-    decode_enums, decode_instance_request, decode_models, decode_zip_carriers, encode_checked_layout, encode_enums,
-    encode_instance_request, encode_models, encode_zip_carriers,
+    CallableDefaultInstanceRecord, CallableDefaultSourceRecord, decode_callable_default_instance, decode_enums,
+    decode_instance_request, decode_models, decode_zip_carriers, encode_callable_default_instance,
+    encode_checked_layout, encode_enums, encode_instance_request, encode_models, encode_zip_carriers,
 };
 pub use records::lowering_events::{
     ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, AdmittedModule, AdmittedPlacement, EventPosition,

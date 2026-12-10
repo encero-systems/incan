@@ -373,7 +373,14 @@ fn initializer(
         else {
             break;
         };
-        value = replacement;
+        if !builder
+            .type_info
+            .declarations
+            .body_ir_decorator_identity_results
+            .contains(&decorator.span)
+        {
+            value = replacement;
+        }
     }
 
     // ---- Context: the completed once-initialized replacement frame ----

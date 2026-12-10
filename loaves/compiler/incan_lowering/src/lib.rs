@@ -82,6 +82,7 @@ mod generator_clauses;
 mod generator_consumers;
 mod generator_expressions;
 mod generators;
+mod generic_callable_defaults;
 mod generic_callables;
 mod generic_enums;
 mod generic_layouts;
