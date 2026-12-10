@@ -1,11 +1,12 @@
 //! Indexed declarations shared by compact preflight and the rustc adapter.
 
-use incan_mir_plan_native::FunctionSlot;
+use incan_mir_plan_native::{FunctionSlot, Local, ZipCarrier};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::plan::{
-    Callee, EnumDeclaration, ExternalFunction, Function, GenericEnumDeclaration, GenericModelDeclaration,
-    ModelDeclaration, NativeAttribute, Parameter, Plan, PlanType, SourceSpan, StaticCell,
+    Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, Function, GenericEnumDeclaration,
+    GenericModelDeclaration, ModelDeclaration, NativeAttribute, Operand, OperandKind, Parameter, Plan, PlanType,
+    RvalueKind, SourceSpan, StatementKind, StaticCell, TerminatorKind,
 };
 
 /// Stable positions in a compilation's native declaration roster. Metadata may refine values at the same positions.
@@ -92,6 +93,92 @@ impl<'a> From<&'a Function> for CallableDeclaration<'a> {
             retained_result_source: function.retained_result_source,
             leading_slots: [function.locals.first(), function.locals.get(1)].map(|slot| slot.map(|local| &local.ty)),
         }
+    }
+}
+
+/// Unit-wide declarations needed by native linkage and injected metadata.
+pub(crate) struct NativeUnitDeclarations<'a> {
+    pub(crate) models: &'a [ModelDeclaration],
+    pub(crate) enums: &'a [EnumDeclaration],
+    pub(crate) externals: &'a [ExternalFunction],
+    pub(crate) zip_carriers: &'a [ZipCarrier],
+}
+
+impl<'a> From<&'a Plan> for NativeUnitDeclarations<'a> {
+    /// Lend the unit's declaration tables independently of its executable products.
+    fn from(plan: &'a Plan) -> Self {
+        Self {
+            models: &plan.models,
+            enums: &plan.enums,
+            externals: &plan.externals,
+            zip_carriers: &plan.zip_carriers,
+        }
+    }
+}
+
+/// A native requirement already selected by one body producer, in source execution order.
+pub(crate) enum NativeDeclarationUse<'a> {
+    /// A Rust constant whose path must bind in this unit.
+    RustItem(&'a str),
+    /// A compiler-owned operation with a native declaration or metadata obligation.
+    Call(&'a Callee),
+}
+
+/// The body producer's owned ABI effects and borrowed checked storage for one declaration.
+pub(crate) struct NativeBodyDeclarations<'a> {
+    pub(crate) callable: CallableDeclaration<'a>,
+    pub(crate) locals: &'a [Local],
+    pub(crate) uses: Vec<NativeDeclarationUse<'a>>,
+}
+
+impl<'a> NativeBodyDeclarations<'a> {
+    /// Project a retained product's native requirements once. The declaration reader receives only these effects
+    /// and never reads the blocks. A generated spawn carries captures exactly when its constructor has parameters.
+    pub(crate) fn from_product(function: &'a Function) -> Self {
+        let callable = CallableDeclaration::from(function);
+        let mut uses = Vec::new();
+        for block in &function.blocks {
+            for statement in &block.statements {
+                if let StatementKind::Assign(_, value) = &statement.kind
+                    && let RvalueKind::Use(Operand {
+                        kind: OperandKind::Literal(Constant::RustItem(path, _)),
+                        ..
+                    }) = &value.kind
+                {
+                    uses.push(NativeDeclarationUse::RustItem(path));
+                }
+            }
+            if let TerminatorKind::Call(callee, ..) = &block.terminator.kind
+                && retained_native_requirement(&callee.kind, !callable.parameters.is_empty())
+            {
+                uses.push(NativeDeclarationUse::Call(callee));
+            }
+        }
+        Self {
+            callable,
+            locals: &function.locals,
+            uses,
+        }
+    }
+}
+
+/// Select native declaration effects. Ordinary planned or already-declared external calls add no body effects.
+fn retained_native_requirement(callee: &CalleeKind, has_parameters: bool) -> bool {
+    match callee {
+        CalleeKind::SpawnGenerator(..) => has_parameters,
+        CalleeKind::StaticLoad(_)
+        | CalleeKind::StaticMethod(..)
+        | CalleeKind::LinkedStaticMethod(..)
+        | CalleeKind::ClosureBody(..)
+        | CalleeKind::ClosureBodyOnce(..)
+        | CalleeKind::SharedCallableBody(_)
+        | CalleeKind::FormatValue(..)
+        | CalleeKind::FieldMetadata(..)
+        | CalleeKind::InstallPanicHook(_)
+        | CalleeKind::Foreign(_)
+        | CalleeKind::CloneEnum(..)
+        | CalleeKind::CloneModel(..) => true,
+        _ => false,
     }
 }
 
