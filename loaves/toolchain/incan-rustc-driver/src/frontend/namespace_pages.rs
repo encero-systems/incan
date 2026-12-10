@@ -366,17 +366,11 @@ impl NamespacePages {
         )
         .in_scope(|| self.decode_body_view(&record.body_ir, source, &mut executable_scopes))?;
         if !header.lowering_inputs.is_empty() {
-            let mut owners = HashMap::with_capacity(body_ir.bodies.len());
-            for body in &body_ir.bodies {
-                owners
-                    .entry(&body.direct_call_id)
-                    .and_modify(|unique| *unique = false)
-                    .or_insert(true);
-            }
+            let owners = graph_witness_owners(&body_ir);
             if header
                 .lowering_inputs
                 .iter()
-                .any(|(owner, _)| owners.get(owner) != Some(&true))
+                .any(|(owner, _)| owners.get(owner.path()).copied().flatten() != Some(owner.kind()))
             {
                 return Err(RecordAdapterFault::InvalidField(
                     "graph namespace lowering witness does not select exactly one Body IR owner".into(),
@@ -798,16 +792,11 @@ fn admit_namespace(
     let body_span = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::decode_namespace_body_ir", module = source, bytes = record.body_ir.0.as_bytes().len()).entered();
     let body_ir = decode_body(&record.body_ir)?;
     drop(body_span);
-    // Join witnesses by exact kernel owner path once per namespace. Duplicate declarations stay ambiguous.
-    let mut owners = std::collections::HashMap::new();
-    if !record.lowering_inputs.is_empty() {
-        for body in &body_ir.bodies {
-            owners
-                .entry(body.direct_call_id.path())
-                .and_modify(|found| *found = None)
-                .or_insert(Some(&body.direct_call_id));
-        }
-    }
+    let owners = if record.lowering_inputs.is_empty() {
+        HashMap::new()
+    } else {
+        graph_witness_owners(&body_ir)
+    };
     let mut lowering_inputs = Vec::with_capacity(record.lowering_inputs.len());
     for input in record.lowering_inputs {
         let [owner, witness]: [String; 2] = input.try_into().map_err(|_| {
@@ -815,8 +804,8 @@ fn admit_namespace(
                 "graph namespace lowering witness has the wrong field count".into(),
             )
         })?;
-        let id = match owners.get(owner.as_str()) {
-            Some(Some(id)) => *id,
+        let kind = match owners.get(owner.as_str()) {
+            Some(Some(kind)) => *kind,
             Some(None) => {
                 return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
                     "graph namespace lowering witness names multiple Body IR owners".into(),
@@ -828,7 +817,7 @@ fn admit_namespace(
                 ));
             }
         };
-        lowering_inputs.push((id.clone(), witness));
+        lowering_inputs.push((incan_semantics_core::CompilerNodeId::new(kind, owner), witness));
     }
     let call_reads = record
         .call_reads
@@ -858,6 +847,20 @@ fn admit_namespace(
         interface_digest,
         wire_bytes,
     )))
+}
+
+/// Join wire witnesses to exactly one checked role in the admitted namespace.
+fn graph_witness_owners(
+    module: &incan_semantics_core::body_ir::BodyIrModule,
+) -> HashMap<std::borrow::Cow<'_, str>, Option<incan_semantics_core::CompilerNodeKind>> {
+    let mut owners = HashMap::with_capacity(module.bodies.len());
+    for (body, role) in module.executable_roles() {
+        owners
+            .entry(role.record_owner(&body.direct_call_id))
+            .and_modify(|kind| *kind = None)
+            .or_insert(Some(body.direct_call_id.kind()));
+    }
+    owners
 }
 
 /// The worker host's frame reference for one admitted namespace reference: the same fields in the Rust record model,

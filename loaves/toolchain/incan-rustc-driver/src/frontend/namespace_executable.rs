@@ -64,14 +64,6 @@ impl NamespaceExecutableFrames {
         for (position, body) in roster.bodies.iter().enumerate() {
             add_slot(&mut owners, body, position);
         }
-        for (index, (owner, _)) in header.lowering_inputs.iter().enumerate() {
-            let Some([slot]) = owners.get_mut(owner).map(Vec::as_mut_slice) else {
-                return Err("graph namespace lowering witness does not select exactly one Body IR owner".into());
-            };
-            if slot.witness.replace(index).is_some() {
-                return Err("graph namespace repeats a selected lowering witness".into());
-            }
-        }
         let mut specialized: BTreeMap<CheckedBodyRole, BTreeMap<CompilerNodeId, Vec<BodySlot>>> = BTreeMap::new();
         for (position, storage) in roster.static_declarations.iter().enumerate() {
             if let StaticInitializer::Computed(initializer) = &storage.initial {
@@ -96,6 +88,7 @@ impl NamespaceExecutableFrames {
                 );
             }
         }
+        admit_witnesses(&mut owners, &mut specialized, &header.lowering_inputs)?;
         Ok(Self {
             reference,
             access,
@@ -148,9 +141,9 @@ impl NamespaceExecutableFrames {
     }
 
     /// Lend the header's authenticated witness without opening the checked-body row.
-    pub(super) fn witness(&self, frame: &Body) -> Result<Option<&str>, String> {
+    pub(super) fn witness(&self, frame: &Body, role: CheckedBodyRole) -> Result<Option<&str>, String> {
         Ok(self
-            .slot(frame, CheckedBodyRole::Callable)?
+            .slot(frame, role)?
             .witness
             .map(|index| self.witnesses[index].1.as_str()))
     }
@@ -218,6 +211,28 @@ impl NamespaceExecutableFrames {
     }
 }
 
+/// Bind witness rows to exact checked addresses without opening or looking up any executable value.
+fn admit_witnesses(
+    owners: &mut BTreeMap<CompilerNodeId, Vec<BodySlot>>,
+    specialized: &mut BTreeMap<CheckedBodyRole, BTreeMap<CompilerNodeId, Vec<BodySlot>>>,
+    inputs: &[(CompilerNodeId, String)],
+) -> Result<(), String> {
+    for (index, (owner, _)) in inputs.iter().enumerate() {
+        let slots = owners.get_mut(owner).or_else(|| {
+            specialized
+                .iter_mut()
+                .find_map(|(&role, frames)| frames.get_mut(&role.direct_owner(owner)?))
+        });
+        let Some([slot]) = slots.map(Vec::as_mut_slice) else {
+            return Err("graph namespace lowering witness does not select exactly one Body IR owner".into());
+        };
+        if slot.witness.replace(index).is_some() {
+            return Err("graph namespace repeats a selected lowering witness".into());
+        }
+    }
+    Ok(())
+}
+
 /// Retain a selected owner and its checked address without opening the executable row.
 fn add_slot(owners: &mut BTreeMap<CompilerNodeId, Vec<BodySlot>>, body: &Body, position: usize) {
     owners.entry(body.direct_call_id.clone()).or_default().push(BodySlot {
@@ -226,4 +241,45 @@ fn add_slot(owners: &mut BTreeMap<CompilerNodeId, Vec<BodySlot>>, body: &Body, p
         witness: None,
         template: OnceLock::new(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BodySlot, admit_witnesses};
+    use incan_semantics_core::CompilerNodeId;
+    use incan_semantics_core::executable_representation::CheckedBodyRole;
+    use std::collections::BTreeMap;
+
+    /// An original and its initializer can share a direct-call owner while selecting different authenticated inputs.
+    #[test]
+    fn graph_lowering_witnesses_select_exact_executable_roles() -> Result<(), String> {
+        let owner = CompilerNodeId::declaration("lease", "echo");
+        let slots = || {
+            BTreeMap::from([(
+                owner.clone(),
+                vec![BodySlot {
+                    position: 0,
+                    canonical: None,
+                    witness: None,
+                    template: Default::default(),
+                }],
+            )])
+        };
+        let mut callables = slots();
+        let original = CheckedBodyRole::OriginalCallable;
+        let initializer = CheckedBodyRole::DecoratorInitializer;
+        let mut roles = BTreeMap::from([(original, slots()), (initializer, slots())]);
+        let inputs = [
+            (initializer.record_node(&owner).into_owned(), "init".into()),
+            (owner.clone(), "wrapper".into()),
+            (original.record_node(&owner).into_owned(), "original".into()),
+        ];
+        admit_witnesses(&mut callables, &mut roles, &inputs)?;
+        assert_eq!(roles[&initializer][&owner][0].witness, Some(0));
+        assert_eq!(callables[&owner][0].witness, Some(1));
+        assert_eq!(roles[&original][&owner][0].witness, Some(2));
+        let missing = CheckedBodyRole::StaticInitializer.record_node(&owner).into_owned();
+        assert!(admit_witnesses(&mut callables, &mut roles, &[(missing, "wrong role".into())]).is_err());
+        Ok(())
+    }
 }

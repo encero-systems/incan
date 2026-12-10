@@ -77,6 +77,21 @@ impl CheckedBodyRole {
         }
     }
 
+    /// Identify the checked input record while preserving the original declaration kind.
+    pub fn record_node(self, owner: &CompilerNodeId) -> Cow<'_, CompilerNodeId> {
+        match self.record_owner(owner) {
+            Cow::Borrowed(_) => Cow::Borrowed(owner),
+            Cow::Owned(path) => Cow::Owned(CompilerNodeId::new(owner.kind(), path)),
+        }
+    }
+
+    /// Recover the direct-call owner from the matching role's checked record address.
+    pub fn direct_owner(self, address: &CompilerNodeId) -> Option<CompilerNodeId> {
+        let role = self.qualifier()?;
+        let path = address.path().strip_suffix(role)?.strip_suffix('/')?;
+        Some(CompilerNodeId::new(address.kind(), path))
+    }
+
     /// Address a role in the existing archive catalog without changing the source identity in its checked frame.
     fn catalog_identity(self, owner: &CanonicalSymbolId) -> Cow<'_, CanonicalSymbolId> {
         let Some(role) = self.qualifier() else {

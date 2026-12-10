@@ -587,14 +587,16 @@ impl PreparedOrdinaryFrames {
             return Err("missing generated ordinary frame input".into());
         };
         let frame = self.frame(*address, selected.source)?;
-        let Some(identity) = self.program.recorded.executable_identity(frame.body, address.role())? else {
+        let role = address.role();
+        let Some(identity) = self.program.recorded.executable_identity(frame.body, role)? else {
             return Ok(None);
         };
+        let owner = role.record_node(&frame.body.direct_call_id);
         let digest = semantic_digest(&(
             "incan.checked-native-body/1",
             &frame.body.canonical,
-            &frame.body.direct_call_id,
-            self.checked_witnesses.get(&frame.body.direct_call_id),
+            owner.as_ref(),
+            self.checked_witnesses.get(owner.as_ref()),
             identity,
             frame.file,
             self.program.overflow_checks,

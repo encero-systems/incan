@@ -39,9 +39,21 @@ impl NamespaceExecutableSource for SelectedExecutable {
         self.frames.includes(frame, role)
     }
 
-    /// Identify this frame from the same selected namespace whose body reader will authorize it.
+    /// Identify the visible callable through the same authority as its independently executable roles.
     fn identity(&self, frame: &Body) -> Result<Option<CheckedExecutableIdentity<'_>>, String> {
-        Ok(self.frames.witness(frame)?.map(CheckedExecutableIdentity::Namespace))
+        self.identity_for_role(frame, CheckedBodyRole::Callable)
+    }
+
+    /// Identify a checked role from the header whose executable reader will authorize its statements.
+    fn identity_for_role<'a>(
+        &'a self,
+        frame: &Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        Ok(self
+            .frames
+            .witness(frame, role)?
+            .map(CheckedExecutableIdentity::Namespace))
     }
 
     /// Rejoin the executable statements, panic sites and lexical scope tree to the prepared frame.

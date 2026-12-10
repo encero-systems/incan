@@ -100,7 +100,7 @@ pub struct GraphNamespaceHeader {
     pub interface: Arc<dyn GraphNamespaceInterface>,
     /// Exact external declarations the ordinary checker selected for executable dependency resolution.
     pub package_roots: Arc<[incan_semantics_core::CanonicalSymbolId]>,
-    /// Stable Body IR owner ids paired with the lowering witnesses authenticated by this namespace's cold check.
+    /// Checked executable addresses paired with the lowering witnesses authenticated by this namespace.
     pub lowering_inputs: Arc<[(incan_semantics_core::CompilerNodeId, String)]>,
     /// Independently authenticated input for replaying the source namespace's imported calls.
     pub planning: Option<Arc<dyn NamespacePlanningSource>>,
