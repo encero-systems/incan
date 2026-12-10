@@ -51,9 +51,7 @@ impl NamespaceExecutableSource for SelectedExecutable {
         let mut body = source
             .into_owned()
             .rejoin(frame, callable && has_deferred_declaration(frame));
-        if callable {
-            apply_body_call_rebindings(&mut body, &self.rebindings, true);
-        }
+        apply_body_call_rebindings(&mut body, &self.rebindings, true);
         Ok(body)
     }
 
@@ -118,7 +116,7 @@ fn receiver_calls(module: &BodyIrModule) -> Vec<NamespaceReceiverCall> {
 /// Keep the first calling position and whether a named function call selected each exact dependency.
 pub(super) fn call_sites(module: &BodyIrModule) -> Vec<NamespaceCallSite> {
     let mut sites = BTreeMap::new();
-    for body in &module.bodies {
+    for (body, _) in module.executable_roles() {
         find_checked_call(&body.block.stmts, &mut |callee, span| {
             let (target, named) = match callee {
                 Callee::Function(CallableTarget::Named(call)) => (call.canonical.as_ref(), true),

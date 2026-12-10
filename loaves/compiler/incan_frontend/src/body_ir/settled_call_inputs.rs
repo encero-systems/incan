@@ -179,12 +179,11 @@ impl SettledCallInputs {
         matches!(decode_incan_symbol_identity(target), Ok(Some(id)) if matches!(id.origin, SymbolOrigin::Package { .. }))
     }
 
-    /// The settled reads the bodies of `module` make: one per calling body and direct function or method target indexed
-    /// here, with that target's contract digest, deduplicated and sorted.
+    /// The settled reads each executable role makes, deduplicated and sorted by its owner and the called declaration.
     pub fn reads(&self, module: &mut bir::BodyIrModule) -> Vec<SettledCallRead> {
         let mut result = BTreeSet::new();
-        for body in &mut module.bodies {
-            let reader = body.direct_call_id.path();
+        for (body, role) in module.executable_roles_mut() {
+            let reader = role.record_owner(&body.direct_call_id);
             shared_reads::walk_calls_mut(&mut body.block.stmts, &mut |statement| {
                 let bir::StatementKind::Call { callee, .. } = &statement.kind else {
                     return;
@@ -197,7 +196,7 @@ impl SettledCallInputs {
                 if let Some(target) = owner.and_then(|owner| self.by_owner.get(owner)) {
                     if let Some(digest) = self.contracts.get(target) {
                         result.insert(SettledCallRead {
-                            reader: reader.to_owned(),
+                            reader: reader.as_ref().to_owned(),
                             target: target.clone(),
                             digest: digest.clone(),
                         });

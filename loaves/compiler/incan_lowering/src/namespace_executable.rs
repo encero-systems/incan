@@ -357,9 +357,7 @@ impl RecordedLayouts {
         writer: impl Write,
         modules: impl IntoIterator<Item = &'a BodyIrModule>,
     ) -> Result<Option<UnitBodySpool>, String> {
-        let roles = modules
-            .into_iter()
-            .flat_map(crate::nominal_frames::checked_executable_roles);
+        let roles = modules.into_iter().flat_map(BodyIrModule::executable_roles);
         self.spool_roles(writer, roles)
     }
 

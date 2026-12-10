@@ -163,7 +163,7 @@ impl RecordedPlanFrames {
                     .get_or_init(|| source.read_nominal_frames())
                     .as_ref()
                     .map_err(Clone::clone)?,
-                (role == CheckedBodyRole::Callable).then_some(rebound_calls.as_ref()),
+                (!rebound_calls.is_empty()).then_some(rebound_calls.as_ref()),
             ),
         };
         let owner = role.record_owner(&body.direct_call_id);

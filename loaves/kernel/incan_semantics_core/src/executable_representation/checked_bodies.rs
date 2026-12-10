@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::CompilerNodeId;
+use crate::body_ir::{BodyIrModule, StaticInitializer};
 use crate::wire_digest::WireDigest;
 
 use super::crumb_projection::{self, Kind};
@@ -89,6 +90,47 @@ impl CheckedBodyRole {
         let mut address = owner.clone();
         address.declaration_span = address.declaration_span.with_expansion(Some(digest.finalize().into()));
         Cow::Owned(address)
+    }
+}
+
+impl BodyIrModule {
+    /// Borrow each independently executable checked contribution in declaration order.
+    pub fn executable_roles(&self) -> impl Iterator<Item = (&Body, CheckedBodyRole)> {
+        let callables = self.bodies.iter().map(|body| (body, CheckedBodyRole::Callable));
+        let statics = self.static_declarations.iter().filter_map(|cell| match &cell.initial {
+            StaticInitializer::Computed(body) => Some((body.as_ref(), CheckedBodyRole::StaticInitializer)),
+            _ => None,
+        });
+        let decorators = self.decorated_bindings.iter().flat_map(|binding| {
+            std::iter::once((&binding.original_body, CheckedBodyRole::OriginalCallable)).chain(
+                binding
+                    .initializer
+                    .as_deref()
+                    .map(|body| (body, CheckedBodyRole::DecoratorInitializer)),
+            )
+        });
+        callables.chain(statics).chain(decorators)
+    }
+
+    /// Mutate authorized checked body fields in the same role order as the read-only roster.
+    pub fn executable_roles_mut(&mut self) -> impl Iterator<Item = (&mut Body, CheckedBodyRole)> {
+        let callables = self.bodies.iter_mut().map(|body| (body, CheckedBodyRole::Callable));
+        let statics = self
+            .static_declarations
+            .iter_mut()
+            .filter_map(|cell| match &mut cell.initial {
+                StaticInitializer::Computed(body) => Some((body.as_mut(), CheckedBodyRole::StaticInitializer)),
+                _ => None,
+            });
+        let decorators = self.decorated_bindings.iter_mut().flat_map(|binding| {
+            std::iter::once((&mut binding.original_body, CheckedBodyRole::OriginalCallable)).chain(
+                binding
+                    .initializer
+                    .as_deref_mut()
+                    .map(|body| (body, CheckedBodyRole::DecoratorInitializer)),
+            )
+        });
+        callables.chain(statics).chain(decorators)
     }
 }
 

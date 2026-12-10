@@ -46,7 +46,7 @@ impl<'a> DependencyCallTargets<'a> {
         if let Some(targets) = selected {
             let changed = self.select(authored, targets);
             if !changed.is_empty() {
-                for body in &mut module.bodies {
+                for (body, _) in module.executable_roles_mut() {
                     apply_body_call_rebindings(body, &changed, true);
                 }
             }
@@ -130,7 +130,7 @@ pub fn retained_dependency_call_targets(module: &mut bir::BodyIrModule) -> BTree
 
 /// Visit exact imported call slots, including source parameter defaults of each published body.
 fn visit_dependency_targets(module: &mut bir::BodyIrModule, visit: &mut impl FnMut(&mut CanonicalSymbolId)) {
-    for body in &mut module.bodies {
+    for (body, _) in module.executable_roles_mut() {
         refresh_statements(&mut body.block.stmts, visit);
         visit_parameter_defaults(body, visit);
     }
@@ -240,7 +240,7 @@ mod tests {
         CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
     };
 
-    /// A retained importer follows the current dependency declaration after a signature-preserving body edit.
+    /// Every retained executable role follows the selected dependency after a signature-preserving body edit.
     #[test]
     fn retained_import_call_rebinds_after_dependency_body_edit() -> Result<(), String> {
         let previous = identity("dependency", "parse_version", 10, 80);
@@ -248,9 +248,34 @@ mod tests {
         let mut dependency = bir::BodyIrModule::declarations_only("dependency.incn".to_owned());
         dependency.bodies.push(body(current.clone(), None));
         let mut importer = bir::BodyIrModule::declarations_only("main.incn".to_owned());
-        importer
-            .bodies
-            .push(body(identity("main", "main", 0, 40), Some(previous)));
+        let visible = body(identity("main", "main", 0, 40), Some(previous.clone()));
+        importer.decorated_bindings.push(bir::DecoratedBinding {
+            original_body: visible.clone(),
+            initializer: Some(Box::new(visible.clone())),
+            initialization: bir::DecoratedInitialization::PerInstantiation,
+        });
+        importer.bodies.push(visible);
+        let cell = identity("main", "stored", 42, 59);
+        importer.static_declarations.push(bir::StaticDeclaration {
+            canonical: cell.clone(),
+            ty: IncanType::Primitive(IncanPrimitiveType::Unit),
+            initial: bir::StaticInitializer::Computed(Box::new(body(cell, Some(previous.clone())))),
+        });
+
+        let mut original = bir::BodyIrModule::declarations_only("dependency.incn".to_owned());
+        original.bodies.push(body(previous, None));
+        let settled = crate::body_ir::SettledCallInputs::from_modules(&[original])?;
+        let called_by: std::collections::BTreeSet<_> = settled
+            .reads(&mut importer)
+            .into_iter()
+            .map(|read| read.reader)
+            .collect();
+        let expected: std::collections::BTreeSet<_> = importer
+            .executable_roles()
+            .map(|(body, role)| role.record_owner(&body.direct_call_id).into_owned())
+            .collect();
+        assert_eq!(expected.len(), 4);
+        assert_eq!(called_by, expected);
 
         let loaded = [dependency];
         let targets = DependencyCallTargets::new(&loaded);
@@ -261,18 +286,15 @@ mod tests {
         let selected: Vec<_> = retained_dependency_call_targets(&mut importer).into_iter().collect();
         assert!(targets.refresh(&mut importer, &[], Some(&selected)).is_empty());
 
-        let Some(statement) = importer.bodies.first().and_then(|body| body.block.stmts.first()) else {
-            return Err("retained importer has no call statement".to_owned());
-        };
-        let bir::StatementKind::Call {
-            callee: bir::Callee::Function(bir::CallableTarget::Named(target)),
-            ..
-        } = &statement.kind
-        else {
-            return Err("retained importer call changed shape".to_owned());
-        };
-        if target.canonical.as_ref() != Some(&current) {
-            return Err("retained importer kept the dependency's previous canonical locator".to_owned());
+        for (frame, role) in importer.executable_roles() {
+            let Some(bir::StatementKind::Call {
+                callee: bir::Callee::Function(bir::CallableTarget::Named(target)),
+                ..
+            }) = frame.block.stmts.first().map(|statement| &statement.kind)
+            else {
+                return Err("retained importer call changed shape".to_owned());
+            };
+            assert_eq!(target.canonical.as_ref(), Some(&current), "{role:?}");
         }
         Ok(())
     }
