@@ -410,7 +410,7 @@ pub(super) fn retain_module_representations(
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     let declared_slots = module.trait_implementations.len();
-    retain_authored_standard_dispatch(module, type_info);
+    retain_checked_standard_dispatch(module, type_info);
     source_comparison::retain_equality_witnesses(module, declared_slots);
     let opaque_carriers = opaque_returns::collect(module, type_info);
     // Retain source trait annotations before local opaque propagation replaces return types with model witnesses.
@@ -422,10 +422,10 @@ pub(super) fn retain_module_representations(
     union_layouts::retain(module);
 }
 
-/// Publish the checked standard slots supplied by authored methods so direct and native collection operations
-/// select the same equality body. A written adoption already has its own checked record.
-fn retain_authored_standard_dispatch(module: &mut bir::BodyIrModule, type_info: &TypeCheckInfo) {
-    for checked in &type_info.declarations.authored_standard_implementations {
+/// Publish checked implicit standard slots through the same retained dispatch as written adoptions. Direct calls,
+/// codec defaults, and native collection operations then select the exact checked body of their retained owner.
+fn retain_checked_standard_dispatch(module: &mut bir::BodyIrModule, type_info: &TypeCheckInfo) {
+    for checked in &type_info.declarations.checked_standard_implementations {
         let owner_retained = module
             .nominal_declarations
             .iter()

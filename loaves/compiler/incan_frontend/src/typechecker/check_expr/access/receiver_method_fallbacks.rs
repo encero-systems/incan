@@ -8,6 +8,7 @@ use super::{
     trait_bounds,
 };
 use crate::typechecker::check_expr::uncallable_values::callee_spelling;
+use incan_semantics_core::body_ir::TraitImplementation;
 
 impl TypeChecker {
     /// Resolve the receiver's declared methods and carry the selected declaration into missing-method checking.
@@ -296,7 +297,7 @@ impl TypeChecker {
             ResolvedType::RefMut(inner) => (inner.as_ref(), false),
             _ => (receiver_ty, false),
         };
-        self.generated_stored_owner(receiver, protocol)?;
+        let owner = self.generated_stored_owner(receiver, protocol)?;
         let adoption = Self::generated_stored_bound(protocol);
         let prepass = SourceMethodPrepass {
             method: call.method,
@@ -308,7 +309,34 @@ impl TypeChecker {
             expected_return_ty: call.expected_return_ty,
             shared_receiver,
         };
-        self.resolve_unambiguous_adopted_trait_method_without_arg_prepass(&[adoption], &prepass)
+        let errors_before = self.errors.len();
+        let result = self.resolve_unambiguous_adopted_trait_method_without_arg_prepass(&[adoption], &prepass)?;
+        if protocol == stdlib::CRUMB_TRAIT && self.errors.len() == errors_before {
+            self.retain_generated_crumb_default(owner, call.span);
+        }
+        Some(result)
+    }
+
+    /// Retain the checked adoption of this exact default so the ordinary trait lowering can instantiate its body.
+    /// Only an accepted automatic Crumb call reaches this path, and the same owner needs each slot at most once.
+    fn retain_generated_crumb_default(&mut self, receiver: &str, span: Span) {
+        let Some(owner) = self.type_info.checked_nominal_identity(receiver).cloned() else {
+            return;
+        };
+        let Some(method) = self.type_info.resolved_identity(span).cloned() else {
+            return;
+        };
+        let implementation = TraitImplementation {
+            owner,
+            implementation: method.clone(),
+            method,
+            slot_arguments: Vec::new(),
+            type_arguments: Vec::new(),
+        };
+        let retained = &mut self.type_info.declarations.checked_standard_implementations;
+        if !retained.contains(&implementation) {
+            retained.push(implementation);
+        }
     }
 
     /// Apply established builtin receiver policies in order after native, trait-Self and enum dispatch declined.
