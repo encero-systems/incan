@@ -1,6 +1,7 @@
 """Convenient imports of the primitive-owned typed-value protocols and carriers."""
 
 pub from crate.primitives.reflection import (
+    ByteView,
     DecimalValue,
     DecimalValueError,
     DecimalValueErrorKind,
@@ -10,7 +11,10 @@ pub from crate.primitives.reflection import (
     SequenceKind,
     ShapeInfo,
     Source,
+    TextView,
     VariantInfo,
     Walk,
     Walker,
+    byte_view,
+    text_view,
 )

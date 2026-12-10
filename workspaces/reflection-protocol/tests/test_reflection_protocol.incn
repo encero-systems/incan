@@ -11,6 +11,8 @@ from std.primitives.reflection import (
     ShapeInfo,
     Walk,
     Walker,
+    byte_view,
+    text_view,
 )
 from std.reflection import DecimalValue as PublicDecimalValue, ShapeInfo as PublicShapeInfo
 from protocol_test_support import (
@@ -56,8 +58,10 @@ def test_all_scalar_defaults() -> Result[None, str]:
     """An otherwise empty adopter accepts every declared scalar protocol member."""
     mut walker = QuietWalker()
     walker.bool(true)?
-    walker.str("text")?
-    walker.bytes(b"bytes")?
+    text = "text"
+    octets = b"bytes"
+    walker.str(text_view(text))?
+    walker.bytes(byte_view(octets))?
     walker.integer(-170141183460469231731687303715884105728)?
     walker.unsigned(340282366920938463463374607431768211455)?
     walker.float(1.5)?
@@ -247,7 +251,8 @@ model WrittenValue with Reconstruct:
 
     def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
         """Use the written scalar representation through the inherited Walk slot."""
-        return walker.str("written " + self.value)
+        text = "written " + self.value
+        return walker.str(text_view(text))
 
     @staticmethod
     def __shape__() -> ShapeInfo:
@@ -294,6 +299,8 @@ def test_generated_decimal_uses_exact_declared_scale() -> Result[None, str]:
     return Ok(None)
 
 
+const STORED_FROZEN_TEXT: FrozenStr = "baked"
+const STORED_FROZEN_BYTES: FrozenBytes = b"frozen"
 const STORED_FROZEN_LIST: FrozenList[int] = [1, 2]
 const STORED_FROZEN_SET: FrozenSet[int] = {3, 4}
 const STORED_FROZEN_DICT: FrozenDict[int, int] = {5: 6}
@@ -311,7 +318,10 @@ def test_generated_frozen_collections_lend_their_storage() -> Result[None, str]:
     assert len(walker.integers) == 6
     assert walker.integers[4] == 5i128 and walker.integers[5] == 6i128
     visit_stored[bytes, str, RecordingWalker](b"payload", walker)?
-    assert walker.byte_lengths == [7]
+    visit_stored[FrozenStr, str, RecordingWalker](STORED_FROZEN_TEXT, walker)?
+    visit_stored[FrozenBytes, str, RecordingWalker](STORED_FROZEN_BYTES, walker)?
+    assert walker.values == ["baked"]
+    assert walker.byte_lengths == [7, 6]
     return Ok(None)
 
 

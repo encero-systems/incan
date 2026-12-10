@@ -1,7 +1,8 @@
 """A package-owned tagged text format using only the ordinary reflection protocols."""
 
+from rust::std::string import String as RustString
 from std.reflection import (
-    DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, VariantInfo, Walk, Walker,
+    DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, TextView, VariantInfo, Walk, Walker,
 )
 
 
@@ -46,10 +47,10 @@ class TokenWriter with Walker[str]:
         self.tokens.append(str(value))
         return Ok(None)
 
-    def str(mut self, value: str) -> Result[None, str]:
+    def str(mut self, value: TextView) -> Result[None, str]:
         """Emit a string token after its tag."""
         self.tokens.append("text")
-        self.tokens.append(value.clone())
+        self.tokens.append(RustString.from(value.as_str()))
         return Ok(None)
 
     def none(mut self) -> Result[None, str]:

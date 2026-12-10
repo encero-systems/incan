@@ -625,6 +625,7 @@ check/refused/rust_mutable_receiver_requires_mut
 check/refused/rust_trait_impl_bound_does_not_hold
 check/refused/std_async_missing_import
 check/refused/std_reflection_missing_import
+check/refused/stored_protocol_field_path
 check/refused/try_on_non_result
 check/refused/two_mutable_inputs_overlap
 check/refused/type_mismatch
@@ -845,5 +846,7 @@ testing/outcomes/test_none_argument
 testing/outcomes/test_option_payloads
 testing/outcomes/test_unexpected_pass
 testing/std/test_bytes_io
+testing/std/test_crumb_model_identity
 testing/std/test_file_lock
 testing/std/test_file_mapping
+testing/std/test_reflection_protocol

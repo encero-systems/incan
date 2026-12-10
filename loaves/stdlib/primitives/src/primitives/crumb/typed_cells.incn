@@ -1,5 +1,6 @@
 """Pump RFC 173 typed values directly between protocol callbacks and canonical Crumb cells."""
 
+from rust::std::primitive import str as NativeText
 from std.derives.copying import Clone
 from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.description_dictionary import Dictionary
@@ -16,8 +17,10 @@ from crate.primitives.crumb.scalar_read import typed_integer, typed_boolean, typ
 from crate.primitives.crumb.selectors import parse_type
 from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
 from crate.primitives.crumb.values import IntegerValue
-from crate.primitives.reflection import DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, VariantInfo, Walk, Walker
-from crate.primitives.text import copy_frozen_bytes, encode_utf8
+from crate.primitives.reflection import (
+    ByteView, DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, TextView, VariantInfo, Walk, Walker,
+)
+from crate.primitives.text import copy_frozen_bytes
 from crate.primitives.views import MappedView
 
 
@@ -157,18 +160,20 @@ pub class TypedCellWriter with Walker[CrumbError]:
             self.result = Some(b"\x00")
         return Ok(None)
 
-    def str(mut self, value: str) -> Result[None, CrumbError]:
+    def str(mut self, value: TextView) -> Result[None, CrumbError]:
         """Encode one UTF-8 string selected by the caller-supplied description."""
         self.expect_scalar(ScalarKind.String)?
-        for _ in range(4):
-            self.budget.charge_bytes(len(value))?
-        self.result = Some(frame(encode_utf8(value), self.budget)?)
+        encoded = NativeText.as_bytes(value.as_str())
+        self.budget.charge_bytes(int(encoded.len()))?
+        self.result = Some(frame(encoded.to_vec(), self.budget)?)
         return Ok(None)
 
-    def bytes(mut self, value: bytes) -> Result[None, CrumbError]:
+    def bytes(mut self, value: ByteView) -> Result[None, CrumbError]:
         """Encode one byte string selected by the caller-supplied description."""
         self.expect_scalar(ScalarKind.Binary)?
-        self.result = Some(frame(value, self.budget)?)
+        payload = value.as_slice()
+        self.budget.charge_bytes(int(payload.len()))?
+        self.result = Some(frame(payload.to_vec(), self.budget)?)
         return Ok(None)
 
     def integer(mut self, value: i128) -> Result[None, CrumbError]:

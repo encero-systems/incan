@@ -1,19 +1,23 @@
-# behavior: the primitive and convenient reflection imports share handwritten protocols with recursive stateful defaults
+# behavior: the primitive and convenient reflection imports share handwritten protocols with recursive defaults and the same scalar slots for owned and baked values
 # expect-stdout-contains:
 #   test_reflection_protocol.incn::test_public_recursive_walker PASSED
 #   test_reflection_protocol.incn::test_checked_decimal_carrier PASSED
 
 """Public imports of the handwritten reflection protocol through an independent test project."""
 
+from rust::std::string import String as RustString
 from std.primitives.reflection import (
+    ByteView,
     DecimalValue,
     DecimalValueErrorKind,
     FieldInfo,
     LifecycleInfo,
     ShapeInfo,
+    TextView,
     VariantInfo,
     Walk,
     Walker,
+    text_view,
 )
 from std.reflection import (
     FieldInfo as PublicFieldInfo,
@@ -22,6 +26,8 @@ from std.reflection import (
     ShapeInfo as PublicShapeInfo,
 )
 
+const BAKED_TEXT: FrozenStr = "frozen"
+const BAKED_BYTES: FrozenBytes = b"data"
 const NO_RENAMES: FrozenList[FrozenStr] = []
 const COUNT_RENAMES: FrozenList[FrozenStr] = ["old_count"]
 const NO_FIELDS: FrozenList[FieldInfo] = []
@@ -42,7 +48,7 @@ class StoredText with Walk:
 
     def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
         """Send the text through the supplied mutable walker."""
-        return walker.str(self.value)
+        return walker.str(text_view(self.value))
 
     @staticmethod
     def __shape__() -> ShapeInfo:
@@ -63,11 +69,23 @@ class SeenText with Walker[str]:
     """Override only the scalar while inheriting generic structural recursion."""
 
     pub values: list[str]
+    pub byte_lengths: list[int] = []
 
-    def str(mut self, value: str) -> Result[None, str]:
+    def str(mut self, value: TextView) -> Result[None, str]:
         """Retain observations in call order."""
-        self.values.append(value.clone())
+        self.values.append(RustString.from(value.as_str()))
         return Ok(None)
+
+
+    def bytes(mut self, value: ByteView) -> Result[None, str]:
+        """Measure the borrowed bytes while the walk retains their source."""
+        self.byte_lengths.append(int(value.as_slice().len()))
+        return Ok(None)
+
+
+def visit[T with Walk](value: T, mut walker: SeenText) -> Result[None, str]:
+    """Select the same walker ABI for each checked scalar type."""
+    return value.__walk__(walker)
 
 
 def test_public_recursive_walker() -> Result[None, str]:
@@ -75,7 +93,11 @@ def test_public_recursive_walker() -> Result[None, str]:
     mut walker = SeenText(values=[])
     walker.some(StoredText(value="first"))?
     walker.element(StoredText(value="second"))?
-    assert walker.values == ["first", "second"]
+    visit(BAKED_TEXT, walker)?
+    visit(BAKED_BYTES, walker)?
+    visit(b"owned", walker)?
+    assert walker.values == ["first", "second", "frozen"]
+    assert walker.byte_lengths == [4, 5]
     shape: PublicShapeInfo = ShapeInfo.of[StoredText]()
     assert shape.spelling == Some("string")
     metadata: PublicFieldInfo = ReflectedCount.__fields__()[0]

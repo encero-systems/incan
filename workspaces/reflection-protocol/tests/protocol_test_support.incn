@@ -1,6 +1,8 @@
 """Handwritten adopters prove the ordinary protocol before compiler-generated adoption exists."""
 
+from rust::std::string import String as RustString
 from std.primitives.reflection import (
+    ByteView,
     DecimalValue,
     FieldInfo,
     LifecycleInfo,
@@ -8,9 +10,11 @@ from std.primitives.reflection import (
     SequenceKind,
     ShapeInfo,
     Source,
+    TextView,
     VariantInfo,
     Walk,
     Walker,
+    text_view,
 )
 
 const NO_RENAMES: FrozenList[FrozenStr] = []
@@ -39,7 +43,7 @@ pub class TextValue with Walk, Reconstruct:
 
     def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
         """Pass the actual typed string to the selected walker."""
-        return walker.str(self.text)
+        return walker.str(text_view(self.text))
 
     @staticmethod
     def __shape__() -> ShapeInfo:
@@ -62,11 +66,11 @@ pub class RecordingWalker with Walker[str]:
     pub integers: list[i128] = []
     pub byte_lengths: list[int] = []
 
-    def str(mut self, value: str) -> Result[None, str]:
+    def str(mut self, value: TextView) -> Result[None, str]:
         """Record values in order or propagate the unchanged test failure."""
         if self.refuse:
             return Err("located failure")
-        self.values.append(value.clone())
+        self.values.append(RustString.from(value.as_str()))
         return Ok(None)
 
     def decimal(mut self, value: DecimalValue) -> Result[None, str]:
@@ -79,9 +83,9 @@ pub class RecordingWalker with Walker[str]:
         self.integers.append(value)
         return Ok(None)
 
-    def bytes(mut self, value: bytes) -> Result[None, str]:
+    def bytes(mut self, value: ByteView) -> Result[None, str]:
         """Observe the borrowed bytes without retaining any payload."""
-        self.byte_lengths.append(len(value))
+        self.byte_lengths.append(int(value.as_slice().len()))
         return Ok(None)
 
 

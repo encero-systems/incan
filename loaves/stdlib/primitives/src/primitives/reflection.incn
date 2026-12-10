@@ -1,5 +1,18 @@
 """Typed value traversal, stored-state reconstruction and declaration metadata."""
 
+from rust::std::primitive import str as NativeText
+from rust::std::str import Chars
+pub from crate.primitives.io import ReadCursor as ByteView, read_cursor as byte_view
+
+
+pub type TextView = rusttype Chars:
+    """Borrowed text whose remaining string slice stays valid for the duration of a walk callback."""
+
+pub def text_view(value: Borrowed[str]) -> Owned[TextView] from value:
+    """Lend the UTF-8 data of an owned string without allocating or copying it."""
+    return NativeText.chars(value)
+
+
 
 @derive(Eq)
 pub model FieldInfo:
@@ -188,12 +201,12 @@ pub trait Walker[E]:
         """Observe a bool value; the default retains no data."""
         return Ok(None)
 
-    def str(mut self, value: str) -> Result[None, E]:
-        """Observe a str value; the default retains no data."""
+    def str(mut self, value: TextView) -> Result[None, E]:
+        """Observe the complete borrowed text; the default retains no data."""
         return Ok(None)
 
-    def bytes(mut self, value: bytes) -> Result[None, E]:
-        """Observe a bytes value; the default retains no data."""
+    def bytes(mut self, value: ByteView) -> Result[None, E]:
+        """Observe the complete borrowed byte slice; the default retains no data."""
         return Ok(None)
 
     def integer(mut self, value: i128) -> Result[None, E]:
