@@ -83,12 +83,12 @@ impl<T: Clone> Store<T> {
             .map(|reading| reading.value.clone())
     }
 
-    /// Keep one stable reading within the per-reading bound, after dropping each reading whose files changed;
-    /// dropping changes performance only.
-    fn insert(&mut self, key: PathBuf, inputs: Inputs, value: T, pool_budget: Option<u64>) {
+    /// Keep one stable reading within the byte bound for its resident inputs. The generation guard still covers
+    /// every authorizing file even when the value retains only its encoded directory.
+    fn insert(&mut self, key: PathBuf, inputs: Inputs, value: T, reading_bytes: u64, pool_budget: Option<u64>) {
         self.readings.remove(&key);
         self.readings.retain(|_, reading| reading.inputs.current());
-        if inputs.bytes > MAX_READING_BYTES {
+        if reading_bytes > MAX_READING_BYTES {
             return;
         }
         if let Some(budget) = pool_budget
@@ -146,7 +146,14 @@ pub(super) fn artifact(dir: &Path, name: &str) -> Result<LoafArtifact, LoafIndex
         && observe(&paths).as_ref() == Some(&inputs)
         && let Ok(mut store) = store.lock()
     {
-        store.insert(key, inputs, value.clone(), Some(PATH_ARTIFACT_INPUT_BUDGET));
+        let reading_bytes = inputs.bytes;
+        store.insert(
+            key,
+            inputs,
+            value.clone(),
+            reading_bytes,
+            Some(PATH_ARTIFACT_INPUT_BUDGET),
+        );
     }
     Ok(value)
 }
@@ -208,10 +215,12 @@ fn loaf_view<T>(
         && observe(paths).as_ref() == Some(&inputs)
         && let Ok(mut store) = store.lock()
     {
+        let reading_bytes = inputs.bytes;
         store.insert(
             key,
             inputs,
             (identity.clone(), Arc::clone(&surface)),
+            reading_bytes,
             Some(PATH_SURFACE_INPUT_BUDGET),
         );
     }
@@ -245,7 +254,8 @@ pub(super) fn abi(path: &Path) -> Result<Arc<RustAbiCache>, String> {
         && observe(&paths).as_ref() == Some(&inputs)
         && let Ok(mut store) = store.lock()
     {
-        store.insert(canonical, inputs, Arc::clone(&value), None);
+        let reading_bytes = value.published_index_input_bytes().unwrap_or(inputs.bytes);
+        store.insert(canonical, inputs, Arc::clone(&value), reading_bytes, None);
     }
     Ok(value)
 }

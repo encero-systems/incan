@@ -540,6 +540,8 @@ pub(crate) struct NativeLibraryReader {
     pub(crate) path: PathBuf,
     pub(crate) name: String,
     paths: OwnedPathIndex,
+    /// Encoded sizes of the two tables loaded when the publication is admitted.
+    pub(crate) index_input_bytes: u64,
     records: Mutex<PublishedFactSet>,
     dependencies: Mutex<BTreeMap<String, PublishedFactSet>>,
     names: OnceLock<Result<Option<Arc<RustTypeNames>>, String>>,
@@ -571,10 +573,12 @@ impl NativeLibraryReader {
             .map_err(|error| invalid(error.to_string()))?
             .ok_or_else(|| invalid("missing native path index in the selected publication"))?;
         let paths = records.read_slot(slot).map_err(|error| invalid(error.to_string()))?;
+        let index_input_bytes = records.directory_bytes().saturating_add(paths.len() as u64);
         Ok(Self {
             path: path.to_path_buf(),
             name: marker.name,
             paths: decode_paths(&paths)?,
+            index_input_bytes,
             records: Mutex::new(records),
             dependencies: Mutex::default(),
             names: OnceLock::new(),
