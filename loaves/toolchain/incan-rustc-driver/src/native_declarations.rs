@@ -85,8 +85,8 @@ pub(crate) struct CallableHeader {
     pub(crate) future_callee: Option<Callee>,
     /// Declared callback and capture operation of the generated native environment.
     pub(crate) injected_call: Option<Callee>,
-    /// Foreign targets selected before the frame grants any executable access.
-    pub(crate) foreign_calls: Vec<Callee>,
+    /// Native effects selected before the frame grants any executable access.
+    pub(crate) native_effects: Vec<Callee>,
     /// Checked native attributes in source application order.
     pub(crate) attributes: Vec<NativeAttribute>,
     /// Source reference binders carried by the signature.
@@ -140,8 +140,8 @@ impl TryFrom<(incan_lowering::OrdinaryFrameSignature<'_>, i64)> for CallableHead
             span: signature.span.clone(),
             future_callee: place_callee(signature.future_callee)?,
             injected_call: place_callee(signature.injected_call)?,
-            foreign_calls: signature
-                .foreign_calls
+            native_effects: signature
+                .native_effects
                 .iter()
                 .map(|callee| {
                     let mut callee = callee.clone();
@@ -342,7 +342,7 @@ impl<'a> NativeBodyDeclarations<'a> {
     pub(crate) fn visit_uses(&self, mut visit: impl FnMut(NativeBodyUse<'a>)) {
         match self.uses {
             DeclaredUses::Header(header) => {
-                for callee in header.injected_call.iter().chain(&header.foreign_calls) {
+                for callee in header.injected_call.iter().chain(&header.native_effects) {
                     visit(NativeBodyUse::Call(callee));
                 }
             }

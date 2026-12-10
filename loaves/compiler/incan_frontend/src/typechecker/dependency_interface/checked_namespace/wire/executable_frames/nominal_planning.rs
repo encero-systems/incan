@@ -1,10 +1,10 @@
 //! Project authored nominal-frame inputs through the same typed dictionary as checked Body IR.
 
-use incan_semantics_core::body_ir::CheckedForeignCall;
+use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
     FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts,
-    NominalFrameFacts, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -14,19 +14,25 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let foreign = frames.iter().any(|frame| !frame.demands.foreign_calls.is_empty());
+    let version = if frames.iter().any(|frame| !frame.demands.field_tables.is_empty()) {
+        NominalFrameVersion::Metadata
+    } else if frames.iter().any(|frame| !frame.demands.foreign_calls.is_empty()) {
+        NominalFrameVersion::Foreign
+    } else {
+        NominalFrameVersion::Storage
+    };
     let rows = frames.iter().map(|frame| {
         Cell::Tuple(vec![
             frame.owner.project(),
             Cell::Text(encode_incan_symbol_identity(&frame.canonical)),
             frame.local_count.project(),
             Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
-            project_demands(&frame.demands, foreign),
+            project_demands(&frame.demands, version),
         ])
     });
     encode_nominal_frame_atoms(
         &to_atom(Cell::Record(vec![(FRAMES, Cell::List(rows.collect()))])),
-        foreign,
+        version,
     )
 }
 
@@ -42,7 +48,7 @@ fn project_generic_call(call: &GenericCallFacts) -> Cell {
 
 /// Decode the exact ordered frame facts of a selected source revision.
 pub fn decode_nominal_frames(bytes: &[u8]) -> Result<Vec<NominalFrameFacts>, String> {
-    let (value, foreign) = decode_nominal_frame_atoms(bytes)?;
+    let (value, version) = decode_nominal_frame_atoms(bytes)?;
     let Cell::Record(fields) = to_cell(value)? else {
         return Err("expected the namespace nominal frame record".into());
     };
@@ -52,7 +58,7 @@ pub fn decode_nominal_frames(bytes: &[u8]) -> Result<Vec<NominalFrameFacts>, Str
     };
     let frames = rows
         .into_iter()
-        .map(|row| restore_frame(row, foreign))
+        .map(|row| restore_frame(row, version))
         .collect::<Result<Vec<_>, _>>()?;
     if frames.windows(2).any(|pair| pair[0].owner >= pair[1].owner) {
         return Err("invalid or duplicate namespace nominal frame order".into());
@@ -61,7 +67,7 @@ pub fn decode_nominal_frames(bytes: &[u8]) -> Result<Vec<NominalFrameFacts>, Str
 }
 
 /// Restore the checked member, carrier and generic demands for this exact frame.
-fn restore_frame(row: Cell, foreign: bool) -> Result<NominalFrameFacts, String> {
+fn restore_frame(row: Cell, version: NominalFrameVersion) -> Result<NominalFrameFacts, String> {
     let Cell::Tuple(fields) = row else {
         return Err("expected a namespace nominal frame tuple".into());
     };
@@ -75,7 +81,7 @@ fn restore_frame(row: Cell, foreign: bool) -> Result<NominalFrameFacts, String> 
     let Cell::List(calls) = calls else {
         return Err("invalid namespace nominal generic calls".into());
     };
-    let demands = restore_demands(demands, foreign)?;
+    let demands = restore_demands(demands, version)?;
     validate_demand_slots(&demands, local_count)?;
     Ok(NominalFrameFacts {
         owner,
@@ -120,7 +126,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
 }
 
 /// Keep frame demands in source traversal order while preserving typed carrier inputs.
-fn project_demands(demands: &FrameDemandFacts, foreign: bool) -> Cell {
+fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> Cell {
     let mut fields = vec![
         demands.generator.project(),
         <(usize, usize)>::project_list(&demands.receiver_aliases),
@@ -133,12 +139,46 @@ fn project_demands(demands: &FrameDemandFacts, foreign: bool) -> Cell {
             i64::project_list(&demands.storage.pairs),
         ]),
     ];
-    if foreign {
+    if version.has_foreign() {
         fields.push(Cell::List(
             demands.foreign_calls.iter().map(project_foreign_call).collect(),
         ));
     }
+    if version.has_field_tables() {
+        fields.push(Cell::List(
+            demands.field_tables.iter().map(project_field_table).collect(),
+        ));
+    }
     Cell::Tuple(fields)
+}
+
+/// Store the selected generated method and its owning checked type before native layout placement.
+fn project_field_table((target, start): &(TypeMetadataTarget, usize)) -> Cell {
+    Cell::Tuple(vec![
+        encode_incan_symbol_identity(&target.member).project(),
+        encode_incan_symbol_identity(&target.owner).project(),
+        target.receiver_type.project(),
+        start.project(),
+    ])
+}
+
+/// Restore the checked field-table operation, retaining both sides of its source identity.
+fn restore_field_table(cell: Cell) -> Result<(TypeMetadataTarget, usize), String> {
+    let Cell::Tuple(fields) = cell else {
+        return Err("invalid namespace field-table declaration".into());
+    };
+    let [member, owner, receiver, start] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace field-table declaration fields")?;
+    Ok((
+        TypeMetadataTarget {
+            member: restore_identity(&String::restore(member)?)?,
+            owner: restore_identity(&String::restore(owner)?)?,
+            receiver_type: IncanType::restore(receiver)?,
+            operation: TypeMetadataOperation::Fields,
+        },
+        usize::restore(start)?,
+    ))
 }
 
 /// Store the exact foreign target and source position without materializing any of its arguments.
@@ -223,11 +263,19 @@ fn project_carrier_read(read: &FrameCarrierRead) -> Cell {
 }
 
 /// Restore the checked generator flag, alias pairs and ordered carrier actions.
-fn restore_demands(value: Cell, foreign: bool) -> Result<FrameDemandFacts, String> {
+fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDemandFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
-    let foreign_calls = if foreign {
+    let field_tables = if version.has_field_tables() {
+        let Some(Cell::List(rows)) = fields.pop() else {
+            return Err("invalid namespace field-table list".into());
+        };
+        rows.into_iter().map(restore_field_table).collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
+    let foreign_calls = if version.has_foreign() {
         let Some(Cell::List(rows)) = fields.pop() else {
             return Err("invalid namespace foreign call list".into());
         };
@@ -259,6 +307,7 @@ fn restore_demands(value: Cell, foreign: bool) -> Result<FrameDemandFacts, Strin
         members: members.into_iter().map(restore_member_read).collect::<Result<_, _>>()?,
         runtime_calls: Vec::<(String, usize)>::restore(runtime_calls)?,
         foreign_calls,
+        field_tables,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
             taking: i64::restore_list(taking)?,
@@ -385,6 +434,7 @@ mod tests {
                 ],
                 runtime_calls: vec![("incan_stdlib_primitives::decode_utf8".into(), 5)],
                 foreign_calls: Vec::new(),
+                field_tables: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],
                     taking: vec![1],
@@ -405,7 +455,7 @@ mod tests {
 
         frame.demands.foreign_calls.push((
             super::CheckedForeignCall {
-                binding: canonical,
+                binding: canonical.clone(),
                 member: "fabs".into(),
                 symbol: "fabs".into(),
                 library: "m".into(),
@@ -419,6 +469,23 @@ mod tests {
             12,
         ));
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x05"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+
+        frame.demands.field_tables.push((
+            super::TypeMetadataTarget {
+                member: canonical.generated_member("__fields__", SemanticSourceTargetKind::Method),
+                owner: canonical,
+                receiver_type: IncanType::TypeVar("T".into()),
+                operation: super::TypeMetadataOperation::Fields,
+            },
+            23,
+        ));
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x06"));
         assert_eq!(decode_nominal_frames(&encoded)?, vec![frame]);
         Ok(())
     }

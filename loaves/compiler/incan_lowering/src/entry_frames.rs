@@ -34,7 +34,7 @@ impl IntegerEntry {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            foreign_calls: &[],
+            native_effects: &[],
             future_callee: None,
         }
     }
@@ -112,7 +112,7 @@ impl AsyncRunner {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            foreign_calls: &[],
+            native_effects: &[],
             future_callee: None,
         }
     }

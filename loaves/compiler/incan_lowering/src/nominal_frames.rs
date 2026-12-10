@@ -121,16 +121,33 @@ pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize
     });
 }
 
-/// Visit directly selected foreign targets of an authored checked frame.
-pub(crate) fn visit_foreign_calls(
-    body: &Body,
-    mut visit: impl FnMut(&incan_semantics_core::body_ir::CheckedForeignCall, usize),
-) {
-    visit_declared_calls(body, |callee, _, span| {
-        if let Callee::CheckedForeign(target) = callee {
-            visit(target, span.start);
+/// Exact checked effects that require independently injected native declarations.
+pub(crate) enum FrameNativeUse<'a> {
+    /// An admitted foreign ABI at its checked source position.
+    Foreign(&'a incan_semantics_core::body_ir::CheckedForeignCall),
+    /// A pure type-level field-table operation.
+    FieldTable(&'a incan_semantics_core::body_ir::TypeMetadataTarget),
+}
+
+/// Visit checked native effects before opening any published executable row.
+pub(crate) fn visit_native_uses(body: &Body, mut visit: impl FnMut(FrameNativeUse<'_>, usize)) {
+    visit_declared_calls(body, |callee, args, span| {
+        if let Some(effect) = native_use(callee, args) {
+            visit(effect, span.start);
         }
     });
+}
+
+/// Select foreign declarations and metadata only from their exact checked operations.
+fn native_use<'a>(callee: &'a Callee, args: &[ArgumentElement]) -> Option<FrameNativeUse<'a>> {
+    use incan_semantics_core::body_ir::TypeMetadataOperation;
+    match callee {
+        Callee::CheckedForeign(target) => Some(FrameNativeUse::Foreign(target)),
+        Callee::TypeMetadata(target) if target.operation == TypeMetadataOperation::Fields && args.is_empty() => {
+            Some(FrameNativeUse::FieldTable(target))
+        }
+        _ => None,
+    }
 }
 
 /// Visit checked calls along the frame's statically selected prefix.
@@ -209,10 +226,13 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut member_reads = Vec::new();
             let mut runtime_calls = Vec::new();
             let mut foreign_calls = Vec::new();
+            let mut field_tables = Vec::new();
             let mut storage = FrameStorageProjection::default();
             visit_declared_calls(body, |callee, args, span| {
-                if let Callee::CheckedForeign(target) = callee {
-                    foreign_calls.push(((**target).clone(), span.start));
+                match native_use(callee, args) {
+                    Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), span.start)),
+                    Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), span.start)),
+                    None => {}
                 }
                 for &path in crate::runtime_calls::checked_call_facades(callee, args) {
                     runtime_calls.push((path.to_owned(), span.start));
@@ -243,6 +263,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     members: member_reads,
                     runtime_calls,
                     foreign_calls,
+                    field_tables,
                     storage,
                 },
             })

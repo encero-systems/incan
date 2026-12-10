@@ -6,7 +6,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
-    ArgumentElement, MethodTarget, NamedCallableTarget, Place as SourcePlace, ReflectionOperation,
+    ArgumentElement, MethodTarget, NamedCallableTarget, NominalDeclaration, Place as SourcePlace, ReflectionOperation,
 };
 
 use crate::builtins::list_call;
@@ -204,14 +204,8 @@ pub fn emit_field_metadata(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<bool, String> {
-    if builder.nominals()[table_position(owner)].reflection_metadata.is_none() {
-        return Err("unsupported Body IR field metadata declaration".into());
-    }
-    let Some(info) = builder.nominals().iter().position(is_field_metadata_carrier) else {
-        return Err("the standard library field metadata layout is unsupported".into());
-    };
-    let name = builder.nominals()[info].name.to_string();
-    let ty = PlanType::FrozenCollection("FrozenList".into(), vec![PlanType::Model(plan_index(info), name)]);
+    let (info, name) = field_metadata_carrier(builder.nominals(), owner)?;
+    let ty = PlanType::FrozenCollection("FrozenList".into(), vec![PlanType::Model(info, name.into())]);
     let mut output = temporary(builder, ty.clone(), span);
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
@@ -221,12 +215,23 @@ pub fn emit_field_metadata(
     }
     terminate_call(
         builder,
-        CalleeKind::FieldMetadata(owner, plan_index(info)),
+        CalleeKind::FieldMetadata(owner, info),
         Vec::new(),
         output,
         span,
     );
     Ok(true)
+}
+
+/// Lend the exact field metadata carrier of a selected native model declaration.
+pub(crate) fn field_metadata_carrier(nominals: &[NominalDeclaration], owner: i64) -> Result<(i64, &str), String> {
+    if nominals[table_position(owner)].reflection_metadata.is_none() {
+        return Err("unsupported Body IR field metadata declaration".into());
+    }
+    let Some(info) = nominals.iter().position(is_field_metadata_carrier) else {
+        return Err("the standard library field metadata layout is unsupported".into());
+    };
+    Ok((plan_index(info), &nominals[info].name))
 }
 
 /// Project only an in-range retained source field using its canonical declared type.

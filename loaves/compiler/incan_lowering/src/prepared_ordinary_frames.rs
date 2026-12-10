@@ -60,8 +60,8 @@ pub struct OrdinaryFrameSignature<'a> {
     pub retained_result_source: i64,
     /// Generated callback operation, selected before either containing or injected executable is lowered.
     pub injected_call: Option<&'a Callee>,
-    /// Checked foreign declarations selected by this owner before its executable opens.
-    pub foreign_calls: &'a [Callee],
+    /// Checked native declarations selected by this owner before its executable opens.
+    pub native_effects: &'a [Callee],
     /// Generated callee rustc boxes directly under the constructor ABI.
     pub future_callee: Option<&'a Callee>,
 }

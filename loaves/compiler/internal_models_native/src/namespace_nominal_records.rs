@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use incan_semantics_core::body_ir::CheckedForeignCall;
+use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 use internal_models_bindings::Description;
 
@@ -13,6 +13,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 
 const ROOT: &[u8] = b"nstype\x00";
 const FOREIGN_FRAME_VERSION: &[u8] = b"NSNT\x05";
+const METADATA_FRAME_VERSION: &[u8] = b"NSNT\x06";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -67,6 +68,8 @@ pub struct FrameDemandFacts {
     pub runtime_calls: Vec<(String, usize)>,
     /// Verified foreign declarations selected by the checked prefix and their source byte offsets.
     pub foreign_calls: Vec<(CheckedForeignCall, usize)>,
+    /// Static field-table operations and their checked source byte offsets.
+    pub field_tables: Vec<(TypeMetadataTarget, usize)>,
     /// Which checked locals need the cursor representation of this exact frame.
     pub storage: FrameStorageFacts,
 }
@@ -120,8 +123,31 @@ pub enum FrameCarrierRead {
     MatchBinding(usize),
 }
 
+/// Physical layout of a namespace's typed frame demands.
+#[derive(Clone, Copy)]
+pub enum NominalFrameVersion {
+    /// Original Crumb row without independent native call facts.
+    Storage,
+    /// Retained exact foreign ABI facts.
+    Foreign,
+    /// Additionally retains checked field-table operation targets.
+    Metadata,
+}
+
+impl NominalFrameVersion {
+    /// Whether this row carries exact foreign ABI declarations.
+    pub fn has_foreign(self) -> bool {
+        matches!(self, Self::Foreign | Self::Metadata)
+    }
+
+    /// Whether this row carries checked field-table declarations.
+    pub fn has_field_tables(self) -> bool {
+        matches!(self, Self::Metadata)
+    }
+}
+
 /// Keep the same checked type dictionary while admitting versioned frame-demand tuples.
-fn descriptions(foreign: bool) -> Vec<Description> {
+fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let mut descriptions = executable_type_descriptions(false);
     let common = concat!(
         "list<tuple<string,string,u64,",
@@ -131,61 +157,101 @@ fn descriptions(foreign: bool) -> Vec<Description> {
         "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>,",
         "list<tuple<string,u64>>,tuple<list<i64>,list<i64>,list<i64>>",
     );
-    let (version, tail) = if foreign {
-        (
-            "incan.compiler.namespace-nominal-frames/5",
-            concat!(
-                ",list<tuple<string,string,string,string,string,string,boolean,string,",
-                "list<enum@b0e0f36c4c22>,enum@b0e0f36c4c22,u64>>>>>",
-            ),
-        )
-    } else {
-        ("incan.compiler.namespace-nominal-frames/4", ">>>")
+    let foreign = concat!(
+        ",list<tuple<string,string,string,string,string,string,boolean,string,",
+        "list<enum@b0e0f36c4c22>,enum@b0e0f36c4c22,u64>>",
+    );
+    let (version, tail) = match selected {
+        NominalFrameVersion::Storage => ("incan.compiler.namespace-nominal-frames/4", String::new()),
+        NominalFrameVersion::Foreign => ("incan.compiler.namespace-nominal-frames/5", foreign.to_owned()),
+        NominalFrameVersion::Metadata => (
+            "incan.compiler.namespace-nominal-frames/6",
+            format!("{foreign},list<tuple<string,string,enum@b0e0f36c4c22,u64>>"),
+        ),
     };
     descriptions.push(model_description(
         ROOT,
         version,
-        &[ModelField::new(b"frames", "frames", &format!("{common}{tail}"))],
+        &[ModelField::new(b"frames", "frames", &format!("{common}{tail}>>>"))],
     ));
     descriptions
 }
 
-static LEGACY_DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| descriptions(false));
-static FOREIGN_DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| descriptions(true));
-
-static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
-    LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
-static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-    PreparedWireReader::create(
-        ROOT,
-        &FOREIGN_DESCRIPTIONS,
-        "namespace nominal frames with foreign uses",
-    )
-});
-
-/// Write typed frame facts. A record without retained foreign uses keeps the original Crumb representation.
-pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, foreign: bool) -> Result<Vec<u8>, String> {
-    if !foreign {
-        return encode_checked_projection(ROOT, &LEGACY_DESCRIPTIONS, value);
+impl NominalFrameVersion {
+    /// Select the version's immutable dictionary and prepared reader once per process.
+    fn schema(
+        self,
+    ) -> (
+        &'static [Description],
+        &'static LazyLock<Result<PreparedWireReader, String>>,
+    ) {
+        static LEGACY_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::Storage));
+        static FOREIGN_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::Foreign));
+        static METADATA_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::Metadata));
+        static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
+            LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
+        static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &FOREIGN_DESCRIPTIONS,
+                "namespace nominal frames with foreign uses",
+            )
+        });
+        static METADATA_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &METADATA_DESCRIPTIONS,
+                "namespace nominal frames with field tables",
+            )
+        });
+        match self {
+            Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
+            Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
+            Self::Metadata => (&METADATA_DESCRIPTIONS, &METADATA_READER),
+        }
     }
-    let row = encode_checked_projection(ROOT, &FOREIGN_DESCRIPTIONS, value)?;
-    let mut encoded = Vec::with_capacity(FOREIGN_FRAME_VERSION.len() + row.len());
-    encoded.extend_from_slice(FOREIGN_FRAME_VERSION);
+
+    /// Select the persisted discriminator. The initial storage row is plain Crumb.
+    fn prefix(self) -> &'static [u8] {
+        match self {
+            Self::Storage => &[],
+            Self::Foreign => FOREIGN_FRAME_VERSION,
+            Self::Metadata => METADATA_FRAME_VERSION,
+        }
+    }
+}
+
+/// Write only the typed projection needed by the selected frame demands, preserving earlier row bytes.
+pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVersion) -> Result<Vec<u8>, String> {
+    let (descriptions, _) = version.schema();
+    let row = encode_checked_projection(ROOT, descriptions, value)?;
+    let prefix = version.prefix();
+    if prefix.is_empty() {
+        return Ok(row);
+    }
+    let mut encoded = Vec::with_capacity(prefix.len() + row.len());
+    encoded.extend_from_slice(prefix);
     encoded.extend(row);
     Ok(encoded)
 }
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
-pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, bool), String> {
-    let (reader, row, foreign) = if let Some(row) = encoded.strip_prefix(FOREIGN_FRAME_VERSION) {
-        (&*FOREIGN_READER, row, true)
+pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(METADATA_FRAME_VERSION) {
+        (NominalFrameVersion::Metadata, row)
+    } else if let Some(row) = encoded.strip_prefix(FOREIGN_FRAME_VERSION) {
+        (NominalFrameVersion::Foreign, row)
     } else if encoded.starts_with(LEGACY_FRAME_MAGIC) {
-        (&*LEGACY_READER, encoded, false)
+        (NominalFrameVersion::Storage, encoded)
     } else {
         return Err("unsupported namespace nominal frame version".into());
     };
+    let (_, reader) = version.schema();
     Ok((
         decode_prepared_checked_projection(reader.as_ref().map_err(Clone::clone)?, row)?,
-        foreign,
+        version,
     ))
 }

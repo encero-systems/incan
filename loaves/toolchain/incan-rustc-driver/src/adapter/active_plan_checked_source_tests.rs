@@ -156,9 +156,17 @@ fn check_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error
 
 /// Check a fixture under the selected authored package when it publishes a library.
 fn check_fixture_for(source: &str, library: Option<&str>) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
+    check_fixture_in(source, library, vec!["lease".into()])
+}
+
+/// Check a synthetic authored source in the canonical module that owns its declared runtime carrier.
+fn check_fixture_in(
+    source: &str,
+    library: Option<&str>,
+    owner: Vec<String>,
+) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let parsed = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-    let owner = vec!["lease".into()];
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(owner.clone()));
     checker.set_current_package_identity(library.map(str::to_owned));
@@ -795,6 +803,105 @@ fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(
     assert_eq!(
         postcard::to_allocvec(&requirements)?,
         postcard::to_allocvec(&NativeRequirements::from_plan(&eager))?
+    );
+    Ok(())
+}
+
+/// Check one pure field-table selection independently of the executable row that later calls the native accessor.
+#[test]
+fn checked_preflight_declares_the_selected_field_table() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::body_ir::{
+        Block, Callee, Constant, Operand, Statement, StatementKind, TypeMetadataOperation, TypeMetadataTarget,
+    };
+    use incan_semantics_core::{HirSourceSpan, IncanType, SemanticSourceTargetKind};
+
+    let source = "model Entry:\n    value: int\nmodel Other:\n    value: int\nmodel FieldInfo:\n    name: str\ndef inspect_entry() -> None:\n    pass\n";
+    let mut module = check_fixture_in(
+        source,
+        Some("incan_stdlib_primitives"),
+        vec!["primitives".into(), "reflection".into()],
+    )?;
+    let mut selected = None;
+    let mut discarded = None;
+    for model in &mut module.nominal_declarations {
+        match model.canonical.declaration_name.as_str() {
+            "Entry" => {
+                model.reflection_fields = Some(Vec::new());
+                model.reflection_metadata = Some(Vec::new());
+                selected = Some((model.canonical.clone(), model.carrier_name()));
+            }
+            "Other" => {
+                model.reflection_fields = Some(Vec::new());
+                model.reflection_metadata = Some(Vec::new());
+                discarded = Some((model.canonical.clone(), model.carrier_name()));
+            }
+            _ => {}
+        }
+    }
+    let body = module
+        .bodies
+        .iter_mut()
+        .find(|body| body.name == "inspect_entry")
+        .ok_or("missing checked field-table caller")?;
+    let operation = |(identity, receiver_type): (CanonicalSymbolId, String), start| Statement {
+        kind: StatementKind::Call {
+            callee: Callee::TypeMetadata(TypeMetadataTarget {
+                member: identity.generated_member("__fields__", SemanticSourceTargetKind::Method),
+                owner: identity,
+                receiver_type: IncanType::Named(receiver_type),
+                operation: TypeMetadataOperation::Fields,
+            }),
+            args: Vec::new(),
+            destination: None,
+            may_panic: false,
+        },
+        span: HirSourceSpan::new(start, start + 1),
+    };
+    let scope = body.block.scope;
+    body.block.stmts.insert(
+        0,
+        Statement {
+            kind: StatementKind::If {
+                cond: Operand::Constant(Constant::Bool(false)),
+                then_block: Block {
+                    scope,
+                    stmts: vec![operation(discarded.ok_or("missing discarded model")?, 5)],
+                },
+                else_block: Some(Block {
+                    scope,
+                    stmts: vec![operation(selected.ok_or("missing selected model")?, 10)],
+                }),
+            },
+            span: HirSourceSpan::new(1, 15),
+        },
+    );
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture_module(path, source, module.clone())?;
+    let (plan, headers, checked_frames) = prepare_frames(path, "library", &[])?;
+    let requirements = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&plan),
+        headers
+            .iter()
+            .map(|header| NativeBodyDeclarations::from_header(header, None)),
+    );
+    let [(owner, carrier)] = requirements.field_metadata.as_slice() else {
+        return Err("preflight must declare one field table for the selected branch".into());
+    };
+    assert_eq!(plan.models[usize::try_from(*owner)?].source_name, "Entry");
+    assert_eq!(plan.models[usize::try_from(*carrier)?].source_name, "FieldInfo");
+    assert!(
+        checked_frames
+            .spool
+            .scopes
+            .lock()
+            .map_err(|why| why.to_string())?
+            .is_empty()
+    );
+    let eager = eager_fixture_plan_for(path, source, "library", &[], module)?;
+    assert_eq!(
+        requirements.field_metadata,
+        NativeRequirements::from_plan(&eager).field_metadata
     );
     Ok(())
 }

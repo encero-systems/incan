@@ -388,7 +388,7 @@ mod tests {
             span: source_span("facade.incn", 1, 1),
             future_callee: None,
             injected_call: None,
-            foreign_calls: Vec::new(),
+            native_effects: Vec::new(),
             attributes: Vec::new(),
             signature_lifetimes: Vec::new(),
             generic_loans: Vec::new(),
