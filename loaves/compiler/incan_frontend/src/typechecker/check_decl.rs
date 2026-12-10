@@ -65,6 +65,7 @@ mod interop_adapters;
 mod member_preparation;
 mod method_visibility;
 mod models;
+mod native_trait_adoptions;
 mod newtypes;
 mod registry_decorators;
 mod static_type_sharing;

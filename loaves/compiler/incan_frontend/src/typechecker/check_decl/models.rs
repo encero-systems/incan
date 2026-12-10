@@ -1,5 +1,6 @@
 //! Model declaration checking.
 
+use super::native_trait_adoptions::NativeTraitOwner;
 use super::{
     CallableMarkerOwner, CollectionTypeId, CompileError, DeriveId, DerivedKind, DerivedMember, FieldDecl, HashSet,
     ModelDecl, Program, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
@@ -186,9 +187,23 @@ impl TypeChecker {
         derives: &[String],
     ) -> Vec<ResolvedTraitAdoption> {
         let mut resolved_trait_adoptions = Vec::new();
+        let mut native_adoptions = Vec::new();
         for trait_ref in &model.traits {
             let trait_name = trait_ref.node.name.as_str();
-            if self.lookup_trait_info(trait_name).is_some() {
+            if let Some((trait_path, trait_metadata)) = self.imported_rust_trait_candidate(trait_name) {
+                native_adoptions.extend(self.check_native_trait_adoption(
+                    NativeTraitOwner {
+                        kind: "Model",
+                        name: &model.name,
+                        generic: !model.type_params.is_empty(),
+                        methods: &model.methods,
+                    },
+                    &trait_ref.node,
+                    trait_ref.span,
+                    &trait_path,
+                    trait_metadata.as_deref(),
+                ));
+            } else if self.lookup_trait_info(trait_name).is_some() {
                 let Some((trait_info, trait_args)) = self.resolve_adopted_trait_info(&trait_ref.node, trait_ref.span)
                 else {
                     continue;
@@ -225,6 +240,7 @@ impl TypeChecker {
         }
         self.expand_body_ir_model_derives(&model.name, derives);
         self.record_body_ir_trait_adoptions(&model.name, &resolved_trait_adoptions);
+        self.record_native_trait_adoptions(&model.name, native_adoptions);
         resolved_trait_adoptions
     }
 

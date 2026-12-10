@@ -209,8 +209,7 @@ impl TypeChecker {
 }
 
 impl TypeChecker {
-    /// Give a class method that implements a Rust trait's method the public scope, the visibility of the Rust trait.
-    /// Checking the class's adoption finds these, since only the Rust metadata names the trait's methods.
+    /// Make a method that implements a Rust trait public. The adopted trait's metadata identifies its slots.
     pub(in crate::typechecker) fn publish_rust_trait_method(&mut self, type_name: &str, method_name: &str) {
         let Some(symbol) = self
             .symbols
