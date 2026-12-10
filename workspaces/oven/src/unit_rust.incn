@@ -36,6 +36,7 @@ from rust_units import build_dependencies, closure_search
 from rust_build import BuiltUnit, RustBuild, facet_bindings, incan_artifacts
 from rust_registry import bind_installed_standard_registry, read_registry_units, registry_selection, selected_registry
 from rust_manifest import rust_facet
+from mixed_rust_inputs import prepare_mixed_rust
 from rust_library_items import append_linked_record_sets
 from registry_units import RegistryUnits
 from rust_target import target_configuration
@@ -124,6 +125,10 @@ pub def compile_incan_library(
     # 2. A provider sees the same selected artifacts as every other consumer in this graph.
     unit.loaves = rebase_loaves(unit.loaves, loaves)
     own = rust_facet(unit.project_root, false, reader)?
+    if own.mixed:
+        unit.mixed_rust = Some(own.clone())
+        if own.crate_name not in unit.rust_crates:
+            unit.rust_crates.append(own.crate_name)
     unit.externs = []
     for alias, artifact in bindings:
         native = NativeCrate(name=alias, path=artifact)
@@ -404,7 +409,7 @@ pub def prepare_linked(
     """
     unit = prepare_linked_inputs(described, toolchain, checking_interfaces, registry)?
     ready = prepare_vocabulary(unit, toolchain)?
-    return Ok(with_callable_products(ready, toolchain))
+    return prepare_mixed_rust(with_callable_products(ready, toolchain), toolchain)
 
 
 pub def prepare_linked_inputs(
@@ -580,6 +585,10 @@ def resolve_dependencies(
     mut prepared = unit.clone()
     # 1. A project with no local source or Rust inputs needs no dependency preparation.
     declared = rust_facet(prepared.project_root, false, prepared.manifests)?
+    if declared.mixed and prepared.kind in ["program", "library"]:
+        prepared.mixed_rust = Some(declared.clone())
+        if declared.crate_name not in prepared.rust_crates:
+            prepared.rust_crates.append(declared.crate_name)
     if not needs_local_preparation(prepared, declared.kind):
         return Ok(prepared)
     # 2. The edges are activated for the features the unit already has, against the toolchain's compiled registry.
@@ -606,7 +615,7 @@ def resolve_dependencies(
         unattended=prepared.unattended,
         covered_by=prepared.covered_by,
     )
-    built = build_dependencies(request, facets)?
+    built = build_dependencies(request, facets, include_root=prepared.mixed_rust is None)?
     # 4. The unit searches what was built, names its own crate, and binds each edge under the alias it is written by.
     #    The registry's directories are in the toolchain's search index.
     mut result = prepared.clone()

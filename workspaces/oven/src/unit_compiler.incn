@@ -36,6 +36,7 @@ from std.primitives.text import copy_frozen_bytes
 from driver_command import driver_command
 from codegen import compiled_arguments
 from c_interop import archive_arguments
+from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
 from darwin_executable import normalize_release_executable
 from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay, replay_checked_warnings
@@ -188,6 +189,7 @@ pub def compile_prepared_unit_completion(
         toolchain,
         development,
     )? + archive_arguments(unit.c_archives)
+    native.extend(mixed_rust_arguments(unit, output)?)
     if toolchain.codegraph_on_request:
         native.append("--no-codegraph")
     if let Some(digest) = plan_selection_digest:
@@ -230,6 +232,7 @@ pub def compile_prepared_unit_completion(
     )?
     if code != 0:
         return Ok(PreparedUnitCompletion(code=code))
+    verify_mixed_rust(unit, toolchain, output)?
     if executable:
         normalize_release_executable(output, unit.profile)?
     if get_or("INCAN_ENGINE_TRACE", "") != "":

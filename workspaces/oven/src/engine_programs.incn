@@ -710,6 +710,8 @@ pub def whole_unit_reason(ready: UnitDescription, toolchain: Toolchain, unit_opt
     """
     if ready.kind != "program":
         return Ok(f"{ready.kind} unit")
+    if ready.mixed_rust is not None:
+        return Ok("shared Incan and Rust declarations")
     if not supports_rust_records(toolchain):
         return Ok("compiler has no graph Rust record reader")
     if ready.vocabulary:

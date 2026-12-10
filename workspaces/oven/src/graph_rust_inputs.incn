@@ -4,6 +4,7 @@ from rust::std::process import Command
 from std.fs import Path
 from bakery import bakery, fact_file, find, lookup
 from driver_command import driver_command
+from rust_target import decoded
 from files import make_directory, read
 from home import home
 from graph_exports import exported
@@ -64,12 +65,15 @@ pub def discover(
     unstable: bool,
     toolchain: Toolchain,
     source_root: str,
+    incan_declarations: list[str] = [],
 ) -> Result[bool, str]:
     """Obtain rustc's real dep-info before naming an export; a normal refusal still receives its graph diagnostic."""
     mut command = Command.new(rust_compiler(toolchain))
     if source_root != "":
         command = driver_command(toolchain, rust_request=true)?
         command.args(["--rust-scoped", project.0, source_root])
+        if len(incan_declarations) > 0:
+            command.args(["--incan-mixed-declarations"] + incan_declarations)
     command.env_remove("RUSTC_BOOTSTRAP")
     if unstable:
         command.env("RUSTC_BOOTSTRAP", "1")
@@ -80,6 +84,8 @@ pub def discover(
     result = command.output().map_err((error) => str(error))?
     if result.status.code() is None:
         return Err(f"Rust graph dependency discovery of {project.0} was interrupted")
+    if len(incan_declarations) > 0 and not result.status.success():
+        return Err(decoded(result.stderr))
     return Ok(result.status.success())
 
 

@@ -1,0 +1,149 @@
+"""Reconcile the authored Rust reads of a mixed unit and pass them to its shared compiler invocation."""
+
+from std.fs import Path
+from std.json import JsonValue
+from files import json_text, make_directory, read
+from graph_rust_inputs import discover
+from publication import publish
+from pub::incan_platform.error_text import io_result
+from rust_freshness import library_key
+from rust_manifest import RustFacet, package_environment
+from scratch import scratch_directory
+from target_selection import cross_target
+from toolchain import Toolchain
+from unit import UnitDescription
+from unit_freshness import Key, compiler_fingerprint, fingerprint
+from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
+
+
+pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
+    """
+    Bind the Rust source identity before the mixed unit is looked up.
+
+    1. Reconcile the previous scoped dependency list against the same selection.
+    2. On a miss, use the existing Rust dep-info invocation with the Incan declarations in scope.
+    3. Preserve the observed identity so native compilation can prove the same inputs.
+    """
+    if let Some(selected) = unit.mixed_rust:
+        # 1. The preceding list is a hint, and the rechecked key must still match its original producer.
+        project = Path(unit.project_root)
+        directory = project.joinpath("target/incan/mixed")
+        make_directory(directory)?
+        selection = directory.joinpath(selector_of(unit, selected)?)
+        make_directory(selection)?
+        recorded = selection.joinpath("inputs.d")
+        stamp = selection.joinpath("identity")
+        let held = io_result(recorded.lock_exclusive())?
+        compiler = compiler_fingerprint(toolchain)?
+        arguments = selection_arguments(unit, selected)
+        environment = package_environment(unit.project_root, selected, selected.crate_name)
+        mut key = observed(unit, toolchain, selected, recorded, arguments, environment, compiler)?
+        # 2. Discovery uses a private output so a refused expansion cannot replace the last usable hint.
+        if key.refusal != "" or not stamp.is_file() or read(stamp)? != key.digest:
+            private = scratch_directory()?
+            pending = private.path().joinpath("inputs.d")
+            description = descriptor_path(private.path(), "mixed", toolchain.typed_unit_descriptions())
+            publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
+            _ = discover(
+                project, private.path(), arguments, environment, false, toolchain, selected.source_root,
+                incan_declarations=[description.0] + captured_source_arguments(toolchain),
+            )?
+            key = observed(unit, toolchain, selected, pending, arguments, environment, compiler)?
+            if key.refusal != "":
+                return Err(key.refusal)
+            publish(recorded, read(pending)?)?
+            publish(stamp, key.digest)?
+        # 3. Nothing in the portable key depends on where Oven stored the observations.
+        mut ready = unit.clone()
+        ready.mixed_rust_digest = key.digest
+        return Ok(ready)
+    return Ok(unit)
+
+
+pub def mixed_rust_arguments(
+    unit: UnitDescription, output: Path, graph: Option[Path] = None, incan_graph: Option[Path] = None,
+) -> Result[list[str], str]:
+    """Pass the selected Rust role and the private dependency output path to the shared compiler session."""
+    if let Some(selected) = unit.mixed_rust:
+        environment = package_environment(unit.project_root, selected, selected.crate_name)
+        mut fields = {
+            "root": JsonValue.string(selected.source_root),
+            "source": JsonValue.string(selected.library),
+            "name": JsonValue.string(selected.crate_name),
+            "edition": JsonValue.string(selected.edition),
+            "arguments": JsonValue.array([JsonValue.string(value) for value in feature_arguments(unit)]),
+            "environment": JsonValue.object({key: JsonValue.string(environment[key]) for key in environment.keys()}),
+            "dependencies": JsonValue.string(dependency_path(output).0),
+        }
+        if let Some(path) = graph:
+            fields["graph"] = JsonValue.string(path.0)
+            fields["analysis_only"] = JsonValue.bool(true)
+        if let Some(path) = incan_graph:
+            fields["incan_graph"] = JsonValue.string(path.0)
+        return Ok(["--mixed-rust", json_text(JsonValue.object(fields))?])
+    return Ok([])
+
+
+pub def verify_mixed_rust(unit: UnitDescription, toolchain: Toolchain, output: Path) -> Result[None, str]:
+    """Prove the linked Rust crate selected the same inputs as its scoped dependency discovery."""
+    if let Some(selected) = unit.mixed_rust:
+        directory = Path(unit.project_root).joinpath("target/incan/mixed").joinpath(selector_of(unit, selected)?)
+        let held = io_result(directory.joinpath("inputs.d").lock_exclusive())?
+        key = observed(
+            unit, toolchain, selected, dependency_path(output), selection_arguments(unit, selected),
+            package_environment(unit.project_root, selected, selected.crate_name), compiler_fingerprint(toolchain)?,
+        )?
+        if key.refusal != "":
+            return Err(key.refusal)
+        if key.digest != unit.mixed_rust_digest:
+            return Err(f"Rust source reach changed while compiling {unit.package}")
+    return Ok(None)
+
+
+def dependency_path(output: Path) -> Path:
+    """The compiler records dependency evidence beside its staged mixed artifact."""
+    return Path(output.0 + ".rust.d")
+
+
+def feature_arguments(unit: UnitDescription) -> list[str]:
+    """Use the package features already selected for the Incan half of this compilation."""
+    mut arguments: list[str] = []
+    for feature in unit.active_features:
+        arguments.extend(["--cfg", f"feature=\"{feature}\""])
+    return arguments
+
+
+def selection_arguments(unit: UnitDescription, selected: RustFacet) -> list[str]:
+    """Frame the same Rust input, crate kind and dependency bindings for its dep-info request."""
+    kind = match unit.kind:
+        "program" => "bin"
+        _ => "lib"
+    mut arguments = [selected.library, "--crate-name", selected.crate_name, "--crate-type", kind]
+    arguments.extend(["--edition", selected.edition] + feature_arguments(unit))
+    if unit.profile == "release":
+        arguments.extend(["-C", "opt-level=3"])
+    for native in unit.externs:
+        arguments.extend(["--extern", f"{native.name}={native.path}"])
+    for directory in unit.search:
+        arguments.extend(["-L", f"dependency={directory}"])
+    if cross_target() != "":
+        arguments.extend(["--target", cross_target()])
+    return arguments
+
+
+def selector_of(unit: UnitDescription, selected: RustFacet) -> Result[str, str]:
+    """Keep distinct build selections from replacing each other's observations and their ledger."""
+    return fingerprint([unit.kind, unit.profile, unit.source, selected.library, str(sorted(unit.active_features))])
+
+
+def observed(
+    unit: UnitDescription, toolchain: Toolchain, selected: RustFacet, dependencies: Path, arguments: list[str],
+    environment: Dict[str, str], compiler: str,
+) -> Result[Key, str]:
+    """Key exactly the selected physical Rust files, remapped arguments and observed environment variables."""
+    project = Path(unit.project_root)
+    directory = project.joinpath("target/incan/mixed").joinpath(selector_of(unit, selected)?)
+    return library_key(
+        project, directory, dependencies, arguments, environment, [],
+        toolchain, compiler, source_root=selected.source_root,
+    )

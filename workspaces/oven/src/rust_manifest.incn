@@ -3,7 +3,7 @@
 from std.toml import TomlValue
 from std.fs import Path
 from json_fields import field
-from intake import library_source, read_project, ManifestReader
+from intake import has_explicit_incan_root, library_source, read_project, ManifestReader
 from toml_fields import optional_string, required_string
 from toolchain_access import BINARY_SEPARATOR, ToolchainAccess, read_access
 from error_text import intake_result, toml_result
@@ -25,6 +25,8 @@ pub model RustFacet:
     pub version: str
     # The explicitly declared source boundary, or empty when the Loaf uses the conventional layout.
     pub source_root: str = ""
+    # Both source roots were declared and the Rust facet is a library in the same authored unit.
+    pub mixed: bool = false
 
 
 pub model RustBinary:
@@ -96,6 +98,7 @@ pub def rust_facet(
             package=package,
             version=version,
             source_root=source_root,
+            mixed=source_root != "" and kind in ["lib", "rlib"] and has_explicit_incan_root(document)?,
         ),
     )
 

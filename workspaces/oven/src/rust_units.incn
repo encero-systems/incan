@@ -625,12 +625,12 @@ pub def compile_library(
     dependency: bool = false,
 ) -> Result[BuiltUnit, str]:
     """Prepare an Incan provider's complete facade, or the Rust facet of the root or a Rust-only dependency."""
-    if request.rust_facet_dependencies and declared.library.endswith(".rs"):
+    if request.rust_facet_dependencies and declared.library.endswith(".rs") and not declared.mixed:
         return compile_rust_library(facet, declared, output, request, built, search)
     source = library_source(Path(facet.project), request.manifests)?
     if source.is_file():
         root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
-        if dependency or facet.project != root.0:
+        if declared.mixed or dependency or facet.project != root.0:
             return compile_incan_library(facet, declared, output, request, built, search)
     return compile_rust_library(facet, declared, output, request, built, search)
 
@@ -1207,7 +1207,9 @@ def compile_incan_library(
     mut bindings = facet_bindings(facet, providers, request.registry)?
     mut dependency_search = facet_search(facet, providers)?
     mut own_native = NativeCrate(name="", path="")
-    if declared.kind != "incan":
+    if declared.mixed:
+        own_native = NativeCrate(name=declared.crate_name, path="")
+    elif declared.kind != "incan":
         native = compile_rust_library(facet, declared, output, request, providers, search)?
         own_native = NativeCrate(name=native.crate_name, path=native.artifact)
         bindings.append(own_native)
@@ -1251,6 +1253,8 @@ def compile_incan_library(
         stored = bind_library_fact(bakery()?, fact)?
         shapes = fact_member(fact, PROVIDER_CALL_SHAPES)
     held = read_view_lock(stored)?
+    if declared.mixed:
+        own_native.path = stored.joinpath(artifact.name()).0
     library = BuiltUnit(
         crate_name=compiled_name,
         artifact=stored.joinpath(artifact.name()).0,

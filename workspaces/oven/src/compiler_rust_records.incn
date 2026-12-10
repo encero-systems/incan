@@ -80,6 +80,18 @@ pub def bind_request_rust_records(
     """Select Rust facts from the request's imports, including imports of installed native libraries."""
     if unit.graph_rust_cache != "" or unit.trust_stop != "" or not supports_rust_records(toolchain):
         return Ok(unit)
+    if let Some(mixed) = unit.mixed_rust:
+        paths = rust_record_demand(unit, toolchain)?.unwrap_or([])
+        requested = [path for path in paths if path.split("::")[0] not in ["std", "core", "alloc", mixed.crate_name]]
+        if len(requested) == 0:
+            return Ok(unit)
+        mut ready = select_graph_rust_facts(unit, None)?
+        if let Some(records) = prepare_rust_records(
+            bakery()?, ready, toolchain, requested, exact=true, produce=produce,
+        )?:
+            ready.graph_rust_cache = records.cache
+            ready.graph_rust_slots = records.slots
+        return Ok(ready)
     if unit.kind == "program":
         graph = collect_program_reach(unit, toolchain)?
         if let Some(reach) = graph:

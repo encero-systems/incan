@@ -34,7 +34,7 @@ from manifest_intent import (
 )
 from manifest_tolerance import library_scripts, without_scripts
 from rust_activation import ActivationPurpose
-from error_text import intake_result
+from error_text import intake_result, toml_result
 from workspace_inheritance import WorkspaceMembers, root_members
 
 
@@ -451,6 +451,12 @@ def require_disjoint_sources(root: Path, snapshot: ManifestSnapshot) -> Result[N
                     manifest, field, IntakeErrorKind.Invalid, "the Incan and Rust source roots overlap",
                 ).with_source(snapshot.evidence.source))
     return Ok(None)
+
+
+pub def has_explicit_incan_root(document: TomlValue) -> Result[bool, str]:
+    """Whether the manifest admitted a separately named Incan source root."""
+    root = toml_result(document.get_optional[str]("incan.source.root"))?
+    return Ok(root is not None)
 
 
 pub def source_root_of(project: LocalProject) -> Result[str, str]:

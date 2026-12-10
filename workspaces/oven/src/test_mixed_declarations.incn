@@ -1,0 +1,236 @@
+"""Verify the installed Oven entry point for shared Incan and Rust declarations."""
+
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from engine_endpoint import stop_engines
+from error_text import json_result
+from files import json_text, make_directory, parse_json, write
+from graph_queries import text
+from json_fields import array_value
+from pub::incan_platform.error_text import io_result
+from rust_target import decoded
+from scratch import scratch_directory
+
+
+const ROOTS: str = """
+[incan.source]
+root = "src"
+
+[rust]
+name = "round_trip_native"
+type = "lib"
+build-script = false
+
+[rust.source]
+root = "rust"
+"""
+
+const INCAN: str = """
+from rust::round_trip_native import from_rust
+
+
+pub def from_incan() -> int:
+    \"\"\"Return the contribution from Incan.\"\"\"
+    return 17
+
+
+pub def through_rust() -> int:
+    \"\"\"Call the Rust declaration, which calls back into Incan.\"\"\"
+    return from_rust()
+"""
+
+const RUST: str = """
+pub fn from_rust() -> i64 {
+    crate::from_incan() + 2
+}
+"""
+
+const MAIN: str = """
+
+
+def main() -> None:
+    \"\"\"Print the round trip.\"\"\"
+    println(through_rust())
+"""
+
+const CAPTURING_INCAN: str = """
+from rust::round_trip_native import from_rust
+
+
+def length(message: Owned[str]) -> int:
+    \"\"\"Consume the owned input and return its length.\"\"\"
+    return len(message)
+
+
+pub def from_incan() -> int:
+    \"\"\"Call a lifted closure that takes ownership of a local value.\"\"\"
+    message = "seventeen"
+    count: () -> int = () => length(message)
+    return count() + 8
+
+
+pub def through_rust() -> int:
+    \"\"\"Call Rust, which calls the Incan closure host.\"\"\"
+    return from_rust()
+"""
+
+
+pub def test_a_mixed_executable_tracks_body_edits() -> Result[None, str]:
+    """Run the edited program and preserve the other language's declaration evidence."""
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    fixture(project, INCAN + MAIN, "main.incn", RUST)?
+    store = project.joinpath("bakery")
+    return finish(body_edits(project, store), store)
+
+
+pub def test_a_mixed_library_consumer_uses_both_exports() -> Result[None, str]:
+    """Build the mixed library, then run a Loaf that imports its Incan and Rust exports."""
+    return library_result(INCAN)
+
+
+pub def test_a_mixed_capturing_closure_runs_through_both_roles() -> Result[None, str]:
+    """Exercise a late closure constructor and lifted body as a library and as an executable."""
+    library_result(CAPTURING_INCAN)?
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    fixture(project, CAPTURING_INCAN + MAIN, "main.incn", RUST)?
+    store = project.joinpath("bakery")
+    return finish(expected(project, store, ["run", "."], "19\n"), store)
+
+
+pub def test_a_mixed_cyclic_signature_identifies_the_rust_dependency() -> Result[None, str]:
+    """Require a refusal that explains which written Incan signature needs more evidence."""
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    incan = """
+from rust::round_trip_native import from_rust
+
+
+def from_incan() -> () -> int:
+    contribution = from_rust()
+    return () => contribution
+
+
+def main() -> None:
+    println(from_incan()())
+"""
+    native = "pub fn from_rust() -> i64 { crate::from_incan()() }\n"
+    fixture(project, incan, "main.incn", native)?
+    store = project.joinpath("bakery")
+    return finish(require_cycle(project, store), store)
+
+
+def body_edits(project: Path, store: Path) -> Result[None, str]:
+    """Compare exact signature digests and run each isolated edit and the unchanged request."""
+    expected(project, store, ["run", "."], "19\n")?
+    incan = declaration_witness(project, store, "from_incan", "incan")?
+    native = declaration_witness(project, store, "from_rust", "rust")?
+    write(project.joinpath("rust/src/lib.rs"), RUST.replace("+ 2", "+ 4"))?
+    expected(project, store, ["run", "."], "21\n")?
+    assert declaration_witness(project, store, "from_incan", "incan")? == incan
+    write(project.joinpath("src/main.incn"), (INCAN + MAIN).replace("return 17", "return 20"))?
+    expected(project, store, ["run", "."], "24\n")?
+    assert declaration_witness(project, store, "from_rust", "rust")? == native
+    return expected(project, store, ["run", "."], "24\n")
+
+
+def declaration_witness(project: Path, store: Path, name: str, language: str) -> Result[str, str]:
+    """Read both declaration identity and signature meaning from the installed graph output."""
+    result = invoke(project, store, ["inspect", "codegraph", ".", "--query", "defs", name, "--format", "json"])?
+    records = array_value(parse_json(result)?)?
+    matches = [
+        row for row in records if text(row, "record") == "declaration"
+        and text(row, "name") == name and text(row, "language") == language
+    ]
+    assert len(matches) == 1, result
+    row = matches[0]
+    identity = json_result(row.require("stable_identity"))?
+    digest = text(row, "semantic_digest")
+    assert not identity.is_null() and digest != "", result
+    return Ok(json_text(identity)? + digest)
+
+
+def library_result(incan: str) -> Result[None, str]:
+    """Prepare a single provider and run both of its exports from the consumer."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    library = root.joinpath("library")
+    fixture(library, incan, "lib.incn", RUST)?
+    consumer = root.joinpath("consumer")
+    make_directory(consumer.joinpath("src"))?
+    write(consumer.joinpath("loaf.toml"), """
+[project]
+name = "round_trip_consumer"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+round_trip = { path = "../library" }
+""")?
+    write(consumer.joinpath("src/main.incn"), """
+from pub::round_trip import through_rust
+from rust::round_trip import from_rust
+
+
+def main() -> None:
+    \"\"\"Call both exports from a downstream Loaf.\"\"\"
+    println(through_rust())
+    println(from_rust())
+""")?
+    store = root.joinpath("bakery")
+    result = invoke(library, store, ["build", "."]).and_then(
+        (_) => expected(consumer, store, ["run", "."], "19\n19\n"),
+    )
+    return finish(result, store)
+
+
+def require_cycle(project: Path, store: Path) -> Result[None, str]:
+    """Require the declaration names and an actionable annotation diagnostic from the scoped build."""
+    match invoke(project, store, ["build", "."]):
+        Ok(_) => return Err("cyclic mixed declaration unexpectedly compiled")
+        Err(reason) =>
+            assert "cyclic signature inference" in reason, reason
+            assert "from_incan" in reason and "round_trip_native::from_rust" in reason, reason
+            assert "declare an explicit native result" in reason, reason
+    return Ok(None)
+
+
+def fixture(project: Path, incan: str, entry: str, native: str) -> Result[None, str]:
+    """Write one Loaf with disjoint explicit language roots."""
+    make_directory(project.joinpath("src"))?
+    make_directory(project.joinpath("rust/src"))?
+    mut manifest = '[project]\nname = "round_trip"\nversion = "0.1.0"\n'
+    if entry == "main.incn":
+        manifest += '\n[project.scripts]\nmain = "src/main.incn"\n'
+    write(project.joinpath("loaf.toml"), manifest + ROOTS)?
+    write(project.joinpath("src").joinpath(entry), incan)?
+    return write(project.joinpath("rust/src/lib.rs"), native)
+
+
+def invoke(project: Path, store: Path, arguments: list[str]) -> Result[str, str]:
+    """Use the installed entry point and the scratch fixture's selected Bakery."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new(binary)
+    command.current_dir(project.0).args(arguments + ["--profile", "release"]).env("INCAN_BAKERY", store.0)
+    result = command.output().map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(decoded(result.stderr))
+    return Ok(decoded(result.stdout))
+
+
+def expected(project: Path, store: Path, arguments: list[str], output: str) -> Result[None, str]:
+    """Require the program's stdout to come from the selected mixed artifact."""
+    result = invoke(project, store, arguments)?
+    assert result == output, result
+    return Ok(None)
+
+
+def finish(result: Result[None, str], store: Path) -> Result[None, str]:
+    """Retire the fixture's owner before returning its result."""
+    if store.joinpath("CURRENT").is_file():
+        _ = stop_engines(store).map_err((refusal) => refusal.detail)?
+    return result

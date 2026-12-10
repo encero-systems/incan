@@ -40,6 +40,7 @@ from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
 from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
+from rust_library_item_paths import declaration_set, mixed_rust_graph
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from request_environment import get_or
@@ -84,6 +85,9 @@ pub def published_artifact_files(directory: Path, package: str) -> Result[list[P
     published = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
     if published.is_file():
         files.append(published)
+    graph = mixed_rust_graph(directory.joinpath(f"lib{native_crate_name(package)}.rlib"))
+    if graph.is_file():
+        files.extend([graph, declaration_set(graph)])
     return Ok(files)
 
 
@@ -466,6 +470,8 @@ pub def description_digest(unit: UnitDescription, producers: bool = true) -> Res
         record_identity.append(f"project-library={library}")
     if unit.program_checks:
         record_identity.append("program-checks")
+    if unit.mixed_rust_digest != "":
+        record_identity.append(f"mixed-rust={unit.mixed_rust_digest}")
     if unit.vocabulary:
         scope = entry_scope(Path(unit.source_root).joinpath("lib.incn"), Path(unit.project_root))
         record_identity.append(f"vocabulary-source-root={scope}")

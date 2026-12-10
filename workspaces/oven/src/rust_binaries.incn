@@ -259,7 +259,13 @@ pub def binary_arguments(
     elif library not in built:
         return Err(f"Rust test graph has no selected production library {library}")
     if library in built and (not testing or source != declared.library):
-        selected = selected + ["--extern", f"{declared.crate_name}={built[library].artifact}"]
+        provider = built[library]
+        artifact = match declared.mixed:
+            true => provider.native_artifact
+            false => provider.artifact
+        if artifact == "":
+            return Err(f"Rust binary {name} has no compiled mixed library for {declared.crate_name}")
+        selected.extend(["--extern", f"{declared.crate_name}={artifact}"])
     context = fingerprint(
         [artifact_context(facet, declared, request.profile)?, declared.package, declared.version, name, str(testing)],
     )?

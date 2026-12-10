@@ -47,7 +47,7 @@ from graph_context import pack
 from graph_context_index import ContextIndex, with_author
 from graph_context_items import anchor_root, observe_anchor_root, observed_anchor_root, written_by
 from graph_process import process_facts
-from graph_rust import inspect_rust, published_rust_graphs
+from graph_rust import inspect_mixed_source, inspect_rust, published_rust_graphs
 from json_fields import array_value, required_items, required_text, string_value
 from publication import publish
 from rust_manifest import rust_facet
@@ -1125,17 +1125,19 @@ def inspect_source(
             mut paths = prepared.paths + registry_graphs(registry_artifacts(prepared.facets, prepared.request)?)
             paths.extend(published_rust_graphs(prepared)?)
             # 3. A library is already among the prepared graphs; any other source adds the graph of its own unit.
-            if source.name() != "lib.incn":
+            declared = rust_facet(root.0, false, prepared.request.manifests)?
+            if declared.mixed:
+                paths.extend(inspect_mixed_source(source, root, prepared, toolchain)?)
+            elif source.name() != "lib.incn":
                 paths.append(own_unit_graph(source, root, prepared, toolchain)?)
             # 4. The standard Loaves the units reach join, except the one the project itself is.
-            package = rust_facet(root.0, false, prepared.request.manifests)?.package
             standard = standard_graphs(
                 root,
                 profile,
                 toolchain,
                 paths,
                 prepared.registry,
-                package,
+                declared.package,
                 prepared.request.manifests,
             )?
             return Ok(paths + standard)
