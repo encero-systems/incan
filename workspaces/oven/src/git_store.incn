@@ -525,7 +525,7 @@ def fetch_attempts(pin: GitPin) -> list[list[str]]:
     mut attempts = [[pin.kind.reference(pin.revision)]]
     if pin.kind != GitRevisionKind.Rev:
         attempts.append([pin.commit])
-    attempts.append(["refs/heads/*", "refs/tags/*"])
+    attempts.append(["+refs/heads/*:refs/remotes/incan/*", "+refs/tags/*:refs/tags/*"])
     return attempts
 
 
