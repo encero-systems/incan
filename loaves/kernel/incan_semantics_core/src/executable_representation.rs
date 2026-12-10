@@ -27,7 +27,9 @@ mod source_locations;
 mod surface_build;
 mod surface_reading;
 
-pub use checked_bodies::{CheckedBodySpool, PublishedBodyRange, write_checked_body_spool};
+pub use checked_bodies::{
+    CheckedBodySpool, CheckedBodySpoolLease, PublishedBodyRange, SpooledBody, write_checked_body_spool,
+};
 pub use class_receivers::{ClassReceiverBodies, ClassReceiverMembers};
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
 pub use module_codec::{

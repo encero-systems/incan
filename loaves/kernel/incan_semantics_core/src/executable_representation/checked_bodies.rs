@@ -1,10 +1,12 @@
 //! Wire addresses for checked callables behind the independently readable declaration surface.
 
-use std::io::Write;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::CompilerNodeId;
 use crate::wire_digest::WireDigest;
 
 use super::crumb_projection::{self, Kind};
@@ -41,73 +43,173 @@ impl PublishedBodyRange {
     }
 }
 
-/// One verified immutable archive of original checked bodies. Frame addresses are owned by the catalog.
-pub struct CheckedBodySpool<Bytes> {
-    backing: Bytes,
-    ranges: BTreeMap<CanonicalSymbolId, (PublishedBodyRange, bool)>,
+/// Authority issued with one immutable checked spool. The archive digest authenticates canonical frame
+/// order, and each aligned direct-call owner binds that frame to its declaration scope without decoding it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckedBodySpoolLease {
+    digest: [u8; 32],
+    owners: Vec<CompilerNodeId>,
 }
 
-impl<Bytes: AsRef<[u8]>> CheckedBodySpool<Bytes> {
-    /// Authenticate the exact bytes with the independent request digest and validate the Crumb catalog's ranges.
-    pub fn open(backing: Bytes, digest: [u8; 32]) -> Result<Self, ExecutableRepresentationError> {
-        let contents = backing.as_ref();
-        if <[u8; 32]>::from(Sha256::digest(contents)) != digest {
+impl CheckedBodySpoolLease {
+    /// Lend the complete archive digest independently of the backing file or memory.
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+}
+
+struct SpoolEntry {
+    range: PublishedBodyRange,
+    owner: CompilerNodeId,
+}
+
+/// One verified immutable archive of original checked bodies. Frame addresses are owned by the catalog.
+pub struct CheckedBodySpool<R> {
+    backing: Mutex<R>,
+    entries: Vec<(CanonicalSymbolId, SpoolEntry)>,
+}
+
+impl<R: Read + Seek> CheckedBodySpool<R> {
+    /// Authenticate the exact spool with the issued lease, lending only bounded chunks while validating its bytes.
+    pub fn open(mut backing: R, lease: CheckedBodySpoolLease) -> Result<Self, ExecutableRepresentationError> {
+        let length = backing.seek(SeekFrom::End(0)).map_err(read_failure)?;
+        let footer_at = length
+            .checked_sub(8)
+            .ok_or_else(|| malformed("checked body spool has no catalog footer"))?;
+        backing.seek(SeekFrom::Start(footer_at)).map_err(read_failure)?;
+        let mut footer = [0; 8];
+        backing.read_exact(&mut footer).map_err(read_failure)?;
+        let catalog_bytes = u64::from_le_bytes(footer);
+        let catalog_at = footer_at
+            .checked_sub(catalog_bytes)
+            .ok_or_else(|| malformed("checked body spool catalog is outside the archive"))?;
+
+        // Hash each frame once. The footer selects the catalog, and both are authenticated by the issued digest.
+        backing.rewind().map_err(read_failure)?;
+        let mut digest = WireDigest::new(io::sink());
+        let frames = io::copy(&mut backing.by_ref().take(catalog_at), &mut digest).map_err(read_failure)?;
+        if frames != catalog_at {
+            return Err(malformed("checked body spool ends before its catalog"));
+        }
+        let catalog = read_bytes(&mut backing, catalog_bytes)?;
+        digest.write_all(&catalog).map_err(read_failure)?;
+        digest.write_all(&footer).map_err(read_failure)?;
+        if digest.finish().1 != lease.digest {
             return Err(malformed("checked body spool differs from its request digest"));
         }
-        let (prefix, footer) = contents
-            .split_last_chunk::<8>()
-            .ok_or_else(|| malformed("checked body spool has no catalog footer"))?;
-        let length = usize::try_from(u64::from_le_bytes(*footer)).map_err(|why| malformed(why.to_string()))?;
-        let start = prefix
-            .len()
-            .checked_sub(length)
-            .ok_or_else(|| malformed("checked body spool catalog is outside the archive"))?;
-        let (frames, catalog) = prefix.split_at(start);
+
         let ranges: BTreeMap<CanonicalSymbolId, (PublishedBodyRange, bool)> =
-            crumb_projection::read(Kind::BodyCatalog, catalog)?;
+            crumb_projection::read(Kind::BodyCatalog, &catalog)?;
+        if ranges.is_empty() || ranges.len() != lease.owners.len() {
+            return Err(malformed("checked body spool lease does not cover its catalog"));
+        }
         let mut end = 0u64;
-        for (range, projected) in ranges.values() {
-            if *projected || range.offset != end || range.length == 0 {
+        let mut entries = Vec::with_capacity(ranges.len());
+        for ((identity, (range, projected)), owner) in ranges.into_iter().zip(lease.owners) {
+            if projected || range.offset != end || range.length == 0 {
                 return Err(malformed("checked body spool has a noncanonical frame range"));
             }
             end = end
                 .checked_add(range.length)
                 .ok_or_else(|| malformed("checked body spool frame length exceeds its wire address"))?;
+            entries.push((identity, SpoolEntry { range, owner }));
         }
-        if ranges.is_empty() || end != wire_length(frames.len())? {
+        if end != catalog_at {
             return Err(malformed("checked body spool catalog does not cover its frames"));
         }
-        Ok(Self { backing, ranges })
+        Ok(Self {
+            backing: Mutex::new(backing),
+            entries,
+        })
     }
 
-    /// Restore the original body for one declaration in the request's roster. A canonical name alone does not
-    /// authorize another direct-call owner. Invocation fields stay with the selecting declaration.
-    pub fn body(&self, declaration: &Body) -> Result<Option<Body>, ExecutableRepresentationError> {
+    /// Issue the address for one exact checked declaration without reading or decoding the selected frame.
+    pub fn select<'a>(
+        &'a self,
+        declaration: &'a Body,
+    ) -> Result<Option<SpooledBody<'a, R>>, ExecutableRepresentationError> {
         let identity = declaration
             .canonical
             .as_ref()
             .ok_or_else(|| malformed("checked body spool declaration has no owner"))?;
-        let Some((range, _)) = self.ranges.get(identity) else {
+        let Ok(position) = self.entries.binary_search_by(|(owner, _)| owner.cmp(identity)) else {
             return Ok(None);
         };
-        let start = usize::try_from(range.offset).map_err(|why| malformed(why.to_string()))?;
-        let length = usize::try_from(range.length).map_err(|why| malformed(why.to_string()))?;
-        let bytes = &self.backing.as_ref()[start..start + length];
-        let body: Body = crumb_projection::read(Kind::CheckedBody, bytes)?;
-        if body.canonical.as_ref() != Some(identity) || body.direct_call_id != declaration.direct_call_id {
+        let entry = &self.entries[position].1;
+        if entry.owner != declaration.direct_call_id {
             return Err(malformed("checked body spool frame differs from its selected owner"));
         }
-        Ok(Some(body))
+        Ok(Some(SpooledBody {
+            backing: &self.backing,
+            entry,
+            identity,
+        }))
     }
+
+    /// Restore the original body for one declaration in the request's roster.
+    pub fn body(&self, declaration: &Body) -> Result<Option<Body>, ExecutableRepresentationError> {
+        self.select(declaration)?.map(SpooledBody::read).transpose()
+    }
+}
+
+/// One checked frame's leased address and the declaration authority under which it may be read.
+pub struct SpooledBody<'a, R> {
+    backing: &'a Mutex<R>,
+    entry: &'a SpoolEntry,
+    identity: &'a CanonicalSymbolId,
+}
+
+impl<R: Read + Seek> SpooledBody<'_, R> {
+    /// Lend the selected checked body identity after binding its canonical declaration and direct-call owner.
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.entry.range.digest
+    }
+
+    /// Read and decode just this frame. Its canonical identity and direct-call owner must both match.
+    pub fn read(self) -> Result<Body, ExecutableRepresentationError> {
+        let bytes = {
+            let mut file = self.backing.lock().map_err(|why| malformed(why.to_string()))?;
+            file.seek(SeekFrom::Start(self.entry.range.offset))
+                .map_err(read_failure)?;
+            read_bytes(&mut *file, self.entry.range.length)?
+        };
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.entry.range.digest {
+            return Err(malformed("checked body spool frame differs from its selected range"));
+        }
+        let body: Body = crumb_projection::read(Kind::CheckedBody, &bytes)?;
+        if body.canonical.as_ref() != Some(self.identity) || body.direct_call_id != self.entry.owner {
+            return Err(malformed("checked body spool frame differs from its selected owner"));
+        }
+        Ok(body)
+    }
+}
+
+/// Read exactly one bounded archive section, with a refusal if its backing has fewer bytes.
+fn read_bytes(reader: &mut impl Read, length: u64) -> Result<Vec<u8>, ExecutableRepresentationError> {
+    let count = usize::try_from(length).map_err(|why| malformed(why.to_string()))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(count)
+        .map_err(|why| malformed(why.to_string()))?;
+    reader.take(length).read_to_end(&mut bytes).map_err(read_failure)?;
+    if bytes.len() != count {
+        return Err(malformed("checked body spool ends inside a selected section"));
+    }
+    Ok(bytes)
+}
+
+/// Keep archive I/O failures inside the checked representation's typed refusal.
+fn read_failure(error: io::Error) -> ExecutableRepresentationError {
+    malformed(format!("cannot read checked body spool: {error}"))
 }
 
 /// Write only the checked bodies the caller selected without a published address.
 /// The existing implementation archive format supplies one body record at a time and the same catalog footer.
-/// An empty selection makes no writes and returns no digest.
+/// An empty selection makes no writes and returns no lease.
 pub fn write_checked_body_spool<'a>(
     output: impl Write,
     bodies: impl IntoIterator<Item = &'a Body>,
-) -> Result<Option<[u8; 32]>, ExecutableRepresentationError> {
+) -> Result<Option<CheckedBodySpoolLease>, ExecutableRepresentationError> {
     let mut selected = BTreeMap::new();
     for body in bodies {
         let identity = body
@@ -123,11 +225,16 @@ pub fn write_checked_body_spool<'a>(
     }
     let mut archive = BodyArchive::new(WireDigest::new(output));
     let mut catalog = BTreeMap::new();
+    let mut owners = Vec::with_capacity(selected.len());
     for (identity, body) in selected {
         catalog.insert(identity, (archive.append_body(body)?, false));
+        owners.push(body.direct_call_id.clone());
     }
     let output = archive.finish(catalog)?;
-    Ok(Some(output.finish().1))
+    Ok(Some(CheckedBodySpoolLease {
+        digest: output.finish().1,
+        owners,
+    }))
 }
 
 /// One deterministic inventory of the defining compilation's checked callable bodies. A callable that the
