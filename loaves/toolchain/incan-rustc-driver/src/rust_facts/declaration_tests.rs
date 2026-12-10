@@ -445,7 +445,9 @@ fn indexed_loaf(
     item: incan_lang::interop::RustItemMetadata,
 ) -> TestResult<LoafIndex> {
     let mut manifest = LibraryManifest::from_checked_exports("indexed", "1.0.0", &[]);
+    let public_paths = BTreeSet::from([item.canonical_path.clone()]);
     let mut abi = LibraryRustAbi::from_items(vec![item]).ok_or("re-export lost the ABI item")?;
+    abi.binding_paths = public_paths;
     abi.cache_digest = Some(format!("sha256:{:x}", Sha256::digest(&bytes)));
     manifest.rust_abi = Some(abi);
     let record = TypeChecker::new().loaf_install_record("indexed", &manifest);
