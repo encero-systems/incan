@@ -1100,6 +1100,7 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
     let mut recorded = crate::RecordedLayouts::default();
     recorded.record_plan_frames("m", roster, Vec::new(), revision.clone())?;
     let mut program = synthetic_program_context(&module, Arc::default());
+    program.body_indices = crate::body_index::body_index(&module);
     program.recorded = Arc::new(recorded);
 
     let mut fresh = Request::new("durable-module-producer")?;
