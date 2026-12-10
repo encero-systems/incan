@@ -3,7 +3,7 @@
 from rust::std::rc import Rc
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.store import (
-    EXPECT_ABSENT, EXPECT_ANY, HOME_VIEW, BindingLookup, Lookup, Snapshot as StoreSnapshot,
+    EXPECT_ABSENT, EXPECT_ANY, HOME_VIEW, BindingLookup, Lookup, PresentBinding, Snapshot as StoreSnapshot,
     begin_compared, check_format, commit_strict,
     lookup, lookup_binding, lookup_binding_metadata, snapshot as snapshot_store, store_identity,
 )
@@ -379,7 +379,7 @@ pub model Snapshot:
                     store=self.identity, family=family.namespace(), record=record.identity(),
                     revision=binding.revision, selector=account,
                 )
-                return Ok(RevisionRef[T](permit=RevisionPermit.capture(coordinates, self)))
+                return Ok(RevisionRef[T](permit=RevisionPermit.capture(coordinates, selected)))
             _ => return Err(failure(DbFailure.Unavailable, "grant", key))
 
     pub def fork_into(self, store_identity: str, name: str) -> Result[None, DbError]:
@@ -690,29 +690,30 @@ class RevisionPermit:
     """Authority minted from a snapshot lookup, with no public access to the snapshot itself."""
 
     coordinates: GrantCoordinates
-    snapshot: Snapshot
+    snapshot: StoreSnapshot
 
     @staticmethod
-    pub def capture(coordinates: GrantCoordinates, snapshot: Snapshot) -> Self:
+    pub def capture(coordinates: GrantCoordinates, snapshot: StoreSnapshot) -> Self:
         """Retain the exact coordinates from the module's checked lookup and its lease."""
         return RevisionPermit(coordinates=coordinates, snapshot=snapshot)
 
     pub def read[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[RecordVersion[T], DbError]:
         """Require the grant's family and model before reading its one selected revision."""
-        key = self.coordinates.record
-        mut budget = operation_budget().map_err((error) => codec_error("reference", key, error))?
-        selector = model_key(ShapeInfo.of[T](), budget).map_err((error) => codec_error("reference", key, error))?
+        identity = self.coordinates.record
+        mut budget = operation_budget().map_err((error) => codec_error("reference", identity, error))?
+        selector = model_key(ShapeInfo.of[T](), budget).map_err((error) => codec_error("reference", identity, error))?
         if family.store_identity() != self.coordinates.store or family.namespace() != self.coordinates.family:
-            return Err(failure(DbFailure.Access, "reference", key))
+            return Err(failure(DbFailure.Access, "reference", identity))
         if selector != self.coordinates.selector:
-            return Err(failure(DbFailure.Access, "reference", key))
-        record = self.snapshot.record_id(family, key)?
-        match self.snapshot.get(family, record)?:
-            RecordState.Present(version) =>
-                if version.revision == self.coordinates.revision:
-                    return Ok(version)
+            return Err(failure(DbFailure.Access, "reference", identity))
+        record = scoped_id(self.coordinates.store, family, identity)?
+        key = binding_key(family.namespace(), identity)
+        match lookup_binding(self.snapshot, key).map_err((error) => store_error("reference", error))?:
+            BindingLookup.Present(found) =>
+                if found.revision == self.coordinates.revision:
+                    return decode_binding(found, key, record)
             _ => pass
-        return Err(failure(DbFailure.Unavailable, "reference", key))
+        return Err(failure(DbFailure.Unavailable, "reference", identity))
 
     pub def verify[T with (Reconstruct, Walk)](self, claim: ReferenceClaim[T], mut budget: Budget) -> Result[None, DbError]:
         """Accept only the grant's exact coordinates through the requested model."""
@@ -873,7 +874,12 @@ def checked_key[T](identity: str, family: Family[T], record: RecordId[T], op: st
     check_store(identity, record.store_identity(), op, family.name())?
     if record.family_identity() != family.namespace():
         return Err(failure(DbFailure.Scope, op, family.name()))
-    return Ok("record:" + family.namespace() + ":" + hexlify(record.identity().encode("utf-8")))
+    return Ok(binding_key(family.namespace(), record.identity()))
+
+
+def binding_key(family: str, identity: str) -> str:
+    """Encode the family and record coordinates for one exact binding lookup."""
+    return "record:" + family + ":" + hexlify(identity.encode("utf-8"))
 
 
 def check_store(expected: str, found: str, op: str, object: str) -> Result[None, DbError]:
@@ -914,9 +920,15 @@ def read_selected[T with (Reconstruct, Walk)](
     match state:
         BindingLookup.Absent(_) => return Ok(RecordState.Absent)
         BindingLookup.Deleted(tombstone) => return Ok(RecordState.Deleted(Tombstone(revision=tombstone.revision)))
-        BindingLookup.Present(found) =>
-            value = decode_row[T](view_bytes(found.value, "get", key)?, key)?
-            return Ok(RecordState.Present(RecordVersion(record=record, revision=found.revision, value=value)))
+        BindingLookup.Present(found) => return Ok(RecordState.Present(decode_binding(found, key, record)?))
+
+
+def decode_binding[T with (Reconstruct, Walk)](
+    found: PresentBinding, key: str, record: RecordId[T],
+) -> Result[RecordVersion[T], DbError]:
+    """Decode the authenticated present binding and retain its exact revision."""
+    value = decode_row[T](view_bytes(found.value, "get", key)?, key)?
+    return Ok(RecordVersion(record=record, revision=found.revision, value=value))
 
 
 def decode_row[T with (Reconstruct, Walk)](data: MappedView, key: str) -> Result[T, DbError]:
