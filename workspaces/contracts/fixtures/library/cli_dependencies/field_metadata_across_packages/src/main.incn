@@ -102,6 +102,35 @@ def assert_library_codec() -> Result[None, str]:
     match decode[StoredChoice](["variant:unknown", "end variant"]):
         Ok(_) => return Err("unknown variant returned a value")
         Err(error) => assert error == "unknown variant variant:unknown"
+    assert_builtin_values()?
+    return Ok(None)
+
+
+def assert_builtin_values() -> Result[None, str]:
+    """Round-trip result alternatives and nested hashed collection values through this package's codec."""
+    outcome: Result[StoredLabel, str] = Ok(StoredLabel("available"))
+    encoded = encode(outcome)?
+    assert encoded == ["variant:Ok", "text", "available", "end variant"]
+    assert encode(decode[Result[StoredLabel, str]](encoded)?)? == encoded
+    failure: Result[StoredLabel, str] = Err("unavailable")
+    rejected = encode(failure)?
+    assert rejected == ["variant:Err", "text", "unavailable", "end variant"]
+    assert encode(decode[Result[StoredLabel, str]](rejected)?)? == rejected
+
+    labels: dict[str, list[str]] = {"present": ["first", "second"], "empty": []}
+    copied = decode[dict[str, list[str]]](encode(labels)?)?
+    assert copied == labels
+    categories: set[str] = {"set member", "other member"}
+    restored = decode[set[str]](encode(categories)?)?
+    assert restored == categories
+
+    alternative: str | bool = "choice"
+    encoded_union = encode(alternative)?
+    assert encoded_union == ["member:string", "text", "choice"]
+    assert encode(decode[str | bool](encoded_union)?)? == encoded_union
+    match decode[str | bool](["member:i64"]):
+        Ok(_) => return Err("unrelated member was accepted")
+        Err(error) => assert error == "source selected a member outside the checked union"
     return Ok(None)
 
 

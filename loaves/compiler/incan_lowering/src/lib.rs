@@ -175,6 +175,7 @@ mod static_methods;
 mod static_observations;
 mod static_projections;
 mod static_storage;
+mod stored_decimals;
 mod stored_dispatch;
 mod stored_members;
 mod stored_reconstruction;

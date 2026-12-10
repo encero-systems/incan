@@ -356,6 +356,7 @@ fn remap_composite_type(ty: &PlanType, remap: &mut NominalRemap) -> Result<PlanT
         PlanType::NativeArrayMutRef(types, length) => PlanType::NativeArrayMutRef(remap_types(types, remap)?, *length),
         PlanType::RawPointer(mutable, types) => PlanType::RawPointer(*mutable, remap_types(types, remap)?),
         PlanType::Boxed(types) => PlanType::Boxed(remap_types(types, remap)?),
+        PlanType::HashedIterator(types) => PlanType::HashedIterator(remap_types(types, remap)?),
         PlanType::Trait(identity) => {
             // The publication fold crosses every type of the unit's own plan, and a trait names no position in it.
             if remap.fold >= 0 {

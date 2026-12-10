@@ -21,8 +21,10 @@ use crate::options::{
 use crate::plan_indices::{plan_index, table_position};
 use crate::stored_dispatch::{StoredDispatch, native_type};
 use crate::stored_members::{
-    closed_receiver, emit_shape, primitive_reflection_identity, selected_shape, selects_generated_member, shape_carrier,
+    closed_receiver, emit_shape, frozen_spelling, primitive_reflection_identity, selected_shape,
+    selects_generated_member, shape_carrier, union_members,
 };
+use crate::stored_types::{result_variants, stored_variant_payload};
 use crate::stored_walking::{argument_place, frozen_item, metadata_field, sequence_kind};
 
 /// Resolve the closed receiver and preserve written reconstructions before filling a source-owned slot.
@@ -116,7 +118,10 @@ impl Restore<'_> {
                     self.model(builder, declared, *index, owner.clone(), &nomination)
                 }
             }
-            PlanType::Enum(index, _) if table_position(*index) < builder.enums().len() => {
+            PlanType::Enum(index, _) if declared.is_union() => self.union(builder, declared, *index, owner.clone()),
+            PlanType::Enum(index, _)
+                if table_position(*index) < builder.enums().len() || result_variants(declared).is_some() =>
+            {
                 self.enumeration(builder, declared, *index, owner.clone())
             }
             PlanType::Enum(..)
@@ -136,6 +141,7 @@ impl Restore<'_> {
                 self.list(builder, declared, leaf, *depth, owner.clone())
             }
             PlanType::Tuple(_) => self.tuple(builder, declared, owner.clone()),
+            PlanType::Set(..) | PlanType::Dict(..) => self.hashed(builder, declared, owner.clone()),
             _ => self.scalar(builder, declared, owner),
         }
     }
@@ -206,7 +212,7 @@ impl Restore<'_> {
         for (index, variant) in data.root.variants.iter().enumerate() {
             let info = frozen_item(builder, &variants, plan_index(index), self.span)?;
             let identity = metadata_field(builder, &info, "identity", self.span)?;
-            let matches = self.identity_matches(builder, &selected_id, &identity)?;
+            let matches = self.metadata_matches(builder, &selected_id, &identity, PlanType::FrozenBytes)?;
             let next = builder.new_block(self.span);
             let found = builder.new_block(self.span);
             builder.finish(
@@ -216,14 +222,8 @@ impl Restore<'_> {
             let owners = builder.owned.clone();
             builder.select(found);
             let fields = metadata_field(builder, &info, "fields", self.span)?;
-            let layout = &builder.enums()[table_position(owner)];
-            let (variant_slot, nominal) = layout
-                .variants
-                .iter()
-                .enumerate()
-                .find(|(_, decl)| decl.name == variant.name)
-                .ok_or("stored variant is missing from checked declaration")?;
-            let payload_types = nominal.fields.clone();
+            let (variant_slot, payload_types) =
+                stored_variant_payload(declared, builder.enums(), owner, &variant.name)?;
             let collected = temporary(builder, PlanType::Bool, self.span);
             builder.emit(assign(
                 collected.clone(),
@@ -242,19 +242,54 @@ impl Restore<'_> {
                 .into_iter()
                 .map(|value| self.take_payload(builder, value, 1))
                 .collect::<Result<Vec<_>, _>>()?;
+            assign_carrier(builder, destination.clone(), owner, variant_slot, payloads, self.span);
+            builder.finish(TerminatorKind::Goto(done), self.span);
+            builder.owned = owners;
+            builder.select(next);
+        }
+        self.malformed(builder, "source selected a variant outside the checked shape")?;
+        builder.select(done);
+        builder.owned.push(destination.local);
+        Ok(destination)
+    }
+
+    /// Restore the exact declared member selected by the source and reject unrecognized spellings.
+    fn union(
+        &mut self,
+        builder: &mut Builder,
+        declared: &IncanType,
+        owner: i64,
+        native: PlanType,
+    ) -> Result<Place, String> {
+        let selected = self.dispatch.call(builder, slots::MEMBER, &[], &[], self.span)?;
+        let selected = self.require_success(builder, selected)?;
+        let destination = temporary(builder, native, self.span);
+        let done = builder.new_block(self.span);
+        for member in union_members(self.dispatch.module, builder, declared, owner)? {
+            let spelling = frozen_spelling(builder, member.spelling, self.span);
+            let matches = self.metadata_matches(builder, &selected, &spelling, PlanType::FrozenStr)?;
+            let found = builder.new_block(self.span);
+            let next = builder.new_block(self.span);
+            builder.finish(
+                TerminatorKind::SwitchBool(read_place(matches, false, self.span), next, found),
+                self.span,
+            );
+            let owners = builder.owned.clone();
+            builder.select(found);
+            let value = self.value(builder, member.declared, &member.native)?;
             assign_carrier(
                 builder,
                 destination.clone(),
                 owner,
-                plan_index(variant_slot),
-                payloads,
+                member.slot,
+                vec![read_place(value, true, self.span)],
                 self.span,
             );
             builder.finish(TerminatorKind::Goto(done), self.span);
             builder.owned = owners;
             builder.select(next);
         }
-        self.malformed(builder, "source selected a variant outside the checked shape")?;
+        self.malformed(builder, "source selected a member outside the checked union")?;
         builder.select(done);
         builder.owned.push(destination.local);
         Ok(destination)
@@ -512,6 +547,59 @@ impl Restore<'_> {
         Ok(body)
     }
 
+    /// Populate the requested hashed collection directly from typed source reads.
+    fn hashed(&mut self, builder: &mut Builder, declared: &IncanType, native: PlanType) -> Result<Place, String> {
+        let IncanType::Generic { args, .. } = declared else {
+            return Err("stored hashed collection has no checked arguments".into());
+        };
+        let (reader, end) = match args.as_slice() {
+            [_] => {
+                self.begin_sequence(builder, "Set")?;
+                (slots::ELEMENT, slots::END_SEQUENCE)
+            }
+            [_, _] => {
+                let begin = self.dispatch.call(builder, slots::BEGIN_DICT, &[], &[], self.span)?;
+                self.require_success(builder, begin)?;
+                (slots::ENTRY, slots::END_DICT)
+            }
+            _ => return Err("stored hashed collection has invalid arity".into()),
+        };
+        let destination = temporary(builder, native, self.span);
+        let output = crate::collections::begin_collection(builder, &destination, self.span)?;
+        let read = builder.new_block(self.span);
+        let insert = builder.new_block(self.span);
+        let done = builder.new_block(self.span);
+        builder.finish(TerminatorKind::Goto(read), self.span);
+        builder.select(read);
+        let value = self.dispatch.call(builder, reader, args, &[], self.span)?;
+        let item = self.require_success(builder, value)?;
+        let condition = variant_condition(builder, &item, 1, self.span);
+        builder.finish(TerminatorKind::SwitchBool(condition, done, insert), self.span);
+        let owners = builder.owned.clone();
+        builder.select(insert);
+        let entry = if args.len() == 1 {
+            vec![self.take_payload(builder, item.clone(), 1)?]
+        } else {
+            let tuple = payload_type(builder, &item, 1)?;
+            let fields = self.take_payload(builder, item.clone(), 1)?;
+            let pair = self.construct(builder, tuple.clone(), RvalueKind::Use(fields))?;
+            let fields = crate::tuples::tuple_fields(&pair, &tuple, self.span)?;
+            crate::frame::forget_owned(builder, pair.local);
+            fields
+                .into_iter()
+                .map(|field| read_place(field, true, self.span))
+                .collect()
+        };
+        crate::collections::insert_collection(builder, &output, entry, self.span)?;
+        builder.finish(TerminatorKind::Goto(read), self.span);
+        builder.owned = owners;
+        builder.select(done);
+        drop_owned(builder, item.local, self.span);
+        let end = self.dispatch.call(builder, end, &[], &[], self.span)?;
+        self.require_success(builder, end)?;
+        Ok(output)
+    }
+
     /// Read the tuple's declared arity and element types, refusing an early or malformed end.
     fn tuple(&mut self, builder: &mut Builder, declared: &IncanType, native: PlanType) -> Result<Place, String> {
         let IncanType::Tuple(types) = declared else {
@@ -568,6 +656,9 @@ impl Restore<'_> {
 
     /// Read primitives via the source's documented scalar methods, preserving the original failure.
     fn scalar(&mut self, builder: &mut Builder, ty: &IncanType, native: &PlanType) -> Result<Place, String> {
+        if let IncanType::Decimal { precision, scale } = ty {
+            return self.decimal(builder, ty, *precision, *scale);
+        }
         let slot = match native {
             PlanType::Unit => slots::NONE,
             PlanType::Bool => slots::BOOL,
@@ -628,24 +719,48 @@ impl Restore<'_> {
         );
         let owners = builder.owned.clone();
         builder.select(failure);
-        let requested = temporary(builder, PlanType::FrozenStr, self.span);
-        builder.emit(assign(
-            requested.clone(),
-            RvalueKind::FrozenText(literal(Constant::Text(ty.to_string()), self.span)),
-            self.span,
-        ));
-        let error = self
-            .dispatch
-            .call(builder, slots::NUMERIC_RANGE, &[], &[requested], self.span)?;
-        self.complete_error(builder, read_place(error, true, self.span));
+        self.numeric_range_error(builder, ty)?;
         builder.owned = owners;
         builder.select(success);
         Ok(narrowed)
     }
 
-    /// Compare only the immutable variant identities the source and checked shape supply.
-    fn identity_matches(&self, builder: &mut Builder, left: &Place, right: &Place) -> Result<Place, String> {
-        let reference = PlanType::ScalarRef(vec![PlanType::FrozenBytes]);
+    /// Ask the source for exact decimal parts, then enforce the destination scale and precision.
+    fn decimal(&mut self, builder: &mut Builder, ty: &IncanType, precision: u8, scale: u8) -> Result<Place, String> {
+        let value = self.dispatch.call(builder, slots::DECIMAL, &[], &[], self.span)?;
+        let value = self.require_success(builder, value)?;
+        let failure = builder.new_block(self.span);
+        let owners = builder.owned.clone();
+        let decoded = crate::stored_decimals::restore_value(builder, &value, precision, scale, failure, self.span)?;
+        let success = builder.new_block(self.span);
+        builder.finish(TerminatorKind::Goto(success), self.span);
+        builder.select(failure);
+        self.numeric_range_error(builder, ty)?;
+        builder.owned = owners;
+        builder.select(success);
+        drop_owned(builder, value.local, self.span);
+        Ok(decoded)
+    }
+
+    /// A failed exact conversion leaves through the codec's requested-type error.
+    fn numeric_range_error(&mut self, builder: &mut Builder, ty: &IncanType) -> Result<(), String> {
+        let requested = frozen_spelling(builder, ty.to_string(), self.span);
+        let error = self
+            .dispatch
+            .call(builder, slots::NUMERIC_RANGE, &[], &[requested], self.span)?;
+        self.complete_error(builder, read_place(error, true, self.span));
+        Ok(())
+    }
+
+    /// Compare only the immutable identities or spellings the source and checked declaration supply.
+    fn metadata_matches(
+        &self,
+        builder: &mut Builder,
+        left: &Place,
+        right: &Place,
+        ty: PlanType,
+    ) -> Result<Place, String> {
+        let reference = PlanType::ScalarRef(vec![ty.clone()]);
         let operands = vec![
             crate::stored_dispatch::stored_argument(builder, left, &reference, self.span)?,
             crate::stored_dispatch::stored_argument(builder, right, &reference, self.span)?,
@@ -654,7 +769,7 @@ impl Restore<'_> {
         crate::calls::instantiated_external_call(
             builder,
             "core::cmp::PartialEq::eq",
-            vec![PlanType::FrozenBytes, PlanType::FrozenBytes],
+            vec![ty.clone(), ty],
             vec![reference.clone(), reference],
             PlanType::Bool,
             operands,

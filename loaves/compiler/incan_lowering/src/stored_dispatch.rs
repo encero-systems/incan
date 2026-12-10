@@ -240,7 +240,7 @@ impl<'a> StoredDispatch<'a> {
     }
 
     /// Retain any intrinsic return carrier introduced by this reached codec method.
-    fn result_type(&self, builder: &mut Builder, ty: &IncanType) -> Result<PlanType, String> {
+    pub(super) fn result_type(&self, builder: &mut Builder, ty: &IncanType) -> Result<PlanType, String> {
         retain_carrier(
             &builder.program.constructors,
             self.module,

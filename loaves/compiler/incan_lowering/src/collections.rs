@@ -268,7 +268,7 @@ pub fn borrow_collection(
         if mutable && ty != collection_reference(&ty, true) {
             return Err("unsupported Body IR mutable access through shared collection parameter".into());
         }
-        source.projection = Projection::Deref(owned);
+        source = crate::frame::dereferenced_place(&source, owned, span)?;
     }
     let reference = temporary(builder, collection_reference(&ty, mutable), span);
     let operation = if mutable {

@@ -12,7 +12,7 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::nominal_symbol;
 use crate::stored_types::{
     StoredDeclaration, StoredNominal, close_stored_slot, collection_spelling, composite_spelling, primitive_selector,
-    stored_nominal, stored_type,
+    result_variants, stored_nominal, stored_type,
 };
 
 /// Describe one closed type. The closure is a flat, selector-ordered inventory with no repeated declaration.
@@ -52,7 +52,22 @@ impl Shapes<'_> {
         let spelling = self.spelling(ty, &mut Vec::new());
         let Some(nominal) = shape_nominal(self.module, self.constructors, ty) else {
             self.reach(ty)?;
-            return Ok(empty_declaration(ty.to_string(), spelling));
+            let mut shape = empty_declaration(ty.to_string(), spelling);
+            if let Some(variants) = result_variants(ty) {
+                for (name, payload) in variants {
+                    shape.variants.push(ShapeVariant {
+                        name: name.into(),
+                        identity: record_member_identity(name).into_iter().map(i64::from).collect(),
+                        renamed_from: Vec::new(),
+                        renamed_from_lifecycle: None,
+                        fields: vec![self.field(&positional_field(0, payload), payload)?],
+                    });
+                }
+                shape
+                    .variants
+                    .sort_unstable_by(|left, right| left.identity.cmp(&right.identity));
+            }
+            return Ok(shape);
         };
         let arguments = match &nominal {
             StoredNominal::Fields(_, arguments) | StoredNominal::Enum(_, arguments) => arguments,

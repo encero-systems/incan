@@ -2,18 +2,19 @@
 
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
 use incan_lang::lang::stdlib;
-use incan_mir_plan_native::{CalleeKind, PlanType, SharedShape, SourceSpan};
+use incan_mir_plan_native::{CalleeKind, Constant, Place, PlanType, RvalueKind, SharedShape, SourceSpan, assign};
 use incan_semantics_core::body_ir::{ArgumentElement, BodyIrModule, NamedCallableTarget, Place as SourcePlace};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 use sha2::{Digest, Sha256};
 
 use crate::callable_calls::lower_callable_result;
-use crate::frame::Builder;
+use crate::frame::{Builder, literal, temporary};
 use crate::layout_types::native_source_type;
 use crate::list_methods::call_destination;
 use crate::owner_implementations::owner_implementation;
 use crate::plan_indices::plan_index;
 use crate::stored_shapes::stored_shape;
+use crate::stored_types::stored_type;
 use crate::traits::instantiate_type;
 use crate::type_parameters::substitute;
 
@@ -142,6 +143,51 @@ pub(super) fn selects_generated_member(
 pub(super) fn primitive_reflection_identity(identity: &CanonicalSymbolId) -> bool {
     matches!(&identity.origin, SymbolOrigin::Package { library, module_path }
         if library == stdlib::STDLIB_PRIMITIVES_LOAF && module_path.as_slice() == stdlib::PRIMITIVE_REFLECTION_MODULE)
+}
+
+/// A checked union selects its native slot and persistent member spelling from the same declared member.
+pub(super) struct StoredUnionMember<'a> {
+    pub(super) declared: &'a IncanType,
+    pub(super) native: PlanType,
+    pub(super) slot: i64,
+    pub(super) spelling: String,
+}
+
+/// Recover a union's exact native variant coordinates, even when a Loaf owns a different physical order.
+pub(super) fn union_members<'a>(
+    module: &BodyIrModule,
+    builder: &Builder,
+    ty: &'a IncanType,
+    owner: i64,
+) -> Result<Vec<StoredUnionMember<'a>>, String> {
+    let IncanType::Generic { args, .. } = ty else {
+        return Err("stored union lost its checked member types".into());
+    };
+    let mut members = Vec::with_capacity(args.len());
+    for declared in args {
+        let native = crate::stored_dispatch::native_type(builder, declared)?;
+        let slot = crate::unions::union_slot(&builder.unions, owner, &native, &builder.intrinsics)?;
+        let spelling = stored_type(module, builder.constructors(), declared)
+            .map_err(|_| format!("stored union member {declared} has no closed stored spelling"))?;
+        members.push(StoredUnionMember {
+            declared,
+            native,
+            slot,
+            spelling,
+        });
+    }
+    Ok(members)
+}
+
+/// Materialize a checked spelling as immutable text for the codec at its selected source location.
+pub(super) fn frozen_spelling(builder: &mut Builder, spelling: String, span: &SourceSpan) -> Place {
+    let text = temporary(builder, PlanType::FrozenStr, span);
+    builder.emit(assign(
+        text.clone(),
+        RvalueKind::FrozenText(literal(Constant::Text(spelling), span)),
+        span,
+    ));
+    text
 }
 
 /// Keep one immutable shape per checked concrete type in this lowering request.

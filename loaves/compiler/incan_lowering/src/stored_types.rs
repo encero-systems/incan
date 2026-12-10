@@ -1,5 +1,6 @@
 //! Canonical stored-type selectors from checked types and their retained producer declarations.
 
+use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, NominalDeclaration, nominal_carrier_key};
 use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence, RecordPackageIdentity};
@@ -11,7 +12,52 @@ use std::borrow::Cow;
 
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::nominal_symbol;
+use crate::plan_indices::{plan_index, table_position};
 use crate::type_parameters::substitute;
+
+/// Return the checked payload types of the intrinsic Result carrier in runtime alternative order.
+pub(super) fn result_variants(ty: &IncanType) -> Option<[(&'static str, &IncanType); 2]> {
+    let IncanType::Generic { base, args } = ty else {
+        return None;
+    };
+    if collections::from_str(base) != Some(CollectionTypeId::Result) {
+        return None;
+    }
+    let [success, failure] = args.as_slice() else {
+        return None;
+    };
+    Some([
+        (constructors::as_str(ConstructorId::Ok), success),
+        (constructors::as_str(ConstructorId::Err), failure),
+    ])
+}
+
+/// Pair a checked stored alternative with its native coordinate and full declared payload types.
+pub(super) fn stored_variant_payload(
+    declaration: &IncanType,
+    enums: &[EnumDeclaration],
+    owner: i64,
+    name: &str,
+) -> Result<(i64, Vec<IncanType>), String> {
+    if let Some(layout) = enums.get(table_position(owner))
+        && let Some((position, variant)) = layout
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, variant)| variant.name == name)
+    {
+        return Ok((plan_index(position), variant.fields.clone()));
+    }
+    if let Some(variants) = result_variants(declaration)
+        && let Some((position, (_, payload))) = variants
+            .into_iter()
+            .enumerate()
+            .find(|(_, (variant, _))| *variant == name)
+    {
+        return Ok((plan_index(position), vec![payload.clone()]));
+    }
+    Err("stored variant is outside the checked layout".into())
+}
 
 /// Why a checked type cannot produce a closed storage selector.
 pub enum StoredTypeUnavailable {

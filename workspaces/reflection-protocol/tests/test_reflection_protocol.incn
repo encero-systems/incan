@@ -241,9 +241,77 @@ enum StoredChoice:
 type StoredLabel = newtype str
 
 
+model WrittenValue with Reconstruct:
+    value: str
+
+    def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
+        """Use the written scalar representation through the inherited Walk slot."""
+        return walker.str("written " + self.value)
+
+    @staticmethod
+    def __shape__() -> ShapeInfo:
+        """Describe the author's scalar representation."""
+        return text_shape()
+
+    @staticmethod
+    def __reconstruct__[E, S with Source[E]](mut source: S) -> Result[WrittenValue, E]:
+        """Build from the author's scalar read."""
+        return Ok(WrittenValue(value=source.str()?))
+
+
+model WrappedWrittenValue:
+    pub stored: WrittenValue
+
+
 def restore_stored[T with Reconstruct, E, S with Source[E]](mut source: S) -> Result[T, E]:
     """Resolve the associated hook through its ordinary generic bound."""
     return T.__reconstruct__(source)
+
+
+def visit_stored[T with Walk, E, W with Walker[E]](value: T, mut walker: W) -> Result[None, E]:
+    """Resolve the walk through its ordinary generic bound."""
+    return value.__walk__(walker)
+
+
+def test_generated_decimal_uses_exact_declared_scale() -> Result[None, str]:
+    """Lend the declared precision and scale, and allow only exact reconstruction conversions."""
+    amount: decimal[10, 2] = 19.9d
+    mut walker = RecordingWalker(values=[])
+    visit_stored[decimal[10, 2], str, RecordingWalker](amount, walker)?
+    assert walker.decimal_values == [(1990i128, 10u8, 2u8)]
+
+    exact = DecimalValue.new(coefficient=19900, precision=10, scale=3).map_err((_) => "exact decimal")?
+    mut source = TextSource(text="", decimal_value=Some(exact))
+    restored = restore_stored[decimal[10, 2], str, TextSource](source)?
+    assert restored == amount
+
+    fractional = DecimalValue.new(coefficient=1995, precision=10, scale=2).map_err((_) => "fractional decimal")?
+    mut narrow = TextSource(text="", decimal_value=Some(fractional))
+    match restore_stored[decimal[10, 1], str, TextSource](narrow):
+        Ok(_) => return Err("decimal rounded silently")
+        Err(_) => assert len(narrow.failures) == 1
+    return Ok(None)
+
+
+const STORED_FROZEN_LIST: FrozenList[int] = [1, 2]
+const STORED_FROZEN_SET: FrozenSet[int] = {3, 4}
+const STORED_FROZEN_DICT: FrozenDict[int, int] = {5: 6}
+
+
+def test_generated_frozen_collections_lend_their_storage() -> Result[None, str]:
+    """Walk the baked sequences and entries through the same structural slots as runtime collections."""
+    mut walker = RecordingWalker(values=[])
+    visit_stored[FrozenList[int], str, RecordingWalker](STORED_FROZEN_LIST, walker)?
+    assert walker.integers == [1i128, 2i128]
+    visit_stored[FrozenSet[int], str, RecordingWalker](STORED_FROZEN_SET, walker)?
+    assert len(walker.integers) == 4
+    assert 3i128 in walker.integers and 4i128 in walker.integers
+    visit_stored[FrozenDict[int, int], str, RecordingWalker](STORED_FROZEN_DICT, walker)?
+    assert len(walker.integers) == 6
+    assert walker.integers[4] == 5i128 and walker.integers[5] == 6i128
+    visit_stored[bytes, str, RecordingWalker](b"payload", walker)?
+    assert walker.byte_lengths == [7]
+    return Ok(None)
 
 
 def test_generated_stored_members() -> Result[None, str]:
@@ -268,6 +336,11 @@ def test_generated_stored_members() -> Result[None, str]:
     label.__walk__(walker)?
     assert source.reads == 4
     assert walker.values == ["hidden", "public", "stored", "stored", "stored", "stored"]
+
+    wrapped = restore_stored[WrappedWrittenValue, str, TextSource](source)?
+    assert wrapped.stored.value == "stored"
+    wrapped.__walk__(walker)?
+    assert walker.values[len(walker.values) - 1] == "written stored"
     return Ok(None)
 
 

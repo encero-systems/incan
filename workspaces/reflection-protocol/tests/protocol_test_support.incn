@@ -58,12 +58,30 @@ pub class RecordingWalker with Walker[str]:
 
     pub values: list[str]
     pub refuse: bool = false
+    pub decimal_values: list[tuple[i128, u8, u8]] = []
+    pub integers: list[i128] = []
+    pub byte_lengths: list[int] = []
 
     def str(mut self, value: str) -> Result[None, str]:
         """Record values in order or propagate the unchanged test failure."""
         if self.refuse:
             return Err("located failure")
         self.values.append(value.clone())
+        return Ok(None)
+
+    def decimal(mut self, value: DecimalValue) -> Result[None, str]:
+        """Record the exact value and both declaration parameters."""
+        self.decimal_values.append((value.coefficient, value.precision, value.scale))
+        return Ok(None)
+
+    def integer(mut self, value: i128) -> Result[None, str]:
+        """Record one exact signed scalar."""
+        self.integers.append(value)
+        return Ok(None)
+
+    def bytes(mut self, value: bytes) -> Result[None, str]:
+        """Observe the borrowed bytes without retaining any payload."""
+        self.byte_lengths.append(len(value))
         return Ok(None)
 
 
@@ -85,6 +103,7 @@ pub class TextSource with Source[str]:
     pub allow_empty_default: bool = false
     pub optional_layers: int = -1
     pub number: Option[i128] = None
+    pub decimal_value: Option[DecimalValue] = None
     pub collect_failures: bool = true
     pub field_reads: list[str] = []
 
@@ -118,8 +137,10 @@ pub class TextSource with Source[str]:
         return Err(self.malformed("unsupported kind"))
 
     def decimal(mut self) -> Result[DecimalValue, str]:
-        """Refuse a value kind this test format cannot read."""
-        return Err(self.malformed("unsupported kind"))
+        """Read an explicitly supplied exact decimal."""
+        match self.decimal_value:
+            Some(value) => return Ok(value)
+            None => return Err(self.malformed("unsupported kind"))
 
     def none(mut self) -> Result[None, str]:
         """Refuse a value kind this test format cannot read."""

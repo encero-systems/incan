@@ -751,6 +751,7 @@ fn wire_plan_type_2(value: &PlanType) -> Result<Wire, String> {
             vec![Wire::Boolean(*field0), list(field1, wire_plan_type)?],
         ),
         PlanType::Boxed(field0) => alternative(b"\x1e\x82j\xeb<\xa2", vec![list(field0, wire_plan_type)?]),
+        PlanType::HashedIterator(types) => alternative(b"<k8~\xb6\x7f", vec![list(types, wire_plan_type)?]),
         _ => return Err("native-interface refuses an unsupported PlanType alternative".to_owned()),
     })
 }
@@ -998,6 +999,9 @@ fn read_plan_type_alternative_2(
         ),
         b"\x1e\x82j\xeb<\xa2" if fields.len() == 1 => {
             PlanType::Boxed(read_list(&fields[0].value, |item0| read_plan_type(item0, positions))?)
+        }
+        b"<k8~\xb6\x7f" if fields.len() == 1 => {
+            PlanType::HashedIterator(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
         }
         EXCLUSIVE_CLOSURE if fields.len() == 1 => {
             PlanType::ExclusiveClosure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)

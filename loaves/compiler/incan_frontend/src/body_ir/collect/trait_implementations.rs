@@ -762,7 +762,7 @@ pub(super) fn standard_supertrait_keys(type_info: &TypeCheckInfo, name: &str) ->
             if !arguments.is_empty() {
                 continue;
             }
-            let Some(segments) = incan_lang::lang::stdlib::trait_method_module_segments(supertrait) else {
+            let Some(segments) = standard_supertrait_module(supertrait) else {
                 continue;
             };
             let Some(key) = retained_standard_trait_key(type_info, supertrait, &segments) else {
@@ -773,6 +773,21 @@ pub(super) fn standard_supertrait_keys(type_info: &TypeCheckInfo, name: &str) ->
         }
     }
     keys
+}
+
+/// Reflection protocols are declared by the primitive Loaf, including when a caller imports only Reconstruct.
+fn standard_supertrait_module(name: &str) -> Option<Vec<String>> {
+    use incan_lang::lang::stdlib::{self, PRIMITIVE_REFLECTION_MODULE, STDLIB_ROOT};
+
+    if matches!(name, stdlib::WALK_TRAIT | stdlib::RECONSTRUCT_TRAIT) {
+        return Some(
+            std::iter::once(STDLIB_ROOT)
+                .chain(PRIMITIVE_REFLECTION_MODULE.iter().copied())
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
+    stdlib::trait_method_module_segments(name)
 }
 
 /// Resolve an already checked standard edge to its actual slot key, requiring the registered declaring module and an

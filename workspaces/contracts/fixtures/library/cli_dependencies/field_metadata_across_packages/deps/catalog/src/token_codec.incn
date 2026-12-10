@@ -40,6 +40,12 @@ class TokenWriter with Walker[str]:
 
     pub tokens: list[str]
 
+    def bool(mut self, value: bool) -> Result[None, str]:
+        """Record one boolean distinct from the same words as text."""
+        self.tokens.append("bool")
+        self.tokens.append(str(value))
+        return Ok(None)
+
     def str(mut self, value: str) -> Result[None, str]:
         """Emit a string token after its tag."""
         self.tokens.append("text")
@@ -81,12 +87,27 @@ class TokenWriter with Walker[str]:
         match kind:
             SequenceKind.List => self.tokens.append("list")
             SequenceKind.Tuple => self.tokens.append("tuple")
-            SequenceKind.Set => return Err("set is unsupported")
+            SequenceKind.Set => self.tokens.append("set")
         return Ok(None)
 
     def end_sequence(mut self) -> Result[None, str]:
         """Close the current sequence frame."""
         self.tokens.append("end sequence")
+        return Ok(None)
+
+    def begin_dict(mut self, length: int) -> Result[None, str]:
+        """Mark the beginning of a stream of typed key/value pairs."""
+        self.tokens.append("dict")
+        return Ok(None)
+
+    def end_dict(mut self) -> Result[None, str]:
+        """Mark the end of the current dictionary."""
+        self.tokens.append("end dict")
+        return Ok(None)
+
+    def member(mut self, spelling: FrozenStr) -> Result[None, str]:
+        """Write the checked member spelling beside its value."""
+        self.tokens.append("member:" + str(spelling))
         return Ok(None)
 
 
@@ -154,7 +175,7 @@ class TokenSource with Source[str]:
         match kind:
             SequenceKind.List => return self.tag("list")
             SequenceKind.Tuple => return self.tag("tuple")
-            SequenceKind.Set => return Err("set is unsupported")
+            SequenceKind.Set => return self.tag("set")
 
     def element[V with Reconstruct](mut self) -> Result[Option[V], str]:
         """Lend the end marker to the frame closer or read the next typed item."""
@@ -169,8 +190,14 @@ class TokenSource with Source[str]:
         return self.tag("end sequence")
 
     def bool(mut self) -> Result[bool, str]:
-        """Refuse an unsupported value kind."""
-        return Err("bool is unsupported")
+        """Read an explicitly tagged boolean and refuse invalid text."""
+        self.tag("bool")?
+        value = self.next()?
+        if value == "true":
+            return Ok(true)
+        if value == "false":
+            return Ok(false)
+        return Err("invalid boolean")
 
     def bytes(mut self) -> Result[bytes, str]:
         """Refuse an unsupported value kind."""
@@ -197,20 +224,30 @@ class TokenSource with Source[str]:
         return self.tag("none")
 
     def begin_dict(mut self) -> Result[None, str]:
-        """Refuse an unsupported value kind."""
-        return Err("dict is unsupported")
+        """Require the marker matching the requested dictionary."""
+        return self.tag("dict")
 
     def entry[K with Reconstruct, V with Reconstruct](mut self) -> Result[Option[tuple[K, V]], str]:
-        """Refuse an unsupported value kind."""
-        return Err("entry is unsupported")
+        """Read both typed values or leave the end marker for the dictionary closer."""
+        if self.offset >= len(self.tokens):
+            return Err("missing dictionary end")
+        if self.tokens[self.offset] == "end dict":
+            return Ok(None)
+        key = K.__reconstruct__(self)?
+        value = V.__reconstruct__(self)?
+        return Ok(Some((key, value)))
 
     def end_dict(mut self) -> Result[None, str]:
-        """Refuse an unsupported value kind."""
-        return Err("dict is unsupported")
+        """Consume the selected dictionary's end marker."""
+        return self.tag("end dict")
 
     def member(mut self) -> Result[FrozenStr, str]:
-        """Refuse an unsupported value kind."""
-        return Err("union is unsupported")
+        """Read one member from this text format's fixed scalar vocabulary."""
+        match self.next()?:
+            "member:string" => return Ok("string")
+            "member:boolean" => return Ok("boolean")
+            "member:i64" => return Ok("i64")
+            _ => return Err("invalid member tag")
 
     def reference(mut self, kind: FrozenStr) -> Result[FrozenBytes, str]:
         """Refuse an unsupported value kind."""

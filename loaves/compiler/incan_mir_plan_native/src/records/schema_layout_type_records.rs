@@ -721,6 +721,11 @@ pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE: Shape = Sha
             "Boxed",
             &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
         ),
+        variant(
+            b"<k8~\xb6\x7f",
+            "HashedIterator",
+            &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+        ),
     ]),
 };
 

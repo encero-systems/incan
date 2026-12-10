@@ -114,6 +114,7 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
         PlanType::ModelRef(_, name) => Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, model_type(tcx, name)?),
         PlanType::List(leaf, depth) => list_type(tcx, leaf, *depth)?,
         PlanType::ListIntoIter(leaf, depth) => list_into_iter_type(tcx, leaf, *depth)?,
+        PlanType::HashedIterator(elements) => hashed_iterator_type(tcx, elements)?,
         PlanType::ListIntoIterMutRef(leaf, depth) => {
             native_reference(tcx, list_into_iter_type(tcx, leaf, *depth)?, true)
         }
@@ -731,6 +732,23 @@ fn list_type<'tcx>(tcx: TyCtxt<'tcx>, leaf: &ListLeaf, depth: i64) -> Result<Ty<
         );
     }
     Ok(element)
+}
+
+/// Select the concrete standard iterator for an immutable dictionary or set borrow.
+fn hashed_iterator_type<'tcx>(tcx: TyCtxt<'tcx>, elements: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
+    let path = match elements {
+        [_] => "std::collections::hash_set::Iter",
+        [_, _] => "std::collections::hash_map::Iter",
+        _ => {
+            return Err(PlanError::Invalid {
+                function: "hashed iterator".into(),
+                reason: "a set lends one element and a dictionary lends a key and value".into(),
+            });
+        }
+    };
+    let item = crate::callees::library_item(tcx, path, rustc_hir::def::DefKind::Struct)?;
+    let arguments = crate::callees::arguments(tcx, item, elements)?;
+    Ok(Ty::new_adt(tcx, tcx.adt_def(item), arguments))
 }
 
 /// Resolve the uniquely selected standard Vec iterator, preserving the immediate list element and default allocator.
