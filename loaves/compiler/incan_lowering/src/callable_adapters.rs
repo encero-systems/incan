@@ -39,6 +39,7 @@ pub(crate) fn adapt_item(
     let Some(IncanType::Function { params, .. }) = builder
         .checked_local_types
         .get(table_position(destination.local.saturating_sub(1)))
+        .map(IncanType::callable_view_signature)
     else {
         return Ok(item);
     };
@@ -87,6 +88,7 @@ pub(crate) fn adapt_held(
     let Some(IncanType::Function { params, .. }) = builder
         .checked_local_types
         .get(table_position(destination.local.saturating_sub(1)))
+        .map(IncanType::callable_view_signature)
     else {
         return Ok(false);
     };
@@ -145,7 +147,7 @@ pub(crate) fn adapt_held(
     )?;
     synthesize(builder, forwarded);
     let constructor = format!("{name}_new");
-    let environment = closure_constructor(
+    let mut environment = closure_constructor(
         &constructor,
         &name,
         &[capture],
@@ -156,6 +158,9 @@ pub(crate) fn adapt_held(
         false,
         lending,
     );
+    if lending {
+        crate::callable_values::use_lending_storage(&mut environment, &wanted);
+    }
     let boxed = temporary(builder, environment.return_type.clone(), span);
     synthesize(builder, environment);
     terminate_call(

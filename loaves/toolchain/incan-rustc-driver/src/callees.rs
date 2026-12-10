@@ -46,7 +46,7 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
             "local callable has no declaration callee".into(),
         )),
         CalleeKind::CallClosure(_) | CalleeKind::CallBorrowingClosure(_) => fn_call(tcx),
-        CalleeKind::CallExclusiveClosure(_) => fn_mut_call(tcx),
+        CalleeKind::CallExclusiveClosure(_) | CalleeKind::CallLendingClosure(_) => fn_mut_call(tcx),
         CalleeKind::CloneClosure(_) => crate::cloneable_closures::clone_method(tcx),
         CalleeKind::CallClosureOnce(_) => fn_once_call(tcx),
         CalleeKind::ClosureBody(..) | CalleeKind::ClosureBodyOnce(..) => Err(PlanError::UnknownCallee(

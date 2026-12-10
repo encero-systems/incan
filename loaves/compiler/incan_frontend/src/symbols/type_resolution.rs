@@ -42,6 +42,7 @@ pub fn resolve_type(ty: &Type, symbols: &SymbolTable) -> ResolvedType {
         &|_| {},
         &|_| None,
         &|_| false,
+        &|_| false,
     )
 }
 
@@ -57,6 +58,7 @@ pub fn resolve_type_with_rust_arg_renderer<F, G, Q>(
     qualify_structured_rust_arg: &G,
     resolve_qualified_type: &Q,
     is_callable_annotation: &impl Fn(&str) -> bool,
+    is_callable_alias_annotation: &impl Fn(&Type) -> bool,
 ) -> ResolvedType
 where
     F: Fn(&ResolvedType) -> String,
@@ -71,6 +73,7 @@ where
             qualify_structured_rust_arg,
             resolve_qualified_type,
             is_callable_annotation,
+            is_callable_alias_annotation,
         )
     };
     match ty {
@@ -87,32 +90,43 @@ where
             {
                 return resolve(&argument.node);
             }
-            let resolved_args = args.iter().map(|arg| resolve(&arg.node)).collect();
-            let mut resolved = resolve_generic_type(
+            let native = symbols
+                .lookup(name)
+                .and_then(|id| symbols.get(id))
+                .and_then(|symbol| match &symbol.kind {
+                    SymbolKind::RustItem(info) if !matches!(info.binding, RustImportBindingKind::CrateRoot) => {
+                        Some(info)
+                    }
+                    _ => None,
+                });
+            let collection = collections::from_str(name);
+            let resolved_args = args
+                .iter()
+                .enumerate()
+                .map(|(index, arg)| {
+                    let resolved = resolve(&arg.node);
+                    let stores_value = native.is_none()
+                        && match collection {
+                            Some(CollectionTypeId::List | CollectionTypeId::Option) => index == 0,
+                            Some(CollectionTypeId::Dict) => index == 1,
+                            Some(CollectionTypeId::Result | CollectionTypeId::Tuple) => true,
+                            _ => name == UNION_TYPE_NAME,
+                        };
+                    if stores_value {
+                        value_slot(&arg.node, resolved, false)
+                    } else {
+                        resolved
+                    }
+                })
+                .collect();
+            resolve_generic_type(
                 name,
                 resolved_args,
+                native,
                 symbols,
                 render_rust_arg,
                 qualify_structured_rust_arg,
-            );
-            if let ResolvedType::Generic(base, resolved_args) = &mut resolved {
-                let slot = match collections::from_str(base) {
-                    Some(CollectionTypeId::List) => Some(0),
-                    Some(CollectionTypeId::Dict) => Some(1),
-                    _ => None,
-                };
-                if let Some(slot) = slot
-                    && let (Some(written), Some(signature)) = (args.get(slot), resolved_args.get_mut(slot))
-                    && is_callable_view_annotation(&written.node, is_callable_annotation)
-                {
-                    let signature_type = std::mem::replace(signature, ResolvedType::Unknown);
-                    *signature = ResolvedType::Generic(
-                        incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(),
-                        vec![signature_type],
-                    );
-                }
-            }
-            resolved
+            )
         }
         Type::DottedGeneric(segments, args) => {
             if let [argument] = args.as_slice()
@@ -133,17 +147,23 @@ where
             // A `mut`-marked parameter keeps its type and carries the marker on the callable parameter (#1790).
             let resolved_params: Vec<_> = params
                 .iter()
-                .map(|param| {
-                    let (param_ty, is_mut) = match &param.node {
-                        Type::MutParam(inner) => (&inner.node, true),
-                        other => (other, false),
-                    };
-                    CallableParam::positional(resolve(param_ty)).with_mut(is_mut)
+                .map(|param| match &param.node {
+                    Type::SignatureParameter(parameter) => CallableParam::named_with_default(
+                        parameter.name.clone(),
+                        resolve(&parameter.ty.node),
+                        parameter.kind,
+                        parameter.omittable,
+                    )
+                    .with_mut(parameter.is_mut),
+                    Type::MutParam(inner) => CallableParam::positional(resolve(&inner.node)).with_mut(true),
+                    other => CallableParam::positional(resolve(other)),
                 })
                 .collect();
             let resolved_ret = resolve(&ret.node);
             ResolvedType::Function(resolved_params, Box::new(resolved_ret))
         }
+        Type::AsyncFunction(_) => ResolvedType::Unknown,
+        Type::SignatureParameter(parameter) => resolve(&parameter.ty.node),
         Type::Ref(inner) => ResolvedType::Ref(Box::new(resolve(&inner.node))),
         // The parser produces the marker only inside a callable type's parameters, handled above; anywhere else it
         // names its type.
@@ -151,7 +171,10 @@ where
         Type::RefMut(inner) => ResolvedType::RefMut(Box::new(resolve(&inner.node))),
         Type::Unit => ResolvedType::Unit,
         Type::Tuple(elems) => {
-            let resolved_elems: Vec<_> = elems.iter().map(|element| resolve(&element.node)).collect();
+            let resolved_elems = elems
+                .iter()
+                .map(|element| value_slot(&element.node, resolve(&element.node), false))
+                .collect();
             ResolvedType::Tuple(resolved_elems)
         }
         Type::SelfType => ResolvedType::SelfType,
@@ -175,6 +198,7 @@ pub(crate) fn is_callable_view_annotation(annotation: &Type, is_callable: &impl 
 pub(super) fn resolve_generic_type<F, G>(
     name: &str,
     mut resolved_args: Vec<ResolvedType>,
+    native: Option<&RustItemInfo>,
     symbols: &SymbolTable,
     render_rust_arg: &F,
     qualify_structured_rust_arg: &G,
@@ -183,11 +207,7 @@ where
     F: Fn(&ResolvedType) -> String,
     G: Fn(&mut ResolvedType),
 {
-    if let Some(id) = symbols.lookup(name)
-        && let Some(symbol) = symbols.get(id)
-        && let SymbolKind::RustItem(info) = &symbol.kind
-        && !matches!(info.binding, RustImportBindingKind::CrateRoot)
-    {
+    if let Some(info) = native {
         if rust_generic_preserves_nominal_ir(info)
             || resolved_args.iter().any(|arg| source_nominal_argument(arg, symbols))
         {

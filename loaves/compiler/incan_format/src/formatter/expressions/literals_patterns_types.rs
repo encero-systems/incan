@@ -403,6 +403,22 @@ impl Formatter {
                 self.writer.write(") -> ");
                 self.format_type(&return_type.node);
             }
+            Type::AsyncFunction(signature) => {
+                self.writer.write("async ");
+                self.format_type(&signature.node);
+            }
+            Type::SignatureParameter(parameter) => {
+                if parameter.is_mut {
+                    self.writer.write("mut ");
+                }
+                self.writer.write(parameter.kind.rest_prefix());
+                self.writer.write(&parameter.name);
+                self.writer.write(": ");
+                self.format_type(&parameter.ty.node);
+                if parameter.omittable {
+                    self.writer.write(" = ...");
+                }
+            }
             Type::Ref(inner) => {
                 self.writer.write("&");
                 self.format_type(&inner.node);

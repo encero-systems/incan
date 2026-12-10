@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess, IncanType};
 
 use crate::builtin_calls::coerce_numeric_operand;
-use crate::callable_values::callable_argument;
+use crate::callable_values::{CallableArgumentMode, callable_argument};
 use crate::carrier_operands::boundary_operand;
 use crate::checked_values::{scalar_constant, scalar_place};
 use crate::closures::{function_assignment, packed_input, parameter_representation};
@@ -305,9 +305,14 @@ pub fn call_argument_operand(
         return mutable_argument(builder, value, ty, span);
     }
     match ty {
-        PlanType::ClosureRef(signature) => return callable_argument(builder, value, signature, span, false),
+        PlanType::ClosureRef(signature) => {
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::Shared);
+        }
         PlanType::ExclusiveClosure(signature) => {
-            return callable_argument(builder, value, signature, span, true);
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::Exclusive);
+        }
+        PlanType::LendingClosure(signature) => {
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::Lending);
         }
         PlanType::StringRef => return borrow_text_operand(builder, value, span),
         PlanType::StrRef => return borrow_str_operand(builder, value, span),
@@ -549,8 +554,9 @@ fn inferred_shared_argument(
             span,
         );
     }
-    // 2. These carriers already lend through the route an ordinary parameter of that carrier takes.
-    if has_ordinary_lending_route(expected) {
+    // 2. An erased callable is only borrowed directly when the owner already exists. A function item still
+    // needs its checked view constructed before it can lend that view.
+    if has_ordinary_lending_route(expected) && !matches!(referent, PlanType::Closure(_)) {
         return call_argument_operand(builder, value, expected, span, false, IncanInputAccess::Inferred);
     }
     // 3. A union member becoming its union, for example, has no storage of the selected type yet.

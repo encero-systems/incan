@@ -252,9 +252,10 @@ impl TypeChecker {
             let Some(resolved) = candidate.resolved_params.get(index) else {
                 continue;
             };
+            let signature = resolved.ty.stored_callable_signature().unwrap_or(&resolved.ty);
             if param.node.is_mut
                 || param.node.kind != ParamKind::Normal
-                || !matches!(resolved.ty, ResolvedType::Function(..))
+                || !matches!(signature, ResolvedType::Function(..))
                 || !body_only_calls(candidate.body, &param.node.name)
             {
                 continue;

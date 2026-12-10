@@ -27,12 +27,12 @@ use crate::ast::{
     InteropDirection, InteropEdgeDecl, LifecycleMetadata, ListComp, ListEntry, Literal, LoopExpr, LoopStmt,
     MadePrivateMetadata, MatchArm, MatchBody, MethodAliasDecl, MethodDecl, MethodPartialDecl, ModelDecl, NewtypeDecl,
     Param, ParamKind, PartialArg, PartialDecl, PartialExpr, Pattern, PatternArg, Program, PropertyDecl, RaceForArm,
-    RaceForBody, RaceForExpr, RebindingDecl, Receiver, ResultSource, ScopedSurfaceOwner, SliceExpr, Span, Spanned,
-    Statement, StaticDecl, SurfaceExpr, SurfaceExprPayload, SurfaceModifier, SurfaceStmt, SurfaceStmtPayload,
-    TestModuleDecl, TraitBound, TraitDecl, TupleAssignStmt, TupleUnpackStmt, Type, TypeAliasDecl, TypeConstraint,
-    TypeConstraintKey, TypeParam, UnaryOp, UnsafeStmt, ValueEnumLiteral, ValueEnumType, VariantDecl, Visibility,
-    VocabBlockStmt, VocabExpressionItemModifierStmt, VocabExpressionItemStmt, VocabKeywordBinding, VocabSignatureHead,
-    WhileStmt,
+    RaceForBody, RaceForExpr, RebindingDecl, Receiver, ResultSource, ScopedSurfaceOwner, SignatureParameter, SliceExpr,
+    Span, Spanned, Statement, StaticDecl, SurfaceExpr, SurfaceExprPayload, SurfaceModifier, SurfaceStmt,
+    SurfaceStmtPayload, TestModuleDecl, TraitBound, TraitDecl, TupleAssignStmt, TupleUnpackStmt, Type, TypeAliasDecl,
+    TypeConstraint, TypeConstraintKey, TypeParam, UnaryOp, UnsafeStmt, ValueEnumLiteral, ValueEnumType, VariantDecl,
+    Visibility, VocabBlockStmt, VocabExpressionItemModifierStmt, VocabExpressionItemStmt, VocabKeywordBinding,
+    VocabSignatureHead, WhileStmt,
 };
 use crate::diagnostics::{CompileError, errors};
 use crate::lexer::{FStringPart as LexFStringPart, Token, TokenKind};

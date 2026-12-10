@@ -660,6 +660,14 @@ pub fn invalid_callable_signature(arguments: &[crate::ast::Spanned<crate::ast::T
         .with_note("Matching functions, closures, and objects that explicitly adopt the trait satisfy the contract")
 }
 
+/// Refuse a signature written as a value type, showing the wrapper with the author's signature.
+pub fn bare_callable_signature(signature: &impl std::fmt::Display, span: Span) -> CompileError {
+    let name = incan_lang::lang::callables::NAME;
+    CompileError::type_error("A callable value annotation requires 'Callable[...]'".to_owned(), span)
+        .with_stable_code("INCAN-T0147")
+        .with_hint(format!("Write '{name}[{signature}]'"))
+}
+
 /// Give the wrapped signature for a retired fixed-arity trait, with placeholders for an import.
 pub fn removed_callable_trait(
     name: &str,

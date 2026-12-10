@@ -24,6 +24,7 @@ pub(super) fn shared_reference(ty: &Scalar) -> bool {
             | Scalar::ClosureRef(_)
             | Scalar::BorrowingClosureRef(_)
             | Scalar::ExclusiveClosureRef(_)
+            | Scalar::LendingClosureRef(_)
     )
 }
 
@@ -90,6 +91,8 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
     | Scalar::BorrowingClosureRef(signature)
     | Scalar::ExclusiveClosure(signature)
     | Scalar::ExclusiveClosureRef(signature)
+    | Scalar::LendingClosure(signature)
+    | Scalar::LendingClosureRef(signature)
     | Scalar::NativeClosure(signature, _, _) = ty
     {
         return callable_object_signature(signature);
@@ -215,6 +218,7 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
         Scalar::FunctionPointer(_)
             | Scalar::Closure(_)
             | Scalar::ExclusiveClosure(_)
+            | Scalar::LendingClosure(_)
             | Scalar::Tuple(_)
             | Scalar::TypeToken(_)
     ) {

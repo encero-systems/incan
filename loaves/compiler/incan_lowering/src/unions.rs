@@ -453,7 +453,8 @@ fn published_union_members(
     Ok(ordered)
 }
 
-/// Read checked payload ownership once.
+/// Read checked payload ownership once. The declaration carries the box for a structural signature, while an
+/// authored stored view already lowers to the owned callable that the union must retain.
 fn native_union_payload(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -475,6 +476,7 @@ fn native_union_payload(
     }
     match payload {
         PlanType::FunctionPointer(signature) => Ok(PlanType::Closure(signature)),
+        owned @ PlanType::Closure(_) => Ok(owned),
         _ => Err("invalid Body IR callable union payload".into()),
     }
 }

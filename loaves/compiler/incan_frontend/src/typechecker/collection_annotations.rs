@@ -43,7 +43,8 @@ impl TypeChecker {
                 let in_params = self.report_bare_builtin_collection_annotations_in(params);
                 self.report_bare_builtin_collection_annotations(ret) || in_params
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+            Type::SignatureParameter(parameter) => self.report_bare_builtin_collection_annotations(&parameter.ty),
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
                 self.report_bare_builtin_collection_annotations(inner)
             }
             Type::Qualified(_)

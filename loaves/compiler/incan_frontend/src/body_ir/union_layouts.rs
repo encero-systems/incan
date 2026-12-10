@@ -58,7 +58,7 @@ pub(super) fn layout(ty: IncanType) -> Option<bir::NativeUnionDeclaration> {
     let IncanType::Generic { args, .. } = &ty else {
         return None;
     };
-    if !args.iter().any(|ty| matches!(ty, IncanType::Function { .. })) {
+    if !args.iter().any(is_callable_payload) {
         return None;
     }
     let mut members = args.clone();
@@ -68,11 +68,7 @@ pub(super) fn layout(ty: IncanType) -> Option<bir::NativeUnionDeclaration> {
     let hash = keys.bytes().fold(14695981039346656037_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(1099511628211)
     });
-    let closure_members = members
-        .iter()
-        .filter(|ty| matches!(ty, IncanType::Function { .. }))
-        .cloned()
-        .collect();
+    let closure_members = members.iter().filter(|ty| is_callable_payload(ty)).cloned().collect();
     Some(bir::NativeUnionDeclaration {
         ty,
         rust_item: format!("__IncanUnion{hash:016x}"),
@@ -80,6 +76,18 @@ pub(super) fn layout(ty: IncanType) -> Option<bir::NativeUnionDeclaration> {
         closure_members,
         closure_items: Vec::new(),
     })
+}
+
+/// Recognize a stored read-only callable without changing its checked union identity or its published member order.
+fn is_callable_payload(ty: &IncanType) -> bool {
+    match ty {
+        IncanType::Function { .. } => true,
+        IncanType::Generic { base, args } => {
+            base == incan_semantics_core::OWNED_CALLABLE_STORAGE
+                && matches!(args.as_slice(), [IncanType::Function { .. }])
+        }
+        _ => false,
+    }
 }
 
 /// Traverse checked carrier structure once, preserving each exact semantic union identity.

@@ -276,6 +276,8 @@ pub(crate) static SHAPE_FUNCTION_RECORDS_STORED_UNWIND: Shape = Shape {
 };
 
 pub(crate) const CALL_EXCLUSIVE_CLOSURE: &[u8] = b"\xe4\x35\xa8\xda\x10\x51";
+/// Canonical member identity of the call-only native FnMut operation.
+pub(crate) const CALL_LENDING_CLOSURE: &[u8] = b"\x71\x3b\x02\x8e\x99\xac";
 const EXCLUSIVE_TARGET: ShapeVariant = variant(
     CALL_EXCLUSIVE_CLOSURE,
     "CallExclusiveClosure",
@@ -356,6 +358,23 @@ pub(crate) const MODULE_TARGET_VARIANTS: &[ShapeVariant] = &[
     variant(
         INSTALL_PANIC_HOOK,
         "InstallPanicHook",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
+    ),
+];
+
+/// Keep all prior target alternatives available when one call-only lending call uses the new alternative.
+pub(crate) const LENDING_TARGET_VARIANTS: &[ShapeVariant] = &[
+    MODULE_TARGET_VARIANTS[0],
+    MODULE_TARGET_VARIANTS[1],
+    MODULE_TARGET_VARIANTS[2],
+    MODULE_TARGET_VARIANTS[3],
+    MODULE_TARGET_VARIANTS[4],
+    MODULE_TARGET_VARIANTS[5],
+    MODULE_TARGET_VARIANTS[6],
+    MODULE_TARGET_VARIANTS[7],
+    variant(
+        CALL_LENDING_CLOSURE,
+        "CallLendingClosure",
         &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
     ),
 ];

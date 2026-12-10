@@ -42,7 +42,10 @@ impl TypeChecker {
                 }
                 self.validate_stdlib_type_usage_inner(&ret.node, ret.span);
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+            Type::SignatureParameter(parameter) => {
+                self.validate_stdlib_type_usage_inner(&parameter.ty.node, parameter.ty.span);
+            }
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
                 self.validate_stdlib_type_usage_inner(&inner.node, inner.span);
             }
             Type::Tuple(elems) => {
@@ -118,7 +121,8 @@ impl TypeChecker {
                 }
                 self.record_type_reference_identities(ret);
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+            Type::SignatureParameter(parameter) => self.record_type_reference_identities(&parameter.ty),
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
                 self.record_type_reference_identities(inner)
             }
             Type::Tuple(items) => {
@@ -218,7 +222,8 @@ impl TypeChecker {
                 }
                 self.resolve_qualified_type_annotations(ret);
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+            Type::SignatureParameter(parameter) => self.resolve_qualified_type_annotations(&parameter.ty),
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
                 self.resolve_qualified_type_annotations(inner)
             }
             Type::Simple(_)

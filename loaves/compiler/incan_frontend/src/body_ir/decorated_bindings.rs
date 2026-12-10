@@ -270,7 +270,7 @@ fn retain_binding(
     let initializer = initializer(decorators, span, facts, body, &original_ty, &ty);
     let replacement = bir::StaticDeclaration {
         canonical,
-        ty,
+        ty: initializer.return_type.clone(),
         initial: bir::StaticInitializer::Computed(Box::new(initializer)),
     };
     let original_body = body.clone();
@@ -368,12 +368,24 @@ fn initializer(
     }
 
     // ---- Context: the completed once-initialized replacement frame ----
+    let returned_type = match &value {
+        bir::Operand::Place(operand) if operand.place.projection.is_empty() => operand
+            .place
+            .local_id()
+            .and_then(|local| builder.locals.get(local.index()))
+            .map(|local| &local.ty)
+            .filter(|ty| {
+                matches!(ty, IncanType::Generic { .. })
+                    && matches!(ty.callable_view_signature(), IncanType::Function { .. })
+            }),
+        _ => None,
+    };
+    let mut body = original.clone();
+    body.return_type = returned_type.unwrap_or(replacement_ty).clone();
     statements.push(bir::Statement {
         kind: bir::StatementKind::Return { value: Some(value) },
         span: hir_span(span),
     });
-    let mut body = original.clone();
-    body.return_type = replacement_ty.clone();
     // Applying decorators initializes a callable value synchronously even when the original callable constructs a
     // future. Async-ness belongs only to the separately retained original body.
     body.is_async = false;
@@ -433,6 +445,12 @@ fn lower_application(
         );
         return None;
     };
+    let mut result_type = return_type.as_ref().clone();
+    if !decorator.node.is_call {
+        builder
+            .lowering_facts
+            .retain_stored_return(builder.type_info.resolved_identity(decorator.span), &mut result_type);
+    }
     let bir::Operand::Place(operand) = callable else {
         builder.push_unsupported_stmt(
             "decorator callable value".to_string(),
@@ -450,7 +468,7 @@ fn lower_application(
     Some(builder.push_call_temp(
         callee,
         fixed_elements(vec![value]),
-        *return_type,
+        result_type,
         scope,
         hir_span(decorator.span),
         false,
@@ -522,7 +540,7 @@ fn forwarded_arguments(body: &bir::Body) -> Vec<bir::Operand> {
 
 /// Build the visible callable with the final checked signature; every invocation reads the initialized replacement.
 fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option<bir::Body> {
-    let IncanType::Function { params, return_type } = &replacement.ty else {
+    let IncanType::Function { params, return_type } = replacement.ty.callable_view_signature() else {
         return None;
     };
     if params.len() != original.params.len() {
@@ -579,7 +597,11 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
     let stmts = wrapper_statements(&body, callable, result, global, argument_values);
     body.block = bir::Block { scope, stmts };
     body.callable_representation = Some(bir::CallableRepresentation {
-        function_pointer_locals: vec![callable],
+        function_pointer_locals: if matches!(&replacement.ty, IncanType::Function { .. }) {
+            vec![callable]
+        } else {
+            Vec::new()
+        },
         closure_holding_locals: Vec::new(),
         closure_holding_parameters: Vec::new(),
         closure_holding_return: false,

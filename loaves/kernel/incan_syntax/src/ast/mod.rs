@@ -36,5 +36,5 @@ pub use stmts::{
     SurfaceStmtPayload, TupleAssignStmt, TupleUnpackStmt, UnsafeStmt, VocabBlockStmt, VocabExpressionItemModifierStmt,
     VocabExpressionItemStmt, VocabKeywordBinding, VocabSignatureHead, WhileStmt,
 };
-pub use types::{Type, TypeConstraint, TypeConstraintKey};
+pub use types::{SignatureParameter, Type, TypeConstraint, TypeConstraintKey};
 pub use visitor::Visitor;

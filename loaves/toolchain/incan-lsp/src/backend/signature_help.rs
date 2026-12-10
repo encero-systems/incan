@@ -599,6 +599,14 @@ pub(super) fn format_type(ty: &Type) -> String {
         Type::Ref(inner) => format!("{}[{}]", OwnershipMode::Borrowed.as_str(), format_type(&inner.node)),
         Type::RefMut(inner) => format!("{}[{}]", OwnershipMode::BorrowedMut.as_str(), format_type(&inner.node)),
         Type::MutParam(inner) => format!("mut {}", format_type(&inner.node)),
+        Type::AsyncFunction(inner) => format!("async {}", format_type(&inner.node)),
+        Type::SignatureParameter(parameter) => {
+            let mutable = if parameter.is_mut { "mut " } else { "" };
+            let rest = parameter.kind.rest_prefix();
+            let omission = if parameter.omittable { " = ..." } else { "" };
+            let ty = format_type(&parameter.ty.node);
+            format!("{mutable}{rest}{}: {ty}{omission}", parameter.name)
+        }
         Type::IntLiteral(value) => value.repr.clone(),
         Type::Unit => "()".to_string(),
         Type::SelfType => "Self".to_string(),

@@ -20,7 +20,9 @@ use thin_vec::{ThinVec, thin_vec};
 /// Whether this synthesized function constructs an environment whose references bound the returned callable.
 fn borrowing_constructor(function: &Function) -> Option<&[PlanType]> {
     match &function.return_type {
-        PlanType::BorrowingClosure(signature) | PlanType::ExclusiveClosure(signature) => Some(signature),
+        PlanType::BorrowingClosure(signature)
+        | PlanType::ExclusiveClosure(signature)
+        | PlanType::LendingClosure(signature) => Some(signature),
         _ => None,
     }
 }
@@ -57,6 +59,9 @@ pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span
 
 /// Bind a borrowing closure result to the common lifetime all of its capture loans outlive.
 pub(crate) fn constructor_return_type(function: &Function, span: Span) -> Option<Box<ast::Ty>> {
+    if let PlanType::LendingClosure(signature) = &function.return_type {
+        return Some(declarations::lending_closure_ast(signature, Some("'closure"), span));
+    }
     let exclusive = matches!(&function.return_type, PlanType::ExclusiveClosure(_));
     borrowing_constructor(function)
         .map(|signature| declarations::borrowing_closure_ast(signature, exclusive, "'closure", span))
@@ -128,12 +133,16 @@ pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Bloc
     | PlanType::ClosureOnce(signature)
     | PlanType::NativeClosure(signature, _, _)
     | PlanType::BorrowingClosure(signature)
-    | PlanType::ExclusiveClosure(signature)) = &function.return_type
+    | PlanType::ExclusiveClosure(signature)
+    | PlanType::LendingClosure(signature)) = &function.return_type
     else {
         return None;
     };
     let consumes_environment = matches!(function.return_type, PlanType::ClosureOnce(_));
-    let exclusive = matches!(function.return_type, PlanType::ExclusiveClosure(_));
+    let exclusive = matches!(
+        function.return_type,
+        PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
+    );
     let (result, inputs) = signature.split_last()?;
     let borrows = function
         .parameters
@@ -223,7 +232,7 @@ pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Bloc
     );
     if matches!(
         function.return_type,
-        PlanType::Closure(_) | PlanType::ExclusiveClosure(_)
+        PlanType::Closure(_) | PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
     ) {
         let wrapper = crate::cloneable_closures::sdk_path("View", span);
         boxed = expression(
@@ -315,7 +324,10 @@ pub fn callback<'tcx>(
         };
         // The FnMut carrier can lend a shared callable. Only an exclusive capture requires a mutable receiver.
         let accepts_receiver = if mutability.is_mut() {
-            matches!(constructor_function.return_type, PlanType::ExclusiveClosure(_))
+            matches!(
+                constructor_function.return_type,
+                PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
+            )
         } else {
             !has_exclusive_capture
         };

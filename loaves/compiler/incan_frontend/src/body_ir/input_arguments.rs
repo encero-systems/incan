@@ -224,7 +224,12 @@ impl BodyBuilder<'_, '_> {
                     let source = super::parameter_types::physical_type_argument(self.resolve_ty(expression.span));
                     let through_borrow = matches!(&source, IncanType::Ref(inner) | IncanType::RefMut(inner)
                         if super::parameter_types::physical_type_argument(inner.as_ref().clone()) == ty);
-                    if source != ty && !through_borrow {
+                    // A checked inferred callable input keeps the frame's carrier for its existing invocation loan.
+                    let callable = ty.callable_view_signature();
+                    let same_callable = argument.access == IncanInputAccess::Inferred
+                        && matches!(callable, IncanType::Function { .. })
+                        && source.callable_view_signature() == callable;
+                    if source != ty && !through_borrow && !same_callable {
                         return Err("explicit source-place input cannot coerce or copy its owner".into());
                     }
                     let place = self.lower_expr_to_place(expression, scope, out);

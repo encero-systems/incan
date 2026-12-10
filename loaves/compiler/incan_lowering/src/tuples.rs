@@ -112,6 +112,8 @@ pub fn tuple_element(ty: &PlanType, source: &IncanType) -> Result<TupleElement, 
         PlanType::Enum(owner, name) => TupleElement::Enum(*owner, name.clone()),
         PlanType::Tuple(elements) => TupleElement::Tuple(elements.clone()),
         PlanType::FunctionPointer(signature) => TupleElement::FunctionPointer(signature.clone()),
+        PlanType::Closure(signature) => TupleElement::Closure(signature.clone()),
+        PlanType::ExclusiveClosure(signature) => TupleElement::ExclusiveClosure(signature.clone()),
         PlanType::ScalarRef(elements) => TupleElement::Reference(false, elements.clone()),
         PlanType::ScalarMutRef(elements) => TupleElement::Reference(true, elements.clone()),
         PlanType::ModelRef(index, name) => TupleElement::ModelRef(*index, name.clone()),
@@ -184,7 +186,7 @@ pub fn flat_tuple_display(ty: &PlanType) -> bool {
     }))
 }
 
-/// Whether a tuple element carries a list, nominal value or nested tuple requiring its retained layout.
+/// Whether a tuple element requires whole-tuple formatting with its retained layout.
 pub fn carrier_element(element: &TupleElement) -> bool {
     matches!(
         element,
@@ -194,10 +196,12 @@ pub fn carrier_element(element: &TupleElement) -> bool {
             | TupleElement::Model(..)
             | TupleElement::Enum(..)
             | TupleElement::Tuple(_)
+            | TupleElement::Closure(_)
+            | TupleElement::ExclusiveClosure(_)
     )
 }
 
-/// Whether a list, nominal or dependency-owned validation error keeps its enclosing tuple initialized.
+/// Whether an owned carrier can be copied out separately, leaving the enclosing tuple initialized.
 pub fn owned_carrier(ty: &PlanType) -> bool {
     matches!(
         ty,
@@ -207,10 +211,11 @@ pub fn owned_carrier(ty: &PlanType) -> bool {
             | PlanType::Set(_)
             | PlanType::Model(..)
             | PlanType::Enum(..)
+            | PlanType::Closure(_)
     )
 }
 
-/// Whether a tuple element may own storage; function-pointer fields remain Copy values.
+/// Whether a tuple element owns storage and must be moved or dropped with the tuple.
 pub fn element_has_owner(element: &TupleElement) -> bool {
     match element {
         TupleElement::String
@@ -218,7 +223,9 @@ pub fn element_has_owner(element: &TupleElement) -> bool {
         | TupleElement::Dict(..)
         | TupleElement::Set(_)
         | TupleElement::Model(..)
-        | TupleElement::Enum(..) => true,
+        | TupleElement::Enum(..)
+        | TupleElement::Closure(_)
+        | TupleElement::ExclusiveClosure(_) => true,
         TupleElement::Tuple(elements) => elements.iter().any(element_has_owner),
         _ => false,
     }

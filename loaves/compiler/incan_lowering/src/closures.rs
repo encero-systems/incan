@@ -220,6 +220,17 @@ pub fn validate_callable_representation(body: &Body) -> Result<(), String> {
 
 /// A selected generic value owns its environment; a call-only parameter owns one temporary lending envelope.
 pub fn parameter_representation(body: &Body, local: usize, ty: PlanType) -> Result<PlanType, String> {
+    if let PlanType::Closure(signature) = &ty
+        && body.callable_representation.as_ref().is_some_and(|representation| {
+            representation
+                .closure_holding_parameters
+                .iter()
+                .any(|held| held.index() == local)
+        })
+    {
+        closure_arguments(signature)?;
+        return Ok(PlanType::LendingClosure(signature.clone()));
+    }
     if let PlanType::FunctionPointer(signature) = &ty
         && let Some(representation) = &body.callable_representation
     {
@@ -372,7 +383,7 @@ pub fn reference_capture(ty: &PlanType) -> bool {
 
 /// A checked reference carrier an exclusive closure can retain and reborrow.
 pub fn exclusive_capture(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::ExclusiveClosureRef(_))
+    matches!(ty, PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_))
         || crate::explicit_arguments::reference_contract(ty).is_ok_and(|(_, exclusive)| exclusive)
 }
 
@@ -490,8 +501,10 @@ pub fn callable_signature(ty: &PlanType) -> Result<Vec<PlanType>, String> {
         | PlanType::BorrowingClosure(signature)
         | PlanType::BorrowingClosureRef(signature)
         | PlanType::ExclusiveClosure(signature)
-        | PlanType::ExclusiveClosureRef(signature) => Ok(signature.clone()),
-        _ => Err("unsupported Body IR local callable representation".into()),
+        | PlanType::ExclusiveClosureRef(signature)
+        | PlanType::LendingClosure(signature)
+        | PlanType::LendingClosureRef(signature) => Ok(signature.clone()),
+        _ => Err(format!("unsupported Body IR local callable representation {ty:?}")),
     }
 }
 
@@ -624,6 +637,7 @@ pub fn borrowed_callable_forwarder(
         PlanType::ClosureRef(signature) => CalleeKind::CallClosure(signature.clone()),
         PlanType::BorrowingClosureRef(signature) => CalleeKind::CallBorrowingClosure(signature.clone()),
         PlanType::ExclusiveClosureRef(signature) => CalleeKind::CallExclusiveClosure(signature.clone()),
+        PlanType::LendingClosureRef(signature) => CalleeKind::CallLendingClosure(signature.clone()),
         _ => return Err("unsupported Body IR borrowing callable argument".into()),
     };
     let receiver = if exclusive_capture(&source) {

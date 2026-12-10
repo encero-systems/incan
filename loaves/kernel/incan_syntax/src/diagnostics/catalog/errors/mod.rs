@@ -29,7 +29,9 @@ mod rust_module;
 mod syntax;
 mod types;
 
-pub use types::{duplicate_callable_adoption, invalid_callable_signature, removed_callable_trait};
+pub use types::{
+    bare_callable_signature, duplicate_callable_adoption, invalid_callable_signature, removed_callable_trait,
+};
 
 pub use assignments::{chained_assignment_value_has_no_one_type, iterated_place_replacement};
 pub use c_abi::{public_checked_c_call_requires_private_bridge, scoped_c_string_view_escapes};

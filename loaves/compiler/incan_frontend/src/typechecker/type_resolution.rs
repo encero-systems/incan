@@ -143,9 +143,17 @@ impl TypeChecker {
                     Box::new(respelled_result.unwrap_or_else(|| result.as_ref().clone())),
                 )
             }
+            Type::SignatureParameter(parameter) => Type::SignatureParameter(Box::new(crate::ast::SignatureParameter {
+                name: parameter.name.clone(),
+                ty: inner(native, &parameter.ty)?,
+                kind: parameter.kind,
+                is_mut: parameter.is_mut,
+                omittable: parameter.omittable,
+            })),
             Type::Ref(item) => Type::Ref(Box::new(inner(native || everywhere, item)?)),
             Type::RefMut(item) => Type::RefMut(Box::new(inner(native || everywhere, item)?)),
             Type::MutParam(item) => Type::MutParam(Box::new(inner(native || everywhere, item)?)),
+            Type::AsyncFunction(item) => Type::AsyncFunction(Box::new(inner(native, item)?)),
             _ => return None,
         };
         Some(Spanned::new(node, annotation.span))
@@ -212,7 +220,8 @@ impl TypeChecker {
                     .any(|parameter| self.annotation_mentions_ownership_mode(&parameter.node))
                     || self.annotation_mentions_ownership_mode(&result.node)
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+            Type::SignatureParameter(parameter) => self.annotation_mentions_ownership_mode(&parameter.ty.node),
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
                 self.annotation_mentions_ownership_mode(&inner.node)
             }
             _ => false,
@@ -260,6 +269,23 @@ impl TypeChecker {
         defer: impl Fn(incan_lang::lang::types::ownership::OwnershipMode) -> bool,
         carried: bool,
     ) -> ResolvedType {
+        self.resolve_annotation(ty, defer, carried, false)
+    }
+
+    /// Resolve a checked trait argument whose owner determines whether it describes a signature or a value.
+    pub(super) fn resolve_trait_argument(&mut self, ty: &Spanned<Type>, signature_component: bool) -> ResolvedType {
+        self.resolve_annotation(ty, |_| false, false, signature_component)
+    }
+
+    /// Resolve the written type, checking a signature component's parameters and result as value annotations.
+    fn resolve_annotation(
+        &mut self,
+        ty: &Spanned<Type>,
+        defer: impl Fn(incan_lang::lang::types::ownership::OwnershipMode) -> bool,
+        carried: bool,
+        signature_component: bool,
+    ) -> ResolvedType {
+        let written = ty;
         self.refuse_rust_borrow_spellings(ty);
         let respelled = self.native_nested_borrows(ty, false);
         let ty = respelled.as_ref().unwrap_or(ty);
@@ -291,7 +317,7 @@ impl TypeChecker {
             } else {
                 self.refuse_unimplemented_ownership_annotation(ty);
             }
-            self.validate_source_type_annotation_names(&ty.node, ty.span);
+            self.validate_source_type_annotation(&written.node, written.span, signature_component);
             self.record_type_reference_identities(ty);
         }
         self.validate_stdlib_type_usage(ty);
@@ -351,6 +377,7 @@ impl TypeChecker {
             &|arg| self.qualify_native_source_argument(arg),
             &|segments| self.qualified_type_annotation_resolved_type(segments),
             &|name| self.is_std_callable_annotation(name),
+            &|annotation| self.is_callable_alias_annotation(annotation),
         );
         let resolved = self.normalize_union_member_identity(resolved);
         self.retain_qualified_annotation_nominals(annotation, resolved)
@@ -359,6 +386,33 @@ impl TypeChecker {
     /// Identify a source slot written with the canonical callable trait constructor.
     pub(super) fn is_callable_view_annotation(&self, annotation: &Type) -> bool {
         crate::symbols::is_callable_view_annotation(annotation, &|name| self.is_std_callable_annotation(name))
+            || self.is_callable_alias_annotation(annotation)
+    }
+
+    /// An alias retains the checked annotation contract when imported or expanded at another value boundary.
+    fn is_callable_alias_annotation(&self, annotation: &Type) -> bool {
+        let name = match annotation {
+            Type::Simple(name) | Type::Generic(name, _) => std::borrow::Cow::Borrowed(name.as_str()),
+            Type::Dotted(path) | Type::DottedGeneric(path, _) => std::borrow::Cow::Owned(path.join(".")),
+            _ => return false,
+        };
+        self.type_aliases
+            .get(name.as_ref())
+            .is_some_and(|alias| alias.target.stored_callable_signature().is_some())
+    }
+
+    /// Retain the callable view at a value boundary, including the receiver it permits the body to invoke.
+    pub(super) fn callable_value_annotation(&self, ty: ResolvedType, annotation: &Type, mutable: bool) -> ResolvedType {
+        if matches!(ty, ResolvedType::Function(..)) && self.is_callable_view_annotation(annotation) {
+            let carrier = if mutable {
+                incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+            } else {
+                incan_semantics_core::OWNED_CALLABLE_STORAGE
+            };
+            ResolvedType::Generic(carrier.to_owned(), vec![ty])
+        } else {
+            ty
+        }
     }
 
     /// Authenticate a callable annotation through the same trait declaration as a generic bound.
@@ -503,8 +557,8 @@ impl TypeChecker {
         }
     }
 
-    /// Reject unbound names in source-authored annotations after declaration collection is complete.
-    pub(super) fn validate_source_type_annotation_names(&mut self, ty: &Type, span: Span) {
+    /// Validate source type names and the position of signature components after collection.
+    fn validate_source_type_annotation(&mut self, ty: &Type, span: Span, signature_component: bool) {
         match ty {
             Type::Simple(name) => {
                 if self.is_std_callable_annotation(name) {
@@ -514,17 +568,16 @@ impl TypeChecker {
                 }
             }
             Type::Generic(name, args) => {
-                if self.is_std_callable_annotation(name) {
-                    if !matches!(args.as_slice(), [signature] if
-                        matches!(self.resolve_known_annotation(&signature.node), ResolvedType::Function(..)))
-                    {
+                let callable = self.is_std_callable_annotation(name);
+                if callable {
+                    if !self.valid_callable_signature_argument(args) {
                         self.errors.push(errors::invalid_callable_signature(args, span));
                     }
                 } else {
                     self.validate_source_type_annotation_name(name, span);
                 }
                 for arg in args {
-                    self.validate_source_type_annotation_names(&arg.node, arg.span);
+                    self.validate_source_type_annotation(&arg.node, arg.span, callable && args.len() == 1);
                 }
             }
             Type::Dotted(segments) => {
@@ -535,35 +588,60 @@ impl TypeChecker {
                 }
             }
             Type::DottedGeneric(segments, args) => {
-                if self.is_std_callable_annotation(&segments.join("."))
-                    && !matches!(args.as_slice(), [signature] if
-                    matches!(self.resolve_known_annotation(&signature.node), ResolvedType::Function(..)))
-                {
+                let callable = self.is_std_callable_annotation(&segments.join("."));
+                if callable && !self.valid_callable_signature_argument(args) {
                     self.errors.push(errors::invalid_callable_signature(args, span));
                 }
                 self.validate_source_dotted_type_annotation(segments, span);
                 for arg in args {
-                    self.validate_source_type_annotation_names(&arg.node, arg.span);
+                    self.validate_source_type_annotation(&arg.node, arg.span, callable && args.len() == 1);
                 }
             }
             Type::ConstrainedPrimitive(name, _) => self.validate_source_type_annotation_name(name, span),
             Type::Function(params, ret) => {
+                self.validate_callable_param_order(params.iter().map(|param| match &param.node {
+                    Type::SignatureParameter(parameter) => {
+                        (parameter.kind, parameter.name.as_str(), parameter.omittable, param.span)
+                    }
+                    _ => (crate::ast::ParamKind::Normal, "", false, param.span),
+                }));
                 for param in params {
-                    self.validate_source_type_annotation_names(&param.node, param.span);
+                    self.validate_source_type_annotation(&param.node, param.span, false);
                 }
-                self.validate_source_type_annotation_names(&ret.node, ret.span);
+                self.validate_source_type_annotation(&ret.node, ret.span, false);
+            }
+            Type::SignatureParameter(parameter) => {
+                self.validate_source_type_annotation(&parameter.ty.node, parameter.ty.span, false);
+            }
+            Type::AsyncFunction(inner) => {
+                if signature_component {
+                    self.errors.push(CompileError::type_error(
+                        "Async callable signatures are unavailable in this compiler".to_owned(),
+                        span,
+                    ));
+                } else {
+                    self.errors.push(errors::bare_callable_signature(ty, span));
+                }
+                self.validate_source_type_annotation(&inner.node, inner.span, true);
             }
             Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
-                self.validate_source_type_annotation_names(&inner.node, inner.span);
+                self.validate_source_type_annotation(&inner.node, inner.span, false);
             }
             Type::Tuple(items) => {
                 for item in items {
-                    self.validate_source_type_annotation_names(&item.node, item.span);
+                    self.validate_source_type_annotation(&item.node, item.span, false);
                 }
             }
             Type::Qualified(segments) => self.validate_source_qualified_type_annotation(segments, span),
             Type::IntLiteral(_) | Type::Unit | Type::SelfType | Type::Infer => {}
         }
+    }
+
+    /// An async arrow is syntactically a signature even when its effect cannot yet be checked.
+    fn valid_callable_signature_argument(&self, arguments: &[Spanned<Type>]) -> bool {
+        matches!(arguments, [signature] if matches!(signature.node, Type::AsyncFunction(_))
+            || (!self.is_callable_view_annotation(&signature.node)
+                && matches!(self.resolve_known_annotation(&signature.node), ResolvedType::Function(..))))
     }
 
     /// Require an imported Rust root and public metadata for a source-authored qualified type. Compiler-selected

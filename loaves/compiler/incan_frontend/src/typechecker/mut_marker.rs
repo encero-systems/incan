@@ -88,7 +88,12 @@ impl TypeChecker {
         match &ty.node {
             Type::Function(params, ret) => {
                 for param in params {
-                    if let Type::MutParam(inner) = &param.node {
+                    let marked_type = match &param.node {
+                        Type::MutParam(inner) => Some(inner.as_ref()),
+                        Type::SignatureParameter(parameter) if parameter.is_mut => Some(&parameter.ty),
+                        _ => None,
+                    };
+                    if let Some(inner) = marked_type {
                         let resolved =
                             self.expand_type_aliases(crate::symbols::resolve_type(&inner.node, &self.symbols));
                         if is_copied_scalar(&resolved)
@@ -102,12 +107,15 @@ impl TypeChecker {
                 }
                 self.refuse_marked_copied_scalars(ret);
             }
+            Type::SignatureParameter(parameter) => self.refuse_marked_copied_scalars(&parameter.ty),
             Type::Generic(_, args) | Type::DottedGeneric(_, args) | Type::Tuple(args) => {
                 for arg in args {
                     self.refuse_marked_copied_scalars(arg);
                 }
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => self.refuse_marked_copied_scalars(inner),
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
+                self.refuse_marked_copied_scalars(inner)
+            }
             _ => {}
         }
     }

@@ -415,6 +415,7 @@ impl TypeChecker {
                 self.refuse_written_type_bounds(source, item);
             }
             (Type::MutParam(source), item) => self.refuse_written_type_bounds(source, item),
+            (Type::SignatureParameter(parameter), item) => self.refuse_written_type_bounds(&parameter.ty, item),
             _ => {}
         }
     }
@@ -427,13 +428,16 @@ impl TypeChecker {
         bound: &TraitBound,
         span: Span,
     ) -> Vec<ResolvedType> {
+        let callable = self.is_written_callable_bound(name, bound);
         let resolved = bound
             .type_args
             .iter()
-            .map(|arg| self.resolve_type_checked(arg))
+            .map(|arg| self.resolve_trait_argument(arg, callable && bound.type_args.len() == 1))
             .collect::<Vec<_>>();
-        if self.is_written_callable_bound(name, bound) {
-            if !matches!(resolved.as_slice(), [ResolvedType::Function(..)]) {
+        if callable {
+            if !matches!(resolved.as_slice(), [ResolvedType::Function(..)])
+                && !matches!(bound.type_args.as_slice(), [signature] if matches!(signature.node, Type::AsyncFunction(_)))
+            {
                 self.errors
                     .push(errors::invalid_callable_signature(&bound.type_args, span));
             }

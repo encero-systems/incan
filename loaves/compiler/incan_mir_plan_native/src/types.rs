@@ -40,6 +40,10 @@ pub enum TupleElement {
     FrozenCollection(String, Vec<PlanType>),
     /// An owned, uninhabited field retains the checked type even in a tuple no expression can construct.
     Never,
+    /// An owned, read-only callable view retains its exact invocation signature as a tuple field.
+    Closure(Vec<PlanType>),
+    /// An owned callable view invoked through exclusive access to its tuple field.
+    ExclusiveClosure(Vec<PlanType>),
 }
 
 /// One-based location retaining a shared file handle, so copying a span never copies its path text. The handle
@@ -256,9 +260,12 @@ pub enum PlanType {
     RawPointer(bool, Vec<PlanType>),
     /// A class field that reaches its own class by value is stored on the heap: exactly one owned referent.
     Boxed(Vec<PlanType>),
-    /// Canonical source-trait identity admitted only as a `TypeToken`'s represented type. This remains last so older
-    /// serialized plan discriminants keep their existing values.
+    /// Canonical source-trait identity admitted only as a `TypeToken`'s represented type.
     Trait(CanonicalSymbolId),
+    /// A temporary native FnMut environment owned by a call-only parameter.
+    LendingClosure(Vec<PlanType>),
+    /// One invocation loans the call-only parameter's callable receiver.
+    LendingClosureRef(Vec<PlanType>),
 }
 
 /// Recover one admitted leaf's exact representation for lowering and adapter consumers.
@@ -347,6 +354,8 @@ pub fn tuple_element_type(element: &TupleElement) -> PlanType {
         TupleElement::Enum(owner, name) => PlanType::Enum(*owner, name.clone()),
         TupleElement::Tuple(elements) => PlanType::Tuple(elements.clone()),
         TupleElement::FunctionPointer(signature) => PlanType::FunctionPointer(signature.clone()),
+        TupleElement::Closure(signature) => PlanType::Closure(signature.clone()),
+        TupleElement::ExclusiveClosure(signature) => PlanType::ExclusiveClosure(signature.clone()),
         TupleElement::Reference(mutable, elements) => reference_type(*mutable, elements),
         TupleElement::ModelRef(index, name) => PlanType::ModelRef(*index, name.clone()),
         TupleElement::ModelMutRef(index, name) => PlanType::ModelMutRef(*index, name.clone()),

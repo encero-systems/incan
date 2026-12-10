@@ -549,8 +549,10 @@ impl TypeChecker {
                 self.refuse_write_through_read_only_binding(&assign.value, assign.value.span);
                 self.note_mut_param_exclusive_use(&assign.value);
             }
-            // Check value matches annotation
+            // A closure bound directly in this frame keeps its concrete invocation and capture facts.
+            let local_callable = self.concrete_local_callable_signature(&assign.value, &value_ty, &ann_ty);
             if !borrows
+                && local_callable.is_none()
                 && !self.types_compatible(&value_ty, &ann_ty)
                 && !self.record_validated_newtype_coercion_if_possible(&value_ty, &ann_ty, assign.value.span)
             {
@@ -561,7 +563,13 @@ impl TypeChecker {
                     assign.value.span,
                 ));
             }
-            if trait_typed_local { value_ty } else { ann_ty }
+            if trait_typed_local {
+                value_ty
+            } else if let Some(signature) = local_callable {
+                signature.clone()
+            } else {
+                ann_ty
+            }
         } else {
             let settled = self.settle_open_constructor_side(&assign.value, value_ty.clone());
             if settled != value_ty {

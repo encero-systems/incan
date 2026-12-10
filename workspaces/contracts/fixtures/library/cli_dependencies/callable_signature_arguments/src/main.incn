@@ -1,0 +1,16 @@
+# behavior: a consumer binds keywords through a producer's generic bound and a stored callable alias
+# expect-stdout:
+#   hel
+#   he
+
+from pub::formatters import Holder, render_through
+
+
+def slice(text: str, limit: int = 80) -> str:
+    return text[:limit]
+
+
+def main() -> None:
+    println(render_through(slice))
+    holder = Holder(render=slice)
+    println(holder.render(limit=2, text="hello"))

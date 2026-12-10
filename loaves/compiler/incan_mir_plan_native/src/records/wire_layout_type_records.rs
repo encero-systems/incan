@@ -5,8 +5,8 @@
 //! together.
 
 use super::schema_layout_type_records::{
-    EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF, NEVER, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
-    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+    CLOSURE, EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF, LENDING_CLOSURE, LENDING_CLOSURE_REF, NEVER,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 };
 use crate::records::prelude::{
     Carrier, CheckedCallableParam, CheckedCallableParamKind, CheckedInputAccess, CheckedNumericType,
@@ -707,7 +707,7 @@ fn wire_plan_type_2(value: &PlanType) -> Result<Wire, String> {
             b"\xff\x92\x01\x14t\x9f",
             vec![Wire::Text(field0.clone()), list(field1, wire_plan_type)?],
         ),
-        PlanType::Closure(field0) => alternative(b"\xe9\x0da}+U", vec![list(field0, wire_plan_type)?]),
+        PlanType::Closure(field0) => alternative(CLOSURE, vec![list(field0, wire_plan_type)?]),
         PlanType::NativeClosure(field0, field1, field2) => alternative(
             b"Y\x0f\xc7\xc6\x8e\x97",
             vec![
@@ -729,6 +729,8 @@ fn wire_plan_type_2(value: &PlanType) -> Result<Wire, String> {
         PlanType::ClosureRef(field0) => alternative(b"\x7f&q\xb2)\xed", vec![list(field0, wire_plan_type)?]),
         PlanType::ExclusiveClosure(types) => alternative(EXCLUSIVE_CLOSURE, vec![list(types, wire_plan_type)?]),
         PlanType::ExclusiveClosureRef(types) => alternative(EXCLUSIVE_CLOSURE_REF, vec![list(types, wire_plan_type)?]),
+        PlanType::LendingClosure(types) => alternative(LENDING_CLOSURE, vec![list(types, wire_plan_type)?]),
+        PlanType::LendingClosureRef(types) => alternative(LENDING_CLOSURE_REF, vec![list(types, wire_plan_type)?]),
         PlanType::BorrowingClosure(field0) => alternative(b"`\xa1v\x08\xb0\xf4", vec![list(field0, wire_plan_type)?]),
         PlanType::BorrowingClosureRef(field0) => {
             alternative(b"\xec\xdb\xa9E\xf7\xde", vec![list(field0, wire_plan_type)?])
@@ -1013,6 +1015,12 @@ fn read_plan_type_alternative_2(
         EXCLUSIVE_CLOSURE_REF if fields.len() == 1 => {
             PlanType::ExclusiveClosureRef(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
         }
+        LENDING_CLOSURE if fields.len() == 1 => {
+            PlanType::LendingClosure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
+        LENDING_CLOSURE_REF if fields.len() == 1 => {
+            PlanType::LendingClosureRef(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
         _ => return Err("unknown or incomplete StoredLayoutPlanType alternative".to_owned()),
     })
 }
@@ -1099,6 +1107,15 @@ pub(crate) fn wire_tuple_element(value: &TupleElement) -> Result<Wire, String> {
         TupleElement::FunctionPointer(field0) => {
             alternative(b"\xa7\x0a\xca\xf0X`", vec![list(field0, wire_plan_type)?])
         }
+        TupleElement::Closure(signature) | TupleElement::ExclusiveClosure(signature) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+            if matches!(value, TupleElement::Closure(_)) {
+                CLOSURE
+            } else {
+                EXCLUSIVE_CLOSURE
+            },
+            vec![list(signature, wire_plan_type)?],
+        ),
         TupleElement::Reference(field0, field1) => alternative(
             b"q\xbf\x90\x93_\xc2",
             vec![Wire::Boolean(*field0), list(field1, wire_plan_type)?],
@@ -1143,6 +1160,12 @@ fn read_tuple_element_alternative(
         b"I\xf4\x11\xf0\xa1\xa7" if fields.is_empty() => TupleElement::Bool,
         b"NTY`\xf1\xbf" if fields.is_empty() => TupleElement::Unit,
         NEVER if fields.is_empty() => TupleElement::Never,
+        CLOSURE if fields.len() == 1 => {
+            TupleElement::Closure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
+        EXCLUSIVE_CLOSURE if fields.len() == 1 => {
+            TupleElement::ExclusiveClosure(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
+        }
         b"\xb2\xef#\x0e\x7fO" if fields.is_empty() => TupleElement::String,
         b"o /T\xa7\xb2" if fields.len() == 2 => {
             TupleElement::List(read_list_leaf(&fields[0].value, positions)?, number(&fields[1].value)?)

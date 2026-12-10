@@ -229,6 +229,10 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
         PlanType::ExclusiveClosureRef(signature) => {
             reference_ast(borrowing_callable_object_ast(signature, true, span), true)
         }
+        PlanType::LendingClosure(signature) => lending_closure_ast(signature, None, span).kind,
+        PlanType::LendingClosureRef(signature) => {
+            reference_ast(lending_callable_object_ast(signature, None, span), true)
+        }
         PlanType::CallableArguments(inputs) => ast::TyKind::Tup(inputs.iter().map(|input| ty(input, span)).collect()),
         PlanType::Tuple(elements) => ast::TyKind::Tup(
             elements
@@ -713,6 +717,12 @@ fn borrowing_callable_object_ast_with_lifetime(
     } else {
         native_callable_object_ast(signature, span, "Fn", false, false)
     };
+    apply_callable_lifetime(&mut object, lifetime, span);
+    object
+}
+
+/// Attach the lifetime of the environment without rebinding the callable's separately bound input lifetimes.
+fn apply_callable_lifetime(object: &mut ast::Ty, lifetime: Option<&str>, span: Span) {
     if let ast::TyKind::TraitObject(bounds, _) = &mut object.kind {
         bounds.push(ast::GenericBound::Outlives(ast::Lifetime {
             id: ast::DUMMY_NODE_ID,
@@ -722,7 +732,23 @@ fn borrowing_callable_object_ast_with_lifetime(
             ),
         }));
     }
+}
+
+/// Form the native FnMut object used inside a call-only parameter.
+fn lending_callable_object_ast(signature: &[PlanType], lifetime: Option<&str>, span: Span) -> Box<ast::Ty> {
+    let mut object = native_callable_object_ast(signature, span, "FnMut", false, false);
+    apply_callable_lifetime(&mut object, lifetime, span);
     object
+}
+
+/// Spell the native owning environment whose loan cannot escape a call-only parameter.
+pub(crate) fn lending_closure_ast(signature: &[PlanType], lifetime: Option<&str>, span: Span) -> Box<ast::Ty> {
+    Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind: crate::cloneable_closures::view_ast(lending_callable_object_ast(signature, lifetime, span), span),
+        span,
+        tokens: None,
+    })
 }
 
 /// Build the owning result of a borrowing constructor with one explicit common capture lifetime.

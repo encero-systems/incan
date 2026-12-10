@@ -619,6 +619,12 @@ impl TypeChecker {
             ) => {
                 self.remember_rust_storage(original, projected, storage);
             }
+            (ResolvedType::Function(original_params, original_result), IncanType::Function { params, return_type }) => {
+                for (original, projected) in original_params.iter().zip(params) {
+                    self.remember_rust_storage(&original.ty, &projected.ty, storage);
+                }
+                self.remember_rust_storage(original_result, return_type, storage);
+            }
             _ => {}
         }
     }

@@ -499,6 +499,17 @@ pub enum ParamKind {
     RestKeyword,
 }
 
+impl ParamKind {
+    /// Return the written prefix shared by function declarations and function signatures.
+    pub fn rest_prefix(self) -> &'static str {
+        match self {
+            Self::Normal => "",
+            Self::RestPositional => "*",
+            Self::RestKeyword => "**",
+        }
+    }
+}
+
 // ============================================================================
 // Decorators
 // ============================================================================

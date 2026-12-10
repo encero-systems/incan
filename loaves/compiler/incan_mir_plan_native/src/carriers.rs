@@ -248,6 +248,7 @@ fn fold_callee(callee: &mut Callee, remap: &mut NominalRemap) -> Result<(), Stri
         | CalleeKind::CallClosureOnce(types)
         | CalleeKind::CallBorrowingClosure(types)
         | CalleeKind::CallExclusiveClosure(types)
+        | CalleeKind::CallLendingClosure(types)
         | CalleeKind::CloneClosure(types)
         | CalleeKind::InstallPanicHook(types) => *types = remap_types(types, remap)?,
         CalleeKind::SpawnGenerator(_, leaf, _)

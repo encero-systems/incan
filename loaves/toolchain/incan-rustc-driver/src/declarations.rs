@@ -23,5 +23,7 @@ pub use items::{external_crate, function};
 pub use tokens_and_enums::{derive_attribute, enum_declaration};
 use tokens_and_enums::{hashed_type, numeric_ty, type_token_ty, visibility, zip_signature_ty};
 pub(crate) use tokens_and_enums::{linked_zip_ty, type_tokens};
-pub(crate) use type_asts::{borrowing_closure_ast, boxed_path, callable_object_ast, standard_carrier, ty};
+pub(crate) use type_asts::{
+    borrowing_closure_ast, boxed_path, callable_object_ast, lending_closure_ast, standard_carrier, ty,
+};
 use type_asts::{carried_output_ty, placeholder};

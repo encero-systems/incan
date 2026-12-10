@@ -334,15 +334,7 @@ impl<'a> Parser<'a> {
     /// Parse a parameter.
     fn param(&mut self) -> Result<Spanned<Param>, CompileError> {
         let start = self.current_span().start;
-        // Check for optional 'mut' keyword
-        let is_mut = self.match_token(&TokenKind::Keyword(KeywordId::Mut));
-        let kind = if self.match_token(&TokenKind::Operator(OperatorId::StarStar)) {
-            ParamKind::RestKeyword
-        } else if self.match_token(&TokenKind::Operator(OperatorId::Star)) {
-            ParamKind::RestPositional
-        } else {
-            ParamKind::Normal
-        };
+        let (is_mut, kind) = self.parameter_prefix();
         let name = self.identifier()?;
         self.expect(
             &TokenKind::Punctuation(PunctuationId::Colon),
@@ -365,5 +357,18 @@ impl<'a> Parser<'a> {
             },
             Span::new(start, end),
         ))
+    }
+
+    /// Parse the shared mutation and rest prefix of a declaration or signature parameter.
+    fn parameter_prefix(&mut self) -> (bool, ParamKind) {
+        let is_mut = self.match_keyword(KeywordId::Mut);
+        let kind = if self.match_op(OperatorId::StarStar) {
+            ParamKind::RestKeyword
+        } else if self.match_op(OperatorId::Star) {
+            ParamKind::RestPositional
+        } else {
+            ParamKind::Normal
+        };
+        (is_mut, kind)
     }
 }

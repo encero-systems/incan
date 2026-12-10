@@ -12,9 +12,9 @@ use super::schema_body_records::{
     SHAPE_BODY_RECORDS_STORED_STATEMENT, SHAPE_BODY_RECORDS_STORED_STATEMENT_KIND, SHAPE_BODY_RECORDS_STORED_TYPE,
 };
 use super::schema_function_records::{
-    EXCLUSIVE_TARGET_VARIANTS, GENERATOR_TARGET_VARIANTS, MODULE_TARGET_VARIANTS, REFLECTION_TARGET_VARIANTS,
-    SHAPE_FUNCTION_RECORDS_STORED_BLOCK, SHAPE_FUNCTION_RECORDS_STORED_EXIT, SHAPE_FUNCTION_RECORDS_STORED_EXTERNAL,
-    SHAPE_FUNCTION_RECORDS_STORED_FUNCTION, SHAPE_FUNCTION_RECORDS_STORED_LOAN,
+    EXCLUSIVE_TARGET_VARIANTS, GENERATOR_TARGET_VARIANTS, LENDING_TARGET_VARIANTS, MODULE_TARGET_VARIANTS,
+    REFLECTION_TARGET_VARIANTS, SHAPE_FUNCTION_RECORDS_STORED_BLOCK, SHAPE_FUNCTION_RECORDS_STORED_EXIT,
+    SHAPE_FUNCTION_RECORDS_STORED_EXTERNAL, SHAPE_FUNCTION_RECORDS_STORED_FUNCTION, SHAPE_FUNCTION_RECORDS_STORED_LOAN,
     SHAPE_FUNCTION_RECORDS_STORED_PARAMETER, SHAPE_FUNCTION_RECORDS_STORED_PRODUCT, SHAPE_FUNCTION_RECORDS_STORED_SLOT,
     SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_FUNCTION_RECORDS_STORED_UNWIND,
 };
@@ -27,7 +27,7 @@ use super::schema_layout_records::{
     SHAPE_LAYOUT_RECORDS_STORED_LAYOUT_ZIP_CARRIER, SHAPE_LAYOUT_RECORDS_STORED_SPAN,
 };
 use super::schema_layout_type_records::{
-    EXCLUSIVE_TYPE_VARIANTS, OWNED_NEVER_VARIANT, SHAPE_LAYOUT_TYPE_RECORDS_STORED_INSTANCE_REQUEST,
+    EXCLUSIVE_TYPE_VARIANTS, LENDING_TYPE_VARIANTS, OWNED_NEVER_VARIANT, SHAPE_LAYOUT_TYPE_RECORDS_STORED_INSTANCE_REQUEST,
     SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CARRIER, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_CALLABLE_PARAM,
     SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_CALLABLE_PARAM_KIND,
     SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_INPUT_ACCESS,
@@ -36,7 +36,7 @@ use super::schema_layout_type_records::{
     SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_RUNTIME_BUILTIN,
     SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CHECKED_TYPE, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
     SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_SIZED_NUMERIC,
-    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT, TUPLE_CALLABLE_VARIANTS,
 };
 use super::schema_nominal_identities::{
     SHAPE_NOMINAL_IDENTITIES_NOMINAL_KIND, SHAPE_NOMINAL_IDENTITIES_PRODUCT_NOMINAL,
@@ -62,6 +62,14 @@ const EXCLUSIVE_TYPE_REVISION: ShapeRevision = ShapeRevision {
     shape: &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
     alternatives: EXCLUSIVE_TYPE_VARIANTS,
 };
+const LENDING_TARGET_REVISION: ShapeRevision = ShapeRevision {
+    shape: &SHAPE_FUNCTION_RECORDS_STORED_TARGET,
+    alternatives: LENDING_TARGET_VARIANTS,
+};
+const LENDING_TYPE_REVISION: ShapeRevision = ShapeRevision {
+    shape: &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
+    alternatives: LENDING_TYPE_VARIANTS,
+};
 const LIST_NEVER_REVISION: ShapeRevision = ShapeRevision {
     shape: &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
     alternatives: OWNED_NEVER_VARIANT,
@@ -70,15 +78,21 @@ const TUPLE_NEVER_REVISION: ShapeRevision = ShapeRevision {
     shape: &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
     alternatives: OWNED_NEVER_VARIANT,
 };
+const TUPLE_CALLABLE_REVISION: ShapeRevision = ShapeRevision {
+    shape: &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+    alternatives: TUPLE_CALLABLE_VARIANTS,
+};
 const FUNCTION_REVISIONS: &[ShapeRevision] = &[
     EXCLUSIVE_TARGET_REVISION,
     GENERATOR_TARGET_REVISION,
     REFLECTION_TARGET_REVISION,
     MODULE_TARGET_REVISION,
     EXCLUSIVE_TYPE_REVISION,
+    LENDING_TARGET_REVISION,
+    LENDING_TYPE_REVISION,
 ];
-const TYPE_REVISIONS: &[ShapeRevision] = &[EXCLUSIVE_TYPE_REVISION];
-const OWNED_NEVER_REVISIONS: &[ShapeRevision] = &[LIST_NEVER_REVISION, TUPLE_NEVER_REVISION];
+const TYPE_REVISIONS: &[ShapeRevision] = &[EXCLUSIVE_TYPE_REVISION, LENDING_TYPE_REVISION];
+const AGGREGATE_REVISIONS: &[ShapeRevision] = &[LIST_NEVER_REVISION, TUPLE_NEVER_REVISION, TUPLE_CALLABLE_REVISION];
 
 /// A complete unit's interface and the checked type descriptions used by its storage and generic layouts.
 pub(crate) static NATIVE_INTERFACE_SCHEMA: Schema = Schema::new(&[
@@ -90,7 +104,7 @@ pub(crate) static NATIVE_INTERFACE_SCHEMA: Schema = Schema::new(&[
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 ])
 .with_revisions(TYPE_REVISIONS)
-.with_scoped_revisions(OWNED_NEVER_REVISIONS);
+.with_scoped_revisions(AGGREGATE_REVISIONS);
 
 /// One independently selected unit inventory and the checked type descriptions it can use.
 pub(crate) static UNIT_TABLE_SCHEMA: Schema = Schema::new(&[
@@ -102,7 +116,7 @@ pub(crate) static UNIT_TABLE_SCHEMA: Schema = Schema::new(&[
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 ])
 .with_revisions(TYPE_REVISIONS)
-.with_scoped_revisions(OWNED_NEVER_REVISIONS);
+.with_scoped_revisions(AGGREGATE_REVISIONS);
 
 /// The descriptions a `StoredProduct` row carries, in profile-key order.
 pub(crate) static STORED_PRODUCT_SCHEMA: Schema = Schema::new(&[
@@ -136,7 +150,7 @@ pub(crate) static STORED_PRODUCT_SCHEMA: Schema = Schema::new(&[
     &SHAPE_NOMINAL_IDENTITIES_PRODUCT_NOMINAL,
 ])
 .with_revisions(FUNCTION_REVISIONS)
-.with_scoped_revisions(OWNED_NEVER_REVISIONS);
+.with_scoped_revisions(AGGREGATE_REVISIONS);
 
 /// The descriptions a `StoredFunction` row carries, in profile-key order.
 pub(crate) static STORED_FUNCTION_SCHEMA: Schema = Schema::new(&[
@@ -166,7 +180,7 @@ pub(crate) static STORED_FUNCTION_SCHEMA: Schema = Schema::new(&[
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 ])
 .with_revisions(FUNCTION_REVISIONS)
-.with_scoped_revisions(OWNED_NEVER_REVISIONS);
+.with_scoped_revisions(AGGREGATE_REVISIONS);
 
 /// The descriptions a `StoredExternal` row carries, in profile-key order.
 pub(crate) static STORED_EXTERNAL_SCHEMA: Schema = Schema::new(&[
@@ -179,7 +193,7 @@ pub(crate) static STORED_EXTERNAL_SCHEMA: Schema = Schema::new(&[
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 ])
 .with_revisions(TYPE_REVISIONS)
-.with_scoped_revisions(OWNED_NEVER_REVISIONS);
+.with_scoped_revisions(AGGREGATE_REVISIONS);
 
 /// The descriptions a `StoredLayoutModelDeclaration` row carries, in profile-key order.
 pub(crate) static STORED_LAYOUT_MODEL_DECLARATION_SCHEMA: Schema = Schema::new(&[
@@ -198,7 +212,7 @@ pub(crate) static STORED_LAYOUT_MODEL_DECLARATION_SCHEMA: Schema = Schema::new(&
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 ])
 .with_revisions(TYPE_REVISIONS)
-.with_scoped_revisions(OWNED_NEVER_REVISIONS);
+.with_scoped_revisions(AGGREGATE_REVISIONS);
 
 /// The descriptions a `StoredLayoutEnumDeclaration` row carries, in profile-key order.
 pub(crate) static STORED_LAYOUT_ENUM_DECLARATION_SCHEMA: Schema = Schema::new(&[
@@ -219,7 +233,7 @@ pub(crate) static STORED_LAYOUT_ENUM_DECLARATION_SCHEMA: Schema = Schema::new(&[
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 ])
 .with_revisions(TYPE_REVISIONS)
-.with_scoped_revisions(OWNED_NEVER_REVISIONS);
+.with_scoped_revisions(AGGREGATE_REVISIONS);
 
 /// The descriptions a `StoredLayoutZipCarrier` row carries, in profile-key order.
 pub(crate) static STORED_LAYOUT_ZIP_CARRIER_SCHEMA: Schema = Schema::new(&[
@@ -230,7 +244,7 @@ pub(crate) static STORED_LAYOUT_ZIP_CARRIER_SCHEMA: Schema = Schema::new(&[
     &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 ])
 .with_revisions(TYPE_REVISIONS)
-.with_scoped_revisions(OWNED_NEVER_REVISIONS);
+.with_scoped_revisions(AGGREGATE_REVISIONS);
 
 /// The descriptions a `StoredLayoutCheckedType` row carries, in profile-key order.
 pub(crate) static STORED_LAYOUT_CHECKED_TYPE_SCHEMA: Schema = Schema::new(&[

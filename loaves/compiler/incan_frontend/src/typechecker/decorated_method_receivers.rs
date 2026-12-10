@@ -22,7 +22,7 @@ use super::{MethodDecoratorReceiverRole, MethodDecoratorReceiverSlot, TypeChecke
 
 /// Return the receiver parameter of a callable shape: its first parameter, when the shape is a callable type.
 fn callable_receiver_slot(shape: &ResolvedType) -> Option<&CallableParam> {
-    match shape {
+    match shape.stored_callable_signature().unwrap_or(shape) {
         ResolvedType::Function(params, _) => params.first(),
         _ => None,
     }
@@ -131,7 +131,7 @@ impl DecoratedMethodReceiver {
     /// Diagnostics use it to spell the shape the source should have written, keeping the rest of the shape and a type
     /// parameter in the receiver position as they are.
     fn surface_shape(&self, shape: &ResolvedType) -> ResolvedType {
-        let ResolvedType::Function(params, ret) = shape else {
+        let ResolvedType::Function(params, ret) = shape.stored_callable_signature().unwrap_or(shape) else {
             return shape.clone();
         };
         let mut params = params.clone();
@@ -827,7 +827,10 @@ impl TypeChecker {
                 }
                 positions
             }
-            MethodDecoratorReceiverRole::Factory => match (&function.return_type.node, &binding.return_type) {
+            MethodDecoratorReceiverRole::Factory => match (
+                self.written_callable_component(&function.return_type.node),
+                &binding.return_type,
+            ) {
                 (Type::Function(params, ret), ResolvedType::Function(resolved_params, resolved_ret)) => {
                     let mut positions = vec![(&ret.node, &**resolved_ret)];
                     if let (Some(param), Some(resolved)) = (params.first(), resolved_params.first()) {
@@ -846,10 +849,22 @@ impl TypeChecker {
             .peekable();
         if holding.peek().is_none() {
             ReceiverShapeSpelling::Absent
-        } else if holding.all(|annotation| matches!(annotation, Type::Function(..))) {
+        } else if holding.all(|annotation| matches!(self.written_callable_component(annotation), Type::Function(..))) {
             ReceiverShapeSpelling::Written
         } else {
             ReceiverShapeSpelling::ThroughAlias
+        }
+    }
+
+    /// Peel a directly written wrapper so receiver planning can distinguish it from a transparent type alias.
+    fn written_callable_component<'a>(&self, annotation: &'a Type) -> &'a Type {
+        let arguments = match annotation {
+            Type::Generic(_, args) | Type::DottedGeneric(_, args) => args.as_slice(),
+            _ => return annotation,
+        };
+        match arguments {
+            [signature] if self.is_callable_view_annotation(annotation) => &signature.node,
+            _ => annotation,
         }
     }
 

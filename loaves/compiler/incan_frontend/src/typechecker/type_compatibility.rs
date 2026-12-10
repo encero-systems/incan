@@ -711,6 +711,9 @@ impl TypeChecker {
 
     /// Compare tuples, generic instances and callable signatures, then apply the existing permissive Rust boundary.
     pub(super) fn types_compatible_structural_values(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+        if let Some(compatible) = self.callable_value_type_compatible(actual, expected) {
+            return compatible;
+        }
         match (actual, expected) {
             // Treat `Tuple` as both:
             // - a concrete tuple type: `Tuple[T1, T2, ...]`

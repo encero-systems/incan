@@ -257,6 +257,7 @@ impl TypeChecker {
         actual: &ResolvedType,
         expected: &ResolvedType,
     ) -> bool {
+        let expected = expected.stored_callable_signature().unwrap_or(expected);
         let (ResolvedType::Function(actual_params, actual_result), ResolvedType::Function(params, result)) =
             (actual, expected)
         else {
@@ -319,16 +320,18 @@ impl TypeChecker {
         }
     }
 
-    /// Check a held function using only its public input and result types. Keep both types for Body IR so the
-    /// original environment and the destination's argument contract can be lowered independently.
+    /// Check a held callable using its caller-facing input and result types. Keep the original value type and the
+    /// destination's argument contract so Body IR can lower the input adapter without erasing its source storage.
     pub(in crate::typechecker) fn contextual_held_function(
         &mut self,
         expression: &Spanned<Expr>,
         actual: &ResolvedType,
         expected: &ResolvedType,
     ) -> bool {
+        let actual_signature = actual.stored_callable_signature().unwrap_or(actual);
+        let expected_signature = expected.stored_callable_signature().unwrap_or(expected);
         let (ResolvedType::Function(source, source_result), ResolvedType::Function(destination, result)) =
-            (actual, expected)
+            (actual_signature, expected_signature)
         else {
             return false;
         };
@@ -440,6 +443,7 @@ impl TypeChecker {
                     .body_ir_expr_types
                     .get(&site)
                     .unwrap_or(actual);
+                let destination = destination.stored_callable_signature().unwrap_or(destination);
                 let selected = match (self.type_info.resolved_identity(site), actual, destination) {
                     (Some(target), ResolvedType::Function(source, _), ResolvedType::Function(slots, _))
                         if target.kind == SemanticSourceTargetKind::Function && source.len() == slots.len() =>
@@ -592,7 +596,10 @@ impl TypeCheckInfo {
         }
         let actual = self.expr_type(span)?;
         let expected = self.expressions.body_ir_expr_types.get(&span)?;
-        let (ResolvedType::Function(from, _), ResolvedType::Function(to, _)) = (actual, expected) else {
+        let (ResolvedType::Function(from, _), ResolvedType::Function(to, _)) = (
+            actual.stored_callable_signature().unwrap_or(actual),
+            expected.stored_callable_signature().unwrap_or(expected),
+        ) else {
             return None;
         };
         let access = |ty: &ResolvedType| match ty {
@@ -611,9 +618,13 @@ impl TypeCheckInfo {
     /// Determine whether the checked conversion changes a by-value slot to a reference slot or vice versa.
     /// The ordinary calling convention already lends builtin mutable collections.
     pub(crate) fn held_callable_forwarding(&self, expression: &Spanned<Expr>) -> bool {
-        let Some((ResolvedType::Function(from, _), ResolvedType::Function(to, _))) =
-            self.held_callable_conversion(expression)
-        else {
+        let Some((actual, expected)) = self.held_callable_conversion(expression) else {
+            return false;
+        };
+        let (ResolvedType::Function(from, _), ResolvedType::Function(to, _)) = (
+            actual.stored_callable_signature().unwrap_or(actual),
+            expected.stored_callable_signature().unwrap_or(expected),
+        ) else {
             return false;
         };
         let lends = |ty: &ResolvedType| match self.checked_function_input(ty) {

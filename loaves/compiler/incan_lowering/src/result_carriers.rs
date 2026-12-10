@@ -56,6 +56,18 @@ pub fn typed_carrier_operand(
     if let SourceOperand::Constant(SourceConstant::None) = operand {
         return none_operand(builder, ty, span);
     }
+    if let PlanType::Closure(signature) = ty
+        && let SourceOperand::Place(read) = operand
+        && read.fact == OwnershipFact::Borrow
+        && read.place.global().is_none()
+        && !is_element_place(builder, &read.place)?
+    {
+        let source = scalar_place(builder, &read.place, span)?;
+        if matches!(place_type(&builder.locals, &source), PlanType::Closure(held) | PlanType::ClosureRef(held) if held == *signature)
+        {
+            return crate::callable_values::cloned_closure(builder, source, signature, span);
+        }
+    }
     if let SourceOperand::Place(read) = operand
         && read.fact == OwnershipFact::Copy
         && read.place.global().is_none()

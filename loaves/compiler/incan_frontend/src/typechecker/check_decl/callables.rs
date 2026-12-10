@@ -76,50 +76,62 @@ impl TypeChecker {
 
     /// Enforce source-language ordering and default rules for `*args` / `**kwargs` declarations.
     pub(super) fn validate_callable_rest_params(&mut self, params: &[Spanned<Param>]) {
+        self.validate_callable_param_order(params.iter().map(|param| {
+            (
+                param.node.kind,
+                param.node.name.as_str(),
+                param.node.default.is_some(),
+                param.span,
+            )
+        }));
+    }
+
+    /// Validate the same parameter ordering and omission rules for declarations and function signatures.
+    pub(in crate::typechecker) fn validate_callable_param_order<'a>(
+        &mut self,
+        params: impl Iterator<Item = (ParamKind, &'a str, bool, Span)>,
+    ) {
         let mut saw_rest_positional = false;
         let mut saw_rest_keyword = false;
         let mut saw_rest = false;
 
-        for param in params {
-            match param.node.kind {
+        for (kind, name, omittable, span) in params {
+            match kind {
                 ParamKind::Normal => {
                     if saw_rest_keyword {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "Normal parameters cannot appear after a `**kwargs` rest parameter",
-                            param.span,
+                            span,
                         ));
                     } else if saw_rest {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "Normal parameters cannot appear after a rest parameter",
-                            param.span,
+                            span,
                         ));
                     }
                 }
                 ParamKind::RestPositional => {
                     if saw_rest_positional {
-                        self.errors.push(errors::duplicate_rest_parameter("*args", param.span));
+                        self.errors.push(errors::duplicate_rest_parameter("*args", span));
                     }
                     if saw_rest_keyword {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "`*args` must appear before `**kwargs`",
-                            param.span,
+                            span,
                         ));
                     }
-                    if param.node.default.is_some() {
-                        self.errors
-                            .push(errors::rest_parameter_default_not_allowed(&param.node.name, param.span));
+                    if omittable {
+                        self.errors.push(errors::rest_parameter_default_not_allowed(name, span));
                     }
                     saw_rest_positional = true;
                     saw_rest = true;
                 }
                 ParamKind::RestKeyword => {
                     if saw_rest_keyword {
-                        self.errors
-                            .push(errors::duplicate_rest_parameter("**kwargs", param.span));
+                        self.errors.push(errors::duplicate_rest_parameter("**kwargs", span));
                     }
-                    if param.node.default.is_some() {
-                        self.errors
-                            .push(errors::rest_parameter_default_not_allowed(&param.node.name, param.span));
+                    if omittable {
+                        self.errors.push(errors::rest_parameter_default_not_allowed(name, span));
                     }
                     saw_rest_keyword = true;
                     saw_rest = true;
@@ -704,6 +716,7 @@ impl TypeChecker {
                 let annotation = self.parameter_annotation(param, explicit_borrows);
                 let param_ty = self.resolve_type_checked_for_input(&annotation, defer_inputs);
                 let param_ty = self.canonical_borrow_type(param_ty, explicit_borrows);
+                let param_ty = self.callable_value_annotation(param_ty, &annotation.node, param.node.is_mut);
                 self.refuse_trait_type_nested_in_annotation(&param_ty, param.node.ty.span);
                 if param.node.kind != ParamKind::Normal {
                     return param_ty;
@@ -723,7 +736,9 @@ impl TypeChecker {
                 };
                 self.check_work.callable_defaults += 1;
                 let default_ty = self.check_expr_with_expected(default, Some(&value_ty));
-                if !self.types_compatible(&default_ty, &value_ty)
+                if !(value_ty.stored_callable_signature().is_some()
+                    && self.check_stored_callable(default, &default_ty, &value_ty, &param.node.name))
+                    && !self.types_compatible(&default_ty, &value_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &value_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(

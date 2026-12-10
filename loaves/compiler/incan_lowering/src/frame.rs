@@ -153,7 +153,7 @@ impl Builder {
     pub fn closure_releases_only_storage(&self, local: i64) -> bool {
         matches!(
             &self.locals[table_position(local)].ty,
-            PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_)
+            PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
         ) && self.closure_drop.iter().any(|&(slot, proven)| slot == local && proven)
     }
 

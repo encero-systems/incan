@@ -120,6 +120,7 @@ impl TypeChecker {
                 let ty = self.resolve_type_checked(&annotation);
                 let ty = self.canonical_borrow_type(ty, explicit_borrows);
                 let is_mut = self.def_param_shows_changes_to_caller(&p.node, &ty);
+                let ty = self.callable_value_annotation(ty, &annotation.node, p.node.is_mut);
                 CallableParam::named_with_default(p.node.name.clone(), ty, p.node.kind, p.node.default.is_some())
                     .with_mut(is_mut)
                     .with_surface_type_name(surface_type_name)

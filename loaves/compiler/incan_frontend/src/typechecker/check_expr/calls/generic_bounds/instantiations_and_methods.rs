@@ -272,8 +272,8 @@ impl TypeChecker {
             .view_argument_types(method_info.identity.as_ref(), &contextual_params, args, &arg_types)
             .unwrap_or(arg_types);
         self.seed_contextual_callable_type_param_bindings(&params, args, &arg_types, &mut type_bindings);
-        self.validate_callable_arg_bindings(
-            method,
+        self.validate_declared_callable_arg_bindings(
+            (method, method_info.identity.as_ref()),
             &contextual_params,
             args,
             &arg_types,

@@ -5,8 +5,8 @@
 //! together.
 
 use super::schema_function_records::{
-    CALL_EXCLUSIVE_CLOSURE, COLLECT_GENERATOR, FIELD_METADATA, INSTALL_PANIC_HOOK, MODULE_COMPLETE, MODULE_INITIALIZED,
-    SPAWN_GENERATOR, YIELD_GENERATOR,
+    CALL_EXCLUSIVE_CLOSURE, CALL_LENDING_CLOSURE, COLLECT_GENERATOR, FIELD_METADATA, INSTALL_PANIC_HOOK,
+    MODULE_COMPLETE, MODULE_INITIALIZED, SPAWN_GENERATOR, YIELD_GENERATOR,
 };
 use super::wire_layout_type_records::{read_list_leaf, wire_list_leaf};
 use crate::records::prelude::{
@@ -380,6 +380,7 @@ pub(crate) enum StoredTarget {
     CallClosureOnce(Vec<StoredType>),
     CallBorrowingClosure(Vec<StoredType>),
     CallExclusiveClosure(Vec<StoredType>),
+    CallLendingClosure(Vec<StoredType>),
     SharedCallableBody(Vec<StoredType>),
     CloneClosure(Vec<StoredType>),
     Value(StoredOperand),
@@ -427,6 +428,9 @@ pub(crate) fn wire_stored_target(value: &StoredTarget) -> Result<Wire, String> {
         }
         StoredTarget::CallExclusiveClosure(field0) => {
             alternative(CALL_EXCLUSIVE_CLOSURE, vec![list(field0, wire_stored_type)?])
+        }
+        StoredTarget::CallLendingClosure(field0) => {
+            alternative(CALL_LENDING_CLOSURE, vec![list(field0, wire_stored_type)?])
         }
         StoredTarget::SharedCallableBody(field0) => {
             alternative(b"\xd76^\xdcH\xed", vec![list(field0, wire_stored_type)?])
@@ -509,6 +513,9 @@ fn read_stored_target_alternative(
         }
         CALL_EXCLUSIVE_CLOSURE if fields.len() == 1 => {
             StoredTarget::CallExclusiveClosure(read_list(&fields[0].value, |item| read_stored_type(item, positions))?)
+        }
+        CALL_LENDING_CLOSURE if fields.len() == 1 => {
+            StoredTarget::CallLendingClosure(read_list(&fields[0].value, |item| read_stored_type(item, positions))?)
         }
         b"\xd76^\xdcH\xed" if fields.len() == 1 => {
             StoredTarget::SharedCallableBody(read_list(&fields[0].value, |item0| read_stored_type(item0, positions))?)

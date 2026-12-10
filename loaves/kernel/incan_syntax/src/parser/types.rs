@@ -186,6 +186,19 @@ impl<'a> Parser<'a> {
     fn type_atom(&mut self) -> Result<Spanned<Type>, CompileError> {
         let start = self.current_span().start;
 
+        if self.check_keyword(KeywordId::Async) && self.peek_next().kind.is_punctuation(PunctuationId::LParen) {
+            self.advance();
+            let signature = self.type_atom()?;
+            if !matches!(signature.node, Type::Function(..)) {
+                return Err(CompileError::syntax(
+                    "Expected a function signature after 'async'".to_owned(),
+                    Span::new(start, signature.span.end),
+                ));
+            }
+            let span = Span::new(start, signature.span.end);
+            return Ok(Spanned::new(Type::AsyncFunction(Box::new(signature)), span));
+        }
+
         if self.match_op(OperatorId::Amp) {
             let mutable = self.match_keyword(KeywordId::Mut);
             let inner = self.type_atom()?;
@@ -307,7 +320,7 @@ impl<'a> Parser<'a> {
 
     /// Parse a unit, grouped, tuple or function type after its opening parenthesis was consumed.
     ///
-    /// Parameter mutability is retained until an arrow selects a function type; grouped and tuple types refuse it.
+    /// Parameter syntax is retained until an arrow selects a function type; grouped and tuple types refuse it.
     fn parenthesized_type(&mut self, start: usize) -> Result<Spanned<Type>, CompileError> {
         if self.match_token(&TokenKind::Punctuation(PunctuationId::RParen)) {
             if self.match_token(&TokenKind::Punctuation(PunctuationId::Arrow)) {
@@ -345,7 +358,7 @@ impl<'a> Parser<'a> {
                     Span::new(start, end),
                 ));
             }
-            Self::refuse_mut_marker_outside_callable_params(&types)?;
+            Self::refuse_signature_parameters_outside_arrow(&types)?;
             let end = self.tokens[self.pos - 1].span.end;
             return Ok(Spanned::new(Type::Tuple(types), Span::new(start, end)));
         }
@@ -359,18 +372,43 @@ impl<'a> Parser<'a> {
                 Span::new(start, end),
             ));
         }
-        Self::refuse_mut_marker_outside_callable_params(std::slice::from_ref(&first))?;
+        Self::refuse_signature_parameters_outside_arrow(std::slice::from_ref(&first))?;
         Ok(first)
     }
 
-    /// Parse one entry of a parenthesized type list, admitting the `mut` marker a callable type's parameter may carry.
+    /// Read one possible signature parameter, preserving declaration-style names and rest kinds.
     ///
-    /// Whether the list holds a callable type's parameters is known only at the `->` after its `)`, so the marker is
-    /// read here for every entry and [`Self::refuse_mut_marker_outside_callable_params`] refuses it when the list turns
-    /// out to be a tuple or a grouped type. A function type inside `Callable[...]` retains the marker.
+    /// Only the arrow after the list determines whether parameter syntax was permitted.
     fn parenthesized_type_entry(&mut self) -> Result<Spanned<Type>, CompileError> {
         let start = self.current_span().start;
-        if !self.match_keyword(KeywordId::Mut) {
+        let (is_mut, kind) = self.parameter_prefix();
+        if kind != ParamKind::Normal || self.peek_next().kind.is_punctuation(PunctuationId::Colon) {
+            let name = self.identifier()?;
+            self.expect(
+                &TokenKind::Punctuation(PunctuationId::Colon),
+                "Expected ':' after parameter name",
+            )?;
+            let ty = self.type_expr()?;
+            let omittable = self.match_op(OperatorId::Eq);
+            if omittable {
+                self.expect(
+                    &TokenKind::Punctuation(PunctuationId::Ellipsis),
+                    "Use '...' to mark an omittable parameter in a function signature",
+                )?;
+            }
+            let span = Span::new(start, self.tokens[self.pos - 1].span.end);
+            return Ok(Spanned::new(
+                Type::SignatureParameter(Box::new(SignatureParameter {
+                    name,
+                    ty,
+                    kind,
+                    is_mut,
+                    omittable,
+                })),
+                span,
+            ));
+        }
+        if !is_mut {
             return self.type_expr();
         }
         let inner = self.type_expr()?;
@@ -378,8 +416,17 @@ impl<'a> Parser<'a> {
         Ok(Spanned::new(Type::MutParam(Box::new(inner)), Span::new(start, end)))
     }
 
-    /// Refuse a `mut` marker in a parenthesized type list that is not followed by `->`.
-    fn refuse_mut_marker_outside_callable_params(entries: &[Spanned<Type>]) -> Result<(), CompileError> {
+    /// Refuse named and marked parameters when the parenthesized list has no signature arrow.
+    fn refuse_signature_parameters_outside_arrow(entries: &[Spanned<Type>]) -> Result<(), CompileError> {
+        if let Some(named) = entries
+            .iter()
+            .find(|entry| matches!(entry.node, Type::SignatureParameter(_)))
+        {
+            return Err(CompileError::syntax(
+                "A named parameter belongs in a function signature followed by '->'".to_owned(),
+                named.span,
+            ));
+        }
         match entries.iter().find(|entry| matches!(entry.node, Type::MutParam(_))) {
             Some(marked) => Err(CompileError::syntax(
                 "`mut` marks a parameter of a callable type, as in `(mut Counter, int) -> int`; a tuple or a \

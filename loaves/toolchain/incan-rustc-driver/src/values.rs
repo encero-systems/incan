@@ -502,6 +502,7 @@ fn closure_receiver<'tcx>(
         PlanType::ExclusiveClosureRef(signature) => {
             Some(crate::types::borrowing_callable_object_type(tcx, signature, true)?)
         }
+        PlanType::LendingClosureRef(signature) => Some(crate::types::lending_callable_object_type(tcx, signature)?),
         _ => None,
     };
     if let Some(object) = object {
@@ -510,7 +511,10 @@ fn closure_receiver<'tcx>(
     }
     Ok(mir::Rvalue::Ref(
         tcx.lifetimes.re_erased,
-        if matches!(destination_type, PlanType::ExclusiveClosureRef(_)) {
+        if matches!(
+            destination_type,
+            PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_)
+        ) {
             mir::BorrowKind::Mut {
                 kind: mir::MutBorrowKind::Default,
             }

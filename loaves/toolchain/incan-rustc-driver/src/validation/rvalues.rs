@@ -106,6 +106,7 @@ fn closure_receiver(plan: &Plan, function: &Function, value: &Place) -> Result<S
         Scalar::Closure(signature) => Ok(Scalar::ClosureRef(signature)),
         Scalar::BorrowingClosure(signature) => Ok(Scalar::BorrowingClosureRef(signature)),
         Scalar::ExclusiveClosure(signature) => Ok(Scalar::ExclusiveClosureRef(signature)),
+        Scalar::LendingClosure(signature) => Ok(Scalar::LendingClosureRef(signature)),
         _ => Err(invalid(
             function,
             "callable-object borrow requires an owned closure payload",
@@ -631,6 +632,7 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
                 | PlanType::NativeClosure(..)
                 | PlanType::BorrowingClosure(_)
                 | PlanType::ExclusiveClosure(_)
+                | PlanType::LendingClosure(_)
         )
         || usize::try_from(count).ok() != Some(function.parameters.len())
     {
@@ -647,7 +649,10 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
         .parameters
         .iter()
         .any(|parameter| crate::plan::exclusive_capture(&parameter.ty));
-    let exclusive = matches!(function.return_type, PlanType::ExclusiveClosure(_));
+    let exclusive = matches!(
+        function.return_type,
+        PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
+    );
     // Exclusive storage can also own stateless or read-only environments. Only shared storage forbids exclusive
     // captures.
     if (has_exclusive_capture && !exclusive)

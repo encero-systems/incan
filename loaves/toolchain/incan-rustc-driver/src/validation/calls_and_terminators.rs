@@ -43,6 +43,7 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
         | CalleeKind::CallClosureOnce(_)
         | CalleeKind::CallBorrowingClosure(_)
         | CalleeKind::CallExclusiveClosure(_)
+        | CalleeKind::CallLendingClosure(_)
         | CalleeKind::CloneClosure(_)
         | CalleeKind::ClosureBody(..)
         | CalleeKind::ClosureBodyOnce(..)
@@ -143,13 +144,15 @@ fn callable_signature(plan: &Plan, function: &Function, callee: &Callee) -> Resu
     match &callee.kind {
         CalleeKind::CallClosure(signature) => closure_call_signature(function, signature, false),
         CalleeKind::CallClosureOnce(signature) => closure_call_signature(function, signature, true),
-        CalleeKind::CallBorrowingClosure(signature) | CalleeKind::CallExclusiveClosure(signature) => {
+        CalleeKind::CallBorrowingClosure(signature)
+        | CalleeKind::CallExclusiveClosure(signature)
+        | CalleeKind::CallLendingClosure(signature) => {
             let (mut inputs, result) = closure_call_signature(function, signature, false)?;
             let receiver = signature.iter().map(scalar).collect();
-            inputs[0] = if matches!(&callee.kind, CalleeKind::CallExclusiveClosure(_)) {
-                Scalar::ExclusiveClosureRef(receiver)
-            } else {
-                Scalar::BorrowingClosureRef(receiver)
+            inputs[0] = match &callee.kind {
+                CalleeKind::CallExclusiveClosure(_) => Scalar::ExclusiveClosureRef(receiver),
+                CalleeKind::CallLendingClosure(_) => Scalar::LendingClosureRef(receiver),
+                _ => Scalar::BorrowingClosureRef(receiver),
             };
             Ok((inputs, result))
         }
@@ -335,6 +338,8 @@ pub(super) fn lifted_closure_signature(
         Scalar::BorrowingClosure(object)
     } else if matches!(&function.return_type, PlanType::ExclusiveClosure(_)) {
         Scalar::ExclusiveClosure(object)
+    } else if matches!(&function.return_type, PlanType::LendingClosure(_)) {
+        Scalar::LendingClosure(object)
     } else {
         Scalar::Closure(object)
     };

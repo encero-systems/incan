@@ -213,8 +213,8 @@ impl TypeChecker {
             .unwrap_or(arg_types);
         let mut type_bindings = seeded_type_bindings;
         self.seed_contextual_callable_type_param_bindings(&params_with_explicit, args, &arg_types, &mut type_bindings);
-        self.validate_callable_arg_bindings(
-            func_name,
+        self.validate_declared_callable_arg_bindings(
+            (func_name, callee_identity.as_ref()),
             &contextual_params,
             args,
             &arg_types,

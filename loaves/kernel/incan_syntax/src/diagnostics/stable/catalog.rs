@@ -1029,7 +1029,21 @@ const INVALID_CALLABLE_SIGNATURE: DiagnosticCatalogEntry = DiagnosticCatalogEntr
     docs_url: None,
 };
 
+const BARE_CALLABLE_SIGNATURE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0147",
+    title: "Bare callable signature in a value annotation",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A callable value annotation needs a Callable wrapper around its signature.",
+    explanation: "Use Callable[(A) -> R] when annotating a parameter, return, field, or container element, and when defining an alias for that value type. The arrow describes the signature inside the wrapper. A function declaration still spells its result as def name(...) -> R.",
+    examples: &["type Handler = Callable[(int) -> str]"],
+    common_causes: &["Using a bare arrow signature where the annotation describes a value."],
+    fixes: &["Wrap the signature in Callable, including any callable parameters and results inside the signature."],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/functions/"),
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    BARE_CALLABLE_SIGNATURE,
     INVALID_CALLABLE_SIGNATURE,
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,

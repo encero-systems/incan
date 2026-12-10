@@ -137,7 +137,8 @@ pub(crate) fn innermost_type_node_at_offset(ty: &Spanned<Type>, offset: usize) -
             }
             Some(ty)
         }
-        Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+        Type::SignatureParameter(parameter) => innermost_type_node_at_offset(&parameter.ty, offset).or(Some(ty)),
+        Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
             innermost_call_site_type_in_type(inner, offset).or(Some(ty))
         }
         Type::Qualified(_)

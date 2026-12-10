@@ -19,7 +19,9 @@ mod mutability;
 mod symbols_and_decorators;
 mod trait_errors;
 
-pub use trait_errors::{duplicate_callable_adoption, invalid_callable_signature, removed_callable_trait};
+pub use trait_errors::{
+    bare_callable_signature, duplicate_callable_adoption, invalid_callable_signature, removed_callable_trait,
+};
 
 pub use constructors_and_collections::{
     TakenListReuse, UntakeableIterable, collection_annotation_requires_type_arguments,

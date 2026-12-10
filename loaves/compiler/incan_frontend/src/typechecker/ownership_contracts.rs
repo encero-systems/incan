@@ -692,7 +692,7 @@ impl TypeChecker {
                 }
                 self.refuse_unimplemented_ownership_annotation(result);
             }
-            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) => {
+            Type::Ref(inner) | Type::RefMut(inner) | Type::MutParam(inner) | Type::AsyncFunction(inner) => {
                 self.refuse_unimplemented_ownership_annotation(inner);
             }
             _ => {}
@@ -702,6 +702,10 @@ impl TypeChecker {
     /// A callable input owns its mode independently of the holder's type. Its referent and the callable result
     /// still pass through the normal annotation checks.
     pub(super) fn refuse_unsupported_function_input(&mut self, parameter: &Spanned<Type>) {
+        let parameter = match &parameter.node {
+            Type::SignatureParameter(parameter) => &parameter.ty,
+            _ => parameter,
+        };
         if let Type::Generic(name, arguments) = &parameter.node
             && let [value] = arguments.as_slice()
             && self

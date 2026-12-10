@@ -1,7 +1,8 @@
 //! Calls through a held function item, pointer or closure, directly or through a standard callable bound.
 
 use incan_mir_plan_native::{
-    CalleeKind, Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
+    CalleeKind, Constant, Function, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
+    assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, BodyIrModule, LocalCallableTarget, MethodTarget, Operand as SourceOperand,
@@ -219,7 +220,7 @@ pub fn call_callable_place(
         PlanType::Closure(_) | PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_) => {
             return call_closure(builder, callable, &signature, operands, output, span);
         }
-        PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_) => {
+        PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_) => {
             let local = callable.local;
             call_closure(builder, callable, &signature, operands, output, span)?;
             if held.last_use && local > builder.parameter_count && builder.closure_releases_only_storage(local) {
@@ -274,7 +275,12 @@ pub fn call_closure(
         PlanType::BorrowingClosure(_) | PlanType::BorrowingClosureRef(_) => {
             CalleeKind::CallBorrowingClosure(signature.to_vec())
         }
-        PlanType::ExclusiveClosure(_) => CalleeKind::CallExclusiveClosure(signature.to_vec()),
+        PlanType::ExclusiveClosure(_) | PlanType::ExclusiveClosureRef(_) => {
+            CalleeKind::CallExclusiveClosure(signature.to_vec())
+        }
+        PlanType::LendingClosure(_) | PlanType::LendingClosureRef(_) => {
+            CalleeKind::CallLendingClosure(signature.to_vec())
+        }
         _ => CalleeKind::CallClosure(signature.to_vec()),
     };
     let receiver = callable_object(builder, callable, signature, span)?;
@@ -312,12 +318,19 @@ pub fn callable_object(
 ) -> Result<Operand, String> {
     let view_type = match place_type(&builder.locals, &callable) {
         PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_) => return Ok(read_place(callable, false, span)),
+        PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_) => {
+            return Ok(read_place(callable, true, span));
+        }
         PlanType::Closure(_) => PlanType::ClosureRef(signature.to_vec()),
         PlanType::BorrowingClosure(_) => PlanType::BorrowingClosureRef(signature.to_vec()),
         PlanType::ExclusiveClosure(_) => PlanType::ExclusiveClosureRef(signature.to_vec()),
+        PlanType::LendingClosure(_) => PlanType::LendingClosureRef(signature.to_vec()),
         _ => return Err("unsupported Body IR callable without an object representation".into()),
     };
-    let exclusive = matches!(&view_type, PlanType::ExclusiveClosureRef(_));
+    let exclusive = matches!(
+        &view_type,
+        PlanType::ExclusiveClosureRef(_) | PlanType::LendingClosureRef(_)
+    );
     let view = temporary(builder, view_type, span);
     builder.emit(plan_assign(view.clone(), RvalueKind::ClosureObject(callable), span));
     Ok(read_place(view, exclusive, span))
@@ -460,13 +473,21 @@ fn callable_address(builder: &mut Builder, value: Operand, span: &SourceSpan) ->
     Ok(read_place(address, false, span))
 }
 
-/// Adapt a callable to the parameter's shared view or call-owned lending envelope.
-pub fn callable_argument(
+/// The receiving parameter's invocation ABI. Only stored views require the SDK auto-trait contract.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallableArgumentMode {
+    Shared,
+    Exclusive,
+    Lending,
+}
+
+/// Adapt a callable to the parameter's shared view or its exact call-owned envelope.
+pub(crate) fn callable_argument(
     builder: &mut Builder,
     value: &SourceOperand,
     signature: &[PlanType],
     span: &SourceSpan,
-    borrowing: bool,
+    mode: CallableArgumentMode,
 ) -> Result<Operand, String> {
     let SourceOperand::Place(read) = value else {
         return Err("unsupported Body IR constant passed to a closure-holding parameter".into());
@@ -476,6 +497,18 @@ pub fn callable_argument(
         return Err("unsupported Body IR partial passed to a closure-holding parameter".into());
     }
     let source = place_type(&builder.locals, &place);
+    if matches!(source, PlanType::Model(..)) {
+        let value = value_operand(builder, value, span)?;
+        let boxed = owned_callable_value(builder, value, signature, span)?;
+        let incan_mir_plan_native::OperandKind::Move(owner) = boxed.kind else {
+            return Err("invalid Body IR borrowed callable argument without an owned adapter".into());
+        };
+        return if mode != CallableArgumentMode::Shared {
+            borrowed_callable_argument(builder, owner, signature, mode, span)
+        } else {
+            callable_object(builder, owner, signature, span)
+        };
+    }
     if callable_signature(&source)? != signature {
         return Err("invalid Body IR callable argument signature".into());
     }
@@ -496,9 +529,9 @@ pub fn callable_argument(
         PlanType::FunctionPointer(_) => pointer_callable_owner(builder, place, signature, false, span)?,
         _ => place,
     };
-    if borrowing {
+    if mode != CallableArgumentMode::Shared {
         let local = owner.local;
-        let envelope = borrowed_callable_argument(builder, owner, signature, span)?;
+        let envelope = borrowed_callable_argument(builder, owner, signature, mode, span)?;
         if drop_after_call {
             retain_invocation_loan(builder, local, &envelope);
         }
@@ -551,6 +584,7 @@ fn borrowed_callable_argument(
     builder: &mut Builder,
     callable: Place,
     signature: &[PlanType],
+    mode: CallableArgumentMode,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let source = callable_object(builder, callable, signature, span)?;
@@ -565,7 +599,7 @@ fn borrowed_callable_argument(
         borrowed_callable_forwarder(&name, signature, capture.clone(), span)?,
     );
     let constructor = format!("{name}_new");
-    let environment = closure_constructor(
+    let mut environment = closure_constructor(
         &constructor,
         &name,
         &[capture],
@@ -576,6 +610,9 @@ fn borrowed_callable_argument(
         false,
         true,
     );
+    if mode == CallableArgumentMode::Lending {
+        use_lending_storage(&mut environment, signature);
+    }
     let boxed = temporary(builder, environment.return_type.clone(), span);
     synthesize(builder, environment);
     terminate_call(
@@ -587,6 +624,13 @@ fn borrowed_callable_argument(
     );
     builder.owned.push(boxed.local);
     Ok(read_place(boxed, true, span))
+}
+
+/// Keep the same capture frame while selecting the call-only native object instead of a stored SDK view.
+pub(crate) fn use_lending_storage(constructor: &mut Function, signature: &[PlanType]) {
+    let view = PlanType::LendingClosure(signature.to_vec());
+    constructor.locals[0].ty = view.clone();
+    constructor.return_type = view;
 }
 
 /// Retain a function item's forwarding environment at any environment-owning value boundary.
@@ -639,7 +683,9 @@ pub fn callable_view_value(
         return Ok(read_place(boxed, true, span));
     }
     if !callable_copy_type(&source) || callable_signature(&source)? != signature {
-        return Err("unsupported Body IR callable ownership conversion".into());
+        return Err(format!(
+            "unsupported Body IR callable ownership conversion from {source:?} to {target:?}"
+        ));
     }
     let pointer = temporary(builder, PlanType::FunctionPointer(signature.to_vec()), span);
     let operation = match source {

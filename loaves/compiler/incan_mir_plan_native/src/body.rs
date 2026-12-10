@@ -273,6 +273,8 @@ pub enum CalleeKind {
     Foreign(ForeignFunction),
     /// A declaring Loaf's guarded callback accessor and the closed consumer helper it invokes.
     LinkedStaticMethod(String, String),
+    /// Invoke a call-only lending environment through its native FnMut receiver.
+    CallLendingClosure(Vec<PlanType>),
 }
 
 /// One target-verified C function with its exact symbol, explicit library, and native signature.

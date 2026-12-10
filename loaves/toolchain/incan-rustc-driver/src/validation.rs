@@ -176,6 +176,8 @@ enum Scalar {
     BorrowingClosureRef(Vec<Scalar>),
     ExclusiveClosure(Vec<Scalar>),
     ExclusiveClosureRef(Vec<Scalar>),
+    LendingClosure(Vec<Scalar>),
+    LendingClosureRef(Vec<Scalar>),
     Future(Vec<Scalar>),
 }
 
@@ -368,6 +370,8 @@ fn scalar(ty: &PlanType) -> Scalar {
         PlanType::BorrowingClosureRef(signature) => Scalar::BorrowingClosureRef(signature.iter().map(scalar).collect()),
         PlanType::ExclusiveClosure(signature) => Scalar::ExclusiveClosure(signature.iter().map(scalar).collect()),
         PlanType::ExclusiveClosureRef(signature) => Scalar::ExclusiveClosureRef(signature.iter().map(scalar).collect()),
+        PlanType::LendingClosure(signature) => Scalar::LendingClosure(signature.iter().map(scalar).collect()),
+        PlanType::LendingClosureRef(signature) => Scalar::LendingClosureRef(signature.iter().map(scalar).collect()),
         PlanType::FunctionItem(name, signature) => {
             Scalar::FunctionItem(name.clone(), signature.iter().map(scalar).collect())
         }

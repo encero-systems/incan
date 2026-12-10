@@ -263,6 +263,7 @@ fn method_info_from_decl(
             let ty = resolve_declared_type(checker, &annotation, &active_type_params, owner_name, owner_self_ty);
             let ty = checker.canonical_borrow_type(ty, explicit_borrows);
             let is_mut = checker.def_param_shows_changes_to_caller(&p.node, &ty);
+            let ty = checker.callable_value_annotation(ty, &annotation.node, p.node.is_mut);
             CallableParam::named_with_default(p.node.name.clone(), ty, p.node.kind, p.node.default.is_some())
                 .with_mut(is_mut)
                 .with_surface_type_name(surface_type_name)
@@ -434,9 +435,7 @@ pub(super) fn collect_fields(
                     .symbols
                     .member_declaration_identity(&f.node.name, SemanticSourceTargetKind::Field, f.span);
             if checker.is_callable_view_annotation(&f.node.ty.node) {
-                if matches!(ty, ResolvedType::Function(..)) {
-                    ty = ResolvedType::Generic(incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(), vec![ty]);
-                }
+                ty = checker.callable_value_annotation(ty, &f.node.ty.node, false);
                 checker
                     .type_info
                     .declarations

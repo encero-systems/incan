@@ -864,12 +864,32 @@ pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT: Shape =
     ]),
 };
 
+/// The native shared callable's canonical alternative identity.
+pub(crate) const CLOSURE: &[u8] = b"\xe9\x0da}+U";
 pub(crate) const EXCLUSIVE_CLOSURE: &[u8] = b"\x4b\x87\x66\xd5\xf3\xa5";
 pub(crate) const EXCLUSIVE_CLOSURE_REF: &[u8] = b"\x6f\x12\x65\xe7\x6b\xcf";
+/// Canonical member identity of the call-only owning environment.
+pub(crate) const LENDING_CLOSURE: &[u8] = b"\xb8\xc7\xed\x7c\xc4\xcc";
+/// Canonical member identity of a call-only environment's invocation view.
+pub(crate) const LENDING_CLOSURE_REF: &[u8] = b"\x20\xdb\xa6\x11\x50\x48";
 /// The existing canonical member identity for the exact uninhabited type.
 pub(crate) const NEVER: &[u8] = b"c\x00\xef\x80\x0b\xb8";
 /// The one-step extension of the two owned aggregate descriptions.
 pub(crate) const OWNED_NEVER_VARIANT: &[ShapeVariant] = &[variant(NEVER, "Never", &[])];
+/// Extend tuple layouts only when a stored tuple holds a callable view.
+pub(crate) const TUPLE_CALLABLE_VARIANTS: &[ShapeVariant] = &[
+    variant(NEVER, "Never", &[]),
+    variant(
+        CLOSURE,
+        "Closure",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+    variant(
+        EXCLUSIVE_CLOSURE,
+        "ExclusiveClosure",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+];
 pub(crate) const EXCLUSIVE_TYPE_VARIANTS: &[ShapeVariant] = &[
     variant(
         EXCLUSIVE_CLOSURE,
@@ -879,6 +899,22 @@ pub(crate) const EXCLUSIVE_TYPE_VARIANTS: &[ShapeVariant] = &[
     variant(
         EXCLUSIVE_CLOSURE_REF,
         "ExclusiveClosureRef",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+];
+
+/// Retain the previous stored-callable layouts when a row also uses temporary native lending storage.
+pub(crate) const LENDING_TYPE_VARIANTS: &[ShapeVariant] = &[
+    EXCLUSIVE_TYPE_VARIANTS[0],
+    EXCLUSIVE_TYPE_VARIANTS[1],
+    variant(
+        LENDING_CLOSURE,
+        "LendingClosure",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+    variant(
+        LENDING_CLOSURE_REF,
+        "LendingClosureRef",
         &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
     ),
 ];

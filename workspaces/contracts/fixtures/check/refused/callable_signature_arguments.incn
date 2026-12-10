@@ -1,0 +1,23 @@
+# behavior: an implementation must accept every keyword and omission the callable bound promises
+# expect-diagnostic: INCAN-T0001
+
+def accept[F with Callable[(text: str, limit: int = ...) -> str]](callback: F) -> None:
+    pass
+
+
+def wrong_keyword(value: str, limit: int = 4) -> str:
+    return value
+
+
+def requires_limit(text: str, limit: int) -> str:
+    return text
+
+
+def requires_extra(text: str, limit: int = 4, suffix: str) -> str:
+    return text + suffix
+
+
+def check() -> None:
+    accept(wrong_keyword)
+    accept(requires_limit)
+    accept(requires_extra)

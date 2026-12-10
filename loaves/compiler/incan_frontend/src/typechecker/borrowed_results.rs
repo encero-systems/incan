@@ -103,7 +103,8 @@ impl TypeChecker {
             Type::DottedGeneric(_, arguments) | Type::Tuple(arguments) => {
                 arguments.iter().any(|argument| self.annotation_borrows(&argument.node))
             }
-            Type::MutParam(inner) => self.annotation_borrows(&inner.node),
+            Type::MutParam(inner) | Type::AsyncFunction(inner) => self.annotation_borrows(&inner.node),
+            Type::SignatureParameter(parameter) => self.annotation_borrows(&parameter.ty.node),
             _ => false,
         }
     }
@@ -305,7 +306,8 @@ impl TypeChecker {
                 }
                 self.refuse_rust_borrow_spelling_nodes(result);
             }
-            Type::MutParam(inner) => self.refuse_rust_borrow_spelling_nodes(inner),
+            Type::MutParam(inner) | Type::AsyncFunction(inner) => self.refuse_rust_borrow_spelling_nodes(inner),
+            Type::SignatureParameter(parameter) => self.refuse_rust_borrow_spelling_nodes(&parameter.ty),
             _ => {}
         }
     }

@@ -389,7 +389,7 @@ impl TypeChecker {
         if !self.is_callable_bound(bound) {
             return None;
         }
-        let ResolvedType::Function(params, return_type) = ty else {
+        let ResolvedType::Function(params, return_type) = ty.stored_callable_signature().unwrap_or(ty) else {
             return None;
         };
         let [expected] = bound.type_args.as_slice() else {
@@ -452,6 +452,12 @@ impl TypeChecker {
                 .as_ref()
                 .is_none_or(|required| self.callable_signature_covers(parameters, result, required, result))
         };
+        if let Some(ResolvedType::Function(params, result)) = ty.stored_callable_signature() {
+            return Some(
+                (!ty.stored_callable_requires_mut() || access != CallableReceiver::Shared)
+                    && signature_matches(params, result),
+            );
+        }
         let (name, arguments) = match ty {
             ResolvedType::Function(params, result) => return Some(signature_matches(params, result)),
             ResolvedType::Named(name) => (name, &[][..]),

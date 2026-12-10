@@ -17,6 +17,7 @@ use super::stored_callable_contracts::{ReturnInvocation, SlotCall, SlotReturn, S
 /// The declaring site supplying a callable signature during ordinary expression checking.
 enum StoredBoundary<'a> {
     Ordinary,
+    InvocationLoan,
     Field(&'a CanonicalSymbolId, &'a str),
     Returned,
     Collection,
@@ -277,6 +278,73 @@ impl TypeChecker {
         self.check_stored_callable_input(expression, actual, expected, slot, StoredBoundary::Ordinary)
     }
 
+    /// Check a parameter that the selected declaration only calls. The temporary loan keeps the concrete closure's
+    /// capture access for the duration of the invocation.
+    pub(super) fn check_stored_callable_loan(
+        &mut self,
+        expression: &Spanned<Expr>,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        slot: &str,
+    ) -> bool {
+        self.check_stored_callable_input(expression, actual, expected, slot, StoredBoundary::InvocationLoan)
+    }
+
+    /// Keep a local closure concrete when its annotation gives the frame the same slot layout. Erased storage
+    /// still handles values whose destinations require argument projection.
+    pub(super) fn concrete_local_callable_signature<'a>(
+        &self,
+        expression: &Spanned<Expr>,
+        actual: &ResolvedType,
+        expected: &'a ResolvedType,
+    ) -> Option<&'a ResolvedType> {
+        self.native_closure_origin(expression)?;
+        let signature = expected.stored_callable_signature()?;
+        let (ResolvedType::Function(supplied, result), ResolvedType::Function(required, output)) = (actual, signature)
+        else {
+            return None;
+        };
+        if supplied.len() != required.len()
+            || supplied.iter().zip(required).any(|(actual, expected)| actual.kind != expected.kind)
+            || supplied.iter().any(|parameter| parameter.kind != crate::ast::ParamKind::Normal)
+            || !self.callable_signature_covers(supplied, result, required, output)
+        {
+            return None;
+        }
+        Some(signature)
+    }
+
+    /// Compare caller-facing signatures before selecting the value boundary. Compiler-owned consumers can ask for
+    /// a plain signature while receiving a view that retains its concrete environment.
+    ///
+    /// Expression-specific closure effects are checked separately at the flow site.
+    pub(super) fn callable_value_type_compatible(
+        &self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+    ) -> Option<bool> {
+        let required = expected.stored_callable_signature().or_else(|| {
+            actual
+                .stored_callable_signature()
+                .and_then(|_| matches!(expected, ResolvedType::Function(..)).then_some(expected))
+        })?;
+        let ResolvedType::Function(required, required_result) = required else {
+            return Some(false);
+        };
+        let supplied = actual
+            .stored_callable_signature()
+            .map(Cow::Borrowed)
+            .or_else(|| matches!(actual, ResolvedType::Function(..)).then_some(Cow::Borrowed(actual)))
+            .or_else(|| {
+                self.adopted_callable_signature(actual)
+                    .map(|(signature, _)| Cow::Owned(signature))
+            });
+        Some(
+            matches!(supplied.as_deref(), Some(ResolvedType::Function(params, result))
+            if self.callable_signature_covers(params, result, required, required_result)),
+        )
+    }
+
     /// Check a declared callable field and keep its mutable supplier until the unit's calls settle.
     pub(super) fn check_stored_callable_field(
         &mut self,
@@ -310,7 +378,8 @@ impl TypeChecker {
         self.check_stored_callable_input(expression, actual, expected, "return", StoredBoundary::Returned)
     }
 
-    /// Apply the same signature test at every storage boundary; field mutation admission depends on checked calls.
+    /// Apply the same signature test at every storage boundary. Returns must own their environment, and fields
+    /// admit state changes according to the checked calls in the declaring unit.
     fn check_stored_callable_input(
         &mut self,
         expression: &Spanned<Expr>,
@@ -331,6 +400,28 @@ impl TypeChecker {
         };
         if !self.callable_signature_covers(parameters, result, inputs, output) {
             return false;
+        }
+        if matches!(boundary, StoredBoundary::Returned)
+            && let Some(origin) = self.native_closure_origin(expression)
+            && let Some(capture) = self
+                .closure_captures(origin)
+                .unwrap_or_default()
+                .iter()
+                .find(|capture| self.type_holds_borrow(&capture.ty) || self.type_holds_native_loan(&capture.ty))
+        {
+            self.errors.push(CompileError::type_error(
+                format!("Cannot return a callable that borrows '{}'", capture.name),
+                expression.span,
+            ));
+            self.capturing_callables.checked_storage_inputs.insert(expression.span);
+            return true;
+        }
+        if matches!(boundary, StoredBoundary::InvocationLoan)
+            && receiver != CallableReceiver::Consuming
+            && (receiver == CallableReceiver::Shared || self.native_closure_origin(expression).is_some())
+        {
+            self.capturing_callables.checked_storage_inputs.insert(expression.span);
+            return true;
         }
         if matches!(boundary, StoredBoundary::Returned) && receiver != CallableReceiver::Consuming {
             self.record_stored_callable_return(expression, actual, receiver);
@@ -631,24 +722,30 @@ impl TypeChecker {
             };
             return Some((Cow::Borrowed(signature), receiver));
         }
+        if matches!(actual, ResolvedType::Function(..)) {
+            let receiver = self
+                .native_closure_origin(expression)
+                .map_or(CallableReceiver::Shared, |origin| {
+                    if self.type_info.closure_transfers(origin).next().is_some() {
+                        CallableReceiver::Consuming
+                    } else if self
+                        .closure_captures(origin)
+                        .is_some_and(|captures| captures.iter().any(|capture| capture.writes))
+                    {
+                        CallableReceiver::Mutable
+                    } else {
+                        CallableReceiver::Shared
+                    }
+                });
+            return Some((Cow::Borrowed(actual), receiver));
+        }
+        self.adopted_callable_signature(actual)
+            .map(|(signature, receiver)| (Cow::Owned(signature), receiver))
+    }
+
+    /// Read the nominal adoption and receiver from the canonical declaration, including imported adopters.
+    fn adopted_callable_signature(&self, actual: &ResolvedType) -> Option<(ResolvedType, CallableReceiver)> {
         let (name, arguments) = match actual {
-            ResolvedType::Function(..) => {
-                let receiver = self
-                    .native_closure_origin(expression)
-                    .map_or(CallableReceiver::Shared, |origin| {
-                        if self.type_info.closure_transfers(origin).next().is_some() {
-                            CallableReceiver::Consuming
-                        } else if self
-                            .closure_captures(origin)
-                            .is_some_and(|captures| captures.iter().any(|capture| capture.writes))
-                        {
-                            CallableReceiver::Mutable
-                        } else {
-                            CallableReceiver::Shared
-                        }
-                    });
-                return Some((Cow::Borrowed(actual), receiver));
-            }
             ResolvedType::Named(name) => (name, &[][..]),
             ResolvedType::Generic(name, arguments) => (name, arguments.as_slice()),
             _ => return None,
@@ -667,6 +764,6 @@ impl TypeChecker {
         } else {
             return None;
         };
-        Some((Cow::Owned(signature), receiver))
+        Some((signature, receiver))
     }
 }

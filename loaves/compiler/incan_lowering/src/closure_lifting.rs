@@ -71,7 +71,8 @@ pub fn assign_callable(
     let source = value_type(builder, &value)?;
     if let PlanType::Closure(signature) = &declared {
         // A closure holding borrowed captures keeps its borrowing object in the binding.
-        if matches!(&source, PlanType::BorrowingClosure(held) | PlanType::ExclusiveClosure(held) if held == signature) {
+        if matches!(&source, PlanType::BorrowingClosure(held) | PlanType::ExclusiveClosure(held) | PlanType::LendingClosure(held) if held == signature)
+        {
             return move_closure(builder, target, value, signature.clone(), false, span, true);
         }
         let owned = owned_callable_value(builder, value, signature, span)?;
@@ -118,7 +119,7 @@ pub fn move_closure(
         return Err("unsupported Body IR consuming closure assignment without a move".into());
     }
     let object_type = match value_type(builder, &value)? {
-        ty @ PlanType::ExclusiveClosure(_) => ty,
+        ty @ (PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)) => ty,
         _ if borrowing => PlanType::BorrowingClosure(signature.clone()),
         _ if consumes_environment => PlanType::ClosureOnce(signature.clone()),
         _ => PlanType::Closure(signature.clone()),
@@ -502,6 +503,7 @@ fn guarded_methods(lifted: &Builder) -> std::collections::BTreeSet<String> {
 }
 
 /// Bind each closure parameter from its argument, after the captures; a defaulted one reads its supplied flag first.
+/// An inferred scalar parameter copies its value through a shared loan that the checked callable supplies.
 fn bind_closure_parameters(
     module: &BodyIrModule,
     lifted: &mut Builder,
@@ -529,7 +531,26 @@ fn bind_closure_parameters(
                 )?;
             }
             let argument = plan_index(position) + 1;
-            bind_closure_input(lifted, destination, argument, &arguments[position], &storage, span)?;
+            let supplied = &arguments[position];
+            if parameter.kind == IncanCallableParamKind::Normal
+                && parameter.input_access == IncanInputAccess::Inferred
+                && !parameter.mutable
+                && parameter.ty.abi_v0_facts().ownership.is_trivially_copy()
+                && matches!(supplied, PlanType::ScalarRef(elements) if elements.as_slice() == std::slice::from_ref(&storage))
+            {
+                let source = Place {
+                    local: argument,
+                    projection: Projection::Deref(storage),
+                    span: span.clone(),
+                };
+                lifted.emit(plan_assign(
+                    plan_place(destination, span),
+                    RvalueKind::Use(read_place(source, false, span)),
+                    span,
+                ));
+            } else {
+                bind_closure_input(lifted, destination, argument, supplied, &storage, span)?;
+            }
             position += 1;
         } else {
             // The supplied flag comes first, then the value it describes.
