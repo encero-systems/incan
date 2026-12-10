@@ -34,8 +34,7 @@ pub(super) struct NamespaceExecutableFrames {
     body_count: usize,
     scope_count: usize,
     owners: BTreeMap<CompilerNodeId, Vec<BodySlot>>,
-    decorators: BTreeMap<CheckedBodyRole, BTreeMap<CompilerNodeId, Vec<BodySlot>>>,
-    static_initializers: BTreeMap<CompilerNodeId, usize>,
+    specialized: BTreeMap<CheckedBodyRole, BTreeMap<CompilerNodeId, Vec<BodySlot>>>,
     witnesses: Arc<[(CompilerNodeId, String)]>,
     rows: OnceLock<Result<GraphExecutableBodyRows, String>>,
 }
@@ -73,26 +72,25 @@ impl NamespaceExecutableFrames {
                 return Err("graph namespace repeats a selected lowering witness".into());
             }
         }
-        let mut static_initializers = BTreeMap::new();
+        let mut specialized: BTreeMap<CheckedBodyRole, BTreeMap<CompilerNodeId, Vec<BodySlot>>> = BTreeMap::new();
         for (position, storage) in roster.static_declarations.iter().enumerate() {
-            if let StaticInitializer::Computed(initializer) = &storage.initial
-                && static_initializers
-                    .insert(initializer.direct_call_id.clone(), position)
-                    .is_some()
-            {
-                return Err("graph namespace repeats a selected static initializer".into());
+            if let StaticInitializer::Computed(initializer) = &storage.initial {
+                let owners = specialized.entry(CheckedBodyRole::StaticInitializer).or_default();
+                if owners.contains_key(&initializer.direct_call_id) {
+                    return Err("graph namespace repeats a selected static initializer".into());
+                }
+                add_slot(owners, initializer, position);
             }
         }
-        let mut decorators: BTreeMap<CheckedBodyRole, BTreeMap<CompilerNodeId, Vec<BodySlot>>> = BTreeMap::new();
         for (position, binding) in roster.decorated_bindings.iter().enumerate() {
             add_slot(
-                decorators.entry(CheckedBodyRole::OriginalCallable).or_default(),
+                specialized.entry(CheckedBodyRole::OriginalCallable).or_default(),
                 &binding.original_body,
                 position,
             );
             if let Some(initializer) = &binding.initializer {
                 add_slot(
-                    decorators.entry(CheckedBodyRole::DecoratorInitializer).or_default(),
+                    specialized.entry(CheckedBodyRole::DecoratorInitializer).or_default(),
                     initializer,
                     position,
                 );
@@ -106,28 +104,25 @@ impl NamespaceExecutableFrames {
             body_count: roster.bodies.len(),
             scope_count,
             owners,
-            decorators,
-            static_initializers,
+            specialized,
             witnesses: Arc::clone(&header.lowering_inputs),
             rows: OnceLock::new(),
         })
     }
 
     /// Resolve the selected frame with both its direct-call and canonical declaration identities.
-    fn slot(&self, frame: &Body, role: CheckedBodyRole) -> Result<&BodySlot, String> {
+    fn select(&self, frame: &Body, role: CheckedBodyRole) -> Result<Option<&BodySlot>, String> {
         let owners = if role == CheckedBodyRole::Callable {
             Some(&self.owners)
         } else {
-            self.decorators.get(&role)
+            self.specialized.get(&role)
         };
         let mut slots = owners
             .and_then(|owners| owners.get(&frame.direct_call_id))
             .into_iter()
             .flatten()
             .filter(|slot| slot.canonical == frame.canonical);
-        let slot = slots
-            .next()
-            .ok_or_else(|| format!("namespace executable omits its selected frame {}", frame.direct_call_id))?;
+        let slot = slots.next();
         if slots.next().is_some() {
             return Err(format!(
                 "namespace executable repeats its selected frame {}",
@@ -135,6 +130,21 @@ impl NamespaceExecutableFrames {
             ));
         }
         Ok(slot)
+    }
+
+    /// Require the declared address when a body or its witness is requested.
+    fn slot(&self, frame: &Body, role: CheckedBodyRole) -> Result<&BodySlot, String> {
+        self.select(frame, role)?.ok_or_else(|| {
+            format!(
+                "namespace executable omits its selected frame {}",
+                role.record_owner(&frame.direct_call_id)
+            )
+        })
+    }
+
+    /// Determine whether this exact role has an authorized row without opening the checked-body record.
+    pub(super) fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
+        Ok(self.select(frame, role)?.is_some())
     }
 
     /// Lend the header's authenticated witness without opening the checked-body row.
@@ -147,14 +157,6 @@ impl NamespaceExecutableFrames {
 
     /// Read one exact source frame, keeping only templates that can have multiple independent instance consumers.
     pub(super) fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Cow<'_, BodyExecution>, String> {
-        if matches!(demand, NamespaceBodyDemand::StaticInitializer) {
-            let position = self
-                .static_initializers
-                .get(&frame.direct_call_id)
-                .copied()
-                .ok_or("namespace executable omits its selected static initializer")?;
-            return self.read_body(position, frame, demand).map(Cow::Owned);
-        }
         let slot = self.slot(frame, demand.role())?;
         let read = || self.read_body(slot.position, frame, demand);
         if demand.shares_template(frame) {

@@ -173,7 +173,7 @@ pub fn ordinary_product_inputs<'a>(
                 profile,
             )));
         }
-        if recorded.is_deferred(body) {
+        if recorded.is_deferred(body)? {
             return Ok(None);
         }
         let Ok(meaning) = semantic_digest(body) else {
@@ -191,7 +191,7 @@ pub fn ordinary_product_inputs<'a>(
             profile,
         )));
     }
-    if recorded.is_deferred(body) {
+    if recorded.is_deferred(body)? {
         return Ok(None);
     }
     // The cold scalar witness includes all checked fields and physical positions; only its digest enters the graph.

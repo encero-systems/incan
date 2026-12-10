@@ -34,6 +34,11 @@ pub(super) struct SelectedExecutable {
 }
 
 impl NamespaceExecutableSource for SelectedExecutable {
+    /// Select the body's exact role and canonical owner in the published namespace directory.
+    fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
+        self.frames.includes(frame, role)
+    }
+
     /// Identify this frame from the same selected namespace whose body reader will authorize it.
     fn identity(&self, frame: &Body) -> Result<Option<CheckedExecutableIdentity<'_>>, String> {
         Ok(self.frames.witness(frame)?.map(CheckedExecutableIdentity::Namespace))

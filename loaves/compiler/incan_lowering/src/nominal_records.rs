@@ -81,7 +81,8 @@ pub struct RecordedLayouts {
     models: HashMap<CanonicalSymbolId, (String, String)>,
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
-    pub(crate) executables: HashMap<String, Arc<dyn crate::NamespaceExecutableSource>>,
+    pub(crate) executables: HashMap<String, crate::namespace_executable::NamespaceExecutableSources>,
+    pub(crate) spool_installed: bool,
     dependencies: Option<Arc<dyn PlanDependencySource>>,
 }
 
@@ -249,10 +250,14 @@ impl RecordedLayouts {
         module: String,
         source: Arc<dyn crate::NamespaceExecutableSource>,
     ) -> Result<(), String> {
-        if !self.frames.contains_key(&module) || self.executables.contains_key(&module) {
+        if !self.frames.contains_key(&module) {
             return Err("namespace executable has no unique selected planning roster".into());
         }
-        self.executables.insert(module, source);
+        let sources = self.executables.entry(module).or_default();
+        if sources.published.is_some() {
+            return Err("namespace executable has no unique selected planning roster".into());
+        }
+        sources.published = Some(source);
         Ok(())
     }
 
@@ -299,7 +304,7 @@ impl RecordedLayouts {
         body: &incan_semantics_core::body_ir::Body,
     ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
         let frame = self.namespace_role(body, CheckedBodyRole::Callable)?;
-        if frame.is_none() && self.is_deferred(body) {
+        if frame.is_none() && self.is_deferred(body)? {
             return Err(format!(
                 "namespace planning omits selected frame {}",
                 body.direct_call_id

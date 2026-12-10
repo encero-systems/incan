@@ -70,6 +70,9 @@ impl NamespaceBodyDemand {
 
 /// One source's exact authenticated executable frame, kept outside the compact declaration and placement tables.
 pub trait NamespaceExecutableSource: std::fmt::Debug + Send + Sync {
+    /// Check the exact role and owner in the admitted catalog without reading an executable.
+    fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String>;
+
     /// Lend the selected frame's checked identity when it was issued by the executable authority.
     fn identity<'a>(&'a self, _frame: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
         Ok(None)
@@ -200,6 +203,14 @@ impl<R: Read + Seek> SpooledExecutables<R> {
 }
 
 impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> {
+    /// An admitted catalog can supply only the exact owner and role it recorded.
+    fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
+        self.spool
+            .select_role(frame, role)
+            .map(|body| body.is_some())
+            .map_err(|why| why.to_string())
+    }
+
     /// Bind an input digest to the selected spool declaration without decoding the frame.
     fn identity(&self, frame: &Body) -> Result<Option<CheckedExecutableIdentity<'_>>, String> {
         Ok(Some(CheckedExecutableIdentity::Spool(*self.select(frame)?.digest())))
@@ -249,6 +260,29 @@ impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> 
     }
 }
 
+/// The published and authored contributions can share a declaration roster, with one authority per body role.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NamespaceExecutableSources {
+    pub(crate) published: Option<Arc<dyn NamespaceExecutableSource>>,
+    spool: Option<Arc<dyn NamespaceExecutableSource>>,
+}
+
+impl NamespaceExecutableSources {
+    /// Route an exact checked address without choosing between competing authorities.
+    fn select(&self, frame: &Body, role: CheckedBodyRole) -> Result<Option<&dyn NamespaceExecutableSource>, String> {
+        let mut selected = None;
+        for source in [self.published.as_deref(), self.spool.as_deref()].into_iter().flatten() {
+            if source.includes(frame, role)? && selected.replace(source).is_some() {
+                return Err(format!(
+                    "multiple checked executable authorities for {}",
+                    role.record_owner(&frame.direct_call_id)
+                ));
+            }
+        }
+        Ok(selected)
+    }
+}
+
 /// One checked unit's spool authority and the declaration rosters that select it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UnitBodySpool {
@@ -268,16 +302,15 @@ impl UnitBodySpool {
         layouts: &mut RecordedLayouts,
         backing: R,
     ) -> Result<Arc<SpooledExecutables<R>>, String> {
-        for module in &self.modules {
-            if !layouts.has_source_roster(module) || layouts.executables.contains_key(module) {
-                return Err("checked spool has no unique selected planning roster".into());
-            }
+        if layouts.spool_installed || !self.modules.iter().all(|module| layouts.has_source_roster(module)) {
+            return Err("checked spool has no unique selected planning roster".into());
         }
         let (modules, source) = self.open(backing)?;
         let source = Arc::new(source);
         for module in modules {
-            layouts.select_executable(module, source.clone())?;
+            layouts.executables.entry(module).or_default().spool = Some(source.clone());
         }
+        layouts.spool_installed = true;
         Ok(source)
     }
 }
@@ -289,11 +322,21 @@ impl RecordedLayouts {
         body: &Body,
         role: CheckedBodyRole,
     ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
-        let owner = body_module_identity(body)?;
-        match self.executables.get(&owner) {
+        let Some(sources) = self.executable_sources(body)? else {
+            return Ok(None);
+        };
+        match sources.select(body, role)? {
             Some(source) => source.identity_for_role(body, role),
             None => Ok(None),
         }
+    }
+
+    /// Locate the selected suppliers under this frame's checked declaration scope.
+    fn executable_sources(&self, body: &Body) -> Result<Option<&NamespaceExecutableSources>, String> {
+        if self.executables.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.executables.get(&body_module_identity(body)?))
     }
 
     /// Issue one spool lease for selected authored bodies without an installed executable source.
@@ -330,8 +373,13 @@ impl RecordedLayouts {
         let mut selected = Vec::new();
         for (body, role) in bodies {
             let module = body_module_identity(body)?;
-            if self.executables.contains_key(&module) {
+            if let Some(sources) = self.executables.get(&module)
+                && sources.select(body, role)?.is_some()
+            {
                 continue;
+            }
+            if self.spool_installed {
+                return Err("checked unit already has an authored spool".into());
             }
             if !self.has_source_roster(&module) || self.namespace_role(body, role)?.is_none() {
                 return Err(format!(
@@ -347,8 +395,14 @@ impl RecordedLayouts {
     }
 
     /// Whether a checked frame is represented by a declaration projection in this invocation.
-    pub(crate) fn is_deferred(&self, body: &Body) -> bool {
-        body_module_identity(body).is_ok_and(|owner| self.executables.contains_key(&owner))
+    pub(crate) fn is_deferred(&self, body: &Body) -> Result<bool, String> {
+        if body.canonical.is_none() {
+            return Ok(false);
+        }
+        let Some(sources) = self.executable_sources(body)? else {
+            return Ok(false);
+        };
+        Ok(sources.select(body, CheckedBodyRole::Callable)?.is_some())
     }
 
     /// Lend a live checked body, or request exactly the selected executable contribution on a product miss.
@@ -356,13 +410,20 @@ impl RecordedLayouts {
         // Old planning records retained computed initializers in their checked cell declaration.
         let live_initializer = matches!(demand, NamespaceBodyDemand::StaticInitializer)
             && (!body.block.stmts.is_empty() || !body.scopes.is_empty() || !body.panic_facts.is_empty());
-        if self.executables.is_empty() || live_initializer {
+        let Some(sources) = self.executable_sources(body)? else {
+            return Ok(Cow::Borrowed(body));
+        };
+        if live_initializer && sources.spool.is_none() {
             return Ok(Cow::Borrowed(body));
         }
-        let owner = body_module_identity(body)?;
-        match self.executables.get(&owner) {
+        let role = demand.role();
+        match sources.select(body, role)? {
             Some(source) => source.demand(body, demand).map(Cow::Owned),
-            None => Ok(Cow::Borrowed(body)),
+            None if live_initializer => Ok(Cow::Borrowed(body)),
+            None => Err(format!(
+                "namespace executable omits its selected frame {}",
+                role.record_owner(&body.direct_call_id)
+            )),
         }
     }
 
@@ -373,11 +434,13 @@ impl RecordedLayouts {
         slot: usize,
         inline: &'a DefaultComputation,
     ) -> Result<Cow<'a, DefaultComputation>, String> {
-        if self.executables.is_empty() || body.canonical.is_none() {
+        if body.canonical.is_none() {
             return Ok(Cow::Borrowed(inline));
         }
-        let owner = body_module_identity(body)?;
-        match self.executables.get(&owner) {
+        let Some(sources) = self.executable_sources(body)? else {
+            return Ok(Cow::Borrowed(inline));
+        };
+        match sources.select(body, CheckedBodyRole::Callable)? {
             Some(source) => source.source_default(body, slot),
             None => Ok(Cow::Borrowed(inline)),
         }

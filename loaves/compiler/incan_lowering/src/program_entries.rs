@@ -459,7 +459,9 @@ fn positioned_slots(
         }
         let reads = keyed.admitted.get(&body.direct_call_id)?;
         let identity = body.canonical.as_ref().map(encode_incan_symbol_identity)?;
-        let placement = frame.placement(body, &[], program.recorded.is_deferred(body)).ok()?;
+        let placement = frame
+            .placement(body, &[], program.recorded.is_deferred(body).ok()?)
+            .ok()?;
         let name = evaluator_name(context, body);
         let inputs = RestoreInputs {
             frame: &name,
@@ -858,7 +860,11 @@ fn restore_admitted(
     let Some(reads) = keyed.admitted.get(&body.direct_call_id) else {
         return Admission::Missed("the checker supplied no witness for it");
     };
-    let Ok(placement) = frame.placement(body, admission.placement_lines, program.recorded.is_deferred(body)) else {
+    let Ok(placement) = program
+        .recorded
+        .is_deferred(body)
+        .and_then(|deferred| frame.placement(body, admission.placement_lines, deferred))
+    else {
         return Admission::Missed("its checked Plan placement cannot be established");
     };
     let span = &placement.span;

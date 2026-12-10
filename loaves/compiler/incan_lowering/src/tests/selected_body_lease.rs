@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, Constant, DefaultComputation, Operand, Statement, StatementKind,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
     SymbolNamespace, SymbolOrigin,
@@ -31,6 +32,11 @@ struct CheckedReader {
 }
 
 impl NamespaceExecutableSource for CheckedReader {
+    /// Route through the authenticated archive that supplies the test's checked reader.
+    fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
+        self.checked.includes(frame, role)
+    }
+
     /// Create a freshly restored allocation for the requested declaration and reject a second demand for it.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let executable = self.checked.demand(frame, demand)?;
@@ -157,5 +163,63 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
         );
         assert!(witness.upgrade().is_none(), "lowering retained its checked input");
     }
+    Ok(())
+}
+
+/// One namespace retains its published address and issues only the missing authored executable.
+#[test]
+fn selected_body_roles_share_a_roster_without_sharing_authority() -> Result<(), String> {
+    let mut module = BodyIrModule::declarations_only("app".into());
+    module.bodies = vec![declaration("first", 0, 7), declaration("second", 11, 12)];
+    let [first, second] = module.bodies.as_slice() else {
+        return Err("test requires two checked frames".into());
+    };
+    let mut recorded = RecordedLayouts::default();
+    recorded.record_plan_frames("app", Vec::new(), namespace_nominal_frames(&module), "test".into())?;
+
+    let mut published_bytes = Vec::new();
+    let published_lease = recorded
+        .spool_selected_authored(&mut published_bytes, [first])?
+        .ok_or("test requires a prior published checked frame")?;
+    let published = published_lease.install(&mut recorded.clone(), Cursor::new(published_bytes))?;
+    let mut conflicting_bytes = Vec::new();
+    let conflicting_lease = recorded
+        .spool_selected_authored(&mut conflicting_bytes, [first, second])?
+        .ok_or("test requires an overlapping checked lease")?;
+    recorded.select_executable("app".into(), published.clone())?;
+    assert!(recorded.is_deferred(first)?);
+    assert!(!recorded.is_deferred(second)?);
+
+    let mut authored_bytes = Vec::new();
+    let authored_lease = recorded
+        .spool_selected_authored(&mut authored_bytes, [first, second])?
+        .ok_or("the unpublished frame requires a spool")?;
+    let mut conflicting = recorded.clone();
+    conflicting_lease.install(&mut conflicting, Cursor::new(conflicting_bytes))?;
+    let demand = NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" };
+    assert!(
+        conflicting
+            .executable(first, demand)
+            .is_err_and(|error| error.contains("multiple checked executable authorities"))
+    );
+
+    let authored = authored_lease.install(&mut recorded, Cursor::new(authored_bytes))?;
+    assert!(!authored.includes(first, CheckedBodyRole::Callable)?);
+    assert!(!published.includes(second, CheckedBodyRole::Callable)?);
+    for selected in [second, first] {
+        let frame = selected.declaration_view();
+        let body = recorded.executable(&frame, demand)?;
+        assert!(matches!(body, Cow::Owned(_)));
+        assert_eq!(body.direct_call_id, selected.direct_call_id);
+        assert_eq!(body.block.stmts.len(), selected.block.stmts.len());
+    }
+
+    let mut redundant = Vec::new();
+    assert!(
+        recorded
+            .spool_selected_authored(&mut redundant, [first, second])?
+            .is_none()
+    );
+    assert!(redundant.is_empty());
     Ok(())
 }

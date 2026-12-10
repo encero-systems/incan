@@ -61,6 +61,11 @@ struct ObservedSpool {
 }
 
 impl NamespaceExecutableSource for ObservedSpool {
+    /// Route the exact checked role using the observed archive's admitted catalog.
+    fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
+        self.source.includes(frame, role)
+    }
+
     /// Lend the same authenticated input as the underlying selected archive.
     fn identity<'a>(&'a self, body: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
         self.source.identity(body)
