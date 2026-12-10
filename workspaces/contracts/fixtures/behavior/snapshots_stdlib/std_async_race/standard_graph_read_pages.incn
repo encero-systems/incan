@@ -102,8 +102,7 @@ def exercise(
 
 pub def main() -> None:
     match build_graph():
-        Ok((value, source, target, first)) =>
-            mut graph = value.clone()
+        Ok((mut graph, source, target, first)) =>
             match exercise(graph, source, target, first):
                 Ok(_) => pass
                 Err(_) => println("read error")

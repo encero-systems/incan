@@ -14,6 +14,7 @@ from compiler_graph_records import InputReaders
 from compiler_refusals import PreparedWarnings
 from engine_lowering_evidence import LoweringWork
 from graph_read_demands import GraphDemand
+from engine_view_names import project_view_source
 from json_fields import required_text
 from stale_retention import StaleRetention
 from files import parse_json
@@ -171,17 +172,18 @@ pub def decode_selection(view: str, data: bytes) -> Result[str, str]:
     mut handle = ""
     if data[:4] == b"CRMB":
         fields = decode_graph_row(data, SELECTION_ROW, selection_description(), 3)?
-        if (
-            text(fields[SELECTION_KEY_FIELD].value)? != SELECTION_KEY
-            or text(fields[SELECTION_VIEW_FIELD].value)? != view
-        ):
+        if text(fields[SELECTION_KEY_FIELD].value)? != SELECTION_KEY:
             return Err("native selection was stored under a different key or view")
         handle = text(fields[SELECTION_HANDLE_FIELD].value)?
+        if text(fields[SELECTION_VIEW_FIELD].value)? != program_view(handle)?:
+            return Err("native selection was stored under a different key or view")
     else:
         handle = str(from_utf8(data).map_err((error) => str(error))?)
-    if program_view(handle)? != view:
+    recorded = program_view(handle)?
+    if recorded != view and recorded != project_view_source(view):
         return Err("native selection belongs to a different project view")
-    return Ok(handle)
+    # A fork can keep the physical view's selection bytes. Its handle still locates the caller's own root.
+    return Ok(handle[:73] + view)
 
 
 pub def selected_program_handle(selected: Borrowed[Snapshot]) -> Result[Option[str], str]:
@@ -202,8 +204,8 @@ pub def program_view(handle: str) -> Result[str, str]:
 
 
 pub def program_key(handle: str) -> str:
-    """The one record family that maps captured program inputs to a finalized native descriptor."""
-    return f"incan.engine.native-unit\t{handle}"
+    """Address the descriptor within the selected root, using the same key in a physical project and its forks."""
+    return f"incan.engine.native-unit\t{handle[:73]}{project_view_source(handle[73:])}"
 
 
 pub model SealedProgram:

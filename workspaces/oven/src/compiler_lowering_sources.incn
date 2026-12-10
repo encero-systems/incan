@@ -12,10 +12,12 @@ from compiler_body_fallbacks import (
     retained_namespace_event,
 )
 from compiler_body_keys import body_key
+from compiler_body_values import NamespacePlanDemand
 from compiler_executable_scopes import ExecutableScopeInputs
 from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_key, root
 from compiler_graph_records import EditCutoff
 from compiler_lowering_order import LoweringOrder, LoweringOrders
+from compiler_plan_reads import PlanReads
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs, prepared_product_request
 from compiler_source_projection import SourceProjection, scope_key, signature_scope_key
 from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_call_shape_key
@@ -110,6 +112,8 @@ pub def lowering_event_source(
     fallbacks: list[CompiledBodyFallback],
     namespace_files: list[str],
     member_inputs: Borrowed[Dict[str, tuple[str, str]]],
+    namespace_demands: Borrowed[Dict[str, NamespacePlanDemand]],
+    plan_reads: PlanReads,
 ) -> Result[Option[LoweringEventSource], str]:
     """
     Select a scalar's current Body IR or namespace witness, or skip an event with no staged namespace.
@@ -120,6 +124,12 @@ pub def lowering_event_source(
     identity = event.identity
     has_body = identity in bodies
     if not has_body and retained_namespace_event(unit, rechecked, identity)?:
+        if identity in namespace_demands:
+            demand = namespace_demands[identity]
+            reads, order = source.retained_namespace_plan(
+                orders, selected, cutoff, demand.module, demand.key, plan_reads,
+            )?
+            return Ok(Some(LoweringEventSource(identity=identity, module=demand.module, order=order, body_reads=reads)))
         match source.retained_member_product(orders, selected, cutoff, unit, origin, event)?:
             Some((module, reads, order)) =>
                 return Ok(Some(LoweringEventSource(identity=identity, module=module, order=order, body_reads=reads)))

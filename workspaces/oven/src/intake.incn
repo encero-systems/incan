@@ -434,6 +434,11 @@ pub def read_project(root: Path, reader: ManifestReader = ManifestReader()) -> R
 pub def source_root_of(project: LocalProject) -> Result[str, str]:
     """Resolve the selected source directory before discovery, preserving the name of an absent optional source tree."""
     root = Path(source_root_for(Path(project.root), project.intent))
+    return resolved_source_root(root)
+
+
+def resolved_source_root(root: Path) -> Result[str, str]:
+    """Resolve a chosen source directory while retaining the spelling of an absent optional directory."""
     match root.resolve():
         Ok(canonical) => return Ok(canonical.0)
         Err(error) =>
@@ -449,22 +454,38 @@ pub def library_source(root: Path, reader: ManifestReader = ManifestReader()) ->
 
 
 pub def entry_source(path: Path, reader: ManifestReader) -> Result[Option[Path], str]:
+    """Return the physical entry used for source capture and compiler inputs."""
+    match entry_selection(path, reader)?:
+        Some(entry) => return Ok(Some(entry.source))
+        None => return Ok(None)
+
+
+pub model EntrySelection:
+    """The admitted source and the spelling used to name its caller's project view."""
+
+    pub source: Path
+    pub view_source: Option[Path] = None
+
+
+pub def entry_selection(path: Path, reader: ManifestReader) -> Result[Option[EntrySelection], str]:
     """
     Select an explicit source or a directory's conventional Incan entry; other directories name Rust projects. A path
     that names nothing is refused here, before a Rust project route would read it as a project.
     """
     if path.is_file():
-        return Ok(Some(path))
+        return Ok(Some(EntrySelection(source=path)))
     if not path.is_dir():
         return Err(f"{path.0}: no such source file or Loaf directory")
     if not path.joinpath("loaf.toml").is_file():
         return Ok(None)
     project = intake_result(read_project(path, reader))?
-    root = Path(source_root_of(project)?)
+    authored = Path(source_root_for(path, project.intent))
+    root = Path(resolved_source_root(authored)?)
     for name in ["lib.incn", "main.incn"]:
         source = root.joinpath(name)
         if source.is_file():
-            return Ok(Some(source))
+            view = authored.joinpath(name)
+            return Ok(Some(EntrySelection(source=source, view_source=Some(view))))
     return Ok(None)
 
 

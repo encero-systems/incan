@@ -73,11 +73,14 @@ def check_warning_publication(binary: str, root: Path) -> Result[None, str]:
     )?
     empty = store_result(snapshot(store))?
     previous = store_result(commit(put(begin(empty), "warning-test-anchor", b"anchor")))?
+    armed = root.joinpath("warning-publication-fault")
+    write(armed, "publishing")?
     mut interrupted = source_command(binary, project, store, trace)
-    interrupted.env("INCAN_STORE_CRASH_AFTER", "pin-acquired")
+    interrupted.env("INCAN_ENGINE_INTERNAL_FAULT", armed.0)
     refused = interrupted.output().map_err((error) => str(error))?
     stop_example_engine(binary, store)?
     assert not refused.status.success(), "the injected publication fault did not refuse the request"
+    assert not armed.exists(), "publication did not consume the armed fault"
     selected = store_result(snapshot(store))?
     for key in store_result(keys(selected))?:
         assert not key.endswith("\tchecked warnings"), "a refused native publication left a warning receipt"

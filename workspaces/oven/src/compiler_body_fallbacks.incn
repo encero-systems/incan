@@ -31,12 +31,10 @@ pub def fallback_lowering_event(
 
 pub def retained_namespace_event(unit: UnitDescription, rechecked: list[str], identity: str) -> Result[bool, str]:
     """
-    Whether a lowering event names an owner of a module this request did not check again.
+    Whether a lowering event names an owner of a module this request restored without checking it again.
 
-    The compiler restores such a module whole from its namespace record and reports none of its owners. An owner of
-    it that the graph holds no checker record for fell back to full-source checking when the module was last checked,
-    so its event is skipped as that check's explicit fallback was. A rechecked module reports every owner, and an
-    owner missing there stays a refusal.
+    The compiler restores the module from its namespace record. A scalar without a separate checker record needs
+    the checked namespace authority its lowering inputs selected.
     """
     owner = match event_owner(identity)?:
         None => return Ok(false)

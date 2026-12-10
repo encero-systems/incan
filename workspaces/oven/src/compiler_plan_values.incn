@@ -8,7 +8,7 @@ from compiler_prepared_records import prepared_product_request
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_plan_reads import PlanAuthority, PlanReads
 pub from compiler_plan_reads import LOWERING_PROFILE
-from compiler_body_values import CoveredBodyOwners, SelectedBodyPage
+from compiler_body_values import CoveredBodyOwners, NamespacePlanDemand, SelectedBodyPage
 from compiler_graph_records import EditCutoff, InputReaders, OutputSlot, OutputSlots, PlanImportReach, decode_record_key, evaluation_revision, family_slots, reusable_evaluation, reusable_family_records, select_slot_record, slot_output
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
@@ -566,8 +566,17 @@ pub def select_plan_modules(
             selection.outputs.append(output)
             # Only the checker-backed branch of plan publication replaces the native event symbol with a
             # separate stable body owner. A fallback, runtime, or namespace-member event keeps its own symbol.
-            if output in witnessed and item.identity != item.symbol:
-                selection.covered.include(key.identity, item.identity, item.symbol)?
+            if output in witnessed:
+                if item.identity != item.symbol:
+                    selection.covered.include(key.identity, item.identity, item.symbol)?
+                else:
+                    demand = body_key("lowering-demand", origin, item.identity, item.function, item.key)
+                    # Selecting a different entry script can give this same checked symbol another native name.
+                    if item.symbol in selection.covered.namespace_demands:
+                        return Err("overlapping plan modules disagree on a namespace-backed scalar")
+                    selection.covered.namespace_demands[item.symbol] = NamespacePlanDemand(
+                        module=key.identity, key=demand,
+                    )
         selection.records.append(AdmittedPlanModule(
             key=key, plan=plan, value_digest=entry.value_digest, namespace=entry.namespace,
             certificate=entry.certificate, admitted_snapshot=selected.digest,

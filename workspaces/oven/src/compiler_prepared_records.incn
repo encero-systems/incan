@@ -15,6 +15,7 @@ from pub::internal_models.records import (
     PreparationEvidence,
     ReadFault,
     ReadReceipt,
+    ReadWitness,
     ReadScope,
     RevisionEvidence,
     SelectedFact,
@@ -32,7 +33,8 @@ from compiler_rust_records import (
     RUST_SLOT, SelectedRustRecords, rust_evidence_key, rust_selection_current, selected_rust_values,
 )
 from compiler_body_fallbacks import member_event, member_namespace
-from compiler_graph_records import EditCutoff, prepare_evaluation
+from compiler_graph_records import EditCutoff, evaluation_authority, prepare_evaluation
+from compiler_plan_reads import LOWERING_PROFILE, PlanReads
 pub from compiler_product_requests import prepared_product_request
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_namespace_products import (
@@ -73,6 +75,7 @@ pub class PreparedBodyRecordSource with RecordSource:
     rust_origin: str = ""
     positioned_bodies: Dict[str, RecordKey] = {}
     executable_scope_digests: Dict[str, str] = {}
+    selected_namespace_digests: Dict[str, str] = {}
     # The unit's compiler generation record: every receipt this source authenticates also reads it, so a checked
     # record is reused only under the compiler that wrote it.
     compiler: Option[RecordKey] = None
@@ -156,7 +159,8 @@ pub class PreparedBodyRecordSource with RecordSource:
         return PreparedBodyRecordSource(scope=scope, values=self.values, absent=self.absent, compiler=self.compiler,
             rust_records=self.rust_records, rust_snapshot=self.rust_snapshot, rust_origin=self.rust_origin,
             positioned_bodies=self.positioned_bodies,
-            executable_scope_digests=self.executable_scope_digests)
+            executable_scope_digests=self.executable_scope_digests,
+            selected_namespace_digests=self.selected_namespace_digests)
 
     pub def receipt(
         self,
@@ -379,6 +383,56 @@ pub class PreparedBodyRecordSource with RecordSource:
                     result.owners[owner].append(key)
             result.modules[namespace.module] = module_reads
         return Ok(result)
+
+    pub def retained_namespace_plan(
+        mut self, mut orders: LoweringOrders, selected: Option[Snapshot], cutoff: EditCutoff, module: str,
+        demand: RecordKey, plan_reads: PlanReads,
+    ) -> Result[tuple[list[RecordRequest], LoweringOrder], str]:
+        """Restore the existing checked reads of a namespace-backed scalar that lowered again."""
+        graph = match selected:
+            Some(value) => value
+            None => return Err("a retained namespace plan has no selected graph")
+        evaluation, receipt = match evaluation_authority(graph, demand, LOWERING_PROFILE, plan_reads)?:
+            Some(value) => value
+            None => return Err("a retained namespace plan lost its prior lowering demand")
+        origin = demand.origin
+        namespace = namespace_key(origin, module)
+        interface = interface_key(origin, module)
+        mut reads: list[RecordRequest] = []
+        for witness in receipt.witnesses:
+            evidence = match witness:
+                ReadWitness.Found(found, _) => found
+                _ => return Err("a retained namespace plan has an unresolved checked input")
+            key = evidence.request.key
+            if let Some(generation) = self.compiler:
+                if key == generation:
+                    continue
+            if key != namespace and key != interface and key != member_key(origin, key.identity):
+                return Err("a retained namespace plan names another checked supplier")
+            self.select_namespace_supplier(graph, cutoff, key, evidence.semantic_digest)?
+            reads.append(prepared_product_request(key))
+        if len(reads) == 0:
+            return Err("a retained namespace plan has no checked supplier")
+        order = orders.selected_order(
+            graph, module, origin, evaluation.namespace, receipt.preparation.rank_certificate,
+        )?
+        return Ok((reads, order))
+
+    def select_namespace_supplier(
+        mut self, graph: Snapshot, cutoff: EditCutoff, key: RecordKey, expected: str,
+    ) -> Result[None, str]:
+        """Validate and retain each checked supplier once for this publication's selected graph."""
+        encoded = encode_record_key(key)?
+        if encoded not in self.selected_namespace_digests:
+            if self.holds(encoded):
+                self.selected_namespace_digests[encoded] = hexlify(sha256.digest(self.values[encoded]))
+            else:
+                supplier = checked_member_input(graph, cutoff, key)?
+                self.selected_namespace_digests[encoded] = supplier.value_digest
+                self.add(encoded, supplier.value)
+        if self.selected_namespace_digests[encoded] != expected:
+            return Err("a retained namespace plan's checked supplier changed")
+        return Ok(None)
 
     pub def retained_member_product(
         mut self,
