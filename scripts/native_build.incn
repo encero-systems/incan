@@ -140,18 +140,28 @@ pub def build_support_tool(context: NativeContext, builder_home: Path) -> Result
     return complete_build_plan(plan)
 
 
-pub def build_source_tools(context: NativeContext, builder_home: Path) -> Result[tuple[Path, Path], str]:
-    """Build the conductor and isolated support helper concurrently through the released seed."""
-    conductor = tool_build_plan(context, "oven", false, "conductor-build")?
+pub def build_source_tools(
+    context: NativeContext, builder_home: Path, conductor_bakery: Option[Path],
+) -> Result[tuple[Path, Path], str]:
+    """Build the projected conductor in its selected Bakery and the support helper through the released seed."""
+    conductor = conductor_build_plan(context, conductor_bakery)?
     helper = support_build_plan(context, builder_home)?
     run_build_plans(context, [conductor, helper])?
     return Ok((complete_build_plan(conductor)?, complete_build_plan(helper)?))
 
 
-pub def start_conductor(context: NativeContext) -> Result[PendingToolBuild, str]:
+pub def start_conductor(context: NativeContext, bakery: Option[Path]) -> Result[PendingToolBuild, str]:
     """Start the seed's build of the conductor in the background, to be joined with `finish_tool_build`."""
-    plan = tool_build_plan(context, "oven", false, "conductor-build")?
+    plan = conductor_build_plan(context, bakery)?
     return Ok(PendingToolBuild(plan=plan, worker=start_background_step(plan.child)?))
+
+
+def conductor_build_plan(context: NativeContext, bakery: Option[Path]) -> Result[NativeBuildPlan, str]:
+    """Bind both seed build schedules to the same Bakery when compiling projected sources."""
+    mut plan = tool_build_plan(context, "oven", false, "conductor-build")?
+    if let Some(selected) = bakery:
+        plan.child.environment["INCAN_BAKERY"] = selected.0
+    return Ok(plan)
 
 
 pub def publish_support(context: NativeContext, helper: Path) -> Result[None, str]:

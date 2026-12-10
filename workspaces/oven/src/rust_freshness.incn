@@ -305,6 +305,8 @@ pub def dependency_arguments(arguments: list[str], dependencies: Path) -> list[s
 
 pub def session_environment_arguments(dependencies: Path) -> Result[list[str], str]:
     """Select only the environment names reported by rustc's dependency scan for this compilation session."""
+    # No Rust compile passes these yet: the 0.6.0-dev.14 seed's driver compiles the release's support closure and
+    # refuses `--incan-rust-session-environment`. From dev.16 on, once the dev.15 bundle is the seed, they can.
     _, names = dependency_inputs(read(dependencies)?)?
     mut arguments: list[str] = []
     for name in sorted(names):

@@ -77,7 +77,7 @@ from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
 from registry_checksums import PreparedRegistrySupply, read_registry_supply, seed_registry_pins
 from registry_pin_transition import RegistryPinTransition, prepare_registry_transition
 from release_registry_index import RegistryIndex
-from release_reference import finish_seed, reference_cache, start_reference_census
+from release_reference import finish_seed, reference_cache, seed_conductor_bakery, start_reference_census
 from release_residents import ReleaseResidents
 from release_registry_supply import complete_registry_supply, refresh_registry_pins
 from rust_std_dispatch import build_rust_std_dispatch
@@ -218,7 +218,9 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
     evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_directory)?
     if not run.options.prove_fixed_point and not adopted:
         reclaim(run, "build-lane", [run.paths.lane])?
-    reclaim(run, "reference-scratch", [run.paths.output.joinpath("reference-contracts-scratch")])?
+    reclaim(run, "reference-scratch", [
+        run.paths.output.joinpath("reference-contracts-scratch"), seed_conductor_bakery(run),
+    ])?
     if not run.options.prove_fixed_point and not adopted:
         reclaim(run, "source-targets", generated_source_targets(run))?
     mut counts: Option[Counts] = None
@@ -523,10 +525,15 @@ def prepare_source_closure(run: ReleaseRun, transition: RegistryPinTransition) -
     """Build the seed-home tools, overlapping the candidate providers with the conductor when capacity permits."""
     phase(run, "source-closure")?
     seed = seed_tool_context(run)?
+    # A projected tool checkout composes the seed and qualified sources. Give it its own checked products while
+    # continuing to link the seed home's admitted native crates.
+    mut bakery: Option[Path] = None
+    if run.options.seed_source != "":
+        bakery = Some(seed_conductor_bakery(run))
     if transition.needed() or overlapping_project_capacity(seed.jobs, seed.memory) is None:
-        conductor, helper = build_source_tools(seed, run.seed_home)?
+        conductor, helper = build_source_tools(seed, run.seed_home, bakery)?
         return Ok(SourceTools(context=stage_driver_context(run, conductor), seed_repo=seed.repo, helper=Some(helper)))
-    pending = start_conductor(seed)?
+    pending = start_conductor(seed, bakery)?
     match source_providers_beside(run, beside_project(seed), pending.plan.destination):
         Ok(_) =>
             conductor = finish_tool_build(seed, pending)?
