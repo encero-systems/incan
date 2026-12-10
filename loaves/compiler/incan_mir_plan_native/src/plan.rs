@@ -2,8 +2,9 @@
 
 use std::fmt;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use incan_semantics_core::wire_digest::postcard_wire_digest;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::body::{BasicBlock, Callee, FieldMetadata, Local, Parameter};
@@ -98,11 +99,41 @@ impl Function {
 // E2-finalized-plan-slot-interop: the authored PlacedRecord result cannot lend a finalized native Function.
 #[derive(Clone)]
 pub struct FunctionSlot {
-    function: Arc<Function>,
+    function: Arc<PositionedFunction>,
     placement_independent: bool,
 }
 
+/// One shared native function allocation with a fingerprint of its exact positioned wire bytes.
+#[derive(Clone)]
+pub struct PositionedFunction {
+    body: Function,
+    digest: OnceLock<Result<[u8; 32], String>>,
+}
+
+impl Deref for PositionedFunction {
+    type Target = Function;
+
+    /// Lend the immutable positioned function to its native body consumer.
+    fn deref(&self) -> &Function {
+        &self.body
+    }
+}
+
 impl FunctionSlot {
+    /// Share the immutable function with a downstream reader that has no use for its mutable placement slot.
+    pub fn share_body(&self) -> Arc<PositionedFunction> {
+        Arc::clone(&self.function)
+    }
+
+    /// Authenticate this placement once while all requests share this immutable function allocation.
+    pub fn positioned_digest(&self) -> Result<&[u8; 32], &str> {
+        self.function
+            .digest
+            .get_or_init(|| postcard_wire_digest(&self.function.body).map(|(_, digest)| digest))
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
     /// Mark a checked function whose product has no enum positions to change during the carrier fold.
     pub(crate) fn keep_placement(&mut self) {
         self.placement_independent = true;
@@ -116,14 +147,19 @@ impl FunctionSlot {
     /// Change this request's function without changing a previously retained value.
     pub fn make_mut(&mut self) -> &mut Function {
         self.placement_independent = false;
-        Arc::make_mut(&mut self.function)
+        let function = Arc::make_mut(&mut self.function);
+        drop(function.digest.take());
+        &mut function.body
     }
 }
 
 impl From<Function> for FunctionSlot {
     fn from(function: Function) -> Self {
         Self {
-            function: Arc::new(function),
+            function: Arc::new(PositionedFunction {
+                body: function,
+                digest: OnceLock::new(),
+            }),
             placement_independent: false,
         }
     }
@@ -133,25 +169,25 @@ impl Deref for FunctionSlot {
     type Target = Function;
 
     fn deref(&self) -> &Function {
-        &self.function
+        &self.function.body
     }
 }
 
 impl PartialEq for FunctionSlot {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.function, &other.function) || self.function == other.function
+        Arc::ptr_eq(&self.function, &other.function) || self.function.body == other.function.body
     }
 }
 
 impl fmt::Debug for FunctionSlot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.function.as_ref().fmt(formatter)
+        self.function.body.fmt(formatter)
     }
 }
 
 impl Serialize for FunctionSlot {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.function.as_ref().serialize(serializer)
+        self.function.body.serialize(serializer)
     }
 }
 

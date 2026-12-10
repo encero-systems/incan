@@ -53,13 +53,55 @@ pub(crate) struct ClosureCloneUse {
     pub(crate) captures: Vec<PlanType>,
 }
 
+/// Exact metadata needed by a boxed closure's injected callback.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LiftedClosure {
+    /// Symbol of the frame that executes the checked closure body.
+    pub(crate) evaluator: String,
+    /// Arity named by the constructor and checked against rustc's inferred environment.
+    pub(crate) arity: i64,
+    /// The callback owns its environment for a consuming closure.
+    pub(crate) consumes: bool,
+    /// The declared callable object accepts an exclusive receiver.
+    pub(crate) exclusive: bool,
+    /// At least one capture itself needs an exclusive receiver.
+    pub(crate) has_exclusive_capture: bool,
+    /// Transfer each capture in constructor parameter order.
+    pub(crate) transfers: Vec<CaptureTransfer>,
+    /// Diagnostic location of the constructor's call to the evaluator.
+    pub(crate) span: crate::plan::SourceSpan,
+}
+
+impl LiftedClosure {
+    /// Project the capture ABI once from the eager producer's exact constructor declaration.
+    fn new(frame: &Function, evaluator: String, arity: i64) -> Self {
+        let consumes = matches!(frame.return_type, PlanType::ClosureOnce(_));
+        Self {
+            evaluator,
+            arity,
+            consumes,
+            exclusive: matches!(frame.return_type, PlanType::ExclusiveClosure(_)),
+            has_exclusive_capture: frame
+                .parameters
+                .iter()
+                .any(|capture| crate::plan::exclusive_capture(&capture.ty)),
+            transfers: frame
+                .parameters
+                .iter()
+                .map(|capture| capture_transfer(consumes, &capture.ty))
+                .collect(),
+            span: frame.span.clone(),
+        }
+    }
+}
+
 /// Declaration inputs for the native environments rustc injects around one executable owner.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct InjectedBody {
     /// The first producer call with an explicit capture environment.
     pub(crate) generator: Option<Callee>,
     /// The lifted evaluator symbol and source-ordered capture arity.
-    pub(crate) closure: Option<(String, i64)>,
+    pub(crate) closure: Option<LiftedClosure>,
     /// The generated declaration implements a shared callable constructor.
     pub(crate) shared: bool,
 }
@@ -160,7 +202,7 @@ impl NativeRequirements {
                     CalleeKind::ClosureBody(lifted, captures) | CalleeKind::ClosureBodyOnce(lifted, captures)
                         if injected.closure.is_none() =>
                     {
-                        injected.closure = Some((lifted.clone(), *captures));
+                        injected.closure = Some(LiftedClosure::new(function, lifted.clone(), *captures));
                     }
                     CalleeKind::SharedCallableBody(signature) if !injected.shared => {
                         injected.shared = true;
@@ -201,8 +243,8 @@ impl NativeRequirements {
                     _ => {}
                 }
             }
-            if injected.closure.is_some() {
-                requirements.note_closure_clones(function);
+            if let Some(closure) = &injected.closure {
+                requirements.note_closure_clones(function, closure);
             }
             if injected.generator.is_some() || injected.closure.is_some() || injected.shared {
                 requirements.injected_bodies.insert(function.name.clone(), injected);
@@ -299,13 +341,14 @@ impl NativeRequirements {
     }
 
     /// Capture the ABI obligations without retaining the constructor's blocks or locals.
-    fn note_closure_clones(&mut self, constructor: &Function) {
+    fn note_closure_clones(&mut self, constructor: &Function, closure: &LiftedClosure) {
         let erased = matches!(constructor.return_type, PlanType::Closure(_));
         let captures: Vec<_> = constructor
             .parameters
             .iter()
-            .filter(|capture| erased || matches!(capture_transfer(constructor, &capture.ty), CaptureTransfer::Clone))
-            .map(|capture| capture.ty.clone())
+            .zip(&closure.transfers)
+            .filter(|(_, transfer)| erased || matches!(transfer, CaptureTransfer::Clone))
+            .map(|(capture, _)| capture.ty.clone())
             .collect();
         if !captures.is_empty() {
             self.closure_clones.push(ClosureCloneUse {

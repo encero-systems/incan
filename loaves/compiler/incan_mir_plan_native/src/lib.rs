@@ -35,7 +35,8 @@ pub use plan::{
     AttributeArgument, AttributeValue, Carrier, EnumDeclaration, EnumVariant, ExternalFunction,
     FallibleIteratorMethods, Function, FunctionSlot, GenericEnumDeclaration, GenericEnumVariant, GenericLayoutField,
     GenericLayoutType, GenericLoan, GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute,
-    NativeTraitAdoption, NativeTraitMethod, Plan, PlanExport, StaticCell, ZipCarrier, semantic_type_matches,
+    NativeTraitAdoption, NativeTraitMethod, Plan, PlanExport, PositionedFunction, StaticCell, ZipCarrier,
+    semantic_type_matches,
 };
 pub use positions::{PositionChange, WirePositions};
 pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record_plan, restore_record_plan};

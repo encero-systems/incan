@@ -1,7 +1,7 @@
 //! Separate HIR owners for Plan inputs that must invalidate independently.
 
 use super::{PlanReader, TyCtxt, ast, declarations};
-use crate::plan::{ExternalFunction, Function, PlanType, SourceSpan};
+use crate::plan::{ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::semantic_digest::semantic_digest;
 use rustc_hir::OwnerId;
 use rustc_hir::def::DefKind;
@@ -40,7 +40,11 @@ impl QueryInputs {
             let input = plan
                 .function_input(&function.name)
                 .ok_or_else(|| format!("missing native body input for {}", function.name))?;
-            let placed = placed_body_digest(function)?;
+            let placed = hex::encode(
+                function
+                    .positioned_digest()
+                    .map_err(|error| format!("cannot fingerprint placed native body {}: {error}", function.name))?,
+            );
             let body = match input.checked_body() {
                 Some(checked) => digest(&(checked, &placed))?,
                 None => placed,
@@ -171,16 +175,6 @@ impl QueryInputs {
             );
         }
     }
-}
-
-/// Bind the exact placed function supplied to MIR. An authenticated body record may keep owner-relative
-/// coordinates, while emitted MIR also depends on the concrete source positions chosen for this request.
-fn placed_body_digest(function: &Function) -> Result<String, String> {
-    let writer = crate::native_plan_report::PlanDigest::new(std::io::sink());
-    let writer = postcard::to_io(function, writer)
-        .map_err(|error| format!("cannot fingerprint placed native body {}: {error}", function.name))?;
-    let (_, digest) = writer.finish();
-    Ok(hex::encode(digest))
 }
 
 /// The function's executable identity is independent of its signature adjustment.

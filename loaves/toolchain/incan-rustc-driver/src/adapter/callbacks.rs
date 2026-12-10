@@ -331,6 +331,9 @@ impl rustc_driver::Callbacks for Callbacks {
         tracing::trace!(target: "incan::invocation", reused, fresh = plan.externals.len() - reused, "native external verification");
         drop(externals);
         self.plan_report = crate::native_plan_report::PlanReport::capture(&plan);
+        if let Err(error) = super::rustc_queries::release_preflight_bodies(plan) {
+            tcx.dcx().fatal(error.to_string());
+        }
         self.timing.mark("incan_native_verification");
         rustc_driver::Compilation::Continue
     }

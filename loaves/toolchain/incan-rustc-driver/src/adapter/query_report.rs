@@ -41,7 +41,7 @@ pub(super) fn write(tcx: TyCtxt<'_>, plan: &PlanReader) -> std::io::Result<()> {
     let mut rows = Vec::new();
     for item in tcx.hir_crate_items(()).free_items() {
         let def = item.owner_id.def_id;
-        if let Some(function) = plan.function_at(tcx, def) {
+        if let Some((_, function)) = plan.function_at(tcx, def) {
             for kind in [
                 DepKind::fn_sig,
                 DepKind::mir_built,

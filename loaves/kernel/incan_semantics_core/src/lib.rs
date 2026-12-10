@@ -45,6 +45,7 @@ pub mod stable_identity;
 #[cfg(test)]
 mod test_rows;
 mod types;
+pub mod wire_digest;
 
 pub use emitted_symbol::{
     EmittedSymbolDecodeError, INCAN_SYMBOL_PROJECTION_VERSION, INCAN_SYMBOL_RUST_PREFIX,

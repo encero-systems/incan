@@ -55,6 +55,23 @@ pub(super) fn replace_active_plan(expected: &Arc<PlanReader>, reader: Arc<PlanRe
     })
 }
 
+/// Retire the last preflight body reader before analysis starts, keeping only the product provider's owner leases.
+pub(super) fn release_preflight_bodies(reader: Arc<PlanReader>) -> Result<(), DriverError> {
+    REQUEST_PLAN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if !slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &reader)) {
+            return Err(DriverError::State);
+        }
+        drop(slot.take());
+        let mut owned = Arc::try_unwrap(reader).map_err(|_| {
+            DriverError::Invocation("the native preflight reader is still borrowed after expansion".into())
+        })?;
+        owned.release_preflight_bodies()?;
+        *slot = Some(Arc::new(owned));
+        Ok(())
+    })
+}
+
 /// Release the reader on the compiler thread after rustc leaves the global query context.
 pub(super) fn retire_active_plan() -> Result<(), DriverError> {
     REQUEST_PLAN.with(|slot| {
@@ -183,7 +200,7 @@ pub(super) fn native_function_signature<'tcx>(
         Ok(plan) => plan,
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
-    let function = plan.function_at(tcx, def);
+    let function = plan.function_at(tcx, def).map(|(_, owner)| owner);
     if let Some(function) = function {
         plan.query_inputs.track_signature(tcx, &function.name);
     }
@@ -223,7 +240,7 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
     let closure_owner = planned_closure_owner(tcx, def);
-    let Some(function) = plan.function_at(tcx, closure_owner.unwrap_or(def)) else {
+    let Some((position, function)) = plan.function_at(tcx, closure_owner.unwrap_or(def)) else {
         return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
     };
     super::query_report::evaluated(tcx, def.to_def_id(), DepKind::mir_built);
@@ -232,25 +249,40 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
     let generator = injected.and_then(|injected| injected.generator.as_ref());
     let lifted = injected.and_then(|injected| injected.closure.as_ref());
     let shared = injected.is_some_and(|injected| injected.shared);
-    let body = if closure_owner.is_some() {
-        if function.is_async {
-            crate::coroutines::body(tcx, def, function)
+    let executes_body = if closure_owner.is_some() {
+        function.is_async
+    } else {
+        !function.is_async && !function.boxes_future && lifted.is_none() && !shared
+    };
+    let lease = executes_body.then(|| {
+        plan.take_body(position, function)
+            .unwrap_or_else(|error| refuse(tcx, error))
+    });
+    let body = if let Some(frame) = lease.as_deref() {
+        if closure_owner.is_some() {
+            crate::coroutines::body(tcx, def, frame)
         } else if let Some(generator) = generator {
+            crate::captured_generators::constructor(tcx, def, frame, generator)
+        } else {
+            bodies::body(tcx, def, frame)
+        }
+    } else if closure_owner.is_some() {
+        if let Some(generator) = generator {
             crate::captured_generators::callback(tcx, def, &function.name, generator)
-        } else if let Some((name, captures)) = lifted {
-            crate::closures::callback(tcx, def, function, name, *captures)
+        } else if let Some(closure) = lifted {
+            crate::closures::callback(tcx, def, &function.name, closure)
         } else {
             return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
         }
-    } else if lifted.is_some() || shared || function.is_async || function.future_callee.is_some() {
-        return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
-    } else if let Some(generator) = generator {
-        crate::captured_generators::constructor(tcx, def, function, generator)
     } else {
-        bodies::body(tcx, def, function)
+        return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
     };
     match body {
-        Ok(body) => tcx.alloc_steal_mir(body),
+        Ok(body) => {
+            let mir = tcx.alloc_steal_mir(body);
+            drop(lease);
+            mir
+        }
         Err(error) => refuse(tcx, error),
     }
 }

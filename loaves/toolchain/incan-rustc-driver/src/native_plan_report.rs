@@ -1,10 +1,10 @@
 //! Opt-in native-plan and monomorphization measurements for one completed analysis.
 
 use crate::plan::{CalleeKind, Function, Plan, TerminatorKind, Unwind};
+pub(crate) use incan_semantics_core::wire_digest::WireDigest as PlanDigest;
 use rustc_middle::mir;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{InstanceKind, ShimKind, TyCtxt};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::io::{self, BufWriter};
@@ -62,60 +62,40 @@ fn whole_plan_digest(plan: &Plan) -> Result<(usize, [u8; 32]), String> {
     Ok(digest.finish())
 }
 
-/// Count and fingerprint the bytes an existing serialization feeds to its writer.
-pub(crate) struct PlanDigest<W> {
-    writer: W,
-    bytes: usize,
-    sha256: Sha256,
-}
-
-impl<W> PlanDigest<W> {
-    /// Observe a new byte stream forwarded to `writer`.
-    pub(crate) fn new(writer: W) -> Self {
-        Self {
-            writer,
-            bytes: 0,
-            sha256: Sha256::new(),
-        }
-    }
-
-    /// Consume a completed observation and return its byte count and SHA-256.
-    pub(crate) fn finish(self) -> (usize, [u8; 32]) {
-        (self.bytes, self.sha256.finalize().into())
-    }
-}
-
-impl<W: io::Write> io::Write for PlanDigest<W> {
-    /// Forward this write and fingerprint the exact prefix the destination accepted.
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let accepted = self.writer.write(bytes)?;
-        self.sha256.update(&bytes[..accepted]);
-        self.bytes += accepted;
-        Ok(accepted)
-    }
-
-    /// Flush the underlying stream before its caller releases the digest.
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
-}
-
 #[cfg(test)]
 mod digest_tests {
-    use super::{Digest, Plan, PlanDigest, Sha256, whole_plan_digest};
+    use super::{Function, Plan, PlanDigest, whole_plan_digest};
+    use crate::plan::PlanType;
+    use sha2::{Digest, Sha256};
     use std::io::Write;
 
     /// The report covers the exact serialized plan, including the buffered tail and entry order.
     #[test]
     fn native_plan_digest_covers_exact_postcard_bytes() -> Result<(), String> {
         let span = incan_mir_plan_native::source_span("fixture.incn", 1, 1);
-        let mut plan = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span);
+        let frame = Function::new(
+            "first".into(),
+            Vec::new(),
+            PlanType::Unit,
+            Vec::new(),
+            Vec::new(),
+            span.clone(),
+        );
+        let mut plan = Plan::new(Vec::new(), Vec::new(), vec![frame], Vec::new(), span);
         plan.programs = vec!["first".repeat(14_000), String::from("second")];
         let bytes = postcard::to_allocvec(&plan).map_err(|error| format!("cannot encode the test plan: {error}"))?;
         let expected: [u8; 32] = Sha256::digest(&bytes).into();
         assert_eq!(whole_plan_digest(&plan)?, (bytes.len(), expected));
+        let retained = plan.functions[0].clone();
+        let digest = retained.positioned_digest()?;
+        let frame = postcard::to_allocvec(&retained).map_err(|error| error.to_string())?;
+        assert_eq!(*digest, <[u8; 32]>::from(Sha256::digest(&frame)));
+        assert!(std::ptr::eq(digest, plan.functions[0].positioned_digest()?));
         plan.programs.swap(0, 1);
         assert_ne!(whole_plan_digest(&plan)?, (bytes.len(), expected));
+        plan.functions[0].make_mut().span.line += 1;
+        assert_ne!(digest, plan.functions[0].positioned_digest()?);
+        assert_eq!(retained.positioned_digest()?, digest);
         Ok(())
     }
 

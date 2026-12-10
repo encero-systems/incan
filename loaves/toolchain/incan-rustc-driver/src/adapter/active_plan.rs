@@ -4,12 +4,12 @@ use super::query_inputs::{ExternalSite, QueryInputs};
 use super::{Arc, DriverError, Path, Plan, TyCtxt};
 use crate::native_declarations::{DeclarationIndexes, DeclarationInputs};
 use crate::native_requirements::InjectedBody;
-use incan_mir_plan_native::AdmittedDefinition;
+use incan_mir_plan_native::{AdmittedDefinition, Function, GenericLoan, PositionedFunction};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// The fixed number of native codegen partitions; a `u64` so the partition hash is reduced the same way on every host.
 const NATIVE_CGU_PARTITIONS: u64 = 16;
@@ -48,6 +48,28 @@ impl DefinitionInput {
     }
 }
 
+/// One native query owner's signature inputs and constructor role survive its executable body.
+pub(super) struct NativeQueryOwner {
+    pub(super) name: String,
+    pub(super) is_async: bool,
+    pub(super) boxes_future: bool,
+    pub(super) retained_result_source: i64,
+    pub(super) generic_loans: Vec<GenericLoan>,
+}
+
+impl From<&Function> for NativeQueryOwner {
+    /// Keep the declaration facts rustc can query after MIR owns the executable.
+    fn from(function: &Function) -> Self {
+        Self {
+            name: function.name.clone(),
+            is_async: function.is_async,
+            boxes_future: function.future_callee.is_some(),
+            retained_result_source: function.retained_result_source,
+            generic_loans: function.generic_loans.clone(),
+        }
+    }
+}
+
 /// A record-backed plan reader. Missing record input keeps ordinary compilation available but makes the unit
 /// ineligible for native incremental reuse.
 pub(crate) struct PlanReader {
@@ -56,6 +78,8 @@ pub(crate) struct PlanReader {
     inferred_externals: Option<Arc<[usize]>>,
     indexes: Arc<DeclarationIndexes>,
     injected_bodies: Arc<BTreeMap<String, InjectedBody>>,
+    query_owners: Arc<[NativeQueryOwner]>,
+    executable: Arc<Mutex<Vec<Option<Arc<PositionedFunction>>>>>,
     function_inputs: Arc<HashMap<String, DefinitionInput>>,
     alias_inputs: Arc<HashMap<String, DefinitionInput>>,
     named_items: OnceLock<HashMap<String, DefId>>,
@@ -73,11 +97,24 @@ impl PlanReader {
         compact: Vec<AdmittedDefinition>,
         partition: bool,
     ) -> Result<Self, String> {
+        let (query_owners, executable): (Vec<_>, Vec<_>) = plan
+            .functions
+            .iter()
+            .map(|function| {
+                let roles = injected_bodies.get(&function.name);
+                let stock = function.future_callee.is_some()
+                    || roles.is_some_and(|roles| roles.closure.is_some() || roles.shared);
+                let body = (function.is_async || !stock).then(|| function.share_body());
+                (NativeQueryOwner::from(&**function), body)
+            })
+            .unzip();
         let mut reader = Self {
             plan,
             inferred_externals: None,
             indexes: Arc::new(indexes),
             injected_bodies: Arc::new(injected_bodies),
+            query_owners: Arc::from(query_owners),
+            executable: Arc::new(Mutex::new(executable)),
             function_inputs: Arc::default(),
             alias_inputs: Arc::default(),
             named_items: OnceLock::new(),
@@ -144,6 +181,8 @@ impl PlanReader {
                 .or_else(|| self.inferred_externals.clone()),
             indexes: Arc::clone(&self.indexes),
             injected_bodies: Arc::clone(&self.injected_bodies),
+            query_owners: Arc::clone(&self.query_owners),
+            executable: Arc::clone(&self.executable),
             function_inputs: Arc::clone(&self.function_inputs),
             alias_inputs: Arc::clone(&self.alias_inputs),
             named_items: OnceLock::new(),
@@ -369,7 +408,35 @@ impl PlanReader {
     pub(super) fn function(&self, name: &str) -> Option<&crate::plan::Function> {
         self.indexes
             .function(name)
-            .map(|position| &*self.plan.functions[position])
+            .and_then(|position| self.plan.functions.get(position))
+            .map(|slot| &**slot)
+    }
+
+    /// End the preflight reader's lease after validation, metadata refinement and reporting have finished.
+    pub(super) fn release_preflight_bodies(&mut self) -> Result<(), DriverError> {
+        let plan = Arc::get_mut(&mut self.plan)
+            .ok_or_else(|| DriverError::Invocation("the eager Plan is still borrowed after native preflight".into()))?;
+        drop(std::mem::take(&mut plan.functions));
+        Ok(())
+    }
+
+    /// Move one selected executable into rustc's provider, ending the lock before MIR can request other owners.
+    pub(super) fn take_body(
+        &self,
+        position: usize,
+        owner: &NativeQueryOwner,
+    ) -> Result<Arc<PositionedFunction>, super::PlanError> {
+        let mut executable = self.executable.lock().map_err(|_| super::PlanError::Invalid {
+            function: owner.name.clone(),
+            reason: "native body provider state is unavailable".into(),
+        })?;
+        executable
+            .get_mut(position)
+            .and_then(Option::take)
+            .ok_or_else(|| super::PlanError::Invalid {
+                function: owner.name.clone(),
+                reason: "native body requested without a pending executable product".into(),
+            })
     }
 
     /// Resolve a checked definition's generated environment without inspecting its executable blocks.
@@ -415,7 +482,7 @@ impl PlanReader {
 
     /// Select only the owner emitted for this Plan function. The process dispatcher and macro-generated items
     /// may have the same spelling without owning the record.
-    pub(super) fn function_at(&self, tcx: TyCtxt<'_>, def: LocalDefId) -> Option<&crate::plan::Function> {
+    pub(super) fn function_at(&self, tcx: TyCtxt<'_>, def: LocalDefId) -> Option<(usize, &NativeQueryOwner)> {
         if tcx.def_kind(def) != DefKind::Fn {
             return None;
         }
@@ -438,7 +505,8 @@ impl PlanReader {
         } else if !parent.is_crate_root() {
             return None;
         }
-        self.function(name.as_str())
+        let position = self.indexes.function(name.as_str())?;
+        Some((position, self.query_owners.get(position)?))
     }
 
     /// The authenticated record input of the active function `name`, when the report supplied one.

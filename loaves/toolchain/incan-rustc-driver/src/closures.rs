@@ -8,6 +8,7 @@
 use crate::ast_build::ident as identifier;
 use crate::error::PlanError;
 use crate::native_declarations::CallableDeclaration;
+use crate::native_requirements::LiftedClosure;
 use crate::plan::{Callee, CalleeKind, Function, PlanType, TerminatorKind};
 use crate::{callees, declarations};
 use rustc_ast as ast;
@@ -253,6 +254,7 @@ fn consume_captures(captures: Box<ast::Expr>, span: Span) -> Box<ast::Expr> {
 }
 
 /// How a native callback supplies one environment field to its lifted function.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum CaptureTransfer {
     Move,
     Reborrow,
@@ -261,8 +263,8 @@ pub(crate) enum CaptureTransfer {
 }
 
 /// Select capture transfer once for both the callback and its native trait check.
-pub(crate) fn capture_transfer(function: &Function, capture: &PlanType) -> CaptureTransfer {
-    if matches!(function.return_type, PlanType::ClosureOnce(_)) {
+pub(crate) fn capture_transfer(consumes_environment: bool, capture: &PlanType) -> CaptureTransfer {
+    if consumes_environment {
         CaptureTransfer::Move
     } else if crate::plan::exclusive_capture(capture) {
         CaptureTransfer::Reborrow
@@ -281,54 +283,48 @@ pub(crate) fn capture_transfer(function: &Function, capture: &PlanType) -> Captu
 pub fn callback<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
-    constructor_function: &Function,
-    lifted: &str,
-    count: i64,
+    constructor: &str,
+    lifted: &LiftedClosure,
 ) -> Result<mir::Body<'tcx>, PlanError> {
     let mut body = (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def)
         .borrow()
         .clone();
     let span = body.span;
     let environment = body.local_decls[mir::Local::from_usize(1)].ty;
-    let consumes_environment = matches!(constructor_function.return_type, PlanType::ClosureOnce(_));
-    let has_exclusive_capture = constructor_function
-        .parameters
-        .iter()
-        .any(|parameter| crate::plan::exclusive_capture(&parameter.ty));
-    let closure = if consumes_environment {
+    let closure = if lifted.consumes {
         environment
     } else {
         let ty::Ref(_, closure, mutability) = environment.kind() else {
             return Err(PlanError::Invalid {
-                function: constructor_function.name.clone(),
+                function: constructor.into(),
                 reason: "reusable closure environment is not borrowed".into(),
             });
         };
         // The FnMut carrier can lend a shared callable. Only an exclusive capture requires a mutable receiver.
         let accepts_receiver = if mutability.is_mut() {
-            matches!(constructor_function.return_type, PlanType::ExclusiveClosure(_))
+            lifted.exclusive
         } else {
-            !has_exclusive_capture
+            !lifted.has_exclusive_capture
         };
         if !accepts_receiver {
             return Err(PlanError::Invalid {
-                function: constructor_function.name.clone(),
+                function: constructor.into(),
                 reason: "closure receiver disagrees with its planned access".into(),
             });
         }
         *closure
     };
     let ty::Closure(_, arguments) = closure.kind() else {
-        return Err(PlanError::UnknownCallee(lifted.into()));
+        return Err(PlanError::UnknownCallee(lifted.evaluator.clone()));
     };
     let captures = arguments.as_closure().upvar_tys();
-    if i64::try_from(captures.len()).ok() != Some(count) || captures.len() != constructor_function.parameters.len() {
+    if i64::try_from(captures.len()).ok() != Some(lifted.arity) || captures.len() != lifted.transfers.len() {
         return Err(PlanError::Invalid {
-            function: constructor_function.name.clone(),
+            function: constructor.into(),
             reason: "closure environment differs from the planned capture count".into(),
         });
     }
-    let environment_place = if consumes_environment {
+    let environment_place = if lifted.consumes {
         mir::Place::from(mir::Local::from_usize(1))
     } else {
         mir::Place::from(mir::Local::from_usize(1)).project_deeper(&[mir::ProjectionElem::Deref], tcx)
@@ -336,13 +332,12 @@ pub fn callback<'tcx>(
     let mut blocks = Vec::new();
     let mut operands = Vec::new();
     let mut loans = Vec::new();
-    for (index, ty) in captures.iter().enumerate() {
+    for (index, (ty, transfer)) in captures.iter().zip(&lifted.transfers).enumerate() {
         let field = environment_place.project_deeper(
             &[mir::ProjectionElem::Field(rustc_abi::FieldIdx::from_usize(index), ty)],
             tcx,
         );
-        let capture_type = &constructor_function.parameters[index].ty;
-        let node = match capture_transfer(constructor_function, capture_type) {
+        let node = match transfer {
             CaptureTransfer::Move => mir::Operand::Move(field),
             CaptureTransfer::Reborrow => {
                 let (loan, reference) = reborrow_capture(tcx, &mut body, field, ty, span);
@@ -365,8 +360,8 @@ pub fn callback<'tcx>(
         });
     }
     let callee = Callee {
-        kind: CalleeKind::Planned(lifted.into()),
-        span: constructor_function.span.clone(),
+        kind: CalleeKind::Planned(lifted.evaluator.clone()),
+        span: lifted.span.clone(),
     };
     let call = mir::TerminatorKind::Call {
         func: mir::Operand::function_handle(tcx, callees::resolve(tcx, &callee)?, [], span),
