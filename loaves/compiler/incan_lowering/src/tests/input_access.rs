@@ -119,6 +119,8 @@ fn source_enum(name: &str, fields: Vec<IncanType>) -> EnumDeclaration {
     EnumDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         native_item: String::new(),
         direct_declaration_id: CompilerNodeId::declaration_span("std::result_requirements", 0, 10),
         canonical,
@@ -130,6 +132,7 @@ fn source_enum(name: &str, fields: Vec<IncanType>) -> EnumDeclaration {
             direct_declaration_id: CompilerNodeId::declaration_span("std::result_requirements", 11, 20),
             canonical: source_identity(&format!("{name}Value"), SemanticSourceTargetKind::Variant),
             name: format!("{name}Value"),
+            renamed_from: None,
             fields,
         }],
         derives: Vec::new(),

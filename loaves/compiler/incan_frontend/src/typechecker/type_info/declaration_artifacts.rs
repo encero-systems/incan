@@ -11,6 +11,10 @@ use super::{
 pub struct DeclarationArtifacts {
     /// The producing package's declared namespace for persistent record identity, absent for unscoped sources.
     pub record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
+    /// The owning unit's cause when it cannot supply a persistent namespace.
+    pub record_identity_absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,
+    /// Checked model, enum and variant rename facts, keyed by their local declaration spans.
+    pub record_renames: HashMap<Span, incan_semantics_core::record_identity::CheckedRename>,
     /// Explicit callable contracts keyed by the checked declaring identity, including refused executable declarations.
     pub ownership_contracts: BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>,
     /// Checked source-signature identities published before body checks or native representation selection.

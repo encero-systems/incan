@@ -116,6 +116,17 @@ impl BodyIrModule {
         if !Self::record_package_matches_owner(declaration.record_package_identity.as_ref(), &declaration.canonical) {
             return false;
         }
+        if declaration.record_identity_absence.is_some()
+            && (declaration.record_package_identity.is_some()
+                || declaration.canonical.kind != SemanticSourceTargetKind::Model)
+        {
+            return false;
+        }
+        if declaration.renamed_from.as_ref().is_some_and(|rename| {
+            declaration.canonical.kind != SemanticSourceTargetKind::Model || rename.validate(true).is_err()
+        }) {
+            return false;
+        }
         if !Self::nominal_trait_adoptions_are_well_formed(declaration) {
             return false;
         }

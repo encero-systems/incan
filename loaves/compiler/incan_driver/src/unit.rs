@@ -84,6 +84,9 @@ pub struct UnitDescription {
     pub source_root: PathBuf,
     /// The package name, which is also the package identity of a library unit's declarations.
     pub package: String,
+    /// Oven selected a standalone source outside a Loaf manifest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standalone_script: bool,
     /// Registry declared by this package's own manifest. Absence does not synthesize a default root key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_id: Option<String>,
@@ -364,13 +367,27 @@ impl UnitDescription {
     /// Retain a persistent record namespace only when the unit declares both a registry and a scoped name.
     /// Scripts and packages without the released default registry key keep ordinary reflection without a selector.
     pub fn record_package_identity(&self) -> Option<incan_semantics_core::record_identity::RecordPackageIdentity> {
-        if !self.package.contains('/') {
+        if self.standalone_script || !self.package.contains('/') {
             return None;
         }
         Some(incan_semantics_core::record_identity::RecordPackageIdentity {
             registry_id: self.registry_id.as_ref()?.clone(),
             scoped_name: self.package.clone(),
         })
+    }
+
+    /// Explain why the admitted unit cannot supply a persistent declaration namespace.
+    pub fn record_identity_absence(&self) -> Option<incan_semantics_core::record_identity::RecordIdentityAbsence> {
+        use incan_semantics_core::record_identity::RecordIdentityAbsence;
+        if self.standalone_script {
+            Some(RecordIdentityAbsence::Script)
+        } else if !self.package.contains('/') {
+            Some(RecordIdentityAbsence::UnscopedPackage)
+        } else if self.registry_id.is_none() {
+            Some(RecordIdentityAbsence::MissingRegistryId)
+        } else {
+            None
+        }
     }
 
     /// Keep the description's own directories in `own_search` and merge the search index it names into `search`.

@@ -52,6 +52,8 @@ fn carrier(name: &str, arguments: Vec<IncanType>) -> NominalDeclaration {
     NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: format!("incan_stdlib_primitives::derives::collection::{name}"),
         class_inheritance: None,

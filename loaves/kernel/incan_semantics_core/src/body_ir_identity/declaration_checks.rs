@@ -167,6 +167,22 @@ impl BodyIrModule {
         if !Self::record_package_matches_owner(declaration.record_package_identity.as_ref(), &declaration.canonical) {
             return false;
         }
+        if declaration.record_package_identity.is_some() && declaration.record_identity_absence.is_some() {
+            return false;
+        }
+        if declaration
+            .renamed_from
+            .as_ref()
+            .is_some_and(|rename| rename.validate(true).is_err())
+            || declaration.variants.iter().any(|variant| {
+                variant
+                    .renamed_from
+                    .as_ref()
+                    .is_some_and(|rename| rename.validate(false).is_err())
+            })
+        {
+            return false;
+        }
         if declaration.type_parameters.iter().any(String::is_empty)
             || declaration.type_parameters.iter().collect::<BTreeSet<_>>().len() != declaration.type_parameters.len()
         {

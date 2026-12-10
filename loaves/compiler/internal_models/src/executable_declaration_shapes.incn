@@ -9,6 +9,7 @@ pub def descriptions() -> list[Description]:
     """Return this group of the exact checked executable description closure."""
     return [
         describe_body_ir_module(),
+        describe_checked_rename(),
         describe_class_inheritance(),
         describe_class_method_implementation(),
         describe_constant_declaration(),
@@ -28,6 +29,7 @@ pub def descriptions() -> list[Description]:
         describe_newtype_string_conversion(),
         describe_nominal_declaration(),
         describe_primitive_trait_adapter(),
+        describe_record_identity_absence(),
         describe_record_package_identity(),
         describe_static_declaration(),
         describe_static_initializer(),
@@ -72,6 +74,21 @@ def describe_class_inheritance() -> Description:
         ModelField(identity=b"\x3f\x38\x67\x31\x3a\x9d", name="methods", storage="list<record@770fd02cc5ed>", canonical=true),
     ])
 
+def describe_checked_rename() -> Description:
+    """Keep ordered earlier names, namespace overrides and inert lifecycle facts with the checked owner."""
+    return model_description(b"\x96\x5c\xac\x22\xd5\x6d\x00", "incan.graph.executable/1/CheckedRename", [
+        ModelField(identity=b"\xae\xb2\x40\x56\x81\x0d", name="names", storage="list<string>", canonical=true),
+        ModelField(
+            identity=b"\xbc\x4a\x71\x18\x08\x70", name="package", storage="option<string>", canonical=true,
+        ),
+        ModelField(
+            identity=b"\x87\x24\x91\xa3\x0d\x60", name="registry", storage="option<string>", canonical=true,
+        ),
+        ModelField(
+            identity=b"\xf3\x11\x68\xc6\x7a\x14", name="lifecycle", storage="option<record@7f6dccb134b0>", canonical=true,
+        ),
+    ])
+
 def describe_class_method_implementation() -> Description:
     """Bind an inherited method slot to the implementation selected by the derived class."""
     return model_description(b"\x77\x0f\xd0\x2c\xc5\xed\x00", "incan.graph.executable/1/ClassMethodImplementation", [
@@ -111,7 +128,15 @@ def describe_entrypoint_effect() -> Description:
 def describe_enum_declaration() -> Description:
     """Retain a payload enum's variants, declaration identity, and native generic bindings."""
     return model_description(b"\x1b\x86\x70\xc2\x81\xff\x00", "incan.graph.executable/1/EnumDeclaration", [
+        ModelField(
+            identity=b"\xcd\x45\x7f\x2e\x58\x1d", name="renamed_from", storage="option<record@965cac22d56d>",
+            canonical=true,
+        ),
         ModelField(identity=b"\x64\x50\x89\x89\xd4\xcc", name="record_package_identity", storage="option<record@de2ab51c6719>", canonical=true),
+        ModelField(
+            identity=b"\xcf\x8d\x49\xc7\xb5\x10", name="record_identity_absence",
+            storage="option<enum@9797389886b2>", canonical=true,
+        ),
         ModelField(identity=b"\xf1\x2f\xd2\xa7\x0b\x90", name="native_item", storage="string", canonical=true),
         ModelField(identity=b"\xa6\xb0\x5d\x0b\xca\xad", name="direct_declaration_id", storage="record@18421a55ad93", canonical=true),
         ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="record@28cdd429f7ec", canonical=true),
@@ -127,6 +152,10 @@ def describe_enum_declaration() -> Description:
 def describe_enum_variant_declaration() -> Description:
     """Bind a payload variant's field types to its direct and canonical declaration identities."""
     return model_description(b"\x37\x33\x13\x54\xb0\x14\x00", "incan.graph.executable/1/EnumVariantDeclaration", [
+        ModelField(
+            identity=b"\xcd\x45\x7f\x2e\x58\x1d", name="renamed_from", storage="option<record@965cac22d56d>",
+            canonical=true,
+        ),
         ModelField(identity=b"\xa6\xb0\x5d\x0b\xca\xad", name="direct_declaration_id", storage="record@18421a55ad93", canonical=true),
         ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true),
@@ -220,7 +249,15 @@ def describe_newtype_string_conversion() -> Description:
 def describe_nominal_declaration() -> Description:
     """Describe a nominal type's fields, inheritance, trait adoptions, and checked construction metadata."""
     return model_description(b"\xc9\x6a\xbe\x55\x3d\xe7\x00", "incan.graph.executable/1/NominalDeclaration", [
+        ModelField(
+            identity=b"\xcd\x45\x7f\x2e\x58\x1d", name="renamed_from", storage="option<record@965cac22d56d>",
+            canonical=true,
+        ),
         ModelField(identity=b"\x64\x50\x89\x89\xd4\xcc", name="record_package_identity", storage="option<record@de2ab51c6719>", canonical=true),
+        ModelField(
+            identity=b"\xcf\x8d\x49\xc7\xb5\x10", name="record_identity_absence",
+            storage="option<enum@9797389886b2>", canonical=true,
+        ),
         ModelField(identity=b"\x81\x2f\xff\x9c\x3c\xf4", name="trait_adoptions", storage="list<record@862d3e1c410e>", canonical=true),
         ModelField(identity=b"\xf1\x2f\xd2\xa7\x0b\x90", name="native_item", storage="string", canonical=true),
         ModelField(identity=b"\xa9\x79\xb0\x14\x16\x76", name="class_inheritance", storage="option<record@f6c9780384b9>", canonical=true),
@@ -257,6 +294,14 @@ def describe_primitive_trait_adapter() -> Description:
         ModelField(identity=b"\x91\x1e\x80\xa2\xd7\x6f", name="payload_field", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\xe4\xe8\x82\xd2\x7a\x32", name="decode_slot", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\xd5\x6e\x2b\x5c\x63\x24", name="decoded_value", storage="record@28cdd429f7ec", canonical=true),
+    ])
+
+def describe_record_identity_absence() -> Description:
+    """Retain the producer's cause when its declaration has no persistent namespace."""
+    return enum_schema(b"\x97\x97\x38\x98\x86\xb2\x00", "incan.graph.executable/1/RecordIdentityAbsence", [
+        variant_schema(b"\x10\x2a\xcc\x10\xe6\x7a", "Script", []),
+        variant_schema(b"\xc9\xe3\x69\x8d\xe3\xe0", "UnscopedPackage", []),
+        variant_schema(b"\x8a\x90\xeb\x1d\x75\x31", "MissingRegistryId", []),
     ])
 
 def describe_record_package_identity() -> Description:

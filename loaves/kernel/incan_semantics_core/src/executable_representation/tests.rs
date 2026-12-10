@@ -181,6 +181,8 @@ fn generic_holder_declaration(
     crate::body_ir::NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -227,6 +229,12 @@ fn field_record_metadata_round_trips_and_is_revalidated() -> Result<(), Box<dyn 
     declaration.record_package_identity = Some(crate::record_identity::RecordPackageIdentity {
         registry_id: "sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0".to_owned(),
         scoped_name: "example/catalog".to_owned(),
+    });
+    declaration.renamed_from = Some(crate::record_identity::CheckedRename {
+        names: vec!["older.Box".into(), "Crate".into()],
+        package: Some("example/previous".into()),
+        registry: None,
+        lifecycle: None,
     });
     declaration.reflection_fields = Some(vec![0]);
     declaration.reflection_metadata = Some(vec![crate::body_ir::FieldMetadata {

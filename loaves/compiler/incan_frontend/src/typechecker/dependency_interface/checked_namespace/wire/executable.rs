@@ -40,7 +40,7 @@ use incan_semantics_core::body_ir::{
     TypeAliasDeclaration, TypeMetadataOperation, TypeMetadataTarget, TypedNumericConstant, UnOp, UnsafeAcknowledgment,
     ValidatedConstructor, ValueEnumBacking, ValueEnumDeclaration, ValueEnumVariantDeclaration, ValueEnumVariantTarget,
 };
-use incan_semantics_core::record_identity::RecordPackageIdentity;
+use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence, RecordPackageIdentity};
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeKind};
 
 /// Implement [`Project`] for a model that persists only some of its fields: the listed fields travel under their

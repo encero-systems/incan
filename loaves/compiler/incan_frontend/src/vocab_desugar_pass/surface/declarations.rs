@@ -107,6 +107,7 @@ pub(super) fn declarations(
                     decorators: Vec::new(),
                     name: value.name,
                     type_params: Vec::new(),
+                    rename: None,
                     traits: Vec::new(),
                     docstring: None,
                     fields: fields

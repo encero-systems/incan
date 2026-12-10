@@ -35,6 +35,8 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
     input.nominal_declarations.push(crate::body_ir::NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -247,6 +249,8 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
             let value = crate::body_ir::EnumDeclaration {
                 linked_layout_witness: None,
                 record_package_identity: None,
+                record_identity_absence: None,
+                renamed_from: None,
                 native_item: String::new(),
                 native_type_arguments: Vec::new(),
                 direct_declaration_id: CompilerNodeId::declaration_span("lib", 200, 299),
@@ -258,6 +262,7 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
                     direct_declaration_id: CompilerNodeId::declaration_span("lib", 300, 399),
                     canonical: variant.clone(),
                     name: "Ready".into(),
+                    renamed_from: None,
                     fields: vec![IncanType::Primitive(IncanPrimitiveType::Int)],
                 }],
                 derives: Vec::new(),
@@ -500,6 +505,8 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
             module.nominal_declarations.push(crate::body_ir::NominalDeclaration {
                 linked_layout_witness: None,
                 record_package_identity: None,
+                record_identity_absence: None,
+                renamed_from: None,
                 trait_adoptions: Vec::new(),
                 native_item: String::new(),
                 class_inheritance: None,

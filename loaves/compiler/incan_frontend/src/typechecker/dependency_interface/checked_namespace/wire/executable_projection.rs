@@ -255,6 +255,13 @@ model! { CheckedOwnedInitializer {
     assignment: 0xce7a7c10b0df,
 } }
 
+model! { CheckedRename {
+    names: 0xaeb24056810d,
+    package: 0xbc4a71180870,
+    registry: 0x872491a30d60,
+    lifecycle: 0xf31168c67a14,
+} }
+
 model! { ClassInheritance {
     parent: 0xe47125968b3b,
     methods: 0x3f3867313a9d,
@@ -355,7 +362,9 @@ sum! { EntrypointEffect {
 } }
 
 model_with_omissions! { EnumDeclaration {
+    renamed_from: 0xcd457f2e581d,
     record_package_identity: 0x64508989d4cc,
+    record_identity_absence: 0xcf8d49c7b510,
     native_item: 0xf12fd2a70b90,
     direct_declaration_id: 0xa6b05d0bcaad,
     canonical: 0x0deeb8fa1dbb,
@@ -369,6 +378,7 @@ model_with_omissions! { EnumDeclaration {
 } default [linked_layout_witness] }
 
 model! { EnumVariantDeclaration {
+    renamed_from: 0xcd457f2e581d,
     direct_declaration_id: 0xa6b05d0bcaad,
     canonical: 0x0deeb8fa1dbb,
     name: 0x82a3537ff0db,
@@ -748,7 +758,9 @@ sum! { NewtypeStringConversion {
 } }
 
 model_with_omissions! { NominalDeclaration {
+    renamed_from: 0xcd457f2e581d,
     record_package_identity: 0x64508989d4cc,
+    record_identity_absence: 0xcf8d49c7b510,
     trait_adoptions: 0x812fff9c3cf4,
     native_item: 0xf12fd2a70b90,
     class_inheritance: 0xa979b0141676,
@@ -916,6 +928,12 @@ model! { RaceArm {
     binding: 0x80f70afeef3c,
     body: 0x230d8358dc8e,
     result: 0xf6a214f7a5fc,
+} }
+
+sum! { RecordIdentityAbsence {
+    Script = 0x102acc10e67a,
+    UnscopedPackage = 0xc9e3698de3e0,
+    MissingRegistryId = 0x8a90eb1d7531,
 } }
 
 model! { RecordPackageIdentity {

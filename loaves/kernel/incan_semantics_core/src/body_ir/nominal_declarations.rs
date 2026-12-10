@@ -170,6 +170,12 @@ pub struct NominalDeclaration {
     /// Declared persistent namespace of the source producer; absent for runtime or unscoped declarations.
     #[serde(default)]
     pub record_package_identity: Option<crate::record_identity::RecordPackageIdentity>,
+    /// Why an authored model's current namespace does not provide a persistent identity.
+    #[serde(default)]
+    pub record_identity_absence: Option<crate::record_identity::RecordIdentityAbsence>,
+    /// Checked stored-name continuity of a source model.
+    #[serde(default)]
+    pub renamed_from: Option<crate::record_identity::CheckedRename>,
     /// Checked explicit and derive-expanded adoptions; an absent older fact grants no native trait authority.
     #[serde(default)]
     pub trait_adoptions: Vec<TraitAdoption>,
@@ -323,6 +329,8 @@ pub fn native_carrier_nominal(identity: &CanonicalSymbolId) -> Option<NominalDec
     Some(NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item,
         class_inheritance: None,
@@ -376,6 +384,8 @@ pub fn native_opaque_nominal(identity: &CanonicalSymbolId, arity: usize) -> Opti
     Some(NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item,
         class_inheritance: None,

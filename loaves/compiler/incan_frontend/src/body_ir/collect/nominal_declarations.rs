@@ -58,6 +58,7 @@ pub(in crate::body_ir) fn collect_local_enum_declarations(
                         direct_declaration_id: CompilerNodeId::declaration_at(module_identity, variant.span),
                         canonical,
                         name: variant.node.name.clone(),
+                        renamed_from: type_info.declarations.record_renames.get(&variant.span).cloned(),
                         fields,
                     })
                 })
@@ -65,6 +66,8 @@ pub(in crate::body_ir) fn collect_local_enum_declarations(
             Some(bir::EnumDeclaration {
                 linked_layout_witness: None,
                 record_package_identity: type_info.declarations.record_package_identity.clone(),
+                record_identity_absence: type_info.declarations.record_identity_absence,
+                renamed_from: type_info.declarations.record_renames.get(&declaration.span).cloned(),
                 native_item: String::new(),
                 native_type_arguments: Vec::new(),
                 direct_declaration_id: CompilerNodeId::declaration_at(module_identity, declaration.span),
@@ -154,7 +157,13 @@ pub(in crate::body_ir) fn collect_local_nominal_declarations(
                 } else {
                     None
                 },
+                renamed_from: type_info.declarations.record_renames.get(&declaration.span).cloned(),
                 trait_adoptions: checked_trait_adoptions(name, &type_parameters, type_info),
+                record_identity_absence: if class_layout.is_none() {
+                    type_info.declarations.record_identity_absence
+                } else {
+                    None
+                },
                 native_item: bir::native_nominal_item(&canonical).unwrap_or_default(),
                 class_inheritance: None,
                 native_type_arguments: Vec::new(),
@@ -499,6 +508,8 @@ pub(super) fn collect_plain_newtype(
     Some(bir::NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: checked_trait_adoptions(&newtype.name, &facts.type_params, type_info),
         native_item: String::new(),
         class_inheritance: None,

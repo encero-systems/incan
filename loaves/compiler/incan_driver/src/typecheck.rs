@@ -114,6 +114,22 @@ pub(crate) fn typecheck_modules(
         memory_trace: incan_frontend::trace_flags::enabled(incan_frontend::trace_flags::Category::TypecheckMemory),
     };
     let mut products = CheckProducts::new(modules.len(), defer_warnings);
+    if modules.len() > 1 {
+        let module_asts = modules
+            .iter()
+            .map(|module| (module.path_segments.as_slice(), &module.ast));
+        for (index, error) in
+            typechecker::declaration_rename_conflicts(module_asts, unit.record_package_identity().as_ref(), true)
+        {
+            let module = &modules[index];
+            products.diagnostics.push(CliDiagnostic {
+                file_path: module.file_path.to_string_lossy().to_string(),
+                source: module.source.clone(),
+                phase: typecheck_diagnostic_phase(module, &error),
+                error,
+            });
+        }
+    }
     let mut namespace_records = context.namespace_records().map_err(typecheck_failure)?;
     if let Some(record) = observed.and_then(|index| namespace_records.get_mut(index)) {
         *record = None;
@@ -312,6 +328,7 @@ impl CheckContext<'_> {
         checker.set_current_module_path(Some(module.path_segments.clone()));
         checker.set_current_package_identity(self.package.map(str::to_owned));
         checker.set_record_package_identity(self.unit.record_package_identity());
+        checker.set_record_identity_absence(self.unit.record_identity_absence());
         checker.set_project_library(self.unit.project_library.clone());
         register_module_path_segments(&mut checker, self.modules);
         checker.set_loaves(Arc::clone(self.loaves));
