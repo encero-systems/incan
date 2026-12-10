@@ -396,13 +396,18 @@ impl RecordedLayouts {
 
     /// Whether a checked frame is represented by a declaration projection in this invocation.
     pub(crate) fn is_deferred(&self, body: &Body) -> Result<bool, String> {
+        self.is_deferred_role(body, CheckedBodyRole::Callable)
+    }
+
+    /// Determine whether the particular checked role will open an executable from its issued source.
+    pub(crate) fn is_deferred_role(&self, body: &Body, role: CheckedBodyRole) -> Result<bool, String> {
         if body.canonical.is_none() {
             return Ok(false);
         }
         let Some(sources) = self.executable_sources(body)? else {
             return Ok(false);
         };
-        Ok(sources.select(body, CheckedBodyRole::Callable)?.is_some())
+        Ok(sources.select(body, role)?.is_some())
     }
 
     /// Lend a live checked body, or request exactly the selected executable contribution on a product miss.

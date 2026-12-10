@@ -169,6 +169,20 @@ pub fn retain_body_carriers(
     CarrierPass::new(constructors, module, declarations, file, None, None).retain_body(body, recorded)
 }
 
+/// Retain a closed frame's carriers, borrowing the original operations if no role record already describes them.
+pub(crate) fn retain_instance_carriers(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    declarations: &mut Vec<EnumDeclaration>,
+    body: &Body,
+    template: &Body,
+    file: &str,
+    recorded: &RecordedLayouts,
+    role: CheckedBodyRole,
+) -> Result<(), String> {
+    CarrierPass::new(constructors, module, declarations, file, None, None).retain_frame(body, template, recorded, role)
+}
+
 /// Borrow ordered source positions and the current checked Loaf signatures for a whole declaration pass.
 ///
 /// Runtime continuation replaces the linked callable table. Its checked records are indexed anew, while the body
@@ -394,13 +408,24 @@ impl<'a> CarrierPass<'a> {
         recorded: &'a RecordedLayouts,
         role: CheckedBodyRole,
     ) -> Result<(), String> {
+        self.retain_frame(body, body, recorded, role)
+    }
+
+    /// Interpret the template's carrier demands against the effective local storage.
+    fn retain_frame(
+        &mut self,
+        body: &'a Body,
+        template: &'a Body,
+        recorded: &'a RecordedLayouts,
+        role: CheckedBodyRole,
+    ) -> Result<(), String> {
         self.retain(&body.return_type)
             .map_err(|reason| format!("{reason} in {} return carrier", body.name))?;
         for (index, local) in body.locals.iter().enumerate() {
             self.retain(&local.ty)
                 .map_err(|reason| format!("{reason} in {} local {index} carrier", body.name))?;
         }
-        self.retain_body_reads(body, recorded, role)
+        self.retain_body_reads(body, template, recorded, role)
             .map_err(|reason| format!("{reason} in {} iteration carriers", body.name))
     }
 
@@ -408,6 +433,7 @@ impl<'a> CarrierPass<'a> {
     fn retain_body_reads(
         &mut self,
         body: &'a Body,
+        template: &'a Body,
         recorded: &'a RecordedLayouts,
         role: CheckedBodyRole,
     ) -> Result<(), String> {
@@ -422,7 +448,7 @@ impl<'a> CarrierPass<'a> {
             }
             return Ok(());
         }
-        visit_carrier_reads(body, &mut |read| self.retain_read(body, read, None))
+        visit_carrier_reads(template, &mut |read| self.retain_read(body, read, None))
     }
 
     /// Select one carrier using current local types and the checked dispatch locator.

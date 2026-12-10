@@ -27,7 +27,7 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::nominal_instances::retain_frame_nominals;
 use crate::nominal_records::{product_nominal_table, sync_carriers, sync_product_models};
-use crate::options::retain_body_carriers;
+use crate::options::retain_instance_carriers;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_context::ProgramContext;
 use crate::program_context::retain_nominal_tables;
@@ -37,7 +37,9 @@ use crate::runtime_calls::{
 use crate::runtime_requirements::RuntimeRetention;
 use crate::signature_lifetimes::{LinkedLoan, SignatureLayouts, generic_loans, stored_signature_lifetimes};
 use crate::type_parameters::merge_instance_requests;
-use crate::type_parameters::{Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate};
+use crate::type_parameters::{
+    Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate, instantiate_declaration,
+};
 use crate::unions::collect_unions;
 
 /// Drain checked instances through an explicit mutable loan and append native layouts in place.
@@ -85,7 +87,7 @@ pub fn lower_instances(
     let source_indexes = owners.iter().map(String::as_str).zip(0..).collect();
     enqueue_instances(&mut queue, instances);
     while let Some(request) = queue.pending.pop_front() {
-        let body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
+        let body = instantiate_declaration(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let storage_arguments =
             callable_storage_arguments(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let (lifetimes, linked_loans) = instance_signature(templates, template_constructors, &request)?;
@@ -95,7 +97,7 @@ pub fn lower_instances(
             templates,
             program,
             &body,
-            request.original_callable,
+            &request,
             &source_indexes,
             files,
             nominal_instances,
@@ -112,9 +114,9 @@ pub fn lower_instances(
         let queues = (&mut names, &mut *instances, &mut *cells);
         retain_generic_decorator_frames(context, program, &decorated, unions, intrinsics, inventories, queues)?;
         enqueue_instances(&mut queue, instances);
-        let frame = InstanceFrame {
+        let mut frame = InstanceFrame {
             request: &request,
-            body: &body,
+            body,
             role,
             storage_arguments: &storage_arguments,
             lifetimes,
@@ -126,7 +128,7 @@ pub fn lower_instances(
         let mut scheduled = lower_instance_frame(
             context,
             program,
-            &frame,
+            &mut frame,
             unions,
             &runtime_unions,
             intrinsics,
@@ -188,7 +190,7 @@ fn prepare_instance_carriers(
     templates: &BodyIrModule,
     program: &mut ProgramContext,
     body: &Body,
-    original_callable: bool,
+    request: &Instance,
     source_indexes: &BTreeMap<&str, usize>,
     files: &[String],
     nominal_instances: &mut Vec<NominalInstance>,
@@ -200,15 +202,17 @@ fn prepare_instance_carriers(
         context.nominal_declarations.extend(declarations);
         *runtime_unions = collect_unions(context);
     }
-    let selection = instance_frame_selection(body, original_callable, source_indexes)?;
+    let selection = instance_frame_selection(body, request.original_callable, source_indexes)?;
     retain_nominal_tables(program, context)?;
-    retain_body_carriers(
+    retain_instance_carriers(
         &program.constructors,
         context,
         intrinsics,
         body,
+        &request.body,
         &files[selection.1],
         &program.recorded,
+        selection.0.checked_role(),
     )?;
     Ok(selection)
 }
@@ -216,7 +220,7 @@ fn prepare_instance_carriers(
 /// One closed instance and the source frame it lowers in.
 struct InstanceFrame<'a> {
     request: &'a Instance,
-    body: &'a Body,
+    body: Body,
     role: DecoratorFrame,
     storage_arguments: &'a [IncanType],
     lifetimes: Vec<Vec<String>>,
@@ -225,13 +229,37 @@ struct InstanceFrame<'a> {
     file: &'a str,
 }
 
+impl InstanceFrame<'_> {
+    /// Keep a live template borrowed through product selection. Only a miss copies its executable fields.
+    /// A frame with a checked lease restores those fields directly from the selected reader.
+    fn attach_live_execution(&mut self, program: &ProgramContext) -> Result<(), String> {
+        if !program
+            .recorded
+            .is_deferred_role(&self.body, self.role.checked_role())?
+        {
+            let template = &self.request.body;
+            self.body.block.stmts.clone_from(&template.block.stmts);
+            self.body.scopes.clone_from(&template.scopes);
+            self.body.panic_facts.clone_from(&template.panic_facts);
+        }
+        Ok(())
+    }
+
+    /// Resolve generator ownership from the template or its authenticated role record after closing the signature.
+    fn is_generator(&self, program: &ProgramContext) -> Result<bool, String> {
+        program
+            .recorded
+            .is_generator_for_role(&self.request.body, self.role.checked_role())
+    }
+}
+
 /// Lower one closed instance frame, preserving its owner signature alongside callable-argument loans. Retain the
 /// frame with the functions it synthesizes and return its own requests.
 #[allow(clippy::too_many_arguments)]
 fn lower_instance_frame(
     context: &BodyIrModule,
     program: &mut ProgramContext,
-    frame: &InstanceFrame<'_>,
+    frame: &mut InstanceFrame<'_>,
     unions: &[IncanType],
     runtime_unions: &[IncanType],
     intrinsics: &mut Vec<EnumDeclaration>,
@@ -260,20 +288,21 @@ fn lower_instance_frame(
                 &program.constructors,
                 &mut inventories.functions,
                 context,
-                frame.body,
+                &frame.body,
                 frame.source,
                 frame.file,
                 intrinsics,
-                program.recorded.is_generator(frame.body)?,
+                frame.is_generator(program)?,
             )?;
             merge_externals(&mut inventories.externals, product.runtime)?;
             return Ok(product.requests);
         }
     }
+    frame.attach_live_execution(program)?;
     let executable = FrameSelection {
         module: context,
         program,
-        body: frame.body,
+        body: &frame.body,
         unions,
         file: frame.file,
         type_arguments: frame.storage_arguments,
@@ -287,7 +316,7 @@ fn lower_instance_frame(
             && let Some(diagnostic) = crate::method_refusals::instance_refusal(
                 program,
                 identity,
-                &crate::classes::function_name(context, frame.body),
+                &crate::classes::function_name(context, &frame.body),
                 &inventories.functions,
                 &refusal,
             )
@@ -331,11 +360,11 @@ fn lower_instance_frame(
         &program.constructors,
         &mut inventories.functions,
         context,
-        frame.body,
+        &frame.body,
         frame.source,
         frame.file,
         intrinsics,
-        program.recorded.is_generator(frame.body)?,
+        frame.is_generator(program)?,
     )?;
     merge_externals(&mut inventories.externals, runtime)?;
     Ok(pending)
