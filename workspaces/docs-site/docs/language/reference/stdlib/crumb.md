@@ -1,10 +1,25 @@
 # std.primitives.crumb reference
 
-This module provides bounded integer and byte framing for Crumb profiles.
+This module provides typed stored-value conversion and bounded integer and byte framing for Crumb profiles.
 
 ```incan
 from std.primitives.crumb import Budget, CrumbError, CrumbFailure, Reader, encode_native_signed, encode_native_unsigned, frame
 ```
+
+## Typed values
+
+`Crumb` is the automatic codec trait for supported stored values. Its conversion methods use an allowance of 67,108,864 bytes, 1,048,576 elements, and 64 active levels of nesting. The standalone functions take one caller-selected `Budget` shared across the operation.
+
+| Signature | Result | Contract |
+| --- | --- | --- |
+| `value.crumble()` | `Result[EncodedCrumb, CrumbError]` | Encode the value's checked fields, including private stored fields. |
+| `Model.from_crumb(crumb: EncodedCrumb)` | `Result[Model, CrumbError]` | Restore the requested model with its compatible declared fields and final validation. |
+| `encode[T with Walk](value: T, budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Encode a supported named value within the supplied allowance. |
+| `decode[T with Reconstruct](crumb: EncodedCrumb, budget: Budget)` | `Result[T, CrumbError]` | Restore the declared type within the supplied allowance. |
+| `EncodedCrumb.read(data: bytes, budget: Budget)` | `Result[EncodedCrumb, CrumbError]` | Retain and admit exactly one canonical envelope from the supplied bytes. |
+| `EncodedCrumb.bytes(self)` | `bytes` | Copy the complete encoded envelope into independent bytes. |
+| `EncodedCrumb.object_hash(self, budget: Budget)` | `Result[str, CrumbError]` | Hash all fields in the written record under `crumb1`. |
+| `EncodedCrumb.canonical_hash(self, budget: Budget)` | `Result[str, CrumbError]` | Hash the canonical projection of the written record under `crumb1`. |
 
 ## Request budget
 
