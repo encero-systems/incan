@@ -414,6 +414,7 @@ fn initializer(
         stmts: statements,
     };
     body.callable_representation = Some(bir::CallableRepresentation {
+        callable_result_dependency: Default::default(),
         function_pointer_locals: builder.function_pointer_locals,
         closure_holding_locals: Vec::new(),
         closure_holding_parameters: Vec::new(),
@@ -614,6 +615,7 @@ fn wrapper(original: &bir::Body, replacement: &bir::StaticDeclaration) -> Option
     let stmts = wrapper_statements(&body, callable, result, global, argument_values);
     body.block = bir::Block { scope, stmts };
     body.callable_representation = Some(bir::CallableRepresentation {
+        callable_result_dependency: Default::default(),
         function_pointer_locals: if matches!(&replacement.ty, IncanType::Function { .. }) {
             vec![callable]
         } else {

@@ -293,6 +293,14 @@ pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &
         parameter.ty = source_nominal_storage(&body.named_type_identities, &parameter.ty)?;
     }
     result.return_type = instantiated_result_type(body, &storage)?;
+    if crate::generic_callables::borrowed_callable_return_slot(&result).is_some()
+        && let IncanType::Function { .. } = result.return_type.callable_view_signature()
+    {
+        result.return_type = generic(
+            incan_semantics_core::BORROWING_CALLABLE_STORAGE.to_owned(),
+            vec![result.return_type.callable_view_signature().clone()],
+        );
+    }
     close_result_requirements(&mut result, names, &storage)?;
     let mut name = body.name.clone();
     for argument in arguments {
@@ -496,7 +504,12 @@ fn owned_callable_parameters(body: &Body, slots: &[i64]) -> Result<Vec<String>, 
 fn owned_callable_argument(argument: &IncanType) -> Result<IncanType, String> {
     match argument {
         IncanType::Function { .. } => return Ok(generic(OWNED_CALLABLE_STORAGE.to_owned(), vec![argument.clone()])),
-        IncanType::Generic { base, args } if base == OWNED_CALLABLE_STORAGE && args.len() == 1 => {
+        IncanType::Generic { base, args }
+            if matches!(
+                base.as_str(),
+                OWNED_CALLABLE_STORAGE | incan_semantics_core::BORROWING_CALLABLE_STORAGE
+            ) && args.len() == 1 =>
+        {
             return Ok(argument.clone());
         }
         _ => {}

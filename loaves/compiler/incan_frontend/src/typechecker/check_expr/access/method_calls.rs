@@ -778,6 +778,33 @@ impl TypeChecker {
         }
         let base_ty = reached.unwrap_or(base_ty);
 
+        if receiver_surface == MemberBindingSurface::Instance && self.has_method_read_decoration(&base_ty, method) {
+            if let Some(ResolvedType::Function(params, result)) =
+                self.check_bound_method_value(call.base, &base_ty, method, span)
+                && type_args.is_empty()
+            {
+                return self.check_function_value_call(
+                    method,
+                    &params,
+                    &result,
+                    None,
+                    ResolvedCallSite {
+                        callee_span: None,
+                        type_args,
+                        args,
+                        span,
+                        expected_return_ty: call.expected_return_ty,
+                    },
+                );
+            }
+            self.check_call_args(args);
+            self.errors.push(crate::diagnostics::CompileError::type_error(
+                format!("Decorated method '{method}' requires a bound receiver and ordinary arguments"),
+                span,
+            ));
+            return ResolvedType::Unknown;
+        }
+
         if let Some(result) = self.resolve_source_method_before_arguments(call, &base_ty, receiver_surface) {
             return result;
         }

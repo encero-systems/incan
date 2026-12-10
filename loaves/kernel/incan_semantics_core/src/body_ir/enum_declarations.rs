@@ -287,4 +287,7 @@ pub struct CallableRepresentation {
     pub closure_holding_parameters: Vec<LocalId>,
     /// The checked return type holds a capturing closure through an opaque `Fn` implementation.
     pub closure_holding_return: bool,
+    /// Checked input dependency of a returned callable.
+    #[serde(default, skip_serializing_if = "super::CallableResultDependency::is_unknown")]
+    pub callable_result_dependency: super::CallableResultDependency,
 }

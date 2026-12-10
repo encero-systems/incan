@@ -205,12 +205,12 @@ impl TypeChecker {
     pub(super) fn apply_user_defined_method_decorator(
         &mut self,
         decorator: &Spanned<Decorator>,
+        callable_ty: ResolvedType,
         binding_ty: ResolvedType,
         method_name: &str,
         receiver: &DecoratedMethodReceiver,
     ) -> ResolvedType {
         let display = Self::decorator_display(&decorator.node);
-        let callable_ty = self.decorator_callable_type(decorator, &display);
 
         // ---- Context: the receiver as the decorator's declared shapes spell it, through any type alias ----
         let (accepted, returned) = match &callable_ty {

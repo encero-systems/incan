@@ -13,7 +13,7 @@ use crate::result_carriers::native_copy_type;
 
 /// The access of a body's direct returned view; a carried view returns an owned carrier and has none.
 pub fn direct_view_access(body: &Body) -> Option<IncanInputAccess> {
-    let view = body.returned_view.as_ref()?;
+    let view = body.explicit_result_dependency()?;
     if view.access != IncanInputAccess::Owned && view.component.is_empty() {
         return Some(view.access);
     }
@@ -76,7 +76,7 @@ pub fn argument_access(accesses: &[IncanInputAccess], count: usize, slot: usize)
 /// Authenticate source-authored input modes; compiler-inferred shared access needs no source permission.
 pub fn validate_source_input_call(module: &BodyIrModule, builder: &Builder, callee: &Body) -> Result<(), String> {
     // A returned view obliges its caller to alias the substituted place under a checked profile.
-    let explicit = callee.returned_view.is_some()
+    let explicit = callee.explicit_result_dependency().is_some()
         || callee.params.iter().any(|parameter| {
             matches!(
                 parameter.input_access,

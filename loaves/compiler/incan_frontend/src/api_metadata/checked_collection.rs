@@ -106,6 +106,7 @@ pub fn collect_checked_api_metadata(
                     ApiProjectedFunction {
                         source_path: alias.target_path.clone(),
                         callable: ApiCallableMetadata {
+                            result_dependency: projected.result_dependency,
                             ownership: projected.ownership,
                             name: alias.name.clone(),
                             anchor: alias.anchor.clone(),

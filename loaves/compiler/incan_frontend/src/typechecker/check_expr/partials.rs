@@ -6,7 +6,7 @@ use super::{
     type_param_subst_map_call_site,
 };
 use crate::symbols::MethodInfo;
-use crate::typechecker::type_info::BoundMethodValue;
+use crate::typechecker::type_info::{BoundMethodValue, MethodReadDecorator};
 
 /// One source method declaration and the owner binders its receiver may close.
 struct MethodValueTarget {
@@ -322,7 +322,8 @@ impl TypeChecker {
         if info.receiver.is_none() {
             return Ok(None);
         }
-        let method_ty = self.method_value_type(&receiver_ty, &receiver_args, &owner_parameters, &info);
+        let bindings = type_param_subst_map_call_site(&owner_parameters, &receiver_args);
+        let method_ty = self.method_value_type(&receiver_ty, &bindings, &info);
         if let Some(identity) = info.identity {
             self.record_nominal_member_identity(&type_name, target.span, identity);
         }
@@ -357,7 +358,8 @@ impl TypeChecker {
         if target.overloaded || !target.info.type_params.is_empty() || target.info.is_async {
             return None;
         }
-        let signature = self.method_value_type(receiver, arguments, &target.owner_parameters, &target.info);
+        let bindings = type_param_subst_map_call_site(&target.owner_parameters, arguments);
+        let signature = self.method_value_type(receiver, &bindings, &target.info);
         let identity = target.info.identity.clone()?;
         let mutable = mode == Receiver::Mutable;
         self.refuse_inaccessible_method(&target.method, &target.info, receiver, span);
@@ -365,6 +367,20 @@ impl TypeChecker {
             self.refuse_write_through_read_only_binding(base, span);
         }
         self.note_native_borrow_body();
+        let close = |ty: &ResolvedType| {
+            substitute_resolved_type(&self.substitute_self_in_resolved_type(ty.clone(), receiver), &bindings)
+        };
+        let read_decorators: Vec<_> = self
+            .bound_method_read_decorators(&target.info)
+            .iter()
+            .map(|application| MethodReadDecorator {
+                target: application.target.clone(),
+                result_dependency: application.result_dependency,
+                type_arguments: application.type_arguments.iter().map(close).collect(),
+                result: close(&application.result),
+            })
+            .collect();
+        let decorated = read_decorators.last().map(|last| last.result.clone());
         self.record_nominal_member_identity(owner, span, identity);
         self.type_info.expressions.bound_method_values.insert(
             span,
@@ -372,6 +388,8 @@ impl TypeChecker {
                 method: target.method,
                 mutable,
                 owned_receiver,
+                undecorated: decorated.as_ref().map(|_| signature.clone()),
+                read_decorators,
             },
         );
         if mutable {
@@ -380,7 +398,30 @@ impl TypeChecker {
                 vec![signature],
             ));
         }
-        Some(signature)
+        decorated.or(Some(signature))
+    }
+
+    /// Select a whole-callable method decorator from the same declaration identity as a method value read.
+    pub(super) fn has_method_read_decoration(&self, receiver: &ResolvedType, member: &str) -> bool {
+        let (ResolvedType::Named(owner) | ResolvedType::Generic(owner, _)) = receiver else {
+            return false;
+        };
+        self.method_value_target(owner, member)
+            .is_some_and(|target| !self.bound_method_read_decorators(&target.info).is_empty())
+    }
+
+    /// Read the checked chain attached to the declaration in this check or to its published method record.
+    fn bound_method_read_decorators<'a>(&'a self, info: &'a MethodInfo) -> &'a [MethodReadDecorator] {
+        info.identity
+            .as_ref()
+            .and_then(|identity| {
+                self.type_info
+                    .declarations
+                    .method_read_decorators
+                    .get(identity)
+                    .or_else(|| self.dependency_method_read_decorators.get(identity))
+            })
+            .map_or(info.read_decorators.as_slice(), Vec::as_slice)
     }
 
     /// Look up the declared member and distinguish a unique declaration from a name with overloads.
@@ -427,25 +468,23 @@ impl TypeChecker {
     fn method_value_type(
         &self,
         receiver_ty: &ResolvedType,
-        receiver_args: &[ResolvedType],
-        type_params: &[String],
+        bindings: &HashMap<String, ResolvedType>,
         info: &MethodInfo,
     ) -> ResolvedType {
-        let bindings = type_param_subst_map_call_site(type_params, receiver_args);
         let params = info
             .params
             .iter()
             .map(|param| CallableParam {
                 ty: substitute_resolved_type(
                     &self.substitute_self_in_resolved_type(param.ty.clone(), receiver_ty),
-                    &bindings,
+                    bindings,
                 ),
                 ..param.clone()
             })
             .collect::<Vec<_>>();
         let ret = substitute_resolved_type(
             &self.substitute_self_in_resolved_type(info.return_type.clone(), receiver_ty),
-            &bindings,
+            bindings,
         );
         ResolvedType::Function(params, Box::new(ret))
     }

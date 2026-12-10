@@ -631,6 +631,7 @@ fn params(values: &[ParamExport]) -> Vec<CallableParam> {
 /// Recover the exact callable signature and separately materializable defaults.
 fn function(value: &FunctionExport) -> Result<CheckedFunctionExport, LibraryManifestError> {
     Ok(CheckedFunctionExport {
+        result_dependency: value.result_dependency,
         ownership: value.ownership.as_ref().map(super::ownership::hydrate).transpose()?,
         name: value.name.clone(),
         emitted_name: value.emitted_name.clone(),
@@ -755,6 +756,11 @@ fn methods(values: &[MethodExport]) -> Result<Vec<CheckedMethod>, LibraryManifes
         .iter()
         .map(|value| {
             Ok(CheckedMethod {
+                read_decorators: value
+                    .read_decorators
+                    .iter()
+                    .map(super::MethodReadDecoratorExport::hydrate)
+                    .collect(),
                 ownership: value.ownership.as_ref().map(super::ownership::hydrate).transpose()?,
                 name: value.name.clone(),
                 canonical: value.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate),

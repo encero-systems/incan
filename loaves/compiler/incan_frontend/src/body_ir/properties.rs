@@ -83,6 +83,7 @@ pub(super) fn lower_getter_body(
         explicit_input_bindings: Vec::new(),
         returned_view: None,
         callable_representation: Some(bir::CallableRepresentation {
+            callable_result_dependency: Default::default(),
             function_pointer_locals: builder.function_pointer_locals,
             closure_holding_locals: builder.closure_holding_locals,
             closure_holding_parameters: Vec::new(),

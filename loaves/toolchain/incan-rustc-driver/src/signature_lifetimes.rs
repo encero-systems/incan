@@ -2,7 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::{error::PlanError, plan::Function};
+use crate::{
+    error::PlanError,
+    plan::{Function, PlanType},
+};
 use rustc_ast as ast;
 use rustc_span::{Ident, Span, Symbol};
 
@@ -174,14 +177,16 @@ pub(crate) fn apply(
         return Err(invalid("generic loan signature arity differs from its declaration"));
     }
     let mut names = BTreeSet::new();
-    for (parameter, loans) in declaration.inputs.iter_mut().zip(signature) {
-        apply_type(&mut parameter.ty, loans, true, span, &mut names).map_err(invalid)?;
+    for ((parameter, logical), loans) in declaration.inputs.iter_mut().zip(&function.parameters).zip(signature) {
+        let owned_object = matches!(logical.ty, PlanType::BorrowingClosure(_));
+        apply_type(&mut parameter.ty, loans, true, owned_object, span, &mut names).map_err(invalid)?;
     }
     if let ast::FnRetTy::Ty(output) = &mut declaration.output {
         if let Some(loans) = signature.last()
             && !(function.retained_result_source >= 0 && !loans.is_empty() && reference_count(output) == 0)
         {
-            apply_type(output, loans, false, span, &mut names).map_err(invalid)?;
+            let owned_object = matches!(function.return_type, PlanType::BorrowingClosure(_));
+            apply_type(output, loans, false, owned_object, span, &mut names).map_err(invalid)?;
         }
     }
     Ok(ast::Generics {
@@ -213,6 +218,7 @@ fn apply_type(
     ty: &mut ast::Ty,
     loans: &[String],
     parameter: bool,
+    owned_object: bool,
     span: Span,
     names: &mut BTreeSet<String>,
 ) -> Result<(), &'static str> {
@@ -220,7 +226,7 @@ fn apply_type(
         return Ok(());
     }
     let mut count = 0;
-    visit_references(ty, false, &mut |_| count += 1);
+    visit_references(ty, owned_object, &mut |_| count += 1);
     let mut target = ty;
     if parameter && count == loans.len() + 1 {
         let ast::TyKind::Ref(None, referent) = &mut target.kind else {
@@ -233,7 +239,7 @@ fn apply_type(
         return Err("generic loan signature reference shape differs from its declaration");
     }
     let mut labels = loans.iter();
-    visit_references(target, false, &mut |lifetime| {
+    visit_references(target, owned_object, &mut |lifetime| {
         if let Some(name) = labels.next().filter(|name| !name.is_empty()) {
             names.insert(name.clone());
             *lifetime = Some(ast::Lifetime {

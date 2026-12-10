@@ -96,9 +96,23 @@ pub fn substitute_property_info(info: &PropertyInfo, map: &HashMap<String, Resol
     }
 }
 
-/// Substitute every parameter and return type in a [`MethodInfo`] using `map`.
+/// Substitute the parameter, return and decorator application types in a [`MethodInfo`] using `map`.
 pub fn substitute_method_info(info: &MethodInfo, map: &HashMap<String, ResolvedType>) -> MethodInfo {
     MethodInfo {
+        read_decorators: info
+            .read_decorators
+            .iter()
+            .map(|application| crate::typechecker::MethodReadDecorator {
+                target: application.target.clone(),
+                result_dependency: application.result_dependency,
+                type_arguments: application
+                    .type_arguments
+                    .iter()
+                    .map(|ty| substitute_resolved_type(ty, map))
+                    .collect(),
+                result: substitute_resolved_type(&application.result, map),
+            })
+            .collect(),
         identity: info.identity.clone(),
         scope: info.scope,
         owner: info.owner.clone(),
@@ -210,6 +224,7 @@ mod tests {
             }],
         );
         let method = MethodInfo {
+            read_decorators: Vec::new(),
             identity: None,
             scope: crate::symbols::MethodScope::Public,
             owner: None,

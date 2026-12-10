@@ -471,6 +471,8 @@ impl CheckedNamespaceInterface {
             retained_nominal_carriers: Arc::new(std::mem::take(&mut converter.retained_nominal_carriers)),
             declaration_callables: Arc::new(std::mem::take(&mut converter.declaration_callables)),
             input_contracts: Arc::new(self.projected_input_contracts()?),
+            // This branch already recovered the same facts in each projected API method.
+            method_read_decorators: None,
             constructor_defaults: Arc::new(self.constructor_defaults.iter().cloned().collect()),
             member_reexports: Arc::new(reexports),
             body_ir_pub_reexports: Arc::default(),

@@ -91,6 +91,7 @@ pub use call_facts::{
     FixedUnpackPlan, IdentKind, IsInstanceTargetInfo, ProtocolArtifacts, ProtocolIterationInfo, ResolvedMethodCall,
     ResolvedMethodDispatch, ResolvedOperatorCall, ResolvedOperatorKind, RustMethodTraitImportUse, RustTraitImportInfo,
 };
+pub(crate) use declaration_artifacts::MethodReadDecorator;
 pub use declaration_artifacts::{
     BodyIrCheckedTraitAdoption, BodyIrClassInheritance, BodyIrDecoratorApplication, BodyIrDecoratorStaticReceiver,
     BodyIrDerivedMethod, CapabilityDeclarationInfo, CheckedSourceBinding, DeclarationArtifacts,

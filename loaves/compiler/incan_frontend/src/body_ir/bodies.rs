@@ -252,6 +252,7 @@ pub(super) fn finish_static_initializer_body(
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view: None,
         callable_representation: Some(bir::CallableRepresentation {
+            callable_result_dependency: Default::default(),
             function_pointer_locals: builder.function_pointer_locals,
             closure_holding_locals: builder.closure_holding_locals,
             closure_holding_parameters: Vec::new(),
@@ -365,6 +366,13 @@ pub(super) fn lower_function_body(
         explicit_input_bindings: std::mem::take(&mut builder.input_local_bindings),
         returned_view,
         callable_representation: Some(bir::CallableRepresentation {
+            callable_result_dependency: lowering_facts
+                .type_info
+                .declarations
+                .callable_result_dependencies
+                .get(&decl_span)
+                .copied()
+                .unwrap_or_default(),
             function_pointer_locals: builder.function_pointer_locals,
             closure_holding_locals: builder.closure_holding_locals,
             closure_holding_parameters: function
@@ -575,6 +583,7 @@ fn method_callable_representation(
     params: &[bir::CallableParam],
 ) -> bir::CallableRepresentation {
     bir::CallableRepresentation {
+        callable_result_dependency: Default::default(),
         function_pointer_locals: std::mem::take(&mut builder.function_pointer_locals),
         closure_holding_locals: std::mem::take(&mut builder.closure_holding_locals),
         closure_holding_parameters: method

@@ -230,6 +230,10 @@ pub struct BoundMethodValue {
     pub mutable: bool,
     /// Whether the receiver is a temporary the bound value owns, as in `make().send`, instead of a place it lends.
     pub owned_receiver: bool,
+    /// The original signature retained when the read result has a decorator's caller-facing signature.
+    pub(crate) undecorated: Option<ResolvedType>,
+    /// Checked decorator applications specialized to this read's receiver and signature.
+    pub(crate) read_decorators: Vec<super::MethodReadDecorator>,
 }
 
 /// One accepted source call's independent inference scope; unresolved and conflicting groups grant no storage.

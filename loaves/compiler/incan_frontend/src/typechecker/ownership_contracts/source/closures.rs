@@ -296,9 +296,41 @@ impl Builder<'_> {
         })
     }
 
+    /// Evaluate the bound receiver and use its loan through the decorator call. An independent result carries
+    /// no receiver loan to the caller, even if an earlier application in the chain retained it.
+    fn evaluate_method_capture(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<EvaluatedCaptures, Unavailable> {
+        use incan_semantics_core::body_ir::CallableResultDependency;
+
+        let selected = &self.checker.type_info.expressions.bound_method_values[&expression.span];
+        let independent = selected
+            .read_decorators
+            .iter()
+            .any(|application| application.result_dependency == CallableResultDependency::Independent);
+        let mut captured = self.evaluate_method_receiver(expression, incoming)?;
+        if independent {
+            for path in captured.borrowed.drain(..) {
+                captured.incoming = self.event(
+                    captured.incoming,
+                    Event::Access {
+                        place: path.place,
+                        access: Access::Read,
+                        through: path.through,
+                    },
+                    expression.span,
+                );
+            }
+            captured.loans.clear();
+        }
+        Ok(captured)
+    }
+
     /// A place lends its receiver to the bound callable. A temporary is evaluated once and transfers into the
     /// bound callable together with any dependencies carried by its value.
-    fn evaluate_method_capture(
+    fn evaluate_method_receiver(
         &mut self,
         expression: &Spanned<Expr>,
         incoming: Vec<usize>,

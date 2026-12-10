@@ -62,10 +62,10 @@ pub use hir::{
 };
 pub use types::{
     AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, AbiV0RuntimeRequirement, AbiV0TypeFacts,
-    AbiV0TypeIdentity, IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType,
-    MUTABLE_CALLABLE_STORAGE, OPTIONAL_CALLABLE_INPUT, OWNED_CALLABLE_STORAGE, RuntimeBuiltinType, RuntimeCarrier,
-    function_type, generic, native_array_type, rust_tuple_arity, substitute_type_parameters,
-    write_rust_type_with_nominal_names,
+    AbiV0TypeIdentity, BORROWING_CALLABLE_STORAGE, IncanCallableParam, IncanCallableParamKind, IncanInputAccess,
+    IncanPrimitiveType, IncanType, MUTABLE_CALLABLE_STORAGE, OPTIONAL_CALLABLE_INPUT, OWNED_CALLABLE_STORAGE,
+    RuntimeBuiltinType, RuntimeCarrier, function_type, generic, native_array_type, rust_tuple_arity,
+    substitute_type_parameters, write_rust_type_with_nominal_names,
 };
 
 /// Stable feature key used by parser handoff and semantics dispatch.

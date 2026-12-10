@@ -145,7 +145,7 @@ pub fn lower_function(
         // A carried view's carrier is an ordinary owned result whose carrying payload already holds the borrow.
         builder.returned_view = access;
     }
-    if let Some(view) = &body.returned_view {
+    if let Some(view) = body.explicit_result_dependency() {
         builder.carries_view =
             view.access != IncanInputAccess::Owned && (view.carried.is_some() || !view.component.is_empty());
     }
@@ -223,8 +223,15 @@ fn attach_signature_loans(
     file: &str,
     type_arguments: &[IncanType],
 ) -> Result<(), crate::method_refusals::FrameRefusal> {
+    if matches!(function.return_type, PlanType::BorrowingClosure(_)) {
+        let source = crate::generic_callables::borrowed_callable_return_slot(body)
+            .ok_or("borrowed callable result has no exact captured parameter")?;
+        function.signature_lifetimes = vec![Vec::new(); function.parameters.len() + 1];
+        function.signature_lifetimes[source].push("callable".into());
+        function.signature_lifetimes[function.parameters.len()].push("callable".into());
+    }
     // A returned view's result shares its source parameter's loan; instances recompute the same relation.
-    if let Some(view) = &body.returned_view
+    if let Some(view) = body.explicit_result_dependency()
         && view.access != IncanInputAccess::Owned
     {
         function.signature_lifetimes = signature_lifetimes(body, type_arguments)?;

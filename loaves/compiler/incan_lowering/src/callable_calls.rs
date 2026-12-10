@@ -181,9 +181,9 @@ fn lower_type_parameter_call(
 ) -> Result<(), String> {
     static_receiver_owner(builder, module, target)?;
     let indexed = indexed_static_type_arguments(builder.constructors(), target)?;
-    let closed = checked_type_arguments(builder, &indexed)?;
+    let mut closed = checked_type_arguments(builder, &indexed)?;
     let typed_body = instantiate(body, &closed, &[])?;
-    let owned = owned_callable_slots(builder, body, &typed_body, arguments, &target.binding, 0)?;
+    let owned = owned_callable_slots(builder, body, &typed_body, arguments, &target.binding, 0, &mut closed)?;
     let mut concrete_body = if owned.is_empty() {
         typed_body
     } else {
@@ -322,7 +322,7 @@ pub fn lower_callable_result(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let mut owned_closure = false;
-    if let PlanType::Closure(_) = result_type {
+    if matches!(result_type, PlanType::Closure(_) | PlanType::BorrowingClosure(_)) {
         // The destination's function type takes the returned closure's own boxed representation.
         if output.projection != incan_mir_plan_native::Projection::Whole {
             return Err("unsupported Body IR projected closure result".into());

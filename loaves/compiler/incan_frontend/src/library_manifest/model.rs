@@ -47,10 +47,10 @@ use checked_conversion::{
 pub use checked_conversion::{param_default_from_checked, params_from_checked};
 pub use declaration_exports::{
     ClassExport, ConstExport, EnumExport, EnumValueExport, EnumValueTypeExport, EnumVariantAliasExport,
-    EnumVariantExport, FieldRequirementExport, FunctionExport, MethodExport, ModelExport, NewtypeConstraintExport,
-    NewtypeConstraintKeyExport, NewtypeExport, ParamDefaultCallArgExport, ParamDefaultCallSignatureExport,
-    ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport, StaticExport, TraitExport,
-    TypeAliasExport,
+    EnumVariantExport, FieldRequirementExport, FunctionExport, MethodExport, MethodReadDecoratorExport, ModelExport,
+    NewtypeConstraintExport, NewtypeConstraintKeyExport, NewtypeExport, ParamDefaultCallArgExport,
+    ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport,
+    StaticExport, TraitExport, TypeAliasExport,
 };
 pub(in crate::library_manifest) use identity_graph::legacy_library_contract_metadata;
 use identity_graph::legacy_library_identity_graph;

@@ -69,6 +69,7 @@ fn compiler_registry_materializers_cross_compiled_provider_boundaries() {
 #[test]
 fn projected_callable_alias_retains_provider_default_flags() -> Result<(), String> {
     let info = FunctionInfo {
+        result_dependency: Default::default(),
         params: vec![CallableParam::named_with_default(
             "level",
             ResolvedType::Int,
@@ -116,6 +117,7 @@ fn canonical(name: &str) -> CanonicalSymbolId {
 #[test]
 fn a_renamed_export_keeps_its_kind_and_renames_the_projected_callable_issue1298() -> Result<(), String> {
     let function = CheckedFunctionExport {
+        result_dependency: Default::default(),
         ownership: None,
         name: "compute".to_string(),
         emitted_name: Some("compute".to_string()),

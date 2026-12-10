@@ -211,6 +211,7 @@ impl TypeChecker {
             SymbolKind::Function(info) => {
                 if self.decorator_callable_span == Some(span) {
                     self.decorator_callable_type_params = info.type_params.clone();
+                    self.decorator_callable_result_dependency = info.result_dependency;
                 }
                 if !info.type_params.is_empty() {
                     // A local partial instantiates the generic function it names (RFC 084); anywhere else a generic

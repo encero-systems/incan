@@ -409,6 +409,11 @@ pub(super) fn receiver_from_checked(receiver: Option<crate::ast::Receiver>) -> O
 /// Convert checked method metadata into manifest method metadata.
 pub(super) fn method_from_checked(package_name: &str, method: &crate::library_exports::CheckedMethod) -> MethodExport {
     let mut projected = MethodExport {
+        read_decorators: method
+            .read_decorators
+            .iter()
+            .map(|application| super::MethodReadDecoratorExport::from_checked(application, Some(package_name)))
+            .collect(),
         ownership: method
             .ownership
             .as_ref()
@@ -479,6 +484,7 @@ pub(super) fn property_from_checked(package_name: &str, property: &CheckedProper
 /// Convert a checked source function export into manifest metadata, including the materializable default subset.
 pub(crate) fn function_export_from_checked(package_name: &str, export: &CheckedFunctionExport) -> FunctionExport {
     let mut projected = FunctionExport {
+        result_dependency: export.result_dependency,
         ownership: export
             .ownership
             .as_ref()

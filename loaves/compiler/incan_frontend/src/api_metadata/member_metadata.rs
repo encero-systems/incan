@@ -37,6 +37,7 @@ pub(super) fn methods(
         };
         let docstring = method.node.body.as_ref().and_then(|body| function_docstring(body));
         let mut callable = ApiCallableMetadata {
+            result_dependency: Default::default(),
             ownership: checked_api_ownership(checked.ownership.as_ref(), checker),
             name: checked.name.clone(),
             anchor: anchor(module_path, &format!("{owner}.{}", checked.name), method.span),
@@ -55,6 +56,7 @@ pub(super) fn methods(
             &mut callable.return_type,
         );
         out.push(ApiMethod {
+            read_decorators: checked_method_read_decorators(checked),
             ownership: callable.ownership.clone(),
             name: callable.name.clone(),
             canonical: canonical_identity_export(checked.canonical.as_ref()),
@@ -126,6 +128,7 @@ fn method_without_source_body(
     let mut return_type = type_ref_from_resolved(&checked.return_type);
     crate::library_manifest::ownership::mark_types(ownership.as_ref(), &mut params, &mut return_type);
     ApiMethod {
+        read_decorators: checked_method_read_decorators(checked),
         ownership,
         name: checked.name.clone(),
         canonical: canonical_identity_export(checked.canonical.as_ref()),
@@ -146,6 +149,15 @@ fn method_without_source_body(
         has_body: checked.has_body,
         made_private: checked.made_private.as_ref().map(Into::into),
     }
+}
+
+/// Keep source identities when projecting a checked API for an editable module or a package.
+fn checked_method_read_decorators(checked: &CheckedMethod) -> Vec<crate::library_manifest::MethodReadDecoratorExport> {
+    checked
+        .read_decorators
+        .iter()
+        .map(|application| crate::library_manifest::MethodReadDecoratorExport::from_checked(application, None))
+        .collect()
 }
 
 /// Remove the checked method that best matches one AST method declaration.

@@ -26,6 +26,7 @@ pub fn scalar_storage_place(locals: &[Local], reference_values: &[i64], source: 
                     | PlanType::StaticText
                     | PlanType::StaticBytes
                     | PlanType::Closure(_)
+                    | PlanType::BorrowingClosure(_)
                     | PlanType::ExclusiveClosure(_)
             )
         {

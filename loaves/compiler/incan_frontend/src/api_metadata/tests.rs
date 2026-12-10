@@ -626,6 +626,7 @@ pub class Writer:
         .ok_or_else(|| "expected class declaration".to_string())?;
     let checked_methods = vec![
         CheckedMethod {
+            read_decorators: Vec::new(),
             ownership: None,
             name: "write".to_string(),
             canonical: None,
@@ -652,6 +653,7 @@ pub class Writer:
             made_private: None,
         },
         CheckedMethod {
+            read_decorators: Vec::new(),
             ownership: None,
             name: "write".to_string(),
             canonical: None,
@@ -755,6 +757,7 @@ pub class Parser:
         .ok_or_else(|| "expected class declaration".to_string())?;
     let checked_methods = vec![
         CheckedMethod {
+            read_decorators: Vec::new(),
             ownership: None,
             name: "parse".to_string(),
             canonical: None,
@@ -774,6 +777,7 @@ pub class Parser:
             made_private: None,
         },
         CheckedMethod {
+            read_decorators: Vec::new(),
             ownership: None,
             name: "parse".to_string(),
             canonical: None,

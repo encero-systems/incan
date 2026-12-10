@@ -48,15 +48,19 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
 
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
-    namespace_descriptions_for_signature(true)
+    namespace_descriptions_for_signature(true, true, true)
 }
 
-/// Keep the original reference dictionary when a namespace has no rich callable parameters.
-pub(crate) fn namespace_descriptions_for_signature(rich: bool) -> Vec<Description> {
+/// Select extended descriptions only for namespaces that publish their additional facts.
+pub(crate) fn namespace_descriptions_for_signature(
+    rich: bool,
+    method_reads: bool,
+    result_dependencies: bool,
+) -> Vec<Description> {
     vec![
         shape_access_mode(),
         shape_api_alias(),
-        shape_api_callable_metadata(),
+        shape_api_callable_metadata(result_dependencies),
         shape_api_class(),
         shape_api_const(),
         shape_api_declaration(),
@@ -66,8 +70,8 @@ pub(crate) fn namespace_descriptions_for_signature(rich: bool) -> Vec<Descriptio
         shape_api_enum(),
         shape_api_enum_variant(),
         shape_api_enum_variant_alias(),
-        shape_api_function(),
-        shape_api_method(),
+        shape_api_function(result_dependencies),
+        shape_api_method(method_reads),
         shape_api_model(),
         shape_api_newtype(),
         shape_api_partial(),
@@ -147,9 +151,62 @@ pub(crate) fn namespace_descriptions_for_signature(rich: bool) -> Vec<Descriptio
     ]
 }
 
+/// Field identity of a checked method's read-time applications.
+pub(crate) const METHOD_READ_DECORATORS: u64 = 0xdd455b3cb6fd;
+
+/// Position of the ApiMethod description in the alphabetical namespace dictionary above.
+pub(crate) const API_METHOD_DESCRIPTION: usize = 13;
+
+/// Describe the ApiMethod field extension for checked read-time decorator applications.
+pub(crate) fn decorated_method_description() -> Description {
+    shape_api_method(true)
+}
+
 /// Describe the one added TypeRef variant for namespaces and callable publications that use it.
 pub(crate) fn rich_type_ref_description() -> Description {
     shape_type_ref(true)
+}
+
+/// Selector of a checked callable result dependency in a declaration record.
+pub(crate) const CALLABLE_RESULT_DEPENDENCY: u64 = 0x9045aed7e19c;
+
+/// Dictionary slots whose descriptions gain a callable result field when the declaration publishes a proof.
+pub(crate) const API_CALLABLE_DESCRIPTION: usize = 2;
+/// Dictionary slot of the checked API function description.
+pub(crate) const API_FUNCTION_DESCRIPTION: usize = 12;
+
+/// Supply the two callable declaration extensions to a reader that also admits the old descriptions.
+pub(crate) fn callable_result_api_descriptions() -> [(usize, Description); 2] {
+    [
+        (API_CALLABLE_DESCRIPTION, shape_api_callable_metadata(true)),
+        (API_FUNCTION_DESCRIPTION, shape_api_function(true)),
+    ]
+}
+
+/// Describe the result proof only when at least one declaration publishes it. Unrelated checked products retain
+/// their original description dictionary and canonical hash.
+pub(crate) fn callable_result_description(
+    identity: &[u8],
+    path: &str,
+    mut fields: Vec<ModelField>,
+    includes_dependency: bool,
+) -> Description {
+    if !includes_dependency {
+        return model_description(identity, path, &fields);
+    }
+    fields.push(ModelField::new(
+        b"\x90\x45\xae\xd7\xe1\x9c",
+        "result_dependency",
+        "list<option<u64>>",
+    ));
+    crate::crumb_rows::model_description_with(identity, path, &fields, |field| {
+        let absence = if field.identity == CALLABLE_RESULT_DEPENDENCY.to_be_bytes()[2..] {
+            "empty"
+        } else {
+            "required"
+        };
+        crate::crumb_rows::description_field_with_absence(field, absence)
+    })
 }
 
 /// The root selector of a checked namespace interface row.

@@ -81,6 +81,27 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             scope,
             hir_span: hir_span(span),
         };
+        if self
+            .type_info
+            .expressions
+            .bound_method_values
+            .get(&span)
+            .is_some_and(|selected| selected.undecorated.is_some())
+        {
+            let callee = ast::Spanned::new(ast::Expr::Field(Box::new(recv.clone()), name.to_owned()), span);
+            if let Some(bir::Operand::Place(bound)) =
+                self.lower_bound_method_value(&callee, recv, scope, call.hir_span, out)
+                && let Some(local) = bound.place.local_id()
+            {
+                return self.lower_local_callable_value(&callee, name, local, &call, out);
+            }
+            return self.unsupported_operand(
+                "decorated method read without local callable storage".into(),
+                scope,
+                call.hir_span,
+                out,
+            );
+        }
         if self.is_scalar_copy_clone(recv, name, type_args, args) {
             return self.lower_expr_to_operand(recv, scope, out);
         }

@@ -385,6 +385,7 @@ pub fn reference_capture(ty: &PlanType) -> bool {
             | PlanType::TupleRef(_)
             | PlanType::ZipIteratorRef(..)
             | PlanType::ScalarRef(_)
+            | PlanType::BorrowingClosureRef(_)
     )
 }
 
@@ -396,7 +397,9 @@ pub fn exclusive_capture(ty: &PlanType) -> bool {
 
 /// Identify capture fields that borrow storage retained outside a reusable closure's environment.
 pub fn borrowed_capture(ty: &PlanType) -> bool {
-    reference_capture(ty) || exclusive_capture(ty) || matches!(ty, PlanType::ClosureRef(_))
+    reference_capture(ty)
+        || exclusive_capture(ty)
+        || matches!(ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosure(_))
 }
 
 /// Select owned text, collection, callable, model, enum and zip snapshots for construction, validation and invocation.
@@ -413,6 +416,7 @@ pub fn owned_capture(ty: &PlanType) -> bool {
             | PlanType::Model(..)
             | PlanType::Enum(..)
             | PlanType::Closure(_)
+            | PlanType::BorrowingClosure(_)
             | PlanType::NativeClosure(..)
             | PlanType::ZipIterator(..)
     )

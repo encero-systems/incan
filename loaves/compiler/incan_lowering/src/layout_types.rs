@@ -180,8 +180,10 @@ fn generic_source_type(
     if let Some(value) = explicit_ownership_type(constructors, nominals, enums, unions, base, arguments, intrinsics)? {
         return Ok(Some(value));
     }
-    if matches!(base, OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE)
-        && let [contract] = arguments
+    if matches!(
+        base,
+        OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE | incan_semantics_core::BORROWING_CALLABLE_STORAGE
+    ) && let [contract] = arguments
     {
         let IncanType::Function { params, .. } = contract else {
             return Err("invalid owned callable storage signature".into());
@@ -194,10 +196,10 @@ fn generic_source_type(
                 *physical = resolve(&optional_input(parameter.ty.clone()))?;
             }
         }
-        let callable = if base == MUTABLE_CALLABLE_STORAGE {
-            PlanType::ExclusiveClosure(signature)
-        } else {
-            PlanType::Closure(signature)
+        let callable = match base {
+            MUTABLE_CALLABLE_STORAGE => PlanType::ExclusiveClosure(signature),
+            incan_semantics_core::BORROWING_CALLABLE_STORAGE => PlanType::BorrowingClosure(signature),
+            _ => PlanType::Closure(signature),
         };
         return Ok(Some(callable));
     }
@@ -269,14 +271,9 @@ fn callable_result(
     declarations: &[NominalDeclaration],
     receiver: &IncanType,
 ) -> Result<IncanType, String> {
-    let (name, arguments) = match receiver {
+    let (name, arguments) = match receiver.callable_view_signature() {
         IncanType::Function { return_type, .. } => return Ok(return_type.as_ref().clone()),
         IncanType::Ref(inner) | IncanType::RefMut(inner) => return callable_result(constructors, declarations, inner),
-        IncanType::Generic { base, args }
-            if matches!(base.as_str(), OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE) && args.len() == 1 =>
-        {
-            return callable_result(constructors, declarations, &args[0]);
-        }
         IncanType::Named(name) => (name, &[][..]),
         IncanType::Generic { base, args } => (base, args.as_slice()),
         _ => return Err(format!("invalid Body IR callable result receiver {receiver}")),

@@ -1,0 +1,28 @@
+# behavior: A decorator returning a callable through an opaque call keeps the bound method's receiver loan.
+# expect-diagnostic: INCAN-T0126
+
+def erased(callback: Callable[(value: int) -> int]) -> Callable[(value: int) -> int]:
+    return callback
+
+
+def retain[F with Callable[(value: int) -> int]](callback: F) -> Callable[(value: int) -> int]:
+    wrapper: Callable[(value: int) -> int] = (value) => callback(value)
+    return erased(wrapper)
+
+
+class Counter:
+    pub value: int
+
+    @retain
+    pub def read(self, value: int) -> int:
+        return self.value + value
+
+    pub def bump(mut self) -> None:
+        self.value += 1
+
+
+def main() -> None:
+    mut counter = Counter(value=4)
+    read = counter.read
+    counter.bump()
+    println(read(3))

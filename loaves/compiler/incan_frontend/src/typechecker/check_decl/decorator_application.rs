@@ -7,6 +7,7 @@ use super::{
     Span, Spanned, Symbol, SymbolKind, SymbolTable, TypeChecker, TypeInfo, VariableInfo, errors,
     function_info_callable_type, method_info_callable_type, substitute_resolved_type,
 };
+use crate::typechecker::type_info::MethodReadDecorator;
 
 impl TypeChecker {
     /// Apply RFC 036 user-defined decorators to a top-level function binding after its body has been checked.
@@ -68,6 +69,7 @@ impl TypeChecker {
                     if let Some(overload) = overloads.iter_mut().find(|overload| overload.span == span)
                         && let ResolvedType::Function(params, ret) = binding_ty
                     {
+                        overload.info.result_dependency = Default::default();
                         overload.info.params = params;
                         overload.info.return_type = *ret;
                     }
@@ -146,10 +148,70 @@ impl TypeChecker {
         let receiver = DecoratedMethodReceiver::new(owner, method.receiver);
         let original_binding_ty = method_info_callable_type(&method_info, receiver.surface_param());
         let mut binding_ty = original_binding_ty.clone();
+        let mut applied = Vec::<MethodReadDecorator>::new();
+        let mut legacy = false;
         for decorator in method.decorators.iter().rev() {
-            if self.is_user_defined_decorator_candidate(&decorator.node) {
-                binding_ty = self.apply_user_defined_method_decorator(decorator, binding_ty, &method.name, &receiver);
+            if !self.is_user_defined_decorator_candidate(&decorator.node) {
+                continue;
             }
+            let display = Self::decorator_display(&decorator.node);
+            let callable = self.decorator_callable_type(decorator, &display);
+            if method.receiver == Some(crate::ast::Receiver::Immutable)
+                && !decorator.node.is_call
+                && Self::whole_callable_wrapper(&callable)
+                && !legacy
+            {
+                let input = applied.last().map_or_else(
+                    || ResolvedType::Function(method_info.params.clone(), Box::new(method_info.return_type.clone())),
+                    |last| last.result.clone(),
+                );
+                let result = self.apply_decorator_callable(&display, callable, input, &method.name, decorator.span);
+                let Some(application) = self
+                    .type_info
+                    .declarations
+                    .body_ir_decorator_applications
+                    .remove(&decorator.span)
+                else {
+                    return;
+                };
+                let Some(target) = self
+                    .type_info
+                    .resolved_identity(decorator.span)
+                    .filter(|target| target.kind == SemanticSourceTargetKind::Function)
+                    .cloned()
+                else {
+                    self.errors.push(crate::diagnostics::CompileError::type_error(
+                        format!("Method decorator '@{display}' must resolve to a declared generic function"),
+                        decorator.span,
+                    ));
+                    return;
+                };
+                applied.push(MethodReadDecorator {
+                    target,
+                    result_dependency: self.decorator_callable_result_dependency,
+                    type_arguments: application.factory_type_args,
+                    result,
+                });
+            } else if applied.is_empty() {
+                binding_ty =
+                    self.apply_user_defined_method_decorator(decorator, callable, binding_ty, &method.name, &receiver);
+                legacy = true;
+            } else {
+                self.errors.push(crate::diagnostics::CompileError::type_error(
+                    "A method read decorator needs another whole-callable decorator at this position".into(),
+                    decorator.span,
+                ));
+                return;
+            }
+        }
+        if !applied.is_empty()
+            && let Some(identity) = method_info.identity
+        {
+            self.type_info
+                .declarations
+                .method_read_decorators
+                .insert(identity, applied);
+            return;
         }
 
         let ResolvedType::Function(params, ret) = binding_ty.clone() else {
@@ -168,6 +230,16 @@ impl TypeChecker {
         method_info.params = surface_params.to_vec();
         method_info.return_type = *ret;
         self.replace_method_info(owner, &method.name, method_info);
+    }
+
+    /// Select a generic decorator of the whole callable whose result has a distinct declared type.
+    /// The generic identity spelling remains part of the declaration decorator path.
+    fn whole_callable_wrapper(ty: &ResolvedType) -> bool {
+        let ResolvedType::Function(parameters, result) = ty else {
+            return false;
+        };
+        matches!(parameters.as_slice(), [parameter] if matches!(parameter.ty, ResolvedType::TypeVar(_))
+            && parameter.ty != **result)
     }
 
     /// Return the method metadata currently visible for an owner and method name.
@@ -241,6 +313,7 @@ impl TypeChecker {
         display: &str,
     ) -> ResolvedType {
         self.decorator_callable_type_params.clear();
+        self.decorator_callable_result_dependency = Default::default();
         self.type_info
             .declarations
             .body_ir_decorator_static_receivers

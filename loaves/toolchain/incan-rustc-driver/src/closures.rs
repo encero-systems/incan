@@ -48,6 +48,11 @@ pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Gene
 
 /// Preserve a constructor capture's type while naming each outer reference lifetime independently.
 pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span: Span) -> Box<ast::Ty> {
+    if borrowing_constructor(function).is_some()
+        && let PlanType::BorrowingClosure(signature) = &function.parameters[index].ty
+    {
+        return declarations::borrowing_closure_ast(signature, false, "'closure", span);
+    }
     let mut ty = crate::futures::constructor_parameter_type(function, index, span);
     if borrowing_constructor(function).is_some()
         && let ast::TyKind::Ref(region, _) = &mut ty.kind
@@ -278,6 +283,8 @@ pub(crate) enum CaptureTransfer {
     Reborrow,
     /// Lend the owned receiver's storage for one invocation.
     BorrowOwned,
+    /// Lend an owned borrowing callback to the wrapper once for each invocation.
+    BorrowSharedOwner,
     /// Give a reusable snapshot's lifted call its own owned value.
     Clone,
     /// Pass an independently copyable value.
@@ -308,6 +315,12 @@ pub(crate) fn capture_transfer(function: &Function, lifted: Option<&Function>, s
             .is_some_and(|parameter| loans_owned_receiver(capture, &parameter.ty))
     {
         CaptureTransfer::BorrowOwned
+    } else if matches!(capture, PlanType::BorrowingClosure(_))
+        && lifted.and_then(|callee| callee.parameters.get(slot)).is_some_and(|parameter| {
+            matches!(&parameter.ty, PlanType::ScalarRef(referent) if matches!(referent.as_slice(), [value] if value == capture))
+        })
+    {
+        CaptureTransfer::BorrowSharedOwner
     } else if crate::plan::owned_capture(capture.clone()) {
         CaptureTransfer::Clone
     } else {
@@ -392,13 +405,18 @@ pub fn callback<'tcx>(
         );
         let node = match capture_transfer(constructor_function, lifted_function, index) {
             CaptureTransfer::Move => mir::Operand::Move(field),
-            transfer @ (CaptureTransfer::Reborrow | CaptureTransfer::BorrowOwned) => {
-                let (referent, reference_type) = if matches!(transfer, CaptureTransfer::Reborrow) {
-                    (field.project_deeper(&[mir::ProjectionElem::Deref], tcx), ty)
-                } else {
-                    (field, ty::Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, ty))
+            transfer @ (CaptureTransfer::Reborrow
+            | CaptureTransfer::BorrowOwned
+            | CaptureTransfer::BorrowSharedOwner) => {
+                let mutable = !matches!(transfer, CaptureTransfer::BorrowSharedOwner);
+                let (referent, reference_type) = match transfer {
+                    CaptureTransfer::Reborrow => (field.project_deeper(&[mir::ProjectionElem::Deref], tcx), ty),
+                    CaptureTransfer::BorrowSharedOwner => {
+                        (field, ty::Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, ty))
+                    }
+                    _ => (field, ty::Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, ty)),
                 };
-                let (loan, reference) = borrow_capture(tcx, &mut body, referent, reference_type, span);
+                let (loan, reference) = borrow_capture(tcx, &mut body, referent, reference_type, mutable, span);
                 loans.push(loan);
                 mir::Operand::Move(reference.into())
             }
@@ -442,16 +460,18 @@ fn borrow_capture<'tcx>(
     body: &mut mir::Body<'tcx>,
     referent: mir::Place<'tcx>,
     ty: ty::Ty<'tcx>,
+    mutable: bool,
     span: Span,
 ) -> (mir::Statement<'tcx>, mir::Local) {
     let local = body.local_decls.push(mir::LocalDecl::new(ty, span));
-    let value = mir::Rvalue::Ref(
-        tcx.lifetimes.re_erased,
+    let access = if mutable {
         mir::BorrowKind::Mut {
             kind: mir::MutBorrowKind::Default,
-        },
-        referent,
-    );
+        }
+    } else {
+        mir::BorrowKind::Shared
+    };
+    let value = mir::Rvalue::Ref(tcx.lifetimes.re_erased, access, referent);
     let loan = mir::Statement::new(
         mir::SourceInfo::outermost(span),
         mir::StatementKind::Assign(Box::new((local.into(), value))),

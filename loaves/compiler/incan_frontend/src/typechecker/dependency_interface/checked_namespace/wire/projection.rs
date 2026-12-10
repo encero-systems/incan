@@ -15,7 +15,7 @@ model! { ApiAlias {
     projected_type: 0xf7ea57604f28,
 } }
 
-model! { ApiCallableMetadata {
+model_with_empty! { ApiCallableMetadata {
     ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     anchor: 0x79bfb0e2ba76,
@@ -24,6 +24,7 @@ model! { ApiCallableMetadata {
     params: 0xa20b52fae57c,
     return_type: 0x407ddf95ec74,
     is_async: 0x4e13cb86ec33,
+    ; result_dependency: 0x9045aed7e19c,
 } }
 
 model! { ApiClass {
@@ -110,7 +111,7 @@ model! { ApiEnumVariantAlias {
     target: 0x34a04005bcaf,
 } }
 
-model! { ApiFunction {
+model_with_empty! { ApiFunction {
     ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     anchor: 0x79bfb0e2ba76,
@@ -121,9 +122,10 @@ model! { ApiFunction {
     params: 0xa20b52fae57c,
     return_type: 0x407ddf95ec74,
     is_async: 0x4e13cb86ec33,
+    ; result_dependency: 0x9045aed7e19c,
 } }
 
-model! { ApiMethod {
+model_with_empty! { ApiMethod {
     ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     canonical: 0x0deeb8fa1dbb,
@@ -140,6 +142,7 @@ model! { ApiMethod {
     is_async: 0x4e13cb86ec33,
     has_body: 0x44aa6cc35675,
     made_private: 0x745f562ac40d,
+    ; read_decorators: 0xdd455b3cb6fd,
 } }
 
 model! { ApiModel {

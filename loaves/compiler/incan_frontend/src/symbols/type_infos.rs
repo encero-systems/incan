@@ -496,6 +496,9 @@ pub struct PropertyInfo {
 /// Method information
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MethodInfo {
+    /// A published method's checked read-time decorator applications in execution order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) read_decorators: Vec<crate::typechecker::MethodReadDecorator>,
     /// Canonical identity of the source method declaration, when declaration provenance is available.
     pub identity: Option<CanonicalSymbolId>,
     /// Where the method may be called from (#2570).

@@ -485,7 +485,15 @@ fn lift_closure(
     };
     let mut arguments = match owned_receiver {
         Some(receiver) => vec![receiver.clone()],
-        None => captures.to_vec(),
+        None => captures
+            .iter()
+            .map(|storage| match storage {
+                PlanType::BorrowingClosure(_) if !closure.consumes_environment => {
+                    PlanType::ScalarRef(vec![storage.clone()])
+                }
+                _ => storage.clone(),
+            })
+            .collect(),
     };
     arguments.extend_from_slice(inputs);
     let count = plan_index(arguments.len());

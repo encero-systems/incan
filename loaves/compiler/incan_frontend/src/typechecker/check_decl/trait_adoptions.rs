@@ -881,6 +881,7 @@ impl TypeChecker {
             origin_module_path: self.standard_declaring_module(&owner),
             implementation_type_params: Vec::new(),
             info: MethodInfo {
+                read_decorators: Vec::new(),
                 identity: Some(identity),
                 scope: crate::symbols::MethodScope::Public,
                 owner: None,

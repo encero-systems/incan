@@ -185,7 +185,7 @@ fn signature_with_layouts(
     });
     // 3. A returned view's reference shares its source parameter's outer borrow, and nothing else. A direct view's
     // reference is the result itself; a carried view's is the first reference of its carrying payload.
-    if let Some(view) = &body.returned_view
+    if let Some(view) = body.explicit_result_dependency()
         && view.access != IncanInputAccess::Owned
     {
         let slot = view.slot;

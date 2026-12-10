@@ -217,6 +217,7 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
         ty,
         Scalar::FunctionPointer(_)
             | Scalar::Closure(_)
+            | Scalar::BorrowingClosure(_)
             | Scalar::ExclusiveClosure(_)
             | Scalar::LendingClosure(_)
             | Scalar::Tuple(_)

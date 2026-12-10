@@ -347,9 +347,11 @@ pub(super) fn lifted_closure_signature(
         .iter()
         .enumerate()
         .map(|(slot, parameter)| {
-            let owned_receiver = function.parameters.get(slot).filter(|capture| {
-                matches!(function.return_type, PlanType::ExclusiveClosure(_))
-                    && crate::closures::loans_owned_receiver(&capture.ty, &parameter.ty)
+            let owned_receiver = function.parameters.get(slot).filter(|_| {
+                matches!(
+                    crate::closures::capture_transfer(function, Some(lifted), slot),
+                    crate::closures::CaptureTransfer::BorrowOwned | crate::closures::CaptureTransfer::BorrowSharedOwner
+                )
             });
             scalar(owned_receiver.map_or(&parameter.ty, |capture| &capture.ty))
         })

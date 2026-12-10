@@ -1,13 +1,16 @@
 //! Method, parameter, function, type alias, model, class, trait, enum, newtype, const and static exports.
 
 use super::{
-    CanonicalIdentityExport, Deserialize, FieldExport, MadePrivateExport, MemberVisibilityExport,
+    CanonicalIdentityExport, CanonicalSymbolId, Deserialize, FieldExport, MadePrivateExport, MemberVisibilityExport,
     NewtypePrimitiveConstraint, PropertyExport, ReceiverExport, Serialize, TypeBoundExport, TypeParamExport, TypeRef,
 };
 
 /// Exported method signature metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MethodExport {
+    /// Checked applications of whole-callable decorators when a reader binds the method.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_decorators: Vec<MethodReadDecoratorExport>,
     /// Checked explicit access and result-source metadata; absence leaves the ordinary inferred contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<super::ownership::OwnershipExport>,
@@ -33,6 +36,66 @@ pub struct MethodExport {
     /// Migration facts used by the ordinary private-method refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made_private: Option<MadePrivateExport>,
+}
+
+/// Checked information needed to apply one decorator to a bound method at a consumer's read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MethodReadDecoratorExport {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
+    /// Canonical declaration of the decorator the provider selected.
+    pub target: CanonicalSymbolId,
+    /// Checked type arguments in the decorator's binder order.
+    pub type_arguments: Vec<TypeRef>,
+    /// The caller-facing type after this application.
+    pub result: TypeRef,
+}
+
+impl MethodReadDecoratorExport {
+    /// Export the already selected application, rebasing source-local names when publishing a package.
+    pub(crate) fn from_checked(
+        application: &crate::typechecker::MethodReadDecorator,
+        package_name: Option<&str>,
+    ) -> Self {
+        let mut target = application.target.clone();
+        if let Some(library) = package_name
+            && let incan_semantics_core::SymbolOrigin::Module(path) = target.origin
+        {
+            target.origin = incan_semantics_core::SymbolOrigin::Package {
+                library: library.to_owned(),
+                module_path: path,
+            };
+        }
+        Self {
+            target,
+            result_dependency: application.result_dependency,
+            type_arguments: application
+                .type_arguments
+                .iter()
+                .map(super::type_ref_from_resolved)
+                .collect(),
+            result: super::type_ref_from_resolved(&application.result),
+        }
+    }
+
+    /// Restore the selected callable and its arguments without reopening the decorator's surface declaration.
+    pub(crate) fn hydrate(&self) -> crate::typechecker::MethodReadDecorator {
+        use crate::library_manifest::resolved_type_from_manifest_type_ref;
+        crate::typechecker::MethodReadDecorator {
+            target: self.target.clone(),
+            result_dependency: self.result_dependency,
+            type_arguments: self
+                .type_arguments
+                .iter()
+                .map(resolved_type_from_manifest_type_ref)
+                .collect(),
+            result: resolved_type_from_manifest_type_ref(&self.result),
+        }
+    }
 }
 
 /// One exported callable parameter.
@@ -171,6 +234,12 @@ impl From<ParamKindExport> for crate::ast::ParamKind {
 /// Exported function signature metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionExport {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Checked explicit access and result-source metadata; absence leaves the ordinary inferred contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<super::ownership::OwnershipExport>,

@@ -459,6 +459,7 @@ impl TypeChecker {
             && let ResolvedType::Function(params, ret) = binding.ty
         {
             let info = FunctionInfo {
+                result_dependency: Default::default(),
                 params,
                 return_type: *ret,
                 is_async: binding.is_async,
@@ -547,7 +548,7 @@ impl TypeChecker {
 
     /// Check arguments against the held function's signature. Retain the checked slots when evaluation can reach the
     /// call. An argument of type `Never` ends evaluation before binding.
-    pub(super) fn check_function_value_call(
+    pub(in crate::typechecker::check_expr) fn check_function_value_call(
         &mut self,
         name: &str,
         params: &[CallableParam],

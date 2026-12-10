@@ -114,6 +114,9 @@ pub struct StaticInfo {
 /// Function information
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct FunctionInfo {
+    /// Checked input dependency of a returned callable.
+    #[serde(skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown")]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     pub params: Vec<CallableParam>,
     pub return_type: ResolvedType,
     pub is_async: bool,

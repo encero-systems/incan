@@ -4,7 +4,7 @@
 //! storage spellings are unchanged.
 
 use crate::crumb_rows::{ModelField, model_description};
-use crate::namespace_schema::namespace_descriptions_for_signature;
+use crate::namespace_schema::{callable_result_description, namespace_descriptions_for_signature};
 use crate::plan_wire_rows::{enum_schema, variant_schema};
 use internal_models_bindings::Description;
 
@@ -114,11 +114,11 @@ fn shape_callable_read() -> Description {
 
 /// The `callable_products.FunctionExport` record description: a function's ownership contract, source and emitted
 /// names, type parameters, parameters, return type and async flag.
-fn shape_function_export() -> Description {
-    model_description(
+fn shape_function_export(result_dependencies: bool) -> Description {
+    callable_result_description(
         b"\xbc\x0a\xfd\xf0\xb3\xec\x00",
         "callable_products.FunctionExport",
-        &[
+        vec![
             ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
             ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
             ModelField::new(b"\xd4\x1a\x29\xea\x21\x71", "emitted_name", "option<string>"),
@@ -127,6 +127,7 @@ fn shape_function_export() -> Description {
             ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
             ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
         ],
+        result_dependencies,
     )
 }
 
@@ -167,8 +168,13 @@ fn shape_location() -> Description {
     )
 }
 
+/// Describe the checked callable product extension for readers that also admit the original export.
+pub(crate) fn callable_result_export_description() -> Description {
+    shape_function_export(true)
+}
+
 /// The closed description closure of a checked callable publication and the TypeRef slot it inherits.
-pub fn callable_descriptions(rich: bool) -> (Vec<Description>, usize) {
+pub fn callable_descriptions(rich: bool, result_dependencies: bool) -> (Vec<Description>, usize) {
     let envelope = model_description(
         CALLABLE_PRODUCT,
         "callable_products.Publication",
@@ -177,7 +183,7 @@ pub fn callable_descriptions(rich: bool) -> (Vec<Description>, usize) {
             ModelField::new(b"produc", "product", "record@37214867b828"),
         ],
     );
-    let mut descriptions = namespace_descriptions_for_signature(rich);
+    let mut descriptions = namespace_descriptions_for_signature(rich, false, false);
     let type_ref = descriptions.len() - 1;
     descriptions.extend([
         envelope,
@@ -186,7 +192,7 @@ pub fn callable_descriptions(rich: bool) -> (Vec<Description>, usize) {
         shape_callable_header(),
         shape_callable_owner(),
         shape_callable_read(),
-        shape_function_export(),
+        shape_function_export(result_dependencies),
         shape_stable_declaration_id(),
     ]);
     (descriptions, type_ref)

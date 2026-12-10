@@ -292,6 +292,7 @@ impl TypeChecker {
                 continue;
             };
             let original = FunctionInfo {
+                result_dependency: Default::default(),
                 params: params.clone(),
                 return_type: result.as_ref().clone(),
                 is_async: binding.is_async,

@@ -65,6 +65,8 @@ mod module_declarations;
 mod nominal_declarations;
 mod operations;
 mod patterns_and_formats;
+mod returned_callable_captures;
+pub use returned_callable_captures::CallableResultDependency;
 mod statements;
 mod values;
 

@@ -14,12 +14,12 @@ use crate::library_manifest::{
     CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,
     CanonicalIdentitySpanExport, EnumValueExport, EnumValueTypeExport, FieldExport, ImplementationAssociatedTypeExport,
     ImplementationTraitBoundExport, ImplementationTraitBoundOriginExport, ImplementationTypeParamExport,
-    MadePrivateExport, MemberVisibilityExport, NativeUnionExport, NativeUnionOwnerExport, NativeUnionProjection,
-    NewtypeConstraintExport, NewtypeConstraintKeyExport, NominalTypeOriginExport, OwnershipExport,
-    ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport,
-    ParamExport, ParamKindExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
-    PresetModelFieldExport, PresetValueExport, ReceiverExport, TypeAliasExport, TypeBoundExport, TypeParamExport,
-    TypeRef,
+    MadePrivateExport, MemberVisibilityExport, MethodReadDecoratorExport, NativeUnionExport, NativeUnionOwnerExport,
+    NativeUnionProjection, NewtypeConstraintExport, NewtypeConstraintKeyExport, NominalTypeOriginExport,
+    OwnershipExport, ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport,
+    ParamDefaultExport, ParamExport, ParamKindExport, PartialPresetExport, PartialTargetKindExport,
+    PresetDictEntryExport, PresetModelFieldExport, PresetValueExport, ReceiverExport, TypeAliasExport, TypeBoundExport,
+    TypeParamExport, TypeRef,
 };
 use crate::loaf_index::LoafIdentity;
 use crate::ownership_metadata::{AccessMode, OwnershipContract, ResultDependency, SourceSlot, TypeComponent};
@@ -67,3 +67,31 @@ macro_rules! tuple_model {
 }
 
 include!("projection.rs");
+
+impl Project for MethodReadDecoratorExport {
+    /// Preserve the canonically selected target, checked arguments, and result in declaration order.
+    fn project(&self) -> Cell {
+        Cell::Tuple(vec![
+            self.target.project(),
+            self.type_arguments.project(),
+            self.result.project(),
+            self.result_dependency.project(),
+        ])
+    }
+
+    /// Restore one application without resolving a decorator from its printed spelling.
+    fn restore(value: Cell) -> Result<Self, String> {
+        let Cell::Tuple(parts) = value else {
+            return Err("expected checked method read decorator tuple".into());
+        };
+        let [target, type_arguments, result, result_dependency] = parts
+            .try_into()
+            .map_err(|_| "checked method read decorator needs four values")?;
+        Ok(Self {
+            target: Project::restore(target)?,
+            type_arguments: Project::restore(type_arguments)?,
+            result: Project::restore(result)?,
+            result_dependency: Project::restore(result_dependency)?,
+        })
+    }
+}

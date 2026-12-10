@@ -559,6 +559,7 @@ impl TypeChecker {
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::Function(info)) => {
                 if self.decorator_callable_span == Some(span) {
                     self.decorator_callable_type_params = info.type_params.clone();
+                    self.decorator_callable_result_dependency = info.result_dependency;
                 }
                 if let Some(source) = resolved.source_module_path {
                     self.record_source_target(span, source, resolved.source_name, "function");

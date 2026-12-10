@@ -289,6 +289,7 @@ fn method_info_from_decl(
             .member_declaration_identity(&method.node.name, SemanticSourceTargetKind::Method, method.span);
     checker.record_caller_visible_mut_params(Some(&identity), &method.node.params, &params);
     MethodInfo {
+        read_decorators: Vec::new(),
         identity: Some(identity),
         scope: MethodScope::written(method.node.visibility, members_type_private),
         owner: owner_name.map(str::to_string),
@@ -579,6 +580,7 @@ pub(super) fn inject_validate_methods(
         overloads,
         incan_lang::lang::conventions::NEW_METHOD,
         MethodInfo {
+            read_decorators: Vec::new(),
             identity: Some(identity.clone()),
             scope: MethodScope::Public,
             owner: None,

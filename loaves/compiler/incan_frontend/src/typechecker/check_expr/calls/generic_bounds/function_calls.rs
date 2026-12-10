@@ -309,6 +309,7 @@ impl TypeChecker {
         Ok(match (params?, return_type?) {
             (None, None) => None,
             (params, return_type) => Some(FunctionInfo {
+                result_dependency: Default::default(),
                 params: params.unwrap_or_else(|| info.params.clone()),
                 return_type: return_type.unwrap_or_else(|| info.return_type.clone()),
                 ..info.clone()

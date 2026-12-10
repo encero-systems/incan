@@ -611,6 +611,11 @@ impl TypeChecker {
         owner: Option<&str>,
     ) -> MethodInfo {
         MethodInfo {
+            read_decorators: method
+                .read_decorators
+                .iter()
+                .map(crate::library_manifest::MethodReadDecoratorExport::hydrate)
+                .collect(),
             identity: method.canonical.as_ref().and_then(|identity| identity.hydrate()),
             scope: MethodScope::written(method.visibility.into(), true),
             owner: owner.map(str::to_string),

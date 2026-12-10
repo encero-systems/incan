@@ -124,6 +124,7 @@ mod transitive_layouts;
 pub use transitive_layouts::TransitiveLayout;
 mod type_info;
 pub(crate) use type_info::CheckedCallTarget;
+pub(crate) use type_info::MethodReadDecorator;
 pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_function};
 mod undetermined_type_params;
 mod union_member_identity;
@@ -821,6 +822,8 @@ pub struct TypeChecker {
     /// The checker fills this from the same symbol or module-member resolution that produced the callable type. The
     /// subsequent decorator application consumes it once to retain ordered native instance arguments.
     decorator_callable_type_params: Vec<String>,
+    /// Checked callable result dependency of the named function selected at the active decorator path.
+    decorator_callable_result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Function symbols collected in the current module pass, keyed by source name.
     ///
     /// The checker imports dependency modules into one ambient symbol table. Same-name overload grouping is
@@ -1034,6 +1037,8 @@ pub struct TypeChecker {
     /// from body proofs; each dependency refresh replaces its own entries and a new import set clears the cache.
     dependency_input_contracts:
         std::collections::BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>,
+    /// Checked decorator chains of methods owned by the selected editable dependencies.
+    dependency_method_read_decorators: HashMap<CanonicalSymbolId, Vec<MethodReadDecorator>>,
     /// Module path for the program being checked (if known).
     pub current_module_path: Option<Vec<String>>,
     /// Source import aliases with declaration origins known from the dependency import graph.

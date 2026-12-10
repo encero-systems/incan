@@ -247,7 +247,9 @@ fn retains_source_arguments(declarations: &[NominalDeclaration], constructors: &
     }
     if matches!(
         base,
-        OWNED_CALLABLE_STORAGE | incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+        OWNED_CALLABLE_STORAGE
+            | incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+            | incan_semantics_core::BORROWING_CALLABLE_STORAGE
     ) {
         return false;
     }
