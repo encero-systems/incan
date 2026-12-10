@@ -1,0 +1,99 @@
+"""Oven-owned authority for native compiler processes that load procedural macros."""
+
+from std.fs import Path
+from std.toml import TomlValue
+from files import read
+from rust_fact_values import fact_digest
+from trust_policy import organization_config, refuse_project_config, user_config
+
+
+pub enum MacroMode(str):
+    """The authority applied to a whole compiler process."""
+
+    Governed = "governed"
+    Observe = "observe"
+    Permissive = "permissive"
+
+
+pub model MacroAuthority:
+    """The effective mode and the policy sources that selected it."""
+
+    pub mode: MacroMode = MacroMode.Governed
+    pub sources: list[str] = []
+
+
+model MacroSelection:
+    """One external configuration's complete selection for the macro artifacts it names."""
+
+    mode: MacroMode
+    artifacts: list[str]
+    source: str
+
+
+pub def macro_authority(artifacts: list[str], project: Path) -> Result[MacroAuthority, str]:
+    """Select authority from the organization and user configuration paths already owned by Oven."""
+    return read_macro_authority(user_config()?, organization_config(), artifacts, project)
+
+
+pub def read_macro_authority(
+    user: Path, organization: Option[Path], artifacts: list[str], project: Path,
+) -> Result[MacroAuthority, str]:
+    """
+    Resolve a mode for an exact process-wide artifact set. An unrelated policy entry leaves the default in force.
+
+    1. Read the authority declarations independently of compile-time trust and reject project-owned files.
+    2. Require every applicable declaration to cover the complete process and all applicable modes to agree.
+    """
+    if len(artifacts) == 0:
+        return Ok(MacroAuthority())
+    mut policies = [user]
+    if let Some(file) = organization:
+        policies = [file, user]
+    mut authority = MacroAuthority()
+    for file in policies:
+        match read_selection(file, project)?:
+            None => pass
+            Some(selection) =>
+                if len([artifact for artifact in artifacts if artifact in selection.artifacts]) > 0:
+                    uncovered = sorted([artifact for artifact in artifacts if artifact not in selection.artifacts])
+                    if len(uncovered) > 0:
+                        return Err(f"{selection.source}: incomplete procedural macro mode selection, uncovered {uncovered}")
+                    if len(authority.sources) > 0 and authority.mode != selection.mode:
+                        prior = ",".join(authority.sources)
+                        return Err(
+                            f"{selection.source}: procedural macro mode disagrees with {prior} for {sorted(artifacts)}",
+                        )
+                    authority.mode = selection.mode
+                    authority.sources.append(selection.source)
+    return Ok(authority)
+
+
+def read_selection(file: Path, project: Path) -> Result[Option[MacroSelection], str]:
+    """Parse the host-owned `[macro-authority]` table, leaving all other tables to their owners."""
+    if not file.is_file():
+        return Ok(None)
+    refuse_project_config(file, Some(project), "macro authority")?
+    parsed = TomlValue.parse(read(file)?).map_err((error) => f"{file.0}: {error.message()}")?
+    document = parsed.as_table().map_err((error) => f"{file.0}: {error.message()}")?
+    table_name = "macro-authority"
+    if table_name not in document:
+        return Ok(None)
+    shape = f"{file.0}: [{table_name}] requires mode and a nonempty artifacts list of SHA-256 digests"
+    table = document[table_name].as_table().map_err((_) => shape)?
+    if len(table) != 2 or "mode" not in table or "artifacts" not in table:
+        return Err(shape)
+    raw = table["mode"].as_str().map_err((_) => shape)?
+    mode = match raw:
+        "governed" => MacroMode.Governed
+        "observe" => MacroMode.Observe
+        "permissive" => MacroMode.Permissive
+        _ => return Err(f"{file.0}: unsupported procedural macro mode {raw}")
+    mut artifacts: list[str] = []
+    for value in table["artifacts"].as_array().map_err((_) => shape)?:
+        artifact = value.as_str().map_err((_) => shape)?
+        if not fact_digest(artifact) or artifact in artifacts:
+            return Err(f"{file.0}: invalid or repeated procedural macro artifact {artifact}")
+        artifacts.append(artifact)
+    if len(artifacts) == 0:
+        return Err(shape)
+    return Ok(Some(MacroSelection(mode=mode, artifacts=artifacts, source=file.0)))

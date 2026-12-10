@@ -6,7 +6,9 @@ the Rust and vocabulary facets, and the C headers `[interop.c]` declares.
 from std.toml import TomlValue
 from manifest_errors import IntakeError, IntakeErrorKind
 from toolchain_access import BINARY_SEPARATOR, access_keys, read_access
-from manifest_fields import allowed, first_key, flag, refusal, required, string_list, table, text
+from manifest_fields import (
+    RUST_MACRO_INPUTS, allowed, first_key, flag, refusal, required, string_list, table, text,
+)
 from manifest_dependencies import dependency_replacement, moved_dependencies
 from manifest_environments import validate_environment
 
@@ -180,8 +182,9 @@ pub def validate_facets(
                     return Err(refusal(manifest, ["rust", key], IntakeErrorKind.Invalid, "unsupported Rust edition"))
         if "source" in rust_facet:
             source = table(rust_facet["source"], manifest, ["rust", "source"])?
-            allowed(source, ["root"], manifest, ["rust", "source"])?
-            required(source, "root", manifest, ["rust", "source", "root"])?
+            allowed(source, ["root", RUST_MACRO_INPUTS], manifest, ["rust", "source"])?
+            if "root" in source or RUST_MACRO_INPUTS not in source:
+                required(source, "root", manifest, ["rust", "source", "root"])?
         if "bin" in rust_facet:
             validate_binaries(rust_facet["bin"], manifest)?
         if flag(rust_facet, "build-script", false, manifest, ["rust"])? and not issued:

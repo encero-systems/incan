@@ -1,0 +1,124 @@
+"""Files a Rust unit explicitly makes available to its procedural macros."""
+
+from std.fs import Path
+from macro_policy import MacroAuthority, macro_authority
+from native_closure_input import native_bindings
+from native_references import closure_reference, native_anchors
+from registry_units import RegistryUnit, is_dynamic_library, sole_library
+from rust_registry import read_registry_units
+from toolchain import Toolchain
+from observation import Ledger
+from retained_readings import installed_digest
+from manifest_fields import RUST_MACRO_INPUTS
+from source_archive_codec import path_problem
+from toml_fields import optional_strings, read_manifest
+
+
+pub def declared_macro_inputs(project: Path) -> Result[list[str], str]:
+    """Resolve the unit owner's explicit input files. A symlink or duplicate cannot extend its declared reach."""
+    if not project.joinpath("loaf.toml").is_file():
+        return Ok([])
+    manifest = read_manifest(project)?
+    names = optional_strings(manifest, "rust.source." + RUST_MACRO_INPUTS)?.unwrap_or([])
+    if len(names) == 0:
+        return Ok([])
+    owner = project.resolve().map_err((error) => error.message())?
+    mut paths: list[str] = []
+    for name in names:
+        if let Some(reason) = path_problem(name):
+            return Err(f"{name}: {reason}")
+        path = owner.joinpath(name)
+        physical = path.resolve().map_err((error) => error.message())?
+        if not path.is_file() or physical.0 != path.0:
+            return Err(f"{path.0}: procedural macro input must be an owner-relative regular file without symlinks")
+        if physical.0 in paths:
+            return Err(f"{path.0}: procedural macro input is declared more than once")
+        paths.append(physical.0)
+    return Ok(sorted(paths))
+
+
+pub model MacroArtifacts:
+    """The materially selected dynamic artifacts and the external mode for their compiler process."""
+
+    pub paths: list[str]
+    pub native_reads: list[str]
+    pub digests: list[str]
+    pub authority: MacroAuthority
+
+
+pub def macro_artifacts(project: Path, externs: list[str], toolchain: Toolchain) -> Result[Option[MacroArtifacts], str]:
+    """Bind the exact directly named and reachable macro bytes before launch or cache lookup."""
+    reached = reachable_artifacts(externs, toolchain)?
+    paths = [path for path in reached if is_dynamic_library(path)]
+    if len(paths) == 0:
+        return Ok(None)
+    mut digests: list[str] = []
+    for path in paths:
+        digests.append("sha256:" + installed_digest(Path(path))?)
+    return Ok(Some(MacroArtifacts(
+        paths=paths, native_reads=reached, digests=digests, authority=macro_authority(digests, project)?,
+    )))
+
+
+def reachable_artifacts(externs: list[str], toolchain: Toolchain) -> Result[list[str], str]:
+    """
+    Walk only the exact native producer bindings reached from the selected externs.
+
+    A Rust library can reexport a macro without the consumer naming the macro artifact itself. Registry units
+    retain the edge identities in their frozen graph, and local producers publish the same bindings in native.json.
+    """
+    registry = Path(toolchain.registry_units)
+    mut entries: Dict[str, RegistryUnit] = {}
+    mut by_artifact: Dict[str, str] = {}
+    mut loaded = false
+    mut visited: set[str] = set()
+    mut pending = externs.clone()
+    while len(pending) > 0:
+        artifact = pending.pop()
+        if artifact in visited:
+            continue
+        visited.add(artifact)
+        if is_dynamic_library(artifact):
+            continue
+        if registry.is_file() and artifact.startswith(registry.parent().0 + "/"):
+            if not loaded:
+                units = read_registry_units(registry, use_project_lock=false)?
+                for unit in units.units:
+                    entries[unit.identity()] = unit
+                    if unit.artifact != "":
+                        by_artifact[unit.artifact] = unit.identity()
+                loaded = true
+            if artifact in by_artifact:
+                entry = entries[by_artifact[artifact]]
+                for dependency in entry.dependencies:
+                    if dependency not in entries:
+                        return Err(f"{artifact}: absent locked Rust dependency {dependency}")
+                    pending.append(sole_library(entries[dependency])?)
+            continue
+        parent = Path(artifact).parent()
+        closure = parent.joinpath("native.json")
+        if closure.is_file():
+            anchors = native_anchors()?
+            for _, reference in native_bindings(closure, toolchain.native_closures)?:
+                pending.append(closure_reference(parent, reference, anchors)?)
+    return Ok(sorted([path for path in visited]))
+
+
+pub def macro_source_files(project: Path, arguments: list[str], mut ledger: Ledger) -> Result[list[str], str]:
+    """Name the Rust sources in the selected crate's authored reach, refusing aliases outside its owner."""
+    root = project.resolve().map_err((error) => error.message())?
+    mut roots: set[str] = set()
+    for argument in arguments:
+        if argument.endswith(".rs") and Path(argument).is_file():
+            physical = Path(argument).resolve().map_err((error) => error.message())?
+            if not physical.0.startswith(root.0 + "/"):
+                return Err(f"{argument}: Rust macro consumer source leaves {root.0}")
+            roots.add(physical.parent().0)
+    mut paths: list[str] = []
+    for directory in sorted([path for path in roots]):
+        for file in ledger.sources(Path(directory), true)?:
+            physical = Path(file).resolve().map_err((error) => error.message())?
+            if physical.0 != file:
+                return Err(f"{file}: Rust macro source reach contains a symbolic link")
+            paths.append(file)
+    return Ok(paths)

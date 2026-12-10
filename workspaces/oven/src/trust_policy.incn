@@ -162,13 +162,13 @@ pub def commit_entry(repository: str, commit: str) -> str:
     return f"{repository} {commit}"
 
 
-pub def refuse_project_config(file: Path, project_root: Option[Path]) -> Result[None, str]:
-    """Reject a trust source located inside the project whose code the decision would authorize."""
+pub def refuse_project_config(file: Path, project_root: Option[Path], authority: str = "trust") -> Result[None, str]:
+    """Reject an authority source located inside the project whose code the decision would authorize."""
     if let Some(root) = project_root:
         configured = canonical(file)?
         project = canonical(root)?
         if configured.0 == project.0 or configured.0.startswith(project.0 + "/"):
-            return Err(f"{file.0}: trust configuration must not be inside the consuming project {project.0}")
+            return Err(f"{file.0}: {authority} configuration must not be inside the consuming project {project.0}")
     return Ok(None)
 
 

@@ -1,0 +1,45 @@
+"""Procedural macro modes are selected by external policy for a complete compiler process."""
+
+from files import make_directory, write
+from macro_policy import MacroMode, read_macro_authority
+from scratch import scratch_directory
+
+
+pub def test_macro_mode_requires_agreement_and_complete_artifact_coverage() -> Result[None, str]:
+    """Exercise the default, an explicit mode, undisclosed artifacts, conflicts, and project-owned policy."""
+    directory = scratch_directory()?
+    root = directory.path()
+    project = root.joinpath("project")
+    make_directory(project)?
+    user = root.joinpath("user.toml")
+    organization = root.joinpath("organization.toml")
+    project_config = project.joinpath("config.toml")
+    first = "sha256:" + "".join(list.repeat("a", 64))
+    second = "sha256:" + "".join(list.repeat("b", 64))
+    unrelated = "sha256:" + "".join(list.repeat("c", 64))
+    default = read_macro_authority(user, Some(organization), [first], project)?
+    assert default.mode == MacroMode.Governed
+    assert len(default.sources) == 0
+    write(user, f"[macro-authority]\nmode='observe'\nartifacts=['{first}']\n")?
+    observed = read_macro_authority(user, Some(organization), [first], project)?
+    assert observed.mode == MacroMode.Observe
+    assert observed.sources == [user.0]
+    assert read_macro_authority(user, None, [unrelated], project)?.mode == MacroMode.Governed
+    match read_macro_authority(user, None, [first, second], project):
+        Ok(_) =>
+            assert false, "incomplete policy must be refused"
+        Err(reason) =>
+            assert "uncovered" in reason and second in reason
+    write(organization, f"[macro-authority]\nmode='permissive'\nartifacts=['{first}']\n")?
+    match read_macro_authority(user, Some(organization), [first], project):
+        Ok(_) =>
+            assert false, "disagreeing policy must be refused"
+        Err(reason) =>
+            assert "disagrees" in reason and first in reason
+    write(project_config, f"[macro-authority]\nmode='observe'\nartifacts=['{first}']\n")?
+    match read_macro_authority(project_config, None, [first], project):
+        Ok(_) =>
+            assert false, "project configuration cannot grant compiler authority"
+        Err(reason) =>
+            assert "inside the consuming project" in reason
+    return Ok(None)
