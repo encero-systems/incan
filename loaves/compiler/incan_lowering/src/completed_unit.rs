@@ -255,6 +255,49 @@ struct LibraryPublication<'a> {
     linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
 }
 
+/// Checked source and closed layout inputs needed to declare a library's native templates and public names.
+struct LibraryDeclarationInputs<'a> {
+    constructors: &'a ConstructorIndex,
+    source: &'a BodyIrModule,
+    closed: &'a BodyIrModule,
+    references: &'a [String],
+    instances: &'a [NominalInstance],
+    bodies: &'a [usize],
+    intrinsics: &'a [EnumDeclaration],
+    file: &'a str,
+}
+
+/// Native library items declared without opening the checked statements they may implement.
+#[derive(Default)]
+struct LibraryDeclarations {
+    exports: Vec<PlanExport>,
+    models: Vec<GenericModelDeclaration>,
+    enums: Vec<GenericEnumDeclaration>,
+}
+
+impl LibraryDeclarationInputs<'_> {
+    /// Resolve generic layouts and canonical public names while preserving the source-produced layout order.
+    fn declare(self, layouts: &mut [EnumDeclaration]) -> Result<LibraryDeclarations, String> {
+        let models = generic_models(
+            self.constructors,
+            self.source,
+            self.references,
+            self.instances,
+            self.file,
+        )?;
+        let enums = generic_enums(
+            self.constructors,
+            self.source,
+            self.closed,
+            layouts,
+            self.intrinsics,
+            self.file,
+        )?;
+        let exports = loaf_exports(self.closed, self.bodies, self.source, &models, &enums);
+        Ok(LibraryDeclarations { exports, models, enums })
+    }
+}
+
 impl LibraryPublication<'_> {
     /// The library's exports with its static accessors, and its generic model and enum templates; its native
     /// unions go to `published`.
@@ -270,31 +313,28 @@ impl LibraryPublication<'_> {
         ),
         String,
     > {
-        let templates = generic_models(
-            &self.template_constructors,
-            &self.source_context,
-            &self.template_references,
-            &self.retained_nominals,
-            self.entry_file,
-        )?;
-        drop((self.template_references, self.retained_nominals));
-        let enum_templates = generic_enums(
-            &self.template_constructors,
-            &self.source_context,
-            &self.context,
-            &mut inventories.enums,
-            &self.intrinsics,
-            self.entry_file,
-        )?;
-        drop(self.template_constructors);
-        let mut exports = loaf_exports(
-            &self.context,
-            &self.body_positions,
-            &self.source_context,
-            &templates,
-            &enum_templates,
-        );
-        drop((self.body_positions, self.source_context));
+        let LibraryDeclarations {
+            mut exports,
+            models,
+            enums,
+        } = LibraryDeclarationInputs {
+            constructors: &self.template_constructors,
+            source: &self.source_context,
+            closed: &self.context,
+            references: &self.template_references,
+            instances: &self.retained_nominals,
+            bodies: &self.body_positions,
+            intrinsics: self.intrinsics,
+            file: self.entry_file,
+        }
+        .declare(&mut inventories.enums)?;
+        drop((
+            self.template_references,
+            self.retained_nominals,
+            self.template_constructors,
+            self.body_positions,
+            self.source_context,
+        ));
         publish_static_accessors(
             &self.retained_program,
             self.linked_static_exports,
@@ -304,6 +344,6 @@ impl LibraryPublication<'_> {
         )?;
         drop(self.retained_program);
         publish_unions(&self.constructors, &self.context, &self.intrinsics, published)?;
-        Ok((exports, templates, enum_templates))
+        Ok((exports, models, enums))
     }
 }

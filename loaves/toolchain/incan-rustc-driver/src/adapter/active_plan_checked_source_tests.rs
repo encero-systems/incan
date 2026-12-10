@@ -157,11 +157,17 @@ impl NativeBodySource for CheckedFrames {
 
 /// Produce the fixture's single checked namespace before either executable reader starts.
 fn check_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
+    check_fixture_for(source, None)
+}
+
+/// Check a fixture under the selected authored package when it publishes a library.
+fn check_fixture_for(source: &str, library: Option<&str>) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let parsed = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let owner = vec!["lease".into()];
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(owner.clone()));
+    checker.set_current_package_identity(library.map(str::to_owned));
     checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
     let providers = ProviderOperationCatalog::new();
     Ok(build_body_ir_module(
@@ -172,7 +178,7 @@ fn check_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error
             modules: ContextModules::default(),
             provider_operations: &providers,
             registry_package: None,
-            library_package: None,
+            library_package: library,
             include_inline_tests: false,
         },
     ))
@@ -180,13 +186,21 @@ fn check_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error
 
 /// Check the fixture once and issue its selected declaration records and checked archive.
 fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let mut module = check_fixture(source)?;
+    issue_fixture_module(directory, source, check_fixture(source)?)
+}
+
+/// Issue the same native preparation records for program and library fixtures.
+fn issue_fixture_module(
+    directory: &Path,
+    source: &str,
+    mut module: BodyIrModule,
+) -> Result<(), Box<dyn std::error::Error>> {
     let frames = namespace_nominal_frames(&module);
     let nominal = encode_nominal_frames(&frames)?;
     let scopes = ExecutableScopeRecords::pack("lease", &mut module)?;
     let declarations = encode_graph_namespace_declarations("lease", &mut module, &scopes.digests, &scopes.slots)?;
     let mut layouts = RecordedLayouts::default();
-    layouts.record_plan_frames("lease", Vec::new(), frames, "test".into())?;
+    layouts.record_plan_frames(module.module_id.path(), Vec::new(), frames, "test".into())?;
     let executables = CheckedUnitSpool::issue(directory, &layouts, [&module])?
         .ok_or("checked fixture had no selected spool bodies")?;
     let receipt = CheckedFixtureReceipt {
@@ -215,7 +229,7 @@ fn prepare_frames(
     })?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames(
-        "lease",
+        module.module_id.path(),
         Vec::new(),
         decode_nominal_frames(&receipt.nominal)?,
         "test".into(),
@@ -227,7 +241,7 @@ fn prepare_frames(
         source,
         scopes: Mutex::default(),
     });
-    layouts.select_executable("lease".into(), spool.clone())?;
+    layouts.select_executable(module.module_id.path().into(), spool.clone())?;
     let file = directory.join("lease.incn");
     let source = std::fs::read_to_string(&file)?;
     let file = file.to_str().ok_or("invalid checked fixture path")?;
@@ -267,6 +281,9 @@ fn prepare_frames(
         source_span(file, 1, 1),
     );
     plan.statics = tables.statics;
+    plan.exports = tables.exports;
+    plan.generic_models = tables.generic_models;
+    plan.generic_enums = tables.generic_enums;
     plan.tests = tables.tests;
     plan.programs = tables.programs.ok_or("checked fixture has no program entry")?;
     Ok((
@@ -639,6 +656,17 @@ fn eager_fixture_plan(
     kind: &str,
     tests: &[&str],
 ) -> Result<Plan, Box<dyn std::error::Error>> {
+    eager_fixture_plan_for(directory, source, kind, tests, check_fixture(source)?)
+}
+
+/// Use the eager reader with the exact selected package ownership of a checked fixture.
+fn eager_fixture_plan_for(
+    directory: &Path,
+    source: &str,
+    kind: &str,
+    tests: &[&str],
+    module: BodyIrModule,
+) -> Result<Plan, Box<dyn std::error::Error>> {
     let source_file = directory.join("lease.incn");
     let inputs = SourceInputs {
         sources: vec![source.to_owned()],
@@ -647,7 +675,7 @@ fn eager_fixture_plan(
         ..Default::default()
     };
     let UnitPlanning::Complete(Some(plan)) = unit_plan(
-        &[check_fixture(source)?],
+        &[module],
         &inputs,
         0,
         kind,
@@ -658,6 +686,37 @@ fn eager_fixture_plan(
         return Err("eager fixture did not produce its Plan".into());
     };
     Ok(plan)
+}
+
+/// Public canonical exports and generic layouts settle before a library opens its checked callable.
+#[test]
+fn checked_library_declares_exact_native_templates_and_exports() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "pub model Holder[T]:\n    pub value: T\n\n",
+        "pub enum Packet[T]:\n    Present(T)\n\n",
+        "pub def answer(value: int) -> int:\n    return value\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    let check = || check_fixture_for(source, Some("probe"));
+    issue_fixture_module(directory, source, check()?)?;
+    let (plan, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan_for(directory, source, "library", &[], check()?)?;
+    assert_eq!(plan.exports.len(), 3);
+    assert_eq!(plan.exports, eager.exports);
+    assert_eq!(plan.generic_models, eager.generic_models);
+    assert_eq!(plan.generic_enums, eager.generic_enums);
+    assert!(checked.spool.scopes.lock().map_err(|why| why.to_string())?.is_empty());
+    let [header] = headers.as_slice() else {
+        return Err("fixture does not have one public native callable".into());
+    };
+    let function = checked.claim(0)?;
+    assert!(header.matches(&function));
+    assert_eq!(
+        postcard::to_allocvec(&**function)?,
+        postcard::to_allocvec(&*eager.functions[0])?
+    );
+    Ok(())
 }
 
 /// Declare the native executor and future wrapper before either variant of the checked async main opens.

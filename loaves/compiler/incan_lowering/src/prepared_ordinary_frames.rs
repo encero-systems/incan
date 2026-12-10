@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    Callee, EnumDeclaration, ExternalFunction, GenericLoan, ModelDeclaration, NativeAttribute, Parameter, PlanType,
-    SourceSpan, StaticCell, fold_function_slots, fold_native_type,
+    Callee, EnumDeclaration, ExternalFunction, GenericEnumDeclaration, GenericLoan, GenericModelDeclaration,
+    ModelDeclaration, NativeAttribute, Parameter, Plan, PlanExport, PlanType, SourceSpan, StaticCell,
+    fold_carrier_positions, fold_native_type, source_span,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
-use super::{GeneratedRoot, PreparedLowering, prepared_lowering};
+use super::{GeneratedRoot, LibraryDeclarationInputs, LibraryDeclarations, PreparedLowering, prepared_lowering};
 use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
 use crate::computed_statics::{ModuleInitializer, module_initialization_externals, module_static_key, static_owner};
 use crate::decls::publish_local_layouts;
@@ -69,6 +70,12 @@ pub struct OrdinaryDeclarationTables {
     pub externals: Vec<ExternalFunction>,
     /// Storage cells whose initializer signatures and placement are already selected.
     pub statics: Vec<StaticCell>,
+    /// Canonical native aliases owned by the selected library's checked declarations.
+    pub exports: Vec<PlanExport>,
+    /// Native model layouts defined by retained library templates.
+    pub generic_models: Vec<GenericModelDeclaration>,
+    /// Native enum layouts defined by retained library templates.
+    pub generic_enums: Vec<GenericEnumDeclaration>,
     /// Number of source enums, the placement base for callable declarations and their bodies.
     pub source_enums: i64,
     /// Ordered native test entry names admitted from the requested checked evaluators.
@@ -202,6 +209,10 @@ impl PreparedOrdinaryFrames {
         let PreparedLowering {
             entry,
             context,
+            source_context,
+            template_constructors,
+            template_references,
+            nominal_instances,
             mut program,
             intrinsics,
             unions,
@@ -209,11 +220,8 @@ impl PreparedOrdinaryFrames {
             mut inventories,
             ..
         } = prepared_lowering(modules, &selected, false, Some(&mut roots))?;
-        let source_enums = plan_index(inventories.enums.len());
-        inventories.enums.extend(intrinsics.iter().cloned());
-        if kind == "library" {
-            publish_local_layouts(&mut inventories.models, &mut inventories.enums);
-        }
+        let source_enum_count = inventories.enums.len();
+        let source_enums = plan_index(source_enum_count);
         program.dependency_diagnostics = Arc::clone(&inputs.dependency_diagnostics);
         let mut prepared = Self {
             context,
@@ -224,7 +232,7 @@ impl PreparedOrdinaryFrames {
             checked_witnesses: inputs.scalar_bodies.into_iter().collect(),
             pending: Vec::new(),
         };
-        let mut statics = prepared.declare(
+        let (statics, selected_bodies) = prepared.declare(
             (&owners, &inputs.sources),
             entry,
             kind,
@@ -232,14 +240,41 @@ impl PreparedOrdinaryFrames {
             &mut inventories.externals,
             roots,
         )?;
-        for cell in &mut statics {
-            cell.ty = fold_native_type(&cell.ty, source_enums)?;
+        let library = if kind == "library" {
+            publish_local_layouts(&mut inventories.models, &mut inventories.enums);
+            LibraryDeclarationInputs {
+                constructors: &template_constructors,
+                source: &source_context,
+                closed: &prepared.context,
+                references: &template_references,
+                instances: &nominal_instances,
+                bodies: &selected_bodies,
+                intrinsics: &prepared.intrinsics,
+                file: &prepared.files[entry],
+            }
+            .declare(&mut inventories.enums)?
+        } else {
+            LibraryDeclarations::default()
+        };
+        inventories.enums.extend(prepared.intrinsics.iter().cloned());
+        if kind == "library" {
+            publish_local_layouts(&mut [], &mut inventories.enums[source_enum_count..]);
         }
-        fold_function_slots(
-            &mut [],
-            &mut inventories.models,
-            &mut inventories.enums,
-            &mut inventories.externals,
+        let tables = fold_carrier_positions(
+            Plan {
+                models: inventories.models,
+                enums: inventories.enums,
+                externals: inventories.externals,
+                functions: Vec::new(),
+                span: source_span(&prepared.files[entry], 1, 1),
+                statics,
+                exports: library.exports,
+                generic_models: library.models,
+                generic_enums: library.enums,
+                tests: Vec::new(),
+                programs: Vec::new(),
+                zip_carriers: Vec::new(),
+            },
             source_enums,
         )?;
         let entries = PlanEntries::select(
@@ -249,7 +284,7 @@ impl PreparedOrdinaryFrames {
             kind,
             &inputs.tests,
         )?
-        .resolve(&inventories.enums, |evaluator, visit| {
+        .resolve(&tables.enums, |evaluator, visit| {
             for (position, name) in prepared.owners().enumerate() {
                 if name == evaluator {
                     let signature = prepared.signature(position).map_err(String::from)?;
@@ -264,10 +299,13 @@ impl PreparedOrdinaryFrames {
             Ok(())
         })?;
         let declarations = OrdinaryDeclarationTables {
-            models: inventories.models,
-            enums: inventories.enums,
-            externals: inventories.externals,
-            statics,
+            models: tables.models,
+            enums: tables.enums,
+            externals: tables.externals,
+            statics: tables.statics,
+            exports: tables.exports,
+            generic_models: tables.generic_models,
+            generic_enums: tables.generic_enums,
             source_enums,
             tests: entries.tests,
             programs: entries.programs,
@@ -284,9 +322,10 @@ impl PreparedOrdinaryFrames {
         tests: &[String],
         externals: &mut Vec<ExternalFunction>,
         roots: Vec<GeneratedRoot>,
-    ) -> Result<Vec<StaticCell>, String> {
+    ) -> Result<(Vec<StaticCell>, Vec<usize>), String> {
         let emitted = no_emitted_frames();
         let mut pending = Vec::new();
+        let mut selected_bodies = Vec::new();
         let mut names = BTreeSet::new();
         for root in roots {
             PendingFrame {
@@ -306,6 +345,9 @@ impl PreparedOrdinaryFrames {
                 let selected = self.frame(body, source)?;
                 if !ordinary_body(&self.context, selected.body, &emitted, kind) {
                     continue;
+                }
+                if kind == "library" {
+                    selected_bodies.push(position);
                 }
                 let mut declaration = selected.declare(&sources[source], &self.intrinsics);
                 let prologue = if let Ok(frame) = &mut declaration {
@@ -403,7 +445,7 @@ impl PreparedOrdinaryFrames {
         }
         let statics = self.declare_statics(owners, sources, externals, &mut names, &mut pending)?;
         self.pending = pending;
-        Ok(statics)
+        Ok((statics, selected_bodies))
     }
 
     /// Declare cells and their initializer recipes without materializing either literal or computed storage.
