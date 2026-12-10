@@ -10,13 +10,44 @@ use crate::symbols::{ResolvedType, TypeBoundInfo, TypeInfo};
 use crate::typechecker::TypeChecker;
 use crate::typechecker::helpers::collection_type_id;
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
-use incan_lang::lang::stdlib::{
-    PRIMITIVE_REFLECTION_MODULE, RECONSTRUCT_TRAIT, STDLIB_PRIMITIVES_LOAF, STDLIB_ROOT, WALK_TRAIT,
-};
+use incan_lang::lang::stdlib::{self, PRIMITIVE_REFLECTION_MODULE, STDLIB_ROOT};
 use incan_lang::lang::types::{collections::CollectionTypeId, numerics};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
 impl TypeChecker {
+    /// Resolve the protocol by its owning declaration, including through the public reflection facade.
+    fn stored_protocol_bound_name(&self, bound: &TypeBoundInfo) -> Option<&'static str> {
+        if !matches!(
+            Self::type_bound_source_name(bound),
+            stdlib::WALK_TRAIT | stdlib::RECONSTRUCT_TRAIT
+        ) || !bound.type_args.is_empty()
+        {
+            return None;
+        }
+        let (origin, name) = self.bound_trait_declaration_key(self.type_bound_identity(bound)?);
+        if !matches!(origin, SymbolOrigin::Package { library, module_path }
+            if library == stdlib::STDLIB_PRIMITIVES_LOAF && module_path.as_slice() == PRIMITIVE_REFLECTION_MODULE)
+        {
+            return None;
+        }
+        match name.as_str() {
+            stdlib::WALK_TRAIT => Some(stdlib::WALK_TRAIT),
+            stdlib::RECONSTRUCT_TRAIT => Some(stdlib::RECONSTRUCT_TRAIT),
+            _ => None,
+        }
+    }
+
+    /// Prove the automatic derive at a use, using the same walk that explains a missing capability.
+    /// Existing generic binder handling precedes this relation.
+    pub(super) fn type_satisfies_stored_protocol_bound(
+        &self,
+        ty: &ResolvedType,
+        bound: &TypeBoundInfo,
+    ) -> Option<bool> {
+        self.stored_protocol_bound_name(bound)?;
+        Some(self.visit_stored_protocol(ty, bound).is_ok())
+    }
+
     /// Explain an unsatisfied bound only for the primitive reflection Loaf's checked trait identity.
     pub(in crate::typechecker) fn explain_stored_protocol_bound(
         &self,
@@ -24,19 +55,12 @@ impl TypeChecker {
         ty: &ResolvedType,
         bound: &TypeBoundInfo,
     ) -> CompileError {
-        let Some(target) = self.type_bound_identity(bound) else {
+        let Some(name) = self.stored_protocol_bound_name(bound) else {
             return error;
         };
-        let (origin, name) = self.bound_trait_declaration_key(target);
-        if !matches!(name.as_str(), WALK_TRAIT | RECONSTRUCT_TRAIT)
-            || !matches!(origin, SymbolOrigin::Package { library, module_path }
-                if library == STDLIB_PRIMITIVES_LOAF && module_path.as_slice() == PRIMITIVE_REFLECTION_MODULE)
-        {
-            return error;
-        }
-        match self.stored_protocol_failure(ty, bound) {
-            Some(failure) => failure.explain(error, &name),
-            None => error,
+        match self.visit_stored_protocol(ty, bound) {
+            Err(failure) if failure.declaration.is_some() => failure.explain(error, name),
+            _ => error,
         }
     }
 
@@ -49,8 +73,8 @@ impl TypeChecker {
         span: Span,
     ) -> Option<CompileError> {
         let name = match magic_methods::from_str(method)? {
-            MagicMethodId::Walk | MagicMethodId::Shape => WALK_TRAIT,
-            MagicMethodId::Reconstruct => RECONSTRUCT_TRAIT,
+            MagicMethodId::Walk | MagicMethodId::Shape => stdlib::WALK_TRAIT,
+            MagicMethodId::Reconstruct => stdlib::RECONSTRUCT_TRAIT,
             _ => return None,
         };
         let bound = TypeBoundInfo {
@@ -66,7 +90,8 @@ impl TypeChecker {
             implementation_type_params: Vec::new(),
             inferred: false,
         };
-        let failure = self.stored_protocol_failure(ty, &bound)?;
+        let failure = self.visit_stored_protocol(ty, &bound).err()?;
+        failure.declaration.as_ref()?;
         let error = CompileError::type_error(
             format!("Cannot call '{method}' through the stored-value contract"),
             span,
@@ -74,20 +99,19 @@ impl TypeChecker {
         Some(failure.explain(error, name))
     }
 
-    /// Find a field path only when the missing capability belongs to nested stored data.
-    /// Direct unsupported types and other refusals keep the ordinary checked call diagnostic.
-    fn stored_protocol_failure(&self, ty: &ResolvedType, bound: &TypeBoundInfo) -> Option<StoredProtocolFailure> {
-        let mut visit = StoredProtocolVisit {
+    /// Check the concrete stored graph. A recursive declaration can refer back to itself once its arguments
+    /// are checked, and each successful closed instantiation is reused within this proof.
+    fn visit_stored_protocol(&self, ty: &ResolvedType, bound: &TypeBoundInfo) -> Result<(), StoredProtocolFailure> {
+        StoredProtocolVisit {
             checker: self,
             bound,
-            path: self.diagnostic_type(ty),
+            root: ty,
+            path: String::new(),
             active: HashSet::new(),
+            proven: HashSet::new(),
             declaration: None,
-        };
-        visit
-            .visit_type(ty)
-            .err()
-            .filter(|failure| failure.declaration.is_some())
+        }
+        .visit_type(ty)
     }
 }
 
@@ -123,14 +147,23 @@ impl StoredProtocolFailure {
 struct StoredProtocolVisit<'checker> {
     checker: &'checker TypeChecker,
     bound: &'checker TypeBoundInfo,
+    root: &'checker ResolvedType,
     path: String,
     active: HashSet<String>,
+    proven: HashSet<ResolvedType>,
     declaration: Option<&'checker CanonicalSymbolId>,
 }
 
 impl<'checker> StoredProtocolVisit<'checker> {
-    /// Follow the actual declared element types while leaving open and erroneous types to ordinary bound checking.
+    /// Follow the actual declared element types. Open binders need a checked bound and error types suppress cascades.
     fn visit_type(&mut self, ty: &ResolvedType) -> Result<(), StoredProtocolFailure> {
+        if let Some(binder) = self.checker.active_type_param_name(ty) {
+            return self
+                .checker
+                .active_type_param_satisfies_bound_info(binder, self.bound, &HashMap::new())
+                .then_some(())
+                .ok_or_else(|| self.failure(ty, false));
+        }
         match ty {
             ResolvedType::Named(name) => self.visit_nominal(ty, name, &[]),
             ResolvedType::Generic(name, _) if numerics::decimal_constructor_from_str(name).is_some() => Ok(()),
@@ -158,8 +191,21 @@ impl<'checker> StoredProtocolVisit<'checker> {
             ResolvedType::RustPath(_)
             | ResolvedType::Function(..)
             | ResolvedType::TypeToken(_)
-            | ResolvedType::Trait(_) => Err(self.failure(ty, false)),
-            _ => Ok(()),
+            | ResolvedType::Trait(_)
+            | ResolvedType::SelfType
+            | ResolvedType::TypeVar(_) => Err(self.failure(ty, false)),
+            ResolvedType::Int
+            | ResolvedType::Float
+            | ResolvedType::Numeric(_)
+            | ResolvedType::Bool
+            | ResolvedType::Str
+            | ResolvedType::Bytes
+            | ResolvedType::FrozenStr
+            | ResolvedType::FrozenBytes
+            | ResolvedType::Unit
+            | ResolvedType::Never
+            | ResolvedType::Unknown
+            | ResolvedType::CallSiteInfer => Ok(()),
         }
     }
 
@@ -170,17 +216,18 @@ impl<'checker> StoredProtocolVisit<'checker> {
         name: &str,
         args: &[ResolvedType],
     ) -> Result<(), StoredProtocolFailure> {
-        if self
-            .checker
-            .type_satisfies_explicit_bound_info(ty, self.bound, &HashMap::new())
-        {
+        if self.proven.contains(ty) {
+            return Ok(());
+        }
+        let declaration = self.checker.lookup_semantic_type_info(name);
+        if declaration.is_some_and(|info| self.has_authored_adoption(info)) {
             return Ok(());
         }
         if !self.active.insert(name.to_owned()) {
             return self.visit_elements(args, "");
         }
-        let failure = match self.checker.lookup_semantic_type_info(name) {
-            Some(TypeInfo::Model(model)) => {
+        let failure = match declaration {
+            Some(TypeInfo::Model(model)) if !writes_stored_protocol(&model.methods) => {
                 let subst = type_param_subst_map(&model.type_params, args);
                 model
                     .field_order
@@ -188,11 +235,11 @@ impl<'checker> StoredProtocolVisit<'checker> {
                     .filter_map(|field| Some((field, model.fields.get(field)?)))
                     .try_for_each(|(name, field)| self.visit_field(name, field.identity.as_ref(), &field.ty, &subst))
             }
-            Some(TypeInfo::Enum(enumeration)) => {
+            Some(TypeInfo::Enum(enumeration)) if !writes_stored_protocol(&enumeration.methods) => {
                 let subst = type_param_subst_map(&enumeration.type_params, args);
                 self.visit_enum(enumeration, &subst)
             }
-            Some(TypeInfo::Newtype(newtype)) if !newtype.is_rusttype => {
+            Some(TypeInfo::Newtype(newtype)) if !newtype.is_rusttype && !writes_stored_protocol(&newtype.methods) => {
                 let subst = type_param_subst_map(&newtype.type_params, args);
                 self.visit_type(&concrete_type(&newtype.underlying, &subst))
             }
@@ -201,7 +248,25 @@ impl<'checker> StoredProtocolVisit<'checker> {
         };
         self.active.remove(name);
         failure?;
-        self.visit_elements(args, "")
+        self.visit_elements(args, "")?;
+        self.proven.insert(ty.clone());
+        Ok(())
+    }
+
+    /// Honor the checked adoption identities, including authored implementations of a subtrait.
+    fn has_authored_adoption(&self, info: &TypeInfo) -> bool {
+        let adoptions = match info {
+            TypeInfo::Model(model) => &model.trait_adoptions,
+            TypeInfo::Enum(enumeration) => &enumeration.trait_adoptions,
+            TypeInfo::Newtype(newtype) => &newtype.trait_adoptions,
+            TypeInfo::Class(class) => &class.trait_adoptions,
+            _ => return false,
+        };
+        let bindings = HashMap::new();
+        adoptions.iter().any(|adoption| {
+            self.checker
+                .type_bound_implies_bound_info(adoption, self.bound, &bindings, &bindings)
+        })
     }
 
     /// Inspect payload types in checked variant and positional field order.
@@ -262,12 +327,19 @@ impl<'checker> StoredProtocolVisit<'checker> {
     /// Copy the failing path once, when a refusal actually needs to retain it.
     fn failure(&self, ty: &ResolvedType, authored_trait_possible: bool) -> StoredProtocolFailure {
         StoredProtocolFailure {
-            path: self.path.clone(),
+            path: format!("{}{}", self.checker.diagnostic_type(self.root), self.path),
             ty: self.checker.diagnostic_type(ty),
             declaration: self.declaration.cloned(),
             authored_trait_possible,
         }
     }
+}
+
+/// A custom stored representation suppresses all automatic hooks on that declaration.
+fn writes_stored_protocol(methods: &HashMap<String, crate::symbols::MethodInfo>) -> bool {
+    [MagicMethodId::Walk, MagicMethodId::Shape, MagicMethodId::Reconstruct]
+        .into_iter()
+        .any(|method| methods.contains_key(magic_methods::as_str(method)))
 }
 
 /// Borrow the original checked type when there are no owner binders to substitute.

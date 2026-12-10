@@ -1,9 +1,42 @@
-# behavior: std.reflection FieldInfo types check once they are imported
+# behavior: imported reflection metadata and aliased bounds accept supported stored types
 # expect-accepted:
 
 """Valid fixture: std.reflection import required for FieldInfo types"""
 
-from std.reflection import FieldInfo
+from std.reflection import FieldInfo, Reconstruct as Restore, Walk
+
+
+type Count = newtype int
+
+
+enum Choice:
+    Empty
+    Filled(Count)
+
+
+model Envelope[T]:
+    records: Option[list[T]]
+    state: Result[Choice, str]
+    samples: tuple[int, FrozenList[str], dict[str, set[int]]]
+
+
+model Chain:
+    next: Option[list[Chain]]
 
 def describe(fields: List[FieldInfo]) -> None:
     pass
+
+
+def needs_walk[T with Walk](value: T) -> None:
+    pass
+
+
+def needs_restore[T with Restore](value: T) -> None:
+    pass
+
+
+def use_reflection[T with Restore](envelope: Envelope[T], chain: Chain, value: T) -> None:
+    needs_walk(envelope)
+    needs_restore(envelope)
+    needs_restore(chain)
+    needs_walk(value)
