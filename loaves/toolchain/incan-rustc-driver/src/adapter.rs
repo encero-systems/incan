@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 mod active_plan;
 mod callbacks;
+mod compilation_session;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
@@ -124,7 +125,7 @@ struct Callbacks {
 /// rustc applies the same policy to the arithmetic it compiles from Rust crates, such as inlined standard library code.
 pub(crate) fn compile(
     plan: Plan,
-    mut requirements: NativeRequirements,
+    requirements: NativeRequirements,
     crate_name: &str,
     output: &Path,
     identity: &DriverIdentity,
@@ -153,107 +154,35 @@ pub(crate) fn compile(
     validate_compile_plan(&plan, &indexes, kind, crate_name)?;
     timing.mark("validated_plan");
 
-    // ---- Optional shared native dependencies ----
-    let mut compilation = COMPILATION.lock().map_err(|_| DriverError::State)?;
-    if shared_store.is_some() && kind == UnitKind::Library {
-        return Err(DriverError::Invocation(
-            "shared native linking requires a development executable".into(),
-        ));
-    }
-    let shared = match shared_store {
-        Some(store) => {
-            let mut roots: std::collections::BTreeSet<_> = requirements.roots().collect();
-            if kind == UnitKind::Test {
-                roots.insert("test");
-            }
-            crate::native_shared::libraries(roots, externs, dependency_search_paths, identity, store, installed)?
-        }
-        None => Vec::new(),
-    };
-    timing.mark("shared_dependencies");
-
-    // ---- Fresh rustc session and planned MIR ----
-    let _capture =
-        crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
-    let mut reader = PlanReader::for_unit(
-        plan,
-        indexes,
-        std::mem::take(&mut requirements.injected_bodies),
-        plan_record_report,
-        compact_definitions,
-        kind == UnitKind::Program,
-    )
-    .map_err(DriverError::Invocation)?;
-    reader.write_fingerprint_report()?;
-    *FAILURE.lock().map_err(|_| DriverError::State)? = None;
-    let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
-    let mut args = compilation_arguments(crate_name, output, identity, kind, overflow_checks, &all);
-    let search = crate::native_search::dependencies(&all, dependency_search_paths);
-    let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
-    append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
-    args.extend_from_slice(rustc_args);
-    let private = match plan_record_report {
-        Some(report)
-            if NATIVE_INCREMENTAL_QUALIFIED
-                && kind == UnitKind::Program
-                && overflow_checks
-                && reader.has_record_inputs() =>
-        {
-            native_incremental(
-                &mut args,
-                crate_name,
-                &identity.toolchain,
-                &identity.target,
-                report,
-                &all,
-            )?
-        }
-        _ => None,
-    };
-    if private.as_ref().is_some_and(|private| private.session.is_some()) {
-        reader.issue_query_inputs().map_err(DriverError::Invocation)?;
-    }
-    let stores_objects = shared_store.is_some() && identity.target.ends_with("-apple-darwin");
-    let mut completed = native_object_products::LinkCapture::issue(
-        private.as_ref().zip(shared_store).filter(|_| stores_objects),
-        &mut args,
-        previous_link_locator,
-    );
-    timing.mark("native_arguments");
-    let mut callbacks = Callbacks {
-        features,
+    compilation_session::CompilationSession {
+        crate_name,
+        output,
+        identity,
+        externs,
+        dependency_search_paths,
+        rustc_args,
+        access,
+        shared_store,
+        installed,
+        kind,
+        overflow_checks,
         library_facades,
-        search,
-        shared: shared.iter().map(|(name, _)| name.clone()).collect(),
-        development: shared_store.is_some(),
-        loaded: Vec::new(),
-        timing,
-        rustc_started: std::time::Instant::now(),
-        codegen_started: None,
-        completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
-        partition: kind == UnitKind::Program,
-        reader: Some(Arc::new(reader)),
-        requirements,
-        plan_report: None,
-        external_verification: std::mem::take(&mut *compilation),
-    };
-    let compiled = run_plan_compiler(&args, &mut callbacks);
-    *compilation = std::mem::take(&mut callbacks.external_verification);
-    compiled?;
-
-    // ---- Completed loader witnesses ----
-    if let Some(held) = &private {
-        // A development link on Darwin has already stored every unit object by its content.
-        held.publish(output, stores_objects)?;
+        plan_record_report,
+        previous_link_locator,
+        captured_sources,
+        captured_texts,
     }
-    if let Some(store) = shared_store {
-        publish_loader_witness(output, &callbacks, &shared, store, installed, identity)?;
-    }
-    if let Some(capture) = completed {
-        capture.store_result(output);
-    }
-    callbacks.timing.mark("loader_witness");
-    Ok(())
+    .compile(requirements, features, timing, |injected_bodies| {
+        PlanReader::for_unit(
+            plan,
+            indexes,
+            injected_bodies,
+            plan_record_report,
+            compact_definitions,
+            kind == UnitKind::Program,
+        )
+        .map_err(DriverError::Invocation)
+    })
 }
 
 /// Admit the plan and the crate name before acquiring native compilation state.
