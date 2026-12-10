@@ -12,6 +12,7 @@ from clove_units import CloveUnit, clove_unit
 from c_interop import LinkedArchive, linked_archives
 from c_interop_target import CAbiTargetSelection, select_interop_target, selected_abi_clang
 from features import ActiveGraph, FeatureRequest, resolve_features
+from frozen_inputs import observation as frozen_observation
 from home import StandardPackage, dependency_artifact_dir, standard_artifact_dir, standard_packages
 from intake import LocalIntake, LocalProject, ManifestReader, intake, source_root_of
 from workspace_inheritance import stands_alone
@@ -358,13 +359,17 @@ def standard_loaves(
             directory = standard_artifact_dir(found.name, profile)?
             loaves.append(UnitLoaf(key=found.name, name=found.name, dir=directory.0, standard=true))
             if found.name == "incan_stdlib_db" and package != "incan_platform":
-                # The database's checked export refers to platform-owned types even though its public handles are opaque.
-                if "incan_platform" not in [dependency.name for dependency in dependencies]:
+                # The database's checked export resolves types in the platform's public package namespace.
+                interface = directory.joinpath("incan_stdlib_db.incnlib")
+                if (
+                    "incan_platform" not in [dependency.name for dependency in dependencies]
+                    and (frozen_observation(interface).is_some() or interface.is_file())
+                ):
                     platform = standard_artifact_dir("incan_platform", profile)?
                     source = Path(found.root).parent().parent().joinpath("platform/src")
                     loaves.append(UnitLoaf(
-                        key="incan_platform", name="incan_platform", dir=platform.0, standard=true,
-                        source_root=Some(source.0),
+                        key="incan_platform", name="incan_platform", dir=platform.0, standard=false,
+                        toolchain_provided=true, source_root=Some(source.0),
                     ))
     return Ok(loaves)
 
