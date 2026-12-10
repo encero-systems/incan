@@ -112,6 +112,7 @@ fn class_receiver_publication_preserves_the_compiled_declaration() -> Result<(),
             registry_package: None,
             library_package: Some("parents"),
             include_inline_tests: false,
+            stored_callable_contracts: None,
         };
         let module = super::build_body_ir_module(&program, &[], &facts, &context);
         let owner = module

@@ -699,6 +699,10 @@ pub struct TypeChecker {
     comprehension_sources: comprehension_sources::ComprehensionSources,
     /// Closures that capture local values, and the parameters and returns of this module that hold them (#1561).
     capturing_callables: capturing_callables::CapturingCallables,
+    /// A collection literal being checked against an identified storage boundary.
+    stored_collection: Option<stored_callables::StoredCollection>,
+    /// A loop binding is a view of the existing collection slot, with the source place's checked reach.
+    stored_iteration_slots: HashMap<Span, stored_callables::IterationSlot>,
     /// The standard package the program being checked is, when it is one; its `std.*` roots are its own modules.
     own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
     /// Checked span constructors waiting for the enclosing direct assignment to name their only legal owner.

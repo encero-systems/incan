@@ -46,6 +46,7 @@ pub struct CompilationAnalysis {
     pub(crate) imports: Arc<SourceModuleImports>,
     source_receivers: Vec<Option<Arc<SourceReceivers>>>,
     pub(crate) callable_inputs: crate::body_ir::CallableInputChecks,
+    pub(crate) stored_callable_contracts: incan_frontend::typechecker::StoredCallableContracts,
     type_info_by_path: BTreeMap<PathBuf, Arc<TypeCheckInfo>>,
     type_info_by_module_path: BTreeMap<Vec<String>, Arc<TypeCheckInfo>>,
     semantic_snapshots_by_path: BTreeMap<PathBuf, incan_semantics_core::SemanticModuleSnapshot>,
@@ -55,6 +56,11 @@ pub struct CompilationAnalysis {
 }
 
 impl CompilationAnalysis {
+    /// The complete declaring compilation's settled callable storage guarantees.
+    pub fn stored_callable_contracts(&self) -> &incan_frontend::typechecker::StoredCallableContracts {
+        &self.stored_callable_contracts
+    }
+
     /// Return the checked facts of one collected source file.
     pub fn type_info_for_path(&self, path: &Path) -> Option<&TypeCheckInfo> {
         self.type_info_by_path.get(path).map(Arc::as_ref)
@@ -545,6 +551,7 @@ impl CompilationSession {
             imports,
             source_receivers: checked.source_receivers,
             callable_inputs: checked.callable_inputs,
+            stored_callable_contracts: checked.stored_callable_contracts,
             type_info_by_path,
             type_info_by_module_path,
             semantic_snapshots_by_path,

@@ -140,7 +140,10 @@ impl TypeChecker {
             } else {
                 &field_value_ty
             };
-            let value_ty = self.check_expr_with_expected(expr, Some(expected));
+            let (value_ty, collection) = self.check_stored_collection_value(expr, Some(expected), |checker| {
+                checker.check_expr_with_expected(expr, Some(expected))
+            });
+            self.attach_stored_collection(collection, field_info.identity.as_ref(), display_name);
             self.record_value_destination_if_compatible(expr.span, &value_ty, &field_info.ty);
 
             if provided.contains_key(&canonical_name) {
@@ -168,16 +171,9 @@ impl TypeChecker {
                 self.capturing_callables.checked_storage_inputs.insert(expr.span);
             }
 
-            let stored_callable = field_info
-                .identity
-                .as_ref()
-                .is_some_and(|identity| self.type_info.declarations.callable_view_fields.contains(identity))
-                && self.check_stored_callable(
-                    expr,
-                    &value_ty,
-                    &field_value_ty,
-                    format_args!("field '{canonical_name}'"),
-                );
+            let stored_callable = field_info.identity.as_ref().is_some_and(|identity| {
+                self.check_stored_callable_field(expr, &value_ty, &field_value_ty, identity, display_name)
+            });
             if !stored_callable
                 && !self.types_compatible(&value_ty, &field_value_ty)
                 && !self.record_validated_newtype_field_coercion_if_possible(

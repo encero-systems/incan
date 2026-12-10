@@ -193,6 +193,7 @@ fn check_consumer(source: &str) -> TestResult<incan_semantics_core::body_ir::Bod
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     Ok(crate::body_ir::build_body_ir_module(&program, &[], &facts, &context))
 }
@@ -372,6 +373,7 @@ fn a_rust_item_a_library_reexports_through_a_second_module_keeps_its_identity() 
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = crate::body_ir::build_body_ir_module(&program, &[], &facts, &context);
     for body in &module.bodies {

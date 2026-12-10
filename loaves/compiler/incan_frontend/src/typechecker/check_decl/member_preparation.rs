@@ -241,6 +241,7 @@ impl TypeChecker {
             &method.params,
             &resolved_param_types,
         );
+        self.note_callable_return_annotation(&method.return_type);
         for (slot, (param, resolved_ty)) in method.params.iter().zip(resolved_param_types).enumerate() {
             checked_params.push(CallableParam::named_with_default(
                 param.node.name.clone(),

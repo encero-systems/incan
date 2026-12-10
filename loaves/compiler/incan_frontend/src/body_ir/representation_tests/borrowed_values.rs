@@ -89,6 +89,7 @@ fn rendered_bodies(source: &str) -> Result<BTreeMap<String, RenderedBody>, Box<d
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = super::build_module_seed(&program, &[], &facts, &context);
     Ok(module
@@ -232,6 +233,7 @@ fn borrowed_copy_values_are_copied_not_cloned() -> Result<(), Box<dyn std::error
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = super::build_module_seed(&program, &[], &facts, &context);
     for name in ["receiver", "argument", "give", "store", "write"] {

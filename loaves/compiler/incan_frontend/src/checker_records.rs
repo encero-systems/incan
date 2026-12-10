@@ -94,6 +94,8 @@ pub struct GraphNamespaceHeader {
     pub source: String,
     /// Settled argument accesses imported by this namespace at publication.
     pub call_reads: Arc<[SettledCallRead]>,
+    /// Positioned receiver inputs this unchanged namespace contributes to the declaring compilation.
+    pub stored_callable_evidence: Arc<crate::typechecker::StoredCallableEvidence>,
     /// Ordered checker warnings of the exact positioned source this namespace represents.
     pub warnings: Arc<[crate::diagnostics::CompileError]>,
     /// Authenticated declaration surface. A downstream source check materializes its lookup tables on demand.

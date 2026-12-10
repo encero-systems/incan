@@ -75,6 +75,7 @@ fn native_construction_calls_published_defaults() -> Result<(), Box<dyn std::err
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = super::build_module_seed(&program, &[], &facts, &context);
     let function = "demo::Request::__incan_default_limit";
@@ -157,6 +158,7 @@ fn greeting_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     Ok(super::build_module_seed(&program, &[], &facts, &context))
 }
@@ -201,6 +203,7 @@ fn byte_buffer_result_is_incan_bytes_in_body_ir() -> Result<(), Box<dyn std::err
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = super::build_module_seed(&program, &[], &facts, &context);
     let rendered = format!("{:?}", module.bodies);
@@ -245,6 +248,7 @@ fn mut_text_local_from_static_text_constant_owns_its_text() -> Result<(), Box<dy
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = super::build_module_seed(&program, &[], &facts, &context);
     let body = module

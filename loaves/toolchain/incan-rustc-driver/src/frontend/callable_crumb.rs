@@ -96,6 +96,7 @@ mod tests {
                 registry_package: None,
                 library_package: Some(package),
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             },
         );
         let products = CallableBodyProducts::from_checked(&program, source, &checker, &body)?;

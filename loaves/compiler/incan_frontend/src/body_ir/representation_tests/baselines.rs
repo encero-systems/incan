@@ -19,6 +19,7 @@ pub(super) fn assert_settled_function_seeds() -> Result<(), Box<dyn std::error::
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let expected = super::build_module_seed(&program, &[], checker.type_info(), &context);
     let mut actual = expected.clone();
@@ -61,6 +62,7 @@ pub(super) fn assert_settled_function_seeds() -> Result<(), Box<dyn std::error::
                 .insert(declaration.span, canonical.clone());
         }
         let facts = super::BodyIrLoweringFacts {
+            stored_callable_contracts: context.stored_callable_contracts,
             published_methods: &[],
             model_constants: &Default::default(),
             local_enum_declarations: &Default::default(),
@@ -179,6 +181,7 @@ pub(super) fn assert_free_function_input_baseline() -> Result<(), Box<dyn std::e
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let reports = tempfile::tempdir()?;
     std::fs::write(reports.path().join("interrupted.tmp"), b"{\"equal\":")?;

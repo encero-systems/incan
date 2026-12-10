@@ -30,7 +30,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             return;
         }
-        let mut ty = self.assignment_binding_type(assignment, span, out);
+        let ty = self.assignment_binding_type(assignment, span, out);
+        let mut ty = self.retained_stored_callable_type(assignment.value.span, ty);
         // RFC 164: a value assigned to an exclusive borrow replaces what it borrows (`*x = value`), as for
         // `BorrowedMut[T]`; a reference value rebinds the name.
         if let Some(referent) = self.written_through_referent(assignment) {
@@ -322,7 +323,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if field_assignment.compound_op.is_some() {
             self.retain_compound_projection(&field_assignment.value, &place);
         }
-        let value = self.lower_boundary_value(&field_assignment.value, None, scope, out);
+        let expected = self.resolve_ty(field_assignment.target_span);
+        let value = self.lower_boundary_value(
+            &field_assignment.value,
+            expected.stored_callable_requires_mut().then_some(&expected),
+            scope,
+            out,
+        );
         self.compound_place_target = None;
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
@@ -365,7 +372,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if index_assignment.compound_op.is_some() {
             self.retain_compound_projection(&index_assignment.value, &place);
         }
-        let value = self.lower_boundary_value(&index_assignment.value, None, scope, out);
+        let target = self.resolve_ty(index_assignment.object.span);
+        let expected = target
+            .collection_arguments(incan_lang::lang::types::collections::CollectionTypeId::List)
+            .and_then(|types| types.first())
+            .or_else(|| {
+                target
+                    .collection_arguments(incan_lang::lang::types::collections::CollectionTypeId::Dict)
+                    .and_then(|types| types.get(1))
+            })
+            .filter(|ty| ty.stored_callable_requires_mut());
+        let value = self.lower_boundary_value(&index_assignment.value, expected, scope, out);
         self.compound_place_target = None;
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {

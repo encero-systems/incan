@@ -58,6 +58,7 @@ fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error:
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     Ok(crate::body_ir::build_body_ir_module(&program, &[], &facts, &context))
 }

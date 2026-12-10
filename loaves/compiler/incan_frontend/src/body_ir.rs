@@ -104,6 +104,8 @@ pub struct BodyIrContext<'a> {
     pub library_package: Option<&'a str>,
     /// Whether this compilation is a test unit and therefore owns executable bodies from `module tests:`.
     pub include_inline_tests: bool,
+    /// Storage guarantees settled once across every checked module in the declaring unit.
+    pub stored_callable_contracts: Option<&'a crate::typechecker::StoredCallableContracts>,
 }
 
 /// Return every checked registry helper required by generated registrations and explicit subject materialization.
@@ -303,6 +305,7 @@ struct BodyIrLoweringFacts<'type_info, 'source> {
     published_storage_types: &'source HashMap<CanonicalSymbolId, Option<IncanType>>,
     published_constants: &'source HashMap<CanonicalSymbolId, bir::Constant>,
     type_info: &'type_info TypeCheckInfo,
+    stored_callable_contracts: Option<&'source crate::typechecker::StoredCallableContracts>,
     /// Checked provider type names that cannot be distinguished from an ambient builtin by a bare signature leaf.
     runtime_type_conflicts: &'source std::collections::BTreeSet<String>,
     /// Project-aware entry points retain selected pattern carriers before source aliases are erased.
@@ -322,6 +325,17 @@ struct BodyIrLoweringFacts<'type_info, 'source> {
     registry_package: Option<&'source str>,
     /// Provider operations this compilation admits, keyed by canonical identity rather than by any spelling.
     provider_operations: &'source ProviderOperationCatalog,
+}
+
+impl BodyIrLoweringFacts<'_, '_> {
+    /// Select a callable result using its checked declaration's settled guarantee.
+    fn retain_stored_return(&self, identity: Option<&CanonicalSymbolId>, ty: &mut IncanType) {
+        if let Some(contracts) = self.stored_callable_contracts
+            && let Some(identity) = identity
+        {
+            contracts.select_result_type(identity, ty);
+        }
+    }
 }
 
 /// Source facts a synthesized local partial needs for one target parameter.
@@ -658,6 +672,7 @@ mod result_channels;
 mod returned_views;
 mod settled_call_inputs;
 mod static_aliases;
+mod stored_callable_reads;
 mod union_layouts;
 pub use union_layouts::reaches_union;
 

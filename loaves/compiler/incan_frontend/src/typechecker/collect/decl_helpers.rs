@@ -422,7 +422,7 @@ pub(super) fn collect_fields(
     active_fields
         .into_iter()
         .map(|f| {
-            let ty = resolve_declared_type(
+            let mut ty = resolve_declared_type(
                 checker,
                 &f.node.ty,
                 &active_type_params,
@@ -434,6 +434,9 @@ pub(super) fn collect_fields(
                     .symbols
                     .member_declaration_identity(&f.node.name, SemanticSourceTargetKind::Field, f.span);
             if checker.is_callable_view_annotation(&f.node.ty.node) {
+                if matches!(ty, ResolvedType::Function(..)) {
+                    ty = ResolvedType::Generic(incan_semantics_core::OWNED_CALLABLE_STORAGE.to_owned(), vec![ty]);
+                }
                 checker
                     .type_info
                     .declarations

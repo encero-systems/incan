@@ -37,12 +37,8 @@ impl TypeChecker {
         };
 
         let retained = match (expr, self.symbols.current_return_type().cloned()) {
-            (Some(value), Some(expected))
-                if self.returns_stored_callable()
-                    || (self.returns_callable_annotation()
-                        && matches!(return_ty, ResolvedType::Named(_) | ResolvedType::Generic(..))) =>
-            {
-                self.check_stored_callable(value, &return_ty, &expected, "return")
+            (Some(value), Some(expected)) if self.returns_callable_annotation() => {
+                self.check_stored_callable_return(value, &return_ty, &expected)
             }
             _ => false,
         };

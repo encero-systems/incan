@@ -279,8 +279,11 @@ fn attach_owner_rows(
             continue;
         };
         let pending = &mut values[index];
-        let witness = if module.call_reads.is_some() && incan_frontend::body_ir::needs_call_witness(body) {
-            let reader = body.direct_call_id.path();
+        let reader = body.direct_call_id.path().to_owned();
+        let witness = if module.call_reads.is_some()
+            && (by_reader.contains_key(reader.as_str()) || incan_frontend::body_ir::needs_call_witness(body))
+        {
+            let reader = reader.as_str();
             let reads = by_reader.get(reader).unwrap_or(&no_reads);
             Some(internal_models::encode_owner_call_reads(
                 &pending.identity,

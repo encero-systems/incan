@@ -181,7 +181,26 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return local.ty.clone();
         }
-        checked
+        self.retained_stored_callable_type(span, checked)
+    }
+
+    /// Keep the declared storage mode on expressions reached through their checked identity.
+    pub(super) fn retained_stored_callable_type(&self, span: ast::Span, mut ty: IncanType) -> IncanType {
+        let calls = &self.type_info.calls;
+        if let Some(contracts) = self.lowering_facts.stored_callable_contracts {
+            if let Some(owner) = calls.stored_callable_producers.get(&span) {
+                contracts.select_result_type(owner, &mut ty);
+            }
+            if calls
+                .stored_callable_places
+                .get(&span)
+                .or_else(|| self.type_info.resolved_identity(span))
+                .is_some_and(|slot| contracts.permits_mutation(slot))
+            {
+                crate::typechecker::StoredCallableContracts::select_storage_type(&mut ty);
+            }
+        }
+        ty
     }
 
     /// Resolve a nominal construction from its exact inferred owner when the legacy expression fact is still bare.

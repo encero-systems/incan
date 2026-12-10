@@ -179,6 +179,7 @@ fn lower_with_namespaces(
             &unit.package,
             library_package,
             unit.kind == UnitKind::Test,
+            &analysis.stored_callable_contracts,
         )?;
         for LoweredSource {
             index,
@@ -403,6 +404,7 @@ fn lower_component_wave(
     registry_package: &str,
     library_package: Option<&str>,
     include_inline_tests: bool,
+    stored_callable_contracts: &incan_frontend::typechecker::StoredCallableContracts,
 ) -> Result<Vec<LoweredSource>, BodyIrError> {
     let available = thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -442,6 +444,7 @@ fn lower_component_wave(
                             registry_package,
                             library_package,
                             include_inline_tests,
+                            stored_callable_contracts,
                         )?);
                     }
                     Ok(result)
@@ -477,6 +480,7 @@ fn lower_component(
     registry_package: &str,
     library_package: Option<&str>,
     include_inline_tests: bool,
+    stored_callable_contracts: &incan_frontend::typechecker::StoredCallableContracts,
 ) -> Result<Vec<LoweredSource>, BodyIrError> {
     // The context is read in place: the dependency Loaves' modules, the imported source modules, this component's
     // completed members and, while a cycle member is lowered, the declarations of the peers that follow it.
@@ -520,6 +524,7 @@ fn lower_component(
                 registry_package: Some(registry_package),
                 library_package,
                 include_inline_tests,
+                stored_callable_contracts: Some(stored_callable_contracts),
             };
             if let Some(directory) = std::env::var_os("INCAN_BODY_IR_FREE_BASELINE") {
                 incan_frontend::body_ir::verify_free_function_inputs(

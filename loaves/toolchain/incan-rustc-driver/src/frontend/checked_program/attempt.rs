@@ -881,10 +881,11 @@ fn settle_call_reads(
         .filter(|target| incan_frontend::body_ir::SettledCallInputs::is_loaf_target(target))
         .collect();
     let (providers, own_bodies) = program.bodies.split_at_mut(program.loaf_modules);
-    let access =
+    let mut access =
         incan_frontend::body_ir::SettledCallInputs::with_loaf_suppliers(own_bodies, providers, &demanded, &retained)?;
+    access.retain_stored_callable_contracts(own_bodies, analysis.stored_callable_contracts())?;
     let mut changed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (previous, lowered) in previous.into_iter().zip(own_bodies) {
+    for ((previous, lowered), module) in previous.into_iter().zip(own_bodies).zip(modules) {
         let Some((source, replayed, reads)) = previous else {
             continue;
         };
@@ -893,7 +894,13 @@ fn settle_call_reads(
                 changed.entry(source.clone()).or_default().insert(read.reader.clone());
             }
         }
-        let reads = if replayed { reads } else { access.reads(lowered) };
+        let reads = if replayed {
+            reads
+        } else if let Some(info) = analysis.type_info_for_path(&module.file_path) {
+            access.reads_with_storage(lowered, info)
+        } else {
+            access.reads(lowered)
+        };
         reads_by_module.insert(source, reads);
     }
     if !changed.is_empty() {

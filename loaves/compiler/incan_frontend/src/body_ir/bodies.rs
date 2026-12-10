@@ -293,7 +293,11 @@ pub(super) fn lower_function_body(
         .get(&decl_span);
     let type_parameters = crate::body_ir_parameter_names::source_parameter_names(&function.type_params);
     let shared_method_chain = shared_method_chain(lowering_facts, decl_span);
-    let owner_return_type = function_return_type(binding, &type_parameters, shared_method_chain, lowering_facts);
+    let mut owner_return_type = function_return_type(binding, &type_parameters, shared_method_chain, lowering_facts);
+    lowering_facts.retain_stored_return(
+        binding.and_then(|binding| binding.identity.as_ref()),
+        &mut owner_return_type,
+    );
 
     let mut builder = BodyBuilder::new(lowering_facts, owner_return_type.clone());
     let returned_carrier = retained_nominal_callable_result(&builder, &owner_return_type, &function.body);
@@ -441,7 +445,11 @@ pub(super) fn lower_method_body(
         .get(&decl_span);
     let mut type_parameters = owner_parameter_names(receiver_ty, owner_name, lowering_facts.type_info);
     type_parameters.extend(method.type_params.iter().map(|parameter| parameter.name.clone()));
-    let return_template = method_return_type(binding, &type_parameters, lowering_facts);
+    let mut return_template = method_return_type(binding, &type_parameters, lowering_facts);
+    lowering_facts.retain_stored_return(
+        binding.and_then(|binding| binding.identity.as_ref()),
+        &mut return_template,
+    );
     let owner_return_type = close_self_type(return_template.clone(), receiver_ty);
     let mut builder = BodyBuilder::new(lowering_facts, owner_return_type.clone());
     let returned_carrier = retained_nominal_callable_result(&builder, &owner_return_type, body_stmts);

@@ -324,6 +324,40 @@ impl PublicationFacts {
             })?;
         let mut manifest = LibraryManifest::from_checked_exports(&self.package, &unit.version, &selected);
         manifest.contract_metadata.record_package = unit.record_package_identity();
+        let stored_callables = &analysis.stored_callable_contracts;
+        for model in &mut manifest.exports.models {
+            stored_callables.publish_fields(&mut model.fields);
+        }
+        for class in &mut manifest.exports.classes {
+            stored_callables.publish_fields(&mut class.fields);
+        }
+        let methods = manifest
+            .exports
+            .models
+            .iter_mut()
+            .flat_map(|owner| &mut owner.methods)
+            .chain(manifest.exports.classes.iter_mut().flat_map(|owner| &mut owner.methods))
+            .chain(manifest.exports.enums.iter_mut().flat_map(|owner| &mut owner.methods))
+            .chain(manifest.exports.traits.iter_mut().flat_map(|owner| &mut owner.methods))
+            .chain(
+                manifest
+                    .exports
+                    .newtypes
+                    .iter_mut()
+                    .flat_map(|owner| &mut owner.methods),
+            );
+        for method in methods {
+            stored_callables.publish_member_return(method.canonical.as_ref(), &mut method.return_type);
+        }
+        for function in &mut manifest.exports.functions {
+            if let Some(owner) = manifest
+                .contract_metadata
+                .identity_graph
+                .canonical_for_public_name(&function.name)
+            {
+                stored_callables.publish_return(&owner, &mut function.return_type);
+            }
+        }
         self.made_private_types.sort_by(|left, right| {
             left.module_path
                 .cmp(&right.module_path)
@@ -384,7 +418,40 @@ impl PublicationFacts {
                 present_checked_api_type_names(module, checked);
             }
         }
+        for module in &mut api.modules {
+            for declaration in &mut module.declarations {
+                let methods = match declaration {
+                    incan_frontend::api_metadata::ApiDeclaration::Function(function) => {
+                        stored_callables.publish_api_return(&module.module_path, function);
+                        continue;
+                    }
+                    incan_frontend::api_metadata::ApiDeclaration::Model(model) => {
+                        stored_callables.publish_fields(&mut model.fields);
+                        &mut model.methods
+                    }
+                    incan_frontend::api_metadata::ApiDeclaration::Class(class) => {
+                        stored_callables.publish_fields(&mut class.fields);
+                        &mut class.methods
+                    }
+                    incan_frontend::api_metadata::ApiDeclaration::Enum(owner) => &mut owner.methods,
+                    incan_frontend::api_metadata::ApiDeclaration::Trait(owner) => &mut owner.methods,
+                    incan_frontend::api_metadata::ApiDeclaration::Newtype(owner) => &mut owner.methods,
+                    _ => continue,
+                };
+                for method in methods {
+                    stored_callables.publish_member_return(method.canonical.as_ref(), &mut method.return_type);
+                }
+            }
+        }
         manifest.contract_metadata.api = Some(api);
+        let exposed = public_executable_identities(&manifest);
+        manifest.contract_metadata.stored_callable_witnesses = stored_callables.published_witnesses(&self.package);
+        manifest.contract_metadata.stored_callable_witnesses.retain(|witness| {
+            witness
+                .slot
+                .hydrate()
+                .is_some_and(|identity| exposed.contains(&identity))
+        });
 
         // ---- Public registries ----
         materialize_registry_reexport_projections(&mut self.registry_modules, &self.alias_modules);

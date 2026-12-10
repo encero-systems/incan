@@ -250,14 +250,18 @@ impl TypeChecker {
             if let Some(default) = &field.node.default {
                 let field_ty = self.resolve_stored_type_checked(&field.node.ty);
                 self.check_work.field_defaults += 1;
-                let default_ty = self.check_expr_with_expected(default, Some(&field_ty));
-                let accepted_callable = self.is_callable_view_annotation(&field.node.ty.node)
-                    && self.check_stored_callable(
-                        default,
-                        &default_ty,
-                        &field_ty,
-                        format_args!("field '{}'", field.node.name),
-                    );
+                let identity = self.symbols.member_declaration_identity(
+                    &field.node.name,
+                    incan_semantics_core::SemanticSourceTargetKind::Field,
+                    field.span,
+                );
+                let (default_ty, collection) =
+                    self.check_stored_collection_value(default, Some(&field_ty), |checker| {
+                        checker.check_expr_with_expected(default, Some(&field_ty))
+                    });
+                self.attach_stored_collection(collection, Some(&identity), &model.name);
+                let accepted_callable =
+                    self.check_stored_callable_field(default, &default_ty, &field_ty, &identity, &model.name);
                 if !accepted_callable
                     && !self.types_compatible(&default_ty, &field_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)

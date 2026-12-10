@@ -809,6 +809,7 @@ pub def owned(limit: int) -> bool:
                 registry_package: None,
                 library_package: None,
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             },
         );
         let inputs = SourceInputs {

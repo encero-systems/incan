@@ -350,6 +350,12 @@ impl Builder<'_> {
             return Ok((incoming, true));
         }
         let value = &assignment.value;
+        if let Some(result) = self.stored_callable_constructor(value, incoming.clone())? {
+            if !result.loans.is_empty() {
+                self.retain_dependent_local(assignment, root, result.loans, "stored callable constructor")?;
+            }
+            return Ok((result.incoming, true));
+        }
         if self.projection_holds_dependency(value)
             && let Some(result) = self.retained_projection(value, incoming.clone())?
         {

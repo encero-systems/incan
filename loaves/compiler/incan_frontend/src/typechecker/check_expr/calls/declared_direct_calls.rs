@@ -491,6 +491,11 @@ impl TypeChecker {
             return never;
         }
 
+        if callee_ty.stored_callable_requires_mut()
+            && !matches!(callee.node, Expr::Field(..) | Expr::Index(..) | Expr::Paren(_))
+        {
+            self.check_mutable_stored_invocation(callee, span);
+        }
         let callee_ty = if let Some(signature) = callee_ty.stored_callable_signature() {
             signature.clone()
         } else {
@@ -596,6 +601,25 @@ impl TypeChecker {
                 .record_call_site_callable_params_exact(call.span, &final_params);
         }
         self.check_capturing_value_call_arguments(name, params, call.args);
+        if self.errors.len() == first_error
+            && let Some(mut called) = expression
+        {
+            while let Expr::Paren(inner) = &called.node {
+                called = inner;
+            }
+            match &called.node {
+                Expr::Index(..) => {
+                    self.record_stored_element_call(called, call.span);
+                }
+                Expr::Field(receiver, _) => self.record_stored_field_call(receiver, called.span, call.span, None),
+                Expr::Ident(binding) => {
+                    if !self.record_stored_element_call(called, call.span) {
+                        self.record_stored_result_call(binding, call.span);
+                    }
+                }
+                _ => {}
+            }
+        }
         if self.errors.len() == first_error
             && let Some(callee_span) = call.callee_span
         {

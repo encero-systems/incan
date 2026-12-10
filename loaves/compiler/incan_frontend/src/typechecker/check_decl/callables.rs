@@ -244,6 +244,7 @@ impl TypeChecker {
             &func.params,
             &resolved_param_types,
         );
+        self.note_callable_return_annotation(&func.return_type);
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
             self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }
@@ -328,6 +329,7 @@ impl TypeChecker {
             &func.params,
             &resolved_param_types,
         );
+        self.note_callable_return_annotation(&func.return_type);
         for (slot, (param, resolved_ty)) in func.params.iter().zip(resolved_param_types).enumerate() {
             self.bind_checked_callable_parameter(param, resolved_ty, slot, None);
         }

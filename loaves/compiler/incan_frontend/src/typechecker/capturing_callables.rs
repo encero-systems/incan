@@ -276,21 +276,11 @@ impl TypeChecker {
     fn plan_callable_return(&mut self, candidate: &CallableCandidate<'_>) {
         let values = returned_values(candidate.body);
         let authored_view = self.is_callable_view_annotation(&candidate.return_type.node);
-        if authored_view {
-            self.capturing_callables
-                .callable_annotation_returns
-                .insert(candidate.identity.clone());
-        }
         let mixed = authored_view
             && values.split_first().is_some_and(|(first, rest)| {
                 rest.iter()
                     .any(|value| !matches!((&first.node, &value.node), (Expr::Ident(a), Expr::Ident(b)) if a == b))
             });
-        if mixed {
-            self.capturing_callables
-                .view_returning
-                .insert(candidate.identity.clone());
-        }
         if mixed || matches!(values.as_slice(), [value] if returns_capturing_closure(value, candidate)) {
             self.capturing_callables
                 .closure_returning
@@ -312,6 +302,15 @@ impl TypeChecker {
     pub(super) fn returns_callable_annotation(&self) -> bool {
         self.current_body_identity()
             .is_some_and(|identity| self.capturing_callables.callable_annotation_returns.contains(identity))
+    }
+
+    /// Retain the checked result annotation independently of the private closure optimization.
+    pub(super) fn note_callable_return_annotation(&mut self, annotation: &Spanned<crate::ast::Type>) {
+        if self.is_callable_view_annotation(&annotation.node)
+            && let Some(identity) = self.current_body_identity().cloned()
+        {
+            self.capturing_callables.callable_annotation_returns.insert(identity);
+        }
     }
 
     // ========================================================================

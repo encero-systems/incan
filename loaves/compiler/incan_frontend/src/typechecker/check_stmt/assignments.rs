@@ -103,16 +103,22 @@ impl TypeChecker {
                     .map(|var_info| var_info.ty.clone())
             })
             .flatten();
-        let value_ty = if let Some(var_ty) = reassignment_ty.as_ref() {
-            // A write through an exclusive borrow expects its referent (RFC 164).
-            let expected = match var_ty {
-                ResolvedType::RefMut(referent) => referent.as_ref(),
-                other => other,
-            };
-            self.check_expr_with_expected(&assign.value, Some(expected))
-        } else {
-            self.check_new_binding_value(assign, annotated_ty.as_ref())
-        };
+        let (value_ty, collection) = self.check_stored_collection_value(
+            &assign.value,
+            reassignment_ty.as_ref().or(annotated_ty.as_ref()),
+            |checker| {
+                if let Some(var_ty) = reassignment_ty.as_ref() {
+                    // A write through an exclusive borrow expects its referent (RFC 164).
+                    let expected = match var_ty {
+                        ResolvedType::RefMut(referent) => referent.as_ref(),
+                        other => other,
+                    };
+                    checker.check_expr_with_expected(&assign.value, Some(expected))
+                } else {
+                    checker.check_new_binding_value(assign, annotated_ty.as_ref())
+                }
+            },
+        );
         let place_mode = (new_local && explicit_mode.is_none())
             .then(|| self.assignment_place_mode(assign, annotated_ty.as_ref(), &value_ty))
             .flatten();
@@ -134,6 +140,12 @@ impl TypeChecker {
         }
 
         if self.check_existing_assignment(assign, introduces_binding, &value_ty) {
+            let identity = self
+                .type_info
+                .resolved_write_identity(target_span, &assign.name)
+                .cloned();
+            self.attach_stored_collection(collection, identity.as_ref(), &assign.name);
+            self.note_stored_result_binding(&assign.name, &assign.value);
             return;
         }
 
@@ -160,6 +172,12 @@ impl TypeChecker {
         let ty = self.new_assignment_binding_type(assign, annotated_ty, value_ty);
         let ty = self.retain_qualified_assignment_binding_owner(assign, ty);
         self.declare_assignment_binding(assign, ty.clone(), is_mutable, introduces_binding, span);
+        let identity = self
+            .type_info
+            .resolved_write_identity(target_span, &assign.name)
+            .cloned();
+        self.attach_stored_collection(collection, identity.as_ref(), &assign.name);
+        self.note_stored_result_binding(&assign.name, &assign.value);
         self.retain_qualified_assignment_storage(assign, span);
         self.record_explicit_local_mode(assign, explicit_mode, is_mutable);
         if let Some(mode) = place_mode {

@@ -399,7 +399,7 @@ impl TypeChecker {
                     _ => None,
                 };
                 if let (Some(value), Some(actual)) = (value, arg_types.first())
-                    && self.check_stored_collection_callable(value, actual, &element, "list element")
+                    && self.check_stored_collection_write(call.base, value, actual, &element, "list element")
                 {
                     return Some(ResolvedType::Unit);
                 }
@@ -518,7 +518,7 @@ impl TypeChecker {
                 if value.stored_callable_signature().is_some()
                     && let (Some(CallArg::Positional(entry) | CallArg::Named(_, entry)), Some(actual)) =
                         (call.args.get(1), arg_types.get(1))
-                    && !self.check_stored_collection_callable(entry, actual, &value, "dict value")
+                    && !self.check_stored_collection_write(call.base, entry, actual, &value, "dict value")
                     && !self.types_compatible(actual, &value)
                 {
                     self.errors.push(errors::type_mismatch(

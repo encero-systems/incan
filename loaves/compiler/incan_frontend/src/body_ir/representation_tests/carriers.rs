@@ -45,6 +45,7 @@ pub(super) fn assert_generic_newtype_provider_methods() -> Result<(), Box<dyn st
                 registry_package: None,
                 library_package: Some(package),
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             };
             let module = super::build_body_ir_module(&program, &module_path, &facts, &context);
             let method = module
@@ -209,6 +210,7 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
         registry_package: None,
         library_package: Some(package),
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let provider = super::build_body_ir_module(&provider_program, &provider_path, &provider_facts, &provider_context);
     let owners = provider
@@ -250,6 +252,7 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
         registry_package: None,
         library_package: Some(package),
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let consumer = super::build_body_ir_module(&consumer_program, &consumer_path, &consumer_facts, &consumer_context);
     let field = consumer
@@ -468,6 +471,7 @@ pub model MetadataFacts:
                 registry_package: None,
                 library_package: package,
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             };
             let seed = super::build_module_seed(&program, &module_path, &facts, &context);
             let metadata = seed

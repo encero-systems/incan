@@ -131,6 +131,7 @@ impl TypeChecker {
         self.record_expr_type(for_stmt.pattern.span, elem_ty.clone());
         self.define_for_pattern_bindings(&for_stmt.pattern, &elem_ty);
         self.retain_body_ir_iteration_binding(&for_stmt.pattern, &for_stmt.iter);
+        self.retain_stored_iteration_slot(&for_stmt.pattern, &for_stmt.iter, &elem_ty);
         let loop_items = self.prepare_loop_item_candidate(for_stmt, &elem_ty, span);
         self.push_loop_context(LoopContextKind::Statement, None, span);
         self.note_borrowed_iteration_loop(&for_stmt.iter);

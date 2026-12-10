@@ -565,6 +565,7 @@ mod tests {
                         registry_package: None,
                         library_package: Some("interface_test"),
                         include_inline_tests: false,
+                        stored_callable_contracts: None,
                     },
                 );
                 let headers = interfaces(source, "lib")?;
@@ -1072,6 +1073,7 @@ mod tests {
                 registry_package: None,
                 library_package: Some("interface_test"),
                 include_inline_tests: false,
+                stored_callable_contracts: None,
             },
         )
     }

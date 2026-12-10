@@ -44,6 +44,7 @@ pub(super) fn body_ir(program: &Program, checker: TypeChecker) -> String {
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     format!(
         "{:?}",

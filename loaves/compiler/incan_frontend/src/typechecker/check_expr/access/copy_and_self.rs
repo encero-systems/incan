@@ -33,7 +33,7 @@ impl TypeChecker {
     /// callable view carries an object-safe clone operation for its concrete environment.
     pub(in crate::typechecker) fn is_clone_type(&self, ty: &ResolvedType) -> bool {
         if ty.stored_callable_signature().is_some() {
-            return true;
+            return !ty.stored_callable_requires_mut();
         }
         match self.derive_support(ty, DeriveId::Clone) {
             DeriveSupport::Supported => return true,

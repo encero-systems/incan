@@ -19,8 +19,8 @@ use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::module::{ExportedSymbol, exported_symbols};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::{
-    CBindingDescriptor, DependencyInterfacePreparationCache, ModuleDependencyInterface, TypeCheckInfo,
-    VocabularyPackage,
+    CBindingDescriptor, DependencyInterfacePreparationCache, ModuleDependencyInterface, StoredCallableContracts,
+    TypeCheckInfo, VocabularyPackage,
 };
 use incan_frontend::{diagnostics, typechecker};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
@@ -35,6 +35,8 @@ pub struct TypecheckedModules {
     pub type_infos: Vec<Arc<TypeCheckInfo>>,
     /// Source uses that require a decision from the unit's settled callable frames.
     pub(crate) callable_inputs: CallableInputChecks,
+    /// Storage guaranteed by the complete declaring compilation.
+    pub(crate) stored_callable_contracts: StoredCallableContracts,
     /// Source receiver obligations kept separately from ordinary declaration witnesses.
     pub(crate) source_receivers: Vec<Option<Arc<SourceReceivers>>>,
     /// Whole-module Body IR selected with an installable namespace interface, aligned with `type_infos`.
@@ -283,6 +285,7 @@ struct CheckProducts {
     diagnostics: Vec<CliDiagnostic>,
     warnings: Vec<CliDiagnostic>,
     type_infos: Vec<Arc<TypeCheckInfo>>,
+    stored_callable_evidence: Vec<Option<Arc<incan_frontend::typechecker::StoredCallableEvidence>>>,
     callable_inputs: CallableInputChecks,
     source_receivers: Vec<Option<Arc<SourceReceivers>>>,
     namespace_bodies: Vec<Option<incan_semantics_core::body_ir::BodyIrModule>>,
@@ -409,12 +412,16 @@ impl CheckContext<'_> {
                 products.type_infos.push(info);
                 products.namespace_bodies.push(None);
             }
-            Err(errs) => products.diagnostics.extend(errs.into_iter().map(|error| CliDiagnostic {
-                file_path: module.file_path.to_string_lossy().to_string(),
-                source: module.source.clone(),
-                phase: typecheck_diagnostic_phase(module, &error),
-                error,
-            })),
+            Err(errs) => {
+                products.type_infos.push(Arc::default());
+                products.namespace_bodies.push(None);
+                products.diagnostics.extend(errs.into_iter().map(|error| CliDiagnostic {
+                    file_path: module.file_path.to_string_lossy().to_string(),
+                    source: module.source.clone(),
+                    phase: typecheck_diagnostic_phase(module, &error),
+                    error,
+                }));
+            }
         }
         trace_typecheck_memory(
             self.memory_trace,
@@ -466,6 +473,10 @@ impl CheckContext<'_> {
         // module that also has an error should not hide its warnings from the user or from the report.
         products.record_typecheck_warnings(module, checker.warnings());
         if checked.is_err() {
+            let evidence = checker.type_info().stored_callable_evidence();
+            if !evidence.is_empty() {
+                products.stored_callable_evidence[idx] = Some(Arc::new(evidence.clone()));
+            }
             visit(module, &checker, None);
         }
         checked.map(|()| {
@@ -532,6 +543,7 @@ impl CheckProducts {
             defer_warnings,
             warnings: Vec::new(),
             type_infos: Vec::with_capacity(count),
+            stored_callable_evidence: vec![None; count],
             callable_inputs: CallableInputChecks::default(),
             source_receivers: Vec::with_capacity(count),
             namespace_bodies: Vec::with_capacity(count),
@@ -544,6 +556,10 @@ impl CheckProducts {
 
     /// A module restored whole from its admitted namespace: its Body IR and header, or its header alone.
     fn admit_namespace(&mut self, idx: usize, module: &ParsedModule, admitted: NamespaceAdmission) {
+        self.stored_callable_evidence[idx] = Some(Arc::clone(match &admitted {
+            NamespaceAdmission::Header(header) => &header.stored_callable_evidence,
+            NamespaceAdmission::Record(record) => &record.header.stored_callable_evidence,
+        }));
         self.warnings.extend(parser_warning_diagnostics(module));
         self.record_typecheck_warnings(
             module,
@@ -591,14 +607,30 @@ impl CheckProducts {
 
     /// The pass's products, or its diagnostics with every module's source for rendering them.
     fn finish(
-        self,
+        mut self,
         modules: &[ParsedModule],
         package: Option<&str>,
     ) -> Result<TypecheckedModules, CliDiagnosticFailure> {
+        let evidence = self
+            .type_infos
+            .iter()
+            .zip(&self.stored_callable_evidence)
+            .map(|(info, retained)| retained.as_deref().unwrap_or_else(|| info.stored_callable_evidence()));
+        let (stored_callable_contracts, errors) = StoredCallableContracts::settle(evidence);
+        self.diagnostics.extend(errors.into_iter().map(|(index, error)| {
+            let module = &modules[index];
+            CliDiagnostic {
+                file_path: module.file_path.to_string_lossy().into_owned(),
+                source: module.source.clone(),
+                phase: typecheck_diagnostic_phase(module, &error),
+                error,
+            }
+        }));
         if self.diagnostics.is_empty() {
             return Ok(TypecheckedModules {
                 type_infos: self.type_infos,
                 callable_inputs: self.callable_inputs,
+                stored_callable_contracts,
                 source_receivers: self.source_receivers,
                 namespace_bodies: self.namespace_bodies,
                 lowering_namespaces: self.lowering_namespaces,

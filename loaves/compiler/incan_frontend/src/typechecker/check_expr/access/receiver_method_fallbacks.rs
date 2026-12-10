@@ -565,7 +565,10 @@ impl TypeChecker {
             Some(TypeInfo::Class(class)) => class.fields.get(call.method).map(|field| field.ty.clone()),
             _ => None,
         }?;
-        if !matches!(stored, ResolvedType::Function(..)) && !self.is_user_operator_receiver(&stored) {
+        if !matches!(stored, ResolvedType::Function(..))
+            && stored.stored_callable_signature().is_none()
+            && !self.is_user_operator_receiver(&stored)
+        {
             // A field whose type cannot be called is refused as a call of that field (#3847).
             let field = callee_spelling(&call.base.node).map(|base| format!("{base}.{}", call.method));
             return self
@@ -576,7 +579,8 @@ impl TypeChecker {
             return None;
         }
         let stored = self.resolve_nominal_field_type(&type_name, Some(&type_args), call.method, call.span)?;
-        let ResolvedType::Function(params, result) = stored else {
+        let signature = stored.stored_callable_signature().unwrap_or(&stored);
+        let ResolvedType::Function(params, result) = signature else {
             if self.is_user_operator_receiver(&stored) {
                 let field = self.type_info.references.resolved_identities.remove(&call.span)?;
                 self.type_info.references.stable_declaration_contexts.remove(&call.span);
@@ -598,7 +602,7 @@ impl TypeChecker {
             return None;
         };
         let mut type_bindings = std::collections::HashMap::new();
-        let value_params = self.function_value_parameters(&params);
+        let value_params = self.function_value_parameters(params);
         let first_error = self.errors.len();
         self.validate_callable_arg_bindings(
             "<callable>",
@@ -608,7 +612,14 @@ impl TypeChecker {
             &mut type_bindings,
             call.span,
         );
-        let final_params = Self::substitute_callable_params(&params, &type_bindings);
+        let final_params = Self::substitute_callable_params(params, &type_bindings);
+        if self.errors.len() == first_error {
+            let storage = (
+                stored.stored_callable_signature().is_some(),
+                stored.stored_callable_requires_mut(),
+            );
+            self.record_stored_field_call(call.base, call.span, call.span, Some(storage));
+        }
         if self.errors.len() == first_error
             && final_params
                 .iter()
@@ -618,7 +629,7 @@ impl TypeChecker {
         }
         self.type_info
             .record_call_site_callable_params_for_dispatch(call.span, &final_params);
-        Some(substitute_resolved_type(&result, &type_bindings))
+        Some(substitute_resolved_type(result, &type_bindings))
     }
 }
 

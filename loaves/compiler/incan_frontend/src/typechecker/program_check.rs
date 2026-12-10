@@ -128,7 +128,13 @@ impl TypeChecker {
         let preserve_dependency_semantics = std::mem::take(&mut self.dependency_semantics_pending);
         let result = self.check_program_internal(program, preserve_dependency_semantics);
         self.clear_nominal_identity_cache();
-        result
+        result?;
+        let (_, diagnostics) = super::StoredCallableContracts::settle([self.type_info.stored_callable_evidence()]);
+        if diagnostics.is_empty() {
+            Ok(())
+        } else {
+            Err(diagnostics.into_iter().map(|(_, error)| error).collect())
+        }
     }
 
     /// Return the actual entries performed by the most recent program activation. The observation does not retain
