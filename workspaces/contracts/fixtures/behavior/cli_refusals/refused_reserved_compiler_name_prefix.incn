@@ -1,7 +1,7 @@
 # behavior: a declaration spelled with the compiler's reserved __incan_ prefix is refused at check time
 # expect-diagnostic: INCAN-T0111
 
-def preserve[F]() -> (Callable[(F) -> F]):
+def preserve[F]() -> Callable[(F) -> F]:
     return (func) => func
 
 

@@ -9,7 +9,27 @@ use super::{
 /// The key under which a method's parameter defaults are recorded beside the function and constructor ones. A type
 /// name never contains a dot, so a method key cannot collide with a function or constructor key.
 pub(in crate::body_ir) fn method_default_key(owner: &str, method: &str) -> String {
-    format!("{owner}.{method}")
+    format!("{}.{method}", declared_owner_name(owner))
+}
+
+/// The declared name of a nominal owner, which a checked type may spell as its encoded carrier key
+/// (`__incan_carrier_<kind>_<module length>_<module hex>_<name length>_<name hex>`).
+fn declared_owner_name(owner: &str) -> String {
+    let Some(rest) = owner.strip_prefix(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX) else {
+        return owner.to_owned();
+    };
+    let mut parts = rest.split('_');
+    let decoded = parts.nth(4).and_then(|hex| {
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|index| {
+                hex.get(index..index + 2)
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            })
+            .collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok()
+    });
+    decoded.unwrap_or_else(|| owner.to_owned())
 }
 
 /// Collect the source expressions a synthesized partial or bound method needs to retain target defaults in Body IR: a

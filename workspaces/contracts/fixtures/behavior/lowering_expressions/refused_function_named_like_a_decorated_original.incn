@@ -1,7 +1,7 @@
 # behavior: a private function spelled like a decorated function's generated original is refused at check time, so the two can never collide
 # expect-diagnostic: INCAN-T0111
 
-def preserve[F]() -> (Callable[(F) -> F]):
+def preserve[F]() -> Callable[(F) -> F]:
     return (func) => func
 
 

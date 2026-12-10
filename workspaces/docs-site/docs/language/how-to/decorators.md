@@ -15,7 +15,7 @@ Registry, catalog, routing, telemetry and validation decorators usually record s
 pub model ColumnExpr:
     pub name: str
 
-def registered[F](function_ref: str) -> (Callable[(F) -> F]):
+def registered[F](function_ref: str) -> Callable[(F) -> F]:
     return (func) => func
 
 @registered("incql.functions.col")
@@ -42,7 +42,7 @@ def capture[F](func: F) -> F:
     registry_names.append(func.__name__)
     return func
 
-def registered[F]() -> (Callable[(F) -> F]):
+def registered[F]() -> Callable[(F) -> F]:
     return (func) => capture[F](func)
 
 @registered()

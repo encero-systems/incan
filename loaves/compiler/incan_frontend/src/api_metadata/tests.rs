@@ -361,7 +361,7 @@ fn checked_api_metadata_preserves_generic_decorator_factory_source_signature() -
 model ColumnExpr:
     name: str
 
-def registered[F](name: str) -> (Callable[(F) -> F]):
+def registered[F](name: str) -> Callable[(F) -> F]:
     return (func) => func
 
 @registered("incql.functions.col")
@@ -463,7 +463,7 @@ def extension_mapping(name: str, anchor: str) -> str:
 def deterministic_spec(kind: str, lifecycle: FunctionLifecycle, mapping: str) -> str:
     return kind
 
-def registered[F](spec: str) -> (Callable[(F) -> F]):
+def registered[F](spec: str) -> Callable[(F) -> F]:
     return (func) => func
 
 @registered(deterministic_spec("scalar", FunctionLifecycle(since="v0.3", changed=[], deprecated=None), extension_mapping("equal", EQUAL_FUNCTION_ANCHOR)))
@@ -562,7 +562,7 @@ model Holder:
 def holder() -> Holder:
     return Holder(value="equal")
 
-def registered[F](name: str) -> (Callable[(F) -> F]):
+def registered[F](name: str) -> Callable[(F) -> F]:
     return (func) => func
 
 @registered(holder().value)

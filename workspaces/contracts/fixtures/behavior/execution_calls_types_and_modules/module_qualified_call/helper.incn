@@ -57,7 +57,7 @@ pub def preserve[F](func: F) -> F:
     return func
 
 
-pub def factory[F](label: str) -> (Callable[(F) -> F]):
+pub def factory[F](label: str) -> Callable[(F) -> F]:
     """Return an identity decorator after recording factory evaluation."""
     println(label)
     return (func) => func

@@ -13,12 +13,12 @@ def twice(value: Answer) -> Answer:
     return value
 
 
-def preserve(func: Callable[(Answer) -> Answer]) -> (Callable[(Answer) -> Answer]):
+def preserve(func: Callable[(Answer) -> Answer]) -> Callable[(Answer) -> Answer]:
     println("preserve wrapped")
     return func
 
 
-def configure() -> (Callable[(Callable[(Answer) -> Answer]) -> (Callable[(Answer) -> Answer])]):
+def configure() -> Callable[(Callable[(Answer) -> Answer]) -> Callable[(Answer) -> Answer]]:
     println("configure wrapped")
     return preserve
 
