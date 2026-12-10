@@ -9,6 +9,14 @@ use super::{
 /// Call-site semantic decisions selected by the typechecker.
 #[derive(Debug, Default, Clone)]
 pub struct CallArtifacts {
+    /// Receiver evidence supplied by checked expressions and settled across the compiled unit.
+    pub(crate) stored_callable_evidence: crate::typechecker::StoredCallableEvidence,
+    /// Checked storage carrier at a collection literal, loop item, or indexed value.
+    pub(crate) stored_callable_places: HashMap<Span, CanonicalSymbolId>,
+    /// Checked producer at a call that returns a stored callable.
+    pub(crate) stored_callable_producers: HashMap<Span, CanonicalSymbolId>,
+    /// A locally held result retains the checked producer that supplied it.
+    pub(crate) stored_callable_result_bindings: HashMap<Span, Vec<CanonicalSymbolId>>,
     /// Body IR-only layout requirements for checked constructor field arguments, keyed by the written field span.
     /// Each pair retains the selected field and constructor owner; navigation keeps the field identity while
     /// executable dependency selection loads its checked layout instead of treating private storage as a callable.

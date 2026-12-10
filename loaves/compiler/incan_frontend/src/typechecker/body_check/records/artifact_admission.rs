@@ -638,3 +638,188 @@ pub(super) fn restore_error_message_display_types<'a>(
     }
     Ok(())
 }
+
+/// Preserve one checked storage event at its remappable semantic source anchor.
+fn stored_callable_row(
+    positions: &Positions,
+    span: Span,
+    selector: &str,
+    values: impl IntoIterator<Item = String>,
+) -> Result<Vec<String>, NodeBindingError> {
+    let mut row = vec![
+        "artifact-call".into(),
+        positions.nodes.anchor(span)?.path,
+        selector.into(),
+    ];
+    row.extend(values);
+    Ok(row)
+}
+
+/// Preserve each call and the source reach that participates in the declaring unit's settlement.
+pub(super) fn project_stored_callable_calls(
+    positions: &Positions,
+    calls: &[crate::typechecker::stored_callable_contracts::SlotCall],
+    fields: &mut Fields,
+) -> Result<(), NodeBindingError> {
+    for call in calls {
+        fields.push(stored_callable_row(
+            positions,
+            call.span,
+            "stored_callable_calls",
+            [
+                positions.identity(&call.slot)?,
+                positions.identity(&call.caller)?,
+                call.mutable_reach.to_string(),
+            ],
+        )?);
+    }
+    Ok(())
+}
+
+/// Restore the selected field or element identity and the caller that grants invocation access.
+pub(super) fn restore_stored_callable_calls(
+    positions: &Positions,
+    calls: &mut Vec<crate::typechecker::stored_callable_contracts::SlotCall>,
+    span: Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<(), NodeBindingError> {
+    let slot = positions.canonical(next(values)?)?;
+    let caller = positions.canonical(next(values)?)?;
+    let mutable_reach = next(values)?
+        .parse::<bool>()
+        .map_err(|_| NodeBindingError::MissingNode)?;
+    calls.push(crate::typechecker::stored_callable_contracts::SlotCall {
+        slot,
+        caller,
+        span,
+        mutable_reach,
+    });
+    Ok(())
+}
+
+/// Retain deferred supplier diagnostics without repeating expression checking.
+pub(super) fn project_stored_callable_supplies(
+    positions: &Positions,
+    supplies: &[crate::typechecker::stored_callable_contracts::SlotSupply],
+    fields: &mut Fields,
+) -> Result<(), NodeBindingError> {
+    for supply in supplies {
+        fields.push(stored_callable_row(
+            positions,
+            supply.span,
+            "stored_callable_supplies",
+            [
+                positions.identity(&supply.slot)?,
+                supply.label.clone(),
+                supply.owner.clone(),
+                supply.slot_name.clone(),
+                supply.signature.clone(),
+                supply.carrier.clone(),
+            ],
+        )?);
+    }
+    Ok(())
+}
+
+/// Restore the supplier's original diagnostic vocabulary and exact selected storage.
+pub(super) fn restore_stored_callable_supplies(
+    positions: &Positions,
+    supplies: &mut Vec<crate::typechecker::stored_callable_contracts::SlotSupply>,
+    span: Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<(), NodeBindingError> {
+    supplies.push(crate::typechecker::stored_callable_contracts::SlotSupply {
+        slot: positions.canonical(next(values)?)?,
+        label: next(values)?.to_owned(),
+        owner: next(values)?.to_owned(),
+        slot_name: next(values)?.to_owned(),
+        signature: next(values)?.to_owned(),
+        carrier: next(values)?.to_owned(),
+        span,
+    });
+    Ok(())
+}
+
+/// Preserve each owned callable return or checked forwarding edge for unit-wide result settlement.
+pub(super) fn project_stored_callable_returns(
+    positions: &Positions,
+    returns: &[crate::typechecker::stored_callable_contracts::SlotReturn],
+    fields: &mut Fields,
+) -> Result<(), NodeBindingError> {
+    for returned in returns {
+        let producer = returned
+            .producer
+            .as_ref()
+            .map(|producer| positions.identity(producer))
+            .transpose()?;
+        fields.push(stored_callable_row(
+            positions,
+            returned.span,
+            "stored_callable_returns",
+            [
+                positions.identity(&returned.owner)?,
+                producer.unwrap_or_default(),
+                returned.carrier.clone(),
+                returned.mutable.to_string(),
+            ],
+        )?);
+    }
+    Ok(())
+}
+
+/// Restore a direct supplier's receiver or the exact declaration a return forwards.
+pub(super) fn restore_stored_callable_returns(
+    positions: &Positions,
+    returns: &mut Vec<crate::typechecker::stored_callable_contracts::SlotReturn>,
+    span: Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<(), NodeBindingError> {
+    let owner = positions.canonical(next(values)?)?;
+    let producer = next(values)?;
+    let producer = (!producer.is_empty())
+        .then(|| positions.canonical(producer))
+        .transpose()?;
+    returns.push(crate::typechecker::stored_callable_contracts::SlotReturn {
+        owner,
+        span,
+        producer,
+        carrier: next(values)?.to_owned(),
+        mutable: read_bool(values)?,
+    });
+    Ok(())
+}
+
+/// Preserve each read-only invocation that needs the settled guarantee of a result.
+pub(super) fn project_stored_callable_return_invocations(
+    positions: &Positions,
+    invocations: &[crate::typechecker::stored_callable_contracts::ReturnInvocation],
+    fields: &mut Fields,
+) -> Result<(), NodeBindingError> {
+    for invocation in invocations {
+        fields.push(stored_callable_row(
+            positions,
+            invocation.span,
+            "stored_callable_return_invocations",
+            [
+                positions.identity(&invocation.producer)?,
+                invocation.read_only_binding.clone(),
+            ],
+        )?);
+    }
+    Ok(())
+}
+
+/// Restore the precise binding and producer needed to check an invocation of a returned value.
+pub(super) fn restore_stored_callable_return_invocations(
+    positions: &Positions,
+    invocations: &mut Vec<crate::typechecker::stored_callable_contracts::ReturnInvocation>,
+    span: Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<(), NodeBindingError> {
+    invocations.push(crate::typechecker::stored_callable_contracts::ReturnInvocation {
+        producer: positions.canonical(next(values)?)?,
+        span,
+        read_only_binding: next(values)?.to_owned(),
+    });
+    Ok(())
+}

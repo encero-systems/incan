@@ -64,7 +64,7 @@ pub use identity_graph::{
 pub use provider_metadata::{
     ClassReceiverSectionExport, CompiledProviderMetadata, ExecutableRepresentationExport, LibraryContractMetadata,
     ProviderDependencyKind, ProviderDependencyMetadata, ProviderFactKind, ProviderFactRequirement,
-    ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata,
+    ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata, StoredCallableWitnessExport,
 };
 pub use type_exports::{
     FieldExport, ImplementationAssociatedTypeExport, ImplementationTraitBoundExport,

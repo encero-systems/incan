@@ -26,6 +26,30 @@ const CALL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
         codec: "span-identity",
     },
     ArtifactFieldSchema {
+        name: "stored_callable_places",
+        codec: "span-identity",
+    },
+    ArtifactFieldSchema {
+        name: "stored_callable_producers",
+        codec: "span-identity",
+    },
+    ArtifactFieldSchema {
+        name: "stored_callable_calls",
+        codec: "manual",
+    },
+    ArtifactFieldSchema {
+        name: "stored_callable_supplies",
+        codec: "manual",
+    },
+    ArtifactFieldSchema {
+        name: "stored_callable_returns",
+        codec: "manual",
+    },
+    ArtifactFieldSchema {
+        name: "stored_callable_return_invocations",
+        codec: "manual",
+    },
+    ArtifactFieldSchema {
         name: "body_ir_self_result_methods",
         codec: "span-identity",
     },
@@ -167,7 +191,7 @@ const CALL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "4e82b7f6e2bbdc75d2ab75a9e230c6d5dd3cc25c2ed11f91b984cfc056e5dc95";
+const GENERATOR_SHA256: &str = "25136cf6882d85e73053e662a0b0ccc545c0240846169828a976972fa7647509";
 
 /// Project every call-artifact collection, in schema order, into its record rows.
 pub(super) fn project(
@@ -230,6 +254,30 @@ fn project_part_0(
             positions.identity(value)?,
         ]);
     }
+    for (span, value) in &calls.stored_callable_places {
+        fields.push(vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "stored_callable_places".into(),
+            positions.identity(value)?,
+        ]);
+    }
+    for (span, value) in &calls.stored_callable_producers {
+        fields.push(vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "stored_callable_producers".into(),
+            positions.identity(value)?,
+        ]);
+    }
+    artifact_admission::project_stored_callable_calls(positions, &calls.stored_callable_evidence.calls, fields)?;
+    artifact_admission::project_stored_callable_supplies(positions, &calls.stored_callable_evidence.supplies, fields)?;
+    artifact_admission::project_stored_callable_returns(positions, &calls.stored_callable_evidence.returns, fields)?;
+    artifact_admission::project_stored_callable_return_invocations(
+        positions,
+        &calls.stored_callable_evidence.return_invocations,
+        fields,
+    )?;
     for (span, value) in &calls.body_ir_self_result_methods {
         fields.push(vec![
             "artifact-call".into(),
@@ -243,24 +291,6 @@ fn project_part_0(
             "artifact-call".into(),
             positions.nodes.anchor(*span)?.path,
             "body_ir_async_call_targets".into(),
-            positions.identity(value)?,
-        ]);
-    }
-    artifact_admission::project_body_ir_native_constructor_bindings(
-        positions,
-        &calls.body_ir_native_constructor_bindings,
-        fields,
-    )?;
-    artifact_admission::project_body_ir_module_constructor_bindings(
-        positions,
-        &calls.body_ir_module_constructor_bindings,
-        fields,
-    )?;
-    for (span, value) in &calls.body_ir_native_argument_identities {
-        fields.push(vec![
-            "artifact-call".into(),
-            positions.nodes.anchor(*span)?.path,
-            "body_ir_native_argument_identities".into(),
             positions.identity(value)?,
         ]);
     }
@@ -302,6 +332,56 @@ fn restore_part_0(
                 return Err(NodeBindingError::MissingNode);
             }
         }
+        "stored_callable_places" => {
+            if calls
+                .stored_callable_places
+                .insert(span, positions.canonical(next(values)?)?)
+                .is_some()
+            {
+                return Err(NodeBindingError::MissingNode);
+            }
+        }
+        "stored_callable_producers" => {
+            if calls
+                .stored_callable_producers
+                .insert(span, positions.canonical(next(values)?)?)
+                .is_some()
+            {
+                return Err(NodeBindingError::MissingNode);
+            }
+        }
+        "stored_callable_calls" => {
+            artifact_admission::restore_stored_callable_calls(
+                positions,
+                &mut calls.stored_callable_evidence.calls,
+                span,
+                values,
+            )?;
+        }
+        "stored_callable_supplies" => {
+            artifact_admission::restore_stored_callable_supplies(
+                positions,
+                &mut calls.stored_callable_evidence.supplies,
+                span,
+                values,
+            )?;
+        }
+        "stored_callable_returns" => {
+            artifact_admission::restore_stored_callable_returns(
+                positions,
+                &mut calls.stored_callable_evidence.returns,
+                span,
+                values,
+            )?;
+        }
+        "stored_callable_return_invocations" => {
+            artifact_admission::restore_stored_callable_return_invocations(
+                positions,
+                &mut calls.stored_callable_evidence.return_invocations,
+                span,
+                values,
+            )?;
+        }
         "body_ir_self_result_methods" => {
             if calls
                 .body_ir_self_result_methods
@@ -320,31 +400,6 @@ fn restore_part_0(
                 return Err(NodeBindingError::MissingNode);
             }
         }
-        "body_ir_native_constructor_bindings" => {
-            artifact_admission::restore_body_ir_native_constructor_bindings(
-                positions,
-                &mut calls.body_ir_native_constructor_bindings,
-                span,
-                values,
-            )?;
-        }
-        "body_ir_module_constructor_bindings" => {
-            artifact_admission::restore_body_ir_module_constructor_bindings(
-                positions,
-                &mut calls.body_ir_module_constructor_bindings,
-                span,
-                values,
-            )?;
-        }
-        "body_ir_native_argument_identities" => {
-            if calls
-                .body_ir_native_argument_identities
-                .insert(span, positions.canonical(next(values)?)?)
-                .is_some()
-            {
-                return Err(NodeBindingError::MissingNode);
-            }
-        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -356,6 +411,24 @@ fn project_part_1(
     calls: &crate::typechecker::type_info::CallArtifacts,
     fields: &mut Fields,
 ) -> Result<(), NodeBindingError> {
+    artifact_admission::project_body_ir_native_constructor_bindings(
+        positions,
+        &calls.body_ir_native_constructor_bindings,
+        fields,
+    )?;
+    artifact_admission::project_body_ir_module_constructor_bindings(
+        positions,
+        &calls.body_ir_module_constructor_bindings,
+        fields,
+    )?;
+    for (span, value) in &calls.body_ir_native_argument_identities {
+        fields.push(vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "body_ir_native_argument_identities".into(),
+            positions.identity(value)?,
+        ]);
+    }
     for span in &calls.body_ir_factory_result_conflicts {
         fields.push(vec![
             "artifact-call".into(),
@@ -399,32 +472,6 @@ fn project_part_1(
         type_fields(value, &mut row)?;
         fields.push(row);
     }
-    for (span, value) in &calls.inferred_call_result_types {
-        let mut row = vec![
-            "artifact-call".into(),
-            positions.nodes.anchor(*span)?.path,
-            "inferred_call_result_types".into(),
-        ];
-        type_fields(value, &mut row)?;
-        fields.push(row);
-    }
-    for span in &calls.mutable_receiver_method_calls {
-        fields.push(vec![
-            "artifact-call".into(),
-            positions.nodes.anchor(*span)?.path,
-            "mutable_receiver_method_calls".into(),
-            "true".into(),
-        ]);
-    }
-    for (span, value) in &calls.fixed_unpack_plans {
-        let mut row = vec![
-            "artifact-call".into(),
-            positions.nodes.anchor(*span)?.path,
-            "fixed_unpack_plans".into(),
-        ];
-        artifact_admission::project_fixed_unpack(value, &mut row)?;
-        fields.push(row);
-    }
     Ok(())
 }
 
@@ -437,6 +484,31 @@ fn restore_part_1(
     values: &mut std::slice::Iter<'_, String>,
 ) -> Result<bool, NodeBindingError> {
     match selector {
+        "body_ir_native_constructor_bindings" => {
+            artifact_admission::restore_body_ir_native_constructor_bindings(
+                positions,
+                &mut calls.body_ir_native_constructor_bindings,
+                span,
+                values,
+            )?;
+        }
+        "body_ir_module_constructor_bindings" => {
+            artifact_admission::restore_body_ir_module_constructor_bindings(
+                positions,
+                &mut calls.body_ir_module_constructor_bindings,
+                span,
+                values,
+            )?;
+        }
+        "body_ir_native_argument_identities" => {
+            if calls
+                .body_ir_native_argument_identities
+                .insert(span, positions.canonical(next(values)?)?)
+                .is_some()
+            {
+                return Err(NodeBindingError::MissingNode);
+            }
+        }
         "body_ir_factory_result_conflicts" => {
             if next(values)? != "true" || !calls.body_ir_factory_result_conflicts.insert(span) {
                 return Err(NodeBindingError::MissingNode);
@@ -478,6 +550,74 @@ fn restore_part_1(
                 return Err(NodeBindingError::MissingNode);
             }
         }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// Project call-artifact group 2 into its record rows.
+fn project_part_2(
+    positions: &Positions,
+    calls: &crate::typechecker::type_info::CallArtifacts,
+    fields: &mut Fields,
+) -> Result<(), NodeBindingError> {
+    for (span, value) in &calls.inferred_call_result_types {
+        let mut row = vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "inferred_call_result_types".into(),
+        ];
+        type_fields(value, &mut row)?;
+        fields.push(row);
+    }
+    for span in &calls.mutable_receiver_method_calls {
+        fields.push(vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "mutable_receiver_method_calls".into(),
+            "true".into(),
+        ]);
+    }
+    for (span, value) in &calls.fixed_unpack_plans {
+        let mut row = vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "fixed_unpack_plans".into(),
+        ];
+        artifact_admission::project_fixed_unpack(value, &mut row)?;
+        fields.push(row);
+    }
+    artifact_admission::project_isinstance_targets(positions, &calls.isinstance_targets, fields)?;
+    for (span, value) in &calls.race_arm_binding_types {
+        let mut row = vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "race_arm_binding_types".into(),
+        ];
+        type_fields(value, &mut row)?;
+        fields.push(row);
+    }
+    for (span, value) in &calls.resolved_operator_calls {
+        fields.push(vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "resolved_operator_calls".into(),
+            artifact_admission::operator_kind(value.kind).into(),
+            value.method.clone(),
+        ]);
+    }
+    Ok(())
+}
+
+/// Restore a row whose selector names a collection of call-artifact group 2. Returns whether it named one.
+fn restore_part_2(
+    positions: &Positions,
+    calls: &mut crate::typechecker::type_info::CallArtifacts,
+    selector: &str,
+    span: crate::ast::Span,
+    values: &mut std::slice::Iter<'_, String>,
+) -> Result<bool, NodeBindingError> {
+    match selector {
         "inferred_call_result_types" => {
             if calls
                 .inferred_call_result_types
@@ -501,36 +641,39 @@ fn restore_part_1(
                 return Err(NodeBindingError::MissingNode);
             }
         }
+        "isinstance_targets" => {
+            artifact_admission::restore_isinstance_targets(positions, &mut calls.isinstance_targets, span, values)?;
+        }
+        "race_arm_binding_types" => {
+            if calls.race_arm_binding_types.insert(span, read_type(values)?).is_some() {
+                return Err(NodeBindingError::MissingNode);
+            }
+        }
+        "resolved_operator_calls" => {
+            let kind = artifact_admission::read_operator_kind(next(values)?)?;
+            let method = next(values)?.to_owned();
+            if calls
+                .resolved_operator_calls
+                .insert(
+                    span,
+                    crate::typechecker::type_info::ResolvedOperatorCall { method, kind },
+                )
+                .is_some()
+            {
+                return Err(NodeBindingError::MissingNode);
+            }
+        }
         _ => return Ok(false),
     }
     Ok(true)
 }
 
-/// Project call-artifact group 2 into its record rows.
-fn project_part_2(
+/// Project call-artifact group 3 into its record rows.
+fn project_part_3(
     positions: &Positions,
     calls: &crate::typechecker::type_info::CallArtifacts,
     fields: &mut Fields,
 ) -> Result<(), NodeBindingError> {
-    artifact_admission::project_isinstance_targets(positions, &calls.isinstance_targets, fields)?;
-    for (span, value) in &calls.race_arm_binding_types {
-        let mut row = vec![
-            "artifact-call".into(),
-            positions.nodes.anchor(*span)?.path,
-            "race_arm_binding_types".into(),
-        ];
-        type_fields(value, &mut row)?;
-        fields.push(row);
-    }
-    for (span, value) in &calls.resolved_operator_calls {
-        fields.push(vec![
-            "artifact-call".into(),
-            positions.nodes.anchor(*span)?.path,
-            "resolved_operator_calls".into(),
-            artifact_admission::operator_kind(value.kind).into(),
-            value.method.clone(),
-        ]);
-    }
     artifact_admission::project_resolved_method_calls(positions, &calls.resolved_method_calls, fields)?;
     artifact_admission::project_compiler_generated_member_identities(
         positions,
@@ -569,11 +712,28 @@ fn project_part_2(
             "true".into(),
         ]);
     }
+    for (span, value) in &calls.source_display_methods {
+        fields.push(vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "source_display_methods".into(),
+            positions.identity(value)?,
+        ]);
+    }
+    artifact_admission::project_error_message_display_types(positions, &calls.error_message_display_types, fields)?;
+    for (span, value) in &calls.body_ir_generic_newtype_constructors {
+        fields.push(vec![
+            "artifact-call".into(),
+            positions.nodes.anchor(*span)?.path,
+            "body_ir_generic_newtype_constructors".into(),
+            positions.identity(value)?,
+        ]);
+    }
     Ok(())
 }
 
-/// Restore a row whose selector names a collection of call-artifact group 2. Returns whether it named one.
-fn restore_part_2(
+/// Restore a row whose selector names a collection of call-artifact group 3. Returns whether it named one.
+fn restore_part_3(
     positions: &Positions,
     calls: &mut crate::typechecker::type_info::CallArtifacts,
     selector: &str,
@@ -581,28 +741,6 @@ fn restore_part_2(
     values: &mut std::slice::Iter<'_, String>,
 ) -> Result<bool, NodeBindingError> {
     match selector {
-        "isinstance_targets" => {
-            artifact_admission::restore_isinstance_targets(positions, &mut calls.isinstance_targets, span, values)?;
-        }
-        "race_arm_binding_types" => {
-            if calls.race_arm_binding_types.insert(span, read_type(values)?).is_some() {
-                return Err(NodeBindingError::MissingNode);
-            }
-        }
-        "resolved_operator_calls" => {
-            let kind = artifact_admission::read_operator_kind(next(values)?)?;
-            let method = next(values)?.to_owned();
-            if calls
-                .resolved_operator_calls
-                .insert(
-                    span,
-                    crate::typechecker::type_info::ResolvedOperatorCall { method, kind },
-                )
-                .is_some()
-            {
-                return Err(NodeBindingError::MissingNode);
-            }
-        }
         "resolved_method_calls" => {
             artifact_admission::restore_resolved_method_calls(
                 positions,
@@ -641,46 +779,6 @@ fn restore_part_2(
                 return Err(NodeBindingError::MissingNode);
             }
         }
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-/// Project call-artifact group 3 into its record rows.
-fn project_part_3(
-    positions: &Positions,
-    calls: &crate::typechecker::type_info::CallArtifacts,
-    fields: &mut Fields,
-) -> Result<(), NodeBindingError> {
-    for (span, value) in &calls.source_display_methods {
-        fields.push(vec![
-            "artifact-call".into(),
-            positions.nodes.anchor(*span)?.path,
-            "source_display_methods".into(),
-            positions.identity(value)?,
-        ]);
-    }
-    artifact_admission::project_error_message_display_types(positions, &calls.error_message_display_types, fields)?;
-    for (span, value) in &calls.body_ir_generic_newtype_constructors {
-        fields.push(vec![
-            "artifact-call".into(),
-            positions.nodes.anchor(*span)?.path,
-            "body_ir_generic_newtype_constructors".into(),
-            positions.identity(value)?,
-        ]);
-    }
-    Ok(())
-}
-
-/// Restore a row whose selector names a collection of call-artifact group 3. Returns whether it named one.
-fn restore_part_3(
-    positions: &Positions,
-    calls: &mut crate::typechecker::type_info::CallArtifacts,
-    selector: &str,
-    span: crate::ast::Span,
-    values: &mut std::slice::Iter<'_, String>,
-) -> Result<bool, NodeBindingError> {
-    match selector {
         "source_display_methods" => {
             if calls
                 .source_display_methods
@@ -722,7 +820,7 @@ mod generated_tests {
 
         let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 38);
+        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 44);
     }
 
     #[test]

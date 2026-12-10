@@ -48,6 +48,7 @@ mod borrowed_results;
 pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
+mod stored_callable_contracts;
 mod stored_callables;
 pub(crate) use body_check::BodyIrBaselineInputs;
 #[cfg(test)]
@@ -96,6 +97,7 @@ mod ownership_contracts;
 pub use ownership_contracts::CallableInputCheck;
 pub(crate) use ownership_contracts::lending::LendingPlaces;
 pub(crate) use ownership_contracts::{CallInputOverlaps, OverlapRepair, settled_call_access};
+pub use stored_callable_contracts::{StoredCallableContracts, StoredCallableEvidence};
 mod program_check;
 mod rust_metadata;
 mod rust_record_reads;

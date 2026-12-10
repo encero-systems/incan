@@ -49,8 +49,8 @@ pub use model::{
     ParamExport, ParamKindExport, PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
     PresetModelFieldExport, PresetValueExport, PropertyExport, ProviderDependencyKind, ProviderDependencyMetadata,
     ProviderFactKind, ProviderFactRequirement, ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata,
-    ReceiverExport, SoftKeywordActivation, SoftKeywordExports, StaticExport, TraitExport, TypeAliasExport,
-    TypeBoundExport, TypeParamExport, TypeRef, VocabDesugarerArtifact, VocabExports, VocabProvenance,
+    ReceiverExport, SoftKeywordActivation, SoftKeywordExports, StaticExport, StoredCallableWitnessExport, TraitExport,
+    TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef, VocabDesugarerArtifact, VocabExports, VocabProvenance,
     param_default_from_checked, params_from_checked,
 };
 pub(crate) use model::{function_export_from_checked, validate_source_signature};

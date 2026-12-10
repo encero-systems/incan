@@ -21,6 +21,12 @@ def call_fields() -> list[ArtifactField]:
         ArtifactField(name="body_ir_reexport_calls", codec="manual"),
         ArtifactField(name="body_ir_string_slice_members", codec="span-identity"),
         ArtifactField(name="body_ir_stored_callable_fields", codec="span-identity"),
+        ArtifactField(name="stored_callable_places", codec="span-identity"),
+        ArtifactField(name="stored_callable_producers", codec="span-identity"),
+        ArtifactField(name="stored_callable_calls", codec="manual"),
+        ArtifactField(name="stored_callable_supplies", codec="manual"),
+        ArtifactField(name="stored_callable_returns", codec="manual"),
+        ArtifactField(name="stored_callable_return_invocations", codec="manual"),
         ArtifactField(name="body_ir_self_result_methods", codec="span-identity"),
         ArtifactField(name="body_ir_async_call_targets", codec="span-identity"),
         ArtifactField(name="body_ir_native_constructor_bindings", codec="manual"),
@@ -158,7 +164,16 @@ def project_field(field: ArtifactField) -> str:
         fields.push(row);
     }
 """.replace("__NAME__", name)
-    return f"    artifact_admission::project_{name}(positions, &calls.{name}, fields)?;\n"
+    return f"    artifact_admission::project_{name}(positions, &calls.{call_field_access(name)}, fields)?;\n"
+
+
+def call_field_access(name: str) -> str:
+    """The storage events share the namespace evidence value, while their wire selectors stay independent."""
+    if name in [
+        "stored_callable_calls", "stored_callable_supplies", "stored_callable_returns", "stored_callable_return_invocations",
+    ]:
+        return "stored_callable_evidence." + name[len("stored_callable_"):]
+    return name
 
 
 def restore_field(field: ArtifactField) -> str:
@@ -196,7 +211,7 @@ def restore_field(field: ArtifactField) -> str:
                 return Err(NodeBindingError::MissingNode);
             }""".replace("__NAME__", name)
     else:
-        body = f"artifact_admission::restore_{name}(positions, &mut calls.{name}, span, &mut values)?;"
+        body = f"artifact_admission::restore_{name}(positions, &mut calls.{call_field_access(name)}, span, &mut values)?;"
     return """        "__NAME__" => {
             __BODY__
         }
@@ -324,7 +339,7 @@ mod generated_tests {
 
         let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 38);
+        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 44);
     }
 
     #[test]

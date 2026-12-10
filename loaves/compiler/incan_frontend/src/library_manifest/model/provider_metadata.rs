@@ -10,6 +10,9 @@ use super::{
 /// RFC 048 metadata persisted into `.incnlib`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LibraryContractMetadata {
+    /// Checked call sites that determined the invocation guarantee of a published callable slot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stored_callable_witnesses: Vec<StoredCallableWitnessExport>,
     /// The producing manifest's declared persistent-record namespace, independent of consumer import aliases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_package: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
@@ -40,6 +43,19 @@ pub struct LibraryContractMetadata {
     /// Generic compiled-provider facts used by SDK and ordinary package consumers.
     #[serde(default, skip_serializing_if = "CompiledProviderMetadata::is_empty")]
     pub provider: CompiledProviderMetadata,
+}
+
+/// The checked call fixing an erased slot's contract in its declaring compilation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCallableWitnessExport {
+    /// Whether this slot requires exclusive invocation access.
+    pub mutable: bool,
+    /// The published field or callable result whose mode this call fixed.
+    pub slot: super::CanonicalIdentityExport,
+    /// The callable body containing the witness, used to identify its source.
+    pub caller: super::CanonicalIdentityExport,
+    /// The exact location of the witness within the caller's source module.
+    pub span: super::HirSourceSpan,
 }
 
 /// Immutable binary executable sidecar published before the manifest that selects it.

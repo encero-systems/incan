@@ -1031,6 +1031,30 @@ impl LoafIndex {
         Some(entry)
     }
 
+    /// Find the exact published witness of a callable result or member field.
+    pub fn stored_callable_witness(
+        &self,
+        canonical: &CanonicalSymbolId,
+    ) -> Option<&crate::library_manifest::StoredCallableWitnessExport> {
+        let SymbolOrigin::Package { library, .. } = &canonical.origin else {
+            return None;
+        };
+        self.entries
+            .values()
+            .filter(|entry| &entry.name == library)
+            .filter_map(|entry| entry.demand().ok())
+            .filter(|entry| &entry.artifact.manifest.name == library)
+            .find_map(|entry| {
+                entry
+                    .artifact
+                    .manifest
+                    .contract_metadata
+                    .stored_callable_witnesses
+                    .iter()
+                    .find(|witness| witness.slot.represents(canonical))
+            })
+    }
+
     /// The public nominal export of `canonical` in its declaring Loaf: its shortest public path.
     pub fn public_nominal(&self, canonical: &CanonicalSymbolId) -> Option<(&LoafEntry, &ExportIdentity)> {
         let entry = self.declaring_loaf(canonical)?;
