@@ -186,7 +186,8 @@ impl TypeChecker {
     }
 
     /// Assign a local place loan to the same checked storage used by an authored local ownership mode.
-    /// A lossless numeric conversion produces a value in the destination type instead of naming a place of that type.
+    /// A value conversion creates storage for the destination type. Only an annotation of the same type can alias
+    /// the original storage.
     /// An annotated `Borrowed[T]` or `BorrowedMut[T]` local of an owned place borrows that place in its mode and keeps
     /// its declared type. A value that is already a borrow, an item a Rust iterator lends say, is no owned place: the
     /// local reborrows it on RFC 164's native reference route.
@@ -208,9 +209,13 @@ impl TypeChecker {
             Some(ResolvedType::Ref(_)) => Some(OwnershipMode::Borrowed),
             Some(ResolvedType::RefMut(_)) => Some(OwnershipMode::BorrowedMut),
             Some(target)
-                if target != value_ty
-                    && (self.numeric_values_compatible(value_ty, target)
-                        || super::super::helpers::decimal_types_compatible(value_ty, target) == Some(true)) =>
+                if self.expand_type_aliases(target.clone())
+                    != self.expand_type_aliases(
+                        self.type_info
+                            .expr_type(assignment.value.span)
+                            .unwrap_or(value_ty)
+                            .clone(),
+                    ) =>
             {
                 None
             }
