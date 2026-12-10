@@ -99,18 +99,17 @@ pub def built_from(project: Path, directory: Path, library: str) -> Result[bool,
     paths, _ = dependency_inputs(read(inventory)?)?
     match source_paths(project, inventory, [], paths):
         Err(_) => return Ok(false)
-        Ok(selected) =>
-            mut reach = selected
+        Ok(mut selected) =>
             # The guard reads the same ledger next, so digests taken here are not taken twice.
             mut ledger = load_ledger(directory.joinpath("observations.crumb"))
             if combined or macro_sources != "":
                 requested = macro_source_reach(project, [library])?
                 if combined:
-                    reach.extend(requested)
+                    selected.extend(requested)
                 elif fingerprint(recorded_sources(requested, project, ledger)?)? != macro_sources:
                     return Ok(false)
             # 3. A file the inventory lists and the project lacks is a different source.
-            match recorded_sources(reach, project, ledger):
+            match recorded_sources(selected, project, ledger):
                 Err(_) => return Ok(false)
                 Ok(sources) =>
                     ledger.save()?
