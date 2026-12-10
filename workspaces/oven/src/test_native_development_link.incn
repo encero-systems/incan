@@ -206,7 +206,7 @@ model NativeQuery:
 
 
 def exercise_query_edits(root: Path, binary: str) -> Result[None, str]:
-    """Observe body and signature edits against one seeded rustc graph, then rebuild the final bytes cold."""
+    """Observe body and signature edits against one seeded rustc graph and compare each edit to a fresh build."""
     queries = root.joinpath("queries")
     io_result(queries.mkdir(true, false))?
     bakery = queries.joinpath("bakery")
@@ -221,29 +221,53 @@ def verify_query_edits(root: Path, binary: str) -> Result[None, str]:
     seed = query_edit(root, binary, "str", '"hello"', "hello", 1)?
     body = query_edit(root, binary, "str", '"hullo"', "hullo", 1)?
     verify_queries("body", seed, body, [], ["greeting"])?
+    verify_fresh_edit(root, binary, "body", "str", '"hullo"', "hullo", 1)?
     before_discarded = read_bytes(root.joinpath("native.plan"))?
     discarded = query_edit(root, binary, "str", '"hullo"', "hullo", 2)?
     verify_discarded_edit(body, discarded)?
     assert before_discarded == read_bytes(root.joinpath("native.plan"))?, "discarded literal changed the Plan"
     signature = query_edit(root, binary, "int", "1234567", "1234567", 2)?
     verify_queries("signature", discarded, signature, ["greeting"], ["greeting", "main"])?
+    return verify_fresh_edit(root, binary, "signature", "int", "1234567", "1234567", 2)
 
+
+def verify_fresh_edit(
+    root: Path,
+    binary: str,
+    phase: str,
+    kind: str,
+    value: str,
+    expected: str,
+    discarded: int,
+) -> Result[None, str]:
+    """Compare a fresh target and registry at the same path, then restore the warm query history."""
     executable = root.joinpath("target/incan/debug/bin/main")
     warm = read_bytes(executable)?
     warm_plan = read_bytes(root.joinpath("native.plan"))?
+    target = root.joinpath("target")
     bakery = root.joinpath("bakery")
+    warm_target = root.joinpath(f"{phase}-warm-target")
+    warm_bakery = root.joinpath(f"{phase}-warm-bakery")
     stop_example_engine(binary, bakery)?
-    _ = io_result(root.joinpath("target").rename(root.joinpath("warm-target")))?
-    saved = root.joinpath("warm-bakery")
-    _ = io_result(bakery.rename(saved))?
+    _ = io_result(target.rename(warm_target))?
+    _ = io_result(bakery.rename(warm_bakery))?
     io_result(bakery.mkdir(true, false))?
-    # Keep the loader's content store at the same path. The unit registry, target and rustc session are fresh.
-    _ = io_result(saved.joinpath("native-shared").rename(bakery.joinpath("native-shared")))?
-    fresh = query_edit(root, binary, "int", "1234567", "1234567", 2)?
+    # Keep the loader's content store at the same path while entering a fresh rustc session.
+    shared = bakery.joinpath("native-shared")
+    saved_shared = warm_bakery.joinpath("native-shared")
+    _ = io_result(saved_shared.rename(shared))?
+    fresh = query_edit(root, binary, kind, value, expected, discarded)?
     for row in fresh.values():
-        assert row.color == "unknown" and not row.loaded, "fresh query unexpectedly reused a previous result"
-    assert warm_plan == read_bytes(root.joinpath("native.plan"))?, "warm and fresh Plans differ"
-    assert warm == read_bytes(executable)?, "warm and fresh native executables differ"
+        assert row.color == "unknown" and not row.loaded, f"{phase} fresh query reused a previous result"
+    assert warm_plan == read_bytes(root.joinpath("native.plan"))?, f"{phase} warm and fresh Plans differ"
+    assert warm == read_bytes(executable)?, f"{phase} warm and fresh native executables differ"
+
+    stop_example_engine(binary, bakery)?
+    _ = io_result(shared.rename(saved_shared))?
+    _ = io_result(target.rename(root.joinpath(f"{phase}-fresh-target")))?
+    _ = io_result(bakery.rename(root.joinpath(f"{phase}-fresh-bakery")))?
+    _ = io_result(warm_target.rename(target))?
+    _ = io_result(warm_bakery.rename(bakery))?
     return Ok(None)
 
 
