@@ -107,14 +107,14 @@ const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
-                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
+                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --rust-library-records SYSROOT DIRECTORY CRATE... | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
 /// Compile an Incan unit (`--unit`, or serially from a `--resident` worker, with rustc in a fresh driver process that
 /// reads the unit's handoff, `--rustc-handoff`) or check one (`--check`), each from the
 /// unit description Oven wrote, publish a checking-only source interface (`--source-interface`), report a unit's
-/// settled dependency closure (`--dependencies`), or write the ABI cache of Rust crates (`--rust-abi`), format source
-/// with the unit's vocabulary (`--fmt`), discover authored files (`--source-files`), explain a stable diagnostic
+/// settled dependency closure (`--dependencies`), write Rust facts (`--rust-abi`, `--rust-library-records`), format
+/// source with the unit's vocabulary (`--fmt`), discover authored files (`--source-files`), explain a stable diagnostic
 /// (`--explain`), or export and read checked graphs (`--codegraph`, `--read-codegraph`, `--read-codegraph-origins`,
 /// `--rust-codegraph` and `--rust-compile-codegraph`), or write the editor's Loaf index (`--editor-loaves`).
 ///
@@ -188,6 +188,8 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--source-interface") => frontend::source_interface(&args[1..]),
         Some("--dependencies") => frontend::dependency_report(&args[1..]),
         Some("--compiler-records") => compiler_records::export(&args[1..]),
+        Some("--library-registry") => compiler_records::registry(&args[1..]),
+        Some("--library-facts") => compiler_records::facts(&args[1..]),
         Some("--check") => exit_with(check(&args[1..], false)?),
         Some("--check-ranked-reader") => frontend::check_ranked_reader(&args[1..]),
         Some("--explain") => exit_with(command_diagnostics::explain(&args[1..])?),
@@ -198,7 +200,8 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--read-codegraph-origins") => codegraph::read_origins(&args[1..]),
         Some("--rust-codegraph") => rust_codegraph::export(&args[1..]),
         Some("--rust-compile-codegraph") => rust_codegraph::compile(&args[1..]),
-        Some("--rust-abi") => rust_abi(&args[1..]),
+        Some("--rust-abi") => rust_facts_output(&args[1..], RustFactsOutput::Cache),
+        Some("--rust-library-records") => rust_facts_output(&args[1..], RustFactsOutput::LibraryRecords),
         Some("--rust-imports") => rust_imports::export(&args[1..]),
         Some("--prepare-rust-records") => rust_record_export::prepare(&args[1..]),
         Some("--rust-record-demand") => rust_record_export::demand(&args[1..]),
@@ -429,8 +432,16 @@ pub(crate) fn format(arguments: &[String]) -> Result<i32, Box<dyn std::error::Er
     Ok(status_of(formatted))
 }
 
-/// Write the ABI cache of the named Rust crates: every public item, described from rustc's crate metadata.
-fn rust_abi(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+/// Select the requested publication of a single rustc extraction.
+enum RustFactsOutput {
+    /// A keyed cache for a native fact request.
+    Cache,
+    /// One compiled library record set per defining crate.
+    LibraryRecords,
+}
+
+/// Extract the named Rust crates once and publish the requested representation of their checked declarations.
+fn rust_facts_output(arguments: &[String], mode: RustFactsOutput) -> Result<(), Box<dyn std::error::Error>> {
     let [sysroot, output, rest @ ..] = arguments else {
         return Err(USAGE.into());
     };
@@ -455,6 +466,7 @@ fn rust_abi(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    let published = matches!(&mode, RustFactsOutput::LibraryRecords).then(|| crates.clone());
     let (facts, timings) = rust_facts::extract_profiled(
         rust_facts::RustFactsRequest {
             sysroot: Path::new(sysroot),
@@ -466,9 +478,18 @@ fn rust_abi(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         timed,
     )?;
     let started = timed.then(std::time::Instant::now);
-    let encoded = incan_frontend::rust_abi_cache::encode_native_facts(&facts)?;
-    let write = timed.then(std::time::Instant::now);
-    std::fs::write(output, encoded)?;
+    let write = match published {
+        None => {
+            let encoded = incan_frontend::rust_abi_cache::encode_native_facts(&facts)?;
+            let write = timed.then(std::time::Instant::now);
+            std::fs::write(output, encoded)?;
+            write
+        }
+        Some(crates) => {
+            incan_frontend::library_manifest::write_rust_library_records(Path::new(output), &crates, &facts)?;
+            None
+        }
+    };
     if let (Some(timings), Some(started), Some(write)) = (timings, started, write) {
         eprintln!(
             "Rust ABI seconds\trustc_load={:.6}\tlookup={:.6}\tdeclarations={:.6}\tencode={:.6}\twrite={:.6}",

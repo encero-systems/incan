@@ -25,7 +25,7 @@ pub def compare_plans(producer: str, scratch: Path, fixture: Fixture) -> Result[
     mut rows: list[str] = []
     for index in range(len(commands)):
         _name, arguments = surface(commands[index])
-        if len(arguments) == 0 or arguments[0] not in ["run", "build"]:
+        if len(arguments) == 0 or arguments[0] not in ["run", "build", "test"]:
             continue
         attempt = directory.joinpath(str(index))
         project = materialize_copy(fixture, attempt.joinpath("project"))?

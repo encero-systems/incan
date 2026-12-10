@@ -1,21 +1,25 @@
 //! Lower a program's ordinary bodies, entrypoints, async entries, tests, and Loaf exports.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, ExternalFunction, Function,
-    FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, PlanExport,
-    PlanType, UnitNominals, decode_lowering_event, resolve_nominals, unresolved_nominal,
+    AdmittedFunction, AdmittedPlacement, Carrier, EnumDeclaration, EventPosition, EventReference, ExternalFunction,
+    Function, FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, Plan,
+    PlanExport, PlanType, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span,
+    unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, IncanType, SymbolOrigin, canonical_module_identity, encode_incan_symbol_identity,
 };
+use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
 use crate::async_::{async_entry, async_test_name, boxed_future_constructor, evaluator_name};
+use crate::body_index::BodyIndex;
 use crate::body_positions::indexed_body_positions;
-use crate::checked_values::{indexed_location, line_starts, location};
+use crate::checked_values::{indexed_location, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
 use crate::decorator_caches::DecoratorFrame;
 use crate::frame_instances::{
@@ -27,12 +31,16 @@ use crate::generators::append_generator_constructor;
 use crate::instance_products::{encode_requests, restore_requests};
 use crate::lowering::Inventories;
 use crate::method_refusals::FrameRefusal;
-use crate::nominal_records::{product_nominal_table, retain_named_scalar, sync_carriers};
+use crate::namespace_executable::NamespaceBodyDemand;
+use crate::nominal_records::{plan_frame_witness, product_nominal_table, retain_named_scalar, sync_carriers};
 use crate::plan_indices::table_position;
-use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions, admitted_page, report_admitted};
-use crate::plan_product_inputs::{ProductInputs, linked_crates, ordinary_product_inputs, producer_generation};
+use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions};
+use crate::plan_product_inputs::{
+    ProductInputs, linked_crates, ordinary_product_inputs, producer_generation, recorded_meaning,
+};
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::program_context::ProgramContext;
+
 use crate::resident_products::{FinalizedMember, FinalizedSlots, RestoreInputs};
 use crate::runtime_calls::sealed_runtime_path;
 use crate::scalar_store::{
@@ -42,6 +50,11 @@ use crate::scalar_store::{
 use crate::trace_channel::{emit, frame_product, tracing_products};
 use crate::traits::is_lazy_method_body;
 use crate::type_parameters::{Instance, merge_instance_requests, request_instance};
+
+#[path = "program_modules.rs"]
+pub(crate) mod modules;
+
+use modules::{ModuleContext, ModuleEffects, ModuleReuse, OrdinaryModule};
 
 /// Emitted frames in the immutable checked body inventory, indexed without retaining executable snapshots.
 #[derive(Clone, Debug, Default)]
@@ -83,9 +96,6 @@ pub fn no_emitted_frames() -> EmittedFrames {
 #[allow(clippy::too_many_arguments)]
 pub fn lower_ordinary_bodies(
     context: &BodyIrModule,
-    source_context: &BodyIrModule,
-    source_files: &BTreeMap<String, String>,
-    package_versions: &BTreeMap<String, String>,
     program: &mut ProgramContext,
     owners: &[String],
     sources: &[String],
@@ -100,11 +110,9 @@ pub fn lower_ordinary_bodies(
     trace: bool,
     scalar_products: Option<String>,
     scalar_bodies: &BTreeMap<CompilerNodeId, String>,
-    overflow_checks: bool,
     record_report: Option<&str>,
     admitted_records: &mut PlanAdmissions,
 ) -> Result<(), crate::LoweringError> {
-    let _ = (source_context, source_files, package_versions, overflow_checks);
     let directory = scalar_products.as_deref();
     let mut keyed = KeyedProducts {
         directory,
@@ -114,91 +122,100 @@ pub fn lower_ordinary_bodies(
         nominals: product_nominal_table(program, intrinsics, directory),
         linked: linked_crates(context),
     };
-    let mut module_bodies: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (position, body) in context.bodies.iter().enumerate() {
-        module_bodies
-            .entry(body_module_identity(body)?)
-            .or_default()
-            .push(position);
-    }
+    let module_bodies = program.body_indices.modules()?;
     let mut names = function_names();
     let mut signatures = external_index();
+    let mut layout = (kind == "program" && directory.is_some() && record_report.is_some())
+        .then(|| ModuleContext::new(inventories, context, &keyed, program.overflow_checks))
+        .flatten();
+    let mut routes =
+        (kind == "program" && std::env::var_os("INCAN_NATIVE_TIMING").is_some()).then(ModuleRoutes::default);
     for (index, owner) in owners.iter().enumerate() {
         let positions = module_bodies.get(owner).map(Vec::as_slice).unwrap_or_default();
-        // The module's admitted plan record and the functions restored from it; without a page every body takes the
-        // keyed route.
-        let page = admitted_page(keyed.directory, owner, keyed.generation.as_deref());
-        let positioned = kind == "program"
-            && page.positioned_content().is_some_and(|content| {
-                admitted_records
-                    .selection()
-                    .and_then(|selection| selection.module(owner))
-                    .is_some_and(|selected| {
-                        selected.positioned
-                            && selected.digest == hex::encode(content)
-                            && usize::try_from(selected.count).ok() == Some(page.events.len())
-                    })
-            });
-        let placement_lines = if !page.events.is_empty() && page.inspect_placement {
-            line_starts(&sources[index])
-        } else {
-            Vec::new()
-        };
-        let frame = FrameSource {
+        let reused = OrdinaryModule {
+            owner,
             source: &sources[index],
             file: &files[index],
-        };
-        let retained = if positioned {
-            sync_carriers(&mut keyed.nominals, intrinsics);
-            positioned_slots(&page, positions, context, program, emitted_frames, &frame, &keyed)
-        } else {
-            None
-        };
-        let seeding = positioned && retained.is_none();
-        let mut admission = ModuleAdmission {
-            page: &page,
-            placement_lines: &placement_lines,
-            restored: Vec::new(),
-            products: Vec::new(),
-            seeding,
-            retained,
-            finalized: FinalizedSlots::new(),
-        };
-        let ordinary = lower_ordinary_module_frames(
+            positions,
+            kind,
+            is_entry: index == entry,
+        }
+        .settle(
             context,
             program,
-            positions,
-            &frame,
-            owner,
-            kind,
-            index == entry,
             tests,
             intrinsics,
             inventories,
             emitted_frames,
             unions,
             trace,
+            layout.as_mut(),
             &mut keyed,
-            &mut admission,
             &mut names,
             &mut signatures,
-        )?;
-        report_admitted(
             admitted_records,
-            record_report,
-            owner,
-            admission.restored,
-            admission.products,
-            ordinary,
-            page.inspect_placement,
-            keyed.directory,
-            page.positioned_content(),
         )?;
-        if positioned && ordinary != 0 && ordinary == admission.finalized.len() && ordinary == page.events.len() {
-            page.keep_finalized(admission.finalized);
+        if let Some(routes) = &mut routes {
+            routes.push(owner, reused);
         }
     }
+    if let Some(routes) = routes {
+        routes.emit();
+    }
     Ok(())
+}
+
+/// Record each settled module's actual source of Plan functions when native timing is enabled.
+#[derive(Default)]
+struct ModuleRoutes<'a> {
+    ordinary: Vec<(&'a str, &'static str)>,
+    whole: Vec<(&'a str, &'static str)>,
+}
+
+impl<'a> ModuleRoutes<'a> {
+    /// Keep a borrowed module identity and the final admission route.
+    fn push(&mut self, owner: &'a str, reuse: ModuleReuse) {
+        match reuse {
+            ModuleReuse::Members(reason) => self.ordinary.push((owner, reason)),
+            ModuleReuse::Recorded => self.whole.push((owner, "recorded")),
+            ModuleReuse::Resident => self.whole.push((owner, "resident")),
+        }
+    }
+
+    /// Report member routes and whole-module admissions under the same compiler activation timestamp.
+    fn emit(&self) {
+        let Ok(timestamp) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        let scope = format!("{}\t{}", std::process::id(), timestamp.as_nanos());
+        for (label, routes) in [("ordinary-modules", &self.ordinary), ("whole-modules", &self.whole)] {
+            if let Ok(routes) = serde_json::to_string(routes) {
+                emit("native_timing", "OVEN_TRACE", &format!("{label}\t{scope}\t{routes}"));
+            }
+        }
+        let members = self.ordinary.len();
+        let recorded = self.whole.iter().filter(|(_, route)| *route == "recorded").count();
+        let resident = self.whole.len() - recorded;
+        emit(
+            "native_timing",
+            "OVEN_TRACE",
+            &format!("plan-module-reuse\t{scope}\t{members}\t{recorded}\t{resident}"),
+        );
+    }
+}
+
+/// Match a positioned Plan page to the exact content and event census selected for its owner.
+fn selected_positioned_page(admitted: &PlanAdmissions, owner: &str, page: &ModulePage) -> bool {
+    page.positioned_content().is_some_and(|content| {
+        admitted
+            .selection()
+            .and_then(|selection| selection.module(owner))
+            .is_some_and(|selected| {
+                selected.positioned
+                    && selected.digest == hex::encode(content)
+                    && usize::try_from(selected.count).ok() == Some(page.events.len())
+            })
+    })
 }
 
 /// Lower and settle each ordinary frame in the module in checked order.
@@ -265,6 +282,7 @@ fn lower_ordinary_module_frames(
             );
         }
         emitted_frames.record(body, position);
+        let helper_count = synthesized.len();
         append_synthesized(&mut inventories.functions, names, synthesized)?;
         append_async_entry(
             context,
@@ -283,7 +301,13 @@ fn lower_ordinary_module_frames(
             frame.source,
             frame.file,
             intrinsics,
+            program.recorded.is_generator(body)?,
         )?;
+        if let Some(effects) = &mut admission.module_effects
+            && effects.note_runtime(&runtime, helper_count).is_err()
+        {
+            admission.module_effects = None;
+        }
         merge_indexed(&mut inventories.externals, signatures, runtime)?;
     }
     Ok(ordinary)
@@ -305,6 +329,42 @@ pub struct KeyedProducts<'a> {
 pub struct FrameSource<'a> {
     pub source: &'a str,
     pub file: &'a str,
+    /// Positioned frame facts from this exact selected namespace.
+    witnesses: &'a [PlanFrameWitness],
+}
+
+/// One located frame and the checked facts the selected function can use to restore its positions.
+struct FramePlacement<'a> {
+    span: SourceSpan,
+    nodes: Option<Cow<'a, [(i64, i64)]>>,
+    meaning: Option<Cow<'a, str>>,
+}
+
+impl FrameSource<'_> {
+    /// Prefer the independently selected positions. A source without a stored projection supplies its live frame.
+    fn placement(&self, body: &Body, lines: &[i64], deferred: bool) -> Result<FramePlacement<'_>, String> {
+        if let Some(recorded) = plan_frame_witness(self.witnesses, &body.direct_call_id) {
+            return Ok(FramePlacement {
+                span: source_span(self.file, recorded.line, recorded.column),
+                nodes: (!lines.is_empty()).then_some(Cow::Borrowed(recorded.positions.as_slice())),
+                meaning: Some(recorded_meaning(recorded, body)?),
+            });
+        }
+        if deferred {
+            return Err("its checked Plan coordinates are missing".into());
+        }
+        let span = if lines.is_empty() {
+            location(&body.span, self.source, self.file)
+        } else {
+            indexed_location(lines, &body.span, self.file)
+        };
+        let nodes = (!lines.is_empty()).then(|| Cow::Owned(indexed_body_positions(body, lines, self.file, &span)));
+        Ok(FramePlacement {
+            span,
+            nodes,
+            meaning: None,
+        })
+    }
 }
 
 /// One module's admitted plan record as its ordinary frames read it: the page, the line index an inspected placement
@@ -317,11 +377,63 @@ pub struct ModuleAdmission<'a> {
     seeding: bool,
     retained: Option<BTreeMap<CompilerNodeId, Arc<FinalizedMember>>>,
     finalized: FinalizedSlots,
+    module_effects: Option<ModuleEffects>,
 }
 
 impl ModuleAdmission<'_> {
+    /// Lend a placement-independent member from the selected roster and report its existing native evidence.
+    fn lend_positioned(&mut self, body: &Body) -> Option<OrdinaryFrame> {
+        let member = self.retained.as_mut()?.remove(&body.direct_call_id)?;
+        let (slot, runtime) = member.lending.as_ref()?;
+        let references = member.references.iter().map(event_reference).collect::<Vec<_>>();
+        if let Some(effects) = &mut self.module_effects {
+            effects.note_member(slot, &[], &references);
+        }
+        self.restored.push(AdmittedFunction {
+            function: slot.name.clone(),
+            identity: member.identity.clone(),
+            references,
+            placement: None,
+        });
+        self.products.push(member.product.clone());
+        frame_product("direct", "ordinary", &frame_label(body));
+        Some((slot.clone(), runtime.clone(), Vec::new(), Vec::new()))
+    }
+
+    /// Authorize compact publication only with a complete unplaced roster and authenticated backing bytes.
+    fn authenticated_positioned_content(
+        &self,
+        owner: &str,
+        ordinary: usize,
+        positioned: bool,
+    ) -> Result<Option<[u8; 32]>, crate::LoweringError> {
+        if !positioned
+            || ordinary == 0
+            || self.restored.len() != ordinary
+            || self.restored.iter().any(|member| member.placement.is_some())
+        {
+            return Ok(None);
+        }
+        if !self.page.current_positioned_bytes() {
+            return Err(crate::LoweringError::Admission(format!(
+                "positioned Plan page for {owner} differs from its selected content"
+            )));
+        }
+        Ok(self.page.positioned_content())
+    }
+
     /// Record a received product and the helper names emitted with it.
-    fn report_product(&mut self, payload: &AdmittedPayload, frames: &[Function]) {
+    fn report_product(
+        &mut self,
+        payload: &AdmittedPayload,
+        function: &Function,
+        frames: &[Function],
+        references: &[EventReference],
+    ) {
+        if let Some(effects) = &mut self.module_effects {
+            effects.note_requests(&payload.requests);
+            effects.note_member(function, frames, references);
+        }
         self.products.push(AdmittedProduct {
             key: payload.event.key.clone(),
             digest: payload.digest.clone(),
@@ -355,23 +467,23 @@ fn positioned_slots(
         }
         let reads = keyed.admitted.get(&body.direct_call_id)?;
         let identity = body.canonical.as_ref().map(encode_incan_symbol_identity)?;
-        let span = location(&body.span, frame.source, frame.file);
+        let placement = frame.placement(body, &[], program.recorded.is_deferred(body)).ok()?;
+        let name = evaluator_name(context, body);
         let inputs = RestoreInputs {
-            frame: evaluator_name(context, body),
-            file: span.file.to_string(),
-            line: span.line,
+            frame: &name,
+            file: placement.span.file.as_str(),
+            line: placement.span.line,
             overflow: program.overflow_checks,
-            reads: reads.clone(),
-            generation: keyed.generation.clone().unwrap_or_default(),
+            reads,
+            generation: keyed.generation.as_deref().unwrap_or(""),
+            meaning: placement.meaning.as_deref(),
             positions: None,
         };
-        let key = (inputs.digest(), identity, span.column);
+        let key = (inputs.digest(), identity, placement.span.column);
         let (kept_key, member) = slots.get_key_value(&key)?;
         carries_helpers |= member.lending.is_none();
-        let placed = &member.product.function;
-        let nominals = placed.nominals();
-        if !member.applicability.applies_to(placed, &keyed.linked, &allows) || nominals.len() != member.references.len()
-        {
+        let nominals = &member.nominals;
+        if !member.applicability.applies_to(&keyed.linked, &allows) || nominals.len() != member.references.len() {
             return None;
         }
         for (nominal, reference) in nominals.iter().zip(&member.references) {
@@ -423,24 +535,10 @@ fn lower_ordinary_frame(
     keyed: &mut KeyedProducts<'_>,
     admission: &mut ModuleAdmission<'_>,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
-    if let Some(member) = admission
-        .retained
-        .as_mut()
-        .and_then(|slots| slots.remove(&body.direct_call_id))
-        && let Some((slot, runtime)) = &member.lending
-    {
-        let event = &member.product.event;
-        admission.restored.push(AdmittedFunction {
-            function: slot.name.clone(),
-            identity: event.identity.clone(),
-            references: member.references.iter().map(event_reference).collect(),
-            placement: None,
-        });
-        admission.report_product(&member.product, &[]);
-        frame_product("direct", "ordinary", &frame_label(body));
-        return Ok((slot.clone(), runtime.clone(), Vec::new(), Vec::new()));
+    if let Some(lent) = admission.lend_positioned(body) {
+        return Ok(lent);
     }
-    match restore_admitted(context, program, body, frame, intrinsics, keyed, admission) {
+    let page_miss = match restore_admitted(context, program, body, frame, intrinsics, keyed, admission) {
         Admission::Restored(restored) => {
             frame_product("admitted", "ordinary", &frame_label(body));
             return Ok(restored);
@@ -449,12 +547,14 @@ fn lower_ordinary_frame(
         // edit's own bodies from bodies an unchanged module should have restored.
         Admission::Missed(reason) => {
             frame_product("unadmitted", "ordinary", &format!("{} {reason}", frame_label(body)));
+            reason
         }
         Admission::NoEvent if !admission.page.events.is_empty() => {
             frame_product("unpaged", "ordinary", &frame_label(body));
+            "selected Plan page has no event for this body"
         }
-        Admission::NoEvent => {}
-    }
+        Admission::NoEvent => "no selected Plan page for this body",
+    };
     let records = keyed.report.is_some();
     let inputs = ordinary_product_inputs(
         context,
@@ -467,21 +567,28 @@ fn lower_ordinary_frame(
         records,
         keyed.generation.as_deref(),
         None,
+        &program.recorded,
     )?;
     let owner = RecordOwner::of(context, body, keyed.report, inputs.is_some())?;
-    if let (Some(directory), Some((witness, positions))) = (keyed.directory, &inputs) {
+    if let (Some(directory), Some(inputs)) = (keyed.directory, &inputs) {
+        let witness = &inputs.key;
+        let positions = &inputs.positions;
         sync_carriers(&mut keyed.nominals, intrinsics);
-        let current = location(&body.span, frame.source, frame.file);
         if let Some((function, runtime, references, frames, encoded)) = retained_scalar(
             directory,
             witness,
             &keyed.nominals,
             &keyed.linked,
             Some(context),
-            Some(&current),
+            Some(&inputs.span),
             positions,
         ) && let Some(requests) = restore_requests(&encoded, context, Some(program))
         {
+            if let Some(effects) = &mut admission.module_effects {
+                effects.note_requests(&encoded);
+                let selected: Vec<_> = references.iter().map(event_reference).collect();
+                effects.note_member(&function, &frames, &selected);
+            }
             report_scalar(
                 keyed.report,
                 &owner.event(
@@ -505,7 +612,7 @@ fn lower_ordinary_frame(
                 &keyed.nominals,
                 &keyed.linked,
                 context,
-                Some(&current),
+                Some(&inputs.span),
                 positions,
             );
             frame_product("unreused", "ordinary", &format!("{} {reason}", frame_label(body)));
@@ -521,6 +628,8 @@ fn lower_ordinary_frame(
         keyed,
         &owner,
         inputs.as_ref(),
+        NamespaceBodyDemand::OrdinaryFrame { page_miss },
+        admission.module_effects.as_mut(),
     )
 }
 
@@ -535,8 +644,11 @@ fn lower_fresh_ordinary_frame(
     intrinsics: &mut Vec<EnumDeclaration>,
     keyed: &mut KeyedProducts<'_>,
     owner: &RecordOwner,
-    inputs: Option<&ProductInputs>,
+    inputs: Option<&ProductInputs<'_>>,
+    demand: NamespaceBodyDemand,
+    effects: Option<&mut modules::ModuleEffects>,
 ) -> Result<OrdinaryFrame, FrameRefusal> {
+    let executable = program.recorded.executable(body, demand)?;
     let attempt = enter_producer(
         "compiler",
         "plan-function",
@@ -546,7 +658,7 @@ fn lower_fresh_ordinary_frame(
     let lowered = lower_function(
         context,
         program,
-        body,
+        &executable,
         unions,
         frame.source,
         frame.file,
@@ -555,7 +667,16 @@ fn lower_fresh_ordinary_frame(
         DecoratorFrame::Normal,
     )?;
     finish_producer(attempt, "produced");
-    record_lowered_ordinary(body, &lowered, intrinsics, keyed, owner, inputs, (context, program))?;
+    record_lowered_ordinary(
+        body,
+        &lowered,
+        intrinsics,
+        keyed,
+        owner,
+        inputs,
+        (context, program),
+        effects,
+    )?;
     let (function, runtime, pending, synthesized) = lowered;
     Ok((function.into(), runtime, pending, synthesized))
 }
@@ -567,14 +688,17 @@ fn record_lowered_ordinary(
     intrinsics: &[EnumDeclaration],
     keyed: &mut KeyedProducts<'_>,
     owner: &RecordOwner,
-    inputs: Option<&ProductInputs>,
+    inputs: Option<&ProductInputs<'_>>,
     (context, program): (&BodyIrModule, &ProgramContext),
+    effects: Option<&mut modules::ModuleEffects>,
 ) -> Result<(), String> {
     let (function, runtime, pending, synthesized) = lowered;
     let mut kept = false;
     match encode_requests(pending, context, program) {
         Ok(requests) => {
-            if let (Some(directory), Some((witness, positions))) = (keyed.directory, inputs) {
+            if let (Some(directory), Some(inputs)) = (keyed.directory, inputs) {
+                let witness = &inputs.key;
+                let positions = &inputs.positions;
                 sync_carriers(&mut keyed.nominals, intrinsics);
                 // The ordinary compiler already has its complete lowered function. Record the optional product's
                 // refusal without changing that ordinary verdict.
@@ -590,6 +714,11 @@ fn record_lowered_ordinary(
                 ) {
                     Ok(references) => {
                         kept = true;
+                        if let Some(effects) = effects {
+                            effects.note_requests(&requests);
+                            let selected: Vec<_> = references.iter().map(event_reference).collect();
+                            effects.note_member(function, synthesized, &selected);
+                        }
                         let event = owner.event(
                             directory,
                             witness,
@@ -612,8 +741,8 @@ fn record_lowered_ordinary(
             }
         }
         Err(reason) => {
-            if let Some((witness, _)) = inputs {
-                report_evaluated_scalar_refusal(keyed.report, &owner.identity, &function.name, &reason, witness)?;
+            if let Some(inputs) = inputs {
+                report_evaluated_scalar_refusal(keyed.report, &owner.identity, &function.name, &reason, &inputs.key)?;
             }
         }
     }
@@ -732,34 +861,34 @@ fn restore_admitted(
     let Some(reads) = keyed.admitted.get(&body.direct_call_id) else {
         return Admission::Missed("the checker supplied no witness for it");
     };
-    let lines = admission.placement_lines;
-    let span = if lines.is_empty() {
-        location(&body.span, frame.source, frame.file)
-    } else {
-        indexed_location(lines, &body.span, frame.file)
+    let Ok(placement) = frame.placement(body, admission.placement_lines, program.recorded.is_deferred(body)) else {
+        return Admission::Missed("its checked Plan placement cannot be established");
     };
-    let current = (!lines.is_empty()).then(|| indexed_body_positions(body, lines, frame.file, &span));
+    let span = &placement.span;
+    let current = placement.nodes.as_deref();
     sync_carriers(&mut keyed.nominals, intrinsics);
     let generation = keyed.generation.as_deref().unwrap_or("");
     let inputs = RestoreInputs {
-        frame: name.clone(),
-        file: span.file.to_string(),
+        frame: &name,
+        file: span.file.as_str(),
         line: span.line,
         overflow: program.overflow_checks,
-        reads: reads.clone(),
-        generation: generation.to_owned(),
-        positions: current.clone(),
+        reads,
+        generation,
+        meaning: placement.meaning.as_deref(),
+        positions: current,
     };
     let restored = admission.page.restored(&inputs, || {
-        let event = admission.page.event_bytes(&name).ok_or("its page event is gone")?;
+        let event = admission.page.event_view(&name).ok_or("its page event is gone")?;
         admitted_payload(
-            event,
-            &span,
+            &event,
+            span,
             &name,
             program.overflow_checks,
             reads,
             generation,
-            current.clone(),
+            placement.meaning.as_deref(),
+            current,
         )
     });
     let payload = match restored {
@@ -767,7 +896,11 @@ fn restore_admitted(
         Err(reason) => return Admission::Missed(reason),
     };
     let (placed, encoded, previous) = (&payload.function, &payload.requests, &payload.event);
-    if previous.key != selected.key || previous.function != selected.function || previous.identity != selected.symbol {
+    if previous.key != selected.key
+        || previous.function != selected.function
+        || previous.identity != selected.symbol
+        || !admission.page.owns_event(&previous.module)
+    {
         return Admission::Missed("its page entry names another event");
     }
     let Some(resolved) = resolve_nominals(placed.nominals(), &keyed.nominals) else {
@@ -786,7 +919,7 @@ fn restore_admitted(
         current_identity != previous.identity || references != previous.references || !payload.coordinates_match;
     // A moved function's note names its nodes: the body's current ones, or those its page event recorded.
     let placement = if moved {
-        let nodes = match &current {
+        let nodes = match current {
             Some(positions) => event_nodes(positions),
             None => match recorded_nodes(admission.page, &name) {
                 Some(nodes) => nodes,
@@ -800,7 +933,7 @@ fn restore_admitted(
     } else {
         None
     };
-    admission.report_product(&payload, &restored.frames);
+    admission.report_product(&payload, &restored.slot, &restored.frames, &references);
     if admission.seeding && !moved && restored.slot.future_callee.is_none() && requests.is_empty() {
         let key = (inputs.digest(), current_identity.clone(), span.column);
         let lending = restored
@@ -809,7 +942,7 @@ fn restore_admitted(
             .then_some((&restored.slot, restored.runtime.as_slice()));
         admission.finalized.insert(
             key,
-            FinalizedMember::retain(payload, resolved, lending, restored.applicability),
+            FinalizedMember::retain(&payload, resolved, lending, restored.applicability),
         );
     }
     admission.restored.push(AdmittedFunction {
@@ -823,7 +956,7 @@ fn restore_admitted(
 
 /// The node positions the page event of `function` recorded, read from this request's page.
 fn recorded_nodes(page: &ModulePage, function: &str) -> Option<Vec<EventPosition>> {
-    let event = decode_lowering_event(page.event_bytes(function)?).ok()?;
+    let (event, _) = open_lowering_event(&page.event_view(function)?).ok()?;
     Some(event.positions)
 }
 
@@ -833,17 +966,17 @@ pub(crate) fn frame_label(body: &Body) -> String {
 }
 
 /// Apply standalone entry naming against the current modules or their already validated retained bodies.
-pub fn validate_program_entry_selection(
-    modules: &[BodyIrModule],
-    entry: usize,
+pub fn validate_program_entry_selection<'a>(
+    modules: impl Iterator<Item = &'a BodyIrModule> + Clone,
+    entry: &BodyIrModule,
     retained: &BodyIrModule,
 ) -> Result<(), String> {
-    for identity in &modules[entry].program_entrypoints {
+    for identity in &entry.program_entrypoints {
         let Some(owner) = canonical_module_identity(identity) else {
             return Err("selected program entry has no canonical module".into());
         };
         let mut found = false;
-        if let Some(module) = modules.iter().find(|module| module.module_id.path() == owner) {
+        if let Some(module) = modules.clone().find(|module| module.module_id.path() == owner) {
             found = validate_selected_entry_body(module, identity)?;
         }
         if !found {
@@ -885,13 +1018,13 @@ fn validate_retained_entry_body(context: &BodyIrModule, identity: &CanonicalSymb
 }
 
 /// Keep the unit's checked selector order while resolving canonical entries to their native wrappers.
-pub fn selected_program_entries(context: &BodyIrModule) -> Result<Vec<String>, String> {
+fn selected_program_entries(context: &BodyIrModule, bodies: &BodyIndex) -> Result<Vec<String>, String> {
     let mut entries = Vec::new();
     for identity in &context.program_entrypoints {
-        match context
-            .bodies
-            .iter()
-            .find(|body| body.canonical.as_ref() == Some(identity))
+        match bodies
+            .positions(identity)
+            .first()
+            .and_then(|position| context.bodies.get(*position))
         {
             Some(body) => entries.push(function_name(context, body)),
             None => return Err("selected program entry has no retained body".into()),
@@ -936,25 +1069,75 @@ fn append_async_entry(
     Ok(())
 }
 
+/// The few selected source names a complete native Plan needs after releasing its checked context.
+pub(crate) struct PlanEntries<'a> {
+    tests: Vec<SelectedTest<'a>>,
+    programs: Result<Option<Vec<String>>, String>,
+}
+
+/// One requested test name and the ordered authored frames under that name in its declaring module.
+struct SelectedTest<'a> {
+    name: &'a str,
+    frames: Vec<(String, String)>,
+}
+
+impl<'a> PlanEntries<'a> {
+    /// Select entry frames by checked owner and keep only their native names across the Plan fold.
+    pub(crate) fn select(
+        context: &BodyIrModule,
+        bodies: &BodyIndex,
+        entry_owner: &str,
+        kind: &str,
+        tests: &'a [String],
+    ) -> Result<Self, String> {
+        let positions = bodies.modules()?.get(entry_owner).map_or(&[][..], Vec::as_slice);
+        let frames = positions.iter().map(|position| &context.bodies[*position]);
+        let tests = tests
+            .iter()
+            .map(|name| SelectedTest {
+                name,
+                frames: frames
+                    .clone()
+                    .filter(|body| body.name == *name)
+                    .map(|body| (function_name(context, body), evaluator_name(context, body)))
+                    .collect(),
+            })
+            .collect();
+        let programs = if kind != "program" {
+            Ok(Some(Vec::new()))
+        } else if frames.clone().any(|body| is_program_entry(context, body)) {
+            selected_program_entries(context, bodies).map(Some)
+        } else if frames.clone().any(|body| body.name == "main") {
+            Err("unsupported Body IR selected main representation".into())
+        } else {
+            Ok(None)
+        };
+        Ok(Self { tests, programs })
+    }
+
+    /// Bind the selected names to their finalized native signatures and retain a complete program when present.
+    pub(crate) fn apply(self, mut plan: Plan) -> Result<Option<Plan>, String> {
+        plan.tests = collected_test_entries(&self.tests, &plan.functions, &plan.enums)?;
+        let Some(programs) = self.programs? else {
+            return Ok(None);
+        };
+        plan.programs = programs;
+        Ok(Some(plan))
+    }
+}
+
 /// Resolve zero-argument tests returning None or Result[None, E]; rustc's test harness reports Err as failure.
-pub fn collected_test_entries(
-    context: &BodyIrModule,
-    entry_owner: &str,
-    tests: &[String],
+fn collected_test_entries(
+    tests: &[SelectedTest<'_>],
     functions: &[FunctionSlot],
     enums: &[EnumDeclaration],
 ) -> Result<Vec<String>, String> {
     let mut entries = Vec::new();
-    for name in tests {
+    for SelectedTest { name, frames } in tests {
         let mut found = false;
-        for body in &context.bodies {
-            if body_module_identity(body)? != entry_owner || body.name != *name {
-                continue;
-            }
-            let native = function_name(context, body);
-            let evaluator = evaluator_name(context, body);
+        for (native, evaluator) in frames {
             for function in functions {
-                if function.name != evaluator {
+                if function.name != *evaluator {
                     continue;
                 }
                 if !function.parameters.is_empty() || !test_return_type(&function.return_type, enums) {
@@ -963,7 +1146,7 @@ pub fn collected_test_entries(
                     ));
                 }
                 if function.is_async {
-                    entries.push(async_test_name(&native));
+                    entries.push(async_test_name(native));
                 } else {
                     entries.push(native.clone());
                 }
@@ -977,7 +1160,7 @@ pub fn collected_test_entries(
     Ok(entries)
 }
 
-/// Admit only unit success values, preserving a standard Result's native failure and Debug contract.
+/// Admit unit success values against the final native enum table.
 fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration]) -> bool {
     if *ty == PlanType::Unit {
         return true;

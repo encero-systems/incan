@@ -2,19 +2,22 @@
 //! demand (DD-0015 §9).
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use incan_frontend::checker_records::{
-    GraphNamespaceAdmission, GraphNamespaceHeader, GraphNamespaceInterface, RecordAdapterFault,
+    GraphNamespaceAdmission, GraphNamespaceHeader, GraphNamespaceInterface, NamespacePlanningSource, RecordAdapterFault,
 };
 use incan_frontend::diagnostics::{CompileError, ErrorKind};
 use incan_frontend::typechecker::ModuleDependencyInterface;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, SymbolOrigin};
 use internal_models::NamespaceReference;
 use internal_models_native::MappedView;
+use internal_models_native::namespace_references::NamespaceReference as FrameReference;
 use internal_models_native::records::RecordKey;
 
 use super::namespace_crumb;
+use crate::native_search::FileGeneration;
 
 /// The identity of an authenticated namespace frame. Compaction can change its address without changing its bytes.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -26,6 +29,116 @@ struct FrameRevision {
 }
 
 const MAX_INSTALLED_INTERFACES: usize = 512;
+const MAX_PLANNING_FRAMES: usize = 512;
+
+/// One verified bounded view of a planning companion. The view holds no decoded bodies.
+#[derive(Debug)]
+struct PlanningFrame {
+    reference: FrameReference,
+    generation: FileGeneration,
+    value: MappedView,
+}
+
+/// Only the exact planning frames the previous activation used in this same resident program.
+#[derive(Debug, Default)]
+pub(super) struct PlanningFrames(HashMap<String, PlanningFrame>);
+
+impl PlanningFrames {
+    /// Account for retained address metadata and the directory. The referenced segment bytes are mapped on disk.
+    pub(super) fn inventory(&self) -> (usize, u64) {
+        let directory = self.0.capacity() * (std::mem::size_of::<(String, PlanningFrame)>() + 1);
+        let addresses = self
+            .0
+            .iter()
+            .map(|(source, frame)| {
+                let key = &frame.reference.key;
+                source.capacity()
+                    + frame.reference.segment.capacity()
+                    + frame.reference.frame_digest.capacity()
+                    + frame.reference.value_digest.capacity()
+                    + [
+                        &key.family,
+                        &key.identity_profile,
+                        &key.origin,
+                        &key.identity,
+                        &key.facet,
+                        &key.context,
+                    ]
+                    .into_iter()
+                    .map(String::capacity)
+                    .sum::<usize>()
+            })
+            .sum::<usize>();
+        (
+            self.0.len(),
+            crate::byte_lengths::recorded_length(directory.saturating_add(addresses)),
+        )
+    }
+}
+
+/// One leased filesystem observation per used segment, shared by the planning frame reader.
+#[derive(Debug)]
+struct PlanningReads {
+    previous: PlanningFrames,
+    current: PlanningFrames,
+    segments: HashMap<String, Option<FileGeneration>>,
+}
+
+impl PlanningReads {
+    /// Begin a lease with its predecessor's views and no carried filesystem observations.
+    fn new(previous: PlanningFrames) -> Self {
+        Self {
+            previous,
+            current: PlanningFrames::default(),
+            segments: HashMap::new(),
+        }
+    }
+
+    /// Observe the immutable segment once for this lease, including an unavailable observation.
+    fn generation(&mut self, root: &Path, segment: &str) -> Option<FileGeneration> {
+        *self.segments.entry(segment.to_owned()).or_insert_with(|| {
+            if segment.len() != 64 || !segment.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+                return None;
+            }
+            let metadata = std::fs::metadata(root.join("segments").join(format!("{segment}.seg"))).ok()?;
+            FileGeneration::observe(&metadata)
+        })
+    }
+
+    /// Borrow the verified view only when the current address, digests and observed inode all agree.
+    fn retained(&mut self, reference: &FrameReference, generation: FileGeneration) -> Option<MappedView> {
+        let source = &reference.key.identity;
+        if let Some(frame) = self.current.0.get(source)
+            && frame.generation == generation
+            && frame.reference == *reference
+        {
+            return Some(frame.value.clone());
+        }
+        let retained = self.previous.0.remove(source)?;
+        if retained.generation != generation || retained.reference != *reference {
+            return None;
+        }
+        let view = retained.value.clone();
+        if self.current.0.len() < MAX_PLANNING_FRAMES {
+            self.current.0.insert(source.clone(), retained);
+        }
+        Some(view)
+    }
+
+    /// Anchor a fresh proof under the exact selected address, with the heap bounded by module count.
+    fn remember(&mut self, reference: FrameReference, generation: FileGeneration, value: &MappedView) {
+        if self.current.0.len() < MAX_PLANNING_FRAMES {
+            self.current.0.insert(
+                reference.key.identity.clone(),
+                PlanningFrame {
+                    reference,
+                    generation,
+                    value: value.clone(),
+                },
+            );
+        }
+    }
+}
 
 /// Verified frame revisions in the existing resident program's scope. The decoded interface owns its tables.
 #[derive(Debug, Default)]
@@ -57,15 +170,27 @@ impl ResidentInterfaces {
 /// admitted from headers, so each frame a request reads is opened and verified once.
 #[derive(Debug, Clone)]
 pub(super) struct FrameAccess {
-    reader: Arc<Mutex<incan_worker_host_native::NamespaceFrameReader>>,
+    reader: Arc<Mutex<FrameReader>>,
     verified: Arc<Mutex<HashMap<String, MappedView>>>,
+}
+
+/// Share mapping and proof retention through the request's existing reader lock.
+#[derive(Debug)]
+struct FrameReader {
+    store: incan_worker_host_native::NamespaceFrameReader,
+    bakery: PathBuf,
+    planning: Option<PlanningReads>,
 }
 
 impl FrameAccess {
     /// Share the request's frame reader, with no frame verified yet.
-    pub(super) fn new(reader: incan_worker_host_native::NamespaceFrameReader) -> Self {
+    pub(super) fn new(bakery: &str, previous: Option<PlanningFrames>) -> Self {
         Self {
-            reader: Arc::new(Mutex::new(reader)),
+            reader: Arc::new(Mutex::new(FrameReader {
+                store: incan_worker_host_native::namespace_frame_reader(bakery),
+                bakery: PathBuf::from(bakery),
+                planning: previous.map(PlanningReads::new),
+            })),
             verified: Arc::default(),
         }
     }
@@ -88,8 +213,41 @@ impl FrameAccess {
             .reader
             .lock()
             .map_err(|_| RecordAdapterFault::InvalidField("Bakery namespace reader is poisoned".into()))?;
-        incan_worker_host_native::read_namespace_frame(&mut reader, &super::namespace_pages::frame_reference(reference))
-            .map_err(RecordAdapterFault::InvalidField)
+        incan_worker_host_native::read_namespace_frame(
+            &mut reader.store,
+            &super::namespace_pages::frame_reference(reference),
+        )
+        .map_err(RecordAdapterFault::InvalidField)
+    }
+
+    /// Open a planning companion through the same authority, or lend the current exact verified mapped range.
+    pub(super) fn read_planning(&self, reference: &NamespaceReference) -> Result<MappedView, String> {
+        let mut reader = self.reader.lock().map_err(|_| "Bakery namespace reader is poisoned")?;
+        let FrameReader {
+            store,
+            bakery,
+            planning,
+        } = &mut *reader;
+        let reference = super::namespace_pages::frame_reference(reference);
+        let generation = planning
+            .as_mut()
+            .and_then(|reads| reads.generation(bakery, &reference.segment));
+        if let (Some(reads), Some(generation)) = (planning.as_mut(), generation)
+            && let Some(view) = reads.retained(&reference, generation)
+        {
+            tracing::trace!(target: "incan::invocation", module = reference.key.identity.as_str(), "resident namespace planning frame");
+            return Ok(view);
+        }
+        let view = incan_worker_host_native::read_namespace_frame(store, &reference)?;
+        if let (Some(reads), Some(generation)) = (planning.as_mut(), generation) {
+            reads.remember(reference, generation, &view);
+        }
+        Ok(view)
+    }
+
+    /// Return the exact frames used on this lease. The next lease establishes its own segment observations.
+    pub(super) fn take_planning(&self) -> Option<PlanningFrames> {
+        self.reader.lock().ok()?.planning.take().map(|reads| reads.current)
     }
 }
 
@@ -100,6 +258,7 @@ pub(super) fn admit_header(
     header: &NamespaceReference,
     interface: &NamespaceReference,
     resident: Option<Arc<ResidentInterfaces>>,
+    planning: Option<Arc<dyn NamespacePlanningSource>>,
 ) -> Result<GraphNamespaceAdmission, RecordAdapterFault> {
     let _span = tracing::trace_span!(
         target: "incan::invocation", "incan_rustc_driver::admit_namespace_header",
@@ -144,6 +303,7 @@ pub(super) fn admit_header(
         warnings: checked_warnings(&warnings)?,
         package_roots: checked_package_roots(value.package_roots)?,
         lowering_inputs: lowering_inputs.into(),
+        planning,
         interface: Arc::new(FrameInterface {
             source: source.to_owned(),
             name: identity.name,
@@ -267,5 +427,35 @@ impl GraphNamespaceInterface for FrameInterface {
 
     fn lowering_member_owners(&self) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
         self.open()?.lowering_member_owners()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{PlanningFrames, PlanningReads};
+
+    /// Each lease observes the current immutable inode, even when a replacement keeps the same name and length.
+    #[test]
+    fn namespace_planning_observes_replacement_between_leases() -> Result<(), Box<dyn std::error::Error>> {
+        let store = tempfile::tempdir()?;
+        let segments = store.path().join("segments");
+        std::fs::create_dir(&segments)?;
+        let name = "a".repeat(64);
+        let path = segments.join(format!("{name}.seg"));
+        std::fs::write(&path, "original")?;
+        let mut first = PlanningReads::new(PlanningFrames::default());
+        let old = first
+            .generation(store.path(), &name)
+            .ok_or("no original segment generation")?;
+        let replacement = segments.join("replacement");
+        std::fs::write(&replacement, "replaced")?;
+        std::fs::rename(replacement, path)?;
+        assert_eq!(first.generation(store.path(), &name), Some(old));
+        let mut next = PlanningReads::new(first.current);
+        let new = next
+            .generation(store.path(), &name)
+            .ok_or("no replacement segment generation")?;
+        assert_ne!(old, new);
+        Ok(())
     }
 }

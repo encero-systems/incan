@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -30,7 +29,7 @@ use incan_semantics_core::{
     AbiV0RuntimeRequirement, CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
 };
 
-use super::{OWNERSHIP_MANIFEST_FORMAT, ownership, retained, type_projection, with_checked_type_origins};
+use super::{OWNERSHIP_MANIFEST_FORMAT, ownership, type_projection, with_checked_type_origins};
 
 mod checked_conversion;
 mod declaration_exports;
@@ -123,7 +122,7 @@ pub struct LibraryManifest {
 }
 
 /// Public library exports grouped by declaration kind.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct LibraryExports {
     pub aliases: Vec<AliasExport>,
     pub partials: Vec<PartialExport>,
@@ -269,23 +268,14 @@ impl VocabExports {
         super::validation::validate_vocabulary_descriptors(&self.dsl_surfaces)
     }
 
-    /// Encode this vocabulary through the same wire conversion used by the complete library manifest.
-    ///
-    /// This encoding supports retained producer identities; it does not admit a library or validate helper bindings
-    /// against exports. Complete publication and consumer loading still validate the enclosing library manifest.
-    pub fn to_json_string(&self) -> Result<String, LibraryManifestError> {
-        serde_json::to_string(&RawVocabExports::from_semantic(self))
-            .map_err(|error| LibraryManifestError::Serialize(error.to_string()))
-    }
-
     /// Encode one vocabulary record through the private wire shape shared with complete library manifests.
-    pub fn encode_compiler_record_value(&self) -> Result<Vec<u8>, LibraryManifestError> {
-        LibraryManifest::encode_compiler_record_value(&RawVocabExports::from_semantic(self))
+    pub fn encode_fact_value(&self) -> Result<Vec<u8>, LibraryManifestError> {
+        crate::library_manifest::fact_value::encode(&RawVocabExports::from_semantic(self))
     }
 
     /// Decode one authenticated vocabulary record without exposing the private manifest wire type.
-    pub(crate) fn decode_compiler_record_value(content: &[u8], provider: &str) -> Result<Self, LibraryManifestError> {
-        let raw = LibraryManifest::decode_compiler_record_value::<RawVocabExports>(content)?;
+    pub(crate) fn decode_fact_value(content: &[u8], provider: &str) -> Result<Self, LibraryManifestError> {
+        let raw = crate::library_manifest::fact_value::decode::<RawVocabExports>(content)?;
         super::validation::validate_vocabulary(&raw, provider)?;
         raw.into_semantic()
     }

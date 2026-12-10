@@ -345,7 +345,11 @@ pub fn clone_method(tcx: TyCtxt<'_>, signature: &[PlanType]) -> Result<DefId, Pl
 }
 
 /// Check Clone for erased environments and for reusable callbacks that clone an owned capture on each call.
-pub fn verify_captures(tcx: TyCtxt<'_>, plan: &Plan) -> Result<(), PlanError> {
+pub(crate) fn verify_captures(
+    tcx: TyCtxt<'_>,
+    plan: &Plan,
+    verification: &mut crate::adapter::VerifiedExternals,
+) -> Result<(), PlanError> {
     let clone = callees::clone_method(tcx)?;
     for function in &plan.functions {
         if closures::constructor(function).is_none() {
@@ -362,10 +366,12 @@ pub fn verify_captures(tcx: TyCtxt<'_>, plan: &Plan) -> Result<(), PlanError> {
                 continue;
             }
             let ty = types::native_type(tcx, &capture.ty)?;
-            callees::verify_bounds(tcx, clone, tcx.mk_args(&[ty.into()])).map_err(|_| PlanError::Unsupported {
-                function: function.name.clone(),
-                reason: "captured environment has a value without a native Clone implementation".into(),
-            })?;
+            verification
+                .verify_bounds(tcx, clone, tcx.mk_args(&[ty.into()]))
+                .map_err(|_| PlanError::Unsupported {
+                    function: function.name.clone(),
+                    reason: "captured environment has a value without a native Clone implementation".into(),
+                })?;
         }
     }
     Ok(())

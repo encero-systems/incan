@@ -8,13 +8,14 @@ from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.json import JsonValue
 from files import json_text, read_json
-from graph_queries import nested
 from home import loaf_build_dir, unit_ledger
 from json_fields import array_value, required_items, required_text, string_value
+from graph_queries import text
 from loaf_local_graph import unique
 from manifest_vocabulary import manifest_vocabulary
 from observation import Ledger, load_ledger, trace
-from retained_readings import file_reading
+from retained_readings import library_publication_reading
+from retained_reading_records import NATIVE_REVISION, PUBLIC_RUST_SURFACE
 from rust_library_item_paths import linked_record_path
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription, UnitLoaf
@@ -31,12 +32,10 @@ from unit_freshness import (
 from frozen_inputs import observation as frozen_observation
 from native_references import NativeAnchors, anchored_reference, closure_reference, native_anchors
 from pub::incan_platform.trace import Operation
-from pub::incan_platform.error_text import io_result
 from jec import begin, record
 from error_text import json_result
 
 const CHECKED_DOMAIN: str = "incan.oven.checked-source/2"
-const PUBLIC_RUST_SURFACE: str = "public-rust-surface/1"
 
 
 pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
@@ -75,11 +74,9 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     # A bounded extraction from a project binding or stale provider ABI can follow types through its search closure.
     search_digest = fingerprint(native_search)?
     mut rust_inputs = [fingerprint(artifacts)?, fingerprint(interfaces.public_abi)?]
-    if searches_project or provider_abi_needs_extraction(interfaces.editable_public, toolchain.rust_abi)?:
+    if searches_project:
         rust_inputs.append(search_digest)
-    mut imported_abi = take(interfaces.imported_abi)
-    if provider_abi_needs_extraction(interfaces.editable_imported, toolchain.rust_abi)?:
-        imported_abi.append(search_digest)
+    imported_abi = take(interfaces.imported_abi)
     identities.verify()?
     parts = [
         CHECKED_DOMAIN,
@@ -95,7 +92,7 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     mut selected = unit.clone()
     producer = fingerprint(parts)?
     selected.rust_facts_context = fingerprint(rust_inputs)?
-    selected.rust_public_records = len(interfaces.editable_public) > 0
+    selected.rust_public_records = interfaces.editable_public
     if len(imported_abi) > 0:
         selected.rust_fact_imported_abi = fingerprint(imported_abi)?
     selected.rust_fact_facades = facades
@@ -198,8 +195,7 @@ model InterfaceInputs:
     complete: list[str] = []
     public_abi: list[str] = []
     imported_abi: list[str] = []
-    editable_public: list[Path] = []
-    editable_imported: list[Path] = []
+    editable_public: bool = false
 
 
 def interface_inputs(
@@ -215,94 +211,29 @@ def interface_inputs(
         inputs.complete.extend([loaf.key, loaf.name])
         directory = Path(loaf.dir)
         stem = artifact_stem(loaf.name)
-        for extension in ["incnlib", "incnbody", "rustabi"]:
+        for extension in ["incnlib", "incnbody"]:
             path = directory.joinpath(f"{stem}.{extension}")
             inputs.complete.append(extension)
             mut identity = "absent"
             match frozen_observation(path):
-                Some(stamp) =>
-                    identity = stamp
-                    if extension == "rustabi":
-                        inputs.public_abi.extend([loaf.key, identity])
+                Some(stamp) => identity = stamp
                 None =>
                     if path.is_file():
                         identity = ledger.digest(path)?
-                        if extension == "rustabi":
-                            if publishes_rust_surface(directory.joinpath(f"{stem}.incnlib"))?:
-                                inputs.public_abi.extend([loaf.key, identity])
-                                inputs.editable_public.append(path)
-                            else:
-                                inputs.imported_abi.extend([loaf.key, identity])
-                                inputs.editable_imported.append(path)
             inputs.complete.append(identity)
+        manifest = directory.joinpath(f"{stem}.incnlib")
+        frozen = frozen_observation(manifest).is_some()
+        if frozen or manifest.is_file():
+            fields = library_publication_reading(manifest)?.fields
+            revision = text(fields, NATIVE_REVISION)
+            if revision != "":
+                if frozen or json_result(json_result(fields.require(PUBLIC_RUST_SURFACE))?.expect_bool())?:
+                    inputs.public_abi.extend([loaf.key, revision])
+                    inputs.editable_public = inputs.editable_public or not frozen
+                else:
+                    inputs.imported_abi.extend([loaf.key, revision])
         inputs.complete.extend(closure_inputs(loaf, unit, identities, locations, anchors)?)
     return Ok(inputs)
-
-
-def publishes_rust_surface(path: Path) -> Result[bool, str]:
-    """Retain whether the provider's checked interface can expose Rust facts through Incan imports."""
-    mut receipt = file_reading(path, PUBLIC_RUST_SURFACE)?
-    if let Some(value) = receipt.recalled():
-        return Ok(value.as_str() != Some("no"))
-    receipt.before_read()
-    manifest = read_json(path)?
-    exports = nested(manifest, "exports")
-    metadata = nested(manifest, "contract_metadata")
-    api = nested(metadata, "api")
-    identities = nested(metadata, "identity_graph")
-    public = (
-        api.is_null()
-        or identities.is_null()
-        or rust_surface(exports)
-        or rust_surface(api)
-        or rust_surface(identities)
-    )
-    label = match public:
-        true => "yes"
-        false => "no"
-
-    receipt.retain(JsonValue.string(label))
-    return Ok(public)
-
-
-def rust_surface(value: JsonValue) -> bool:
-    """Recognize the manifest's Rust type, canonical origin and projected target representations."""
-    if value.is_object():
-        if value.contains_key("RustPath") or nested(value, "kind").as_str() == Some("rust_crate"):
-            return true
-        if let Some(path) = nested(value, "target_path").as_array():
-            if len(path) > 0 and path[0].as_str() == Some("rust"):
-                return true
-        for child in value.values():
-            if rust_surface(child):
-                return true
-    if let Some(items) = value.as_array():
-        for child in items:
-            if rust_surface(child):
-                return true
-    return false
-
-
-def provider_abi_needs_extraction(providers: list[Path], installed: list[str]) -> Result[bool, str]:
-    """
-    A provider cache in the installed reader's format already supplies its facts by content. Other formats can
-    require extraction from native search inputs, so those inputs stay in the checking generation.
-    """
-    if len(providers) == 0:
-        return Ok(false)
-    if len(installed) == 0:
-        return Ok(true)
-    current = rust_abi_version(Path(installed[0]))?
-    for path in providers:
-        if rust_abi_version(path)? != current:
-            return Ok(true)
-    return Ok(false)
-
-
-def rust_abi_version(path: Path) -> Result[bytes, str]:
-    """Read the fixed-width version prefix of a Rust ABI cache without decoding or copying its payload."""
-    file = io_result(path.open("rb"))?
-    return io_result(file.read_bytes(4))
 
 
 pub def select_graph_rust_facts(unit: UnitDescription, graph: Option[SourceGraph]) -> Result[UnitDescription, str]:

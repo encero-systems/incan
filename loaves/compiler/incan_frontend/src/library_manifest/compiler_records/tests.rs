@@ -1,25 +1,28 @@
 //! The two digests of a Loaf's installed compiler records (RFC 179).
 
-use super::{FactDigests, RecordFamily, sha256_hex};
+use super::{FactDigests, RecordContentVerification, RecordFamily, sha256_hex};
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
     collect_checked_api_metadata, materialize_checked_api_public_namespaces,
 };
 use crate::library_exports::collect_checked_public_exports;
 use crate::library_manifest::LibraryManifest;
+use crate::library_manifest::fact_set::{FACT_SET_EXTENSION, PublishedFactSet};
 use crate::library_manifest::install_record::read_published_install_record;
 use crate::loaf_index::LoafIndex;
 use crate::registry_metadata::{
     CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataPackage, CheckedRegistryPackageIdentity,
 };
 use crate::{lexer, parser, typechecker};
-use std::{fs, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 
 /// The manifest a library publishing `source` as version `version` would carry, with its checked API.
 fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = typechecker::TypeChecker::new();
+    checker.set_current_package_identity(Some("prices".to_owned()));
+    checker.set_current_module_path(Some(vec!["prices".to_owned()]));
     checker
         .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
@@ -64,8 +67,8 @@ const PRICE_AS_TEXT: &str = "pub def price() -> str:\n    \"\"\"The list price.\
 const FIRST_FILE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const SECOND_FILE: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
-/// A compiled path Loaf and its converter use the same named bytes. Old manifests keep the legacy path, while a
-/// declared record that fails authentication refuses the consumer's demand.
+/// A checked interface can omit install facts. A compiled Loaf publishes the same named bytes the consumer admits,
+/// and refuses a declared record that fails authentication.
 #[test]
 fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
@@ -73,11 +76,22 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     let sidecar = path.with_extension("incnfacts");
     let open = || LoafIndex::deferred([("pricing".into(), "prices".into(), root.path().to_owned(), false)]);
     let mut manifest = namespaced("pub model Price:\n    pub cents: int\n")?;
-    fs::write(&path, manifest.to_json_string()?)?;
+    manifest.write_checked_interface(&path)?;
+    let checking = open()?;
     assert!(
-        open()?.install_record("pricing")?.is_none(),
-        "legacy artifact without a sidecar"
+        checking.install_record("pricing")?.is_none(),
+        "checked interface without an install record"
     );
+    let sources = checking
+        .declaration_sources("pricing", "money::Price")?
+        .ok_or("missing declaration source")?;
+    assert!(matches!(
+        sources.as_slice(),
+        [crate::library_manifest::declaration_records::DeclarationSource::Scoped(
+            _
+        )]
+    ));
+    let without_install = manifest.publication_header()?;
 
     let checked = typechecker::TypeChecker::new().loaf_install_record("prices", &manifest);
     assert!(checked.modules.iter().any(|module| {
@@ -90,12 +104,17 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     let value = record.record.value.clone();
     let key = record.record.key();
     let revision = sha256_hex(&value);
-    let encoded = manifest.to_json_string()?;
+    let encoded = manifest.publication_header()?;
+    assert_ne!(without_install, encoded);
+    let marker = super::super::fact_set::LibraryPublicationHeader::decode(&encoded)?;
+    assert_eq!(marker.install_record_digest.as_deref(), Some(revision.as_str()));
     fs::write(&path, &encoded)?;
-    let facts = manifest.encode_loaf_facts(&encoded, Some(record))?;
+    let prepared = manifest.prepare_loaf_facts(&encoded, Some(record))?;
+    fs::write(path.with_extension(FACT_SET_EXTENSION), &prepared.records)?;
+    let facts = prepared.receipt;
     fs::write(&sidecar, &facts)?;
 
-    let manifest_digest = sha256_hex(encoded.as_bytes());
+    let manifest_digest = sha256_hex(&encoded);
     let record = read_published_install_record(&path, "prices", &manifest_digest, &revision)?;
     let converted = manifest.compiler_records_with_install(&manifest_digest, Some(record))?;
     let selected = converted
@@ -106,8 +125,23 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     assert_eq!(selected.key(), key);
     assert_eq!(selected.value, value);
     let published: serde_json::Value = serde_json::from_slice(&facts)?;
+    assert_eq!(published["record_set_payload"], sha256_hex(&prepared.records));
+    let mut baked = PublishedFactSet::open(&path)?;
+    assert_eq!(baked.keys().len(), converted.records.len());
+    for record in &converted.records {
+        assert_eq!(baked.read(&record.key())?.as_deref(), Some(record.value.as_slice()));
+    }
+    assert!(baked.read("absent")?.is_none());
+    let (baked, receipt) = PublishedFactSet::open_for_admission(&path, &manifest_digest)?;
+    let mut verification = RecordContentVerification::default();
+    for pair in baked.into_records() {
+        let (key, value) = pair?;
+        verification.record(&key, &value)?;
+    }
+    verification.verify(&receipt.record_content)?;
     assert_eq!(published["record_content"], converted.digests.record_content);
     assert_eq!(published["semantic_facts"], converted.digests.semantic_facts);
+    check_schema_refusals(&converted.records)?;
     let index = open()?;
     let read = index
         .install_record("pricing")?
@@ -117,10 +151,43 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         .install_record("pricing")?
         .ok_or("indexed path lost its admitted row")?;
     assert!(Arc::ptr_eq(&read, &repeated));
+    let sources = index
+        .declaration_sources("pricing", "money::Price")?
+        .ok_or("missing declaration source")?;
+    assert!(matches!(
+        sources.as_slice(),
+        [crate::library_manifest::declaration_records::DeclarationSource::Scoped(
+            _
+        )]
+    ));
+    assert!(index.declaration_sources("pricing", "money::Unpublished")?.is_none());
+    assert!(index.public_namespace("pricing", &["money".into()])?.is_some());
+    let canonical = manifest
+        .contract_metadata
+        .identity_graph
+        .canonical_for_public_path(&["prices".into(), "money".into(), "Price".into()])
+        .ok_or("missing model identity")?;
+    let key = crate::library_manifest::declaration_key(&canonical, None).ok_or("missing stable declaration key")?;
+    let model = index
+        .scoped_declaration("pricing", &key)?
+        .ok_or("missing keyed model record")?;
+    let same = index
+        .scoped_declaration("pricing", &key)?
+        .ok_or("missing retained model record")?;
+    assert!(Arc::ptr_eq(&model, &same));
+    let crate::api_metadata::ApiDeclaration::Model(model) = model.as_ref() else {
+        return Err("scoped record restored another declaration kind".into());
+    };
+    assert_eq!(model.name, "Price");
 
-    let mut corrupted = published;
-    corrupted["path_named_records"] = serde_json::Value::String("{}".into());
-    fs::write(&sidecar, serde_json::to_vec(&corrupted)?)?;
+    let archive_path = path.with_extension(FACT_SET_EXTENSION);
+    replace_record_set(
+        &archive_path,
+        &sidecar,
+        &converted.records,
+        &published,
+        RecordFamily::DeclarationSource,
+    )?;
     let fresh = open()?;
     assert!(
         fresh.install_record("pricing").is_err(),
@@ -131,16 +198,74 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         "the named API refusal was not retained"
     );
 
-    corrupted["install_record"]["value"] = serde_json::Value::String("00".into());
-    fs::write(&sidecar, serde_json::to_vec(&corrupted)?)?;
+    replace_record_set(
+        &archive_path,
+        &sidecar,
+        &converted.records,
+        &published,
+        RecordFamily::InstallRecord,
+    )?;
     let fresh = open()?;
     assert!(fresh.install_record("pricing").is_err(), "corrupt value was admitted");
     assert!(fresh.validate_demands().is_err(), "the refusal was not retained");
     fs::remove_file(sidecar)?;
     assert!(
-        open()?.install_record("pricing").is_err(),
+        open().and_then(|index| index.install_record("pricing")).is_err(),
         "declared but missing sidecar was admitted"
     );
+    Ok(())
+}
+
+/// Rewrite the outer directory evidence to test the install row's independent binding to named records.
+fn replace_record_set(
+    archive_path: &Path,
+    receipt_path: &Path,
+    records: &[super::CompilerRecord],
+    published: &serde_json::Value,
+    omitted: RecordFamily,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let changed = records
+        .iter()
+        .filter(|record| record.family != omitted)
+        .cloned()
+        .collect();
+    let (archive, directory) = crate::library_manifest::fact_set::encode(changed)?;
+    let mut receipt = published.clone();
+    receipt["record_directory"] = directory.into();
+    receipt["record_set_payload"] = sha256_hex(&archive).into();
+    fs::write(archive_path, archive)?;
+    fs::write(receipt_path, serde_json::to_vec(&receipt)?)?;
+    Ok(())
+}
+
+/// A wrong schema or an unregistered kind is refused with the exact selected address and the observed schema.
+fn check_schema_refusals(records: &[super::CompilerRecord]) -> Result<(), Box<dyn std::error::Error>> {
+    let record = records
+        .iter()
+        .find(|record| record.family == RecordFamily::Metadata)
+        .ok_or("missing library record")?;
+    let expected = hex::encode(&record.value[..32]);
+    let mut changed = record.value.clone();
+    changed[..32].fill(42);
+    let observed = "2a".repeat(32);
+    let key = record.key();
+    let error = RecordContentVerification::default()
+        .record(&key, &changed)
+        .err()
+        .ok_or("accepted wrong library schema")?
+        .to_string();
+    for detail in [key.as_str(), expected.as_str(), observed.as_str()] {
+        assert!(error.contains(detail), "{error}");
+    }
+    let unknown = format!("unknown{}", &key[record.family.as_str().len()..]);
+    let error = RecordContentVerification::default()
+        .record(&unknown, &changed)
+        .err()
+        .ok_or("accepted unknown record kind")?
+        .to_string();
+    for detail in [unknown.as_str(), observed.as_str(), "unregistered"] {
+        assert!(error.contains(detail), "{error}");
+    }
     Ok(())
 }
 
@@ -204,7 +329,7 @@ fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
             RecordFamily::Metadata,
             RecordFamily::Function,
             RecordFamily::ContractMetadata,
-            RecordFamily::DeclarationSignature,
+            RecordFamily::DeclarationSource,
             RecordFamily::TypeScope,
             RecordFamily::Documentation,
             RecordFamily::PublicIdentities,
@@ -212,6 +337,139 @@ fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
         ],
         "one metadata record, one record per declaration, the contract facts, the declaration's signature, its module's type scope, their documentation, the public identities and the runtime bindings"
     );
+    check_shared_archive_schema().map_err(|error| error.to_string())?;
+    check_shared_archive_identities().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Two functions share one archive schema. An altered directory hash must refuse before admitting a row.
+fn check_shared_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
+    let set = manifest(PRICES, "0.1.0")?.compiler_records(FIRST_FILE)?;
+    let functions = set
+        .records
+        .iter()
+        .filter(|record| record.family == RecordFamily::Function)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(functions.len(), 2);
+    let kind = internal_models_native::library_declaration_rows::LibraryDeclarationKind::Function;
+    let schema = internal_models_native::library_declaration_rows::library_declaration_schema_hash(kind)?;
+    assert!(functions.iter().all(|record| record.value.starts_with(schema)));
+    let (mut bytes, _) = crate::library_manifest::fact_set::encode(set.records)?;
+    let schema_slots = bytes
+        .windows(schema.len())
+        .enumerate()
+        .filter_map(|(offset, window)| (window == schema).then_some(offset))
+        .collect::<Vec<_>>();
+    let &[schema_slot] = schema_slots.as_slice() else {
+        return Err(format!("expected one stored function schema, found {}", schema_slots.len()).into());
+    };
+    let temp = tempfile::tempdir()?;
+    let marker = temp.path().join("prices.incnlib");
+    let archive = marker.with_extension(FACT_SET_EXTENSION);
+    fs::write(&archive, &bytes)?;
+    let mut published = PublishedFactSet::open(&marker)?;
+    for record in functions {
+        assert_eq!(published.read(&record.key())?, Some(record.value));
+    }
+    bytes[schema_slot] ^= 1;
+    fs::write(&archive, bytes)?;
+    let error = PublishedFactSet::open(&marker)
+        .err()
+        .ok_or("admitted an unknown function schema")?;
+    assert!(
+        error
+            .to_string()
+            .contains("unknown schema for library fact kind `function`")
+    );
+    assert!(error.to_string().contains(&hex::encode(schema)));
+    check_shared_generic_archive_schema()?;
+    Ok(())
+}
+
+/// One definition and two references share one archive symbol while selected readers receive the original bytes.
+fn check_shared_archive_identities() -> Result<(), Box<dyn std::error::Error>> {
+    use super::CompilerRecord;
+    use internal_models_native::library_declaration_rows::{
+        LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
+    };
+
+    let target = LibraryDeclarationKey {
+        kind: LibraryDeclarationKind::Function,
+        identity: "prices::rates::shared_rate|fn()".into(),
+    };
+    let mut records = Vec::new();
+    for (index, name) in [target.identity.as_str(), "gross", "net"].into_iter().enumerate() {
+        let key = LibraryDeclarationKey {
+            kind: LibraryDeclarationKind::Function,
+            identity: name.to_owned(),
+        };
+        let references = if key == target {
+            Vec::new()
+        } else {
+            vec![target.clone()]
+        };
+        let row = LibraryDeclarationRow {
+            language: "incan".into(),
+            library: "prices".into(),
+            exported: true,
+            signature: vec![1; 600],
+            signature_positions: None,
+            references,
+            storage: None,
+            body_digest: None,
+        };
+        records.push(CompilerRecord {
+            family: RecordFamily::Function,
+            index,
+            name: name.to_owned(),
+            value: encode_library_declaration(&key, row)?,
+        });
+    }
+
+    let (archive, _) = crate::library_manifest::fact_set::encode(records.clone())?;
+    let symbol = target.identity.as_bytes();
+    assert_eq!(
+        archive.windows(symbol.len()).filter(|window| *window == symbol).count(),
+        1
+    );
+    let temp = tempfile::tempdir()?;
+    let marker = temp.path().join("prices.incnlib");
+    fs::write(marker.with_extension(FACT_SET_EXTENSION), archive)?;
+    let mut published = PublishedFactSet::open(&marker)?;
+    for record in records.into_iter().rev() {
+        assert_eq!(published.read(&record.key())?, Some(record.value));
+    }
+    Ok(())
+}
+
+/// Two different generic families use the same reference model. Recover both logical rows from its one hash.
+fn check_shared_generic_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
+    let set = manifest(PRICES, "0.1.0")?.compiler_records(FIRST_FILE)?;
+    let values = set
+        .records
+        .into_iter()
+        .filter(|record| matches!(record.family, RecordFamily::DeclarationSource | RecordFamily::TypeScope))
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 3);
+    let (schema, _) = internal_models_native::library_fact_values::library_fact_value_schema()?;
+    assert!(
+        values
+            .iter()
+            .all(|record| record.value.windows(schema.len()).any(|window| window == schema))
+    );
+    let (archive, _) = crate::library_manifest::fact_set::encode(values.clone())?;
+    assert_eq!(
+        archive.windows(schema.len()).filter(|window| *window == schema).count(),
+        1
+    );
+    let temp = tempfile::tempdir()?;
+    let marker = temp.path().join("prices.incnlib");
+    fs::write(marker.with_extension(FACT_SET_EXTENSION), archive)?;
+    let mut published = PublishedFactSet::open(&marker)?;
+    for record in values {
+        assert_eq!(published.read(&record.key())?, Some(record.value));
+    }
     Ok(())
 }
 
@@ -231,18 +489,21 @@ fn a_longer_docstring_keeps_the_semantic_facts_digest() -> Result<(), String> {
     Ok(())
 }
 
+/// Treat a decorator's embedded anchor like the span of its source declaration.
 #[test]
-fn a_decorator_anchor_is_a_source_position() {
+fn a_decorator_anchor_is_a_source_position() -> Result<(), Box<dyn std::error::Error>> {
     // Decorator metadata names its source location `anchor`, a span without the `span` name; Oven's own
     // `incan_platform` carries five of them, and a longer docstring above one moved it.
-    let mut value = serde_json::json!({
+    let value = serde_json::json!({
         "name": "traced",
         "decorators": [{"path": ["probe"], "anchor": {"start": 10, "end": 16, "expansion": null}}],
         "anchor": {"id": "probe::traced", "span": {"start": 0, "end": 40, "expansion": null}},
     });
-    super::without_positions(&mut value);
+    let encoded = crate::library_manifest::fact_value::encode(&value)?;
+    let canonical = super::canonical_value(super::RecordFamily::DeclarationSource, &encoded)?;
+    let normalized: serde_json::Value = crate::library_manifest::fact_value::decode(&canonical)?;
     assert_eq!(
-        value,
+        normalized,
         serde_json::json!({
             "name": "traced",
             "decorators": [{"path": ["probe"]}],
@@ -250,6 +511,7 @@ fn a_decorator_anchor_is_a_source_position() {
         }),
         "every source position is left out, whatever field holds it"
     );
+    Ok(())
 }
 
 /// The digests of `PRICE`'s records when its governed bodies sidecar has `content_digest` under `version`.
@@ -293,46 +555,58 @@ const PRICED: &str = "pub model Price:\n    \"\"\"A price.\"\"\"\n    pub cents:
 // A longer docstring on each declaration moves every later span.
 const PRICED_LONGER_DOCUMENTATION: &str = "pub model Price:\n    \"\"\"A price, in cents.\"\"\"\n    pub cents: int = 0\n\npub def total(price: Price, count: int = 1) -> int:\n    \"\"\"The total of `count` prices.\"\"\"\n    return price.cents * count\n";
 
-/// The records of `source` whose family is spelled `family` and whose name is `name`.
-fn named_records(source: &str, family: &str, name: &str) -> Result<Vec<super::CompilerRecord>, String> {
-    let set = manifest(source, "0.1.0")?
-        .compiler_records(FIRST_FILE)
-        .map_err(|error| error.to_string())?;
-    Ok(set
-        .records
-        .into_iter()
-        .filter(|record| record.family.as_str() == family && record.name == name)
-        .collect())
-}
-
+/// One typed declaration carries its signature, layout, and defaults while its declaration digest excludes docs.
 #[test]
-fn signatures_layouts_and_defaults_are_their_own_records() -> Result<(), String> {
-    for (family, name) in [
-        ("declaration-signature", "prices::total"),
-        ("declaration-signature", "prices::Price"),
-        ("layout", "prices::Price"),
-        ("default", "prices::total"),
-        ("default", "prices::Price"),
-    ] {
-        let before = named_records(PRICED, family, name)?;
-        assert_eq!(before.len(), 1, "one `{family}` record for `{name}`");
-        let after = named_records(PRICED_LONGER_DOCUMENTATION, family, name)?;
-        assert_eq!(after.len(), 1, "one `{family}` record for `{name}` after the edit");
-        let canonical = |record: &super::CompilerRecord| super::canonical_value(record.family, &record.value);
+fn declaration_rows_keep_defaults_and_layout_with_the_signature() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::api_metadata::ApiDeclaration;
+    use crate::library_manifest::declaration_records::DeclarationSource;
+    use crate::library_manifest::fact_value::{decode, decode_scoped};
+
+    let before = namespaced(PRICED)?.compiler_records(FIRST_FILE)?;
+    let after = namespaced(PRICED_LONGER_DOCUMENTATION)?.compiler_records(FIRST_FILE)?;
+    for name in ["Price", "total"] {
+        let qualified = format!("money::{name}");
+        let source = before
+            .records
+            .iter()
+            .find(|row| row.family == RecordFamily::DeclarationSource && row.name == qualified)
+            .ok_or("missing declaration address")?;
+        let addresses: Vec<DeclarationSource> = decode(&source.value)?;
+        let [DeclarationSource::Scoped(key)] = addresses.as_slice() else {
+            return Err("ambiguous scoped declaration".into());
+        };
+        let address = super::scoped_record_address(key);
+        let left = before
+            .records
+            .iter()
+            .find(|row| row.key() == address)
+            .ok_or("missing checked row")?;
+        let right = after
+            .records
+            .iter()
+            .find(|row| row.key() == address)
+            .ok_or("changed declaration address")?;
+        use internal_models_native::library_declaration_rows::library_declaration_hash;
         assert_eq!(
-            canonical(&before[0]).map_err(|error| error.to_string())?,
-            canonical(&after[0]).map_err(|error| error.to_string())?,
-            "the `{family}` record of `{name}` is digested without documentation or positions"
+            library_declaration_hash(key.kind, name, &left.value, true)?,
+            library_declaration_hash(key.kind, name, &right.value, true)?,
         );
+        match decode_scoped(key, &left.value)? {
+            ApiDeclaration::Model(model) => {
+                assert_eq!(model.name, "Price");
+                assert_eq!(model.fields[0].name, "cents");
+                assert!(model.fields[0].has_default);
+                assert!(model.docstring.is_none());
+            }
+            ApiDeclaration::Function(function) => {
+                assert_eq!(function.name, "total");
+                assert_eq!(function.params[1].name, "count");
+                assert!(function.params[1].has_default);
+                assert!(function.docstring.is_none());
+            }
+            _ => return Err("unexpected checked declaration".into()),
+        }
     }
-    let signature = named_records(PRICED, "declaration-signature", "prices::total")?;
-    let value: serde_json::Value =
-        LibraryManifest::decode_compiler_record_value(&signature[0].value).map_err(|error| error.to_string())?;
-    let text = value.to_string();
-    assert!(
-        !text.contains("has_default") && !text.contains("docstring"),
-        "a signature carries neither defaults nor documentation: {text}"
-    );
     Ok(())
 }
 
@@ -366,8 +640,61 @@ fn namespaced(source: &str) -> Result<LibraryManifest, String> {
     Ok(manifest)
 }
 
+/// A namespace locates independently published declarations, and its own value excludes source positions.
 #[test]
 fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
+    let manifest = namespaced(PRICED)?;
+    let set = manifest
+        .compiler_records(FIRST_FILE)
+        .map_err(|error| error.to_string())?;
+    let contract = manifest.contract_metadata.split_documentation().0;
+    let api = contract.api.as_ref().ok_or("missing checked declarations")?;
+    let mut locations_bytes = 0;
+    let mut full_signature_bytes = 0;
+    for (kind, name) in [
+        (
+            internal_models_native::library_declaration_rows::LibraryDeclarationKind::Model,
+            "Price",
+        ),
+        (
+            internal_models_native::library_declaration_rows::LibraryDeclarationKind::Function,
+            "total",
+        ),
+    ] {
+        let record = set
+            .records
+            .iter()
+            .find(|record| record.family.as_str() == kind.name())
+            .ok_or_else(|| format!("missing scoped declaration {name}"))?;
+        let (identity, row) = internal_models_native::library_declaration_rows::decode_library_declaration_kind(
+            kind,
+            name,
+            &record.value,
+        )?;
+        assert_eq!(record.name, identity);
+        assert!(row.exported);
+        locations_bytes += row
+            .signature_positions
+            .as_ref()
+            .ok_or("missing source locations")?
+            .len();
+        let declaration: crate::api_metadata::ApiDeclaration =
+            crate::library_manifest::signature_positions::decode(row.signature, row.signature_positions)?;
+        let expected = api
+            .modules
+            .iter()
+            .flat_map(|module| &module.declarations)
+            .find(|declaration| declaration.name() == name)
+            .ok_or("missing checked declaration")?;
+        assert_eq!(&declaration, expected);
+        full_signature_bytes += crate::library_manifest::fact_value::encode(expected)
+            .map_err(|error| error.to_string())?
+            .len();
+    }
+    assert!(
+        locations_bytes < full_signature_bytes,
+        "{locations_bytes} location bytes against {full_signature_bytes} repeated signature bytes"
+    );
     let records = |source: &str| -> Result<Vec<super::CompilerRecord>, String> {
         Ok(namespaced(source)?
             .compiler_records(FIRST_FILE)
@@ -384,7 +711,7 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
         "one `public-namespace` record, named by the namespace's path"
     );
     let value: serde_json::Value =
-        LibraryManifest::decode_compiler_record_value(&before[0].value).map_err(|error| error.to_string())?;
+        crate::library_manifest::fact_value::decode(&before[0].value).map_err(|error| error.to_string())?;
     let mut members = value["members"]
         .as_array()
         .ok_or("the record lists the namespace's members")?
@@ -404,10 +731,9 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
     );
     // Positions and documentation stay out of its digest, as for every other record.
     let after = records(PRICED_LONGER_DOCUMENTATION)?;
-    let canonical = |record: &super::CompilerRecord| super::canonical_value(record.family, &record.value);
     assert_eq!(
-        canonical(&before[0]).map_err(|error| error.to_string())?,
-        canonical(&after[0]).map_err(|error| error.to_string())?,
+        super::canonical_value(before[0].family, &before[0].value).map_err(|error| error.to_string())?,
+        super::canonical_value(after[0].family, &after[0].value).map_err(|error| error.to_string())?,
         "a namespace's record is digested without documentation or positions"
     );
     Ok(())

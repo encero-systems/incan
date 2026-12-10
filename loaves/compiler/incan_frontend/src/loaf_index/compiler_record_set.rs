@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -36,8 +36,12 @@ mod inventory;
 mod runtime_bindings;
 #[cfg(test)]
 mod thread_selection;
+use crate::library_manifest::compiler_records::REACHABLE_DECLARATION_ORDINAL;
+use crate::library_manifest::fact_set::PublishedFactSet;
 use declaration_records::NAMED_FAMILIES;
-pub(super) use declaration_records::{names_record, read_declaration};
+pub(super) use declaration_records::{names_record, read_declaration, read_scoped};
+use internal_models_native::library_documentation::decode_library_documentation;
+use internal_models_native::library_metadata::decode_library_metadata;
 use inventory::{Metadata, read_summary};
 pub(super) use inventory::{admit_capabilities, summary};
 pub(super) use runtime_bindings::read_runtime_bindings;
@@ -281,7 +285,7 @@ pub(super) fn range_value<T: DeserializeOwned>(
         }
     };
     Ok(Some(
-        LibraryManifest::decode_compiler_record_value(bytes).map_err(|error| fail(error.to_string()))?,
+        crate::library_manifest::fact_value::decode(bytes).map_err(|error| fail(error.to_string()))?,
     ))
 }
 
@@ -366,11 +370,14 @@ fn read_surface_in(
             .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
         let invalid = |error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"));
         match family {
-            "metadata" => metadata = Some(LibraryManifest::decode_compiler_record_value(&bytes).map_err(invalid)?),
-            EXECUTABLE_DESCRIPTOR => {
-                surface.descriptor = Some(LibraryManifest::decode_compiler_record_value(&bytes).map_err(invalid)?)
+            "metadata" => {
+                metadata =
+                    Some(decode_library_metadata(&bytes, &entry.key).map_err(|error| unreadable(dir, name, error))?)
             }
-            _ => surface.public_identities = LibraryManifest::decode_compiler_record_value(&bytes).map_err(invalid)?,
+            EXECUTABLE_DESCRIPTOR => {
+                surface.descriptor = Some(crate::library_manifest::fact_value::decode(&bytes).map_err(invalid)?)
+            }
+            _ => surface.public_identities = crate::library_manifest::fact_value::decode(&bytes).map_err(invalid)?,
         }
     }
     let metadata = metadata.ok_or_else(|| {
@@ -408,6 +415,61 @@ fn read_selected(
     read_group(set, dir, name, projection)
 }
 
+/// Read a baked path Loaf using the same record families as an installed Loaf. The local publication's payload proof
+/// admits its byte range directory before the chosen view decodes a record.
+pub(super) fn read_published(
+    manifest_path: &Path,
+    name: &str,
+    manifest_digest: &str,
+    include_docs: bool,
+) -> Result<(LibraryManifest, String), LoafIndexError> {
+    let dir = manifest_path
+        .parent()
+        .ok_or_else(|| unreadable(manifest_path, name, "library has no directory".into()))?;
+    let invalid = |reason| unreadable(dir, name, reason);
+    let (mut published, _) =
+        PublishedFactSet::open_for_read(manifest_path, manifest_digest).map_err(|error| invalid(error.to_string()))?;
+    let projection = if include_docs {
+        Projection::Documented
+    } else {
+        Projection::Complete
+    };
+    let keys = published
+        .keys()
+        .filter(|key| {
+            let mut fields = key.split('/');
+            fields.next().is_some_and(|kind| projection.admits(kind))
+                && fields
+                    .next()
+                    .and_then(|ordinal| ordinal.parse::<usize>().ok())
+                    .is_none_or(|ordinal| ordinal < REACHABLE_DECLARATION_ORDINAL)
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut records = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let mut parts = key.split('/');
+        let (Some(kind), Some(ordinal), Some(address), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid(format!("malformed compiler record key `{key}`")));
+        };
+        valid_digest(address).map_err(invalid)?;
+        let index = ordinal
+            .parse::<usize>()
+            .map_err(|error| invalid(format!("invalid ordinal for `{key}`: {error}")))?;
+        let bytes = published
+            .read(key)
+            .map_err(|error| invalid(error.to_string()))?
+            .ok_or_else(|| invalid(format!("missing compiler record `{key}`")))?;
+        records.push((kind, index, Arc::new(bytes)));
+    }
+    let (manifest, digest) = decode_manifest(materialize(records, dir, name)?, dir, name)?;
+    if digest != manifest_digest {
+        return Err(invalid("library record names another publication".into()));
+    }
+    Ok((manifest, digest))
+}
+
 /// Read one semantic projection from a sealed Loaf group of `set` without opening unselected values.
 fn read_group(
     set: &RecordSet,
@@ -439,7 +501,7 @@ fn read_group(
     }
     let selected = select_records(entries.iter().collect(), &prefix, dir, name)?
         .into_iter()
-        .filter(|(family, _, _)| projection.admits(family))
+        .filter(|(family, ordinal, _)| projection.admits(family) && *ordinal < REACHABLE_DECLARATION_ORDINAL)
         .collect::<Vec<_>>();
     let records = selected.len();
     let _invocation = tracing::trace_span!(
@@ -627,7 +689,8 @@ fn decode_manifest(
     dir: &Path,
     name: &str,
 ) -> Result<(LibraryManifest, String), LoafIndexError> {
-    let metadata: Metadata = decode_single(&mut families, "metadata", name, dir)?;
+    let metadata = decode_library_metadata(&single_value(&mut families, "metadata", name, dir)?, name)
+        .map_err(|error| unreadable(dir, name, error))?;
     if metadata.name != name {
         return Err(unreadable(
             dir,
@@ -637,13 +700,40 @@ fn decode_manifest(
     }
     valid_digest(&metadata.manifest_digest).map_err(|reason| unreadable(dir, name, reason))?;
     let vocab = optional_value(&mut families, "vocabulary", name, dir)?
-        .map(|value| VocabExports::decode_compiler_record_value(&value, name))
+        .map(|value| VocabExports::decode_fact_value(&value, name))
         .transpose()
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record vocabulary: {error}")))?;
-    let mut contract_metadata =
-        decode_single::<LibraryContractMetadata>(&mut families, "contract-metadata", name, dir)?;
-    // Only a documented read selects the documentation record; a compile's projections never open it.
-    if let Some(documentation) = decode_optional::<Vec<ApiDocumentation>>(&mut families, DOCUMENTATION, name, dir)? {
+    #[derive(Deserialize)]
+    struct PublishedContract {
+        #[serde(flatten)]
+        metadata: LibraryContractMetadata,
+        package_internal: Option<crate::library_manifest::PackageInternalExports>,
+    }
+    let PublishedContract {
+        metadata: mut contract_metadata,
+        package_internal,
+    } = decode_single(&mut families, "contract-metadata", name, dir)?;
+    // Compilation projections exclude documentation values entirely.
+    let documentation = values(&mut families, DOCUMENTATION);
+    if !documentation.is_empty() {
+        let documentation = documentation
+            .iter()
+            .map(|bytes| {
+                let item = decode_library_documentation(bytes, name).map_err(|error| unreadable(dir, name, error))?;
+                let docstring_sections = item
+                    .sections
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|error| unreadable(dir, name, format!("invalid checked docstring sections: {error}")))?;
+                Ok(ApiDocumentation {
+                    position: item.position,
+                    anchor: item.anchor,
+                    docstring: item.text,
+                    docstring_sections,
+                })
+            })
+            .collect::<Result<Vec<_>, LoafIndexError>>()?;
         contract_metadata
             .restore_documentation(documentation)
             .map_err(|reason| unreadable(dir, name, format!("invalid compiler-record documentation: {reason}")))?;
@@ -672,9 +762,10 @@ fn decode_manifest(
             activations: decode_values::<SoftKeywordActivation>(&mut families, "soft-keyword", name, dir)?,
         },
         contract_metadata,
-        rust_abi: decode_optional::<LibraryRustAbi>(&mut families, "rust-abi", name, dir)?,
-        // Installed Loaves are never a project's shared library, the only publisher of the package-internal section.
-        package_internal: None,
+        rust_abi: metadata
+            .rust_abi_cache_digest
+            .map(|revision| LibraryRustAbi::for_index(revision, metadata.rust_paths)),
+        package_internal,
     };
     if let Some((family, _)) = families.first_key_value() {
         return Err(unreadable(
@@ -838,8 +929,8 @@ pub(super) fn read_vocabulary(dir: &Path, name: &str) -> Result<Option<(Arc<Voca
     let bytes = set
         .read_record(entry)
         .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
-    let vocab = VocabExports::decode_compiler_record_value(&bytes, name)
-        .map_err(|error| unreadable(dir, name, error.to_string()))?;
+    let vocab =
+        VocabExports::decode_fact_value(&bytes, name).map_err(|error| unreadable(dir, name, error.to_string()))?;
     if !entry
         .key
         .ends_with(&format!("/{:x}", Sha256::digest(vocab.package_name.as_bytes())))
@@ -912,7 +1003,7 @@ fn values(families: &mut RecordFamilies<'_>, family: &str) -> Vec<Arc<Vec<u8>>> 
         .collect()
 }
 
-/// Decode every ordered value of one repeatable family through the profile's exact compact codec.
+/// Decode every ordered value of the selected family through its registered fact model.
 fn decode_values<T: DeserializeOwned>(
     families: &mut RecordFamilies<'_>,
     family: &str,
@@ -922,8 +1013,7 @@ fn decode_values<T: DeserializeOwned>(
     values(families, family)
         .into_iter()
         .map(|value| {
-            crate::library_manifest::compiler_records::declaration_projection(family, name, &value)
-                .and_then(|signature| LibraryManifest::decode_compiler_record_value(&signature))
+            crate::library_manifest::fact_value::decode_named(family, name, &value)
                 .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
         })
         .collect()
@@ -975,23 +1065,8 @@ fn decode_single<T: DeserializeOwned>(
     dir: &Path,
 ) -> Result<T, LoafIndexError> {
     let value = single_value(families, family, name, dir)?;
-    LibraryManifest::decode_compiler_record_value(&value)
+    crate::library_manifest::fact_value::decode(&value)
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
-}
-
-/// Decode an optional singleton family while preserving absence independently from a malformed value.
-fn decode_optional<T: DeserializeOwned>(
-    families: &mut RecordFamilies<'_>,
-    family: &str,
-    name: &str,
-    dir: &Path,
-) -> Result<Option<T>, LoafIndexError> {
-    optional_value(families, family, name, dir)?
-        .map(|value| {
-            LibraryManifest::decode_compiler_record_value(&value)
-                .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
-        })
-        .transpose()
 }
 
 /// Require a JSON array of one exact arity.

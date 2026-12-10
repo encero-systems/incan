@@ -4,15 +4,16 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use internal_models_bindings::MappedView;
+use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
 
-use crate::records::plan_function::projected_product_digest;
+use crate::records::plan_function::{open_projected_product, projected_product_digest};
 use crate::records::plan_module::{
     WHOLE_ADMISSION, WHOLE_ADMISSION_SELECTOR, WholeModuleAdmission, whole_admission_fields,
 };
 use crate::wire::{
-    MAX_RECORD_BYTES, Schema, Shape, ShapeBody, ShapeField, Wire, WireField, admit_root_view, admit_row, boolean_value,
-    borrowed_text, decode_graph_row, encode_graph_row, items, number, required, text, tuple_items,
+    MAX_RECORD_BYTES, MappedAdmittedRow, Schema, Shape, ShapeBody, ShapeField, Wire, WireField, admit_root_view,
+    admit_row, boolean_value, borrowed_text, decode_graph_row, encode_graph_row, items, number, required, text,
+    tuple_items,
 };
 
 const EVENT: &[u8] = b"lowevt\x00";
@@ -354,32 +355,47 @@ pub fn encode_lowering_event(event: &LoweringEvent) -> Result<Vec<u8>, String> {
 
 /// Validate the complete event, including ordinal table, node positions and entry role.
 pub fn decode_lowering_event(encoded: &[u8]) -> Result<LoweringEvent, String> {
-    let fields = decode_graph_row(encoded, EVENT, &EVENT_SCHEMA, 12)?;
-    let admitted = boolean_value(&fields[0].value).map_err(|_| "lowering event has no admission flag".to_owned())?;
-    let references = items(&fields[8].value)?
+    let owner = take_mapped_bytes(&mut encoded.to_vec())?;
+    let view = complete_view(&owner).ok_or("lowering event has no complete view")?;
+    let (mut event, product) = open_lowering_event(&view)?;
+    event.product = product.0.as_bytes().to_vec();
+    Ok(event)
+}
+
+/// Read the metadata of an admitted event and lend its embedded product from the original page.
+///
+/// `LoweringEvent::product` stays empty. The returned range owns a handle to the same immutable backing as `view`.
+pub fn open_lowering_event(view: &MappedView) -> Result<(LoweringEvent, MappedView), String> {
+    let mut event = admit_root_view(view, EVENT, &EVENT_SCHEMA, "lowering event")?;
+    let product = event.binary_view(b"produc")?;
+    let row = &mut event.row;
+    let admitted =
+        boolean_value(&row.read_field(b"admitt")?).map_err(|_| "lowering event has no admission flag".to_owned())?;
+    let references = items(&row.read_field(b"refere")?)?
         .iter()
         .map(|item| read_reference(item, "invalid lowering event nominal kind"))
         .collect::<Result<Vec<_>, _>>()?;
-    let positions = read_positions(&fields[6].value)?;
-    let product = binary(&fields[7].value, "lowering event has no binary product")?;
-    let reused = boolean_value(&fields[9].value).map_err(|_| "lowering event has no reuse flag".to_owned())?;
-    let role = text(&fields[10].value)?;
-    let demand = text(&fields[1].value)?;
+    let positions = read_positions(&row.read_field(b"positi")?)?;
+    let reused =
+        boolean_value(&row.read_field(b"reused")?).map_err(|_| "lowering event has no reuse flag".to_owned())?;
+    let role = text(&row.read_field(b"role__")?)?;
+    let demand = text(&row.read_field(b"demand")?)?;
     validate_event_role(&role, &demand)?;
-    Ok(LoweringEvent {
+    let metadata = LoweringEvent {
         admitted,
         demand,
-        function: text(&fields[2].value)?,
-        identity: text(&fields[3].value)?,
-        key: text(&fields[4].value)?,
-        module: text(&fields[5].value)?,
+        function: text(&row.read_field(b"funct_")?)?,
+        identity: text(&row.read_field(b"identi")?)?,
+        key: text(&row.read_field(b"key___")?)?,
+        module: text(&row.read_field(b"module")?)?,
         positions,
-        product,
+        product: Vec::new(),
         references,
         reused,
         role,
-        runtime_requirements: number(&fields[11].value)?,
-    })
+        runtime_requirements: number(&row.read_field(b"runtim")?)?,
+    };
+    Ok((metadata, product))
 }
 
 /// Require the same ordinary or entry role and demand relationship on every event reader.
@@ -398,6 +414,67 @@ pub(crate) fn projected_definition(
     symbol: &str,
     key: &str,
 ) -> Result<AdmittedDefinition, String> {
+    let mut event = positioned_event_row(view, module, function, symbol, key)?;
+    let digest = projected_product_digest(&event.binary_view(b"produc")?)?;
+    Ok(AdmittedDefinition {
+        function: function.to_owned(),
+        identity: symbol.to_owned(),
+        key: key.to_owned(),
+        digest,
+    })
+}
+
+/// The executable projection of one event from an authenticated positioned page.
+pub struct PositionedEvent {
+    /// The selected product's native fingerprint.
+    pub digest: String,
+    /// Native function and carried frame bytes borrowed from the page.
+    pub function: MappedView,
+    /// The page's independently recorded source positions for this executable.
+    pub positions: Vec<(i64, i64)>,
+}
+
+/// Open the exact selected member using its recorded native bindings. The enclosing module already carries the
+/// generic requests and checked context, so their scalar encodings do not enter this executable projection.
+pub fn open_positioned_event(
+    view: &MappedView,
+    module: &str,
+    function: &str,
+    symbol: &str,
+    key: &str,
+    references: &[EventReference],
+) -> Result<PositionedEvent, String> {
+    let mut event = positioned_event_row(view, module, function, symbol, key)?;
+    let encoded = event.row.read_field(b"refere")?;
+    let fields = items(&encoded)?;
+    if fields.len() != references.len() {
+        return Err("positioned Plan member has a different nominal census".into());
+    }
+    for (field, reference) in fields.iter().zip(references) {
+        if read_reference(field, "invalid positioned Plan member nominal kind")? != *reference {
+            return Err("positioned Plan member has different nominal bindings".into());
+        }
+    }
+    let positions = read_positions(&event.row.read_field(b"positi")?)?
+        .into_iter()
+        .map(|position| (position.line, position.column))
+        .collect();
+    let (digest, function) = open_projected_product(&event.binary_view(b"produc")?)?;
+    Ok(PositionedEvent {
+        digest,
+        function,
+        positions,
+    })
+}
+
+/// Admit the event header and bind it to the independently selected module directory.
+fn positioned_event_row<'a>(
+    view: &'a MappedView,
+    module: &str,
+    function: &str,
+    symbol: &str,
+    key: &str,
+) -> Result<MappedAdmittedRow<'a>, String> {
     let mut event = admit_root_view(view, EVENT, &EVENT_SCHEMA, "positioned lowering event")?;
     if borrowed_text(&event.row.read_field(b"module")?)? != module
         || borrowed_text(&event.row.read_field(b"funct_")?)? != function
@@ -410,13 +487,7 @@ pub(crate) fn projected_definition(
     let role = borrowed_text(&role_field)?;
     let demand_field = event.row.read_field(b"demand")?;
     validate_event_role(role, borrowed_text(&demand_field)?)?;
-    let digest = projected_product_digest(&event.binary_view(b"produc")?)?;
-    Ok(AdmittedDefinition {
-        function: function.to_owned(),
-        identity: symbol.to_owned(),
-        key: key.to_owned(),
-        digest,
-    })
+    Ok(event)
 }
 
 /// Encode one explicit skipped producer.

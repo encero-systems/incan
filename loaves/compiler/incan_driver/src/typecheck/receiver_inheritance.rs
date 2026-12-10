@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_frontend::ast::{Declaration, Span};
+use incan_frontend::checker_records::NamespaceReceiverCall;
 use incan_frontend::diagnostics::{CompileError, DiagnosticPhase, errors};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
@@ -119,6 +120,7 @@ impl ReceiverSelection {
         modules: &[ParsedModule],
         source: &[Option<Arc<SourceReceivers>>],
         namespace: impl Fn(usize) -> Result<Option<&'a BodyIrModule>, CliDiagnosticFailure>,
+        receiver_calls: impl Fn(usize) -> Result<Option<&'a [NamespaceReceiverCall]>, CliDiagnosticFailure>,
         published: &'a [BodyIrModule],
         package: Option<&str>,
     ) -> Result<(), CliDiagnosticFailure> {
@@ -136,7 +138,7 @@ impl ReceiverSelection {
                 (identity, index)
             })
             .collect::<BTreeMap<_, _>>();
-        let templates = RetainedReceiverFrames::new(published, &authored, namespace);
+        let templates = RetainedReceiverFrames::new(published, &authored, namespace, receiver_calls);
         let source_requirements = source
             .iter()
             .flatten()

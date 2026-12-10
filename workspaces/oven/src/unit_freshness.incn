@@ -38,7 +38,7 @@ from frozen_inputs import observation as frozen_observation
 from source_identity import absent_inputs, entry_scope, source_inputs
 from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
-from compiler_facts import admit_fact, fact_identity
+from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
@@ -58,13 +58,13 @@ pub def artifact_files(directory: Path, package: str) -> Result[list[Path], str]
     compiled = [f"lib{linked}.rlib", f"{artifact_stem(package)}.incnlib", f"{artifact_stem(package)}.incnbody"]
     described = [f"{artifact_stem(package)}.native.json"]
     mut artifacts = [directory.joinpath(name) for name in compiled + described]
-    cache = directory.joinpath(f"{artifact_stem(package)}.rustabi")
-    if artifact_available(cache):
-        artifacts.append(cache)
     # The semantic facts a library's compiler published travel with its manifest when it published them.
     facts = directory.joinpath(f"{artifact_stem(package)}.incnfacts")
     if artifact_available(facts):
         artifacts.append(facts)
+    declarations = directory.joinpath(f"{artifact_stem(package)}.incnrecords")
+    if artifact_available(declarations):
+        artifacts.append(declarations)
     manifest = directory.joinpath(f"{artifact_stem(package)}.incnlib")
     if artifact_available(manifest):
         declared = manifest_vocabulary(manifest)?
@@ -79,11 +79,11 @@ pub def artifact_available(path: Path) -> bool:
 
 
 pub def published_artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
-    """Include the checked body archive when recording a completed producer's output."""
+    """Include the checked body archive in a completed producer's output inventory."""
     mut files = artifact_files(directory, package)?
-    checked = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
-    if checked.is_file():
-        files.append(checked)
+    published = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
+    if published.is_file():
+        files.append(published)
     return Ok(files)
 
 
@@ -435,7 +435,7 @@ pub def cache_identities(caches: list[str]) -> Result[list[str], str]:
     """Read admitted Rust-fact digests in canonical order, independently of their installation paths."""
     mut inputs: list[str] = []
     for path in caches:
-        inputs.append(fact_identity(Path(path))?)
+        inputs.append(rust_fact_identity(Path(path))?)
     return Ok(sorted(inputs))
 
 

@@ -1,0 +1,257 @@
+//! Publish the exact completed unit as content-bound module records, opening prior bytes only on a resident miss.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use incan_mir_plan_native::{
+    FunctionSlot, INTERFACE_PART_SUFFIX, INTERFACE_PARTS, INTERFACE_REPORT, InterfaceParts, NativeInterface, Plan,
+    UnitTable, decode_interface_module, encode_interface_module, encode_native_interface, interface_module_id,
+    interface_modules, valid_interface_digest,
+};
+use sha2::{Digest, Sha256};
+
+use crate::file_access;
+use crate::plan_modules::staged_page;
+use crate::producer_trace::{enter_producer, finish_producer};
+use crate::scalar_store::report_scalar_refusal;
+
+pub(crate) const INTERFACE_IDENTITY: &str = "native-interface";
+/// Write accounting for this activation, independent of the interface identity.
+pub const INTERFACE_COST: &str = "native-interface.cost.json";
+const MAX_KEPT_FUNCTIONS: usize = 8192;
+
+/// The last keyed unit's already verified values, shared with the positioned module slots where possible.
+/// A match is useful only when the new request independently selected that exact part digest.
+#[derive(Default)]
+struct KeptParts {
+    unit: Option<(BTreeMap<&'static str, String>, Plan)>,
+    modules: BTreeMap<String, (String, Vec<FunctionSlot>)>,
+}
+
+static KEPT: Mutex<KeptParts> = Mutex::new(KeptParts {
+    unit: None,
+    modules: BTreeMap::new(),
+});
+
+/// Publish the same checked native interface for either compilation route.
+pub fn publish_whole_plan_record(plan: &Plan, report: &Path) -> Result<(), String> {
+    publish_interface_record(plan, report, None).map(|_| ())
+}
+
+/// Publish only changed parts of the completed Plan and always bind their exact contents and joined order.
+pub(crate) fn publish_interface_record(plan: &Plan, report: &Path, products: Option<&Path>) -> Result<bool, String> {
+    let report_text = report.to_string_lossy();
+    let attempt = enter_producer("compiler", INTERFACE_IDENTITY, &report_text, "encode");
+    let mut publication = InterfacePublication::new(report, products)?;
+    let directory = match publication.prepare(plan) {
+        Ok(directory) => directory,
+        Err(PartError::Codec(refusal)) => {
+            finish_producer(attempt, "refused");
+            report_scalar_refusal(Some(&report_text), INTERFACE_IDENTITY, INTERFACE_IDENTITY, &refusal)?;
+            return Ok(false);
+        }
+        Err(PartError::Io(reason)) => return Err(reason),
+    };
+    publication.finish(directory)?;
+    finish_producer(attempt, "produced");
+    Ok(true)
+}
+
+enum PartError {
+    Codec(String),
+    Io(String),
+}
+
+struct InterfacePublication<'a> {
+    report: &'a Path,
+    products: Option<&'a Path>,
+    previous: BTreeMap<String, String>,
+    prior_kept: KeptParts,
+    kept: KeptParts,
+    bytes: usize,
+    nanos: u128,
+    written: usize,
+}
+
+impl<'a> InterfacePublication<'a> {
+    /// Open the exact bindings selected by Oven for this request. A whole request has no predecessor.
+    fn new(report: &'a Path, products: Option<&'a Path>) -> Result<Self, String> {
+        let mut previous = BTreeMap::new();
+        let mut prior_kept = KeptParts::default();
+        if let Some(products) = products {
+            let path = products.join(INTERFACE_PARTS);
+            if path.is_file() {
+                let index = file_access::read_text(&path)?;
+                for line in index.lines() {
+                    let (part, digest) = line.split_once('\t').ok_or("invalid selected interface part")?;
+                    if !valid_interface_digest(digest)
+                        || (!valid_interface_digest(part) && !UnitTable::ALL.iter().any(|table| part == table.name()))
+                        || previous.insert(part.to_owned(), digest.to_owned()).is_some()
+                    {
+                        return Err("invalid or duplicate selected interface part".into());
+                    }
+                }
+            }
+            if let Ok(mut kept) = KEPT.lock() {
+                prior_kept = std::mem::take(&mut *kept);
+            }
+        }
+        Ok(Self {
+            report,
+            products,
+            previous,
+            prior_kept,
+            kept: KeptParts::default(),
+            bytes: 0,
+            nanos: 0,
+            written: 0,
+        })
+    }
+
+    /// Build the part bindings from the positioned module contributions and retain the joined order separately.
+    fn prepare(&mut self, plan: &Plan) -> Result<InterfaceParts, PartError> {
+        let mut parts = self.unit(plan)?;
+        let mut order = vec![0; plan.functions.len()];
+        for (source, members) in interface_modules(plan) {
+            let id = interface_module_id(source).map_err(PartError::Codec)?;
+            let digest = self.module(&id, &members)?;
+            for &(position, _) in &members {
+                order[position] = parts.len();
+            }
+            parts.push((id, digest));
+        }
+        if plan.functions.len() > MAX_KEPT_FUNCTIONS {
+            self.kept = KeptParts::default();
+        }
+        Ok(InterfaceParts { parts, order })
+    }
+
+    /// Select each unit table independently and encode only tables whose exact value changed.
+    fn unit(&mut self, plan: &Plan) -> Result<Vec<(String, String)>, PartError> {
+        let (previous, mut retained) = self.prior_kept.unit.take().unwrap_or_else(|| {
+            (
+                BTreeMap::new(),
+                Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone()),
+            )
+        });
+        let mut parts = Vec::with_capacity(UnitTable::ALL.len());
+        let mut digests = BTreeMap::new();
+        for &table in UnitTable::ALL {
+            let name = table.name();
+            let selected = self.previous.get(name);
+            if selected.is_some() && selected != previous.get(name) {
+                table
+                    .restore(&self.selected(name)?, &mut retained)
+                    .map_err(PartError::Io)?;
+            }
+            let digest = match selected {
+                Some(digest) if table.agrees(plan, &retained) => digest.clone(),
+                _ => {
+                    let bytes = table.encode(plan, &mut retained).map_err(PartError::Codec)?;
+                    self.publish_part(name, &bytes)?
+                }
+            };
+            parts.push((name.to_owned(), digest.clone()));
+            digests.insert(name, digest);
+        }
+        self.kept.unit = Some((digests, retained));
+        Ok(parts)
+    }
+
+    /// Lend the previous positioned module when its final functions are equal, without encoding its payload.
+    fn module(&mut self, part: &str, members: &[(usize, &FunctionSlot)]) -> Result<String, PartError> {
+        let previous = self.previous.get(part).cloned();
+        if let Some(digest) = previous {
+            let previous = match self.prior_kept.modules.remove(part) {
+                Some((kept, members)) if kept == digest => members,
+                _ => decode_interface_module(&self.selected(part)?).map_err(PartError::Io)?,
+            };
+            if previous.iter().eq(members.iter().map(|(_, function)| *function)) {
+                self.kept.modules.insert(part.to_owned(), (digest.clone(), previous));
+                return Ok(digest);
+            }
+        }
+        let encoded = encode_interface_module(members).map_err(PartError::Codec)?;
+        let digest = self.publish_part(part, &encoded)?;
+        if self.products.is_some() {
+            let slots = members.iter().map(|(_, slot)| (*slot).clone()).collect();
+            self.kept.modules.insert(part.to_owned(), (digest.clone(), slots));
+        }
+        Ok(digest)
+    }
+
+    /// Authenticate a previous part through the selected immutable store extent.
+    fn selected(&self, part: &str) -> Result<Vec<u8>, PartError> {
+        let products = self
+            .products
+            .ok_or_else(|| PartError::Io("interface part has no selected store".into()))?;
+        let path = products.join(format!("{part}{INTERFACE_PART_SUFFIX}"));
+        let bytes = staged_page(&path).map_err(PartError::Io)?;
+        if self.previous.get(part) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
+            return Err(PartError::Io("interface part differs from its selected binding".into()));
+        }
+        Ok(bytes)
+    }
+
+    /// Write one changed part. The report's index becomes visible only after all referenced parts have settled.
+    fn publish_part(&mut self, part: &str, encoded: &[u8]) -> Result<String, PartError> {
+        let digest = format!("{:x}", Sha256::digest(encoded));
+        self.write(&format!("{part}{INTERFACE_PART_SUFFIX}"), encoded)
+            .map_err(PartError::Io)?;
+        self.written += 1;
+        Ok(digest)
+    }
+
+    /// Commit the report root last. Failed or refused assembly cannot publish a partial interface.
+    fn finish(mut self, directory: InterfaceParts) -> Result<(), String> {
+        use std::fmt::Write as _;
+
+        let encoded = encode_native_interface(&NativeInterface {
+            plan: directory.encode()?,
+        })?;
+        let mut index = String::new();
+        for (part, digest) in directory.parts {
+            writeln!(&mut index, "{part}\t{digest}").map_err(|error| error.to_string())?;
+        }
+        self.write(INTERFACE_PARTS, index.as_bytes())?;
+        self.write(INTERFACE_REPORT, &encoded)?;
+        let cost = format!(
+            r#"{{"bytes":{},"write_ns":{},"parts":{}}}"#,
+            self.bytes, self.nanos, self.written,
+        );
+        file_access::write_file(self.report.join(INTERFACE_COST), cost)?;
+        if self.products.is_some()
+            && let Ok(mut kept) = KEPT.lock()
+        {
+            *kept = self.kept;
+        }
+        Ok(())
+    }
+
+    /// Account for report payload writes at the compiler boundary.
+    fn write(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let started = Instant::now();
+        file_access::write_file(self.report.join(name), bytes)?;
+        self.nanos += started.elapsed().as_nanos();
+        self.bytes += bytes.len();
+        Ok(())
+    }
+}
+
+/// Read a complete report produced without a predecessor, for local comparisons and compiler tests.
+pub fn read_report_plan(report: &Path, encoded: &[u8]) -> Result<Plan, String> {
+    resolve_report_plan(encoded, |part| {
+        file_access::read_file(report.join(format!("{part}{INTERFACE_PART_SUFFIX}"))).map_err(String::from)
+    })
+}
+
+/// Restore an interface against its selected part values, including recorded seed interfaces.
+pub fn resolve_report_plan(encoded: &[u8], open: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Plan, String> {
+    let interface = incan_mir_plan_native::decode_native_interface(encoded)?;
+    match InterfaceParts::decode(&interface.plan) {
+        Ok(directory) => directory.restore(open),
+        Err(current) => incan_mir_plan_native::decode_record_plan(&interface.plan).map_err(|_| current),
+    }
+}

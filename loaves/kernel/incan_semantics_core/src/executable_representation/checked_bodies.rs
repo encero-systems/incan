@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::crumb_projection::{self, Kind};
 use super::{BTreeMap, Body, CanonicalSymbolId, ExecutableRepresentationError, malformed, surface_build::owned_by};
 
 /// A checked body addressed relative to the checked implementation archive. Its digest is authenticated by the
@@ -89,11 +90,11 @@ impl<'a> CheckedBodies<'a> {
         for (identity, body) in bodies {
             let (range, projected) = match self.projected.remove(identity) {
                 Some(range) => (range, true),
-                None => (self.append(&encode(body)?)?, false),
+                None => (self.append(&crumb_projection::write(Kind::CheckedBody, body)?)?, false),
             };
             catalog.insert(identity, (range, projected));
         }
-        let catalog = encode(&(super::EXECUTABLE_REPRESENTATION_VERSION, catalog))?;
+        let catalog = crumb_projection::write(Kind::BodyCatalog, &catalog)?;
         self.payload.extend(&catalog);
         self.payload.extend(wire_length(catalog.len())?.to_le_bytes());
         Ok(self.payload)
@@ -109,11 +110,6 @@ impl<'a> CheckedBodies<'a> {
         self.payload.extend(bytes);
         Ok(range)
     }
-}
-
-/// Encode without changing checked Body IR or using its source spelling.
-fn encode(value: &impl Serialize) -> Result<Vec<u8>, ExecutableRepresentationError> {
-    postcard::to_allocvec(value).map_err(|error| malformed(error.to_string()))
 }
 
 /// Use the same portable length type on producers of every host pointer width.

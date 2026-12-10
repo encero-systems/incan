@@ -282,7 +282,7 @@ def library_artifacts(project: Path) -> Result[list[str], str]:
     """Record ordinary library observations; executable vocabulary providers are an inspection prerequisite."""
     mut result: list[str] = []
     for artifact in io_result(project.rglob("*.incnbody"))?:
-        if executed_vocabulary(artifact)?:
+        if executed_vocabulary(artifact):
             continue
         name = f"{artifact.0}"
         info = metadata(artifact.0).map_err((error) => str(error))?
@@ -292,12 +292,9 @@ def library_artifacts(project: Path) -> Result[list[str], str]:
     return Ok(sorted(result))
 
 
-def executed_vocabulary(artifact: Path) -> Result[bool, str]:
-    """A published vocabulary worker requires its provider's executable body before the consumer can be checked."""
-    package = artifact.name()[:-len(".incnbody")]
-    manifest = parse_json(read(artifact.parent().joinpath(f"{package}.incnlib"))?)?
-    vocabulary = manifest.get("vocab").unwrap_or(JsonValue.null())
-    return Ok(not vocabulary.get("desugarer_artifact").unwrap_or(JsonValue.null()).is_null())
+def executed_vocabulary(artifact: Path) -> bool:
+    """A staged native vocabulary worker requires the provider's executable body before consumer checking."""
+    return artifact.parent().joinpath("vocab-worker").is_file()
 
 
 def check_comment_freshness(incan: str, project: Path, source: Path, before: str) -> Result[None, str]:
@@ -598,7 +595,7 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
     """
     A provider ships a portable binary graph only when requested; consumers read it despite unbuilt source edits.
 
-    1. An ordinary build omits the graph; an explicit request publishes a version-four portable graph.
+    1. An ordinary build omits the graph. An explicit request publishes a portable Crumb graph.
     2. A consumer reads the published graph, though the provider's source has since become invalid.
     3. A corrupt view is restored; stored damage refuses lookup until exact bytes are explicitly re-admitted.
     4. A provider with no published graph is exported once, and the export is stable.
@@ -747,11 +744,11 @@ def helper_digest(document: str) -> Result[str, str]:
 
 def check_binary_graph(data: bytes, project: Path) -> Result[None, str]:
     """
-    A published graph starts with the version-four header, the layout whose origins section, ahead of its record
-    index, names the package origins of its records, and never contains the physical project root.
+    Check the Crumb framing and the absence of the physical project root. Consumer inspection checks the graph's
+    directory schema and version when it opens the published records.
     """
-    if data[:4] != b"\x04\x00\x00\x00":
-        return Err("compiled Loaf has no version-four binary graph")
+    if data[:4] != b"CRMB":
+        return Err("compiled Loaf has no Crumb graph")
     needle = project.0.encode("utf-8")
     for offset in range(len(data) - len(needle) + 1):
         if data[offset:offset + len(needle)] == needle:

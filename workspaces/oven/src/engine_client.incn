@@ -279,21 +279,25 @@ def execute_in(
     complete = answered.complete
     interest = answered.interest
     if complete.observation_handle != "":
+        rendering = begin_work()
         mut selection: Option[ProofSelection] = None
         if complete.binding_outcome == BindingOutcome.Selected:
             selection = Some(ProofSelection(snapshot=complete.snapshot, view=view))
         println(with_resubmissions(report(store, complete.observation_handle, selection)?, delivery.resubmissions)?)
+        record_work(Operation.EngineSidecarAuthentication, "foreground-proof-render-and-write", rendering)
     if complete.status != CompletionStatus.Success:
         return Ok(1)
     # A check, and a library build, selects no program.
     if command == "check" or (command == "build" and absolute.name() == "lib.incn"):
         _ = channel.transport.close()
         return Ok(0)
+    selecting_result = begin_work()
     unit = match read_program(store, complete.result_handles)?:
         None => return Err("engine completed without a native descriptor")
         Some(found) => found
     if unit.identity != complete.admission_proof:
         return Err("engine completion and admitted native identity disagree")
+    record_work(Operation.EngineSelect, "foreground-program-descriptor", selecting_result)
     binary = Path(unit.binary)
     # 3. Transfer protection before closing the build channel. The engine has no child to cancel on disconnect.
     if command == "run":
@@ -308,8 +312,10 @@ def execute_in(
             Ok(_) => pass
             Err(reason) => code = Err(reason)
     record_work(Operation.EngineChild, source.0, delivering)
+    releasing = begin_work()
     _ = send(channel, request, Message.Release(Release(lease_id=interest)))
     _ = channel.transport.close()
+    record_work(Operation.EngineChild, "foreground-release-and-close", releasing)
     return code
 
 

@@ -35,6 +35,7 @@ mod callable_methods;
 mod callable_values;
 mod calls;
 mod carrier_operands;
+mod carrier_reads;
 mod checked_json;
 mod checked_json_contracts;
 mod checked_values;
@@ -105,8 +106,10 @@ mod model_lists;
 mod model_values;
 mod models;
 mod mutable_parameters;
+mod namespace_executable;
 mod native_arguments;
 mod native_callables;
+mod native_interface;
 mod native_traits;
 mod native_type_identity;
 mod newtype_constants;
@@ -141,7 +144,7 @@ mod ranges;
 #[cfg(test)]
 mod record_codec_parity;
 mod record_plan_outputs;
-pub use record_plan_outputs::publish_whole_plan_record;
+pub use native_interface::{INTERFACE_COST, publish_whole_plan_record, read_report_plan, resolve_report_plan};
 mod record_positions;
 mod redo_counts;
 mod reflection;
@@ -198,10 +201,14 @@ mod value_enums;
 
 pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
-pub use lowering::{UnitContinuation, UnitPlanning};
+pub use lowering::{ReadyUnit, UnitAttempt, UnitContinuation, UnitPlanning};
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
-pub use nominal_records::RecordedLayouts;
+pub use namespace_executable::{NamespaceBodyDemand, NamespaceExecutableSource};
+pub use nominal_frames::namespace_nominal_frames;
+pub use nominal_records::{PlanDependencySource, PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
+pub use plan_product_inputs::namespace_plan_frames;
+pub use record_plan_outputs::PublishedPlanAdmissions;
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
 pub use trace_channel::emit as emit_engine_trace;
 
@@ -269,17 +276,15 @@ pub struct SourceInputs {
 }
 
 /// Borrow the current checked runtime delta without copying the entry module or its source into a retry.
-pub struct RecordedRuntimeInputs<'a> {
+pub struct RuntimeInputs<'a> {
     pub modules: &'a [BodyIrModule],
     pub sources: &'a [String],
     pub files: &'a [String],
-    pub selected: &'a [usize],
+    /// Ordered positions in the checked program. Replay already supplies the exact slice.
+    pub selected: Option<&'a [usize]>,
     pub entry: usize,
     pub kind: &'a str,
-    pub tests: &'a [String],
     pub package_versions: &'a BTreeMap<String, String>,
-    /// The producer-owned static bindings selected for this unit before lowering.
-    pub linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
     /// Current diagnostic facts for every reached dependency, including this runtime selection.
     pub dependency_diagnostics: &'a Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
 }
@@ -299,7 +304,6 @@ impl SourceInputs {
             scalar_bodies: &self.scalar_bodies,
             member_owners: &self.member_owners,
             record_report: self.record_report.clone(),
-            linked_static_exports: &self.linked_static_exports,
             recorded_layouts: &self.recorded_layouts,
             dependency_diagnostics: &self.dependency_diagnostics,
         }
@@ -315,7 +319,22 @@ pub fn unit_plan(
     published: &mut Vec<NativeUnionDeclaration>,
     admissions: &mut PlanAdmissions,
 ) -> Result<UnitPlanning, LoweringError> {
-    lowering::unit_plan(modules, &inputs.unit(entry, kind), published, admissions)
+    start_unit_plan(modules, inputs, entry, kind, admissions)?.finish(
+        &inputs.tests,
+        &inputs.linked_static_exports,
+        published,
+    )
+}
+
+/// Lower frames and resolve their demands before the driver releases checked modules and completes native layouts.
+pub fn start_unit_plan(
+    modules: &[BodyIrModule],
+    inputs: &SourceInputs,
+    entry: i64,
+    kind: &str,
+    admissions: &mut PlanAdmissions,
+) -> Result<UnitAttempt, LoweringError> {
+    lowering::start_unit_plan(modules, &inputs.unit(entry, kind), admissions)
 }
 
 /// Resume retained work against the exact runtime declarations the driver resolved.
@@ -327,21 +346,41 @@ pub fn resume_unit_plan(
     kind: &str,
     published: &mut Vec<NativeUnionDeclaration>,
 ) -> Result<UnitPlanning, LoweringError> {
-    let mut unit = inputs.unit(entry, kind);
-    // A resumed attempt never reads keyed products again: its frames were captured by the first attempt.
-    unit.scalar_products = None;
-    unit.record_report = None;
-    lowering::resume_unit_plan(continuation, modules, &unit, published)
+    let entry = lowering::checked_entry(modules, entry)?;
+    if inputs.sources.len() != modules.len() || inputs.files.len() != modules.len() {
+        return Err("invalid Body IR project source provenance".into());
+    }
+    resume_selected_runtime_plan(
+        continuation,
+        &RuntimeInputs {
+            modules,
+            sources: &inputs.sources,
+            files: &inputs.files,
+            selected: None,
+            entry,
+            kind,
+            package_versions: &inputs.package_versions,
+            dependency_diagnostics: &inputs.dependency_diagnostics,
+        },
+    )?
+    .finish(&inputs.tests, &inputs.linked_static_exports, published)
+}
+
+/// Validate the ordinary retry selection and resume its preserved frames over borrowed checked modules.
+pub fn resume_selected_runtime_plan(
+    continuation: UnitContinuation,
+    inputs: &RuntimeInputs<'_>,
+) -> Result<UnitAttempt, LoweringError> {
+    lowering::resume_runtime_selection(continuation, inputs, true)
 }
 
 /// Complete a recorded runtime batch within the current request's lowering attempt. The driver authenticated
 /// the batch against the current Loaf closure and confirmed it was exactly the selection of the ordinary frames.
 pub fn complete_recorded_runtime_plan(
     continuation: UnitContinuation,
-    inputs: &RecordedRuntimeInputs<'_>,
-    published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, LoweringError> {
-    lowering::complete_recorded_runtime_plan(continuation, inputs, published)
+    inputs: &RuntimeInputs<'_>,
+) -> Result<UnitAttempt, LoweringError> {
+    lowering::resume_runtime_selection(continuation, inputs, false)
 }
 
 /// Collect every body's first refusal, or all of one selected body's, for the refusal census.
@@ -389,7 +428,7 @@ pub fn publish_plan_records(
     products: &str,
     report: &str,
     admissions: &PlanAdmissions,
-) -> Result<Option<incan_mir_plan_native::CompactAdmissionPin>, LoweringError> {
+) -> Result<PublishedPlanAdmissions, LoweringError> {
     record_plan_outputs::publish_plan_records(plan, products, report, admissions).map_err(LoweringError::Publication)
 }
 
@@ -400,6 +439,15 @@ pub fn read_plan_module_admissions(
     selection: Option<&PlanModuleSelection>,
 ) -> Result<Vec<AuthenticatedWholeAdmission>, LoweringError> {
     plan_modules::read_plan_module_admissions(products, selection).map_err(LoweringError::Admission)
+}
+
+/// Authenticate the exact emitted notes against the accepted selection, using no backing page payloads.
+/// A caller selects this when it already holds the lowering process's authenticated definitions.
+pub fn read_plan_module_admission_notes(
+    products: &std::path::Path,
+    selection: Option<&PlanModuleSelection>,
+) -> Result<Vec<AuthenticatedWholeAdmission>, LoweringError> {
+    plan_modules::read_plan_module_admission_notes(products, selection).map_err(LoweringError::Admission)
 }
 
 /// Whether a plan type is an ordinary or sized numeric carrier, shared with native owned-result validation.

@@ -71,7 +71,7 @@ pub(super) fn validate_module_declarations(
         // A retained namespace was declaration-validated by the cold producer whose authenticated whole-module Body
         // IR is selected here. Its fresh analysis intentionally contains no local checker facts; re-running the
         // predicate against that empty local table would turn absence into a false refusal for nominal declarations.
-        if analysis.namespace_body_for_path(&module.file_path).is_some() {
+        if analysis.namespace_admitted(&module.file_path) {
             continue;
         }
         let type_info = analysis

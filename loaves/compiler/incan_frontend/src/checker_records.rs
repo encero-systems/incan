@@ -58,6 +58,35 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
     }
 }
 
+pub use internal_models_native::namespace_layout_records::{NamespacePreparationRecord, NamespaceReceiverCall};
+
+/// The request boundary that consumes a retained declaration projection.
+#[derive(Clone, Copy, Debug)]
+pub enum NamespaceDeclarationUse {
+    /// Validate the calling contract of an inherited receiver.
+    ReceiverInheritance,
+    /// Supply the declarations reached by a rechecked source's Body IR construction.
+    SourceImports,
+}
+
+/// Independently authenticated namespace facts used before opening executable statements.
+pub trait NamespacePlanningSource: std::fmt::Debug + Send + Sync {
+    /// Return the exact positioned targets of this namespace that may need canonical rebinding.
+    fn read_targets(&self) -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, String>;
+
+    /// Decode the compact declaration inventory against the same snapshot's nominal scope references.
+    fn read_declarations(
+        &self,
+        demand: NamespaceDeclarationUse,
+    ) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
+
+    /// Decode the Plan roster, retaining exact executable scope and default records by reference.
+    fn read_plan_roster(&self) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
+
+    /// Lend the positioned calls and exact constructions proved by this namespace.
+    fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String>;
+}
+
 /// Immutable metadata shared by checking and a resident compiler's verified namespace body.
 #[derive(Debug, Clone)]
 pub struct GraphNamespaceHeader {
@@ -73,6 +102,8 @@ pub struct GraphNamespaceHeader {
     pub package_roots: Arc<[incan_semantics_core::CanonicalSymbolId]>,
     /// Stable Body IR owner ids paired with the lowering witnesses authenticated by this namespace's cold check.
     pub lowering_inputs: Arc<[(incan_semantics_core::CompilerNodeId, String)]>,
+    /// Independently authenticated input for replaying the source namespace's imported calls.
+    pub planning: Option<Arc<dyn NamespacePlanningSource>>,
 }
 
 /// An unchanged namespace admitted by its header. Its interface is materialized when a consumer needs it.
@@ -126,13 +157,19 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Whether this request can publish executable preparation beside the selected namespace rows.
+    fn publishes_namespace_planning(&self) -> bool {
+        false
+    }
+
     /// Register a freshly published namespace and the immutable scope values its body depends on.
     fn publish_namespace(
         &self,
         _header: Arc<GraphNamespaceHeader>,
         _value: String,
-        _body_ir: Vec<u8>,
+        _body_ir: internal_models_native::MappedView,
         _executable_scopes: Vec<ExecutableScopeWitness>,
+        _preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
     }
 
@@ -269,6 +306,13 @@ pub fn record_row_artifact_field(row: &[String]) -> Option<String> {
 }
 
 impl GraphBodyRecords {
+    /// Whether the active graph transport accepts independently addressed namespace preparation.
+    pub fn publishes_namespace_planning(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|reader| reader.publishes_namespace_planning())
+    }
+
     /// Build one identity-keyed inventory, refusing duplicate identities rather than selecting by input order.
     pub fn new(records: Vec<GraphBodyRecord>) -> Result<Self, RecordAdapterFault> {
         let mut selected = BTreeMap::new();
@@ -551,11 +595,12 @@ impl GraphBodyRecords {
         &self,
         header: Arc<GraphNamespaceHeader>,
         value: String,
-        body_ir: Vec<u8>,
+        body_ir: internal_models_native::MappedView,
         executable_scopes: Vec<ExecutableScopeWitness>,
+        preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
         if let Some(reader) = &self.source {
-            reader.publish_namespace(header, value, body_ir, executable_scopes);
+            reader.publish_namespace(header, value, body_ir, executable_scopes, preparation);
         }
     }
 

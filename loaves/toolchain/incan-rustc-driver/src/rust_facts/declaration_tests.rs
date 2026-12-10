@@ -450,13 +450,12 @@ fn indexed_loaf(
     manifest.rust_abi = Some(abi);
     let record = TypeChecker::new().loaf_install_record("indexed", &manifest);
     let sidecar = manifest.prepare_install_record(&record, true)?;
-    let encoded = manifest.to_json_string()?;
+    let encoded = manifest.publication_header()?;
+    let facts = manifest.prepare_loaf_facts(&encoded, Some(sidecar))?;
     fs::write(directory.join("indexed.incnlib"), &encoded)?;
     fs::write(directory.join("indexed.rustabi"), bytes)?;
-    fs::write(
-        directory.join("indexed.incnfacts"),
-        manifest.encode_loaf_facts(&encoded, Some(sidecar))?,
-    )?;
+    fs::write(directory.join("indexed.incnfacts"), facts.receipt)?;
+    fs::write(directory.join("indexed.incnrecords"), facts.records)?;
     Ok(LoafIndex::deferred([(
         "indexed".to_owned(),
         "indexed".to_owned(),
@@ -520,6 +519,31 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
     let generic = definition("generic").ok_or("generic definition missing")?;
     let symbol = definition("symbol").ok_or("symbol dependency missing")?;
     assert!(generic.references.contains(&symbol.definition));
+
+    // The bakery receives the same audited body digests the extractor selected from rustc.
+    let records = root.path().join("records");
+    let requested = BTreeSet::from(["provider_native".to_owned()]);
+    incan_frontend::library_manifest::write_rust_library_records(&records, &requested, &facts)?;
+    let published = records.join("provider_native").join("provider_native.incnlib");
+    let (mut set, marker) = incan_frontend::library_manifest::fact_set::PublishedFactSet::from_publication(&published)?;
+    for (name, body_visible) in [
+        ("generic", true),
+        ("inlined", true),
+        ("compile_time", true),
+        ("plain", false),
+    ] {
+        let address = incan_frontend::library_manifest::select_rust_declaration(&mut set, &marker.name, name)?
+            .ok_or_else(|| format!("published Rust name `{name}` has no declaration key"))?;
+        let value = set.read(&address)?.ok_or("published Rust declaration is absent")?;
+        let selected = definition(name).ok_or("Rust declaration is absent from extraction")?;
+        let row =
+            internal_models_native::library_declaration_rows::decode_library_declaration(&selected.definition, &value)?;
+        assert_eq!(row.language, "rust");
+        assert_eq!(row.library, "provider_native");
+        assert_eq!(row.body_digest, selected.body_digest);
+        assert_eq!(row.body_digest.is_some(), body_visible);
+        assert_eq!(row.references, selected.references);
+    }
 
     let cache = RustAbiCache::decode_owned(encode_native_facts(&facts)?)?;
     for path in ["provider_native::symbol", "provider_native::compile_time_helper"] {

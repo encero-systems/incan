@@ -27,8 +27,14 @@ mod console;
 
 /// Serve the requests the worker host admits until it retires.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let startup = tracing::trace_span!(
+        target: "incan::invocation", "incan_rustc_driver::start_worker",
+        launch_identity = arguments.get(1).map_or("", String::as_str),
+    )
+    .entered();
     let mut host = incan_worker_host_native::start(arguments, footprint())?;
     let home = incan_worker_host_native::selected_home(&host);
+    drop(startup);
     while let Some(activation) = incan_worker_host_native::next_activation(&mut host) {
         match activation {
             WorkerActivation::Compile(request) => {
@@ -65,7 +71,7 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
                     "compiler worker settlement"
                 );
                 incan_worker_host_native::complete(&mut host, &outcome, resident_bytes, live_bytes);
-                crate::native_timing::record_resident_stores(&resident_stores());
+                crate::native_timing::record_resident_stores(resident_stores);
                 timing.mark("worker_completed");
             }
             WorkerActivation::Record(request) => {
@@ -139,13 +145,21 @@ fn run(
     Ok(ActivationOutcome::Exited(status.into()))
 }
 
-/// The idle turn: drop everything kept for the next request, store by store, and return the freed heap, keeping the
-/// process; the trace records what is left, which is nothing.
+/// The idle turn returns scratch heap and preserves the exact module-sized reuse state selected on later requests.
 fn release_idle() {
-    crate::frontend::decoded_pages::release();
-    crate::frontend::namespace_pages::release_resident();
-    incan_frontend::loaf_index::release_every_loaf_reading();
-    incan_lowering::resident_products::release_resident();
+    use crate::native_timing::release_idle_owner;
+
+    release_idle_owner("external verification", crate::adapter::release_external_verification);
+    release_idle_owner("checked pages", crate::frontend::decoded_pages::release);
+    release_idle_owner(
+        "namespace scratch",
+        crate::frontend::namespace_pages::release_idle_scratch,
+    );
+    release_idle_owner("Loaf readings", incan_frontend::loaf_index::release_every_loaf_reading);
+    release_idle_owner(
+        "lowering scratch",
+        incan_lowering::resident_products::release_idle_scratch,
+    );
     incan_platform_clock::release_free_heap();
     tracing::trace!(
         target: "incan::invocation",
@@ -153,17 +167,14 @@ fn release_idle() {
         live_bytes = live_heap(),
         "compiler worker idle"
     );
-    crate::native_timing::record_resident_stores(&resident_stores());
+    crate::native_timing::record_resident_stores(resident_stores);
 }
 
 /// What this worker keeps between requests, store by store: the values kept and the bytes they were read from.
 fn resident_stores() -> Vec<(&'static str, usize, u64)> {
     let (pages, page_bytes) = crate::frontend::decoded_pages::inventory();
-    let (namespaces, namespace_bytes) = crate::frontend::namespace_pages::resident_inventory();
-    let mut stores = vec![
-        ("checked pages", pages, page_bytes),
-        ("namespace bodies", namespaces, namespace_bytes),
-    ];
+    let mut stores = vec![("checked pages", pages, page_bytes)];
+    stores.extend(crate::frontend::namespace_pages::resident_inventory());
     stores.extend(incan_frontend::loaf_index::retained_inventory());
     stores.extend(incan_lowering::resident_products::resident_inventory());
     stores

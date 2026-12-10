@@ -24,8 +24,8 @@ use incan_frontend::parsed_module::ParsedModule;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_loaf_names::native_crate_name;
 use incan_lowering::{
-    PlanAdmissions, RecordedLayouts, RefusalPlanning, RuntimeRequirement, SourceInputs, UnitPlanning,
-    layout_runtime_requirements, program_refusals, resume_unit_plan, unit_plan,
+    PlanAdmissions, RecordedLayouts, RefusalPlanning, RuntimeInputs, RuntimeRequirement, SourceInputs, UnitAttempt,
+    layout_runtime_requirements, program_refusals, resume_selected_runtime_plan, start_unit_plan,
 };
 use incan_semantics_core::body_ir::{
     BodyIrModule, LinkedStaticAccessors, LoafCallable, NativeUnionDeclaration, NominalDeclaration,
@@ -45,6 +45,7 @@ mod namespace_admission;
 mod namespace_crumb;
 mod namespace_layout_pages;
 pub(crate) mod namespace_pages;
+mod namespace_preparation;
 mod runtime_plan_records;
 mod unit_compilation;
 
@@ -162,6 +163,12 @@ struct CheckedProgram {
     /// Existing checker authority for selected generic methods, without source positions in their stable names.
     member_owners: BTreeMap<CanonicalSymbolId, String>,
     retained_namespaces: Vec<checked_program::RetainedNamespaceBody>,
+    /// Preparation facts for restored editable sources, shared with the selected namespace's Plan reader.
+    namespace_planning: namespace_preparation::SelectedNamespaces,
+    /// Checked locator updates to apply to the retained planning records for each authored source.
+    rebound_calls: incan_driver::body_ir::NamespaceRebindings,
+    /// Exact selected executable payloads of authored modules whose declarations are already prepared.
+    deferred_namespaces: BTreeMap<String, incan_driver::session::DeferredNamespace>,
     /// Position of the original authored callables in the entry module's current linked catalog.
     authored_callable_start: Option<usize>,
     dependencies: RuntimeDependencyContext,
@@ -184,14 +191,6 @@ struct CheckedProgram {
     graph: Option<Vec<u8>>,
     /// Session-collected test cases; lowering receives their entries and Oven receives their outcome policy.
     tests: Vec<crate::test_unit::CollectedTest>,
-}
-
-/// The changed checked-module slice passed across the Incan boundary for one lowering continuation.
-struct LoweringRetryInputs {
-    modules: Vec<BodyIrModule>,
-    sources: Vec<String>,
-    files: Vec<String>,
-    entry: usize,
 }
 
 /// Exact caller-declared native libraries and their dependency search directories.
@@ -736,6 +735,7 @@ fn lower_compilation_plan(
     plan_record_report: Option<String>,
     runtime_records: &mut RuntimePlanRecords,
     admissions: &mut PlanAdmissions,
+    records: &incan_frontend::checker_records::GraphBodyRecords,
 ) -> Result<crate::plan::Plan, Box<dyn std::error::Error>> {
     tracing::debug!(target: "incan::invocation", modules = program.modules.len(),
         module_body_entries = program.modules.iter().map(|module| module.bodies.len()).sum::<usize>(),
@@ -754,6 +754,7 @@ fn lower_compilation_plan(
     let tests: Vec<_> = program.tests.iter().map(|test| test.entry.clone()).collect();
     let request = LoweringRequest {
         kind_name: &kind_name,
+        tests: &tests,
         overflow_checks,
         plan_record_report,
         linked_static_exports,
@@ -764,8 +765,6 @@ fn lower_compilation_plan(
     };
     let completion = RuntimeCompletion {
         kind: &kind_name,
-        tests: &tests,
-        linked_static_exports,
         receipt,
         loaves,
     };
@@ -781,35 +780,21 @@ fn lower_compilation_plan(
         });
         let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::lower_program", modules = program.modules.len()).entered();
         tracing::debug!(target: "incan::invocation", held = %held_modules(&program.modules), "lowering Body IR modules");
-        let mut attempt_unions = Vec::new();
-        let mut planning = plan_lowering_attempt(
-            program,
-            &request,
-            continuation.take(),
-            retry_indices.take(),
-            &mut attempt_unions,
-            admissions,
-        )?;
+        let mut planning =
+            plan_lowering_attempt(program, &request, continuation.take(), retry_indices.take(), admissions)?;
         // Resolve a recorded batch before lowering, but install it only after these ordinary frames demand it.
         // The checked delta can finish directly with borrowed modules in the very same frame order as a retry.
-        if let (Some((loaves, prepared)), UnitPlanning::NeedsRuntime(_, requirements)) = (prepared, &planning)
+        if let (Some((loaves, prepared)), UnitAttempt::NeedsRuntime(_, requirements)) = (prepared, &planning)
             && runtime_records
                 .next()
                 .is_some_and(|saved| same_requirements(saved, requirements))
-            && let UnitPlanning::NeedsRuntime(preserved, requirements) = planning
+            && let UnitAttempt::NeedsRuntime(preserved, requirements) = planning
         {
             program.dependencies.loaves = loaves;
-            planning = runtime_records.complete_matches(
-                program,
-                preserved,
-                requirements,
-                prepared,
-                &completion,
-                &mut attempt_unions,
-            )?;
+            planning = runtime_records.complete_matches(program, preserved, requirements, prepared, &completion)?;
         }
         match planning {
-            UnitPlanning::NeedsRuntime(preserved, requirements) => {
+            UnitAttempt::NeedsRuntime(preserved, requirements) => {
                 // The attempt's worker contexts and temporaries are freed; return their pages before runtime
                 // resolution and the resumed attempt allocate.
                 incan_platform_clock::release_free_heap();
@@ -819,11 +804,24 @@ fn lower_compilation_plan(
                 runtime_records.record(requirements);
                 continuation = Some(preserved);
             }
-            UnitPlanning::Complete(Some(plan)) => {
-                published_unions.extend(attempt_unions);
-                return Ok(plan);
+            UnitAttempt::Ready(ready) => {
+                if program.manifest.is_none() {
+                    checked_program::return_retained_namespaces(program, records);
+                    records.settle_namespace_retention();
+                    drop(std::mem::take(&mut program.modules));
+                    timing.mark("checked_namespaces_returned");
+                }
+                let plan = ready
+                    .finish(&tests, linked_static_exports, published_unions)
+                    .map_err(|error| {
+                        receipt.deterministic();
+                        checked_program::executable_diagnostics::lowering_refusal(error, program, loaves)
+                    })?;
+                if let Some(plan) = plan {
+                    return Ok(plan);
+                }
+                break;
             }
-            UnitPlanning::Complete(None) => break,
         }
     }
     report_missing_entrypoint(source)?;
@@ -834,6 +832,7 @@ fn lower_compilation_plan(
 /// The inputs every lowering attempt of one unit shares.
 struct LoweringRequest<'a> {
     kind_name: &'a str,
+    tests: &'a [String],
     overflow_checks: bool,
     plan_record_report: Option<String>,
     linked_static_exports: &'a Arc<BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>>,
@@ -850,36 +849,22 @@ fn plan_lowering_attempt(
     request: &LoweringRequest<'_>,
     continuation: Option<incan_lowering::UnitContinuation>,
     retry_indices: Option<Vec<usize>>,
-    attempt_unions: &mut Vec<NativeUnionDeclaration>,
     admissions: &mut PlanAdmissions,
-) -> Result<UnitPlanning, Box<dyn std::error::Error>> {
+) -> Result<UnitAttempt, Box<dyn std::error::Error>> {
     let planned = match continuation {
         Some(preserved) => {
             let selected = retry_indices.ok_or("lowering continuation has no resolved module delta")?;
-            let retry = lowering_retry_inputs(program, &selected)?;
-            let inputs = SourceInputs {
-                scalar_products: None,
-                scalar_bodies: Vec::new(),
-                member_owners: Arc::default(),
-                sources: retry.sources,
-                files: retry.files,
-                tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
-                package_versions: program.dependencies.package_versions.clone(),
-                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
-                overflow_checks: request.overflow_checks,
-                record_report: request.plan_record_report.clone(),
-                linked_static_exports: Arc::clone(request.linked_static_exports),
-                recorded_layouts: Arc::default(),
+            let inputs = RuntimeInputs {
+                modules: &program.modules,
+                sources: &program.sources,
+                files: &program.files,
+                selected: Some(&selected),
+                entry: program.entry,
+                kind: request.kind_name,
+                package_versions: &program.dependencies.package_versions,
+                dependency_diagnostics: &program.dependencies.diagnostics,
             };
-            resume_unit_plan(
-                preserved,
-                &retry.modules,
-                // #3022: remove this borrow when an owned model field can transfer through the Incan wrapper.
-                &inputs,
-                retry.entry.try_into()?,
-                request.kind_name,
-                attempt_unions,
-            )
+            resume_selected_runtime_plan(preserved, &inputs)
         }
         None => {
             let entry = program.entry.try_into()?;
@@ -890,7 +875,7 @@ fn plan_lowering_attempt(
                 member_owners: Arc::new(std::mem::take(&mut program.member_owners)),
                 sources: std::mem::take(&mut program.sources),
                 files: std::mem::take(&mut program.files),
-                tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
+                tests: request.tests.to_vec(),
                 package_versions: std::mem::take(&mut program.dependencies.package_versions),
                 dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks: request.overflow_checks,
@@ -898,14 +883,7 @@ fn plan_lowering_attempt(
                 linked_static_exports: Arc::clone(request.linked_static_exports),
                 recorded_layouts: Arc::clone(&request.recorded_layouts),
             };
-            let planned = unit_plan(
-                &program.modules,
-                &inputs,
-                entry,
-                request.kind_name,
-                attempt_unions,
-                admissions,
-            );
+            let planned = start_unit_plan(&program.modules, &inputs, entry, request.kind_name, admissions);
             program.sources = inputs.sources;
             program.files = inputs.files;
             program.dependencies.package_versions = inputs.package_versions;
@@ -927,46 +905,6 @@ fn held_modules(modules: &[BodyIrModule]) -> String {
         .join(",")
 }
 
-/// Copy only the changed runtime modules and aligned provenance into one continuation boundary value.
-fn lowering_retry_inputs(program: &CheckedProgram, selected: &[usize]) -> Result<LoweringRetryInputs, String> {
-    let mut modules = Vec::with_capacity(selected.len());
-    let mut sources = Vec::with_capacity(selected.len());
-    let mut files = Vec::with_capacity(selected.len());
-    let mut entry = None;
-    for (retry_index, &program_index) in selected.iter().enumerate() {
-        modules.push(
-            program
-                .modules
-                .get(program_index)
-                .ok_or("lowering continuation selected a missing Body IR module")?
-                .clone(),
-        );
-        sources.push(
-            program
-                .sources
-                .get(program_index)
-                .ok_or("lowering continuation selected missing source provenance")?
-                .clone(),
-        );
-        files.push(
-            program
-                .files
-                .get(program_index)
-                .ok_or("lowering continuation selected missing file provenance")?
-                .clone(),
-        );
-        if program_index == program.entry {
-            entry = Some(retry_index);
-        }
-    }
-    Ok(LoweringRetryInputs {
-        modules,
-        sources,
-        files,
-        entry: entry.ok_or("lowering continuation omitted the entry module")?,
-    })
-}
-
 /// Lower authored modules from their checked facts and the canonical provider catalog. Dependency bodies already
 /// present in `bodies` supply context for admitted namespaces and freshly checked sources.
 fn lower_authored_modules(
@@ -976,18 +914,19 @@ fn lower_authored_modules(
     bodies: &mut Vec<BodyIrModule>,
     files: &mut Vec<String>,
     receipt: &RefusalReceipt,
-) -> Result<BTreeSet<PathBuf>, String> {
+    defer_executables: bool,
+) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::build_body_ir", modules = modules.len())
             .entered();
     let own = bodies.len();
     let rebound =
-        incan_driver::body_ir::lower_compilation_modules(modules, analysis, session, bodies).map_err(|error| {
-            match error {
-                incan_driver::body_ir::BodyIrError::CallableInputs(failure) => receipt.diagnostic(*failure),
+        incan_driver::body_ir::lower_compilation_modules(modules, analysis, session, bodies, defer_executables)
+            .map_err(|error| match error {
+                incan_driver::body_ir::BodyIrError::CallableInputs(failure)
+                | incan_driver::body_ir::BodyIrError::NamespaceBody(failure) => receipt.diagnostic(*failure),
                 error => error.to_string(),
-            }
-        })?;
+            })?;
     for (module, body_ir) in modules.iter().zip(&bodies[own..]) {
         validate_retained_storage(&module.ast, &body_ir)
             .map_err(|error| format!("{}: {error}", module.file_path.display()))?;

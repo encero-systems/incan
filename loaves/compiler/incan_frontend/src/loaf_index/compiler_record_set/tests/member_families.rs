@@ -22,16 +22,19 @@ fn a_program_checks_an_imported_overloaded_function_from_its_declaration_records
         &catalog_with(overloads)?,
         "from pub::prices import money\n\ndef main() -> float:\n    return money.scale(1.5) + money.scale(2.5, 3.0)\n",
     )?;
-    let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
     let named = format!("/{}", content_name(b"money::scale"));
     let signatures = read
         .iter()
         .filter(|key| key.contains(&signature) && key.ends_with(&named))
         .count();
     assert_eq!(
-        signatures, 2,
+        signatures, 1,
         "checking reads both of `scale`'s signatures by name; it read {read:?}"
     );
+    let callable = format!("/{}/2147483648/", RecordFamily::Function.as_str());
+    let overloads: std::collections::BTreeSet<_> = read.iter().filter(|key| key.contains(&callable)).collect();
+    assert_eq!(overloads.len(), 2, "checking reads both callable records: {read:?}");
     let whole = contract_metadata(&read);
     assert!(
         whole.is_empty(),
@@ -72,7 +75,7 @@ fn a_program_imports_a_namespace_from_the_root_of_a_loaf_exporting_an_enum_from_
         &catalog_exporting_an_enum()?,
         "from pub::prices import money\n\ndef main() -> int:\n    return money.price(1999)\n",
     )?;
-    let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
     let named = format!("/{}", content_name(b"money::price"));
     assert!(
         read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
@@ -107,7 +110,7 @@ fn a_program_checks_an_imported_function_returning_nothing_from_its_declaration_
         &catalog_with("\npub def note(cents: int) -> None:\n    pass\n")?,
         "from pub::prices import money\n\ndef main() -> None:\n    money.note(5)\n",
     )?;
-    let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
     let named = format!("/{}", content_name(b"money::note"));
     assert!(
         read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),

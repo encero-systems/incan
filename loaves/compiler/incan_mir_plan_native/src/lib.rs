@@ -42,8 +42,13 @@ pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record
 pub use records::function::{
     NamedProduct, PlacedProduct, PlacedRecord, ProductParts, RestoreApplicability, RestoredSlot, decode_frames,
     decode_product, decode_product_parts, decode_runtime, decode_scalar, encode_product, encode_runtime, encode_scalar,
-    matches_product, native_crate, place_product_record, positioned_product_requirements, product_frame_names,
-    product_identities, product_nominals, restore_named_product, transform_product_positions, valid_ordinal_product,
+    matches_product, native_crate, place_mapped_product_record, place_product_record, positioned_product_requirements,
+    product_frame_names, product_identities, product_nominals, restore_named_product, transform_product_positions,
+    valid_ordinal_product,
+};
+pub use records::interface_parts::{
+    INTERFACE_PART_SUFFIX, INTERFACE_PARTS, InterfaceParts, decode_interface_module, encode_interface_module,
+    interface_module_id, interface_modules, valid_interface_digest,
 };
 pub use records::layout::{
     decode_enums, decode_instance_request, decode_models, decode_zip_carriers, encode_checked_layout, encode_enums,
@@ -52,24 +57,29 @@ pub use records::layout::{
 pub use records::lowering_events::{
     ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, AdmittedModule, AdmittedPlacement, EventPosition,
     EventReference, INTERFACE_REPORT, LoweringEvent, LoweringRefusal, NATIVE_DEFINITIONS, NativeInterface,
-    RequestModuleNote, admitted_definitions_filename, decode_admitted_definitions, decode_lowering_event,
-    decode_lowering_refusal, decode_module_note, decode_native_interface, decode_request_module_note,
-    encode_admitted_definitions, encode_evaluated_lowering_refusal, encode_lowering_event, encode_lowering_refusal,
-    encode_module_note, encode_native_interface, lowering_refusal_evidence, native_interface_filename,
-    place_admitted_event, placed_admission, read_module_admission, write_module_placement,
+    PositionedEvent, RequestModuleNote, admitted_definitions_filename, decode_admitted_definitions,
+    decode_lowering_event, decode_lowering_refusal, decode_module_note, decode_native_interface,
+    decode_request_module_note, encode_admitted_definitions, encode_evaluated_lowering_refusal, encode_lowering_event,
+    encode_lowering_refusal, encode_module_note, encode_native_interface, lowering_refusal_evidence,
+    native_interface_filename, open_lowering_event, open_positioned_event, place_admitted_event, placed_admission,
+    read_module_admission, write_module_placement,
 };
 pub use records::plan_function::{
     CHECKED_MEMBER_INSTANCE, LoweringDemands, PlanFunctionRecord, decode_plan_function_record, encode_entry_record,
-    encode_lowering_demand, encode_plan_function_record, plan_function_digest, verify_entry_record,
+    encode_lowering_demand, encode_plan_function_record, open_plan_function_record, plan_function_digest,
+    verify_entry_record,
 };
 pub use records::plan_module::{
     ADMITTED_MODULE_NOTE, CompactAdmissionPin, MAX_PLAN_MODULE_SELECTION_BYTES, PARTIAL_MODULE_NOTE,
-    PLAN_MODULE_FAMILY, PLAN_MODULE_PAGE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleFunction,
-    PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE,
-    WHOLE_ADMISSION_SELECTOR, WholeModuleAdmission, compact_admission_pin, decode_plan_module,
-    decode_plan_module_selection, decode_whole_module_admission, encode_plan_module, encode_whole_module_admission,
+    PLAN_MODULE_FAMILY, PLAN_MODULE_PAGE, PLAN_MODULE_REUSE_REPORT, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE,
+    PlanModuleFunction, PlanModuleMember, PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule,
+    PlanSelectionScope, REPOSITION_MODULE_PAGE, WHOLE_ADMISSION_SELECTOR, WholeModuleAdmission, compact_admission_pin,
+    decode_plan_module, decode_plan_module_selection, decode_whole_module_admission, encode_plan_module,
+    encode_plan_module_with_reuse, encode_whole_module_admission, read_plan_module_directory, read_plan_module_reuse,
     read_positioned_plan_members,
 };
+pub use records::plan_module_reuse::{PlanModuleReference, PlanModuleReuse, PlanModuleReuseMember};
+pub use records::unit_interface::UnitTable;
 pub use span_file::SpanFile;
 pub use types::{
     ListLeaf, PlanType, SizedNumeric, SourceSpan, TupleElement, list_leaf_type, range_field_types, sized_plan_type,

@@ -77,7 +77,7 @@ pub struct NativeLookup {
     pub item: RustItemMetadata,
     pub declaration: Option<NativeDeclaration>,
     /// The defining signature, retained for record exports when the checker projection changed it.
-    pub(super) defining_kind: Option<RustItemKind>,
+    pub(crate) defining_kind: Option<RustItemKind>,
 }
 
 impl NativeLookup {
@@ -134,6 +134,7 @@ fn signature_row(
         library: declaration.defining_library.clone(),
         exported: item.visibility == RustVisibility::Public,
         signature: serde_json::to_vec(kind)?,
+        signature_positions: None,
         references: Vec::new(),
         storage: None,
         body_digest: None,

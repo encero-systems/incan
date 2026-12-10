@@ -1,0 +1,10 @@
+[project]
+name = "native_values_through_a_reexport"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+static_type = "checks/static_type.incn"
+
+[dependencies]
+surface = { path = "deps/surface" }

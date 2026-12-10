@@ -32,6 +32,7 @@ from relink_driver import (
 from relink_home import require_one_generation
 from relink_seed import native_sources_changed, select_seed_source
 from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
+from relink_test_rust import fixture_record_path, fixture_standard_abi, fixture_sysroot, selected_abi
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 
@@ -596,11 +597,7 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
     manifest = json_result(JsonValue.parse(text))?
     driver = required_text(manifest, "driver")?
     assert driver == f"bin/{name}", driver
-    caches: list[JsonValue] = required_items(manifest, "rust_abi")?
-    assert len(caches) == 1
-    cache = json_result(caches[0].expect_str())?
-    abi_digest = hexlify(sha256.digest(b"abi"))
-    assert cache == f"rust-abi/std-{abi_digest}.rustabi", cache
+    assert selected_abi(toolchain)?.0 == toolchain.joinpath(fixture_record_path(b"abi")).0
     schema = required_text(manifest, "unit_descriptor_schema")?
     assert schema == "unadmitted_rust", schema
     return Ok(None)
@@ -996,7 +993,15 @@ def test_a_stopped_candidate_leaves_the_home_as_it_was_and_the_next_relink_remov
 
 # The fixture driver's answers to the identity check and to the standard ABI extraction, so a relink installs it.
 const ADMITTED_DRIVER_ANSWERS: str = """'[ "$1" = --identity ] && exit 0',
-  '[ "$1" = --rust-abi ] && printf abi > "$3" && exit 0', "exit 1", ""]"""
+  'if [ "$1" = --rust-library-records ]; then',
+  '  mkdir "$3"',
+  '  for name in core alloc std; do',
+  '    mkdir "$3/$name"',
+  '    for ext in incnlib incnfacts incnrecords; do printf abi > "$3/$name/$name.$ext"; done',
+  '  done',
+  '  exit 0',
+  'fi',
+  "exit 1", ""]"""
 
 
 def installation_state(home: Path) -> Result[list[str], str]:
@@ -1202,8 +1207,8 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
 
     # 4. Neither a wrong ABI nor a wrong companion at a generation path changes the current manifest.
     io_result(metadata.write_bytes(b"third abi"))?
-    third_abi_digest = hexlify(sha256.digest(b"third abi"))
-    abi_conflict = toolchain.joinpath(f"rust-abi/std-{third_abi_digest}.rustabi")
+    abi_conflict = toolchain.joinpath(fixture_record_path(b"third abi"))
+    make_directory(abi_conflict.parent())?
     io_result(abi_conflict.write_bytes(b"wrong abi"))?
     match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
         Ok(_) => assert false, "selected an ABI with the wrong digest"
@@ -1229,32 +1234,6 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     assert io_result(earlier.read_bytes())? == b"old driver"
     assert io_result(earlier_linker.read_bytes())? == b"old linker"
     return Ok(None)
-
-
-def fixture_sysroot(toolchain: Path) -> Result[Path, str]:
-    """Place fixture metadata below the manifest's sysroot."""
-    sysroot = toolchain.joinpath("sysroot")
-    make_directory(sysroot)?
-    io_result(sysroot.joinpath("fixture.abi").write_bytes(b"abi"))?
-    return Ok(sysroot)
-
-
-def fixture_standard_abi(_driver: Path, sysroot: str, output: Path) -> Result[None, str]:
-    """Use the canonical sysroot's fixture metadata as the extractor output for the real publisher."""
-    selected = Path(sysroot)
-    assert io_result(selected.resolve())?.0 == sysroot
-    data = io_result(selected.joinpath("fixture.abi").read_bytes())?
-    io_result(output.write_bytes(data))?
-    return Ok(None)
-
-
-def selected_abi(toolchain: Path) -> Result[Path, str]:
-    """Read the one ABI path selected by the manifest."""
-    text = read(toolchain.joinpath("toolchain.json"))?
-    manifest = json_result(JsonValue.parse(text))?
-    caches = required_items(manifest, "rust_abi")?
-    assert len(caches) == 1
-    return Ok(toolchain.joinpath(json_result(caches[0].expect_str())?))
 
 
 def test_a_candidate_home_installs_its_runtime_where_an_installed_home_has_it() -> Result[None, str]:

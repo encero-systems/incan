@@ -87,7 +87,9 @@ pub def bind_request_rust_records(unit: UnitDescription, toolchain: Toolchain) -
                 return bind_program_rust_records(bakery()?, ready, toolchain, graph)
             # The checker reports the failed collection with its original diagnostics.
             return Ok(unit)
-    paths = rust_record_demand(unit, toolchain)?
+    paths = match rust_record_demand(unit, toolchain)?:
+        Some(collected) => collected
+        None => return Ok(unit)
     requested = [path for path in paths if path.split("::")[0] not in ["std", "core", "alloc"]]
     if len(requested) == 0 and not unit.rust_public_records:
         return Ok(unit)
@@ -143,7 +145,9 @@ pub def bind_provider_rust_records(
     """Prepare a missed library's native declarations and admit own-facet reuse from their winners."""
     if not supports_rust_records(toolchain) or unit.own_rust_facade == "" or unit.checked_context is None:
         return Ok(unit)
-    paths = rust_record_demand(unit, toolchain)?
+    paths = match rust_record_demand(unit, toolchain)?:
+        Some(collected) => collected
+        None => return Ok(unit)
     selection = match prepare_rust_records(store, unit, toolchain, paths, exact=true)?:
         Some(records) => records
         None => return Ok(unit)
@@ -155,8 +159,8 @@ pub def bind_provider_rust_records(
     return Ok(prepared)
 
 
-def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[list[str], str]:
-    """Collect import paths from a unit whose native key uses its whole source listing."""
+def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[list[str]], str]:
+    """Collect import paths, deferring source diagnostics to the checker or unchecked graph export."""
     held = io_result(TemporaryDirectory.try_new())?
     description = descriptor_path(held.path(), "demand", toolchain.typed_unit_descriptions())
     publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
@@ -166,7 +170,9 @@ def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[li
     if not output.status.success():
         return Err(str(from_utf8(output.stderr).map_err((error) => str(error))?))
     demand = parse_json(str(from_utf8(output.stdout).map_err((error) => str(error))?))?
-    return Ok([string_value(path)? for path in array_value(demand)?])
+    if demand.is_null():
+        return Ok(None)
+    return Ok(Some([string_value(path)? for path in array_value(demand)?]))
 
 
 def extract_records(
@@ -215,9 +221,7 @@ pub def stage_selected_rust_records(
     selected: Snapshot, mut prepared: Transaction, origin: str, records: SelectedRustRecords,
 ) -> Result[list[RecordKey], str]:
     """Stage changed declaration and lookup values, retiring slots and definitions the selected set removed."""
-    marker = f"incan.engine.rust-record-selection/2\t{origin}"
-    observed = records.slots.encode("utf-8")
-    if store_result(get(selected, marker))? == Some(observed):
+    if rust_selection_current(selected, origin, records)?:
         return Ok([])
     values = selected_rust_values(origin, records)?
     mut changed: list[RecordKey] = []
@@ -230,8 +234,30 @@ pub def stage_selected_rust_records(
         if store_result(get(selected, encoded))? != Some(values[encoded]):
             stage_put(prepared, encoded, values[encoded])
             changed.append(decode_record_key(encoded)?)
-    stage_put(prepared, marker, observed)
+    stage_put(prepared, rust_selection_key(origin), records.slots.encode("utf-8"))
     return Ok(changed)
+
+
+def rust_selection_key(origin: str) -> str:
+    """Name the transaction's binding between an origin and its sealed extraction."""
+    return f"incan.engine.rust-record-selection/2\t{origin}"
+
+
+pub def rust_selection_current(selected: Snapshot, origin: str, records: SelectedRustRecords) -> Result[bool, str]:
+    """Check that the pinned snapshot already holds the exact Rust extraction this request selected."""
+    marker = store_result(get(selected, rust_selection_key(origin)))?
+    return Ok(marker == Some(records.slots.encode("utf-8")))
+
+
+pub def rust_evidence_key(key: Borrowed[RecordKey], origin: str) -> bool:
+    """Restrict the committed extraction to its own declaration and lookup keys."""
+    return (
+        key.origin == origin and key.context == ""
+        and (
+            (key.family == RUST_SLOT and key.identity_profile == SOURCE_PROFILE and key.facet == "selected")
+            or (key.family == LIBRARY_DECLARATION and key.identity_profile == IDENTITY_PROFILE)
+        )
+    )
 
 
 pub def selected_rust_values(origin: str, records: SelectedRustRecords) -> Result[Dict[str, bytes], str]:

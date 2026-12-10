@@ -166,7 +166,7 @@ fn envelope_payload(encoded: &[u8]) -> Result<&[u8], String> {
 }
 
 /// Take a frame emitted by Crumb's row writer.
-fn read_frame<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
+pub(crate) fn read_frame<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
     let length = read_length(input)?;
     let (frame, remaining) = input
         .split_at_checked(length)
@@ -176,13 +176,20 @@ fn read_frame<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
 }
 
 /// Read a Crumb length from a generated envelope without allocating a row value.
-fn read_length(input: &mut &[u8]) -> Result<usize, String> {
+pub(crate) fn read_length(input: &mut &[u8]) -> Result<usize, String> {
     let mut length = 0usize;
     for shift in (0..usize::BITS).step_by(7) {
         let (&byte, rest) = input.split_first().ok_or("missing Crumb declaration length")?;
         *input = rest;
-        length |= usize::from(byte & 0x7f) << shift;
+        let group = usize::from(byte & 0x7f);
+        if group > usize::MAX >> shift {
+            return Err("Crumb declaration length overflow".into());
+        }
+        length |= group << shift;
         if byte & 0x80 == 0 {
+            if shift != 0 && group == 0 {
+                return Err("nonminimal Crumb declaration length".into());
+            }
             return Ok(length);
         }
     }
@@ -190,7 +197,7 @@ fn read_length(input: &mut &[u8]) -> Result<usize, String> {
 }
 
 /// Frame a selected cell using the Crumb row profile's unsigned length groups.
-fn write_length(output: &mut Vec<u8>, mut length: usize) {
+pub(crate) fn write_length(output: &mut Vec<u8>, mut length: usize) {
     while length >= 128 {
         output.push(length.to_le_bytes()[0] | 0x80);
         length >>= 7;

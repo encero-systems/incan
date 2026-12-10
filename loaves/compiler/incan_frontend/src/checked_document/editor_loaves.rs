@@ -16,6 +16,8 @@ use crate::api_metadata::{
     checked_api_modules_for_public_namespace, checked_api_public_module_paths,
 };
 use crate::library_manifest::LibraryManifest;
+use crate::library_manifest::compiler_records::RecordFamily;
+use crate::library_manifest::{ExportIdentity, FunctionExport, declaration_key};
 use crate::loaf_index::{LoafEntry, LoafIndex, LoafIndexError, LoafNamespace};
 
 /// The identity of a program's Loaf closure: each Loaf's key and stable identity, in key order, read from the admitted
@@ -40,48 +42,52 @@ pub fn editor_loaves(index: &LoafIndex) -> EditorLoaves {
     }
 }
 
-/// Render a uniquely selected callable from the compiled dependency's admitted manifest.
+/// Render a public callable's retained signature without opening unrelated declarations.
 pub fn callable_signature(
     index: &LoafIndex,
     library: &str,
     module: &[String],
     name: &str,
 ) -> Result<Option<String>, LoafIndexError> {
-    let Some(entry) = index.demand(library)? else {
-        return Ok(None);
-    };
-    let manifest = &entry.artifact.manifest;
     if module.is_empty() {
-        let mut functions = manifest.exports.functions.iter().filter(|function| function.name == name);
-        let Some(function) = functions.next().filter(|_| functions.next().is_none()) else {
+        let Some(rows) = index.root_declaration_records(library, RecordFamily::Function, name)? else {
+            return Ok(None);
+        };
+        let [value] = rows.as_slice() else { return Ok(None) };
+        let Ok(callable) = <FunctionExport as serde::Deserialize>::deserialize(value) else {
             return Ok(None);
         };
         let signature = super::api_markdown::format_function_signature(
-            &function.name,
-            function.is_async,
-            &function.type_params,
-            &function.params,
-            &function.return_type,
-            function.ownership.as_ref(),
+            &callable.name,
+            callable.is_async,
+            &callable.type_params,
+            &callable.params,
+            &callable.return_type,
+            callable.ownership.as_ref(),
         );
         return Ok(Some(format!("pub {signature}:")));
     }
 
-    let Some(api) = &manifest.contract_metadata.api else {
+    let Some(namespace) = index.public_namespace(library, module)? else {
         return Ok(None);
     };
-    let mut functions = checked_api_modules_for_public_namespace(api, module)
+    let Some(identities) = namespace.get("identities") else {
+        return Ok(None);
+    };
+    let Ok(exports) = <Vec<ExportIdentity> as serde::Deserialize>::deserialize(identities) else {
+        return Ok(None);
+    };
+    let mut keys = exports
         .into_iter()
-        .flat_map(|source| &source.declarations)
-        .filter_map(|declaration| match declaration {
-            ApiDeclaration::Function(function)
-                if function.name == name && checked_api_declaration_is_public_namespace_member(declaration) =>
-            {
-                Some(function)
-            }
-            _ => None,
-        });
-    let Some(function) = functions.next().filter(|_| functions.next().is_none()) else {
+        .filter(|export| export.public_name == name)
+        .filter_map(|export| declaration_key(&export.canonical?.hydrate()?, export.source_signature));
+    let Some(key) = keys.next().filter(|_| keys.next().is_none()) else {
+        return Ok(None);
+    };
+    let Some(declaration) = index.scoped_declaration(library, &key)? else {
+        return Ok(None);
+    };
+    let ApiDeclaration::Function(function) = declaration.as_ref() else {
         return Ok(None);
     };
     let signature = super::api_markdown::format_api_function_signature(function);

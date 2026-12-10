@@ -48,7 +48,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         rust,
         false,
         receipt.clone(),
-        dependencies.graph_body_records,
+        dependencies.graph_body_records(),
         dependencies.graph_body_output,
         dependencies.collect_codegraph,
     )?;
@@ -68,6 +68,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         None,
         &mut RuntimePlanRecords::default(),
         &mut PlanAdmissions::default(),
+        &dependencies.graph_body_records,
     )?;
     let native_runtime = native_runtime_operations(&plan, &program.dependencies.origins);
     // The dependency inspection's roots come from checked source and final planning, independently of the
@@ -236,9 +237,12 @@ fn write_checked_source_interface(
     report: checked_program::CheckedSourceMetadata,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stem = incan_loaf_names::artifact_stem(&report.manifest.name);
-    let manifest = report.manifest.to_json_string()?;
+    let metadata = report.manifest.source_metadata_json()?;
     std::fs::create_dir_all(directory)?;
     std::fs::write(directory.join(format!("{stem}.incngraph")), report.graph)?;
-    std::fs::write(directory.join(format!("{stem}.incnlib")), manifest)?;
+    std::fs::write(directory.join(format!("{stem}.metadata.json")), metadata)?;
+    report
+        .manifest
+        .write_checked_interface(&directory.join(format!("{stem}.incnlib")))?;
     Ok(())
 }

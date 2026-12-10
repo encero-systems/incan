@@ -78,6 +78,7 @@ struct LoweredUnit {
     surface: Option<PreparedSurface>,
     published_unions: Vec<NativeUnionDeclaration>,
     tests: serde_json::Value,
+    compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
 }
 
 /// Read the invocation's options and dependencies against the unit, then check its source.
@@ -160,16 +161,30 @@ impl CheckedUnit<'_> {
     /// Lower the checked program to its plan, and publish the plan and runtime records the invocation asked for.
     fn lower(&mut self) -> Result<LoweredUnit, Box<dyn std::error::Error>> {
         let program = &mut self.program;
-        let recorded_layouts = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
-            (Some(pages), Some(output)) => pages.prepare_layouts(program, &self.project_root, output)?,
+        let mut recorded_layouts = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
+            (Some(pages), Some(output)) => tracing::trace_span!(
+                target: "incan::invocation", "incan_rustc_driver::prepare_namespace_layouts",
+            )
+            .in_scope(|| pages.prepare_layouts(program, &self.project_root, output))?,
             _ => Arc::default(),
         };
+        if self.native_products.is_some() {
+            Arc::make_mut(&mut recorded_layouts).select_dependencies(Arc::new(PlanDependencies {
+                loaves: Arc::clone(&program.dependencies.loaves),
+                generations: Default::default(),
+            }));
+        }
+        let release = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::release_checked_context",
+        )
+        .entered();
         // Checking is done, and the Rust items it decoded are not lowering inputs. Lowering keeps the index for runtime
         // resolution, so release the items rather than carry them through lowering and rustc.
         program.dependencies.loaves.release_resolved_rust_items();
         // Checking freed its analysis and the session; return those pages before lowering allocates its contexts.
         incan_platform_clock::release_free_heap();
         self.timing.mark("checked_heap_released");
+        drop(release);
         let mut fragments = prepare_native_executable_surface(program)?;
         let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
             Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
@@ -194,6 +209,7 @@ impl CheckedUnit<'_> {
                 .map(|path| path.to_string_lossy().into_owned()),
             &mut runtime_records,
             &mut plan_admissions,
+            &self.dependencies.graph_body_records,
         )?;
         let surface = fragments
             .zip(program.manifest.as_ref())
@@ -210,20 +226,30 @@ impl CheckedUnit<'_> {
                 Ok::<_, String>(surface)
             })
             .transpose()?;
+        // The compiled Loaf surface publishes checked implementation bodies from the authored modules.
+        if program.manifest.is_some() {
+            checked_program::return_retained_namespaces(program, &self.dependencies.graph_body_records);
+            self.dependencies.graph_body_records.settle_namespace_retention();
+            drop(std::mem::take(&mut program.modules));
+            incan_platform_clock::release_free_heap();
+        }
         self.timing.mark("plan_lowered");
         let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
+        let mut compact_definitions = None;
         if let Some(report) = &self.dependencies.plan_record_report {
             if let Some(products) = &mut self.dependencies.plan_record_products {
                 let _publication = tracing::trace_span!(
                     target: "incan::invocation", "incan_rustc_driver::publish_plan_records",
                 )
                 .entered();
-                products.compact_notes = incan_lowering::publish_plan_records(
+                let published = incan_lowering::publish_plan_records(
                     &plan,
                     &products.root.to_string_lossy(),
                     &report.to_string_lossy(),
                     &plan_admissions,
                 )?;
+                products.compact_notes = published.pin;
+                compact_definitions = Some(published.definitions);
                 runtime_records.publish(&products.root)?;
             } else {
                 incan_lowering::publish_whole_plan_record(&plan, report)?;
@@ -234,6 +260,7 @@ impl CheckedUnit<'_> {
             surface,
             published_unions,
             tests,
+            compact_definitions,
         })
     }
 
@@ -250,8 +277,13 @@ impl CheckedUnit<'_> {
             surface,
             published_unions,
             tests,
+            compact_definitions,
         } = lowered;
         let dependencies = self.dependencies;
+        let native_inputs = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::prepare_native_inputs",
+        )
+        .entered();
         let library_facades = crate::library_exports::resolve_facades(&plan, self.program.manifest.as_ref())?;
         let native_externs = crate::native_crates::link_externs(
             &plan,
@@ -275,18 +307,25 @@ impl CheckedUnit<'_> {
             closure,
         )?;
         self.timing.mark("native_inputs_prepared");
-        checked_program::return_retained_namespaces(&mut self.program, &dependencies.graph_body_records);
-        dependencies.graph_body_records.settle_namespace_retention();
+        drop(native_inputs);
+        let release = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::release_planning_context",
+        )
+        .entered();
         let body_evaluations = self.program.body_evaluations;
         let captured_texts = checked_program::take_captured_texts(&mut self.program);
         drop(self.program);
         drop(dependencies.graph_body_records);
         drop(dependencies.namespace_pages);
+        // Native compilation consumes the Plan and the selected libraries. Keep the generation-guarded path views
+        // for the next edit, but retire this request's decoded installed groups before the footprint decision.
+        incan_frontend::loaf_index::settle_retained_loaves(true);
         // The checked program, its Body IR and the lowering's temporaries are gone; return their pages before rustc
         // runs here or the footprint that decides a handoff is read, so neither counts the frontend's freed
         // heap.
         incan_platform_clock::release_free_heap();
         self.timing.mark("frontend_heap_released");
+        drop(release);
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;
         rustc_args.extend(
@@ -322,6 +361,7 @@ impl CheckedUnit<'_> {
             checked_sources: Vec::new(),
             captured_sources: self.captured_sources,
             captured_texts,
+            compact_definitions,
         };
         // A worker over its footprint ceiling answers with the handoff and retires; its caller runs rustc fresh.
         let completed = if hands_off.is_some_and(|hands_off| hands_off()) {
@@ -337,6 +377,36 @@ impl CheckedUnit<'_> {
             tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
         }
         Ok(completed)
+    }
+}
+
+/// Borrow the same authenticated dependency index after releasing the checker's owned projections.
+#[derive(Debug)]
+struct PlanDependencies {
+    loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
+    generations: std::sync::Mutex<std::collections::BTreeMap<String, Option<Arc<str>>>>,
+}
+
+impl incan_lowering::PlanDependencySource for PlanDependencies {
+    /// Follow the admitted Rust path lookup to the defining declaration.
+    fn definition(&self, path: &str) -> Option<(String, incan_frontend::rust_abi_cache::LibraryDeclarationKey)> {
+        self.loaves.rust_declaration_identity(path)
+    }
+
+    /// Read each governed provider's manifest identity once, from the package catalog already checked for ambiguity.
+    fn package_generation(&self, library: &str) -> Option<Arc<str>> {
+        let mut generations = self.generations.lock().ok()?;
+        if let Some(generation) = generations.get(library) {
+            return generation.clone();
+        }
+        let generation = self
+            .loaves
+            .package_names()
+            .find_map(|(key, name)| (name == library).then_some(key))
+            .and_then(|key| self.loaves.package_identity(key).ok().flatten())
+            .map(|identity| Arc::from(identity.stable_key()));
+        generations.insert(library.to_owned(), generation.clone());
+        generation
     }
 }
 

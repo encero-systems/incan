@@ -4,28 +4,32 @@
 //! its complete producer inputs. A records request also reports each product's event, or why a frame has none, in its
 //! report directory for Bakery admission; an ordinary keyed request reports nothing.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use incan_mir_plan_native::{
-    EventPosition, EventReference, ExternalFunction, Function, LoweringEvent, LoweringRefusal, NominalKind,
-    NominalReference, PlacedRecord, PlanFunctionRecord, PositionChange, ProductNominal, RestoredSlot, SourceSpan,
-    UnitNominals, WirePositions, decode_lowering_event, decode_plan_function_record, decode_product_parts,
-    encode_evaluated_lowering_refusal, encode_lowering_event, encode_lowering_refusal, encode_plan_function_record,
-    encode_product, matches_product, place_product_record, plan_function_digest, positioned_product_requirements,
-    product_nominals, resolve_nominals, unresolved_nominal,
+    EventPosition, EventReference, ExternalFunction, Function, FunctionSlot, LoweringEvent, LoweringRefusal,
+    NominalKind, NominalReference, PlacedRecord, PlanFunctionRecord, PositionChange, ProductNominal,
+    RestoreApplicability, RestoredSlot, SourceSpan, UnitNominals, WirePositions, decode_lowering_event,
+    decode_plan_function_record, decode_product_parts, encode_evaluated_lowering_refusal, encode_lowering_event,
+    encode_lowering_refusal, encode_plan_function_record, encode_product, matches_product, open_lowering_event,
+    open_plan_function_record, place_mapped_product_record, place_product_record, plan_function_digest,
+    positioned_product_requirements, product_nominals, resolve_nominals, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
+use internal_models_bindings::MappedView;
 
 use crate::file_access;
 use crate::plan_indices::plan_index;
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::record_positions::{
-    index_positions, indexed_product, place_positions, placed_record, positioned_product, relocate_product,
+    index_positions, indexed_product, place_positions, positioned_product, relocate_product,
 };
 use crate::resident_products::resident_placed;
 use crate::runtime_calls::sealed_runtime_path;
+use crate::trace_channel::emit;
 
 /// A record whose key is its checked meaning; its spans name Body IR nodes by ordinal through a request-local position
 /// map.
@@ -263,6 +267,14 @@ fn write_scalar_refusal(
         function: function.to_owned(),
         refusal: reason.to_owned(),
     };
+    if std::env::var_os("INCAN_NATIVE_TIMING").is_some() {
+        let fields = [identity, function, reason].map(|field| field.replace(['\n', '\r', '\t'], " "));
+        emit(
+            "native_timing",
+            "OVEN_TRACE",
+            &format!("lowering-refusal\t{}\t{}", std::process::id(), fields.join("\t")),
+        );
+    }
     let (key, encoded) = match inputs {
         Some(inputs) if !identity.is_empty() => {
             let key = scalar_key(inputs)?;
@@ -301,8 +313,12 @@ pub fn event_reference(reference: &NominalReference) -> EventReference {
 
 /// Read the positions a reported product's ordinals resolved to in this request.
 pub fn event_references(event: &LoweringEvent) -> Result<Vec<NominalReference>, String> {
-    event
-        .references
+    nominal_references(&event.references)
+}
+
+/// Bind the ordinal positions already selected by an authenticated event or module note.
+pub(crate) fn nominal_references(references: &[EventReference]) -> Result<Vec<NominalReference>, String> {
+    references
         .iter()
         .map(|reference| {
             Ok(NominalReference {
@@ -473,7 +489,7 @@ pub fn finalized_plan_product(
     let record = decode_plan_function_record(&encoded)?;
     let file = function.span.file.to_string();
     let mapping = WirePositions::new(PositionChange::PlaceAt(
-        positions.to_vec(),
+        positions.into(),
         String::new(),
         0,
         file.clone(),
@@ -534,35 +550,62 @@ pub fn finalized_plan_product(
 
 /// A product restored once from its selected module page and its exact native publication identity.
 pub struct AdmittedPayload {
-    pub function: PlacedRecord,
+    pub function: AdmittedPlanFunction,
     pub requests: Vec<Vec<u8>>,
     pub event: LoweringEvent,
     pub coordinates_match: bool,
     pub digest: String,
+    /// Bytes of the product's source envelope, shared with the mapped page and charged once in its page total.
+    pub wire_bytes: usize,
+}
+
+/// Own exactly one body representation for a resident module member.
+pub enum AdmittedPlanFunction {
+    Bound(PlacedRecord),
+    Independent(FunctionSlot),
+}
+
+impl AdmittedPlanFunction {
+    /// Share a resolved slot when the producer's body needs no additional unit context.
+    pub(crate) fn retain(placed: PlacedRecord) -> Self {
+        match placed.independent_slot() {
+            Some(slot) => Self::Independent(slot),
+            None => Self::Bound(placed),
+        }
+    }
+
+    /// The named declarations a new unit must resolve before reusing this body.
+    pub(crate) fn nominals(&self) -> &[ProductNominal] {
+        match self {
+            Self::Bound(placed) => placed.nominals(),
+            Self::Independent(_) => &[],
+        }
+    }
 }
 
 /// Read the product of a body from the final event of its module's admitted plan record.
 ///
-/// Bakery admitted the module because every witness of it still validates, so the product is not looked up by a key
-/// computed from the body: the body is neither serialized nor digested. Every input of the product but the checked
-/// meaning is compared with what the body has now: its producer, overflow policy, frame name, file, checker witness and
-/// node count. Only an unchanged physical source can use the recorded ordinal positions directly. A product that does
-/// not fit is a miss, returned with the reason it does not fit: the body takes the keyed route.
+/// The selected namespace supplies the current checker witness and, when available, the checked meaning and node
+/// placement. The product also has to match its current producer, overflow policy, frame name and file.
+/// An unchanged positioned source can retain the event's own ordinal positions. A mismatch returns its reason
+/// to the keyed route.
 #[allow(clippy::too_many_arguments)]
 pub fn admitted_payload(
-    event: &[u8],
+    event: &MappedView,
     span: &SourceSpan,
     name: &str,
     overflow: bool,
     reads: &str,
     generation: &str,
-    current: Option<Vec<(i64, i64)>>,
+    checked_meaning: Option<&str>,
+    current: Option<&[(i64, i64)]>,
 ) -> Result<AdmittedPayload, &'static str> {
-    let mut decoded = decode_lowering_event(event).map_err(|_| "its page event does not decode")?;
-    let record = decode_plan_function_record(&std::mem::take(&mut decoded.product))
-        .map_err(|_| "its page product does not decode")?;
-    let meaning = record.inputs.get(1).ok_or("its page product has no checked meaning")?;
-    let positions = current.unwrap_or_else(|| event_positions(&decoded));
+    let (mut decoded, product) = open_lowering_event(event).map_err(|_| "its page event does not decode")?;
+    let (record, function) = open_plan_function_record(&product).map_err(|_| "its page product does not decode")?;
+    let meaning = checked_meaning
+        .or_else(|| record.inputs.get(1).map(String::as_str))
+        .ok_or("its page product has no checked meaning")?;
+    let positions = current.map_or_else(|| Cow::Owned(event_positions(&decoded)), Cow::Borrowed);
     let mut expected = record_scalar_inputs(meaning, name, span, overflow, reads, positions.len());
     expected.push(generation.to_owned());
     if record.inputs != expected {
@@ -571,16 +614,21 @@ pub fn admitted_payload(
     if positions.len() != decoded.positions.len() {
         return Err("its node positions differ in number from the page event's");
     }
-    let placed = placed_record(&record.function, &positions, &span.file.to_string(), span.line)
+    let recorded = positions.iter().copied().eq(decoded
+        .positions
+        .iter()
+        .map(|position| (position.line, position.column)));
+    let change = PositionChange::PlaceAt(positions.into(), String::new(), 0, span.file.to_string(), span.line);
+    let placed = place_mapped_product_record(&function, &WirePositions::new(change))
         .map_err(|_| "its page product does not place at the body's nodes")?;
-    let recorded = event_nodes(&positions) == decoded.positions;
     decoded.positions = Vec::new();
     Ok(AdmittedPayload {
-        function: placed,
+        function: AdmittedPlanFunction::retain(placed),
         requests: record.requests,
         event: decoded,
         coordinates_match: recorded,
         digest: record.digest,
+        wire_bytes: product.0.as_bytes().len(),
     })
 }
 
@@ -610,11 +658,22 @@ fn input_difference(stored: &[String], current: &[String]) -> &'static str {
 /// Restore an admitted product whose declarations resolved in the current unit: its function, the runtime it demands
 /// and the helper frames it carries, from the record already read. A product that does not restore is a miss.
 pub fn admitted_function(
-    placed: &PlacedRecord,
+    function: &AdmittedPlanFunction,
     resolved: &[NominalReference],
     linked: &BTreeSet<String>,
     runtime_scope: &BodyIrModule,
 ) -> Option<RestoredSlot> {
+    let placed = match function {
+        AdmittedPlanFunction::Bound(placed) => placed,
+        AdmittedPlanFunction::Independent(slot) => {
+            return resolved.is_empty().then(|| RestoredSlot {
+                slot: slot.clone(),
+                runtime: Vec::new(),
+                frames: Vec::new(),
+                applicability: RestoreApplicability::default(),
+            });
+        }
+    };
     let allow = |path: &str| sealed_runtime_path(runtime_scope, path);
     let pending = (!runtime_scope.runtime_binding_scopes.is_empty()).then_some(&allow as &dyn Fn(&str) -> bool);
     placed.restore_slot(resolved, linked, pending).ok()

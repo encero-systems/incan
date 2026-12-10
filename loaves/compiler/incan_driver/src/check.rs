@@ -283,11 +283,11 @@ fn check_report_observed(
             },
         )
         .and_then(|mut checked| {
-            let mut warnings = std::mem::take(&mut checked.warnings);
+            let warnings = std::mem::take(&mut checked.warnings);
             let result: Result<(), CliDiagnosticFailure> = (|| {
                 session.check_receiver_inheritance(&modules, &checked)?;
                 if !checked.callable_inputs.is_empty() {
-                    let analysis = session.analysis_from_checked(&modules, imports, false, checked)?;
+                    let analysis = session.analysis_from_checked(&modules, imports, false, checked);
                     crate::body_ir::check_callable_inputs(&modules, &analysis, &session)?;
                 }
                 Ok(())

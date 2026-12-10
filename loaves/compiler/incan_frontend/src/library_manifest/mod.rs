@@ -1,22 +1,26 @@
-//! The library manifest (`.incnlib`): the vocabulary a checked library publishes and a consumer's frontend resolves
-//! against.
+//! The checked library facts a consumer's frontend resolves against.
 //!
-//! The manifest model embeds the checked exports, resolved types and source anchors the typechecker produces. A library
-//! unit's publication writes it and the Loaf index reads it (DD-0007). JSON is the on-disk encoding, behind typed read
-//! and write APIs.
+//! The compiler's semantic model holds checked exports, resolved types and source anchors. A Loaf bake persists the
+//! independently addressed record set and its publication marker, and the Loaf index selects the needed records.
 
 pub mod capabilities;
 mod checked_replay;
 pub mod compiler_records;
+mod declaration_facts;
 pub mod declaration_records;
 pub mod executable_ranges;
 pub mod executable_surface;
+pub mod fact_set;
+pub(crate) mod fact_value;
 pub mod install_record;
 mod model;
+mod native_publication;
+pub(crate) use native_publication::{NATIVE_RECORD_REVISION, prepare_mixed_records};
 pub(crate) mod ownership;
 pub mod package_internal;
 pub mod public_identities;
-mod retained;
+mod publication_marker;
+mod signature_positions;
 mod type_projection;
 mod type_refs;
 pub mod type_scope;
@@ -28,6 +32,7 @@ use incan_vocab::{
 };
 
 pub use checked_replay::CheckedExportReplay;
+pub(crate) use declaration_facts::declaration_key;
 use model::legacy_library_contract_metadata;
 pub use model::{
     AliasExport, CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,
@@ -49,6 +54,8 @@ pub use model::{
     param_default_from_checked, params_from_checked,
 };
 pub(crate) use model::{function_export_from_checked, validate_source_signature};
+pub(crate) use native_publication::NativeLibraryReader;
+pub use native_publication::{select_rust_declaration, write_rust_library_records};
 pub use ownership::OwnershipExport;
 pub use package_internal::{MemberPartialExport, PackageInternalExports, SourceDefaultExport};
 pub use type_projection::{

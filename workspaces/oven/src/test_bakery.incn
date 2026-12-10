@@ -44,6 +44,7 @@ from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_tick
 from std.testing import fixture as test_fixture
 from trace_adapter import count_work, finish_counting
+from observation import file_metadata
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key, fingerprint
@@ -207,12 +208,23 @@ pub def test_a_payload_an_earlier_process_verified_is_not_hashed_again() -> Resu
     identity = digest_of("d4")
     content = "verified once"
     assert bake(store, identity, content)?
-    payload = payload_path(store, hexlify(sha256.digest(content.encode("utf-8"))))
+    digest = hexlify(sha256.digest(content.encode("utf-8")))
+    payload = payload_path(store, digest)
+    observed = match file_metadata(payload)?:
+        Some(info) => info
+        None => return Err("baked payload has no file observation")
+    receipt = store.joinpath("verified-payloads").joinpath(digest)
+    remembered = receipt.is_file()
+    if observed.advances() and observed.changed_ns % 1000000000 != 0:
+        assert remembered, "sealing a precise file generation did not publish its receipt"
     wait_past_tick(payload, capture_age=true)?
     forget_verified()
     count_work(store.0)
     assert found(find(store, identity)?)
-    assert finish_counting().hashes == 1, "the first process to find a unit did not verify its payload"
+    expected_hashes = match remembered:
+        true => 0
+        false => 1
+    assert finish_counting().hashes == expected_hashes, "the first lookup ignored the sealed payload's evidence"
     forget_verified()
     count_work(store.0)
     assert found(find(store, identity)?)

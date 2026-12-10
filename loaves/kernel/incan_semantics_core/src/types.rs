@@ -250,6 +250,36 @@ pub fn substitute_type_parameters<'a>(
 }
 
 impl IncanType {
+    /// Visit the named leaves and generic heads of a checked storage type without allocating a type roster.
+    pub fn visit_nominal_names(&self, visit: &mut impl FnMut(&str)) {
+        match self {
+            Self::Named(name) => visit(name),
+            Self::Generic { base, args } => {
+                visit(base);
+                for argument in args {
+                    argument.visit_nominal_names(visit);
+                }
+            }
+            Self::Tuple(items) => {
+                for item in items {
+                    item.visit_nominal_names(visit);
+                }
+            }
+            Self::Function { params, return_type } => {
+                for parameter in params {
+                    parameter.ty.visit_nominal_names(visit);
+                }
+                return_type.visit_nominal_names(visit);
+            }
+            Self::TypeToken(inner)
+            | Self::Ref(inner)
+            | Self::RefMut(inner)
+            | Self::NativeArray { element: inner, .. }
+            | Self::NativePointer { pointee: inner, .. } => inner.visit_nominal_names(visit),
+            _ => {}
+        }
+    }
+
     /// Whether this type still contains a written receiver-dependent leaf.
     pub fn contains_self_type(&self) -> bool {
         match self {

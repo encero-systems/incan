@@ -235,8 +235,9 @@ pub fn append_generator_constructor(
     source: &str,
     file: &str,
     intrinsics: &[EnumDeclaration],
+    generator: bool,
 ) -> Result<(), String> {
-    if !body.is_generator() {
+    if !generator {
         return Ok(());
     }
     let ty = native_source_type(
@@ -251,7 +252,7 @@ pub fn append_generator_constructor(
     let Some((leaf, depth)) = generator_shape(&ty) else {
         return Err("unsupported Body IR generator return type".into());
     };
-    let parameters = frame_parameters(constructors, module, body, source, file, intrinsics)?;
+    let parameters = frame_parameters(constructors, module, body, source, file, intrinsics, generator)?;
     functions.push(
         generator_constructor(
             &function_name(module, body),

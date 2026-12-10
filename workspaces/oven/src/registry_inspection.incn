@@ -11,7 +11,10 @@ from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from view_lock import read_view_locks
 from std.json import JsonValue
-from files import read_json
+from files import parse_json
+from driver_command import driver_command
+from graph_cache import output_text
+from toolchain import Toolchain, load_toolchain
 from unit import UnitLoaf
 from error_text import json_result
 from json_fields import array_value
@@ -58,22 +61,20 @@ pub def inspect_registry(name: str, local: JsonValue, loaves: list[UnitLoaf]) ->
     held = read_view_locks([loaf.dir for loaf in loaves])?
     mut all = candidates(local, true)?
     mut unavailable: list[str] = []
+    toolchain = load_toolchain()?
     for loaf in loaves:
         if loaf.standard:
             continue
         manifest = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
         if not manifest.is_file():
             continue
-        match read_json(manifest)?.get("contract_metadata"):
-            None => continue
-            Some(metadata) =>
-                match metadata.get("registry"):
-                    None => continue
-                    Some(registry) =>
-                        if number(registry.get("schema_version")) != REGISTRY_SCHEMA_VERSION:
-                            unavailable.append(f"Loaf `{loaf.key}` publishes unsupported checked registry metadata")
-                            continue
-                        all = all + candidates(registry, false)?
+        registry = library_registry(toolchain, manifest)?
+        if registry.is_null():
+            continue
+        if number(registry.get("schema_version")) != REGISTRY_SCHEMA_VERSION:
+            unavailable.append(f"Loaf `{loaf.key}` publishes unsupported checked registry metadata")
+            continue
+        all = all + candidates(registry, false)?
     # 2. One identity names one registry.
     selected = [candidate for candidate in ordered(all) if candidate.matches(name)]
     if len(selected) == 0:
@@ -103,6 +104,16 @@ pub def inspect_registry(name: str, local: JsonValue, loaves: list[UnitLoaf]) ->
     document["entries"] = JsonValue.array(chosen.entries)
     println(json_result(JsonValue.object(document).to_pretty_json())?)
     return Ok(0)
+
+
+def library_registry(toolchain: Toolchain, library: Path) -> Result[JsonValue, str]:
+    """Ask the compiler to read the selected library's checked registry record projection."""
+    mut command = driver_command(toolchain)?
+    command.arg("--library-registry").arg(library.0)
+    output = command.output().map_err((error) => str(error))?
+    if not output.status.success():
+        return Err(output_text(output.stderr)?)
+    return parse_json(output_text(output.stdout)?)
 
 
 def candidates(metadata: JsonValue, include_private: bool) -> Result[list[Candidate], str]:

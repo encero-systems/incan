@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use incan_driver::diagnostics::CliDiagnosticFailure;
 use incan_driver::modules::{
     collect_library_modules_detailed_with_vocabulary_source, collect_modules_detailed_with_session,
 };
@@ -12,6 +13,7 @@ use incan_driver::session::{CompilationSession, RustFactsSetup};
 use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc, RustVisibility, rust_thread_safety_key};
 use internal_models_native::library_declaration_rows::{LibraryDeclarationRow, encode_library_declaration};
@@ -49,7 +51,8 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             })
         })
         .map_err(|error| error.message)?;
-    let paths = rust_paths(&unit, &session)?;
+    let modules = collect_source_modules(&unit, &session).map_err(|error| error.render_human())?;
+    let paths = rust_paths(&unit, &session, &modules)?;
     let published = session.loaves().published_rust_record_paths()?;
     let mut uncovered = session.uncovered_rust_paths(&paths).map_err(|error| error.message)?;
     uncovered.extend(uncovered_signature_paths(
@@ -268,15 +271,25 @@ fn type_paths(display: &str, roots: &BTreeSet<&str>, paths: &mut BTreeSet<String
     }
 }
 
-/// Read the import demand of the exact source collection the checker uses, including test overlays.
-fn rust_paths(unit: &UnitDescription, session: &CompilationSession) -> Result<BTreeSet<String>, String> {
-    let modules = if unit.kind == UnitKind::Library {
-        collect_library_modules_detailed_with_vocabulary_source(unit.source.clone(), &session, None)
+/// Collect the same authored source modules as checking, preserving source diagnostics for the demand caller.
+fn collect_source_modules(
+    unit: &UnitDescription,
+    session: &CompilationSession,
+) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
+    if unit.kind == UnitKind::Library {
+        collect_library_modules_detailed_with_vocabulary_source(unit.source.clone(), session, None)
     } else {
-        collect_modules_detailed_with_session(unit.source.clone(), &session)
+        collect_modules_detailed_with_session(unit.source.clone(), session)
     }
-    .map_err(|error| error.render_human())?;
-    let mut paths = incan_driver::session::imported_rust_paths(&modules);
+}
+
+/// Read the import demand of the checker's source collection, including generated test overlays.
+fn rust_paths(
+    unit: &UnitDescription,
+    session: &CompilationSession,
+    modules: &[ParsedModule],
+) -> Result<BTreeSet<String>, String> {
+    let mut paths = incan_driver::session::imported_rust_paths(modules);
     if unit.kind == UnitKind::Test {
         let entry = unit.source.canonicalize().map_err(|error| error.to_string())?;
         let collected = crate::test_unit::collect(unit, session)?;
@@ -289,14 +302,20 @@ fn rust_paths(unit: &UnitDescription, session: &CompilationSession) -> Result<BT
     Ok(paths)
 }
 
-/// Print the exact import demand used to select a library extraction without inspecting native metadata.
+/// Print exact import demand, or JSON null for a source diagnostic owned by the subsequent checker or graph export.
+/// Failures to read the descriptor, initialize the session or collect sources for non-diagnostic reasons still fail.
 pub(crate) fn demand(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [path] = arguments else {
         return Err("usage: incan-rustc-driver --rust-record-demand UNIT".into());
     };
     let unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
-    println!("{}", serde_json::to_string(&rust_paths(&unit, &session)?)?);
+    let paths = match collect_source_modules(&unit, &session) {
+        Ok(modules) => Some(rust_paths(&unit, &session, &modules)?),
+        Err(failure) if failure.reproducible() => None,
+        Err(failure) => return Err(failure.render_human().into()),
+    };
+    println!("{}", serde_json::to_string(&paths)?);
     Ok(())
 }
 
@@ -365,6 +384,7 @@ fn alias_record(record: &incan_frontend::rust_abi_cache::NativeDeclaration) -> R
         references: vec![record.definition.clone()],
         storage: None,
         body_digest: None,
+        signature_positions: None,
     };
     encode_library_declaration(alias, row).map(hex::encode).map(Some)
 }

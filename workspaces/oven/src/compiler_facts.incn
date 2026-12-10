@@ -137,6 +137,31 @@ pub def fact_identity(path: Path) -> Result[str, str]:
     return Ok(stored.digest)
 
 
+pub def rust_fact_members(path: Path) -> list[Path]:
+    """Files that make up an installed Rust facts input, in format order."""
+    if path.suffix() != ".incnlib":
+        return [path]
+    parent = path.parent()
+    stem = path.stem()
+    return [path, parent.joinpath(f"{stem}.incnfacts"), parent.joinpath(f"{stem}.incnrecords")]
+
+
+pub def rust_fact_files(caches: list[str]) -> list[str]:
+    """The physical members of each selected input, including records that aliases can read."""
+    mut files: list[str] = []
+    for cache in caches:
+        files.extend([member.0 for member in rust_fact_members(Path(cache))])
+    return files
+
+
+pub def rust_fact_identity(path: Path) -> Result[str, str]:
+    """Combine the record set's admitted members without making installation paths part of its identity."""
+    if path.suffix() != ".incnlib":
+        return fact_identity(path)
+    identities = [fact_identity(member)? for member in rust_fact_members(path)]
+    return Ok(hexlify(sha256.digest("\n".join(identities).encode("utf-8"))))
+
+
 def fact_record(path: Path) -> Result[Path, str]:
     """Locate admission evidence by physical provenance, outside the fact's content identity."""
     physical = path.resolve().map_err((error) => f"cannot {error.message()}")?

@@ -67,7 +67,7 @@ impl GraphBodyRecordPages {
             frame.body.named_type_identities = self
                 .namespaces
                 .scope_access
-                .resolve(&frame.source, &digest)
+                .resolve(&frame.source, &digest, "reused checked owner")
                 .map_err(RecordAdapterFault::InvalidField)?;
         }
         Ok(record)
@@ -230,14 +230,21 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         self.namespaces.read_header(source)
     }
 
+    /// Bind preparation emission to the graph transport that can stage its selected companions.
+    fn publishes_namespace_planning(&self) -> bool {
+        self.namespaces.publishes_planning()
+    }
+
     fn publish_namespace(
         &self,
         header: std::sync::Arc<incan_frontend::checker_records::GraphNamespaceHeader>,
         value: String,
-        body_ir: Vec<u8>,
+        body_ir: internal_models_native::MappedView,
         executable_scopes: Vec<incan_frontend::checker_records::ExecutableScopeWitness>,
+        preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
-        self.namespaces.publish(header, value, body_ir, executable_scopes);
+        self.namespaces
+            .publish(header, value, body_ir, executable_scopes, preparation);
     }
 
     fn retains_namespace(&self, source: &str) -> bool {
