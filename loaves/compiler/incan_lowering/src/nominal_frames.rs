@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Body, BodyIrModule, Callee, Constant, LocalOrigin, MethodTarget, Operand, StaticInitializer,
+    ArgumentElement, Body, BodyIrModule, Callee, Constant, DecoratedBinding, DecoratedInitialization, LocalOrigin,
+    MethodTarget, Operand, StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
@@ -38,13 +39,18 @@ pub enum NominalFrame<'a> {
 
 impl<'a> NominalFrame<'a> {
     /// Close a checked generic frame's storage while borrowing the member calls from its original block.
-    fn instantiated(body: &'a Body, arguments: &[IncanType], recorded: &'a RecordedLayouts) -> Result<Self, String> {
+    fn instantiated(
+        body: &'a Body,
+        role: CheckedBodyRole,
+        arguments: &[IncanType],
+        recorded: &'a RecordedLayouts,
+    ) -> Result<Self, String> {
         let (locals, result) = instantiated_layout_types(body, arguments)?;
         Ok(Self::Instantiated {
             template: body,
             locals,
             result,
-            facts: recorded.namespace_frame(body)?.map(|frame| frame.facts),
+            facts: selected_role(recorded, body, role)?.map(|frame| frame.facts),
         })
     }
 
@@ -282,6 +288,21 @@ struct ScheduledFrame<'a> {
     body: &'a Body,
     arguments: Vec<IncanType>,
     ancestors: Vec<String>,
+    decoration: Option<&'a DecoratedBinding>,
+}
+
+impl<'a> ScheduledFrame<'a> {
+    /// A closed decorated wrapper materializes its original and one initializer under separate checked roles.
+    fn roles(&self) -> impl Iterator<Item = (&'a Body, CheckedBodyRole)> {
+        std::iter::once((self.body, CheckedBodyRole::Callable)).chain(self.decoration.into_iter().flat_map(|binding| {
+            std::iter::once((&binding.original_body, CheckedBodyRole::OriginalCallable)).chain(
+                binding
+                    .initializer
+                    .as_deref()
+                    .map(|body| (body, CheckedBodyRole::DecoratorInitializer)),
+            )
+        }))
+    }
 }
 
 /// Drain layout requests in discovery order while retaining only exact checked keys after processing.
@@ -324,59 +345,57 @@ pub fn instantiated_nominal_frames<'a>(
 ) -> Result<Vec<NominalFrame<'a>>, String> {
     let mut frames = Vec::new();
     let mut pending = ScheduledFrames::default();
-    for body in &module.bodies {
-        if body.type_parameters.is_empty() {
+    for (body, role) in module.executable_roles() {
+        if role == CheckedBodyRole::StaticInitializer || body.type_parameters.is_empty() {
             schedule_frame(
                 constructors,
                 module,
                 body,
-                recorded.namespace_frame(body)?,
+                selected_role(recorded, body, role)?,
                 (&[], &[]),
                 &mut pending,
                 &[],
             )?;
         }
     }
-    for body in computed_static_frames(module) {
-        schedule_frame(
-            constructors,
-            module,
-            body,
-            recorded.namespace_role(body, CheckedBodyRole::StaticInitializer)?,
-            (&[], &[]),
-            &mut pending,
-            &[],
-        )?;
-    }
     while let Some(request) = pending.pending.pop_front() {
-        // This inventory closes layout types only; executable callable ownership is selected by call lowering. A
-        // method or property whose owner placeholders the recorded arguments leave open grants no layout; every other
-        // instantiation failure is refused.
-        match NominalFrame::instantiated(request.body, &request.arguments, recorded) {
-            Ok(frame) => frames.push(frame),
-            Err(error) => {
-                if owner_dependent(request.body) && error.starts_with(UNBOUND_TYPE_PARAMETER) {
-                    continue;
-                }
-                return Err(error);
-            }
-        }
         let Some(identity) = &request.body.canonical else {
             return Err("unsupported Body IR nominal frame without canonical identity".into());
         };
         let mut ancestry = request.ancestors.clone();
         ancestry.push(identity.render_compact());
-        schedule_frame(
-            constructors,
-            module,
-            request.body,
-            recorded.namespace_frame(request.body)?,
-            (&request.body.type_parameters, &request.arguments),
-            &mut pending,
-            &ancestry,
-        )?;
+        for (body, role) in request.roles() {
+            // An unresolved owner binder contributes no layout. Every other instantiation failure is refused.
+            match NominalFrame::instantiated(body, role, &request.arguments, recorded) {
+                Ok(frame) => frames.push(frame),
+                Err(error) if owner_dependent(body) && error.starts_with(UNBOUND_TYPE_PARAMETER) => continue,
+                Err(error) => return Err(error),
+            }
+            schedule_frame(
+                constructors,
+                module,
+                body,
+                selected_role(recorded, body, role)?,
+                (&body.type_parameters, &request.arguments),
+                &mut pending,
+                &ancestry,
+            )?;
+        }
     }
     Ok(frames)
+}
+
+/// Read layout demands under the same exact executable role used for this frame's checked body lease.
+fn selected_role<'a>(
+    recorded: &'a RecordedLayouts,
+    body: &Body,
+    role: CheckedBodyRole,
+) -> Result<Option<RecordedNominalFrame<'a>>, String> {
+    if role == CheckedBodyRole::Callable {
+        recorded.namespace_frame(body)
+    } else {
+        recorded.namespace_role(body, role)
+    }
 }
 
 /// Methods and properties close their owner's placeholders through the receiver; plain functions never do.
@@ -477,6 +496,10 @@ fn schedule_call<'a>(
         body,
         arguments: closed,
         ancestors: ancestors.to_vec(),
+        decoration: module.decorated_bindings.iter().find(|binding| {
+            binding.initialization == DecoratedInitialization::PerInstantiation
+                && binding.original_body.canonical.as_ref() == Some(identity)
+        }),
     });
     Ok(())
 }

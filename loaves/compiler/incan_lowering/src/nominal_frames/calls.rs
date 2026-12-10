@@ -227,6 +227,72 @@ mod tests {
         Ok(())
     }
 
+    /// A closed wrapper schedules the retained original and initializer through their distinct checked addresses.
+    #[test]
+    fn closed_decorations_select_each_roles_generic_layout_demands() -> Result<(), String> {
+        use incan_semantics_core::body_ir::{DecoratedBinding, DecoratedInitialization};
+        use incan_semantics_core::executable_representation::CheckedBodyRole;
+
+        let frame = |name, start, generic, result| {
+            let mut body = empty_body(name);
+            body.canonical = Some(identity(name, start));
+            body.direct_call_id = CompilerNodeId::declaration_span("app", start, start + 1);
+            body.return_type = result;
+            if generic {
+                body.type_parameters.push("T".into());
+            }
+            body
+        };
+        let integer = IncanType::Primitive(IncanPrimitiveType::Int);
+        let boolean = IncanType::Primitive(IncanPrimitiveType::Bool);
+        let float = IncanType::Primitive(IncanPrimitiveType::Float);
+        let entry = frame("entry", 0, false, integer.clone());
+        let wrapper = frame("wrapper", 8, true, integer.clone());
+        let original = wrapper.declaration_view();
+        let initializer = wrapper.declaration_view();
+        let first = frame("first", 16, true, boolean.clone());
+        let second = frame("second", 24, true, float.clone());
+        let demands = |body: &incan_semantics_core::body_ir::Body,
+                       role: CheckedBodyRole,
+                       target: &incan_semantics_core::body_ir::Body|
+         -> Result<NominalFrameFacts, String> {
+            Ok(NominalFrameFacts {
+                owner: role.record_owner(&body.direct_call_id).into_owned(),
+                canonical: body.canonical.clone().ok_or("missing fixture owner")?,
+                local_count: body.locals.len(),
+                generic_calls: vec![GenericCallFacts {
+                    target: target.canonical.clone(),
+                    receiver: None,
+                    arguments: vec![integer.clone()],
+                    rebindable: true,
+                }],
+                demands: Default::default(),
+            })
+        };
+        let mut facts = vec![
+            demands(&entry, CheckedBodyRole::Callable, &wrapper)?,
+            demands(&original, CheckedBodyRole::OriginalCallable, &first)?,
+            demands(&initializer, CheckedBodyRole::DecoratorInitializer, &second)?,
+        ];
+        facts.sort_by(|left, right| left.owner.cmp(&right.owner));
+        let mut module = BodyIrModule::declarations_only("app".into());
+        module.decorated_bindings.push(DecoratedBinding {
+            original_body: original,
+            initializer: Some(Box::new(initializer)),
+            initialization: DecoratedInitialization::PerInstantiation,
+        });
+        module.bodies = vec![entry, wrapper, first, second];
+        let mut recorded = RecordedLayouts::default();
+        recorded.record_plan_frames("app", Vec::new(), facts, "test".into())?;
+        let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
+        let frames = instantiated_nominal_frames(&constructors, &module, &recorded)?;
+        assert_eq!(
+            frames.iter().map(|frame| frame.result()).collect::<Vec<_>>(),
+            [&integer, &integer, &integer, &boolean, &float],
+        );
+        Ok(())
+    }
+
     /// A source declaration whose physical anchor can move independently of its stable name.
     fn identity(name: &str, start: usize) -> CanonicalSymbolId {
         CanonicalSymbolId::module_declaration(
