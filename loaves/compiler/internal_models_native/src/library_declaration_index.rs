@@ -213,28 +213,55 @@ fn description(selector: &[u8], name: &str, storage: &str) -> Description {
 
 /// Write bounded Crumb rows. The number of members of a Rust standard-library index exceeds the budget of one row.
 fn write(selector: &[u8], name: &str, storage: &str, values: Vec<Value>) -> Result<Vec<u8>, String> {
+    let mut encoded = Vec::new();
+    append_pages(selector, name, storage, values.into_iter().map(Ok), &mut encoded)?;
+    Ok(encoded)
+}
+
+/// Append an ordered, page-bounded index. Only the current page needs to keep its projected member values.
+pub(crate) fn append_pages(
+    selector: &[u8],
+    name: &str,
+    storage: &str,
+    mut values: impl Iterator<Item = Result<Value, String>>,
+    encoded: &mut Vec<u8>,
+) -> Result<(), String> {
     let description = description(selector, name, storage);
-    let mut encoded = PAGE_INDEX.to_vec();
-    let mut values = values.into_iter();
+    encoded.extend(PAGE_INDEX);
     while let Some(first) = values.next() {
         let page = std::iter::once(first)
             .chain(values.by_ref().take(WRITE_PAGE_ENTRIES - 1))
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let page = encode_graph_row(selector, &description, vec![required_value(VALUES, Value::List(page))])?;
         let length = u32::try_from(page.len()).map_err(|error| error.to_string())?;
         encoded.extend(length.to_le_bytes());
         encoded.extend(page);
     }
-    Ok(encoded)
+    Ok(())
 }
 
 /// Recover a complete section one bounded row at a time without inspecting any indexed declaration payloads.
 fn read(selector: &[u8], name: &str, storage: &str, encoded: &[u8]) -> Result<Vec<Value>, String> {
+    let mut values = Vec::new();
+    visit_pages(selector, name, storage, encoded, |value| {
+        values.push(value);
+        Ok(())
+    })?;
+    Ok(values)
+}
+
+/// Admit bounded pages in wire order and transfer each member to its typed reader without retaining earlier pages.
+pub(crate) fn visit_pages(
+    selector: &[u8],
+    name: &str,
+    storage: &str,
+    encoded: &[u8],
+    mut visit: impl FnMut(Value) -> Result<(), String>,
+) -> Result<(), String> {
     let description = description(selector, name, storage);
     let mut remaining = encoded
         .strip_prefix(PAGE_INDEX)
         .ok_or_else(|| format!("invalid {name} index"))?;
-    let mut values = Vec::new();
     while !remaining.is_empty() {
         let (header, bytes) = remaining
             .split_at_checked(4)
@@ -247,13 +274,15 @@ fn read(selector: &[u8], name: &str, storage: &str, encoded: &[u8]) -> Result<Ve
         remaining = after;
         let mut fields = decode_graph_row(page, selector, &description, 1)?;
         match fields.pop().map(|field| field.value) {
-            Some(Value::List(mut members)) if (1..=PAGE_ENTRIES).contains(&members.len()) => {
-                values.append(&mut members)
+            Some(Value::List(members)) if (1..=PAGE_ENTRIES).contains(&members.len()) => {
+                for member in members {
+                    visit(member)?;
+                }
             }
             _ => return Err(format!("invalid {name} row")),
         }
     }
-    Ok(values)
+    Ok(())
 }
 
 /// Place a byte count in the unsigned Crumb domain without truncation.
