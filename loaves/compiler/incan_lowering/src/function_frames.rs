@@ -1,6 +1,7 @@
 //! Lower one function: its body builder, frame parameters, locals, scopes, and entrypoint effects.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -13,14 +14,19 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
+use internal_models_native::namespace_nominal_records::CallableArgumentFacts;
 
 use crate::async_::{AsyncEvaluator, evaluator_name, future_type, is_future};
 use crate::attributes::native_attributes;
-use crate::call_arguments::{lacks_exclusive_parameter, owned_collection, stored_parameter_type_for_frame};
+use crate::call_arguments::{
+    declare_call_parameter_type, lacks_exclusive_parameter, owned_collection, stored_parameter_type_for_frame,
+};
+use crate::callable_values::CallableView;
 use crate::checked_values::{builder_location, indexed_location, line_starts};
 use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
+use crate::closure_evaluator::{BorrowedArgumentFrame, LiftedDeclaration};
 use crate::closures::{
-    function_pointer_storage, local_representation, parameter_representation, return_representation,
+    callable_signature, function_pointer_storage, local_representation, parameter_representation, return_representation,
     validate_callable_representation,
 };
 use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization};
@@ -32,6 +38,7 @@ use crate::frame_instances::{InstanceAbi, entry_result};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::generators::{generator_shape, producer_frame, producer_name};
+use crate::helper_sites::HelperSite;
 use crate::layout_types::native_source_type;
 use crate::list_iteration::frozen_list_snapshot_type;
 use crate::lists::list_parameter_type;
@@ -77,6 +84,7 @@ pub(crate) struct FrameDeclaration {
     signature_loans: Result<FrameSignatureLoans, String>,
     locals: Option<CheckedFrameLocals>,
     native_effects: Vec<Callee>,
+    helpers: Vec<LiftedDeclaration>,
 }
 
 /// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
@@ -89,6 +97,8 @@ struct ProducerDeclaration {
 struct CheckedFrameLocals {
     /// Return slot and source locals in checked order.
     types: Vec<PlanType>,
+    /// Final carriers whose constructors still need their provisional type during lowering.
+    final_carriers: BTreeMap<usize, PlanType>,
     /// The slots polled by this frame, in checked local numbering.
     iteration: Vec<i64>,
 }
@@ -235,22 +245,23 @@ impl<'a> FrameSelection<'a> {
         intrinsics: &[EnumDeclaration],
         role: CheckedBodyRole,
         declaration: &mut FrameDeclaration,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<ExternalFunction>, String> {
         if !self.body.nominal_instantiation.is_empty() || self.body.trait_default_instantiation.is_some() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let recorded = if role == CheckedBodyRole::Callable {
             self.program.recorded.namespace_frame(self.body)?
         } else {
             self.program.recorded.namespace_role(self.body, role)?
         };
-        declaration.native_effects = self.declared_native_uses(
+        let (effects, externals) = self.declared_native_inputs(
             intrinsics,
             &declaration.line_starts,
             recorded.as_ref().map(|record| &record.facts.demands),
         )?;
+        declaration.native_effects = effects;
         let Some(recorded) = recorded else {
-            return Ok(());
+            return Ok(externals);
         };
         let storage = &recorded.facts.demands.storage;
         if let Ok(types) = frame_local_storage(
@@ -264,11 +275,99 @@ impl<'a> FrameSelection<'a> {
             storage,
             |ty, _| ty,
         ) {
+            let mut final_carriers = BTreeMap::new();
+            let demands = &recorded.facts.demands;
+            let sites = &demands.closures;
+            let mut arguments = demands.callable_arguments.iter().peekable();
+            let pointer_storage = if sites.is_empty() {
+                Vec::new()
+            } else {
+                function_pointer_storage(self.body)
+            };
+            for (position, site) in sites.iter().enumerate() {
+                let slot = site.destination + 1;
+                let (helpers, carrier) = LiftedDeclaration::for_site(
+                    declaration.native_owner(),
+                    &types,
+                    site,
+                    pointer_storage.contains(&plan_index(slot)),
+                    self.file,
+                    &declaration.line_starts,
+                )?;
+                declaration.helpers.extend(helpers);
+                final_carriers.insert(slot, carrier);
+                while arguments.peek().is_some_and(|argument| {
+                    sites.get(position + 1).is_none_or(|next| argument.statement < next.statement)
+                }) {
+                    let Some(argument) = arguments.next() else { break };
+                    let source = sites
+                        .binary_search_by_key(&argument.source, |source| source.statement)
+                        .ok()
+                        .and_then(|position| sites.get(position));
+                    if let Some(carrier) = source.and_then(|source| final_carriers.get(&(source.destination + 1))) {
+                        self.declare_callable_argument(declaration, argument, carrier, intrinsics)?;
+                    }
+                }
+            }
             declaration.locals = Some(CheckedFrameLocals {
                 types,
+                final_carriers,
                 iteration: storage.polls.clone(),
             });
         }
+        Ok(externals)
+    }
+
+    /// Declare the borrowed envelope only when the exact checked target requires a call-owned callable input.
+    fn declare_callable_argument(
+        &self,
+        declaration: &mut FrameDeclaration,
+        argument: &CallableArgumentFacts,
+        carrier: &PlanType,
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<(), String> {
+        let Some(position) = self.program.body_indices.unique(&argument.target) else {
+            return Ok(());
+        };
+        let target = &self.module.bodies[position];
+        let Some(parameter) = target.params.get(argument.slot) else {
+            return Ok(());
+        };
+        if !target.type_parameters.is_empty() || parameter.input_access != IncanInputAccess::Inferred {
+            return Ok(());
+        }
+        let expected =
+            declare_call_parameter_type(self.program, target.into(), parameter, self.unions, intrinsics, self.file)?;
+        let PlanType::ExclusiveClosure(signature) = expected else {
+            return Ok(());
+        };
+        if !matches!(carrier, PlanType::Closure(_) | PlanType::ExclusiveClosure(_) | PlanType::BorrowingClosure(_))
+            || callable_signature(carrier)? != signature
+        {
+            return Ok(());
+        }
+        let view = CallableView::declare(carrier.clone(), &signature)?;
+        let span = indexed_location(
+            &declaration.line_starts,
+            &HirSourceSpan::new(argument.start, argument.start),
+            self.file,
+        );
+        let site = format!(
+            "{}{}",
+            HelperSite::Statement(argument.statement).suffix(),
+            HelperSite::Input(argument.slot).suffix(),
+        );
+        let borrowed = BorrowedArgumentFrame::declare(
+            declaration.native_owner(),
+            &site,
+            view.carrier().clone(),
+            &signature,
+            &span,
+        )?;
+        declaration.helpers.extend([
+            LiftedDeclaration::BorrowedArgument(borrowed.evaluator),
+            LiftedDeclaration::Constructor(borrowed.constructor),
+        ]);
         Ok(())
     }
 
@@ -339,6 +438,11 @@ impl OpenFrame<'_> {
 }
 
 impl FrameDeclaration {
+    /// Transfer each declared helper to the unit roster before granting the owning frame a body lease.
+    pub(crate) fn take_lifted_declarations(&mut self) -> Vec<LiftedDeclaration> {
+        std::mem::take(&mut self.helpers)
+    }
+
     /// Apply checked generic loan provenance to the exact ABI shared by the declaration and body readers.
     pub(crate) fn include_instance_abi(&mut self, abi: InstanceAbi) {
         if let Ok(loans) = &mut self.signature_loans {
@@ -420,7 +524,7 @@ impl FrameDeclaration {
         externals
     }
 
-    /// Lend the complete initial native storage order independently of executable locals and temporaries.
+    /// Lend the declared native storage order, including callable bindings that settle when their site runs.
     pub(crate) fn local_types(&self) -> Option<impl Iterator<Item = &PlanType>> {
         let storage = self.locals.as_ref()?;
         let (output, authored) = storage.types.split_first()?;
@@ -430,6 +534,10 @@ impl FrameDeclaration {
             .ok()?
             .as_ref()
             .map(|producer| &producer.yield_parameter.ty);
+        let authored = authored
+            .iter()
+            .enumerate()
+            .map(|(position, ty)| storage.final_carriers.get(&(position + 1)).unwrap_or(ty));
         Some(std::iter::once(output).chain(yield_type).chain(authored))
     }
 
@@ -540,6 +648,7 @@ pub(crate) fn prepare_frame_declaration(
         signature_loans: prepare_signature_loans(body, program, module, unions, intrinsics, file, type_arguments),
         locals: None,
         native_effects: Vec::new(),
+        helpers: Vec::new(),
     })
 }
 
@@ -592,6 +701,7 @@ pub(crate) fn lower_frame_body(
         signature_loans,
         locals,
         native_effects: _,
+        helpers: _,
     } = declaration;
     // ---- Executable locals and blocks ----
     let generator = !matches!(&producer, Ok(None));
@@ -815,7 +925,7 @@ fn body_builder(
         ty,
         span: indexed_location(&start.line_starts, span, file),
     };
-    let (locals, iteration_locals) = if let Some(CheckedFrameLocals { types, iteration }) = start.locals {
+    let (locals, iteration_locals) = if let Some(CheckedFrameLocals { types, iteration, .. }) = start.locals {
         let spans = std::iter::once(&body.span).chain(body.locals.iter().map(|local| &local.span));
         (
             types

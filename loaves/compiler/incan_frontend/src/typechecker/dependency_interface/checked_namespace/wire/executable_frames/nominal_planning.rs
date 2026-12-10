@@ -3,8 +3,9 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts,
-    NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    CallableArgumentFacts, ClosureFrameFacts, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver,
+    FrameStorageFacts, GenericCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
+    encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -14,7 +15,12 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| !frame.demands.field_tables.is_empty()) {
+    let version = if frames
+        .iter()
+        .any(|frame| !frame.demands.closures.is_empty() || !frame.demands.callable_arguments.is_empty())
+    {
+        NominalFrameVersion::Closure
+    } else if frames.iter().any(|frame| !frame.demands.field_tables.is_empty()) {
         NominalFrameVersion::Metadata
     } else if frames.iter().any(|frame| !frame.demands.foreign_calls.is_empty()) {
         NominalFrameVersion::Foreign
@@ -111,6 +117,22 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             FrameMemberReceiver::Token(_) => false,
         })
         || demands
+            .closures
+            .iter()
+            .any(|closure| invalid(closure.destination) || closure.captures.iter().copied().any(invalid))
+        || demands
+            .closures
+            .windows(2)
+            .any(|pair| pair[0].statement >= pair[1].statement)
+        || demands.callable_arguments.windows(2).any(|pair| pair[0].statement > pair[1].statement)
+        || demands.callable_arguments.iter().any(|argument| {
+            argument.source >= argument.statement
+                || demands
+                    .closures
+                    .binary_search_by_key(&argument.source, |closure| closure.statement)
+                    .is_err()
+        })
+        || demands
             .storage
             .polls
             .iter()
@@ -156,7 +178,73 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
                 .collect::<Result<_, _>>()?,
         ));
     }
+    if version.has_closures() {
+        fields.push(Cell::List(demands.closures.iter().map(project_closure).collect()));
+        fields.push(Cell::List(demands.callable_arguments.iter().map(project_callable_argument).collect()));
+    }
     Ok(Cell::Tuple(fields))
+}
+
+/// Bind the resolved argument slot to its earlier literal closure site.
+fn project_callable_argument(argument: &CallableArgumentFacts) -> Cell {
+    Cell::Tuple(vec![
+        argument.statement.project(),
+        argument.start.project(),
+        encode_incan_symbol_identity(&argument.target).project(),
+        argument.slot.project(),
+        argument.source.project(),
+    ])
+}
+
+/// Restore the exact callable site and checked target used to select its argument ABI.
+fn restore_callable_argument(value: Cell) -> Result<CallableArgumentFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace callable argument".into());
+    };
+    let [statement, start, target, slot, source] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace callable argument fields")?;
+    Ok(CallableArgumentFacts {
+        statement: usize::restore(statement)?,
+        start: usize::restore(start)?,
+        target: restore_identity(&String::restore(target)?)?,
+        slot: usize::restore(slot)?,
+        source: usize::restore(source)?,
+    })
+}
+
+/// Bind the closure's helper site and ABI slots without retaining an executable statement.
+fn project_closure(closure: &ClosureFrameFacts) -> Cell {
+    Cell::Tuple(vec![
+        closure.statement.project(),
+        closure.start.project(),
+        closure.destination.project(),
+        usize::project_list(&closure.captures),
+        bool::project_list(&closure.defaults),
+        closure.consumes.project(),
+        closure.send.project(),
+        closure.sync.project(),
+    ])
+}
+
+/// Restore the exact declaration of a closure's checked storage independently of its enclosing frame.
+fn restore_closure(value: Cell) -> Result<ClosureFrameFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace closure site".into());
+    };
+    let [statement, start, destination, captures, defaults, consumes, send, sync] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace closure declaration fields")?;
+    Ok(ClosureFrameFacts {
+        statement: usize::restore(statement)?,
+        start: usize::restore(start)?,
+        destination: usize::restore(destination)?,
+        captures: usize::restore_list(captures)?,
+        defaults: bool::restore_list(defaults)?,
+        consumes: bool::restore(consumes)?,
+        send: bool::restore(send)?,
+        sync: bool::restore(sync)?,
+    })
 }
 
 /// Store the selected field-table target. The wire row implies the operation, so other metadata operations
@@ -278,6 +366,20 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let (closures, callable_arguments) = if version.has_closures() {
+        let Some(Cell::List(arguments)) = fields.pop() else {
+            return Err("invalid namespace callable argument list".into());
+        };
+        let Some(Cell::List(rows)) = fields.pop() else {
+            return Err("invalid namespace closure site list".into());
+        };
+        (
+            rows.into_iter().map(restore_closure).collect::<Result<_, _>>()?,
+            arguments.into_iter().map(restore_callable_argument).collect::<Result<_, _>>()?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let field_tables = if version.has_field_tables() {
         let Some(Cell::List(rows)) = fields.pop() else {
             return Err("invalid namespace field-table list".into());
@@ -319,6 +421,8 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         runtime_calls: Vec::<(String, usize)>::restore(runtime_calls)?,
         foreign_calls,
         field_tables,
+        closures,
+        callable_arguments,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
             taking: i64::restore_list(taking)?,
@@ -446,6 +550,8 @@ mod tests {
                 runtime_calls: vec![("incan_stdlib_primitives::decode_utf8".into(), 5)],
                 foreign_calls: Vec::new(),
                 field_tables: Vec::new(),
+                closures: Vec::new(),
+                callable_arguments: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],
                     taking: vec![1],
@@ -497,6 +603,29 @@ mod tests {
         ));
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x06"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.closures.push(super::ClosureFrameFacts {
+            statement: 2,
+            start: 17,
+            destination: 1,
+            captures: vec![0],
+            defaults: vec![false],
+            consumes: false,
+            send: true,
+            sync: false,
+        });
+        frame.demands.callable_arguments.push(super::CallableArgumentFacts {
+            statement: 4,
+            start: 19,
+            target: canonical,
+            slot: 2,
+            source: 2,
+        });
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x07"));
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)

@@ -67,7 +67,10 @@ use generated_roots::{GeneratedRoot, generated_roots};
 
 #[path = "prepared_ordinary_frames.rs"]
 mod prepared_ordinary_frames;
-pub use prepared_ordinary_frames::{OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames};
+pub use prepared_ordinary_frames::{
+    CheckedDeclarationAttempt, CheckedDeclarationContinuation, OrdinaryDeclarationTables, OrdinaryFrameSignature,
+    PreparedOrdinaryFrames,
+};
 
 /// Ordinary-frame work retained while the frontend resolves only the runtime declarations that work selected.
 pub struct UnitContinuation {
@@ -339,7 +342,7 @@ fn lowered_plan(
     );
     let owner_count = owners.len();
     let finishing = Finishing {
-        template_constructors: Arc::new(template_constructors),
+        template_constructors,
         constructors,
         source_context,
         template_references,
@@ -492,7 +495,7 @@ impl Finishing<'_> {
 struct PreparedLowering {
     entry: usize,
     source_context: Arc<BodyIrModule>,
-    template_constructors: ConstructorIndex,
+    template_constructors: Arc<ConstructorIndex>,
     owners: Vec<String>,
     context: Arc<BodyIrModule>,
     nominal_instances: Vec<NominalInstance>,
@@ -581,7 +584,7 @@ fn prepared_lowering(
     Ok(PreparedLowering {
         entry,
         source_context: Arc::new(source_context),
-        template_constructors,
+        template_constructors: Arc::new(template_constructors),
         owners,
         context,
         nominal_instances,
@@ -800,6 +803,7 @@ fn resume_plan_roots(
     previous_nominal_count: usize,
     previous_model_count: usize,
     inventories: &mut Inventories,
+    pending: Option<&mut Vec<GeneratedRoot>>,
 ) -> Result<(), String> {
     let unions = collect_unions(context);
     let roots = generated_roots(
@@ -812,7 +816,7 @@ fn resume_plan_roots(
         &program.recorded,
         &unions,
         false,
-        None,
+        pending,
     )?;
     let facts = LayoutFacts::from_module(context, &constructors, &unions)?;
     let new_models = lower_model_declarations(
@@ -1017,6 +1021,7 @@ fn plan_contexts_parallel(
     validation_context: &BodyIrModule,
     retained_templates: &ConstructorIndex,
     recorded: &crate::RecordedLayouts,
+    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT")
         || std::env::var_os("INCAN_NATIVE_TIMING").is_some_and(|mode| mode == "heap");
@@ -1035,7 +1040,7 @@ fn plan_contexts_parallel(
         trace,
         &mut nominal_signatures,
         recorded,
-        None,
+        callables,
     )?;
     Ok(PlanContexts {
         source_context,

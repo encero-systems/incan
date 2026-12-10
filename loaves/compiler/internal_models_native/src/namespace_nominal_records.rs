@@ -14,6 +14,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 const ROOT: &[u8] = b"nstype\x00";
 const FOREIGN_FRAME_VERSION: &[u8] = b"NSNT\x05";
 const METADATA_FRAME_VERSION: &[u8] = b"NSNT\x06";
+const CLOSURE_FRAME_VERSION: &[u8] = b"NSNT\x07";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -70,8 +71,48 @@ pub struct FrameDemandFacts {
     pub foreign_calls: Vec<(CheckedForeignCall, usize)>,
     /// Static field-table operations and their checked source byte offsets.
     pub field_tables: Vec<(TypeMetadataTarget, usize)>,
+    /// Checked closure sites with a native capture ABI that does not read the enclosing executable.
+    pub closures: Vec<ClosureFrameFacts>,
+    /// Direct named call inputs fed by a previously declared literal closure in this frame.
+    pub callable_arguments: Vec<CallableArgumentFacts>,
     /// Which checked locals need the cursor representation of this exact frame.
     pub storage: FrameStorageFacts,
+}
+
+/// A checked closure's source site and storage roles, independent of the executable it shares with its owner.
+#[derive(Debug, PartialEq)]
+pub struct ClosureFrameFacts {
+    /// Statement position within the enclosing frame.
+    pub statement: usize,
+    /// Byte offset of the checked source location.
+    pub start: usize,
+    /// Local that receives the closure value.
+    pub destination: usize,
+    /// Checked capture-binding locals in the same order as their supplied values.
+    pub captures: Vec<usize>,
+    /// A supplied flag precedes the value of each partially bound parameter marked here.
+    pub defaults: Vec<bool>,
+    /// Whether the callback takes its captured values by ownership.
+    pub consumes: bool,
+    /// The environment is checked to be safe to send to another thread.
+    pub send: bool,
+    /// The environment is checked to be safe to share across threads.
+    pub sync: bool,
+}
+
+/// A checked argument and the earlier closure site that supplies its callable carrier.
+#[derive(Debug, PartialEq)]
+pub struct CallableArgumentFacts {
+    /// Statement position within the enclosing frame.
+    pub statement: usize,
+    /// Byte offset of the call, shared by its lending helpers.
+    pub start: usize,
+    /// Exact declaration responsible for the call's declared argument type.
+    pub target: CanonicalSymbolId,
+    /// Selected declared parameter slot, following the original binding's evaluation order.
+    pub slot: usize,
+    /// Earlier literal closure statement that produced the argument's current value.
+    pub source: usize,
 }
 
 /// Declaration-side choices for checked locals that participate in iteration.
@@ -132,17 +173,24 @@ pub enum NominalFrameVersion {
     Foreign,
     /// Additionally retains checked field-table operation targets.
     Metadata,
+    /// Additionally retains the callable sites whose storage ABI is proved by checked locals.
+    Closure,
 }
 
 impl NominalFrameVersion {
     /// Whether this row carries exact foreign ABI declarations.
     pub fn has_foreign(self) -> bool {
-        matches!(self, Self::Foreign | Self::Metadata)
+        matches!(self, Self::Foreign | Self::Metadata | Self::Closure)
     }
 
     /// Whether this row carries checked field-table declarations.
     pub fn has_field_tables(self) -> bool {
-        matches!(self, Self::Metadata)
+        matches!(self, Self::Metadata | Self::Closure)
+    }
+
+    /// Whether this row lends checked closure sites before opening executable statements.
+    pub fn has_closures(self) -> bool {
+        matches!(self, Self::Closure)
     }
 }
 
@@ -168,6 +216,14 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
             "incan.compiler.namespace-nominal-frames/6",
             format!("{foreign},list<tuple<string,string,enum@b0e0f36c4c22,u64>>"),
         ),
+        NominalFrameVersion::Closure => (
+            "incan.compiler.namespace-nominal-frames/7",
+            format!(
+                "{},list<tuple<string,string,enum@b0e0f36c4c22,u64>>,{},list<tuple<u64,u64,string,u64,u64>>",
+                foreign,
+                "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean>>",
+            ),
+        ),
     };
     descriptions.push(model_description(
         ROOT,
@@ -191,6 +247,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::Foreign));
         static METADATA_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::Metadata));
+        static CLOSURE_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::Closure));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -207,10 +265,18 @@ impl NominalFrameVersion {
                 "namespace nominal frames with field tables",
             )
         });
+        static CLOSURE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &CLOSURE_DESCRIPTIONS,
+                "namespace nominal frames with closure sites",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
             Self::Metadata => (&METADATA_DESCRIPTIONS, &METADATA_READER),
+            Self::Closure => (&CLOSURE_DESCRIPTIONS, &CLOSURE_READER),
         }
     }
 
@@ -220,6 +286,7 @@ impl NominalFrameVersion {
             Self::Storage => &[],
             Self::Foreign => FOREIGN_FRAME_VERSION,
             Self::Metadata => METADATA_FRAME_VERSION,
+            Self::Closure => CLOSURE_FRAME_VERSION,
         }
     }
 }
@@ -240,7 +307,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(METADATA_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(CLOSURE_FRAME_VERSION) {
+        (NominalFrameVersion::Closure, row)
+    } else if let Some(row) = encoded.strip_prefix(METADATA_FRAME_VERSION) {
         (NominalFrameVersion::Metadata, row)
     } else if let Some(row) = encoded.strip_prefix(FOREIGN_FRAME_VERSION) {
         (NominalFrameVersion::Foreign, row)

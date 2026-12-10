@@ -268,7 +268,7 @@ pub fn lower_closure(
         operands.push(operand);
         capture_types.push(ty);
     }
-    let name = format!("__incan_closure_{}{}", builder.name, builder.helper_site_suffix());
+    let name = lifted_closure_name(&builder.name, &builder.helper_site_suffix());
     let boxed = !capture_types.is_empty() || is_owned_callable(&place_type(&builder.locals, &target));
     let constructor = boxed.then(|| {
         let (send, sync) = prepare_environment_storage(builder, &target, &capture_types, closure, &signature, &flags)?;
@@ -313,6 +313,11 @@ pub fn lower_closure(
         flags,
         span,
     )
+}
+
+/// Bind the lifted evaluator to its parent and the original checked helper site.
+pub(crate) fn lifted_closure_name(owner: &str, site: &str) -> String {
+    format!("__incan_closure_{owner}{site}")
 }
 
 /// Select the boxed environment's native bounds before lowering its lifted evaluator.

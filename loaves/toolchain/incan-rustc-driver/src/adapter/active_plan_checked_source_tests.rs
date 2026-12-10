@@ -134,14 +134,10 @@ impl NativeBodySource for CheckedFrames {
     fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
         let function = self.native.claim(position, declarations)?;
         if let Some(types) = &self.local_types[position] {
-            assert!(
-                function
-                    .locals
-                    .iter()
-                    .take(types.len())
-                    .map(|local| &local.ty)
-                    .eq(types)
-            );
+            assert!(function.locals.len() >= types.len());
+            for (slot, (local, declared)) in function.locals.iter().zip(types).enumerate() {
+                assert_eq!(&local.ty, declared, "native storage at {} slot {slot}", function.name);
+            }
         }
         self.requested.lock().map_err(|why| why.to_string())?.push(position);
         Ok(function)
@@ -1315,11 +1311,11 @@ fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(
     Ok(())
 }
 
-/// Literal cells and a module's computed runner have independent declarations and demand order.
+/// Literal cells, the computed runner, and a checked runtime call declare their inputs before executable demand.
 #[test]
 fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(), Box<dyn std::error::Error>> {
     let source = concat!(
-        "def seed() -> int:\n    return 17\n\nstatic VALUE: int = seed()\n",
+        "def seed() -> int:\n    print()\n    return 17\n\nstatic VALUE: int = seed()\n",
         "static ITEMS: list[int] = [1, 2]\n",
         "static COUNTS: dict[str, int] = {\"row\": 2}\n",
     );

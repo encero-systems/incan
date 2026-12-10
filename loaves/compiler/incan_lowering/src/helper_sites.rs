@@ -35,6 +35,13 @@ impl HelperSite {
             Self::Variant(index) => write!(name, "_v{index}"),
         };
     }
+
+    /// Name a helper belonging to one direct statement, before its enclosing frame emits native storage.
+    pub(crate) fn suffix(self) -> String {
+        let mut suffix = String::new();
+        self.append(&mut suffix);
+        suffix
+    }
 }
 
 impl Builder {

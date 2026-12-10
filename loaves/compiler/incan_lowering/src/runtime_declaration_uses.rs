@@ -168,13 +168,12 @@ mod tests {
     use incan_semantics_core::{CompilerNodeId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind};
 
     use super::*;
-    use crate::builtin_calls::VALIDATE_RANGE;
+    use crate::frame_runtime::{MAKE_VALIDATION_ERROR, VALIDATE_RANGE};
     use crate::nominal_frames::namespace_nominal_frames;
     use crate::program_context::synthetic_program_context;
     use crate::program_entries::no_emitted_frames;
     use crate::runtime_calls::ordinary_runtime_requirements;
     use crate::tests::bodies::empty_body;
-    use crate::validation_errors::MAKE_VALIDATION_ERROR;
 
     /// A role-specific helper contributes its checked source position without opening executable storage.
     fn checked_helper(identity: &CanonicalSymbolId, name: &str, helper: HelperOp, arity: i64, start: usize) -> Body {

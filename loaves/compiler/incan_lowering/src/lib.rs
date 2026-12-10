@@ -210,8 +210,8 @@ pub use closure_constructor::ClosureConstructor;
 pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use lowering::{
-    OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames, ReadyUnit, UnitAttempt,
-    UnitContinuation, UnitPlanning,
+    CheckedDeclarationAttempt, CheckedDeclarationContinuation, OrdinaryDeclarationTables, OrdinaryFrameSignature,
+    PreparedOrdinaryFrames, ReadyUnit, UnitAttempt, UnitContinuation, UnitPlanning,
 };
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
 pub use namespace_executable::{
