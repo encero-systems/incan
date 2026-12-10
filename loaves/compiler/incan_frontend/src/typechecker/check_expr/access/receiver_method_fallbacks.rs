@@ -282,10 +282,14 @@ impl TypeChecker {
         use incan_lang::lang::{magic_methods, stdlib};
         use magic_methods::MagicMethodId;
 
-        let protocol = match (magic_methods::from_str(call.method)?, receiver_surface) {
-            (MagicMethodId::Walk, MemberBindingSurface::Instance) => stdlib::WALK_TRAIT,
-            (MagicMethodId::Reconstruct, MemberBindingSurface::Type) => stdlib::RECONSTRUCT_TRAIT,
-            _ => return None,
+        let protocol = match (call.method, receiver_surface) {
+            (stdlib::CRUMBLE_METHOD, MemberBindingSurface::Instance)
+            | (stdlib::FROM_CRUMB_METHOD, MemberBindingSurface::Type) => stdlib::CRUMB_TRAIT,
+            (method, surface) => match (magic_methods::from_str(method)?, surface) {
+                (MagicMethodId::Walk, MemberBindingSurface::Instance) => stdlib::WALK_TRAIT,
+                (MagicMethodId::Reconstruct, MemberBindingSurface::Type) => stdlib::RECONSTRUCT_TRAIT,
+                _ => return None,
+            },
         };
         let (receiver, shared_receiver) = match receiver_ty {
             ResolvedType::Ref(inner) => (inner.as_ref(), true),

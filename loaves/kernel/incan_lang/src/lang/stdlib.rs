@@ -61,6 +61,15 @@ pub const WALK_TRAIT: &str = "Walk";
 /// The stored-state reconstruction trait.
 pub const RECONSTRUCT_TRAIT: &str = "Reconstruct";
 
+/// Declaring module and member spellings for the primitive Crumb conversion trait.
+pub const PRIMITIVE_CRUMB_VALUE_MODULE: &[&str] = &["primitives", "crumb", "typed_value"];
+/// The automatic typed Crumb codec trait.
+pub const CRUMB_TRAIT: &str = "Crumb";
+/// Encode a checked stored value.
+pub const CRUMBLE_METHOD: &str = "crumble";
+/// Reconstruct the selected checked type from a retained Crumb value.
+pub const FROM_CRUMB_METHOD: &str = "from_crumb";
+
 /// Primitive reflection carrier returned by the generated stored shape member.
 pub const SHAPE_INFO: &str = "ShapeInfo";
 

@@ -10,7 +10,7 @@ use crate::symbols::{ResolvedType, TypeBoundInfo, TypeInfo};
 use crate::typechecker::TypeChecker;
 use crate::typechecker::helpers::collection_type_id;
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
-use incan_lang::lang::stdlib::{self, PRIMITIVE_REFLECTION_MODULE, STDLIB_ROOT};
+use incan_lang::lang::stdlib::{self, PRIMITIVE_CRUMB_VALUE_MODULE, PRIMITIVE_REFLECTION_MODULE, STDLIB_ROOT};
 use incan_lang::lang::types::{collections::CollectionTypeId, numerics};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
@@ -19,20 +19,22 @@ impl TypeChecker {
     fn stored_protocol_bound_name(&self, bound: &TypeBoundInfo) -> Option<&'static str> {
         if !matches!(
             Self::type_bound_source_name(bound),
-            stdlib::WALK_TRAIT | stdlib::RECONSTRUCT_TRAIT
+            stdlib::WALK_TRAIT | stdlib::RECONSTRUCT_TRAIT | stdlib::CRUMB_TRAIT
         ) || !bound.type_args.is_empty()
         {
             return None;
         }
         let (origin, name) = self.bound_trait_declaration_key(self.type_bound_identity(bound)?);
-        if !matches!(origin, SymbolOrigin::Package { library, module_path }
-            if library == stdlib::STDLIB_PRIMITIVES_LOAF && module_path.as_slice() == PRIMITIVE_REFLECTION_MODULE)
-        {
+        let SymbolOrigin::Package { library, module_path } = origin else {
+            return None;
+        };
+        if library != stdlib::STDLIB_PRIMITIVES_LOAF {
             return None;
         }
-        match name.as_str() {
-            stdlib::WALK_TRAIT => Some(stdlib::WALK_TRAIT),
-            stdlib::RECONSTRUCT_TRAIT => Some(stdlib::RECONSTRUCT_TRAIT),
+        match (name.as_str(), module_path.as_slice()) {
+            (stdlib::WALK_TRAIT, path) if path == PRIMITIVE_REFLECTION_MODULE => Some(stdlib::WALK_TRAIT),
+            (stdlib::RECONSTRUCT_TRAIT, path) if path == PRIMITIVE_REFLECTION_MODULE => Some(stdlib::RECONSTRUCT_TRAIT),
+            (stdlib::CRUMB_TRAIT, path) if path == PRIMITIVE_CRUMB_VALUE_MODULE => Some(stdlib::CRUMB_TRAIT),
             _ => None,
         }
     }
@@ -78,10 +80,13 @@ impl TypeChecker {
         method: &str,
         span: Span,
     ) -> Option<CompileError> {
-        let name = match magic_methods::from_str(method)? {
-            MagicMethodId::Walk | MagicMethodId::Shape => stdlib::WALK_TRAIT,
-            MagicMethodId::Reconstruct => stdlib::RECONSTRUCT_TRAIT,
-            _ => return None,
+        let name = match method {
+            stdlib::CRUMBLE_METHOD | stdlib::FROM_CRUMB_METHOD => stdlib::CRUMB_TRAIT,
+            _ => match magic_methods::from_str(method)? {
+                MagicMethodId::Walk | MagicMethodId::Shape => stdlib::WALK_TRAIT,
+                MagicMethodId::Reconstruct => stdlib::RECONSTRUCT_TRAIT,
+                _ => return None,
+            },
         };
         let bound = Self::generated_stored_bound(name);
         let failure = self.visit_stored_protocol(ty, &bound).err()?;
@@ -97,13 +102,18 @@ impl TypeChecker {
 
     /// A concrete generated call uses the same standard bound as calls through generic parameters.
     pub(in crate::typechecker) fn generated_stored_bound(name: &str) -> TypeBoundInfo {
+        let module = if name == stdlib::CRUMB_TRAIT {
+            PRIMITIVE_CRUMB_VALUE_MODULE
+        } else {
+            PRIMITIVE_REFLECTION_MODULE
+        };
         TypeBoundInfo {
             name: name.into(),
             source_name: Some(name.into()),
             type_args: Vec::new(),
             module_path: Some(
                 std::iter::once(STDLIB_ROOT)
-                    .chain(PRIMITIVE_REFLECTION_MODULE.iter().copied())
+                    .chain(module.iter().copied())
                     .map(str::to_owned)
                     .collect(),
             ),
@@ -128,7 +138,7 @@ impl TypeChecker {
             TypeInfo::Newtype(newtype) if !newtype.is_rusttype => &newtype.methods,
             _ => return None,
         };
-        if writes_stored_protocol(methods) {
+        if trait_name != stdlib::CRUMB_TRAIT && writes_stored_protocol(methods) {
             return None;
         }
         let bound = Self::generated_stored_bound(trait_name);
@@ -138,9 +148,11 @@ impl TypeChecker {
     /// Check the concrete stored graph. A recursive declaration can refer back to itself once its arguments
     /// are checked, and each successful closed instantiation is reused within this proof.
     fn visit_stored_protocol(&self, ty: &ResolvedType, bound: &TypeBoundInfo) -> Result<(), StoredProtocolFailure> {
+        let reconstruct = (Self::type_bound_source_name(bound) == stdlib::CRUMB_TRAIT)
+            .then(|| Self::generated_stored_bound(stdlib::RECONSTRUCT_TRAIT));
         StoredProtocolVisit {
             checker: self,
-            bound,
+            bound: reconstruct.as_ref().unwrap_or(bound),
             root: ty,
             path: String::new(),
             active: HashSet::new(),
