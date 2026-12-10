@@ -279,7 +279,7 @@ impl TypeChecker {
 
     /// Project a retained trait path to the exact owning declaration. A package-qualified path already names its
     /// library and declaring module, including while that package is being built and has no installed manifest.
-    fn bound_trait_declaration_key(&self, (path, name): (Vec<String>, String)) -> (SymbolOrigin, String) {
+    pub(super) fn bound_trait_declaration_key(&self, (path, name): (Vec<String>, String)) -> (SymbolOrigin, String) {
         if let Some(identity) = self
             .loaf_member_identity(&path, &name)
             .or_else(|| self.dependency_member_identity(&crate::ast::ImportPath::simple(path.clone()), &name))

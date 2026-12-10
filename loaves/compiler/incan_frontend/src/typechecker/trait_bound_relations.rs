@@ -25,6 +25,7 @@ use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::canonical_module_identity;
 
 mod explicit_bounds;
+mod stored_protocol;
 mod temporary_capabilities;
 mod type_param_and_nominal_bounds;
 

@@ -46,6 +46,18 @@ pub const STDLIB_WEB_FROM_REQUEST_PARTS_TRAIT: &str = "FromRequestParts";
 /// `std.reflection` module name.
 pub const STDLIB_REFLECTION: &str = "reflection";
 
+/// Owning Loaf of the primitive reflection protocols and carriers.
+pub const STDLIB_PRIMITIVES_LOAF: &str = "incan_stdlib_primitives";
+
+/// Declaring module of the primitive reflection protocols and carriers, without the standard import root.
+pub const PRIMITIVE_REFLECTION_MODULE: &[&str] = &["primitives", STDLIB_REFLECTION];
+
+/// The typed stored-value traversal trait.
+pub const WALK_TRAIT: &str = "Walk";
+
+/// The stored-state reconstruction trait.
+pub const RECONSTRUCT_TRAIT: &str = "Reconstruct";
+
 /// `std::this` module name (`import this`).
 pub const STDLIB_THIS: &str = "this";
 
