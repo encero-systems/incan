@@ -176,6 +176,12 @@ fn selected_body_roles_share_a_roster_without_sharing_authority() -> Result<(), 
     };
     let mut recorded = RecordedLayouts::default();
     recorded.record_plan_frames("app", Vec::new(), namespace_nominal_frames(&module), "test".into())?;
+    let duplicate = recorded.record_plan_frames("app", Vec::new(), Vec::new(), "other".into());
+    assert!(matches!(duplicate, Err(reason) if reason.contains("multiple namespace Plan witness rosters")));
+    assert_eq!(
+        recorded.positioned_revision("app").map(|(revision, _)| revision),
+        Some("test")
+    );
 
     let mut published_bytes = Vec::new();
     let published_lease = recorded

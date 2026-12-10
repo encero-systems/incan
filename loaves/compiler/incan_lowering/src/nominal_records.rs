@@ -15,7 +15,7 @@ use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, SymbolOrigin};
 use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
@@ -259,12 +259,15 @@ impl RecordedLayouts {
         Ok(())
     }
 
-    /// A module gets exactly one producer roster in this request, including an explicitly empty roster.
+    /// Admit a module's single producer roster, including an empty roster, before replacing any existing authority.
     fn add_plan_frames(&mut self, module: &str, frames: RecordedPlanFrames) -> Result<(), String> {
-        if self.frames.insert(module.to_owned(), Arc::new(frames)).is_some() {
-            return Err("multiple namespace Plan witness rosters for one selected module".into());
+        match self.frames.entry(module.to_owned()) {
+            Entry::Vacant(slot) => {
+                slot.insert(Arc::new(frames));
+                Ok(())
+            }
+            Entry::Occupied(_) => Err("multiple namespace Plan witness rosters for one selected module".into()),
         }
-        Ok(())
     }
 
     /// Borrow the already authenticated input of one declaration in the selected source graph.
