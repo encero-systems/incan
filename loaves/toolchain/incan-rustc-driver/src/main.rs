@@ -220,15 +220,28 @@ fn unit_schema(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Write the editor's Loaf index of a unit (`incan.editor-loaves/1`) to OUTPUT: every Loaf its compilation reaches,
-/// with the public modules and members its imports complete and hover.
+/// Write the editor's Loaf index, or the selected compiled callable's signature, to OUTPUT.
 fn editor_loaves(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let [unit, output] = arguments else {
-        return Err(USAGE.into());
+    let (unit, output, selection) = match arguments {
+        [unit, output] => (unit, output, None),
+        [unit, output, library, module, name] => (unit, output, Some((library, module, name))),
+        _ => return Err(USAGE.into()),
     };
     let unit = UnitDescription::read(Path::new(unit)).map_err(|error| error.message)?;
-    let loaves = incan_driver::check::editor_loaves(&unit).map_err(|error| error.message)?;
-    std::fs::write(output, serde_json::to_vec(&loaves)?)?;
+    let bytes = if let Some((library, module, name)) = selection {
+        let module = module
+            .split('.')
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let signature = incan_driver::check::editor_callable_signature(&unit, library, &module, name)
+            .map_err(|error| error.message)?;
+        serde_json::to_vec(&signature)?
+    } else {
+        let loaves = incan_driver::check::editor_loaves(&unit).map_err(|error| error.message)?;
+        serde_json::to_vec(&loaves)?
+    };
+    std::fs::write(output, bytes)?;
     Ok(())
 }
 

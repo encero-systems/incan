@@ -107,6 +107,45 @@ pub def test_a_hover_answers_an_imported_signature_from_the_editor_views_records
     return Ok(None)
 
 
+pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Result[None, str]:
+    """Hover on an inferred generic call uses the published signature of its aliased Incan path dependency (#4296)."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    app = root.joinpath("app")
+    provider = root.joinpath("provider")
+    io_result(app.joinpath("src").mkdir(true, true))?
+    io_result(provider.joinpath("src").mkdir(true, true))?
+    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["app", "provider"]\n')?
+    write(
+        app.joinpath("loaf.toml"),
+        '[project]\nname = "app"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n'
+        + '[dependencies]\ncrumb_probe = { path = "../provider" }\n',
+    )?
+    write(provider.joinpath("loaf.toml"), '[project]\nname = "provider"\nversion = "0.1.0"\n')?
+    write(
+        provider.joinpath("src/lib.incn"),
+        "pub model Price:\n    pub cents: int\n\npub def read[T](value: T) -> T:\n    return value\n",
+    )?
+    source = app.joinpath("src/main.incn")
+    write(
+        source,
+        "from pub::crumb_probe import Price, read\n\ndef main() -> None:\n"
+        + "    println(str(read(Price(cents=1999)).cents))\n",
+    )?
+    store = root.joinpath("store")
+    ran = records_run(binary, source, store, profile="release")
+    hovered = overlay_with(binary, source, source, store, ["--profile", "release", "--hover", "4:18"])
+    if store.exists():
+        stop_engine(binary, store)?
+    _, stdout = ran?
+    assert stdout == "1999\n", stdout
+    answer = hovered?
+    signature = required_text(answer, "hover")?
+    assert signature == "pub def read[T](value: T) -> T:", signature
+    return Ok(None)
+
+
 pub def test_a_keystroke_checks_only_the_function_it_edits() -> Result[None, str]:
     """After a build, an overlay that edits one function's body checks that body and restores every other one."""
     scratch = scratch_directory()?
@@ -293,12 +332,13 @@ def overlay_with(binary: str, source: Path, buffer: Path, store: Path, options: 
     return parse(text).map_err((error) => f"{error.message()}: stdout={text} stderr={decoded(outcome.stderr)}")
 
 
-def records_run(binary: str, source: Path, store: Path) -> Result[tuple[JsonValue, str], str]:
+def records_run(binary: str, source: Path, store: Path, profile: str = "debug") -> Result[tuple[JsonValue, str], str]:
     """Run the program through the records engine against the store, returning its proof report and its output."""
     outcome = Command
         .new(binary)
         .arg("run")
         .arg(source.0)
+        .args(["--profile", profile])
         .arg("--engine-report")
         .env("INCAN_BAKERY", store.0)
         .output()
