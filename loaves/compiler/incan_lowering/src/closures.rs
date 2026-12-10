@@ -377,6 +377,7 @@ pub fn reference_capture(ty: &PlanType) -> bool {
             | PlanType::ModelRef(..)
             | PlanType::EnumRef(..)
             | PlanType::TupleRef(_)
+            | PlanType::ZipIteratorRef(..)
             | PlanType::ScalarRef(_)
     )
 }

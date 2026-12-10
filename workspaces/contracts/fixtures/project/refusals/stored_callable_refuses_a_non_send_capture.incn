@@ -1,0 +1,23 @@
+# behavior: a callable that captures a value which is not thread-safe cannot become a stored view, and the refusal names the capture (#1752)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[INCAN-T0148]: Captured value 'counter'
+#   is not `Sync`, so this callable cannot be stored
+#   Capture a value that is `Sync`
+
+from rust::std::cell import Cell
+
+
+model Source:
+    next: Callable[() -> int]
+
+
+def build() -> Source:
+    counter = Cell.new(3)
+    return Source(next=() => counter.get())
+
+
+def main() -> None:
+    println(build().next())

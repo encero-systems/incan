@@ -218,7 +218,8 @@ pub def store_identity(root: Path) -> Result[str, StoreError]:
         Err(error) =>
             if identity.exists():
                 return Err(error)
-    generated = hexlify(session_id().map_err((detail) => failure(StoreFailure.Io, identity.value, detail))?)
+    location = identity.value
+    generated = hexlify(session_id().map_err((detail) => failure(StoreFailure.Io, location, detail))?)
     place_synced(identity, (generated + "\n").encode("utf-8"))?
     sync_directory(root)?
     return Ok(generated)

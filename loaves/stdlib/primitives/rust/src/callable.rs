@@ -20,16 +20,20 @@ mod environment {
 }
 
 /// A callable that may be invoked repeatedly through shared access.
+///
+/// A stored callable crosses threads with the value that holds it, as any other stored value does, so its
+/// environment must be `Send`, and `Sync` when it is shared. The supertraits state that contract on the erased view,
+/// so a callable erased into a `Shared` view must already satisfy it.
 #[rustc_paren_sugar]
-pub trait Shared<Args: Tuple>: Fn<Args> + Mutable<Args> + environment::CloneEnvironment {}
+pub trait Shared<Args: Tuple>: Fn<Args> + Mutable<Args> + environment::CloneEnvironment + Sync {}
 
-impl<Args: Tuple, F: Fn<Args> + Clone> Shared<Args> for F {}
+impl<Args: Tuple, F: Fn<Args> + Clone + Send + Sync> Shared<Args> for F {}
 
 /// A callable that may be invoked repeatedly through exclusive access.
 #[rustc_paren_sugar]
-pub trait Mutable<Args: Tuple>: FnMut<Args> {}
+pub trait Mutable<Args: Tuple>: FnMut<Args> + Send {}
 
-impl<Args: Tuple, F: FnMut<Args>> Mutable<Args> for F {}
+impl<Args: Tuple, F: FnMut<Args> + Send> Mutable<Args> for F {}
 
 /// Own an erased callable using the layout of its box. The object supplies its own invocation and drop vtables.
 #[repr(transparent)]

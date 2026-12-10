@@ -49,6 +49,7 @@ pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
 mod stored_callable_contracts;
+mod stored_callable_threads;
 mod stored_callables;
 pub(crate) use body_check::BodyIrBaselineInputs;
 #[cfg(test)]

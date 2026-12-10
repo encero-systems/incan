@@ -91,7 +91,8 @@ pub use mutability::{
     reassignment_without_mut, rust_callback_capture_missing_auto_trait, self_mutation_requires_mut_self,
     self_mutation_without_mut, shared_native_field_to_mut_parameter, static_dependency_cycle,
     static_initializer_requires_earlier_static, static_initializer_static_write_not_allowed,
-    uncopyable_argument_to_mut_parameter, writable_binding_of_copied_element, writable_binding_of_read_only_place,
+    stored_callable_capture_not_thread_safe, uncopyable_argument_to_mut_parameter, writable_binding_of_copied_element,
+    writable_binding_of_read_only_place,
 };
 pub use symbols_and_decorators::{
     StoredTypeParamOwner, ambiguous_import_binding, call_unpack_without_rest, decorator_factory_not_callable,

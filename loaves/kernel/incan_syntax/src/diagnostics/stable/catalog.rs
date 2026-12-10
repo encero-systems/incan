@@ -1042,7 +1042,27 @@ const BARE_CALLABLE_SIGNATURE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/functions/"),
 };
 
+const STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0148",
+    title: "Stored callable captures a value that is not thread-safe",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A closure that captures a value that is not Send, or not Sync for a shared view, cannot be stored.",
+    explanation: "A callable held in a field, a container, a return or a static is a stored value. Like any stored value it can sit in a static or move to another thread, so every value its closure captures must be Send, and Sync when the stored view is shared. The same closure can still be called directly or passed through a generic Callable bound. The diagnostic names the captured value and its type.",
+    examples: &[
+        "model Source:\n    next: Callable[() -> int]\n\ndef numbers() -> Generator[int]:\n    yield 1\n\ndef build() -> Source:\n    items = numbers()\n    return Source(next=() => items.next_value())",
+    ],
+    common_causes: &[
+        "Capturing a generator, a thread-bound Rust handle or another value without Send or Sync evidence in a callable that is then stored.",
+    ],
+    fixes: &[
+        "Capture a thread-safe value, or take the callable through a generic Callable bound instead of storing it.",
+    ],
+    docs_url: Some("https://encero-systems.github.io/incan/language/reference/functions/"),
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE,
     BARE_CALLABLE_SIGNATURE,
     INVALID_CALLABLE_SIGNATURE,
     OWNERSHIP_BOUNDARY_UNPROVABLE,

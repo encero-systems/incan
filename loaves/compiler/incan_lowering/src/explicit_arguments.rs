@@ -31,6 +31,8 @@ pub fn reference_contract(ty: &PlanType) -> Result<(PlanType, bool), String> {
         PlanType::EnumMutRef(owner, name) => (PlanType::Enum(*owner, name.clone()), true),
         PlanType::TupleRef(elements) => (PlanType::Tuple(elements.clone()), false),
         PlanType::TupleMutRef(elements) => (PlanType::Tuple(elements.clone()), true),
+        PlanType::ZipIteratorRef(left, right) => (PlanType::ZipIterator(left.clone(), right.clone()), false),
+        PlanType::ZipIteratorMutRef(left, right) => (PlanType::ZipIterator(left.clone(), right.clone()), true),
         PlanType::ListRef(leaf, depth) => (PlanType::List(leaf.clone(), *depth), false),
         PlanType::ListMutRef(leaf, depth) => (PlanType::List(leaf.clone(), *depth), true),
         PlanType::SetRef(leaf) => (PlanType::Set(leaf.clone()), false),

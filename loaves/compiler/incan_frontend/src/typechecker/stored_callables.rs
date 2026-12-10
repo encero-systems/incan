@@ -423,6 +423,7 @@ impl TypeChecker {
             self.capturing_callables.checked_storage_inputs.insert(expression.span);
             return true;
         }
+        self.refuse_unshareable_stored_callable(expression, actual, receiver);
         if matches!(boundary, StoredBoundary::Returned) && receiver != CallableReceiver::Consuming {
             self.record_stored_callable_return(expression, actual, receiver);
         } else if receiver == CallableReceiver::Mutable
