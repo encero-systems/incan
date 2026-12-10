@@ -1,6 +1,6 @@
 //! Indexed declarations shared by compact preflight and the rustc adapter.
 
-use incan_mir_plan_native::{FunctionSlot, GenericLoan, Local, ZipCarrier, fold_native_type};
+use incan_mir_plan_native::{FunctionSlot, GenericLoan, Local, ZipCarrier, fold_native_callee, fold_native_type};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
@@ -122,14 +122,21 @@ impl TryFrom<(incan_lowering::OrdinaryFrameSignature<'_>, i64)> for CallableHead
         for loan in &mut generic_loans {
             loan.ty = fold_native_type(&loan.ty, source_enums)?;
         }
+        let place_callee = |declared: Option<&Callee>| -> Result<Option<Callee>, String> {
+            let Some(mut callee) = declared.cloned() else {
+                return Ok(None);
+            };
+            fold_native_callee(&mut callee, source_enums)?;
+            Ok(Some(callee))
+        };
         Ok(Self {
             name: signature.name.to_owned(),
             parameters,
             return_type,
             is_async: signature.is_async,
             span: signature.span.clone(),
-            future_callee: None,
-            generator_spawn: signature.generator_spawn.cloned(),
+            future_callee: place_callee(signature.future_callee)?,
+            generator_spawn: place_callee(signature.generator_spawn)?,
             attributes: signature.attributes.to_vec(),
             signature_lifetimes: signature.signature_lifetimes.to_vec(),
             generic_loans,

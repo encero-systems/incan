@@ -16,7 +16,7 @@ use incan_semantics_core::{
 };
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
-use crate::async_::{AsyncEvaluator, async_entry, async_test_name, evaluator_name};
+use crate::async_::{AsyncEvaluator, BoxedFutureDeclaration, async_entry, async_test_name, evaluator_name};
 use crate::body_index::BodyIndex;
 use crate::body_positions::indexed_body_positions;
 use crate::checked_values::{indexed_location, location};
@@ -266,7 +266,7 @@ fn lower_ordinary_module_frames(
         let wrappers = prepared.unwrap_or_else(|| wrappers.prepare(AsyncEvaluator::from(&*function), intrinsics));
         inventories.functions.push(function);
         if let Some(constructor) = wrappers.export {
-            inventories.functions.push(constructor?.into());
+            inventories.functions.push(constructor.lower().into());
         }
         emitted_frames.record(body, position);
         let helper_count = synthesized.len();
@@ -1054,7 +1054,7 @@ type AsyncEntry = (Function, Function, ExternalFunction);
 
 /// Entries are committed in their original positions, so an earlier frame refusal still wins.
 struct AsyncWrappers {
-    export: Option<Result<Function, String>>,
+    export: Option<BoxedFutureDeclaration>,
     entry: Option<Result<AsyncEntry, String>>,
 }
 
@@ -1062,7 +1062,7 @@ impl AsyncWrapperSelection {
     /// Select wrapper names using the unit and checked source roles.
     fn new(context: &BodyIrModule, body: &Body, kind: &str, in_entry: bool, tests: &[String]) -> Self {
         Self {
-            export: (kind == "library" && body.is_async).then(|| function_name(context, body)),
+            export: async_export_name(context, body, kind),
             entry: async_entry_name(context, body, in_entry, tests),
         }
     }
@@ -1077,6 +1077,11 @@ impl AsyncWrapperSelection {
             entry: self.entry.as_ref().map(|name| async_entry(evaluator, intrinsics, name)),
         }
     }
+}
+
+/// Select the canonical boxed constructor of a library's checked async evaluator.
+pub(crate) fn async_export_name(context: &BodyIrModule, body: &Body, kind: &str) -> Option<String> {
+    (kind == "library" && body.is_async).then(|| function_name(context, body))
 }
 
 /// The few selected source names a complete native Plan needs after releasing its checked context.

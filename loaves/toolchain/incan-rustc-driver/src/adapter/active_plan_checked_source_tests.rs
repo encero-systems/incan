@@ -19,6 +19,7 @@ use incan_lowering::{
 use incan_mir_plan_native::{FunctionSlot, Plan, PositionedFunction, fold_native_frame, source_span};
 use incan_semantics_core::body_ir::BodyIrModule;
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
+use rustc_hir::def::DefKind;
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
 use serde::{Deserialize, Serialize};
@@ -28,9 +29,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-const OWNERS: [&str; 2] = ["zeta", "alpha"];
-const SOURCE: &str =
-    "enum Shade:\n    Low\n\ndef zeta() -> int:\n    return 17\n\ndef alpha() -> Option[int]:\n    return Some(23)\n";
+const OWNERS: [&str; 3] = ["zeta", "__incan_async_body_alpha", "alpha"];
+const SOURCE: &str = "enum Shade:\n    Low\n\ndef zeta() -> int:\n    return 17\n\nasync def alpha() -> Option[int]:\n    return Some(23)\n";
 const FRESH_FIXTURE: &str = "INCAN_CHECKED_MIR_TEST_FIXTURE";
 
 /// Test transport of existing declaration records and the checked archive's independently issued receipt.
@@ -216,8 +216,23 @@ impl RustcCallbacks for CheckedQueries {
                 .item(tcx, OWNERS[position])
                 .and_then(|owner| owner.as_local())
                 .unwrap_or_else(|| tcx.dcx().fatal("ordinary checked fixture owner is not declared"));
-            tcx.mir_built(owner);
+            let body = if position == 1 {
+                tcx.hir_body_owners()
+                    .find(|candidate| {
+                        tcx.def_kind(*candidate) == DefKind::Closure
+                            && tcx.parent(candidate.to_def_id()).as_local() == Some(owner)
+                    })
+                    .unwrap_or_else(|| tcx.dcx().fatal("async evaluator coroutine is not declared"))
+            } else {
+                owner
+            };
+            tcx.mir_built(body);
         }
+        let boxed = reader
+            .item(tcx, OWNERS[2])
+            .and_then(|owner| owner.as_local())
+            .unwrap_or_else(|| tcx.dcx().fatal("async export constructor is not declared"));
+        tcx.mir_built(boxed);
         let observed = self
             .checked
             .requested

@@ -93,6 +93,11 @@ pub fn fold_native_type(ty: &PlanType, source_enums: i64) -> Result<PlanType, St
     remap_type(ty, &mut folding_remap(source_enums))
 }
 
+/// Place a declared callee against the same source enum prefix as its callable and executable.
+pub fn fold_native_callee(callee: &mut Callee, source_enums: i64) -> Result<(), String> {
+    fold_callee(callee, &mut folding_remap(source_enums))
+}
+
 /// Fold every function, model, enum and external of a unit in place through one fold.
 fn fold_tables<'a>(
     functions: impl IntoIterator<Item = &'a mut Function>,

@@ -12,7 +12,7 @@ use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
 use super::{PreparedLowering, prepared_lowering};
-use crate::async_::evaluator_name;
+use crate::async_::{BoxedFutureDeclaration, evaluator_name};
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::DecoratorFrame;
 use crate::function_frames::{FrameDeclaration, FrameSelection, LoweredFrame};
@@ -21,7 +21,7 @@ use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
-use crate::program_entries::{no_emitted_frames, ordinary_body};
+use crate::program_entries::{async_export_name, no_emitted_frames, ordinary_body};
 use crate::{LoweringError, SourceInputs};
 
 /// A checked frame's declaration inputs, lent without granting executable reads.
@@ -48,6 +48,8 @@ pub struct OrdinaryFrameSignature<'a> {
     pub retained_result_source: i64,
     /// Generated spawn with a native capture environment, selected before either executable is lowered.
     pub generator_spawn: Option<&'a Callee>,
+    /// Generated callee rustc boxes directly under the constructor ABI.
+    pub future_callee: Option<&'a Callee>,
 }
 
 /// The native layout and linkage tables settled by ordinary declaration preparation.
@@ -85,7 +87,26 @@ struct PendingFrame {
 /// One selected checked body or an independent wrapper generated entirely from its declaration.
 enum OrdinaryRecipe {
     Checked(Result<FrameDeclaration, FrameRefusal>),
+    BoxedFuture(BoxedFutureDeclaration),
     GeneratorConstructor(Result<GeneratorConstructor, String>),
+}
+
+impl OrdinaryRecipe {
+    /// Identify a generated executable by its complete declaration and profile, independently of its source body.
+    fn generated_input(&self, overflow_checks: bool) -> Result<Option<String>, String> {
+        let digest = match self {
+            Self::BoxedFuture(export) => {
+                semantic_digest(&("incan.checked-future-constructor/1", export, overflow_checks))
+            }
+            Self::GeneratorConstructor(constructor) => semantic_digest(&(
+                "incan.checked-generator-constructor/1",
+                constructor.as_ref().map_err(Clone::clone)?,
+                overflow_checks,
+            )),
+            Self::Checked(_) => return Ok(None),
+        };
+        digest.map(Some).map_err(|why| why.to_string())
+    }
 }
 
 impl PendingFrame {
@@ -189,6 +210,14 @@ impl PreparedOrdinaryFrames {
                             &self.intrinsics,
                         )
                     });
+                let export = declaration
+                    .as_ref()
+                    .ok()
+                    .and_then(FrameDeclaration::async_evaluator)
+                    .and_then(|evaluator| {
+                        async_export_name(&self.context, selected.body, kind)
+                            .map(|name| evaluator.exported_constructor(name))
+                    });
                 PendingFrame {
                     name,
                     body,
@@ -196,6 +225,15 @@ impl PreparedOrdinaryFrames {
                     declaration: Some(OrdinaryRecipe::Checked(declaration)),
                 }
                 .admit(&mut names, &mut pending)?;
+                if let Some(export) = export {
+                    PendingFrame {
+                        name: Arc::from(export.signature().name),
+                        body,
+                        source,
+                        declaration: Some(OrdinaryRecipe::BoxedFuture(export)),
+                    }
+                    .admit(&mut names, &mut pending)?;
+                }
                 if let Some(constructor) = constructor {
                     let name = match &constructor {
                         Ok(constructor) => Arc::from(constructor.name()),
@@ -247,6 +285,7 @@ impl PreparedOrdinaryFrames {
             OrdinaryRecipe::GeneratorConstructor(constructor) => {
                 Ok(constructor.as_ref().map_err(Clone::clone)?.signature())
             }
+            OrdinaryRecipe::BoxedFuture(export) => Ok(export.signature()),
         }
     }
 
@@ -256,18 +295,11 @@ impl PreparedOrdinaryFrames {
     /// those inputs to the frame supplied under the selected declaration scope.
     pub fn body_input(&self, position: usize) -> Result<Option<String>, String> {
         let selected = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
-        if let OrdinaryRecipe::GeneratorConstructor(declaration) = selected
+        let recipe = selected
             .declaration
             .as_ref()
-            .ok_or("ordinary frame was already claimed")?
-        {
-            let constructor = declaration.as_ref().map_err(Clone::clone)?;
-            let digest = semantic_digest(&(
-                "incan.checked-generator-constructor/1",
-                constructor,
-                self.program.overflow_checks,
-            ))
-            .map_err(|why| why.to_string())?;
+            .ok_or("ordinary frame was already claimed")?;
+        if let Some(digest) = recipe.generated_input(self.program.overflow_checks)? {
             return Ok(Some(digest));
         }
         let frame = self.frame(selected.body, selected.source);
@@ -306,6 +338,9 @@ impl PreparedOrdinaryFrames {
             OrdinaryRecipe::Checked(declaration) => declaration,
             OrdinaryRecipe::GeneratorConstructor(constructor) => {
                 return Ok((constructor?.lower(), Vec::new(), Vec::new(), Vec::new()));
+            }
+            OrdinaryRecipe::BoxedFuture(export) => {
+                return Ok((export.lower(), Vec::new(), Vec::new(), Vec::new()));
             }
         };
         let (body, source) = (*body, *source);

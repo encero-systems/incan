@@ -153,24 +153,79 @@ pub fn boxed_future_constructor(
     output: PlanType,
     span: SourceSpan,
 ) -> Result<Function, String> {
-    let result = PlanType::Future(vec![output]);
-    let mut parameters = Vec::with_capacity(types.len());
-    let mut locals = vec![Local {
-        ty: result.clone(),
-        span: span.clone(),
-    }];
-    for (index, ty) in types.into_iter().enumerate() {
-        parameters.push(Parameter {
-            name: format!("capture{index}"),
-            ty: ty.clone(),
+    Ok(BoxedFutureDeclaration::new(name, callee, types, output, span).lower())
+}
+
+/// A boxed future's native signature and the declared callee rustc invokes to create it.
+#[derive(serde::Serialize)]
+pub(crate) struct BoxedFutureDeclaration {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    callee: Callee,
+}
+
+impl BoxedFutureDeclaration {
+    /// Declare the capture ABI and exact boxed evaluator without constructing the placeholder function.
+    fn new(name: String, kind: CalleeKind, types: Vec<PlanType>, output: PlanType, span: SourceSpan) -> Self {
+        let parameters = types
+            .into_iter()
+            .enumerate()
+            .map(|(index, ty)| Parameter {
+                name: format!("capture{index}"),
+                ty,
+                span: span.clone(),
+            })
+            .collect();
+        Self {
+            name,
+            parameters,
+            result: PlanType::Future(vec![output]),
+            callee: Callee { kind, span },
+        }
+    }
+
+    /// Lend the callable metadata from which rustc constructs the boxed future.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.callee.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            generator_spawn: None,
+            future_callee: Some(&self.callee),
+        }
+    }
+
+    /// Produce the canonical Plan record for the constructor. Rustc builds its execution from the declaration.
+    pub(crate) fn lower(self) -> Function {
+        let Self {
+            name,
+            parameters,
+            result,
+            callee,
+        } = self;
+        let span = &callee.span;
+        let mut locals = Vec::with_capacity(parameters.len() + 1);
+        locals.push(Local {
+            ty: result.clone(),
             span: span.clone(),
         });
-        locals.push(Local { ty, span: span.clone() });
+        locals.extend(parameters.iter().map(|parameter| Local {
+            ty: parameter.ty.clone(),
+            span: span.clone(),
+        }));
+        let blocks = vec![plan_block(Vec::new(), TerminatorKind::Unreachable, span)];
+        let mut function = Function::new(name, parameters, result, locals, blocks, span.clone());
+        function.future_callee = Some(callee);
+        function
     }
-    let blocks = vec![plan_block(Vec::new(), TerminatorKind::Unreachable, &span)];
-    let mut function = Function::new(name, parameters, result, locals, blocks, span.clone());
-    function.future_callee = Some(Callee { kind: callee, span });
-    Ok(function)
 }
 
 /// Capture evaluated arguments by value and return a native coroutine with its physical output ABI.
@@ -284,8 +339,8 @@ impl<'a> From<&'a Function> for AsyncEvaluator<'a> {
 
 impl AsyncEvaluator<'_> {
     /// Export the boxed-future ABI under the checked public name.
-    pub(crate) fn exported_constructor(self, name: String) -> Result<Function, String> {
-        boxed_future_constructor(
+    pub(crate) fn exported_constructor(self, name: String) -> BoxedFutureDeclaration {
+        BoxedFutureDeclaration::new(
             name,
             CalleeKind::Planned(self.name.to_owned()),
             self.implicit_yield

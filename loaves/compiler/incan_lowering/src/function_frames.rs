@@ -285,6 +285,7 @@ impl FrameDeclaration {
             generic_loans: &loans.generic,
             retained_result_source: self.retained_result_source,
             generator_spawn: None,
+            future_callee: None,
         })
     }
 
@@ -299,7 +300,7 @@ impl FrameDeclaration {
     }
 
     /// Lend the checked evaluator ABI, including the native symbol used by an entry wrapper.
-    fn async_evaluator(&self) -> Option<AsyncEvaluator<'_>> {
+    pub(crate) fn async_evaluator(&self) -> Option<AsyncEvaluator<'_>> {
         if !self.is_async {
             return None;
         }
