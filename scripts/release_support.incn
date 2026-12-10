@@ -18,7 +18,7 @@ from std.hash import file_digest
 from std.json import JsonValue
 from std.regex import Regex
 from pub::incan_platform.probes import ProcessResource, process_table
-from pub::incan_platform.directory_retention import portable_tree_digest
+from pub::incan_platform.directory_retention import portable_tree_digest, remove_retained_tree
 from pub::incan_platform.toolchain_location import selected_generation
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
 from proc_identities import linux_identity_rows
@@ -623,13 +623,13 @@ def directory_bytes(directory: Path) -> Result[int, str]:
 
 
 pub def reclaim_paths(paths: list[Path]) -> Result[int, str]:
-    """Remove only caller-selected release scratch roots and return their measured logical bytes."""
+    """Reclaim selected release scratch, including sealed directories, and report its measured logical bytes."""
     mut reclaimed = 0
     for path in paths:
         if not path.exists() and not path.is_symlink():
             continue
         reclaimed += tree_bytes(path)?
-        path.remove_tree().map_err((error) => f"cannot remove release scratch {path.0}: {error.message()}")?
+        remove_retained_tree(path.0).map_err((error) => f"cannot remove release scratch {path.0}: {error}")?
     return Ok(reclaimed)
 
 

@@ -892,30 +892,33 @@ def test_release_scratch_reclamation_is_exact_and_retains_peak_evidence() -> Res
     root = temporary.path().joinpath("release")
     scratch = root.joinpath("scratch")
     retained = root.joinpath("bundle")
-    make_directory(scratch)?
+    runtime_bin = scratch.joinpath("cache/installed-rust/digest/sysroot/bin")
+    rustc = runtime_bin.joinpath("rustc")
+    make_directory(runtime_bin)?
     make_directory(retained)?
-    io_result(scratch.joinpath("large").write_bytes(b"12345"))?
+    io_result(rustc.write_bytes(b"12345"))?
     io_result(retained.joinpath("artifact").write_bytes(b"abc"))?
-    empty = root.joinpath("empty")
-    make_directory(empty)?
-    absent = root.joinpath("absent")
+    make_directory(root.joinpath("empty"))?
     linked = scratch.joinpath("linked-bundle")
     io_result(linked.symlink_to(retained))?
     io_result(scratch.joinpath("linked-artifact").symlink_to(retained.joinpath("artifact")))?
-    io_result(scratch.joinpath("dangling").symlink_to(absent))?
-    owned = tree_bytes(scratch)?
-    assert owned == 5, f"scratch has 5 owned bytes, counted {owned}"
+    io_result(scratch.joinpath("dangling").symlink_to(root.joinpath("absent")))?
+    for sealed in [rustc, runtime_bin, runtime_bin.parent(), runtime_bin.parent().parent(), retained]:
+        io_result(sealed.chmod(true))?
+    assert tree_bytes(scratch)? == 5
     assert tree_bytes(linked)? == 0
-    assert tree_bytes(empty)? == 0
-    assert tree_bytes(absent)? == 0
-    match tree_bytes(scratch.joinpath("large")):
+    assert tree_bytes(root.joinpath("empty"))? == 0
+    assert tree_bytes(root.joinpath("absent"))? == 0
+    match tree_bytes(rustc):
         Ok(_) => return Err("a regular file was accepted as a release tree")
-        Err(message) => assert "large" in message
+        Err(message) => assert "rustc" in message
     evidence = root.joinpath("tree-samples.tsv")
     assert record_tree_sample(root, evidence, "before")? == 8
     assert reclaim_paths([scratch])? == 5
     after = record_tree_sample(root, evidence, "after")?
     assert not scratch.exists()
+    assert io_result(io_result(retained.lstat())?.readonly())?
+    io_result(retained.chmod(false))?
     assert io_result(retained.joinpath("artifact").read_bytes())? == b"abc"
     peak = int(read(root.joinpath("tree-peak.txt"))?.strip())
     assert peak >= after

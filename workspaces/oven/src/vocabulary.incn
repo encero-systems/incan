@@ -22,6 +22,7 @@ from vocabulary_policy import admit_vocabulary
 from compile_time_trust import cover_loaf, missing_stop
 from error_text import json_result
 from target_selection import cross_target
+from request_environment import seed_driver_selected
 
 
 model RegistrationUnit:
@@ -129,6 +130,8 @@ def registration_unit(unit: UnitDescription, toolchain: Toolchain) -> Result[Reg
     write_changed(wrapper, registration_main(import_module))?
     mut program = unit.clone()
     program.source = wrapper.0
+    if seed_driver_selected():
+        program.source_root = unit.project_root
     program.kind = "program"
     program.program_entries = []
     program.vocabulary = true
@@ -142,6 +145,11 @@ def registration_unit(unit: UnitDescription, toolchain: Toolchain) -> Result[Reg
 
 def vocabulary_import_module(unit: UnitDescription, entry: str) -> str:
     """Name an entry in the authored source root there, or an external entry in the generated adapter's root."""
+    # The 0.6.0-dev.14 seed's driver resolves `crate` imports only in the source root. While a release still selects
+    # it, the adapter's source root is the project, as `registration_unit` sets it, and names the entry from there.
+    # From dev.16 on, once the dev.15 bundle is the seed, this goes.
+    if seed_driver_selected():
+        return entry
     relative = entry.replace(".", "/")
     path = Path(unit.project_root).joinpath(relative).0
     if path.startswith(unit.source_root + "/"):
