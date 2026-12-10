@@ -804,10 +804,23 @@ def open_disk(root: StorePath) -> Result[str, DbError]:
         place_synced(marker, copy_frozen_bytes(FORMAT_BYTES)).map_err((error) => store_error("create", error))?
     if not root.is_dir() or not marker.is_file():
         return Err(failure(DbFailure.Format, "open", root.value))
-    if marker.store_read_bytes().map_err((_) => failure(DbFailure.Io, "open", root.value))? != copy_frozen_bytes(FORMAT_BYTES):
-        return Err(failure(DbFailure.Format, "open", root.value))
+    check_marker(marker)?
     check_format(root).map_err((error) => store_error("open", error))?
     return store_identity(root).map_err((error) => store_error("open", error))
+
+
+def check_marker(marker: StorePath) -> Result[None, DbError]:
+    """Admit only the exact fixed-size format marker before copying any part of it."""
+    length = len(FORMAT_BYTES)
+    listed = marker.store_stat().map_err((_) => failure(DbFailure.Io, "open", marker.value))?
+    if listed.length != length:
+        return Err(failure(DbFailure.Format, "open", marker.value))
+    contents = marker.store_map_read().map_err((_) => failure(DbFailure.Io, "open", marker.value))?
+    if contents.len() == length:
+        if let Some(view) = contents.view(0, length):
+            if view.to_bytes() == copy_frozen_bytes(FORMAT_BYTES):
+                return Ok(None)
+    return Err(failure(DbFailure.Format, "open", marker.value))
 
 
 def family_for[T with (Reconstruct, Walk)](identity: str, name: str) -> Result[Family[T], DbError]:
