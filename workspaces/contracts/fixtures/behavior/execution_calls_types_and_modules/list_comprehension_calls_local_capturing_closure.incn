@@ -1,0 +1,14 @@
+# behavior: A list comprehension can call a local closure that captures its enclosing function's offset (#4294)
+# expect-stdout:
+#   [4, 5]
+
+
+def transform(values: list[int], offset: int) -> list[int]:
+    """Collect a list comprehension that calls a local closure for each item."""
+    shift: (int) -> int = (value) => offset + value
+    return [shift(value) for value in values]
+
+
+def main() -> None:
+    """Print the transformed items."""
+    println(transform([1, 2], 3))

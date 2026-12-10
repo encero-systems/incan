@@ -24,7 +24,7 @@ from files import json_text, read
 from manifest_tolerance import tolerated_warnings
 from unit import describe, project_root_of, retired_refusal, with_c_abi_target
 from unit_rust import compile_incan_library, describe_native, prepare_native, toolchain_for
-from incan_units import make_unit, program_binary, report_dependencies, run_program
+from incan_units import Made, ProgramLaunch, make_unit, program_binary, report_dependencies
 from unit_compiler import crate_name, run_compiler
 from rust_units import build_rust, scheduled_unit
 from rust_worker_reply import publish_worker_reply
@@ -33,7 +33,7 @@ from rust_build import RustBuild
 from rust_registry import read_registry_units
 from rust_activation import ActivationPurpose
 from rust_manifest import rust_facet
-from rust_testing import build_rust_tests
+from rust_testing import build_rust_test_units
 from project_lock import ensure_project_lock_with_admission, locked_report, parse_lock_command
 from dependency_commands import dependency_command, parse_dependency_command
 from closure_compile import closure_options
@@ -44,13 +44,14 @@ from target_selection import TargetRequest, require_target_support, run_for_targ
 from formatting import format_paths, parse_arguments as format_options
 from testing import (
     TestCase,
-    collected_cases,
+    selected_cases,
     compile_tests,
     directory_test_sources,
     may_select,
     run_session,
-    rust_cases,
+    selected_rust_cases,
     test_sources,
+    tests_binary,
 )
 from runner_options import RUNNER_VALUE_OPTIONS, RunnerOptions, split_runner_options
 from test_batches import batch_groups, batch_of, module_of
@@ -61,6 +62,7 @@ from observation import trace_boundary
 from installation_page import begin_command as begin_installation_command
 from home_views import selected_home_view
 from graph_inspection import inspect_codegraph, options as graph_options
+from library_facts_inspection import inspect_facts, parse_facts
 from interop_plan import inspect_interop_plan, plan_options
 from interop_stage import stage_interop, stage_options
 from binding_inspection import binding_options, inspect_bindings
@@ -377,6 +379,11 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
             Err(reason) => syntax_error("inspect", reason)
             Ok(options) => finish("inspect", inspect_interop_plan(options))
         return true
+    if command == "inspect" and invoked() == OVEN and len(rest) > 0 and rest[0] == "facts":
+        match parse_facts(rest[1:]):
+            Err(reason) => argument_error("inspect", reason)
+            Ok(request) => finish("inspect", inspect_facts(request))
+        return true
     if command == "inspect" and invoked() == OVEN:
         if len(rest) > 0 and rest[0] == "oven":
             syntax_error("inspect", f"`{OVEN} {INSPECT_OVEN_MOVED}")
@@ -384,7 +391,7 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
             syntax_error("inspect", f"unknown command `{rest[0]}`")
         syntax_error(
             "inspect",
-            "inspects `dependencies PATH`, `interop-plan [--target TRIPLE] [PATH]`, or `run ID --proofs`",
+            "inspects `dependencies PATH`, `facts LIBRARY`, `interop-plan [--target TRIPLE] [PATH]`, or `run ID --proofs`",
         )
     if command == "inspect" and len(rest) > 0 and rest[0] == "bindings":
         match binding_options(rest[1:]):
@@ -822,7 +829,7 @@ def ran(options: Options, passed: list[str]) -> Result[i32, str]:
     unit.program_entries = options.program_entries
     toolchain = toolchain_for(unit)?
     binary = program_binary(unit)
-    made = make_unit(planned_program(unit, options.direct)?, toolchain, binary, true)?
+    made = make_unit(planned_program(unit, options.direct)?, toolchain, binary, true, for_execution=true)?
     record_work(Operation.DirectPrepare, options.path, preparing)
     if made.code != 0:
         return Ok(made.code)
@@ -830,7 +837,8 @@ def ran(options: Options, passed: list[str]) -> Result[i32, str]:
     mut argv0 = binary.0.clone()
     if let Some(selected) = options.argv0:
         argv0 = selected
-    return run_program(made.launch, passed, Some(argv0), false, made.identity)
+    mut launch = ProgramLaunch.from_compilation(made, binary)?
+    return launch.run(passed, Some(argv0), false)
 
 
 def test(arguments: list[str]) -> None:
@@ -887,8 +895,8 @@ def project_cases(options: Options, runner: RunnerOptions) -> Result[Collected, 
         return Err(f"{options.path}: the Loaf has no test_*.incn modules and no Rust facet tests")
     mut collected = Collected()
     if facet:
-        for binary in build_rust_tests(rust_request(options)?)?:
-            for test_case in rust_cases(Path(binary), Path(options.path))?:
+        for binary in build_rust_test_units(rust_request(options)?)?:
+            for test_case in selected_rust_cases(binary, Path(options.path))?:
                 collected.cases.append(test_case)
     modules = module_cases(options, runner, sources, Path(options.path))?
     for test_case in modules.cases:
@@ -917,14 +925,15 @@ def module_cases(options: Options, runner: RunnerOptions, sources: list[Path], r
             continue
         mut selected = options.clone()
         selected.path = source.0
-        code, binary = compiled_tests(selected, runner)?
+        made, binary = compiled_tests(selected, runner)?
+        code = made.code
         if code != 0:
             if collected.compiled == 0:
                 collected.compiled = code
             found.append([])
             continue
         reported = relative_name(source, here)
-        found.append(collected_cases(binary, relative_name(source, root), source.name(), reported)?)
+        found.append(selected_cases(made, binary, relative_name(source, root), source.name(), reported)?)
     mut batches: list[list[int]] = []
     if runner.jobs == 1 and not runner.list:
         batches = batch_groups(found)
@@ -959,11 +968,12 @@ def batch_cases(
     unit.kind = "test"
     unit.test_batch = [member.0 for member in members[1:]]
     unit = with_testing_features(unit, runner.features)
-    code, binary = compile_tests(unit, toolchain_for(unit)?)?
-    if code != 0:
-        return Ok((code, []))
+    made = compile_tests(unit, toolchain_for(unit)?)?
+    binary = tests_binary(unit)
+    if made.code != 0:
+        return Ok((made.code, []))
     mut cases: list[TestCase] = []
-    for test_case in collected_cases(binary, "", "", "")?:
+    for test_case in selected_cases(made, binary, "", "", "")?:
         match module_of(test_case, members, Path(unit.project_root)):
             None => return Err(f"batch unit {binary.0} reports a case of an unknown module {test_case.module}")
             Some(module) =>
@@ -972,7 +982,7 @@ def batch_cases(
                 named.label = module.name()
                 named.path = relative_name(module, here)
                 cases.append(named)
-    return Ok((code, cases))
+    return Ok((0, cases))
 
 
 def relative_name(source: Path, root: Path) -> str:
@@ -985,7 +995,7 @@ def relative_name(source: Path, root: Path) -> str:
     return source.0
 
 
-def compiled_tests(options: Options, runner: RunnerOptions) -> Result[tuple[i32, Path], str]:
+def compiled_tests(options: Options, runner: RunnerOptions) -> Result[tuple[Made, Path], str]:
     """
     Make a test unit's executable in this process, with each testing feature active; the bakery keeps the stored
     executable while the unit's inputs are unchanged.
@@ -1000,7 +1010,7 @@ def compiled_tests(options: Options, runner: RunnerOptions) -> Result[tuple[i32,
     unit = with_c_abi_target(unit, options.interop_target)?
     unit.kind = "test"
     unit = with_testing_features(unit, runner.features)
-    return compile_tests(unit, toolchain_for(unit)?)
+    return Ok((compile_tests(unit, toolchain_for(unit)?)?, tests_binary(unit)))
 
 
 def inspected_dependencies(options: Options) -> Result[i32, str]:

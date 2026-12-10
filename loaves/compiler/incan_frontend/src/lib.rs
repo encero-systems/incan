@@ -23,6 +23,7 @@ pub mod body_ir;
 mod body_ir_parameter_names;
 pub mod checked_document;
 pub mod checker_records;
+mod closure_body;
 pub mod contract_metadata;
 pub mod declaration_interface;
 pub mod decorator_resolution;

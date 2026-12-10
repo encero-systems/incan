@@ -51,13 +51,22 @@ const NESTED_PROGRAM: str = """    mut command = Command.new(get_or("RUN_OVEN", 
         Err(_) => exit(5)
 """
 
+const LAUNCH_PATH: str = """
+
+def launch_path() -> str:
+    match current_exe():
+        Ok(path) => return str(path.to_string_lossy().into_owned())
+        Err(_) => exit(6)
+"""
+
 
 enum RunCase:
-    """The three ways a settled build and its execution pin are observed."""
+    """Ways to observe a settled build and its execution pin."""
 
     Concurrent
     Nested
     OrphanReclaim
+    OverlappingEntries
 
 
 pub def test_running_programs_allow_another_build_and_engine_drain() -> Result[None, str]:
@@ -82,6 +91,19 @@ pub def test_killing_a_launcher_keeps_its_unit_until_recovery_after_program_exit
     return RunFixture.exercise(scratch.path(), RunCase.OrphanReclaim)
 
 
+pub def test_overlapping_runs_launch_their_selected_project_entries() -> Result[None, str]:
+    """Two live entries of one Loaf report their own code and distinct executable paths (#4222)."""
+    scratch = scratch_directory()?
+    return RunFixture.exercise(scratch.path(), RunCase.OverlappingEntries)
+
+
+def reporting_program(entry: str) -> str:
+    """Have the native process identify its source and executable when it enters the barrier."""
+    imported = "from rust::std::env import current_exe\n"
+    program = WAITING_PROGRAM.replace("str(id())", f'"{entry}\\n" + launch_path()')
+    return imported + program + LAUNCH_PATH
+
+
 class RunFixture:
     """Owns the engine identity, the native CLI children and the barrier for any orphan they leave."""
 
@@ -97,11 +119,14 @@ class RunFixture:
     pub def exercise(root: Path, scenario: RunCase) -> Result[None, str]:
         """Run one lifecycle proof against one coordinator and reap its processes on success or failure."""
         mut fixture = RunFixture.create(root)?
-        mut engine = fixture.engine()?
+        mut engine = match scenario:
+            RunCase.OverlappingEntries => launch_service(fixture.binary, fixture.store, fixture.identity, {})?
+            _ => fixture.engine()?
         outcome = match scenario:
             RunCase.Concurrent => fixture.concurrent_runs(engine)
             RunCase.Nested => fixture.nested_runs(engine)
             RunCase.OrphanReclaim => fixture.orphan_reclaim(engine)
+            RunCase.OverlappingEntries => fixture.overlapping_entries()
         fixture.finish(engine)
         return outcome
 
@@ -169,6 +194,25 @@ class RunFixture:
             return Ok([])
         paths = io_result(directory.iterdir())?
         return Ok([path for path in paths if not path.name().startswith(".")])
+
+    def overlapping_entries(mut self) -> Result[None, str]:
+        """Hold the first executable through the second launch and validate both launch paths."""
+        first = self.project("launch_pair", reporting_program("first"))?
+        second = first.parent().joinpath("second.incn")
+        write(second, reporting_program("second"))?
+        first_ready = self.start(first, 0)?
+        wait_for_ready([first_ready])?
+        second_ready = self.start(second, 1)?
+        wait_for_ready([first_ready, second_ready])?
+        first_report = read(first_ready)?.split("\n")
+        second_report = read(second_ready)?.split("\n")
+        assert len(first_report) == 2 and first_report[0] == "first", str(first_report)
+        assert len(second_report) == 2 and second_report[0] == "second", str(second_report)
+        assert first_report[1] != second_report[1], f"both entries launched the same executable: {first_report[1]}"
+        for path in [first_report[1], second_report[1]]:
+            assert "/.selected/" in path and Path(path).is_file(), path
+        write(self.release, "go")?
+        return self.wait_for_callers()
 
     def concurrent_runs(mut self, mut engine: Process) -> Result[None, str]:
         """A cold probe and Drain complete while all twenty native children still hold their pins."""
@@ -288,7 +332,7 @@ def drain(mut channel: Channel) -> Result[None, str]:
 
 
 def wait_for_ready(paths: list[Path]) -> Result[None, str]:
-    """Wait for all native programs to enter their barrier with a PID in each marker."""
+    """Wait for every native program to report from its barrier."""
     started = Instant.now()
     while started.elapsed() < Duration.from_millis(START_MS):
         if len([path for path in paths if path.is_file() and read(path).unwrap_or("") != ""]) == len(paths):

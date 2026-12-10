@@ -49,8 +49,18 @@ use crate::validation_errors::validation_error_reference;
 /// callable, as on the base; lowering lends both through the same carriers. An immutable list input of a synchronous
 /// frame is then lent as a slice of the caller's list (`read_only_list_slot`).
 pub fn stored_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
-    let stored = lent_parameter_type(body, parameter, ty)?;
-    if lends_list_slice(body, parameter) {
+    stored_parameter_type_for_frame(body, parameter, ty, body.is_generator())
+}
+
+/// Determine storage from the checked declaration and its independently available deferred-execution fact.
+pub(crate) fn stored_parameter_type_for_frame(
+    body: &Body,
+    parameter: &CallableParam,
+    ty: PlanType,
+    generator: bool,
+) -> Result<PlanType, String> {
+    let stored = lent_parameter_type(parameter, ty, generator)?;
+    if lends_list_slice(body, parameter, generator) {
         return Ok(read_only_list_slot(stored));
     }
     Ok(stored)
@@ -61,9 +71,9 @@ pub fn stored_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanTyp
 /// reference its captured frame holds, a default keeps the vector it materializes for the call, and an input the result
 /// may borrow keeps the caller's vector, since a construct without a slice route reads a copy the result cannot
 /// outlive.
-pub fn lends_list_slice(body: &Body, parameter: &CallableParam) -> bool {
+pub fn lends_list_slice(body: &Body, parameter: &CallableParam, generator: bool) -> bool {
     !body.is_async
-        && !body.is_generator()
+        && !generator
         && !parameter.mutable
         && !parameter.native_owned
         && parameter.kind == IncanCallableParamKind::Normal
@@ -97,9 +107,9 @@ fn holds_reference(ty: &IncanType) -> bool {
 }
 
 /// The slot's storage before slice lending: a deferred producer's owned value, or the checked input access.
-fn lent_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
+fn lent_parameter_type(parameter: &CallableParam, ty: PlanType, generator: bool) -> Result<PlanType, String> {
     if parameter.input_access != IncanInputAccess::Inferred {
-        if body.is_generator() {
+        if generator {
             return Err("unsupported Body IR explicit input access in a deferred producer".into());
         }
         return packed_input(
@@ -110,7 +120,7 @@ fn lent_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> 
             parameter.input_access,
         );
     }
-    if body.is_generator() && !parameter.mutable {
+    if generator && !parameter.mutable {
         return Ok(ty);
     }
     packed_input(
@@ -155,7 +165,7 @@ pub fn call_parameter_type(builder: &Builder, body: &Body, parameter: &CallableP
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
     }
-    stored_parameter_type(body, parameter, ty)
+    stored_parameter_type_for_frame(body, parameter, ty, builder.program.recorded.is_generator(body)?)
 }
 
 /// Report whether a resolved call leaves at least one declared slot to its default.
@@ -326,6 +336,10 @@ pub fn call_argument_operand(
                 span,
             );
         }
+        PlanType::NativeArrayRef(..) => return inferred_shared_argument(builder, value, ty, span),
+        PlanType::NativeArrayMutRef(..) => {
+            return explicit_argument_operand(builder, value, ty, span, IncanInputAccess::Exclusive);
+        }
         PlanType::FrozenCollectionRef(..) => return frozen_reference_argument(builder, value, ty, span),
         _ => {}
     }
@@ -454,7 +468,7 @@ pub fn shared_nominal_argument(
     Ok(read_place(reference, false, span))
 }
 
-/// Consume checked storage or materialize fresh inferred-shared and owned literals for this invocation.
+/// Consume checked storage, read an indexed Copy value, or materialize a fresh literal for this invocation.
 fn explicit_argument_operand(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -483,10 +497,18 @@ fn explicit_argument_operand(
             }
             // RFC 164: what a whole borrow local borrows (`*x`) is lent through that borrow, not as an element.
             let through_borrow = matches!(read.place.projection.as_slice(), [PlaceElem::Deref]);
-            if !through_borrow && is_element_place(builder, &read.place)? {
-                return indexed_reference_operand(builder, read, ty, access, span);
-            }
-            let source = scalar_place(builder, &read.place, span)?;
+            let source = if !through_borrow && is_element_place(builder, &read.place)? {
+                match (access, read.fact) {
+                    (IncanInputAccess::Owned, OwnershipFact::Copy) => shared_element_place(builder, &read.place, span)?
+                        .ok_or("unsupported Body IR indexed owned argument without retained storage")?,
+                    (IncanInputAccess::Owned, _) => {
+                        return Err("unsupported Body IR indexed owned argument without its checked Copy fact".into());
+                    }
+                    _ => return indexed_reference_operand(builder, read, ty, access, span),
+                }
+            } else {
+                scalar_place(builder, &read.place, span)?
+            };
             explicit_place_argument(builder, source, read.fact, ty, access, span)
         }
         SourceOperand::Constant(constant) => explicit_constant_argument(builder, constant, ty, access, span),

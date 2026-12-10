@@ -1,7 +1,7 @@
 """Stage captured Incan source projections before compiler-produced records authenticate them."""
 
+from rust::std::rc import Rc
 from graph_read_demands import note_graph_demand
-
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.fs.file import _decode_text
@@ -9,6 +9,7 @@ from std.primitives.hash import sha256
 from pub::incan_platform.store import (
     Lookup, Snapshot, Transaction, begin, commit, get, keys_with_prefix, lookup, stage_delete, stage_put,
 )
+from pub::incan_platform.store.codec import Write
 from pub::incan_platform.trace import Operation
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text, source_value
@@ -50,12 +51,19 @@ pub model PublishedSourceInputs:
     pub keys: list[RecordKey]
 
 
+pub enum CapturedPosition:
+    """A selected positioned value, shared with the write that owns it when this capture staged it."""
+
+    Carried(bytes)
+    Staged(Rc[Write])
+
+
 pub model PreparedSourceInputs:
     """Captured source projections staged for one atomic native request and the keys whose values changed."""
 
     pub transaction: Transaction
     pub keys: list[RecordKey]
-    pub positioned: Dict[str, bytes] = {}
+    pub positioned: Dict[str, CapturedPosition] = {}
     # The unit's own modules whose selected projection was carried rather than projected again.
     pub carried: set[str] = set()
     # Local modules projected from this request's sources for the same feature selection as publication.
@@ -175,7 +183,7 @@ model SourceStaging:
     validated: bool = false
     roots: CapturedDependencyRoots = CapturedDependencyRoots()
     changed: list[RecordKey] = []
-    positioned: Dict[str, bytes] = {}
+    positioned: Dict[str, CapturedPosition] = {}
     carried: set[str] = set()
     projections: Dict[str, SourceProjection] = {}
     dependency_modules: Dict[str, tuple[str, str]] = {}
@@ -477,7 +485,7 @@ def carried_projection(
     selected: Snapshot,
     capture: SourceProjectionRecord,
     identity: Tuple[str, str],
-    mut positioned: Dict[str, bytes],
+    mut positioned: Dict[str, CapturedPosition],
 ) -> Result[bool, str]:
     """Carry a module's selected positioned record when its selected projection was made from this capture."""
     capture_key = encode_record_key(capture.key)?
@@ -485,13 +493,13 @@ def carried_projection(
     match store_result(lookup(selected, capture_key))?:
         Lookup.Absent | Lookup.Deleted => return Ok(false)
         Lookup.Found(stored) =>
-            if source_value(capture.key, stored.0.as_bytes())? != capture.text.encode("utf-8"):
+            if source_value(capture.key, stored.view.0.as_bytes())? != capture.text.encode("utf-8"):
                 return Ok(false)
     slot = encode_record_key(positioned_source_key(identity[0], identity[1]))?
     match prior_source(selected, slot, "carried-source-positions")?:
         None => return Ok(false)
         Some(value) =>
-            positioned[slot] = value
+            positioned[slot] = CapturedPosition.Carried(value)
             return Ok(true)
 
 
@@ -525,16 +533,20 @@ def stage_census_members(selected: Snapshot, mut transaction: Transaction, censu
     return Ok(changed)
 
 
-def stage_changed_projection(selected: Snapshot, mut transaction: Transaction, key: str, record: SourceProjectionRecord, mut positioned: Dict[str, bytes]) -> Result[bool, str]:
-    """An encoding upgrade preserves the logical source and its existing checker witnesses."""
+def stage_changed_projection(
+    selected: Snapshot, mut transaction: Transaction, key: str, record: SourceProjectionRecord,
+    mut positioned: Dict[str, CapturedPosition],
+) -> Result[bool, str]:
+    """Stage a projection once and share its positioned write with later compiler record readers. An encoding
+    upgrade preserves the logical source and existing checker witnesses."""
     encoded = record.encoded()?
     changed = match prior_source(selected, key, "source-projection")?:
         None => true
         Some(previous) => source_value(record.key, previous)? != record.text.encode("utf-8")
 
     stage_put(transaction, key, encoded)
-    if record.key.family == "source-positioned":
-        positioned[key] = encoded
+    if record.key.family == SourceFamily.Positioned.value():
+        positioned[key] = CapturedPosition.Staged(transaction.writes[len(transaction.writes) - 1])
     return Ok(changed)
 
 

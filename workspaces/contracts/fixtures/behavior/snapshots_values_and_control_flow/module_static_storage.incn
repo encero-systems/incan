@@ -37,8 +37,8 @@ def main() -> None:
     counter = counter + 1
     counter += 2
     items.append(counter)
+    items.append(4)
     let live = items
-    live.append(4)
     println(counter)
     println(len(items))
     println(len(live))

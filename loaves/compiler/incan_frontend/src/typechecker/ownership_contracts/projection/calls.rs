@@ -12,9 +12,8 @@ pub(crate) enum CheckedInputSource {
     Place {
         root: CanonicalSymbolId,
         fields: Vec<CanonicalSymbolId>,
-        /// Zero-based projection positions that select an element. The checked expression span owns evaluation;
-        /// Body IR authenticates that each position remains an index instead of a field.
-        elements: Vec<usize>,
+        /// Projection positions with a dynamic index or the checked ordinal of a structural tuple field.
+        elements: Vec<(usize, Option<usize>)>,
     },
     /// A stored aggregate owns its carrier while retaining a checked loan to one borrowed component.
     CarriedLocal,
@@ -31,6 +30,8 @@ pub(crate) struct CheckedInputArgument {
     pub written_position: usize,
     pub access: IncanInputAccess,
     pub source: Option<CheckedInputSource>,
+    /// An ordinary read that may need independent storage before another input takes its owner.
+    pub copies_if_overlapping: bool,
 }
 
 /// A method receiver borrowed for one invocation: shared for `self`, exclusive for `mut self`.
@@ -79,6 +80,10 @@ impl<'a> CheckedInputBody<'a> {
             .get(&span)
             .ok_or("explicit invocation has no checked parameters")?;
         let mut arguments = Vec::with_capacity(invocation.arguments.len());
+        let overlaps = self
+            .facts
+            .call_input_overlaps(span)
+            .filter(|inputs| &inputs.target == callee);
         for argument in &invocation.arguments {
             let source = if let Some(producer) = self.native_reference_argument(argument) {
                 Some(CheckedInputSource::NativeReference(producer))
@@ -91,6 +96,12 @@ impl<'a> CheckedInputBody<'a> {
                 written_position: argument.written_position,
                 access: argument.access,
                 source,
+                copies_if_overlapping: overlaps.is_some_and(|inputs| {
+                    inputs
+                        .pairs
+                        .iter()
+                        .any(|pair| pair.projected_span == argument.span && pair.allows_copy())
+                }),
             });
         }
         let receiver = if invocation.receiver_owned {
@@ -120,7 +131,7 @@ impl<'a> CheckedInputBody<'a> {
             parameters: &call.parameters,
             arguments,
             receiver,
-            declaration_order: call.kind != super::super::InputCallKind::Indirect && call.receiver.is_none(),
+            declaration_order: call.evaluates_in_declaration_order(),
             indirect: call.kind == super::super::InputCallKind::Indirect,
         })
     }
@@ -270,8 +281,7 @@ impl TypeCheckInfo {
     }
 }
 
-/// Static stored fields can be authenticated against Body IR places. Indexed adaptation needs its own evaluated
-/// index identity and native no-copy proof; this first consumer deliberately keeps that shape refused.
+/// Project the checked shape of stored fields, tuple slots, and evaluated indices for Body IR authentication.
 pub(super) fn project_source(source: &flow::Place) -> Result<CheckedInputSource, &'static str> {
     match &source.root {
         flow::Root::Binding(root) => {
@@ -280,8 +290,8 @@ pub(super) fn project_source(source: &flow::Place) -> Result<CheckedInputSource,
             for (position, projection) in source.projection.iter().enumerate() {
                 match projection {
                     flow::Projection::Field(field) => fields.push(field.clone()),
-                    flow::Projection::Element(_) => elements.push(position),
-                    flow::Projection::TupleSlot(_) => return Err("tuple-slot input projection needs checked lowering"),
+                    flow::Projection::Element(_) => elements.push((position, None)),
+                    flow::Projection::TupleSlot(slot) => elements.push((position, Some(*slot))),
                 }
             }
             Ok(CheckedInputSource::Place {

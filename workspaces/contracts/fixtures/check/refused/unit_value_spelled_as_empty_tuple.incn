@@ -1,0 +1,5 @@
+# behavior: An empty tuple cannot supply the None payload of a Result (#4278)
+# expect-diagnostic: INCAN-T0001
+
+def finish() -> Result[None, str]:
+    return Ok(())

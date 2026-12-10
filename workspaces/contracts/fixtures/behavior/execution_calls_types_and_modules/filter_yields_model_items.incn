@@ -1,0 +1,38 @@
+# behavior: A filtered source iterator yields accepted model values in order (#4298).
+# expect-stdout:
+#   2
+#   1
+#   2
+#   1
+
+from std.derives.collection import Iterator
+
+
+model Item:
+    value: int
+
+
+model Items with Iterator[Item]:
+    remaining: int
+
+    def __next__(mut self) -> Option[Item]:
+        """Return the next model until the countdown ends."""
+        if self.remaining == 0:
+            return None
+        self.remaining -= 1
+        return Some(Item(value=self.remaining))
+
+
+def predicate(item: Item) -> bool:
+    """Keep the strictly positive items."""
+    return item.value > 0
+
+
+def main() -> None:
+    """Poll the filtered cursor until it is exhausted."""
+    for item in Items(remaining=3).filter(predicate):
+        println(item.value)
+
+    filtered = Items(remaining=3).filter(predicate)
+    for item in filtered:
+        println(item.value)

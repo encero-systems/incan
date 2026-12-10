@@ -284,7 +284,8 @@ pub fn model_prefix(
         let fields = field_path(tables, referent, &value.projection, count)?;
         return place(Projection::DerefFields(fields));
     }
-    // An enum method's shared receiver reads the whole enum through its reference.
+    // An enum method's shared receiver reads the whole enum through its reference. A lent enum, an optional or result
+    // input say, reads a narrowed payload through it.
     match slot_type {
         PlanType::TupleRef(elements) => {
             if count == 0 {
@@ -294,10 +295,12 @@ pub fn model_prefix(
             return place(Projection::DerefFields(fields));
         }
         PlanType::EnumRef(owner, name) => {
+            let referent = PlanType::Enum(*owner, name.clone());
             if count == 0 {
-                return place(Projection::Deref(PlanType::Enum(*owner, name.clone())));
+                return place(Projection::Deref(referent));
             }
-            return Err("unsupported Body IR projection through an enum receiver".into());
+            let fields = field_path(tables, referent, &value.projection, count)?;
+            return place(Projection::DerefFields(fields));
         }
         _ => {}
     }
@@ -460,11 +463,15 @@ fn field_projection(
     }
 }
 
-/// Retain each reference layer traversed before a canonical field, including references stored in tuple slots.
+/// Retain each reference layer traversed before a canonical field, including references stored in tuple slots. A
+/// lent optional or result input reads its narrowed payload through its reference, as a lent model reads a field.
 fn field_referent(ty: &PlanType) -> Option<PlanType> {
     match ty {
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => {
             Some(PlanType::Model(*owner, name.clone()))
+        }
+        PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => {
+            Some(PlanType::Enum(*owner, name.clone()))
         }
         PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => Some(PlanType::Tuple(elements.clone())),
         PlanType::ScalarRef(elements) | PlanType::ScalarMutRef(elements) if elements.len() == 1 => {

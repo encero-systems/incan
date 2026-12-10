@@ -82,6 +82,8 @@ mod native_call_state;
 mod native_newtype_facts;
 mod native_storage;
 mod native_thread_safety;
+mod native_trait_evidence;
+mod native_trait_regions;
 pub(crate) use native_storage::native_frozen_constructor;
 mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;
@@ -90,8 +92,9 @@ mod nominal_scope;
 mod nominal_type_param_bounds;
 mod open_native_owners;
 mod ownership_contracts;
-pub(crate) use ownership_contracts::CallInputOverlaps;
-pub use ownership_contracts::{CallableInputCheck, PendingPlaceChecks};
+pub use ownership_contracts::CallableInputCheck;
+pub(crate) use ownership_contracts::lending::LendingPlaces;
+pub(crate) use ownership_contracts::{CallInputOverlaps, OverlapRepair, settled_call_access};
 mod program_check;
 mod rust_metadata;
 mod rust_record_reads;
@@ -121,6 +124,8 @@ pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_
 mod undetermined_type_params;
 mod union_member_identity;
 mod untyped_expressions;
+mod vocabulary_helpers;
+pub use vocabulary_helpers::VocabularyPackage;
 mod web_routes;
 
 pub use const_eval::ConstValue;
@@ -542,6 +547,10 @@ struct CheckingNominalScope {
 /// Collect and check a program while retaining accepted semantic facts for Body IR and analysis consumers.
 #[derive(Default)]
 pub struct TypeChecker {
+    /// Authored modules belonging to the vocabulary producer's public package.
+    vocabulary_package: Option<Arc<vocabulary_helpers::VocabularyPackage>>,
+    /// The invocation being checked while a closure's deferred expression has its own declaration.
+    deferred_callable: Option<CanonicalSymbolId>,
     /// The active source package's declared persistent-record namespace; compiler ownership remains separate.
     record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
     /// The project library this unit links, when it is a unit of that library's own package (DD-0007).
@@ -613,8 +622,6 @@ pub struct TypeChecker {
     native_local_borrows: std::collections::BTreeMap<CanonicalSymbolId, ownership_contracts::LocalMode>,
     /// Whether the ownership pass being built reports loan conflicts only; only then are native local borrows loans.
     native_borrow_pass: bool,
-    /// Pending RFC 129 diagnostics of the active body. A nested body owns a separate writer.
-    place_binding_warnings: Option<Vec<CompileError>>,
     /// While a native borrowed result's body is checked, what its returns must be reached from.
     native_result_reach: Option<borrowed_results::NativeResultReach>,
     /// Written annotations the checking pass has examined for a Rust reference spelling, by their root span.
@@ -658,6 +665,8 @@ pub struct TypeChecker {
     current_immutable_self_method: Option<String>,
     /// Iterator bindings consumed by terminal RFC 088 methods in the current local checking flow.
     pub consumed_iterator_bindings: HashMap<String, Span>,
+    /// Checked source adapter calls which supplied immutable iterator locals during this program's check.
+    source_iterator_initializers: HashMap<Span, Span>,
     /// `dict.get(key)` calls whose value type cannot be copied, with that type's name; refused at the end of checking
     /// unless the lookup turned out to be only read (see `check_expr/dict_lookups.rs`).
     pending_uncopyable_dict_lookups: Vec<(usize, Span, String)>,
@@ -1119,6 +1128,8 @@ struct NativeQueryState {
     /// it is never cached. Without this cache, an owner's type arguments are re-derived from their displays at every
     /// level of generic nesting, which doubles the work per level.
     native_signature_types: RefCell<HashMap<(String, String), rust_record_reads::RustReadMemo<ResolvedType>>>,
+    /// Outer region slots retained on immutable locals for obligations checked inside their owning body.
+    local_rust_regions: HashMap<CanonicalSymbolId, Vec<String>>,
     /// Completed closed Send and Sync obligations for the selected Rust facts.
     thread_safety: RefCell<native_thread_safety::ThreadSafetyAnswers>,
     /// Native iteration protocol calls already selected by this checker, keyed by owner, trait, method and the
@@ -1241,7 +1252,7 @@ mod appended_value_tests;
 #[cfg(test)]
 mod diagnostic_test_support;
 #[cfg(test)]
-mod diagnostic_types_tests;
+pub(crate) mod diagnostic_types_tests;
 #[cfg(test)]
 mod nominal_scope_tests;
 #[cfg(test)]

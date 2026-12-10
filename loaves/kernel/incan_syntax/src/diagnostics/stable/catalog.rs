@@ -730,23 +730,6 @@ pub(super) const RESULT_SOURCE_INVALID: DiagnosticCatalogEntry = DiagnosticCatal
     docs_url: None,
 };
 
-pub(super) const PLACE_BINDING_MIGRATION: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
-    code: "INCAN-T0125",
-    title: "Place borrowing can change this local declaration",
-    severity: "warning",
-    phase: "typecheck",
-    summary: "Borrowing the source can change which accesses are allowed or where a write is observed.",
-    explanation: "Under place bindings, bare and let declarations borrow a place read-only and mut declarations borrow it with write-through replacement. This warning names a read-only source, an observable write, or an overlapping access while the loan is live. When the source graph is incomplete, the checker keeps the general migration warning.",
-    examples: &["mut title: str = page.title", "let saved = page.title"],
-    common_causes: &[
-        "Requesting writable access to a read-only place, reading a source after writing through its alias, or accessing the source while it is still borrowed.",
-    ],
-    fixes: &[
-        "Use an explicit clone for an independent snapshot, or preserve the source through the borrow's last use.",
-    ],
-    docs_url: None,
-};
-
 pub(super) const EXPLICIT_OWNERSHIP_CONFLICT: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-T0126",
     title: "Explicit ownership access conflicts with a source dependency",
@@ -928,12 +911,13 @@ pub(super) const RUST_ITEM_WITHOUT_ADMITTED_FACTS: DiagnosticCatalogEntry = Diag
     title: "Rust item without admitted facts",
     severity: "error",
     phase: "typecheck",
-    summary: "Checked metadata found no admitted Rust facts for an item a `rust::` import names from a local crate.",
-    explanation: "Checked metadata starts no native work: it neither compiles a local Rust crate nor runs rustc to describe its items. It reads the facts a build of the project admitted for the crate. When no build admitted facts for the crate, or an input of the crate's library changed since it was built, an import of its item is refused, naming the crate and what changed. A build of the project admits the facts, after which checked metadata reads them without native work.",
+    summary: "The selected Rust facts lack an imported item or evidence for a required auto trait.",
+    explanation: "Checked metadata reads the facts a build of the project admitted. When a crate has no admitted facts, an import of its item is refused, naming the crate and any changed inputs. For a required Send or Sync obligation, a public type signature may be present while its storage evidence is missing. A build of the project can admit the evidence from the selected native dependencies.",
     examples: &["from rust::leafy import value"],
     common_causes: &[
         "The project was never built since the local Rust crate was added.",
         "The crate's sources, compile command, environment or linked libraries changed since the last build.",
+        "A published Rust cache provides the public item without its thread-safety evidence.",
     ],
     fixes: &["Build the project once, then ask for its metadata again."],
     docs_url: Some("https://encero-systems.github.io/incan/tooling/reference/checked_api_metadata/"),
@@ -1039,7 +1023,6 @@ const LOCAL_BINDING_SHADOWED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     OWNERSHIP_BOUNDARY_UNPROVABLE,
     RESULT_SOURCE_INVALID,
-    PLACE_BINDING_MIGRATION,
     EXPLICIT_OWNERSHIP_CONFLICT,
     STORE_RESERVED_MODEL_FIELD,
     RECORD_MEMBER_IDENTITY_COLLISION,

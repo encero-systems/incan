@@ -1,0 +1,25 @@
+# behavior: Wrapping a compiled Loaf import preserves the class and enum identities bound by separate import lines.
+# expect-stdout:
+#   closed
+#   closed
+
+from pub::provider.ipc import (
+    Listener,
+    AcceptError,
+    listen,
+)
+from separate import describe, opened
+
+
+def describe_wrapped(listener: Listener) -> str:
+    """Read the same error variant through a name from a wrapped import list."""
+    match listener.poll():
+        Ok(value) => return f"{value}"
+        Err(AcceptError.Closed) => return "closed"
+        Err(AcceptError.Failed(reason)) => return reason
+
+
+def main() -> None:
+    """Send each spelling's listener through its counterpart's signature."""
+    println(describe(listen()))
+    println(describe_wrapped(opened()))

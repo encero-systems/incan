@@ -1,7 +1,7 @@
-//! Raw transport structs and conversions for `.incnlib` payloads.
+//! Checked library validation and replay carriers.
 //!
-//! These types mirror the serialized JSON shape. They stay private to the module so the rest of the compiler deals in
-//! validated semantic types instead of transport details.
+//! The frontend uses semantic types after validation. A retained replay restores these fields through Crumb before
+//! it reconstructs the checked export.
 
 use serde::{Deserialize, Serialize};
 
@@ -148,13 +148,7 @@ impl RawLibraryManifest {
             name: semantic.name.clone(),
             version: semantic.version.clone(),
             incan_version: semantic.incan_version.clone(),
-            manifest_format: if semantic.manifest_format == super::LIBRARY_MANIFEST_FORMAT
-                && semantic.has_explicit_ownership_contracts()
-            {
-                super::OWNERSHIP_MANIFEST_FORMAT
-            } else {
-                semantic.manifest_format
-            },
+            manifest_format: semantic.publication_format(),
             exports: RawLibraryExports {
                 aliases: semantic.exports.aliases.clone(),
                 partials: semantic.exports.partials.clone(),

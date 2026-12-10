@@ -1,7 +1,7 @@
 """Settle one captured program request, select its result and protect the caller's execution roots."""
 
 from std.fs import Path
-from std.environ import get_or
+from request_environment import get_or
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
@@ -233,7 +233,7 @@ def selected_program(
     drop(warning_claim)
     selected = published.snapshot
     # The commit flushed the baked unit's payloads; only now may the executable be viewed.
-    view_sealed(store, produced.sealed)?
+    view_sealed(store, produced.sealed, pending.command == "run")?
     if produced.native_bakes > 0:
         name = Path(unit.binary).name()
         trace(f"bakery {unit.identity[:12]}: baked program {name} (generation {selected.generation})")
@@ -350,9 +350,9 @@ def produce_program(
     if pending.proofs:
         note_graph_demand("capture-mode", pending.capture.snapshot, pending.capture.revision)
     return obtain(
-        store, admission, pending.capture.revision, pending.handle, console, receipts, Some(pending.capture.epoch),
+        store, admission, pending.capture.revision, pending.handle, console, receipts, pending.capture.epoch,
         pending.producer, Some(pending.capture.selected), pending.unit_options, pending.records, pending.origin,
-        pending.capture.readings, prepared, report_lowering=pending.proofs,
+        pending.capture.readings, prepared, report_lowering=pending.proofs, for_execution=pending.command == "run",
     )
 
 
@@ -369,7 +369,7 @@ def prepare_captured_program(mut pending: BorrowedMut[Pending], console: str) ->
         captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
         captured.readings, count_providers=pending.proofs,
     )
-    observations = finish_compiler_observations()
+    mut observations = finish_compiler_observations()
     ready = prepared?
     admit_compiler_inputs(pending.capture, observations)?
     return Ok(Some(ready))

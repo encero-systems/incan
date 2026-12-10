@@ -15,11 +15,8 @@ from pub::internal_models.source_value_records import source_value
 from compiler_graph_record_fixtures import required as required_record
 from compiler_runtime_requirements import runtime_requirements_key
 from compiler_source_projection import project_source, raw_source_key, source_comments_key
-from engine_client import service_generation, service_identity
-from engine_endpoint import connect_with
+from engine_endpoint import stop_engines
 from engine_protocol_fixtures import json_text_is
-from engine_messages import Message, Stop
-from engine_wire import zero_id
 from files import json_text, parse_json, read, read_bytes, write
 from json_fields import required_int, required_items, required_text
 from scratch import scratch_directory
@@ -33,20 +30,9 @@ pub const FINGERPRINT_NAME_COLUMN: int = 1
 pub const FINGERPRINT_VALUE_COLUMN: int = 2
 
 
-pub def stop_example_engine(binary: str, store: Path) -> Result[None, str]:
-    """Stop one disposable records engine after its final request."""
-    mut identity = service_identity(store)?
-    identity.service_generation = service_generation(binary)?
-    mut channel = connect_with(store, identity, binary).map_err((refusal) => refusal.detail)?
-    channel
-        .send(zero_id(), Message.Stop(Stop(reason="lowering example completed")))
-        .map_err((refusal) => refusal.detail)?
-    stopped = channel.receive().map_err((refusal) => refusal.detail)?
-    match stopped.message:
-        Message.Event(value) =>
-            assert value.status == "Stopping", f"the engine answered {value.status}"
-        _ => return Err("lowering example did not stop its engine")
-    _ = channel.transport.close()
+pub def stop_example_engine(_binary: str, store: Path) -> Result[None, str]:
+    """Stop the disposable Bakery's recorded engines using their actual launch identities."""
+    _ = stop_engines(store).map_err((refusal) => refusal.detail)?
     return Ok(None)
 
 
@@ -118,7 +104,7 @@ pub def command_proof(output: bytes) -> Result[JsonValue, str]:
 
 
 pub def report_fixture_build(
-    binary: str, project: Path, store: Path, trace: Option[Path] = None, allow_place_binding_warning: bool = false,
+    binary: str, project: Path, store: Path, trace: Option[Path] = None,
 ) -> Result[JsonValue, str]:
     """Build one fixture through the records engine and decode its requested report."""
     mut command = Command.new(binary)
@@ -131,8 +117,7 @@ pub def report_fixture_build(
     outcome = command.output().map_err((error) => str(error))?
     output = from_utf8(outcome.stdout).map_err((error) => str(error))?
     errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
-    permits_warning = (trace is not None or allow_place_binding_warning) and "warning[INCAN-T0125]" in errors
-    if not outcome.status.success() or (errors != "" and not permits_warning):
+    if not outcome.status.success() or errors != "":
         return Err(f"checker report fixture: status={outcome.status.code()} stdout={output} stderr={errors}")
     return command_proof(outcome.stdout)
 

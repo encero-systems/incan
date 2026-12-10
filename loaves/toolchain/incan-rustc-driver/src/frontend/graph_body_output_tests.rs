@@ -1,10 +1,11 @@
 //! Graph body output and provenance fixture controls.
 
 use super::{
-    GraphBodyOutput, canonical_lowering_inputs, fallback_identity, library_executable_suffix, ranked_executable_suffix,
+    GraphBodyOutput, canonical_lowering_inputs, fallback_identity, library_executable_suffix, publish_rows,
+    ranked_executable_suffix,
 };
 
-/// Explicit sidecar roots resolve aliases and refuse missing roots; an inactive collector needs neither.
+/// Explicit sidecar roots resolve aliases and refuse missing roots. Failed publication removes its incomplete staging.
 #[test]
 fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("incan-graph-root-{}", std::process::id()));
@@ -24,6 +25,15 @@ fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<d
     };
     assert!(refused.contains("cannot resolve graph body project root"));
     assert!(GraphBodyOutput::prepare(None, missing, false).is_ok());
+    let rows = root.join("rows");
+    let failed = publish_rows(&rows, None, None, Default::default(), None, |staging| {
+        std::fs::write(staging.join("00000000.crumb"), b"first row").map_err(|error| error.to_string())?;
+        Err("second row refused".into())
+    });
+    assert_eq!(failed, Err("second row refused".into()));
+    assert!(!rows.exists());
+    let entries = std::fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(entries.len(), 2, "an incomplete sidecar staging directory was kept");
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -128,6 +138,7 @@ fn attached_output(
         &[],
         &std::collections::BTreeMap::new(),
         None,
+        false,
     )?;
     Ok((output, scratch))
 }
@@ -173,7 +184,7 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
         "pub get = partial route(method=\"GET\")\n\n",
         "def main() -> None:\n    println(get(path=\"/\"))\n",
     );
-    let (output, scratch) = attached_output(source, "fallbacks")?;
+    let (mut output, scratch) = attached_output(source, "fallbacks")?;
     let fallbacks: Vec<(&str, &str)> = output
         .fallbacks
         .iter()
@@ -213,8 +224,21 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
         assert_eq!(witness.bindings, restored);
     }
     assert!(output.values.iter().any(|value| value.name == "route"));
+    let body_bytes = output.namespaces[0].body_ir.clone();
+    output.namespaces[0].call_contracts = Some(Vec::new());
+    let output_path = scratch
+        .canonicalize()?
+        .join(format!("bodies{}", ranked_executable_suffix()));
+    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default())?;
+    let selected = internal_models_native::compiled_body_rows::published_namespace_view(&super::compiled_row_path(
+        &output_path,
+        0,
+    ))?;
+    let retained = internal_models_native::checker_records::published_namespace_body(&selected)
+        .map_err(|error| format!("{error:?}"))?;
     library_census_preserves_unavailable_owners(&scratch.canonicalize()?)?;
     std::fs::remove_dir_all(&scratch)?;
+    assert_eq!(retained.0.as_bytes(), body_bytes.as_slice());
     Ok(())
 }
 

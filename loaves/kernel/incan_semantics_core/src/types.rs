@@ -250,6 +250,36 @@ pub fn substitute_type_parameters<'a>(
 }
 
 impl IncanType {
+    /// Visit the named leaves and generic heads of a checked storage type without allocating a type roster.
+    pub fn visit_nominal_names(&self, visit: &mut impl FnMut(&str)) {
+        match self {
+            Self::Named(name) => visit(name),
+            Self::Generic { base, args } => {
+                visit(base);
+                for argument in args {
+                    argument.visit_nominal_names(visit);
+                }
+            }
+            Self::Tuple(items) => {
+                for item in items {
+                    item.visit_nominal_names(visit);
+                }
+            }
+            Self::Function { params, return_type } => {
+                for parameter in params {
+                    parameter.ty.visit_nominal_names(visit);
+                }
+                return_type.visit_nominal_names(visit);
+            }
+            Self::TypeToken(inner)
+            | Self::Ref(inner)
+            | Self::RefMut(inner)
+            | Self::NativeArray { element: inner, .. }
+            | Self::NativePointer { pointee: inner, .. } => inner.visit_nominal_names(visit),
+            _ => {}
+        }
+    }
+
     /// Whether this type still contains a written receiver-dependent leaf.
     pub fn contains_self_type(&self) -> bool {
         match self {
@@ -391,19 +421,28 @@ impl IncanType {
 
     /// Whether MIR lowering gives an inferred shared input of this checked type a shared executable form: a named
     /// model, class, enum or native nominal, and an instantiated native item such as `Mutex[int]`, borrow as a nominal
-    /// reference, text as a string reference, and bytes or a list as a list reference.
+    /// reference. Text, collections, tuples, Option and Result use references to their native carriers.
     ///
     /// The frontend borrows an input of a callable nothing outside its module can name only at these types, because
     /// lowering materializes that input's owned uses through these forms. Every other type keeps its by-value input
-    /// there: advancing a generator consumes its state, dictionaries and sets already reach the callee through the
-    /// collection reference ABI, and the remaining carriers have no owned-use materialization. A published callable
-    /// keeps the base's read-only rule at every type instead.
+    /// there: advancing a generator consumes its state, and open carriers have no settled owned-use materialization.
     pub fn has_shared_executable_form(&self) -> bool {
         match self {
             Self::Named(_) => true,
+            Self::Tuple(_) => true,
             Self::Generic { base, .. } if crate::body_ir::rust_item_identity(base).is_some() => true,
             Self::Primitive(primitive) => matches!(primitive, IncanPrimitiveType::Str | IncanPrimitiveType::Bytes),
-            _ => self.collection_arguments(CollectionTypeId::List).is_some(),
+            _ => matches!(
+                self.collection(),
+                Some((
+                    CollectionTypeId::List
+                        | CollectionTypeId::Dict
+                        | CollectionTypeId::Set
+                        | CollectionTypeId::Option
+                        | CollectionTypeId::Result,
+                    _
+                ))
+            ),
         }
     }
 

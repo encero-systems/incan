@@ -358,8 +358,8 @@ impl TypeChecker {
         &mut self,
         receiver_ty: &ResolvedType,
         span: Span,
+        dispatch: crate::typechecker::ResolvedMethodDispatch,
     ) -> Option<ResolvedType> {
-        let dispatch = self.type_info.resolved_method_call(span)?.dispatch.clone();
         let written_call = self.type_info.take_call_site_facts(span);
         let next_method = magic_methods::as_str(MagicMethodId::Next);
         let returned = self.resolve_protocol_operator_dunder(receiver_ty, next_method, &[], &[], span, Some(&dispatch));

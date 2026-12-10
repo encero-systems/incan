@@ -23,6 +23,7 @@ pub model WorkCounts:
     pub pages: int
     pub identities: int
     pub resolutions: int = 0
+    pub publication_decodes: int = 0
 
 
 model ObservationChannels:
@@ -138,6 +139,7 @@ model ObservationChannels:
             pages=self.counts.get("installation_page", 0),
             identities=self.counts.get("artifact_identity", 0),
             resolutions=self.counts.get("path_resolve", 0),
+            publication_decodes=self.counts.get(Operation.PublicationDecode.value(), 0),
         )
         self.counting_prefix = ""
         self.counts = {}
@@ -159,6 +161,7 @@ model ObservationChannels:
             pages=self.frozen_counts.get("installation_page", 0),
             identities=self.frozen_counts.get("artifact_identity", 0),
             resolutions=self.frozen_counts.get("path_resolve", 0),
+            publication_decodes=self.frozen_counts.get(Operation.PublicationDecode.value(), 0),
         )
         self.frozen_prefixes = []
         self.frozen_counts = {}
@@ -236,15 +239,19 @@ const COLLECTED_REASONS: int = 64
 
 
 model CollectedReasons:
-    """The `unit ...` reasons of the request an engine is serving, when it collects them for the caller."""
+    """The unit and worker lifecycle reasons of the request an engine is serving."""
 
     active: bool = false
     lines: list[str] = []
+    retirements: list[str] = []
+    waits: list[str] = []
 
     def start(mut self) -> None:
         """Begin a request's collection with no reasons kept."""
         self.active = true
         self.lines = []
+        self.retirements = []
+        self.waits = []
 
     def keep(mut self, message: str) -> bool:
         """Keep one `unit ...` reason while collecting, up to the bound; whether this collection took it."""
@@ -258,7 +265,27 @@ model CollectedReasons:
         self.active = false
         kept = self.lines.clone()
         self.lines = []
+        self.retirements = []
+        self.waits = []
         return kept
+
+    def worker_retired(mut self, reason: str) -> None:
+        """Retain every retirement for this request's optional proof report."""
+        if self.active:
+            self.retirements.append(reason)
+
+    def worker_retirements(self) -> list[str]:
+        """Copy the observed reasons for the report while the request still owns them."""
+        return self.retirements.clone()
+
+    def worker_waited(mut self, reason: str) -> None:
+        """Keep a driver's budget wait only while a request owns the collection."""
+        if self.active:
+            self.waits.append(reason)
+
+    def worker_waits(self) -> list[str]:
+        """Copy the request's wait reasons before its collection is cleared."""
+        return self.waits.clone()
 
 
 pub def count_work(prefix: str) -> None:
@@ -304,6 +331,28 @@ pub def reason(message: str) -> None:
     if COLLECTED.keep(message):
         return
     CHANNELS.reason(message)
+
+
+pub def worker_retired(reason: str) -> None:
+    """Record a compiler retirement in both the current proof and any requested trace."""
+    COLLECTED.worker_retired(reason)
+    CHANNELS.reason(reason)
+
+
+pub def worker_retirements() -> list[str]:
+    """Each idle compiler retirement observed by the current engine request."""
+    return COLLECTED.worker_retirements()
+
+
+pub def worker_waited(reason: str) -> None:
+    """Record driver-budget waiting independently of the engine scheduler's service admission."""
+    COLLECTED.worker_waited(reason)
+    CHANNELS.reason(reason)
+
+
+pub def worker_waits() -> list[str]:
+    """The driver wait reasons and durations during the request whose proof is being published."""
+    return COLLECTED.worker_waits()
 
 
 pub def collect_reasons() -> None:

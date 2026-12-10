@@ -12,7 +12,7 @@ model ChunkStream:
             return Err(f"broken at {self.next_value}")
         if self.next_value > 2:
             return Ok(None)
-        value = self.next_value
+        value = self.next_value.clone()
         self.next_value += 1
         return Ok(Some(value))
 
@@ -33,7 +33,7 @@ model TraitStream with FallibleStream[int, str]:
             return Err(f"broken at {self.next_value}")
         if self.next_value > 2:
             return Ok(None)
-        value = self.next_value
+        value = self.next_value.clone()
         self.next_value += 1
         return Ok(Some(value))
 

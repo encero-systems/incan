@@ -6,6 +6,7 @@
 //! envelope against exactly the supplied descriptions, then materializes its one row. Refusals keep the reference's
 //! diagnostic text: Crumb's `CrumbError` and `BinaryError` spellings, and the plan profile's own messages.
 
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 // The standard library's native row codec, by the stable names the compiler bindings publish.
@@ -14,6 +15,8 @@ use internal_models_bindings::{
     binary_message as view_error, codec_allowance, create_budget, crumb_message, view_len, view_request,
 };
 use internal_models_native::record_lengths::record_length;
+
+use crate::SpanFile;
 
 /// The largest encoded plan or graph record, in bytes.
 pub(crate) const MAX_RECORD_BYTES: i64 = 67_108_864;
@@ -178,6 +181,29 @@ impl Schema {
         }
     }
 
+    /// The static declarations used by the positioned function codec.
+    pub(crate) fn shapes(&self) -> &'static [&'static Shape] {
+        self.shapes
+    }
+
+    /// The newest declared extensions of this enum, including every earlier extension.
+    pub(crate) fn latest_alternatives(&self, selector: &[u8]) -> &'static [ShapeVariant] {
+        self.scoped_revisions
+            .iter()
+            .rev()
+            .chain(self.revisions.iter().rev())
+            .find(|revision| revision.shape.selector == selector)
+            .map_or(&[], |revision| revision.alternatives)
+    }
+
+    /// The complete profile used to authenticate a grouped value, including its recognized extensions.
+    pub(crate) fn profile_descriptions(&self) -> impl Iterator<Item = &[u8]> {
+        self.descriptions()
+            .iter()
+            .chain(self.revised_descriptions())
+            .map(Vec::as_slice)
+    }
+
     /// The number of descriptions in the closure.
     pub(crate) fn len(&self) -> usize {
         self.shapes.len()
@@ -319,6 +345,8 @@ pub(crate) enum Wire {
     Unsigned(u128),
     Float(i64, Vec<u8>),
     Text(String),
+    /// A source path already owned by a shared plan handle.
+    SourceFile(SpanFile),
     Binary(Vec<u8>),
     List(Vec<Wire>),
     Tuple(Vec<Wire>),
@@ -326,6 +354,8 @@ pub(crate) enum Wire {
     Enum(Vec<u8>, Vec<WireField>),
     /// A writer-side alternative whose enum needs an extended description.
     RevisedEnum(&'static [u8], &'static &'static [u8], Vec<WireField>),
+    /// One shared text or enum cell of a positioned module. Its value has no outer shared wrapper.
+    Shared(Rc<Wire>),
     /// A value of a kind this profile never declares; every accessor refuses it.
     Other,
 }
@@ -338,6 +368,14 @@ pub(crate) struct WireField {
 }
 
 impl Wire {
+    /// Borrow a positioned module's shared cell through the same accessor as an ordinary row.
+    fn resolved(&self) -> &Self {
+        match self {
+            Self::Shared(value) => value,
+            value => value,
+        }
+    }
+
     /// A signed compiler integer as a Crumb i64.
     pub(crate) fn integer(value: i64) -> Self {
         Wire::Signed(i128::from(value))
@@ -427,7 +465,7 @@ pub(crate) fn wire_fields(value: &Wire, count: usize) -> Result<&[WireField], St
 
 /// An admitted alternative's identity and its payload fields in identity order.
 pub(crate) fn wire_variant(value: &Wire) -> Result<(&[u8], &[WireField]), String> {
-    match value {
+    match value.resolved() {
         Wire::Enum(identity, fields) => Ok((identity, fields)),
         Wire::RevisedEnum(identity, _, fields) => Ok((identity, fields)),
         _ => Err("invalid native plan alternative".to_owned()),
@@ -465,8 +503,9 @@ pub(crate) fn unsigned_value(value: &Wire) -> Result<u64, String> {
 
 /// Borrow one required text field, without coercion.
 pub(crate) fn borrowed_text(value: &Wire) -> Result<&str, String> {
-    match value {
+    match value.resolved() {
         Wire::Text(item) => Ok(item),
+        Wire::SourceFile(file) => Ok(file.as_str()),
         _ => Err("expected compiler graph text".to_owned()),
     }
 }
@@ -708,6 +747,7 @@ fn append(request: &mut RowWriteRequest, value: Wire, schema: &Schema, revisions
         Wire::Unsigned(number) => request.node(4, 0, false, 0, number, 0, 0, Vec::new(), Vec::new(), String::new()),
         Wire::Float(width, bits) => request.node(5, 0, false, 0, 0, width, 0, bits, Vec::new(), String::new()),
         Wire::Text(text) => request.node(7, 0, false, 0, 0, 0, 0, Vec::new(), Vec::new(), text),
+        Wire::SourceFile(file) => append(request, Wire::Text(file.as_str().to_owned()), schema, revisions),
         Wire::Binary(data) => request.node(8, 0, false, 0, 0, 0, 0, data, Vec::new(), String::new()),
         Wire::List(items) => {
             node(request, 10, items.len());
@@ -733,6 +773,7 @@ fn append(request: &mut RowWriteRequest, value: Wire, schema: &Schema, revisions
             *revisions |= schema.scoped_revision_mask(selector);
             append_alternative(request, identity.to_vec(), fields, schema, revisions);
         }
+        Wire::Shared(value) => append(request, Rc::unwrap_or_clone(value), schema, revisions),
         Wire::Other => request.node(-1, 0, false, 0, 0, 0, 0, Vec::new(), Vec::new(), String::new()),
     }
 }

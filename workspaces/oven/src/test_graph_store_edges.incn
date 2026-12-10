@@ -23,7 +23,11 @@ from pub::incan_platform.store import snapshot as placed_snapshot
 from pub::incan_platform.store.memory import root as memory_root
 from store_path_conversion import snapshot
 from compiler_body_keys import body_key
+from compiler_graph_record_fixtures import required
 from compiler_graph_rows import encode_pointer
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row
+from std.primitives.crumb.values import Value
 from compiler_graph_records import (
     OutputSlots,
     family_outputs,
@@ -147,7 +151,7 @@ pub def test_an_edited_declaration_s_edges_replace_their_keys_however_many_edits
         context="checked",
     )
     read = RecordRequest(key=dependency, selection=RecordSelection.Field("value"))
-    mut reader = dependency
+    mut reader = dependency.clone()
     for edit in range(12):
         before = store_result(snapshot(root))?
         changed = put(begin(before), encode_record_key(dependency)?, f"helper {edit}".encode("utf-8"))
@@ -187,8 +191,8 @@ pub def test_an_edge_to_a_record_each_edit_replaces_is_written_in_place() -> Res
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
     mut earlier = graph_key("final", "function:helper", "checked")
-    mut dependency = earlier
-    mut reader = earlier
+    mut dependency = earlier.clone()
+    mut reader = earlier.clone()
     for edit in range(12):
         earlier = dependency
         dependency = graph_key("final", "function:helper", f"checked {edit}")
@@ -225,10 +229,16 @@ pub def test_a_reader_of_two_contexts_of_one_record_is_found_from_each() -> Resu
     ]
     publish_reader(selected, reader, both)?
     latest = store_result(snapshot(root))?
-    assert readers_of(latest, [first], "profile")? == [reader], "the first context lost its reader"
-    assert readers_of(latest, [second], "profile")? == [reader], "the second context lost its reader"
+    indexed = indexed_keys(root, latest, "incan.engine.edge-in/3\t")?
+    assert len(indexed) == 2
+    full_target = encode_record_key(first)?
+    older = full_target_edge(reader, full_target)?
+    assert len(required(latest, indexed[0])?) < len(older), "the index still writes the complete target twice"
+    mixed = store_result(commit(put(begin(latest), indexed[0], older)))?
+    assert readers_of(mixed, [first], "profile")? == [reader], "the predecessor context lost its reader"
+    assert readers_of(mixed, [second], "profile")? == [reader], "the current context lost its reader"
     edited = graph_key("body-ir", "function:main", "edit 1")
-    publish_reader(latest, edited, [both[1]])?
+    publish_reader(mixed, edited, [both[1]])?
     current = store_result(snapshot(root))?
     assert readers_of(current, [first], "profile")? == [], "the context no longer read kept a reader"
     assert readers_of(current, [second], "profile")? == [edited], "the context still read lost its reader"
@@ -238,6 +248,22 @@ pub def test_a_reader_of_two_contexts_of_one_record_is_found_from_each() -> Resu
     reverse = [key for key in edges if key.startswith("incan.engine.edge-in/3\t")]
     assert len(reverse) == 2, f"the edge indexes hold {edges}"
     return Ok(None)
+
+
+def full_target_edge(reader: RecordKey, target: str) -> Result[bytes, str]:
+    """Write a predecessor reverse row so the current range and retirement can read a mixed store."""
+    selector = b"edginc\x00"
+    reader_slot = "\t".join(encode_record_key(reader)?.split("\t")[:5])
+    description = model_description(selector, "incan.engine.incoming-edge/3", [
+        ModelField(identity=b"profil", name="profile", storage="string"),
+        ModelField(identity=b"reader", name="reader", storage="string"),
+        ModelField(identity=b"target", name="target", storage="string"),
+    ])
+    return encode_graph_row(selector, description, [
+        required_value(b"profil", Value.Text("profile")),
+        required_value(b"reader", Value.Text(reader_slot)),
+        required_value(b"target", Value.Text(target)),
+    ])
 
 
 pub def test_an_edited_declaration_s_output_index_entry_is_written_in_place() -> Result[None, str]:

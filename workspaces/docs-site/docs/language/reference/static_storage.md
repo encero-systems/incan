@@ -58,23 +58,23 @@ def lookup(name: str) -> Option[int]:
 
 ## Aliases
 
-A new local bound directly to a static, `x = s`, `let x = s` or `mut x = s`, is an alias of the static's cell. The same holds when the binding is annotated with the static's type, spelled directly or through a type alias.
+A new local bound directly to a static with `x = s` or `let x = s` is a read-only alias of the cell. The same holds when the binding is annotated with the static's type, spelled directly or through a type alias.
 
 Returning a static's value from a function or passing it as an ordinary value argument copies the cell's current value.
 
-- A mutating method call and a field or index assignment through the alias change the static.
+- Mutating method calls and field or index assignments use the static's name. They are refused while an overlapping alias is still needed.
 - A `for` loop, a comprehension or a pattern that changes the static's items through a name it binds, over the alias as over the static, is refused (`INCAN-T0001`; see [Assignments](assignments.md#refusals)).
-- An assignment to the alias rebinds the local; the static keeps its value.
+- A read-only alias cannot be reassigned. A writable alias declaration of guarded static storage is refused with `INCAN-T0126`.
 - A binding annotated with another type that accepts the static's value, such as `Option[int]` for an `int` static, holds a copy of the value.
 
 ```incan
 static items: list[int] = []
 
 def add_defaults() -> None:
-    let live_items = items
-    live_items.append(1)         # accepted
+    items.append(1)
+    items.append(2)
     annotated: list[int] = items
-    annotated.append(2)          # accepted
+    println(len(annotated))
 ```
 
 ## Imports

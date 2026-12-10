@@ -24,6 +24,8 @@ pub(super) enum MatchUse<'a> {
     Statement,
     /// The classified payload is transferred to the destination.
     Bind(&'a CanonicalSymbolId),
+    /// The classified payload is read through the subject's loan and copied to the destination.
+    Copy(&'a CanonicalSymbolId),
     /// Each selected result transfers or copies into its checked storage type.
     Store(&'a ResolvedType),
 }
@@ -82,7 +84,7 @@ impl Builder<'_> {
         }
         let (unmatched, source) = self.match_source(value, incoming, true)?;
         if !self.prospective && matches!(&source, MatchSource::Ordinary(source) if source.loans.is_empty()) {
-            self.project_after_executable_stop(Unavailable {
+            self.require_source_profile(Unavailable {
                 span: pattern.span,
                 reason: "pattern condition dependency".into(),
             })?;
@@ -148,7 +150,7 @@ impl Builder<'_> {
                     let part = source.projected(Projection::TupleSlot(index));
                     self.project_pattern(item, part, fresh, arm, incoming)
                 }),
-            Pattern::Constructor(_, arguments) => {
+            Pattern::Constructor(constructor, arguments) => {
                 arguments
                     .iter()
                     .enumerate()
@@ -156,13 +158,15 @@ impl Builder<'_> {
                         let (projection, item) = match argument {
                             PatternArg::Positional(item) => (Projection::TupleSlot(index), item),
                             PatternArg::Named(name, item) => {
-                                let Some(field) = self.checker.type_info.resolved_identity(name.span).cloned() else {
-                                    return Err(Unavailable {
+                                let field = self
+                                    .checker
+                                    .type_info
+                                    .pattern_field_projection(constructor.span, name)
+                                    .ok_or(Unavailable {
                                         span: name.span,
                                         reason: "pattern field lacks checked stored identity".into(),
-                                    });
-                                };
-                                (Projection::Field(field), item)
+                                    })?;
+                                (field, item)
                             }
                         };
                         self.project_pattern(item, source.projected(projection), fresh, arm, incoming)
@@ -244,6 +248,9 @@ impl Builder<'_> {
         }
         let mut loans = source.loans.to_vec();
         loans.extend(place.through);
+        if source.loans.is_empty() && place.through.is_some() {
+            self.pattern_read_dependencies.insert(binding.clone());
+        }
         Self::stage_pattern_dependencies(arm, binding, &loans, pattern.span)?;
         Ok(incoming)
     }
@@ -406,7 +413,13 @@ impl Builder<'_> {
         if let Some(outgoing) = self.dictionary_match(scrutinee, arms, usage, incoming.clone())? {
             return Ok(outgoing);
         }
-        let (evaluated, subject) = self.match_source(scrutinee, incoming, false)?;
+        // A copied payload reads its subject through the declaration's loan, and its one arm reads the payload at
+        // once, so the binding needs no loan of its own.
+        let (evaluated, subject) = if matches!(usage, MatchUse::Copy(_)) {
+            (self.expression(scrutinee, incoming, false)?, MatchSource::Independent)
+        } else {
+            self.match_source(scrutinee, incoming, false)?
+        };
         let mut outgoing = Vec::new();
         let mut remaining = evaluated;
         // Each arm starts from the carriers as the scrutinee left them; the arms that continue join after the match.
@@ -419,7 +432,7 @@ impl Builder<'_> {
                 ..PatternArm::default()
             };
             let arm_input = self.match_arm_pattern(&arm.node.pattern, &subject, &mut pattern_arm, remaining.clone())?;
-            if let MatchUse::Bind(payload) = usage {
+            if let MatchUse::Bind(payload) | MatchUse::Copy(payload) = usage {
                 self.constrained.insert(Root::Binding(payload.clone()));
             }
             let arm_input = if let Some(guard) = &arm.node.guard {
@@ -455,10 +468,12 @@ impl Builder<'_> {
                 incoming,
                 self.checker.type_info.resolved_identity(value.span) == Some(payload),
             ),
-            (MatchBody::Expr(value), MatchUse::Statement) => self.expression(value, incoming, false),
+            (MatchBody::Expr(value), MatchUse::Statement | MatchUse::Copy(_)) => {
+                self.expression(value, incoming, false)
+            }
             (MatchBody::Block(body), _) => {
                 let continuing = self.block(body, incoming)?;
-                if matches!(usage, MatchUse::Bind(_)) && !continuing.is_empty() {
+                if matches!(usage, MatchUse::Bind(_) | MatchUse::Copy(_)) && !continuing.is_empty() {
                     return Err(Unavailable {
                         span: arm.span,
                         reason: "classified match fallback arm does not terminate".into(),
@@ -934,14 +949,13 @@ impl Builder<'_> {
             {
                 return self.unpack_stored_slots(unpack, source, incoming);
             }
-            let incoming = self.write_multiple_names(
+            return self.write_multiple_names(
                 &unpack.value,
                 &unpack.names,
                 &unpack.name_spans,
                 unpack.binding,
                 incoming,
-            )?;
-            return Ok(self.retain_unpacked_place_bindings(unpack, incoming));
+            );
         };
         if !self.tuple_carrier(&unpack.value) {
             return Err(unavailable("tuple unpacking needs checked aggregate dependency facts"));
@@ -1001,8 +1015,7 @@ impl Builder<'_> {
                 reason: "unpacking lacks checked tuple slots".into(),
             })?;
         let loans = self.graph.stored_dependencies(&source.place).to_vec();
-        let incoming = self.access_place_expression(&unpack.value, source.clone(), incoming, Access::Read)?;
-        let mut incoming = self.retain_unpacked_place_bindings(unpack, incoming);
+        let mut incoming = self.access_place_expression(&unpack.value, source.clone(), incoming, Access::Read)?;
         for (index, ((name, &span), ty)) in unpack.names.iter().zip(&unpack.name_spans).zip(components).enumerate() {
             let mut slot = source.place.clone();
             slot.projection.push(Projection::TupleSlot(index));
@@ -1025,47 +1038,6 @@ impl Builder<'_> {
             }
         }
         self.write_names(&unpack.names, &unpack.name_spans, unpack.binding, incoming)
-    }
-
-    /// Reserve component loan origins on the existing CFG. A split of an assignment into both owned replacements
-    /// and new loans still needs checked per-slot evaluation, so it leaves the prospective graph incomplete.
-    fn retain_unpacked_place_bindings(&mut self, unpack: &TupleUnpackStmt, mut incoming: Vec<usize>) -> Vec<usize> {
-        let candidates = self.place_binding_candidates;
-        if candidates.is_empty() || !unpack.name_spans.iter().any(|span| candidates.contains(span)) {
-            return incoming;
-        }
-        let source = if let &[node] = incoming.as_slice()
-            && unpack.name_spans.iter().all(|span| candidates.contains(span))
-            && let Event::Access { place, through, .. } = &self.graph.nodes[node].event
-        {
-            Some((node, place.clone(), *through))
-        } else {
-            None
-        };
-        for (index, (name, &span)) in unpack.names.iter().zip(&unpack.name_spans).enumerate() {
-            if !candidates.contains(&span) {
-                continue;
-            }
-            let Some(destination) = self.checker.type_info.resolved_write_identity(span, name).cloned() else {
-                continue;
-            };
-            let slot = source.as_ref().map(|(_, place, parent)| {
-                let mut place = place.clone();
-                place.projection.push(Projection::TupleSlot(index));
-                incoming = self.event(std::mem::take(&mut incoming), Event::Nothing, span);
-                (incoming[0], place, *parent)
-            });
-            self.graph
-                .place_bindings
-                .push(super::super::place_bindings::Binding::tuple_slot(
-                    destination,
-                    span,
-                    unpack.binding,
-                    slot,
-                    source.as_ref().map(|(node, ..)| *node),
-                ));
-        }
-        incoming
     }
 
     /// Whether a call's checked result is a tuple, so the payload carrying its view is one of its elements.

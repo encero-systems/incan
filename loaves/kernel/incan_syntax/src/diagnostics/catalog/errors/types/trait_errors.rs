@@ -738,6 +738,14 @@ pub fn generic_bound_not_satisfied(
     }
 }
 
+/// Report which proof input a closed Rust trait obligation needs.
+pub fn rust_trait_evidence_missing(actual: &str, bound: &str, missing: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Cannot check Rust trait bound `{bound}` on `{actual}` without {missing}"),
+        span,
+    )
+}
+
 /// Report a call that matched none of an overload set's candidates.
 ///
 /// One diagnostic carries what every candidate wanted, so the reader is not told only what the first-declared

@@ -64,6 +64,7 @@ pub model GraphUnit:
     pub root: Path
     pub package: str = ""
     pub version: str = ""
+    pub native_publication: Option[JsonValue] = None
     # Only source-backed exports observe current authored bytes; published Loaves remain bound to their artifact.
     pub source_root: str = ""
     # The graph generation selected while its editable directory was held.
@@ -324,16 +325,15 @@ pub def content_facts(root: Path) -> Result[tuple[list[str], bool], str]:
 
 
 pub def interface_inputs(directory: Path, package: str) -> Result[list[str], str]:
-    """Identify only the interface and native fact cache the checker reads, excluding publication provenance."""
+    """Identify the checked publication and its authenticated native revision."""
     mut ledger = graph_observations(directory)?
+    path = directory.joinpath(f"{artifact_stem(package)}.incnlib")
     mut inputs: list[str] = []
-    for suffix in ["incnlib", "rustabi"]:
-        path = directory.joinpath(f"{artifact_stem(package)}.{suffix}")
-        match frozen_observation(path):
-            Some(stamp) => inputs.extend([suffix, stamp])
-            None =>
-                if path.is_file():
-                    inputs.extend([suffix, ledger.digest(path)?])
+    match frozen_observation(path):
+        Some(stamp) => inputs.extend(["incnlib", stamp])
+        None =>
+            if path.is_file():
+                inputs.extend(["incnlib", ledger.digest(path)?])
     save_observations(ledger)
     return Ok(inputs)
 

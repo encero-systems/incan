@@ -8,15 +8,16 @@ local Rust crate is named to the compiler as missing or stale, and the compiler 
 
 from std.fs import Path
 from std.json import JsonValue
-from bakery import find, library_directory
-from bakery_views import read_view
+from bakery import bind_selected_library, library_fact
+from bakery_views import ViewSelection, read_view
 from compiler_rust_records import supports_rust_records
 from files import json_text, read, write
 from intake import library_source
 from loaf_local_graph import LocalFacet, root_purpose
 from home_paths import bakery
 from rust_build import (
-    BuiltUnit, RustBuild, artifact_context, facet_search, facet_slot, native_artifacts, prepared_build, rust_output,
+    BuiltUnit, RustBuild, artifact_context, facet_search, native_artifacts, prepared_build, rust_library_view,
+    rust_output,
 )
 from rust_facts import refresh as refresh_rust_facts
 from rust_freshness import recorded_rust_source_removed
@@ -30,6 +31,7 @@ from unit import GRAPH_RUST_RECORDS, UnitDescription
 from unit_compiler import crate_name, write_unit
 from unit_transport import read_unit_document
 from rust_build import selected_toolchain
+from view_lock import read_existing_view_lock
 
 
 pub model RustAdmissions:
@@ -160,6 +162,7 @@ def admitted_library(
     output: Path,
     request: RustBuild,
     built: Dict[str, BuiltUnit],
+    diagnose: bool = true,
 ) -> Result[RustAdmission, str]:
     """
     The library the ordinary build would reuse for `facet`, read without compiling or viewing anything: its build view
@@ -167,38 +170,60 @@ def admitted_library(
     otherwise it is stale, naming each kind of input that changed since it was built.
     """
     name = declared.crate_name
-    directory = output.joinpath(f"{name}-{facet_slot(facet, request.profile)}")
-    if not directory.is_dir():
-        return Ok(RustAdmission(unadmitted=Some(UnadmittedRust(crate_name=name, reason=UnadmittedReason.Missing))))
+    directory = rust_library_view(output, facet, declared, request.profile)
+    held = read_existing_view_lock(directory)?
+    missing = RustAdmission(unadmitted=Some(UnadmittedRust(crate_name=name, reason=UnadmittedReason.Missing)))
+    view = match read_view(directory, observe=true)?:
+        Some(found) => found
+        None => return Ok(missing)
     arguments = library_compile_arguments(facet, declared, directory, request, built, [])?
     environment = package_environment(facet.project, declared, name)
     toolchain = selected_toolchain(request)?
     current = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
     if current.refusal != "":
-        if recorded_rust_source_removed(Path(facet.project), directory.joinpath("library.d"), arguments)?:
+        if diagnose and recorded_rust_source_removed(Path(facet.project), directory.joinpath("library.d"), arguments)?:
             stale = UnadmittedRust(crate_name=name, reason=UnadmittedReason.Stale, changed=[RustInputKind.Sources])
             return Ok(RustAdmission(unadmitted=Some(stale)))
-        return Ok(RustAdmission(unadmitted=Some(UnadmittedRust(crate_name=name, reason=UnadmittedReason.Missing))))
+        return Ok(missing)
     identity = rust_library_graph_key(current, toolchain.driver)?.digest
-    store = bakery()?
-    if let Some(view) = read_view(directory)?:
-        if view.identity == identity and find(store, identity)? is not None:
-            context = artifact_context(facet, declared, request.profile)?
-            if let Some(artifact) = library_artifact(directory, name, context, declared.kind)?:
-                bound = library_directory(store, directory)?
-                unit = BuiltUnit(
-                    crate_name=name,
-                    artifact=bound.joinpath(artifact.name()).0,
-                    directory=bound.0,
-                    reused=true,
-                    search=facet_search(facet, built)?,
-                )
-                return Ok(RustAdmission(unit=Some(unit)))
+    if let Some(unit) = bind_current_library(view, identity, facet, declared, request, built)?:
+        return Ok(RustAdmission(unit=Some(unit)))
+    if not diagnose:
+        return Ok(missing)
     changed = changed_inputs(directory, current.parts)?
     if len(changed) == 0:
-        return Ok(RustAdmission(unadmitted=Some(UnadmittedRust(crate_name=name, reason=UnadmittedReason.Missing))))
+        return Ok(missing)
     stale = UnadmittedRust(crate_name=name, reason=UnadmittedReason.Stale, changed=changed)
     return Ok(RustAdmission(unadmitted=Some(stale)))
+
+
+pub def published_local_rust_library(
+    facet: LocalFacet, declared: RustFacet, output: Path, request: RustBuild, built: Dict[str, BuiltUnit],
+) -> Result[Option[BuiltUnit], str]:
+    """Observe the build view, even when absent, and bind only a publication matching this request."""
+    return Ok(admitted_library(facet, declared, output, request, built, diagnose=false)?.unit)
+
+
+def bind_current_library(
+    view: ViewSelection, identity: str, facet: LocalFacet, declared: RustFacet, request: RustBuild,
+    built: Dict[str, BuiltUnit],
+) -> Result[Option[BuiltUnit], str]:
+    """Bind the matching view's immutable artifact without rereading the mutable selection."""
+    if view.identity != identity:
+        return Ok(None)
+    store = bakery()?
+    fact = match library_fact(store, view)?:
+        Some(found) => found
+        None => return Ok(None)
+    bound = bind_selected_library(store, view, fact)?
+    context = artifact_context(facet, declared, request.profile)?
+    artifact = match library_artifact(bound, declared.crate_name, context, declared.kind)?:
+        Some(found) => found
+        None => return Ok(None)
+    return Ok(Some(BuiltUnit(
+        crate_name=declared.crate_name, artifact=artifact.0, directory=bound.0, reused=true,
+        search=facet_search(facet, built)?,
+    )))
 
 
 def changed_inputs(directory: Path, parts: list[str]) -> Result[list[RustInputKind], str]:
@@ -224,7 +249,7 @@ pub def write_metadata_unit(
 ) -> Result[Path, str]:
     """Keep the request's unit description and the Rust facts admitted by a compatible build together."""
     name = crate_name(unit)
-    mut ready = unit
+    mut ready = unit.clone()
     graph_reader = supports_rust_records(toolchain)
     if reads_rust_facts and graph_reader:
         if let Some(cache) = admitted_record_set(unit)?:

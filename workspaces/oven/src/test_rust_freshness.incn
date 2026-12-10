@@ -1,6 +1,9 @@
 """Rust unit reuse contracts: a Rust unit key follows its crate manifest, how it is built and what it links."""
 
 from rust::std::process import Command, Output, Stdio
+from rust::std::env::consts import OS
+from rust::std::fs import File, FileTimes
+from rust::std::time import Duration, Instant, SystemTime
 from bakery import fact_member, find, lookup
 from codegen import native_arguments, rust_arguments, unit_metadata
 from std.environ import get_or
@@ -15,6 +18,7 @@ from scratch import close_resident_scratch, open_resident_scratch, scratch_direc
 from std.testing import fixture as test_fixture
 from rust_bakery import rust_unit_name
 from rust_freshness import dependency_inputs, reconciled_rust_key
+from rust_portable import portable_reusable, record_portable
 from rust_units import (
     compile_rust_library,
     library_compile_arguments,
@@ -43,11 +47,71 @@ from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
 from rust_target import decoded
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
+from trace_adapter import count_work, finish_counting
 from unit_publication import admit_payload, record_path, record_payload, verified_payload
 from unit_freshness import Key, artifact_identity, record, fingerprint
 from freshness_fixtures import Pass, fixture, make_executable, write
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
+
+
+pub def test_a_rust_producer_keeps_its_first_portable_observations() -> Result[None, str]:
+    """
+    1. Compile fresh Rust units and time the step that records each portable proof.
+    2. Put one freshly compiled output just inside the bounded wait and require the first proof to retain its digest.
+    """
+    scratch = scratch_directory()?
+    toolchain = load_toolchain()?
+    mut times: list[int] = []
+    # 1. Each sample has new source, output files and a new ledger.
+    for sample in range(15):
+        directory, key, outputs = portable_rust_outputs(scratch.path(), sample, toolchain)?
+        started = Instant.now()
+        record_portable(directory, key, outputs)?
+        times.append(int(started.elapsed().as_nanos()))
+    ordered = sorted(times)
+    println(f"Rust portable recording: n={len(ordered)}, median={ordered[7]} ns, worst={ordered[14]} ns")
+    # 2. On APFS, put the archive's modification stamp beyond the first sample, inside the publication budget.
+    directory, key, outputs = portable_rust_outputs(scratch.path(), len(times), toolchain)?
+    if OS == "macos":
+        file = File.open(outputs[0].0).map_err((error) => str(error))?
+        tick = SystemTime.now().checked_add(Duration.from_millis(12)).ok_or("cannot place the Rust output tick")?
+        file.set_times(FileTimes.new().set_modified(tick)).map_err((error) => str(error))?
+    started = Instant.now()
+    record_portable(directory, key, outputs)?
+    println(f"Rust portable recording with the unsettled fixture: {started.elapsed().as_nanos()} ns")
+    wait_past_ticks(outputs)?
+    count_work(directory.0)
+    reused = portable_reusable(directory, key, outputs)
+    work = finish_counting()
+    assert reused?, "the just-recorded portable proof did not authorize reuse"
+    assert work.hashes == 0, f"reading the just-recorded proof hashed {work.hashes} outputs again"
+    return Ok(None)
+
+
+def portable_rust_outputs(root: Path, sample: int, toolchain: Toolchain) -> Result[tuple[Path, Key, list[Path]], str]:
+    """Compile a unique Rust unit with the pinned driver, including its graph and dependency scan."""
+    directory = root.joinpath(f"portable-{sample}")
+    source = directory.joinpath("lib.rs")
+    archive = directory.joinpath("libproof.rlib")
+    dependencies = directory.joinpath("library.d")
+    graph = directory.joinpath("proof.incngraph")
+    write(source, f"// {directory.0}\npub fn proof() -> usize {{ {sample} }}\n")?
+    driver = toolchain.driver
+    invoke_rustc(
+        driver,
+        [
+            "--rust-compile-codegraph", graph.0, directory.0,
+            "--sysroot", toolchain.sysroot,
+            "--crate-name", "proof", "--crate-type=rlib", "--out-dir", directory.0,
+            f"--emit=link,dep-info={dependencies.0}", source.0,
+        ],
+        {},
+        false,
+        "proof",
+        Some(toolchain),
+    )?
+    return Ok((directory, Key(digest=fingerprint([source.0])?, parts=[]), [archive, graph, dependencies]))
 
 
 pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_it_links() -> Result[None, str]:
@@ -315,7 +379,7 @@ def verify_retained_binary_pair(
 ) -> Result[None, str]:
     """Retain both selected Facts atomically and reject a changed scan or an occupied report path."""
     report = companion.parent().joinpath("retained-pair.json")
-    retain_binary_pair(store, driver, companion, report)?
+    assert retain_binary_pair(store, driver, companion, report)?
     document = read_json(report)?
     assert required_text(document, "schema")? == "incan.release-driver-facts/1"
     for role, identity in [("driver", driver_identity), ("companion", companion_identity)]:
@@ -599,7 +663,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     """
     # 1. This synthetic producer's compiler path is deliberately not executable.
     setup = rust_crate(scratch)?
-    consumer = fixture(scratch.joinpath("consumer"))?
+    mut consumer = fixture(scratch.joinpath("consumer"))?
     mut facet = LocalFacet(
         project=setup.facet.0,
         domain=DependencyDomain.Target,
@@ -628,7 +692,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     write(included, "one included value")?
     escaped = included.0.replace(" ", "\\ ")
     write(dependencies, f"library: {declared.library} {escaped}\n\n# env-dep:CARGO_PKG_VERSION=0.1.0\n")?
-    mut toolchain = consumer.toolchain
+    mut toolchain = consumer.toolchain.clone()
     toolchain.externs.append(NativeCrate(name="data", path=artifact.0))
     # #2427: supply the fresh empty reader before later fields instead of deferring its nested default.
     mut request = RustBuild(
@@ -726,7 +790,7 @@ def verify_changed_dependency_symbols(
     replacement = directory.joinpath("libcore-replacement.rlib")
     write(replacement, f"another core producer for {directory.0}")?
     record_payload(replacement, fingerprint([read(replacement)?])?)?
-    mut changed = built
+    mut changed = built.clone()
     changed["native-core@target"] = BuiltUnit(crate_name="core", artifact=replacement.0, directory=directory.0)
     linked = library_compile_arguments(facet, declared, directory, request, changed, [], false)?
     second = rust_library_producer_key(facet, directory, linked, environment, request, toolchain)?
@@ -758,7 +822,7 @@ def verify_relocated_rust_producer(
     3. Reuse those bytes, then refuse replaced native and dependency bytes.
     """
     # 1. Only graph analysis is permitted after the producer was already completed.
-    selected = request
+    selected = request.clone()
     toolchain = match selected.toolchain:
         Some(value) => value
         None => return Err("relocation fixture has no selected toolchain")
@@ -780,10 +844,10 @@ def verify_relocated_rust_producer(
     write(dependency, read(Path(built["native-core@target"].artifact))?)?
     write(record_path(dependency), read(record_path(Path(built["native-core@target"].artifact)))?)?
     admit_payload(dependency)?
-    mut relocated = built
+    mut relocated = built.clone()
     relocated["native-core@target"] = BuiltUnit(crate_name="core", artifact=dependency.0, directory=directory.0)
     moved = directory.joinpath(artifact.name())
-    mut moved_request = request
+    mut moved_request = request.clone()
     moved_request.installed["data"] = [moved.0]
     # Another installation of the same compiler retains its content identity independently of its location.
     moved_request.native_compiler = request.native_compiler
@@ -833,7 +897,7 @@ def verify_installed_graph_refresh(
     3. Reuse its graph, then refuse a changed source before invoking another observer generation.
     """
     # 1. The test driver accepts only the graph observation command.
-    selected = request
+    selected = request.clone()
     toolchain = match selected.toolchain:
         Some(value) => value
         None => return Err("graph fixture has no selected toolchain")
@@ -888,9 +952,9 @@ def require_installed_refusal(
 ) -> Result[None, str]:
     """Require an invalid output refusal, or a changed input to enter the local producer."""
     rebuild = cause in ["compiler", "sources", "environment"]
-    mut local = output
-    if rebuild:
-        local = output.joinpath(cause)
+    local = match rebuild:
+        true => output.joinpath(cause)
+        false => output
     match compile_rust_library(facet, declared, local, request, built, []):
         Ok(unit) =>
             assert rebuild and not unit.reused, f"changed {cause} authorized stale installed support"

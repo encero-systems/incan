@@ -3,10 +3,10 @@
 from rust::std::str import from_utf8
 from rust::std::rc import Rc
 from rust::std::mem import take
-from std.environ import get_optional
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
+from codegen import RUST_INCREMENTAL_SETTING
 from engine_epoch_records import encode_epoch, encode_head, read_epoch, read_head
 from engine_capture import (
     BuildEpoch,
@@ -30,7 +30,8 @@ from pub::incan_platform.store import (
 from store_path_conversion import snapshot, store_path
 from features import FeatureRequest
 from observation import SourceReading, children, observe, trace
-from rust_freshness import refresh_environment
+from request_environment import environment_value
+from rust_freshness import environment_observation, refresh_environment
 from unit import describe, discovered_project
 from unit_freshness import collect_program_reach, fingerprint
 from unit_sources import SourceGraph, recorded_reach
@@ -178,9 +179,16 @@ pub model ObservedSubmit:
         return Ok(Some(captured))
 
     def read_environment(self) -> Result[Option[list[tuple[str, str]]], str]:
-        """Hash only names in the previous capture, after the caller's values have arrived."""
+        """Refresh remembered names, including the native code-generation setting for older Rust captures."""
         if let Some(environment) = self.captured.epoch.compiler_environment:
-            return Ok(Some(refresh_environment(environment)?))
+            mut refreshed = refresh_environment(environment)?
+            if not self.captured.rust_reach:
+                return Ok(Some(refreshed))
+            for name, _ in refreshed:
+                if name == RUST_INCREMENTAL_SETTING:
+                    return Ok(Some(refreshed))
+            refreshed.append((RUST_INCREMENTAL_SETTING, environment_observation(RUST_INCREMENTAL_SETTING)?))
+            return Ok(Some(refreshed))
         return Ok(None)
 
 
@@ -237,7 +245,7 @@ pub def observe_submit(
             Err(reason) => trace(f"source graph unavailable for {source.0}: {reason}")
     request = CaptureRequest(
         roots=[source.0],
-        selection=InputSelection(command="run", profile=submit.input_selection, features=diagnostic_features()),
+        selection=InputSelection(command="run", profile=submit.input_selection, features=diagnostic_features()?),
         whole_unit=true,
         reach=reach,
         project_library=project_library,
@@ -286,11 +294,11 @@ def first_standalone_reach(source: Path, profile: str, selected: Borrowed[Select
     return Ok(collected)
 
 
-def diagnostic_features() -> list[str]:
+def diagnostic_features() -> Result[list[str], str]:
     """Bind an explicitly selected body-refusal diagnosis to the captured unit without changing ordinary requests."""
-    match get_optional("OVEN_BODY_REFUSALS"):
-        Some(mode) => return ["incan.body-refusal-list/1", "body-refusals:" + mode]
-        None => return []
+    match environment_value("OVEN_BODY_REFUSALS")?:
+        Some(mode) => return Ok(["incan.body-refusal-list/1", "body-refusals:" + mode])
+        None => return Ok([])
 
 
 pub def after_projection(captured: CapturedRequest) -> Result[CapturedRequest, str]:
@@ -300,7 +308,8 @@ pub def after_projection(captured: CapturedRequest) -> Result[CapturedRequest, s
     1. A request that publishes nothing has nothing to refresh.
     2. A request captured by listing whose unit recorded its first source graph meanwhile is published with that
        graph's reach when it captures the same identity, so the first rerun captures exactly what was published.
-    3. Otherwise the request's own reach is captured again, and a changed input refuses publication.
+    3. Otherwise capture the request's own reach again. Settle changed directory stamps before reading listings.
+       Refuse publication if input contents changed.
     """
     # 1. An unchanged request staged no epoch.
     if captured.commits == 0:
@@ -359,7 +368,7 @@ pub def initial_program_epoch(
 
 
 pub def admit_compiler_inputs(
-    mut captured: BorrowedMut[CapturedRequest], observed: CompilerObservations,
+    mut captured: BorrowedMut[CapturedRequest], mut observed: CompilerObservations,
 ) -> Result[None, str]:
     """Extend the graph capture with exactly the additional reads proved by the selected native producers."""
     inputs = take(captured.epoch.inputs)
@@ -382,6 +391,8 @@ pub def admit_compiler_inputs(
             settled=file.settled,
         )
     captured.epoch.inputs = [by_path[path] for path in sorted([path for path in by_path.keys()])]
+    if captured.rust_reach:
+        observed.environment[RUST_INCREMENTAL_SETTING] = environment_observation(RUST_INCREMENTAL_SETTING)?
     if captured.rust_reach or len(observed.environment) > 0 or len(observed.files) > 0:
         captured.epoch.compiler_environment = Some([
             (name, observed.environment[name]) for name in sorted([name for name in observed.environment.keys()])
@@ -426,13 +437,14 @@ def graph_published(captured: CapturedRequest) -> Result[Option[CapturedRequest]
 
 
 def recaptured(captured: CapturedRequest, reach: Option[SourceGraph]) -> CaptureRequest:
-    """The whole-unit request `captured` was taken for, over `reach`."""
+    """The whole-unit request over `reach`, with any remaining changed listings observed by the writer."""
     return CaptureRequest(
         roots=captured.epoch.roots,
         selection=captured.epoch.selection,
         whole_unit=true,
         reach=reach,
         project_library=captured.project_library,
+        after_projection=true,
     )
 
 

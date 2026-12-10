@@ -268,7 +268,8 @@ impl SemanticNodeBindings {
                     | incan_semantics_core::SemanticSourceTargetKind::Parameter
                     | incan_semantics_core::SemanticSourceTargetKind::Receiver
                     | incan_semantics_core::SemanticSourceTargetKind::GenericBinder
-            ) {
+            ) && !crate::closure_body::is_closure(canonical)
+            {
                 return Err(NodeBindingError::Unsupported("nested declaration kind"));
             }
             if canonical.origin != self.owner.origin {

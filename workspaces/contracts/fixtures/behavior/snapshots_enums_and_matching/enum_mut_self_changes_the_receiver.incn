@@ -1,0 +1,73 @@
+# behavior: Enum mut self methods replace the whole value through names, literals, and call results (#4069)
+# expect-stdout:
+#   off
+#   stop
+#   updated
+
+enum Mode(str):
+    On = "on"
+    Off = "off"
+
+    def turn_off(mut self) -> str:
+        mut state: BorrowedMut[Mode] = self
+        state = Mode.Off
+        return self.value()
+
+    def active() -> Self:
+        return Mode.On
+
+
+enum Signal:
+    Start
+    Stop
+
+    def stop(mut self) -> str:
+        mut state: BorrowedMut[Signal] = self
+        state = Signal.Stop
+        return self.shown()
+
+    def shown(self) -> str:
+        match self:
+            Signal.Start => return "start"
+            Signal.Stop => return "stop"
+
+    def active() -> Self:
+        return Signal.Start
+
+
+enum Message:
+    Text(str)
+    Empty
+
+    def update(mut self) -> str:
+        mut state: BorrowedMut[Message] = self
+        state = Message.Text("updated")
+        return self.shown()
+
+    def shown(self) -> str:
+        match self:
+            Message.Text(label) => return label
+            Message.Empty => return ""
+
+    def greeting() -> Self:
+        return Message.Text("before")
+
+
+def main() -> None:
+    assert Mode.On.turn_off() == "off"
+    assert Mode.active().turn_off() == "off"
+    mut mode = Mode.On
+    assert mode.turn_off() == "off"
+    println(mode.value())
+
+    assert Signal.Start.stop() == "stop"
+    assert Signal.active().stop() == "stop"
+    mut signal = Signal.Start
+    assert signal.stop() == "stop"
+    println(signal.shown())
+
+    assert Message.Text("before").update() == "updated"
+    assert Message.greeting().update() == "updated"
+    mut message = Message.Text("before")
+    assert message.update() == "updated"
+    println(message.shown())

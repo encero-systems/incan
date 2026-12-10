@@ -24,6 +24,7 @@ const ROOT_WARNINGS_ROW: bytes = b"natun3\x00"
 const OLD_DESCRIPTOR_ROW: bytes = b"natuni\x00"
 const SELECTION_ROW: bytes = b"natsel\x00"
 pub const SELECTION_KEY: str = "incan.engine.selected-native-unit/2"
+pub const STANDALONE_PROGRAM_PREFIX: str = "incan.engine.standalone-program\t"
 # Where fields of the decoded native descriptor sit. Crumb orders the fields by identity.
 const DESCRIPTOR_BINARY_FIELD: int = 0
 const DESCRIPTOR_IDENTITY_FIELD: int = 1
@@ -234,6 +235,9 @@ pub model ProgramOutcome:
     pub lowering_demand_evaluations: int = 0
     pub lowering_demand_reuses: int = 0
     pub native_interface_evaluations: int = 0
+    pub native_interface_bytes: int = 0
+    pub native_interface_write_ns: int = 0
+    pub native_interface_parts_written: int = 0
     # Modules whose functions the compiler restored from their module plan records, lowering none of their bodies.
     pub plan_module_reuses: int = 0
     pub reusable_declarations: int = 0

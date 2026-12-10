@@ -799,13 +799,17 @@ fn iteration_root(
     list_root_place(builder, value, span)
 }
 
-/// Borrow whole storage or an exact field, payload or tuple element path.
+/// Borrow whole storage or an exact field, payload or tuple element path. A checked whole-reference dereference
+/// selects the collection it lends.
 ///
-/// A constant index selects a tuple element exactly like a structural field, so it stays on this path. Indexing a list
-/// retains its separate element-materialization route.
+/// A constant index into an owned, shared or exclusive tuple selects a structural field on this path. Indexing a
+/// list retains its separate element-materialization route.
 pub fn list_root_place(builder: &mut Builder, value: &SourcePlace, span: &SourceSpan) -> Result<Place, String> {
     if value.projection.is_empty() {
         return list_base_place(builder, value, span);
+    }
+    if matches!(value.projection.as_slice(), [PlaceElem::Deref]) {
+        return scalar_place(builder, value, span);
     }
     if let Some(place) = computed_static_root(builder, value, span)? {
         return Ok(place);
@@ -824,7 +828,7 @@ pub fn list_root_place(builder: &mut Builder, value: &SourcePlace, span: &Source
         match projection {
             PlaceElem::Field { .. } | PlaceElem::OptionPayload { .. } | PlaceElem::UnionMember { .. } => {}
             PlaceElem::Index(_) => {
-                if !is_tuple_type(&ty) {
+                if !is_tuple_type(&ty) && !matches!(ty, PlanType::TupleRef(_)) {
                     return Err(list_projection_refusal(&builder.name, &ty, projection));
                 }
             }

@@ -11,11 +11,11 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
 from pub::incan_platform.ipc import session_id
 from bakery import bakery
-from core_process import executable
+from core_process import executable, service_inputs
 from compiler_worker import collect_console, relay_console
 from engine_channel import Channel, SendOutcome
 from engine_endpoint import connect, connect_with, engine_gone, owner_uid
-from engine_environment import EnvironmentReply
+from engine_environment import EnvironmentReply, encode_entries
 from engine_epochs import probe_submit
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Release, Submit
 from engine_lowering_evidence import ProofSelection
@@ -30,7 +30,10 @@ from incan_units import ProgramLaunch
 from json_fields import required_text
 from observation import file_metadata, trace
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
-from store_path_conversion import ClientStoreAdmission, claim, snapshot, store_path
+from pub::incan_platform.store.failure_kind import StoreFailure
+from store_path_conversion import ClientStoreAdmission, claim, payload_path, snapshot, store_path
+from view_directory import clone as clone_view
+from view_lock import write_view_lock
 from toolchain import load_toolchain, toolchain_directory
 from installation_page import admitted_identity_at
 from unit_freshness import compiler_fingerprint, fingerprint
@@ -40,13 +43,11 @@ from home_paths import installation_catalog
 from home_journal import RESUBMISSION_JOURNAL, HomeJournal, home_journal
 from home_views import selected_home_view
 from request_directory import working_directory
+from request_environment import caller_temp, oven_environment
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from files import parse_json
 from pub::incan_platform.error_text import store_result
-
-# How long a client whose write failed waits for the answer its engine may already have sent.
-const ANSWER_AFTER_WRITE_SECONDS: u64 = 5
 
 # While an overlay request runs, its console is collected here instead of being relayed to the terminal.
 static console_capture: dict[str, str] = {}
@@ -112,6 +113,9 @@ pub def submit_check(
         options="json",
         observation_policy=policy,
         directory=working_directory().unwrap_or(""),
+        runtime_environment=encode_entries(oven_environment()),
+        temp_root=caller_temp()?,
+        issuing_oven=executable()?,
     )
     send(channel, request, Message.Submit(submit))?
     console_capture["capturing"] = "yes"
@@ -140,9 +144,7 @@ pub def engine_channel(store: Path) -> Result[Channel, str]:
     """Connect to the store's records engine, starting it when none runs; a check may outlive any read deadline."""
     store.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     identity = identity_for(store, installed_compiler()?)?
-    mut channel = connect(store, identity).map_err(detail)?
-    channel.transport.wait_at_most(0)
-    return Ok(channel)
+    return connect(store, identity).map_err(detail)
 
 
 pub def project_view_name(
@@ -252,6 +254,7 @@ def execute_in(
     first = connect(store, identity).map_err(detail)?
     record_work(Operation.EngineConnect, source.0, connecting)
     submitted = begin_work()
+    issuing = executable()?
     submit = Submit(
         command=command,
         view=view,
@@ -261,10 +264,13 @@ def execute_in(
         observation_policy=policy,
         directory=working_directory().unwrap_or(""),
         unit_options=unit_options,
+        runtime_environment=encode_entries(oven_environment()),
+        temp_root=caller_temp()?,
+        issuing_oven=issuing,
     )
     # 2. Execution is impossible before a real captured epoch and a successful selected native result.
     mut delivery = RequestDelivery(
-        store=store, identity=identity, executable=executable()?, journal=home_journal(RESUBMISSION_JOURNAL)?,
+        store=store, identity=identity, executable=issuing, journal=home_journal(RESUBMISSION_JOURNAL)?,
     )
     answered = delivery.answered(submit, first)?
     record_work(Operation.EngineRequest, source.0, submitted)
@@ -273,52 +279,58 @@ def execute_in(
     complete = answered.complete
     interest = answered.interest
     if complete.observation_handle != "":
+        rendering = begin_work()
         mut selection: Option[ProofSelection] = None
         if complete.binding_outcome == BindingOutcome.Selected:
             selection = Some(ProofSelection(snapshot=complete.snapshot, view=view))
         println(with_resubmissions(report(store, complete.observation_handle, selection)?, delivery.resubmissions)?)
+        record_work(Operation.EngineSidecarAuthentication, "foreground-proof-render-and-write", rendering)
     if complete.status != CompletionStatus.Success:
         return Ok(1)
     # A check, and a library build, selects no program.
     if command == "check" or (command == "build" and absolute.name() == "lib.incn"):
         _ = channel.transport.close()
         return Ok(0)
+    selecting_result = begin_work()
     unit = match read_program(store, complete.result_handles)?:
         None => return Err("engine completed without a native descriptor")
         Some(found) => found
     if unit.identity != complete.admission_proof:
         return Err("engine completion and admitted native identity disagree")
+    record_work(Operation.EngineSelect, "foreground-program-descriptor", selecting_result)
     binary = Path(unit.binary)
     # 3. Transfer protection before closing the build channel. The engine has no child to cancel on disconnect.
     if command == "run":
-        mut launch = ProgramLaunch.prepare(binary, unit.identity)?
+        mut launch = ProgramLaunch.prepare(store, binary, unit.identity, unit.payload)?
         _ = channel.transport.close()
         return run_selected(launch, source, arguments, argv0)
     # A build's output copy remains inside the reader scope.
     delivering = begin_work()
     mut code: Result[i32, str] = Ok(0)
     if output != "":
-        match deliver_program(output, binary):
+        match deliver_program(output, binary.name(), payload_path(store, unit.payload)):
             Ok(_) => pass
             Err(reason) => code = Err(reason)
     record_work(Operation.EngineChild, source.0, delivering)
+    releasing = begin_work()
     _ = send(channel, request, Message.Release(Release(lease_id=interest)))
     _ = channel.transport.close()
+    record_work(Operation.EngineChild, "foreground-release-and-close", releasing)
     return code
 
 
-pub def deliver_program(output: str, binary: Path) -> Result[None, str]:
+pub def deliver_program(output: str, name: str, payload: Path) -> Result[None, str]:
     """
     Place a fresh copy of a built program in OUTPUT_DIR, as 0.5.1's build did: a new file rather than one rewritten in
     place, so a program that ran from it is never replaced under itself.
     """
     directory = Path(output)
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
-    destination = directory.joinpath(binary.name())
+    destination = directory.joinpath(name)
+    held = write_view_lock(destination)?
     if destination.exists():
         destination.unlink().map_err((error) => f"cannot {error.message()}")?
-    _ = binary.copy(destination, true, true).map_err((error) => f"cannot {error.message()}")?
-    return Ok(None)
+    return clone_view(payload, destination, true)
 
 
 pub def fork_project_view(store: Path, home_view: str, view: str) -> Result[None, str]:
@@ -329,7 +341,7 @@ pub def fork_project_view(store: Path, home_view: str, view: str) -> Result[None
     match fork(store_result(snapshot(store, home_view))?, view):
         Ok(_) => return Ok(None)
         Err(error) =>
-            if error.kind == "conflict":
+            if error.kind == StoreFailure.Conflict:
                 return Ok(None)
             return Err(error.message())
 
@@ -373,7 +385,7 @@ def prepare_local(
             record_work(Operation.EngineLease, view, pinning)
             restoring = begin_work()
             # A unit whose shared carrier is gone is linked again by the engine.
-            if not restore_program(store, unit)?:
+            if not restore_program(store, unit, for_execution=command == "run", entry=source.0)?:
                 return Ok(LocalExecution.Miss)
             record_work(Operation.EngineUnit, unit.identity, restoring)
             record_work(Operation.EngineSelect, view, selecting)
@@ -381,7 +393,7 @@ def prepare_local(
                 f"engine local: encodings={captured.encodings} publications={captured.commits} reads={captured.counters.in_reach.reads} hashes={captured.counters.in_reach.hashes}",
             )
             if command == "run":
-                launch = ProgramLaunch.prepare(Path(unit.binary), unit.identity)?
+                launch = ProgramLaunch.prepare(store, Path(unit.binary), unit.identity, unit.payload)?
                 return Ok(LocalExecution.Run(launch))
             return Ok(LocalExecution.Built)
 
@@ -422,15 +434,25 @@ def identity_for(store: Path, compiler: CompilerSelection) -> Result[Identity, s
     """
     binary = executable()?
     generation = service_generation(binary)?
+    launch = fingerprint([home()?.0, binary] + resident_settings(service_inputs()?))?
     return Ok(
         Identity(
             store_id=physical_store_identity(store)?,
-            profile=f"incan.engine.unit-records/1/{compiler.placement}",
+            profile=f"incan.engine.unit-records/1/{compiler.placement}/{launch}",
             service_generation=generation,
             compiler_generation=compiler.compiler,
             uid=owner_uid(store).map_err(detail)?,
         ),
     )
+
+
+pub def resident_settings(settings: dict[str, str]) -> list[str]:
+    """
+    The launch settings that select a resident engine, in name order. A request's trace label names that request
+    only, so requests with different labels share the engine their other settings select. An engine still starts with
+    its first request's label.
+    """
+    return [f"{name}={settings[name]}" for name in sorted(settings.keys()) if name != "INCAN_ENGINE_REQUEST"]
 
 
 def physical_store_identity(store: Path) -> Result[str, str]:
@@ -625,15 +647,12 @@ pub class RequestDelivery:
         """Submit the request once through `connected` and await its completion."""
         mut channel = connected.clone()
         request = session_id().map_err(answer)?
-        # A native build may legitimately outlive a fixed read deadline; service ownership still bounds its lifetime.
-        channel.transport.wait_at_most(0)
         match channel.send(request, Message.Submit(submit)):
             Ok(SendOutcome.Sent(_)) => pass
             Ok(SendOutcome.Blocked) => return Err(Lost(detail="engine request blocked without credit"))
             Err(failed) =>
                 # The engine may have answered and closed before the write: a refusal it sent is the answer.
                 # Otherwise the write's own failure says whether the stream ended under the request.
-                channel.transport.wait_at_most(ANSWER_AFTER_WRITE_SECONDS)
                 if let Ok(frame) = channel.receive():
                     match frame.message:
                         Message.Refused(value) => return Err(Lost(detail=value.detail))

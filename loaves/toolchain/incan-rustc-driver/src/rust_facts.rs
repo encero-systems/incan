@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use incan_frontend::rust_abi_cache::NativeFacts;
+use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::rust_abi_cache::{NativeFacts, RustPublicRoot, RustTypeIdentity, select_rust_type};
 use incan_lang::interop::{
     RustAssociatedTypeBinding, RustFieldInfo, RustFunctionSig, RustImplementedTrait, RustItemKind, RustItemMetadata,
     RustMacroForm, RustMacroInfo, RustMethodSig, RustModuleChild, RustModuleChildKind, RustModuleInfo, RustParam,
@@ -32,9 +33,64 @@ mod item_descriptions;
 mod public_paths;
 mod thread_safety;
 
-use crate_discovery::{describe_crates, describe_paths, display, macro_forms, visible_path};
-pub(crate) use crate_discovery::{primitive_owner, primitive_types, resolve};
+use crate_discovery::{
+    describe_crate_items, describe_crates, describe_paths, display, macro_forms, public_items, visible_path,
+};
+pub(crate) use crate_discovery::{native_item_kind, primitive_owner, primitive_types, resolve};
 use item_descriptions::{describe, inherent_methods, note_named, trait_impls};
+
+/// Extract the crate being built through the same declaration producer as an installed crate.
+/// Local source-only declarations get unspellable bindings so they cannot grant Incan import access.
+pub(crate) fn checked_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>) {
+    rustc_middle::ty::print::with_resolve_crate_name!(describe_local_crate(tcx))
+}
+
+/// Keep the producer crate prefix on local types and paths so a dependent observes their external spellings.
+fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>) {
+    let local = rustc_hir::def_id::LOCAL_CRATE;
+    let _source_crate = crate_discovery::SourceCrate::enter(local.as_def_id());
+    let name = tcx.crate_name(local).to_string();
+    let entries = public_items(tcx, local.as_def_id(), &name);
+    let paths = public_paths::LocalExportPaths::enter(tcx, &entries);
+    let mut definitions = BTreeMap::new();
+    let mut layouts = HashMap::new();
+    let items = describe_crate_items(tcx, entries, false, &mut definitions, &mut layouts);
+    let mut facts = NativeFacts {
+        items,
+        ..NativeFacts::new()
+    };
+    let mut graph_bindings = HashMap::new();
+    for (path, &def) in &definitions {
+        if !path.starts_with('\0')
+            && incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none()
+            && def.is_local()
+            && crate::rust_graph_records::represented_declaration(tcx.def_kind(def))
+            && declarations::definition_key(tcx, def).is_some()
+        {
+            graph_bindings.entry(def).or_insert_with(|| path.clone());
+        }
+    }
+
+    // ---- Source declarations absent from the source-visible lookup table ----
+    for local in tcx.iter_local_def_id() {
+        let def = local.to_def_id();
+        if !crate::rust_graph_records::represented_declaration(tcx.def_kind(def)) || graph_bindings.contains_key(&def) {
+            continue;
+        }
+        let Some(key) = declarations::definition_key(tcx, def) else {
+            continue;
+        };
+        let path = format!("\0source:{}", key.identity);
+        let mut item = describe(tcx, def, &path, &mut HashSet::new());
+        item.visibility = RustVisibility::Restricted;
+        facts.items.insert(path.clone(), item);
+        definitions.insert(path.clone(), def);
+        graph_bindings.insert(def, path);
+    }
+    declarations::project(tcx, &mut facts, definitions, layouts);
+    facts.type_names = paths.type_names(BTreeMap::from([(name, public_paths::crate_public_root(tcx, local))]));
+    (facts, graph_bindings)
+}
 
 /// What one extraction reads: what to describe, and the crates and directories that resolve it.
 pub struct RustFactsRequest<'a> {
@@ -47,31 +103,81 @@ pub struct RustFactsRequest<'a> {
     /// The directories that resolve those crates' own dependencies.
     pub search: &'a [PathBuf],
     /// What to describe.
-    pub scope: RustFactsScope,
+    pub scope: RustFactsScope<'a>,
 }
 
 /// What one extraction describes.
-pub enum RustFactsScope {
+pub enum RustFactsScope<'a> {
     /// The named paths, and the nominal types their signatures name `depth` steps out: the paths a unit imports that
     /// no ABI cache covers.
-    Paths { paths: BTreeSet<String>, depth: usize },
+    Paths {
+        paths: BTreeSet<String>,
+        naming_roots: BTreeSet<String>,
+        depth: usize,
+        routes: TypeRouteDemand<'a>,
+    },
     /// Every public item of the named crates: their ABI cache.
     Crates(BTreeSet<String>),
 }
 
-impl RustFactsScope {
+impl RustFactsScope<'_> {
     /// The crates the extraction reads, which the stub names (`std`, `core` and `alloc` are always loaded).
     fn roots(&self) -> BTreeSet<String> {
         let names: Box<dyn Iterator<Item = &str>> = match self {
-            Self::Paths { paths, .. } => {
-                Box::new(paths.iter().filter_map(|path| crate::native_crates::callee_root(path)))
-            }
+            Self::Paths {
+                naming_roots, routes, ..
+            } => Box::new(naming_roots.iter().chain(&routes.missing).map(String::as_str)),
             Self::Crates(crates) => Box::new(crates.iter().map(String::as_str)),
         };
         names
             .filter(|root| !matches!(*root, "std" | "core" | "alloc"))
             .map(str::to_owned)
             .collect()
+    }
+}
+
+/// Names needed by linked signatures and the bound crates that have no published name index.
+pub struct TypeRouteDemand<'a> {
+    pub(crate) index: &'a LoafIndex,
+    pub(crate) types: BTreeSet<(String, RustTypeIdentity)>,
+    pub(crate) missing: BTreeSet<String>,
+}
+
+impl TypeRouteDemand<'_> {
+    /// Publish public routes from exact loaded bindings. These records travel with the bounded extraction.
+    fn acquire(&self, tcx: TyCtxt<'_>) -> BTreeMap<String, RustPublicRoot> {
+        self.missing
+            .iter()
+            .filter_map(|name| {
+                let root = crate_discovery::fact_crate_root(tcx, name)?;
+                Some((name.clone(), public_paths::crate_public_root(tcx, root.krate)))
+            })
+            .collect()
+    }
+
+    /// Name a type reached by this extraction through the unit's known and newly read public routes.
+    fn select<'a>(
+        &'a self,
+        path: &'a str,
+        identity: RustTypeIdentity,
+        acquired: &'a BTreeMap<String, RustPublicRoot>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        let roots = self
+            .index
+            .rust_public_roots()
+            .chain(acquired.iter().map(|(root, names)| (root.as_str(), names)));
+        select_rust_type(path, identity, roots)
+    }
+
+    /// Include method and storage metadata for projected types that no existing cache supplies.
+    fn extend_paths(&self, paths: &mut BTreeSet<String>, acquired: &BTreeMap<String, RustPublicRoot>) {
+        for (path, id) in &self.types {
+            if let Some(selected) = self.select(path, *id, acquired)
+                && self.index.rust_abi_item(&selected).is_none()
+            {
+                paths.insert(selected.into_owned());
+            }
+        }
     }
 }
 
@@ -91,7 +197,12 @@ pub struct RustcFacts {
 impl RustcFacts {
     /// Read uncovered paths from exactly the unit's declared native artifacts, retaining the existing depth bound
     /// and missing-artifact refusals. Persistent storage must never broaden this extraction's scope.
-    pub(crate) fn extract_paths(&self, paths: &BTreeSet<String>) -> Result<NativeFacts, String> {
+    pub(crate) fn extract_paths(
+        &self,
+        paths: &BTreeSet<String>,
+        authored: &BTreeSet<String>,
+        routes: TypeRouteDemand<'_>,
+    ) -> Result<NativeFacts, String> {
         let started = std::time::Instant::now();
 
         // ---- Linked native paths ----
@@ -99,6 +210,14 @@ impl RustcFacts {
             let root = path.split("::").next().unwrap_or(path);
             matches!(root, "std" | "core" | "alloc") || self.externs.iter().any(|(name, _)| name == root)
         });
+        // The complete import scope fixes public path spelling even when some imported items are already shipped.
+        let naming_roots = authored
+            .iter()
+            .chain(&linked)
+            .filter_map(|path| crate::native_crates::callee_root(path))
+            .filter(|root| self.externs.iter().any(|(name, _)| name == root))
+            .map(str::to_owned)
+            .collect();
         let mut facts = extract(RustFactsRequest {
             sysroot: &self.sysroot,
             target: self.target.as_deref(),
@@ -106,9 +225,11 @@ impl RustcFacts {
             search: &self.search,
             scope: RustFactsScope::Paths {
                 paths: linked,
+                naming_roots,
                 // A chained native call can return an iterator carrier through its first result. Two bounded
                 // signature steps retain that carrier without widening extraction to the dependency crate.
                 depth: 2,
+                routes,
             },
         })?;
         // ---- Missing artifact diagnostics ----
@@ -239,14 +360,14 @@ pub(crate) fn extract_profiled(
 }
 
 /// The stub crate session: install the stub source, describe the scope once the crates are loaded, then stop.
-struct FactsCallbacks {
+struct FactsCallbacks<'a> {
     stub: String,
-    scope: RustFactsScope,
+    scope: RustFactsScope<'a>,
     facts: NativeFacts,
     timings: Option<RustFactsTimings>,
 }
 
-impl rustc_driver::Callbacks for FactsCallbacks {
+impl rustc_driver::Callbacks for FactsCallbacks<'_> {
     fn config(&mut self, config: &mut interface::Config) {
         config.input = Input::Str {
             name: FileName::Custom("incan_rust_facts".into()),
@@ -263,11 +384,44 @@ impl rustc_driver::Callbacks for FactsCallbacks {
         });
         let mut definitions = BTreeMap::new();
         let mut layouts = HashMap::new();
+        let consumer = matches!(self.scope, RustFactsScope::Paths { .. }).then_some(tcx);
+        let scope = public_paths::LocalExportPaths::bounded(consumer);
+        let public_roots;
         self.facts.items = match &self.scope {
-            RustFactsScope::Paths { paths, depth } => {
-                describe_paths(tcx, paths, *depth, &mut definitions, &mut layouts)
+            RustFactsScope::Paths {
+                paths, depth, routes, ..
+            } => {
+                let roots = routes.acquire(tcx);
+                scope.distinguish_crate_versions(
+                    routes
+                        .index
+                        .rust_public_roots()
+                        .chain(roots.iter().map(|(root, names)| (root.as_str(), names))),
+                );
+                let mut paths = paths.clone();
+                routes.extend_paths(&mut paths, &roots);
+                let name_type = |def| {
+                    let path = visible_path(tcx, def);
+                    match routes.select(&path, public_paths::type_identity(tcx, def), &roots) {
+                        Some(std::borrow::Cow::Owned(selected)) => selected,
+                        _ => path,
+                    }
+                };
+                let items = describe_paths(tcx, &paths, *depth, &mut definitions, &mut layouts, name_type);
+                public_roots = roots;
+                items
             }
-            RustFactsScope::Crates(crates) => describe_crates(tcx, crates, &mut definitions, &mut layouts),
+            RustFactsScope::Crates(crates) => {
+                public_roots = crates
+                    .iter()
+                    .filter(|root| !matches!(root.as_str(), "std" | "core" | "alloc"))
+                    .filter_map(|root| {
+                        let definition = crate_discovery::fact_crate_root(tcx, root)?;
+                        Some((root.clone(), public_paths::crate_public_root(tcx, definition.krate)))
+                    })
+                    .collect();
+                describe_crates(tcx, crates, &mut definitions, &mut layouts)
+            }
         };
         let projected = started.map(|start| {
             let now = Instant::now();
@@ -277,6 +431,7 @@ impl rustc_driver::Callbacks for FactsCallbacks {
             now
         });
         declarations::project(tcx, &mut self.facts, definitions, layouts);
+        self.facts.type_names = scope.type_names(public_roots);
         if let (Some(timings), Some(projected)) = (&mut self.timings, projected) {
             timings.declarations = projected.elapsed();
         }

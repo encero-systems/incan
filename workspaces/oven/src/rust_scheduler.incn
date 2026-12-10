@@ -3,7 +3,7 @@
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
 from rust::std::thread import available_parallelism
-from std.environ import get_or
+from request_environment import get_or
 from std.fs import Path
 from loaf_local_graph import LocalFacet
 

@@ -9,10 +9,11 @@ use incan_lang::interop::{
     RustAutoTraitImpl, RustImplementedTrait, RustItemKind, RustItemMetadata, RustThreadSafety, RustVisibility,
 };
 use internal_models_native::library_declaration_cells::InternedDeclarationCell;
+use internal_models_native::library_declaration_rows::LibraryDeclarationRow;
 pub use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
 use serde::{Deserialize, Serialize};
 
-use super::{RustAbiCacheError, strings};
+use super::{RustAbiCacheError, RustTypeNames, strings};
 
 /// One Rust definition and its source-visible lookup. The extractor sets these from rustc's resolved definition.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -67,12 +68,32 @@ pub struct NativeFacts {
     pub items: BTreeMap<String, RustItemMetadata>,
     /// The resolved declaration behind each named item. Synthetic lookups have no declaration identity.
     pub declarations: BTreeMap<String, NativeDeclaration>,
+    /// Rustc evidence for selecting public type names independently of declarations.
+    pub type_names: RustTypeNames,
 }
 
 /// One selected path result, including the native declaration provenance of the winning row.
 pub struct NativeLookup {
     pub item: RustItemMetadata,
     pub declaration: Option<NativeDeclaration>,
+    /// The defining signature, retained for record exports when the checker projection changed it.
+    pub(crate) defining_kind: Option<RustItemKind>,
+}
+
+impl NativeLookup {
+    /// Encode the stable signature of the selected declaration independently of its build spelling.
+    pub fn signature_row(&self) -> Result<Option<LibraryDeclarationRow>, serde_json::Error> {
+        self.declaration
+            .as_ref()
+            .map(|declaration| {
+                signature_row(
+                    declaration,
+                    &self.item,
+                    self.defining_kind.as_ref().unwrap_or(&self.item.kind),
+                )
+            })
+            .transpose()
+    }
 }
 
 impl From<RustItemMetadata> for NativeLookup {
@@ -81,6 +102,7 @@ impl From<RustItemMetadata> for NativeLookup {
         Self {
             item,
             declaration: None,
+            defining_kind: None,
         }
     }
 }
@@ -90,6 +112,33 @@ impl NativeFacts {
     pub fn new() -> Self {
         Self::default()
     }
+}
+
+/// Project the checked signature of a resolved definition into the shared declaration model.
+/// Native body and storage evidence have independent readers and cannot invalidate a signature read.
+pub fn rust_signature_row(
+    declaration: &NativeDeclaration,
+    item: &RustItemMetadata,
+) -> Result<LibraryDeclarationRow, serde_json::Error> {
+    signature_row(declaration, item, &item.kind)
+}
+
+/// Keep the declaration's signature projection distinct from its selected name and visibility.
+fn signature_row(
+    declaration: &NativeDeclaration,
+    item: &RustItemMetadata,
+    kind: &RustItemKind,
+) -> Result<LibraryDeclarationRow, serde_json::Error> {
+    Ok(LibraryDeclarationRow {
+        language: "rust".into(),
+        library: declaration.defining_library.clone(),
+        exported: item.visibility == RustVisibility::Public,
+        signature: serde_json::to_vec(kind)?,
+        signature_positions: None,
+        references: Vec::new(),
+        storage: None,
+        body_digest: None,
+    })
 }
 
 impl<const N: usize> From<[(String, RustItemMetadata); N]> for NativeFacts {
@@ -243,8 +292,10 @@ fn encode_storage(
 pub(super) fn restore_storage(
     data: &[u8],
     symbols: &[String],
+    project: Option<&strings::PathProjection>,
 ) -> Result<(RustItemKind, Vec<NativeStoredField>), RustAbiCacheError> {
-    let recorded: StructuralStorage = strings::decode(data, symbols).map_err(RustAbiCacheError::Record)?;
+    let recorded: StructuralStorage =
+        strings::decode_projected(data, symbols, project).map_err(RustAbiCacheError::Record)?;
     let parts = recorded.structural.then(|| {
         if recorded.fields.is_empty() {
             recorded.implicit_parts

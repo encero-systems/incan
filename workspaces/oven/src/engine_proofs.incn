@@ -1,6 +1,7 @@
 """Explicitly retained proof reports over capture and whole-unit producer counters."""
 
 from std.fs import Path
+from std.json import JsonValue
 from engine_capture import CaptureCounters
 from rust::std::str import from_utf8
 from std.primitives.crumb.values import Value
@@ -14,6 +15,9 @@ from engine_programs import ProgramOutcome
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, put
 from store_path_conversion import snapshot
 from pub::incan_platform.error_text import store_result
+from error_text import json_result
+from files import json_text, parse_json
+from trace_adapter import worker_retirements, worker_waits
 
 
 pub def retain(store: Path, run: str, capture: CaptureCounters, produced: Borrowed[ProgramOutcome]) -> Result[str, str]:
@@ -68,6 +72,9 @@ pub def prepare_report(
         "lowering_demand_evaluations": produced.lowering_demand_evaluations,
         "lowering_demand_reuses": produced.lowering_demand_reuses,
         "native_interface_evaluations": produced.native_interface_evaluations,
+        "native_interface_bytes": produced.native_interface_bytes,
+        "native_interface_write_ns": produced.native_interface_write_ns,
+        "native_interface_parts_written": produced.native_interface_parts_written,
         "index_pages": produced.index_pages,
         "keys_listed": produced.keys_listed,
         "plan_module_reuses": produced.plan_module_reuses,
@@ -80,6 +87,10 @@ pub def prepare_report(
         "store_digest_only_reads": produced.store_digest_only_reads,
     }
     mut transaction = begin(selected)
+    for field, reasons in [("worker-retirements", worker_retirements()), ("worker-waits", worker_waits())]:
+        if len(reasons) != 0:
+            encoded = json_text(JsonValue.array([JsonValue.string(reason) for reason in reasons]))?
+            transaction = put(transaction, worker_evidence_key(run, field), encoded.encode())
     mut lowering: Option[LoweringWork] = None
     if let Some(work) = produced.lowering_work:
         if work.complete():
@@ -129,9 +140,27 @@ pub def report(store: Path, run: str, selection: Option[ProofSelection] = None) 
         Some(encoded) =>
             if encoded[:4] != b"CRMB":
                 return Ok(str(from_utf8(encoded).map_err((error) => str(error))?))
-            return render_proof(selected, encoded, run, selection)
+            rendered = render_proof(selected, encoded, run, selection)?
+            return report_retirements(selected, run, rendered)
 
 
 def report_key(run: str) -> str:
     """The record family of proof reports explicitly retained by their caller."""
     return f"incan.engine.proofs\t{run}"
+
+
+def worker_evidence_key(run: str, field: str) -> str:
+    """An optional worker lifecycle record published with a requested report."""
+    return f"{report_key(run)}\t{field}"
+
+
+def report_retirements(selected: Snapshot, run: str, rendered: str) -> Result[str, str]:
+    """Attach only the worker evidence this run published alongside its proof."""
+    mut output = rendered.clone()
+    for field in ["worker-retirements", "worker-waits"]:
+        if let Some(encoded) = store_result(get(selected, worker_evidence_key(run, field)))?:
+            reasons = parse_json(str(from_utf8(encoded).map_err((error) => str(error))?))?
+            mut document = parse_json(output)?
+            json_result(document.set(field.replace("-", "_"), reasons))?
+            output = json_text(document)?
+    return Ok(output)

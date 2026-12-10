@@ -1,0 +1,30 @@
+# behavior: An unannotated empty list takes the element type of its append for all reads (#4147)
+# expect-stdout:
+#   1
+#   7
+#   14
+#   7
+#   [14]
+
+model Gate:
+    """Provide both a field and a method for projected list reads."""
+    value: int
+
+    def doubled(self) -> int:
+        """Return twice the gate value."""
+        return self.value * 2
+
+
+pub def main() -> None:
+    """Read appended elements through indexing, slicing, iteration and a comprehension."""
+    mut numbers = []
+    numbers.append(1)
+    println(numbers[0])
+
+    mut gates = []
+    gates.append(Gate(value=7))
+    println(gates[0].value)
+    println(gates[0].doubled())
+    for gate in gates[:]:
+        println(gate.value)
+    println([gate.doubled() for gate in gates])

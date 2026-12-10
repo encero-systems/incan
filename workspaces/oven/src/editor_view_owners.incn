@@ -1,0 +1,74 @@
+"""Own editor view registrations for the lifetime of an overlay connection."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.ipc import session_id
+from pub::incan_platform.process_lease import ProcessLease, held, hold_for_owner
+from pub::incan_platform.store import begin, commit, stage_put
+from pub::incan_platform.store.view_layers import drop_views, register_layer
+from engine_overlay import is_editor_view
+from store_path_conversion import claim, snapshot, store_path
+
+const OWNER_CLAIM: str = "incan.editor-owners/1"
+const RETIREMENTS: str = "incan.editor-retirements/1"
+
+
+pub class EditorViewOwners:
+    """Keep the per-project owner records of this editor connection until its last request."""
+
+    leases: dict[str, ProcessLease] = {}
+
+    pub def include(mut self, store: Path, view: str) -> Result[None, str]:
+        """Publish the owner before allowing the first layered request to read or write."""
+        if view not in self.leases:
+            owner = store_result(claim(store, OWNER_CLAIM))?
+            directory = owner_records(store)
+            io_result(directory.mkdir(true, true))?
+            lease = hold_for_owner(directory.0, f"{view}.{hexlify(session_id()?)}")?
+            store_result(register_layer(store_path(store), view))?
+            self.leases[view] = lease
+        return Ok(None)
+
+
+pub def retire_unowned_editors(store: Path) -> Result[None, str]:
+    """
+    1. Observe all editor owners under the same claim that enrolls a new connection.
+    2. Record the retirement of every unowned registration.
+    3. Remove those views from the current inventory so collection can sweep their roots.
+
+    Earlier snapshot leases still keep their own promised view. Legacy copy-on-write editor views had no
+    process-owner record and retire during the first collection after upgrade.
+    """
+    # 1. Enrollment and retirement cannot race for the same view.
+    owner = store_result(claim(store, OWNER_CLAIM))?
+    live = live_editors(store)?
+    selected = store_result(snapshot(store, RETIREMENTS))?
+    expired = [entry.view for entry in selected.views.as_ref() if is_editor_view(entry.view) and entry.view not in live]
+    if len(expired) == 0:
+        return Ok(None)
+    # 2. Make retirement durable before removing the roots.
+    mut declarations = begin(selected)
+    for view in expired:
+        stage_put(declarations, view, f"{selected.generation}\t{view}".encode("utf-8"))
+    _ = store_result(commit(declarations))?
+    # 3. Publication will refuse later writes to a removed layer until another editor explicitly registers it.
+    return store_result(drop_views(store_path(store), set(expired)))
+
+
+def owner_records(store: Path) -> Path:
+    """Select the owner records of this Bakery, including editors from all homes sharing it."""
+    return store.joinpath("editor-owners")
+
+
+def live_editors(store: Path) -> Result[set[str], str]:
+    """Resolve owner records with the same OS-backed leases used for running native units."""
+    directory = owner_records(store)
+    mut live: set[str] = set()
+    if not directory.is_dir():
+        return Ok(live)
+    for entry in io_result(directory.iterdir())?:
+        name = entry.name()
+        if not name.startswith(".") and held(entry.0)?:
+            live.add(name.split(".")[0])
+    return Ok(live)

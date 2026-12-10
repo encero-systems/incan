@@ -34,7 +34,8 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
 from crate.store.bytes import append_bytes, append_u64
-from crate.store.path import StorePath as Path
+from crate.store.failure_kind import StoreFailure
+from crate.store.path import StoreIoError, StorePath as Path
 
 const FANOUT: int = 32
 const NAME_BYTES: int = 64
@@ -74,8 +75,12 @@ pub model Page:
 
 
 pub model IndexError:
-    """A damaged, missing or malformed index page, named."""
+    """
+    A damaged, missing, malformed or unreadable index page, or a pack that could not be installed, named with the store
+    failure kind it was found with.
+    """
 
+    pub kind: StoreFailure
     pub object: str
     pub detail: str
 
@@ -219,12 +224,12 @@ def located_page(root: Path, reference: str) -> Result[PageLocation, IndexError]
         return Ok(PageLocation(file=page_path(root, reference), pack="", offset=0, length=-1, digest=reference))
     parts = reference.split(":")
     if len(parts) != 4 or len(parts[REFERENCE_PACK_PART]) != 64 or len(parts[REFERENCE_DIGEST_PART]) != 64:
-        return Err(IndexError(object=reference, detail="malformed index page reference"))
+        return Err(damaged(reference, "malformed index page reference"))
     match decimal(parts[REFERENCE_OFFSET_PART]):
-        None => return Err(IndexError(object=reference, detail="malformed index page offset"))
+        None => return Err(damaged(reference, "malformed index page offset"))
         Some(offset) =>
             match decimal(parts[REFERENCE_LENGTH_PART]):
-                None => return Err(IndexError(object=reference, detail="malformed index page length"))
+                None => return Err(damaged(reference, "malformed index page length"))
                 Some(length) =>
                     file = pack_path(root, parts[REFERENCE_PACK_PART])
                     return Ok(PageLocation(
@@ -281,7 +286,7 @@ def find_location(root: Path, top: str, key: str, record_path: bool, mut pages: 
     """Share the point lookup, retaining root-to-leaf evidence only for a caller that consumes it."""
     if top == "":
         return Ok(None)
-    mut name = top
+    mut name, _ = top, 0
     loop:
         if record_path:
             pages.append(page_digest(name))
@@ -369,6 +374,48 @@ pub def first_stored_key(root: Path, top: str, lower: str) -> Result[Option[str]
 pub def entries_with_prefix(root: Path, top: str, prefix: str) -> Result[list[Entry], IndexError]:
     """Collect the complete prefix range, retaining the existing three-argument store interface."""
     return limited_entries_with_prefix(root, top, prefix, 0)
+
+
+pub def entries_with_prefixes(root: Path, top: str, prefixes: list[str]) -> Result[list[Entry], IndexError]:
+    """Select the union of key prefixes in index order, authenticating each reached page once."""
+    mut ranges: list[str] = []
+    for prefix in sorted(prefixes):
+        if len(ranges) == 0 or not prefix.startswith(ranges[len(ranges) - 1]):
+            ranges.append(prefix)
+    if top == "" or len(ranges) == 0:
+        return Ok([])
+    if len(ranges) == 1:
+        return entries_with_prefix(root, top, ranges[0])
+    return prefix_entries_below(root, top, ranges)
+
+
+def prefix_entries_below(root: Path, reference: str, prefixes: list[str]) -> Result[list[Entry], IndexError]:
+    """Group the requested prefix intersections by child before following any child reference."""
+    page = mapped_page(root, reference)?
+    mut entries: list[Entry] = []
+    mut children: Dict[int, list[str]] = {}
+    for prefix in prefixes:
+        boundary, exact = seek_position(page, prefix).map_err((detail) => malformed_at(reference, detail))?
+        mut start = boundary.clone()
+        if page.level != 0 and not exact and start > 0:
+            start -= 1
+        for position in range(start, len(page.spans.as_ref())):
+            span = page.spans.as_ref()[position]
+            if position >= boundary and not has_key_prefix(page.view, span, prefix).map_err(
+                (detail) => malformed_at(reference, detail),
+            )?:
+                break
+            if page.level == 0:
+                entries.append(entry_at(page, span).map_err((detail) => malformed_at(reference, detail))?)
+            else:
+                if position not in children:
+                    children[position] = []
+                children[position].append(prefix)
+    for position in sorted([position for position in children.keys()]):
+        span = page.spans.as_ref()[position]
+        child = child_at(page, span).map_err((detail) => malformed_at(reference, detail))?
+        entries.extend(prefix_entries_below(root, child, children[position])?)
+    return Ok(entries)
 
 
 pub def limited_entries_with_prefix(root: Path, top: str, prefix: str, limit: int) -> Result[list[Entry], IndexError]:
@@ -489,7 +536,7 @@ def mapped_page(root: Path, reference: str) -> Result[Layout, IndexError]:
         found.pack = location.pack
         return Ok(found)
     path = location.file
-    mapped = path.store_map_read().map_err((error) => IndexError(object=path.value, detail=error.message()))?
+    mapped = path.store_map_read().map_err((error) => unreadable(path, error))?
     mut length = location.length.clone()
     if length < 0:
         length = mapped.len()
@@ -499,7 +546,7 @@ def mapped_page(root: Path, reference: str) -> Result[Layout, IndexError]:
             pages_read["checked"] = pages_read.get("checked", 0) + 1
             pages_read["checked_bytes"] = pages_read.get("checked_bytes", 0) + view.len()
             if hexlify(view_digest(view)) != location.digest:
-                return Err(IndexError(object=path.value, detail="index page does not match its digest"))
+                return Err(damaged(path.value, "index page does not match its digest"))
             CHECKED.keep(
                 location.digest,
                 layout(checked_copy(path, view)?, location.pack).map_err((detail) => malformed(path, detail))?,
@@ -640,12 +687,33 @@ def scalar(view: MappedView, offset: int) -> Result[int, str]:
 
 def malformed(path: Path, detail: str) -> IndexError:
     """A page whose contents do not decode, named by its file."""
-    return IndexError(object=path.value, detail=f"malformed index page: {detail}")
+    return damaged(path.value, f"malformed index page: {detail}")
 
 
 def malformed_at(reference: str, detail: str) -> IndexError:
     """A page whose contents do not decode, named by its reference."""
-    return IndexError(object=reference, detail=f"malformed index page: {detail}")
+    return damaged(reference, f"malformed index page: {detail}")
+
+
+def damaged(object: str, detail: str) -> IndexError:
+    """A page or page reference that is damaged: an integrity failure, which the owner of the index repairs."""
+    return IndexError(kind=StoreFailure.Integrity, object=object, detail=detail)
+
+
+def unreadable(path: Path, error: StoreIoError) -> IndexError:
+    """A pack or page file a page reference names that could not be mapped, with the kind `unreadable_kind` gives."""
+    return IndexError(kind=unreadable_kind(path), object=path.value, detail=error.message())
+
+
+pub def unreadable_kind(path: Path) -> StoreFailure:
+    """
+    The kind of a failure to open, map or read a file the store names: a segment, an index pack or page file, or a
+    manifest. One that is gone is damage, `integrity`, which its owner repairs. One that is there but cannot be opened,
+    mapped or read, as when the host's address space runs out, is `io`, and the records it holds stay intact.
+    """
+    if path.exists():
+        return StoreFailure.Io
+    return StoreFailure.Integrity
 
 
 # ---- Writes ----
@@ -777,7 +845,9 @@ def sorted_entries(additions: list[Entry]) -> list[Entry]:
 
 def write_page(writer: PageWriter, page: Page) -> Result[str, IndexError]:
     """Place one page in the pack being written; returns its reference inside that pack."""
-    data = encode_page(page).map_err((detail) => IndexError(object="index page", detail=detail))?
+    data = encode_page(page).map_err(
+        (detail) => IndexError(kind=StoreFailure.Format, object="index page", detail=detail),
+    )?
     return Ok(writer.place(data))
 
 
@@ -809,12 +879,17 @@ pub def install_pack(root: Path, writer: PageWriter, staged: Path) -> Result[str
     target = pack_path(root, name)
     if target.is_file():
         return Ok(name)
-    staged.store_mkdir(true, true).map_err((error) => IndexError(object=staged.value, detail=error.message()))?
+    staged.store_mkdir(true, true).map_err((error) => not_installed(staged, error))?
     written = staged.joinpath(f"{name}.pack")
-    written.store_write_bytes(data).map_err((error) => IndexError(object=written.value, detail=error.message()))?
-    written.store_sync_ordered().map_err((error) => IndexError(object=written.value, detail=error.message()))?
-    written.store_replace(target).map_err((error) => IndexError(object=target.value, detail=error.message()))?
+    written.store_write_bytes(data).map_err((error) => not_installed(written, error))?
+    written.store_sync_ordered().map_err((error) => not_installed(written, error))?
+    written.store_replace(target).map_err((error) => not_installed(target, error))?
     return Ok(name)
+
+
+def not_installed(path: Path, error: StoreIoError) -> IndexError:
+    """A pack the host could not write, order or rename into place: an I/O failure, which damages no page."""
+    return IndexError(kind=StoreFailure.Io, object=path.value, detail=error.message())
 
 
 def pack_bytes(state: Borrowed[PackState]) -> bytes:

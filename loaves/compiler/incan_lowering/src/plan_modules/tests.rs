@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, EventPosition, EventReference, Function, Local, LoweringEvent,
-    MAX_PLAN_MODULE_SELECTION_BYTES, PLAN_MODULE_SELECTION_PAGE, PlanModuleFunction, PlanModuleValue, PlanType,
-    TerminatorKind, block, encode_plan_module, encode_product, source_span,
+    MAX_PLAN_MODULE_SELECTION_BYTES, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleFunction,
+    PlanModuleValue, PlanType, TerminatorKind, block, encode_plan_module, encode_product, source_span,
 };
 
 use super::{
@@ -151,11 +151,12 @@ fn restored_payload() -> Result<AdmittedPayload, String> {
         positions: Vec::new(),
     };
     Ok(AdmittedPayload {
-        function: placed,
+        function: crate::scalar_store::AdmittedPlanFunction::retain(placed),
         requests: Vec::new(),
         event,
         coordinates_match: true,
         digest: evidence(&[]).digest,
+        wire_bytes: 0,
     })
 }
 
@@ -217,8 +218,8 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                     .modules()
                     .get(module)
                     .ok_or("request did not retain its admission")?;
-                assert_eq!(stored.note.functions, whole);
-                assert_eq!(stored.products, carried);
+                assert_eq!(stored.members.note.functions, whole);
+                assert_eq!(stored.members.products, carried);
             }
             assert!(
                 report_admitted(
@@ -310,8 +311,8 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 "an unchanged page was read again"
             );
             assert!(first.inspect_placement && first.event("a").is_some());
-            // The kept page holds no event bytes; each request reads them from its own copy of the page.
-            assert!(first.event("a").is_some_and(|event| event.event.is_empty()));
+            // The kept page holds event ranges into authenticated request bytes.
+            assert!(first.event("a").is_some_and(|event| event.event.len() == 1));
             assert_eq!(again.event_bytes("a"), Some([2_u8].as_slice()));
             // The same bytes under another module name stay refused, and placed bytes are another page.
             let other = root.join(format!("{}.incnmodule.positioned", hex::encode("resident_delta")));
@@ -326,13 +327,14 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let placed = admitted_page(Some(&products), "resident_gamma", Some("profile"));
             assert!(!Arc::ptr_eq(first.resident(), placed.resident()) && !placed.inspect_placement);
             let inputs = RestoreInputs {
-                frame: "a".into(),
-                file: "resident.incn".into(),
+                frame: "a",
+                file: "resident.incn",
                 line: 30,
                 overflow: true,
-                reads: "reads".into(),
-                generation: "profile".into(),
-                positions: Some(vec![(0, 1), (1, 5)]),
+                reads: "reads",
+                generation: "profile",
+                meaning: Some("sha256:original"),
+                positions: Some(&[(0, 1), (1, 5)]),
             };
             let mut restores = 0;
             let made = first.restored(&inputs, || {
@@ -347,10 +349,11 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 Arc::ptr_eq(&made, &kept) && restores == 1,
                 "a kept product was restored again"
             );
-            let moved = RestoreInputs {
-                line: 31,
-                ..inputs.clone()
-            };
+            assert!(
+                matches!(&kept.function, crate::scalar_store::AdmittedPlanFunction::Independent(slot) if slot.keeps_placement()),
+                "a frame that is independent of the unit retained its second body representation"
+            );
+            let moved = RestoreInputs { line: 31, ..inputs };
             first.restored(&moved, || {
                 restores += 1;
                 restored_payload()
@@ -359,6 +362,15 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 restores, 2,
                 "a product restored at another line was read from the worker"
             );
+            let changed = RestoreInputs {
+                meaning: Some("sha256:changed"),
+                ..inputs
+            };
+            first.restored(&changed, || {
+                restores += 1;
+                restored_payload()
+            })?;
+            assert_eq!(restores, 3, "a different checked meaning reused the stored restore");
             let _ = std::fs::remove_dir_all(&root);
             Ok(())
         },
@@ -445,7 +457,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 Ok(path)
             };
             let first = offer("resident_kappa", &encode_plan_module(&page("resident_kappa", 1))?)?;
-            let second = offer("resident_lambda", &encode_plan_module(&page("resident_lambda", 2))?)?;
+            let second = offer("resident_closure", &encode_plan_module(&page("resident_closure", 2))?)?;
             let reads = || staged_page_reads(&first) + staged_page_reads(&second);
             for path in [&first, &second] {
                 admitted_plan_page(path)?;
@@ -456,7 +468,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             }
             assert_eq!(reads(), 2, "a page the worker holds was read again");
             // One page changes: the next request reads and hashes that page alone.
-            let changed = offer("resident_lambda", &encode_plan_module(&page("resident_lambda", 3))?)?;
+            let changed = offer("resident_closure", &encode_plan_module(&page("resident_closure", 3))?)?;
             assert_eq!(changed, second);
             assert_eq!(admitted_plan_page(&first)?.functions[0].event, vec![1]);
             assert_eq!(admitted_plan_page(&second)?.functions[0].event, vec![3]);
@@ -545,7 +557,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 stored.extend_from_slice(encoded);
                 stored.extend_from_slice(b"the next frame");
                 file_access::write_file(&segment, &stored)?;
-                let path = root.join(format!("{}.incnmodule.reposition", hex::encode(module)));
+                let path = root.join(format!("{}{}", hex::encode(module), POSITIONED_MODULE_PAGE));
                 list_frame(&path, &segment, offset, encoded.len(), &Sha256::digest(named))?;
                 Ok(path)
             };
@@ -565,6 +577,14 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let admitted = admitted_page(Some(&products), "framed_eta", Some("profile"));
             assert!(admitted.event("a").is_some());
             assert_eq!(admitted.event_bytes("a"), Some(&[5u8][..]));
+            for _ in 0..2 {
+                let current = admitted_page(Some(&products), "framed_eta", Some("profile"));
+                assert!(current.current_positioned_bytes());
+            }
+            // An unchanged selection cannot lend a resident product if its current segment was replaced.
+            offer("framed_eta", &vec![0; encoded.len()], &encoded)?;
+            let replaced = admitted_page(Some(&products), "framed_eta", Some("profile"));
+            assert!(!replaced.current_positioned_bytes());
             // A frame whose bytes are not the content the page is named by admits nothing.
             let other = encode_plan_module(&page("framed_theta"))?;
             offer("framed_theta", &other, b"another page")?;

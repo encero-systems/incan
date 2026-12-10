@@ -578,7 +578,7 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
     let baseline = check(&original, vec![], None)?;
     let lowered = lower_graph_test_module(&original, &baseline);
     let products =
-        CallableBodyInputs::from_checked_for_unit(&original, source, &baseline, "fixture")?.finish(&lowered)?;
+        CallableBodyInputs::from_checked_for_unit(&original, source, &baseline, "fixture", false)?.finish(&lowered)?;
     let owner = checked_owner_record_outputs(&original, &baseline, &module)?
         .into_iter()
         .find_map(|output| match output {

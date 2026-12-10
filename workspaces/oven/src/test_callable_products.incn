@@ -5,13 +5,16 @@ is read for its vocabulary once per generation.
 
 from std.fs import Path
 from std.json import JsonValue
+from std.primitives.crumb.values import Metadata, MetadataEntry
 from callable_products import desugared_by_a_dependency, retain_callable_products
 from files import json_text
-from freshness_fixtures import fixture, write
+from freshness_fixtures import fixture, publish_manifest, write
 from manifest_vocabulary import manifest_vocabulary
 from scratch import scratch_directory, wait_past_tick
 from trace_adapter import count_work, finish_counting
+from toolchain import NativeCrate
 from unit import UnitLoaf
+from unit_publication import record_payload
 
 
 pub def test_a_checked_source_selection_resolves_each_native_path_once() -> Result[None, str]:
@@ -67,11 +70,15 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     count_work(dependency.0)
     assert not desugared_by_a_dependency(setup.unit)?
     edit = finish_counting()
-    assert before.decodes == 1, f"the build before decoded the dependency manifest {before.decodes} times"
-    assert edit.decodes == 0, f"the edit decoded the dependency manifest the build before decoded {edit.decodes} times"
+    assert before.publication_decodes == 1, f"the build before decoded the dependency manifest {before.publication_decodes} times"
+    assert edit.publication_decodes == 0, f"the edit decoded the dependency manifest the build before decoded {edit.publication_decodes} times"
     # The Loaf republished with vocabulary: another generation, read once and then answered from that reading.
     identity = "abababababababababababababababababababababababababababababababab"
-    write(manifest, f"{{\"vocab\": {{\"metadata_version\": 1, \"unit_identity\": \"{identity}\"}}}}")?
+    vocabulary = Metadata.Map([
+        MetadataEntry(key="metadata_version", value=Metadata.Integer(1i128)),
+        MetadataEntry(key="unit_identity", value=Metadata.Text(identity)),
+    ])
+    publish_manifest(manifest, "dep", "republished with vocabulary", vocabulary)?
     wait_past_tick(manifest)?
     count_work(dependency.0)
     assert desugared_by_a_dependency(setup.unit)?
@@ -79,12 +86,16 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     count_work(dependency.0)
     assert desugared_by_a_dependency(setup.unit)?
     again = finish_counting()
-    assert republished.decodes == 1, f"the republished manifest was decoded {republished.decodes} times"
-    assert again.decodes == 0, f"the republished manifest was decoded again {again.decodes} times"
+    assert republished.publication_decodes == 1, f"the republished manifest was decoded {republished.publication_decodes} times"
+    assert again.publication_decodes == 0, f"the republished manifest was decoded again {again.publication_decodes} times"
     # A checked-only manifest publishes vocabulary by the same typed metadata version.
     digest = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
-    vocab = f"{{\"metadata_version\": 1, \"checked_source\": {{\"export_digest\": \"{digest}\"}}}}"
-    write(manifest, f"{{\"vocab\": {vocab}}}")?
+    checked_source = Metadata.Map([MetadataEntry(key="export_digest", value=Metadata.Text(digest))])
+    checked_vocabulary = Metadata.Map([
+        MetadataEntry(key="metadata_version", value=Metadata.Integer(1i128)),
+        MetadataEntry(key="checked_source", value=checked_source),
+    ])
+    publish_manifest(manifest, "dep", "republished checked-only", checked_vocabulary)?
     wait_past_tick(manifest)?
     count_work(dependency.0)
     observed = manifest_vocabulary(manifest)?
@@ -94,8 +105,8 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
     reused = manifest_vocabulary(manifest)?
     assert reused.published and reused.desugarer.is_null()
     retained = finish_counting()
-    assert checked.decodes == 1, f"the checked manifest was decoded {checked.decodes} times"
-    assert retained.decodes == 0, f"the checked manifest was decoded again {retained.decodes} times"
+    assert checked.publication_decodes == 1, f"the checked manifest was decoded {checked.publication_decodes} times"
+    assert retained.publication_decodes == 0, f"the checked manifest was decoded again {retained.publication_decodes} times"
     return Ok(None)
 
 
@@ -128,10 +139,10 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
     scratch = scratch_directory()?
     setup = fixture(scratch.path())?
     directory = scratch.path().joinpath("loaves").joinpath("facet")
-    write(directory.joinpath("facet.incnlib"), json_text(JsonValue.object({"fixture": JsonValue.string("facet")}))?)?
-    write(directory.joinpath("facet.incnbody"), "facet bodies")?
+    manifest = directory.joinpath("facet.incnlib")
     abi = directory.joinpath("facet.rustabi")
-    write(abi, "facet_native::encode_key(text: &str) -> Vec<u8>\nfacet_native::decode_key(bytes: &[u8]) -> String\n")?
+    publish_facet(manifest, abi, "facet_native::encode_key(text: &str) -> Vec<u8>\nfacet_native::decode_key(bytes: &[u8]) -> String\n")?
+    write(directory.joinpath("facet.incnbody"), "facet bodies")?
     closure = JsonValue.object(
         {"externs": JsonValue.array([]), "macro_externs": JsonValue.array([]), "search": JsonValue.array([])},
     )
@@ -139,13 +150,59 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
     mut unit = setup.unit.clone()
     unit.loaves = [UnitLoaf(key="facet", name="facet", dir=directory.0, standard=false)]
     initial = retain_callable_products(unit, setup.toolchain)?
-    write(abi, "facet_native::encode_key(text: &str, limit: usize) -> Vec<u8>\nfacet_native::decode_key(bytes: &[u8]) -> String\n")?
+    publish_facet(manifest, abi, "facet_native::encode_key(text: &str, limit: usize) -> Vec<u8>\nfacet_native::decode_key(bytes: &[u8]) -> String\n")?
     resigned = retain_callable_products(unit, setup.toolchain)?
-    write(abi, "facet_native::encode_key(text: &str, limit: usize) -> Vec<u8>\n")?
+    publish_facet(manifest, abi, "facet_native::encode_key(text: &str, limit: usize) -> Vec<u8>\n")?
     removed = retain_callable_products(unit, setup.toolchain)?
     assert initial.lowering_context is not None, "the selection named no lowering context"
     assert resigned.lowering_context != initial.lowering_context, "a Rust-facet signature change kept the lowering context"
     assert removed.lowering_context != resigned.lowering_context, "a removed Rust-facet function kept the lowering context"
     assert resigned.rust_facts_context != initial.rust_facts_context, "the checker kept a changed Rust ABI"
     assert removed.rust_facts_context != resigned.rust_facts_context, "the checker kept a removed Rust function"
+    return Ok(None)
+
+
+def publish_facet(manifest: Path, abi: Path, signatures: str) -> Result[None, str]:
+    """Publish a Loaf's Rust facet as the compiler does: its ABI cache and a library header naming that cache."""
+    write(abi, signatures)?
+    publish_manifest(manifest, "facet", "facet", Metadata.Null, signatures)?
+    wait_past_tick(manifest)?
+    return Ok(None)
+
+
+pub def test_own_rust_facet_reuses_the_checked_context_across_archive_publications() -> Result[None, str]:
+    """A stable own signature keeps checking reusable when content-addressed search order changes (#3461)."""
+    scratch = scratch_directory()?
+    setup = fixture(scratch.path())?
+    mut unit = setup.unit.clone()
+    unit.kind = "library"
+    unit.loaves = []
+    unit.rust_crates = ["provider_native"]
+    unit.own_rust_facade = "provider_native"
+    unit.own_rust_signature = "selected own function signature"
+    shared = scratch.path().joinpath("baseline")
+    shared.mkdir(true, true).map_err((error) => error.message())?
+    mut selections: list[tuple[Option[str], Option[str]]] = []
+    for generation in ["before", "after"]:
+        path = scratch.path().joinpath(generation).joinpath("payload")
+        write(path, generation)?
+        record_payload(path, generation)?
+        view = scratch.path().joinpath(generation).joinpath("search")
+        view.mkdir(true, true).map_err((error) => error.message())?
+        alias = view.joinpath("libprovider_native.rlib")
+        alias.symlink_to(path).map_err((error) => error.message())?
+        record_payload(alias, generation)?
+        unit.externs = [NativeCrate(name="provider_native", path=alias.0)]
+        unit.search = sorted([view.0, shared.0])
+        selected = retain_callable_products(unit, setup.toolchain)?
+        selections.append((selected.checked_context, selected.lowering_context))
+    before_checked, before_lowering = selections[0]
+    after_checked, after_lowering = selections[1]
+    assert before_checked is not None
+    assert before_checked == after_checked
+    assert before_lowering != after_lowering
+    unit.own_rust_signature = ""
+    ordinary = retain_callable_products(unit, setup.toolchain)?
+    assert ordinary.checked_context == ordinary.lowering_context
+    assert ordinary.checked_context != before_checked
     return Ok(None)

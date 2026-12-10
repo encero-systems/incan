@@ -22,10 +22,11 @@ pub(super) fn append_local_expressions(target: &mut ExpressionArtifacts, mut loc
 /// Consume all expressions fields into the compatibility view; field additions require an explicit ownership choice.
 pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: ExpressionArtifacts) {
     let ExpressionArtifacts {
+        vocabulary_helper_tokens,
         body_ir_open_calls,
         body_ir_open_values,
         body_ir_open_bindings,
-        body_ir_empty_list_requirements,
+        body_ir_empty_collection_requirements,
         body_ir_callable_name_reads,
         body_ir_expr_types,
         body_ir_binding_types,
@@ -46,12 +47,13 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         source_targets,
         local_partial_method_targets,
     } = local;
+    target.vocabulary_helper_tokens.extend(vocabulary_helper_tokens);
     target.body_ir_open_calls.extend(body_ir_open_calls);
     target.body_ir_open_values.extend(body_ir_open_values);
     target.body_ir_open_bindings.extend(body_ir_open_bindings);
     target
-        .body_ir_empty_list_requirements
-        .extend(body_ir_empty_list_requirements);
+        .body_ir_empty_collection_requirements
+        .extend(body_ir_empty_collection_requirements);
     target.body_ir_callable_name_reads.extend(body_ir_callable_name_reads);
     target.body_ir_expr_types.extend(body_ir_expr_types);
     target.body_ir_binding_types.extend(body_ir_binding_types);
@@ -209,7 +211,6 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
         native_input_contracts,
         explicit_local_modes,
         explicit_input_flow,
-        pending_place_checks,
         mutation_flows,
         explicit_input_copy,
         body_ir_truthiness_receivers,
@@ -225,7 +226,6 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
     target.native_input_contracts.extend(native_input_contracts);
     target.explicit_local_modes.extend(explicit_local_modes);
     target.explicit_input_flow.extend(explicit_input_flow);
-    target.pending_place_checks.extend(pending_place_checks);
     target.mutation_flows.extend(mutation_flows);
     target.explicit_input_copy.extend(explicit_input_copy);
     target.body_ir_truthiness_receivers.extend(body_ir_truthiness_receivers);

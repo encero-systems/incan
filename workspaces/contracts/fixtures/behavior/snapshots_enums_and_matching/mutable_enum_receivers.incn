@@ -1,0 +1,51 @@
+# behavior: Mutable enum methods borrow local, field, element, and temporary receivers and edit payloads in place (#4069)
+# expect-stdout:
+#   on
+#   2
+#   2
+#   2
+#   busy
+
+enum Mode:
+    On
+
+    def shown(mut self) -> str:
+        return "on"
+
+enum Queue:
+    Items(list[int])
+
+    def add(mut self, item: int) -> None:
+        match self:
+            case Queue.Items(items):
+                items.append(item)
+
+    def size(self) -> int:
+        match self:
+            case Queue.Items(items):
+                return len(items)
+
+enum Status(str):
+    Busy = "busy"
+
+    def shown(mut self) -> str:
+        return self.value()
+
+model Holder:
+    queue: Queue
+
+def new_status() -> Status:
+    return Status.Busy
+
+def main() -> None:
+    println(Mode.On.shown())
+    mut queue = Queue.Items([1])
+    queue.add(2)
+    println(queue.size())
+    mut holder = Holder(queue=Queue.Items([3]))
+    holder.queue.add(4)
+    println(holder.queue.size())
+    mut queues = [Queue.Items([5])]
+    queues[0].add(6)
+    println(queues[0].size())
+    println(new_status().shown())

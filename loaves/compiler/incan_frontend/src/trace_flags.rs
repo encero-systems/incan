@@ -2,9 +2,9 @@
 //!
 //! `INCAN_ENGINE_TRACE` names a trace directory. A compiler process appends every record it traces, one JSON object
 //! per line with an `operation` naming its category, to its one file there, `engine-<producer>-<pid>.jsonl`, the file
-//! its engine spans also use. Tracing never writes the console: a record that cannot be written is lost, never the
-//! compilation. Each category's former variable still selects its former destination for one release; Oven names the
-//! replacement when it sees one.
+//! its engine spans also use. Native timing can instead write to the compiler-only `INCAN_NATIVE_TIMING_FILE`.
+//! Each category's former variable still selects its former destination for one release. A record that cannot be
+//! written is lost without affecting compilation.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -95,7 +95,7 @@ pub fn channel_file() -> Option<PathBuf> {
 
 /// Whether `category` is traced: the channel is on, or the category's former variable is set.
 pub fn enabled(category: Category) -> bool {
-    channel().is_some() || former_destination(category).is_some()
+    channel().is_some() || standalone_destination(category).is_some()
 }
 
 /// Whether the channel or `INCAN_TRACE_RUST_FACTS` asks for Rust-facts records, at every Rust-facts trace site.
@@ -122,7 +122,7 @@ pub fn emit(category: Category, text: &str) {
         }
         return;
     }
-    match former_destination(category) {
+    match standalone_destination(category) {
         Some(Destination::Stderr) => eprintln!("{text}"),
         Some(Destination::Stdout) => println!("{text}"),
         Some(Destination::File(path)) => append(Path::new(&path), format!("{text}\n").as_bytes()),
@@ -144,8 +144,14 @@ enum Destination {
     File(String),
 }
 
-/// The former destination its variable selects, when it is set.
-fn former_destination(category: Category) -> Option<Destination> {
+/// Select the dedicated compiler timing file or the category's legacy destination.
+fn standalone_destination(category: Category) -> Option<Destination> {
+    if category == Category::NativeTiming
+        && let Ok(path) = std::env::var("INCAN_NATIVE_TIMING_FILE")
+        && !path.is_empty()
+    {
+        return Some(Destination::File(path));
+    }
     let value = std::env::var_os(category.former())?;
     match category {
         Category::NativeTiming | Category::VocabRuntime | Category::Redo => match value.to_str() {

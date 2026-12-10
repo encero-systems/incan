@@ -1,6 +1,6 @@
 //! Retained call targets for checked function values.
 
-/// The same checked target kind invokes a local, a module static, a closure, and an indexed function value.
+/// The same checked target kind invokes a local, a module static, a closure, an alias, and an indexed function value.
 #[test]
 fn function_values_select_an_indirect_call_target() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -9,6 +9,9 @@ def three() -> int:
 
 static MAKE: () -> int = three
 static HOLD: (int) -> int = (value) => value
+
+model Callback:
+    call: (int) -> int
 
 def stored_local() -> int:
     f = three
@@ -22,6 +25,11 @@ def stored_closure() -> int:
 
 def direct_closure() -> int:
     return (() => 3)()
+
+def borrowed_callable(callback: Callback) -> int:
+    transform = three
+    let transform = callback.call
+    return (transform)(3)
 
 def indexed_value(slot: int) -> int:
     fs: list[() -> int] = [three]
@@ -40,6 +48,7 @@ def indexed_value(slot: int) -> int:
         "stored_static",
         "stored_closure",
         "direct_closure",
+        "borrowed_callable",
         "indexed_value",
     ] {
         let body = module
@@ -58,5 +67,38 @@ def indexed_value(slot: int) -> int:
             "expected an indirect call in {name}: {body:?}"
         );
     }
+    Ok(())
+}
+
+/// A trait default that reads its item after passing it to a callable input lends that input, so a closure argument
+/// receives a scalar by reference and reads its own copy, as a named function does.
+#[test]
+fn closure_arguments_copy_a_lent_scalar_input() -> Result<(), Box<dyn std::error::Error>> {
+    super::borrowed_plans::lowered(
+        r#"
+trait Stream[T]:
+    def __next__(mut self) -> Option[T]: ...
+
+    def find(mut self, f: (T) -> bool) -> Option[T]:
+        while true:
+            match self.__next__():
+                Some(item) =>
+                    if f(item):
+                        return Some(item)
+                None => return None
+
+class Countdown with Stream[int]:
+    pub n: int
+
+    def __next__(mut self) -> Option[int]:
+        if self.n <= 0:
+            return None
+        self.n -= 1
+        return Some(self.n + 1)
+
+def below_three() -> Option[int]:
+    return Countdown(n=3).find((value) => value < 3)
+"#,
+    )?;
     Ok(())
 }

@@ -18,6 +18,15 @@ impl TypeChecker {
     /// resolved its callee, its arguments for `mut` parameters whose changes reach the caller are recorded for the
     /// module-level `INCAN-T0117` decision.
     pub fn check_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
+        if self
+            .type_info
+            .expressions
+            .vocabulary_helper_tokens
+            .contains_key(&expr.span)
+        {
+            self.record_expr_type(expr.span, ResolvedType::Bytes);
+            return ResolvedType::Bytes;
+        }
         self.refuse_mut_params_held_in(expr);
         let namespace_positions = self.enter_namespace_positions(expr);
         let ty = match &expr.node {
@@ -36,7 +45,7 @@ impl TypeChecker {
                 self.retain_body_ir_reexport_call(expr, errors_before, &ty);
                 self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
                 self.require_copyable_static_arguments(args, expr.span);
-                self.retain_body_ir_empty_list_use(expr, errors_before);
+                self.retain_body_ir_empty_collection_use(expr, errors_before);
                 ty
             }
             Expr::Index(base, index) => self.check_index(base, index, expr.span),
@@ -47,7 +56,7 @@ impl TypeChecker {
                 let ty = self.check_method_call(base, method, type_args, args, expr.span);
                 self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
                 self.require_copyable_static_arguments(args, expr.span);
-                self.retain_body_ir_empty_list_use(expr, errors_before);
+                self.retain_body_ir_empty_collection_use(expr, errors_before);
                 ty
             }
             Expr::Partial(partial) => self.check_partial_expr(partial, expr.span),
@@ -67,43 +76,7 @@ impl TypeChecker {
             Expr::Paren(inner) => self.check_expr(inner),
             Expr::Constructor(name, args) => self.check_constructor(name, args, expr.span),
             Expr::FString(parts) => self.check_fstring_parts(parts),
-            Expr::Yield(inner) => {
-                let context = self.current_yield_context.clone();
-                match context {
-                    super::YieldContext::Disallowed => {
-                        let yield_ty = inner
-                            .as_ref()
-                            .map(|inner| self.check_expr(inner))
-                            .unwrap_or(ResolvedType::Unit);
-                        self.errors.push(errors::yield_outside_generator(expr.span));
-                        yield_ty
-                    }
-                    super::YieldContext::Fixture => inner
-                        .as_ref()
-                        .map(|inner| self.check_expr(inner))
-                        .unwrap_or(ResolvedType::Unit),
-                    super::YieldContext::Generator { element_ty } => {
-                        if let Some(inner) = inner {
-                            let yield_ty = self.check_expr_with_expected(inner, Some(&element_ty));
-                            if self.types_compatible(&yield_ty, &element_ty) {
-                                // A yielded item is written to the generator's element type as a returned value is
-                                // to the return type: a narrower numeric is widened to it (RFC 009).
-                                self.record_value_destination_if_compatible(inner.span, &yield_ty, &element_ty);
-                            } else {
-                                self.errors.push(errors::type_mismatch(
-                                    &self.diagnostic_type(&element_ty),
-                                    &self.diagnostic_type(&yield_ty),
-                                    inner.span,
-                                ));
-                            }
-                            yield_ty
-                        } else {
-                            self.errors.push(errors::generator_yield_requires_value(expr.span));
-                            ResolvedType::Unknown
-                        }
-                    }
-                }
-            }
+            Expr::Yield(inner) => self.check_yield_value(inner.as_deref(), expr.span),
             Expr::Range {
                 start,
                 end,
@@ -132,12 +105,40 @@ impl TypeChecker {
 
         // Record for downstream stages (lowering/codegen).
         self.record_expr_type(expr.span, ty.clone());
-        if let Expr::Call(_, _, arguments) | Expr::MethodCall(_, _, _, arguments) = &expr.node {
-            self.record_call_input_overlaps(arguments, expr.span);
-        }
+        self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.refuse_capturing_callables_held_in(expr);
         ty
+    }
+
+    /// Check a yield under the generator or fixture that owns it and retain the accepted item destination.
+    fn check_yield_value(&mut self, value: Option<&Spanned<Expr>>, span: Span) -> ResolvedType {
+        match self.current_yield_context.clone() {
+            super::YieldContext::Disallowed => {
+                let ty = value.map(|inner| self.check_expr(inner)).unwrap_or(ResolvedType::Unit);
+                self.errors.push(errors::yield_outside_generator(span));
+                ty
+            }
+            super::YieldContext::Fixture => value.map(|inner| self.check_expr(inner)).unwrap_or(ResolvedType::Unit),
+            super::YieldContext::Generator { element_ty } => {
+                let Some(inner) = value else {
+                    self.errors.push(errors::generator_yield_requires_value(span));
+                    return ResolvedType::Unknown;
+                };
+                let ty = self.check_expr_with_expected(inner, Some(&element_ty));
+                if self.types_compatible(&ty, &element_ty) {
+                    // A yield writes to the declared element type, including numeric widening (RFC 009).
+                    self.record_value_destination_if_compatible(inner.span, &ty, &element_ty);
+                } else {
+                    self.errors.push(errors::type_mismatch(
+                        &self.diagnostic_type(&element_ty),
+                        &self.diagnostic_type(&ty),
+                        inner.span,
+                    ));
+                }
+                ty
+            }
+        }
     }
 
     /// Type-check an expression used as a type-owned receiver, such as `Type.method()` or `Enum.Variant`.
@@ -278,7 +279,14 @@ impl TypeChecker {
                 self.leave_namespace_positions(namespace_positions);
                 ty
             }
-            (Expr::Tuple(items), Some(ResolvedType::Unit)) if items.is_empty() => ResolvedType::Unit,
+            (Expr::Tuple(items), Some(ResolvedType::Unit)) if items.is_empty() => {
+                self.errors.push(errors::type_mismatch(
+                    keywords::as_str(keywords::KeywordId::None),
+                    "()",
+                    expr.span,
+                ));
+                ResolvedType::Unknown
+            }
             (Expr::Tuple(items), Some(expected_ty)) => self.check_tuple_with_expected(items, expected_ty),
             (Expr::Closure(params, body), Some(ResolvedType::Function(expected_params, expected_ret))) => {
                 self.check_closure_with_expected(params, body, expected_params, expected_ret, expr.span)
@@ -294,27 +302,35 @@ impl TypeChecker {
             (Expr::Match(subject, arms), Some(expected_ty)) => {
                 self.check_match(subject, arms, expr.span, Some(expected_ty))
             }
-            _ => {
-                let mut ty = self.check_expr(expr);
-                if self.errors.len() == errors_before
-                    && let Some(expected) = expected
-                {
-                    self.constrain_open_value_destination(expr.span, expected);
-                    // A typed destination can fix a watched local's open owner arguments (#2481).
-                    if let Some(fixed) = self.fix_open_rust_binding_by_destination(expr, expected) {
-                        ty = fixed;
-                    }
-                    if self.contextual_function_item(expr.span, &ty, expected)
-                        || self.contextual_held_function(expr, &ty, expected)
-                    {
-                        return expected.clone();
-                    }
-                }
-                return self.retain_declared_conversion(expr, &ty, expected);
-            }
+            _ => return self.check_expr_destination(expr, expected, errors_before),
         };
 
         self.retain_expected_expression(expr, ty, expected, errors_before)
+    }
+
+    /// Settle conversions and open callable or owner arguments after checking the expression on its own.
+    fn check_expr_destination(
+        &mut self,
+        expr: &Spanned<Expr>,
+        expected: Option<&ResolvedType>,
+        errors_before: usize,
+    ) -> ResolvedType {
+        let mut ty = self.check_expr(expr);
+        if self.errors.len() == errors_before
+            && let Some(expected) = expected
+        {
+            self.constrain_open_value_destination(expr.span, expected);
+            // A typed destination can fix a watched local's open owner arguments (#2481).
+            if let Some(fixed) = self.fix_open_rust_binding_by_destination(expr, expected) {
+                ty = fixed;
+            }
+            if self.contextual_function_item(expr.span, &ty, expected)
+                || self.contextual_held_function(expr, &ty, expected)
+            {
+                return expected.clone();
+            }
+        }
+        self.retain_declared_conversion(expr, &ty, expected)
     }
 
     /// Record the checked expression and retain its conversion and value destination for Body IR.
@@ -330,9 +346,7 @@ impl TypeChecker {
             self.refuse_collection_literal_without_one_member(&ty, expected, expr.span);
         }
         self.record_expr_type(expr.span, ty.clone());
-        if let Expr::Call(_, _, arguments) | Expr::MethodCall(_, _, _, arguments) = &expr.node {
-            self.record_call_input_overlaps(arguments, expr.span);
-        }
+        self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.retain_body_ir_value_destination(expr, &ty, expected);
         self.refuse_capturing_callables_held_in(expr);
@@ -360,7 +374,7 @@ impl TypeChecker {
         let errors_before = self.errors.len();
         let ty = self.check_method_call_with_expected(base, method, type_args, args, expr.span, Some(expected_ty));
         self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
-        self.retain_body_ir_empty_list_use(expr, errors_before);
+        self.retain_body_ir_empty_collection_use(expr, errors_before);
         ty
     }
 
@@ -378,7 +392,7 @@ impl TypeChecker {
         let ty = self.check_call_with_expected(callee, type_args, args, expr.span, Some(expected));
         self.retain_body_ir_reexport_call(expr, errors_before, &ty);
         self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
-        self.retain_body_ir_empty_list_use(expr, errors_before);
+        self.retain_body_ir_empty_collection_use(expr, errors_before);
         ty
     }
 

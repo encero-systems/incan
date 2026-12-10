@@ -22,6 +22,7 @@ from home_paths import qualify_generation
 from pub::incan_platform.toolchain_location import active_generation
 from json_fields import array_value, required_items, required_text, string_value
 from toolchain_types import GRAPH_EXECUTABLE_FIELD
+from compiler_facts import rust_fact_files, rust_fact_members
 from toolchain import (
     NativeCrate,
     TOOLCHAIN_SCHEMA,
@@ -68,6 +69,8 @@ const NATIVE_LIBRARY_SUFFIXES: FrozenList[str] = [".rlib", ".dylib", ".so", ".a"
 const OBSERVATION_CACHES: FrozenList[str] = ["observations.crumb", "portable-observations.crumb", "observations.json", "portable-observations.json"]
 # The profile directories of a standard Loaf an archive keeps.
 const PACKED_PROFILES: FrozenList[str] = ["debug", "release"]
+# Independently authenticated Rust crate facts travel here under the toolchain's Rust ABI selection.
+const PACKED_RUST_FACTS: str = "rust-abi"
 # What a packed Loaf's native document is relative to: its profile directory, three levels below the archive root.
 const FROM_PROFILE: str = "../../../"
 # The producer record of a native document names the builder's bytes; the archive restates that document, so the
@@ -270,18 +273,25 @@ pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
 
     The compiler exports the records of each manifest below one directory and follows no link. The packing home may
     hold Loaves the archive leaves behind, such as a runtime an earlier compiler built, so the sealed set is exported
-    from what the stage ships, never from the home.
+    from what the stage ships. Standard Rust crate facts stay under the toolchain's separate admitted selection,
+    which already authenticates each record set's files.
     """
     mut pending = [stage]
     mut index = 0
+    rust_facts = stage.joinpath(PACKED_RUST_FACTS)
     while index < len(pending):
         directory = pending[index]
         index += 1
         for entry in directory.iterdir().map_err((error) => f"staged toolchain: cannot {error.message()}")?:
             if entry.is_dir():
-                if not entry.is_symlink():
+                if entry.0 != rust_facts.0 and not entry.is_symlink():
                     pending.append(entry)
-            elif entry.name().endswith(".incnlib") or entry.name().endswith(".incnbody") or entry.name().endswith(".incnfacts"):
+            elif (
+                entry.name().endswith(".incnlib")
+                or entry.name().endswith(".incnbody")
+                or entry.name().endswith(".incnfacts")
+                or entry.name().endswith(".incnrecords")
+            ):
                 copy = view.joinpath(entry.0[len(stage.0) + 1:])
                 make_directory(copy.parent())?
                 contents = entry.read_bytes().map_err((error) => f"staged compiler artifact: cannot {error.message()}")?
@@ -325,12 +335,18 @@ def stage_c_toolchain(toolchain: Toolchain, stage: Path) -> Result[list[Tuple[st
 
 
 def stage_abi_caches(caches: list[str], stage: Path) -> Result[list[str], str]:
-    """Link each Rust ABI cache into the stage's `rust-abi` directory; the toolchain-relative paths."""
+    """Stage complete record sets with sibling crate directories so re-exports keep their definition references."""
     mut relatives: list[str] = []
-    for path in caches:
-        relative = "rust-abi/" + Path(path).name()
-        link_file(Path(path), stage.joinpath(relative))?
-        relatives.append(relative)
+    for cache in caches:
+        marker = Path(cache)
+        mut directory = str(PACKED_RUST_FACTS)
+        if marker.suffix() == ".incnlib":
+            name = marker.parent().name()
+            generation = marker.parent().parent().name()
+            directory = f"{directory}/{generation}/{name}"
+        for member in rust_fact_members(marker):
+            link_file(member, stage.joinpath(f"{directory}/{member.name()}"))?
+        relatives.append(f"{directory}/{marker.name()}")
     return Ok(relatives)
 
 
@@ -1025,7 +1041,7 @@ pub def admit_archive_member(path: str) -> Result[None, str]:
 
 def verify_contents(toolchain: Toolchain) -> Result[None, str]:
     """Refuse incomplete archives before invoking the driver or replacing an installed closure."""
-    mut files = [toolchain.driver, toolchain.registry_units] + toolchain.rust_abi
+    mut files = [toolchain.driver, toolchain.registry_units] + rust_fact_files(toolchain.rust_abi)
     if toolchain.registry_lock != "":
         files.append(toolchain.registry_lock)
     if toolchain.c_compiler != "":

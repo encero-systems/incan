@@ -10,6 +10,22 @@ use super::{
 };
 
 impl TypeCheckInfo {
+    /// Return the native variant's checked payload types and named slots in storage order.
+    pub(crate) fn checked_rust_variant_payload(
+        &self,
+        identity: &CanonicalSymbolId,
+    ) -> Option<(&[ResolvedType], &[String])> {
+        let incan_semantics_core::SymbolOrigin::RustCrate(path) = &identity.origin else {
+            return None;
+        };
+        let layout = self.rust.checked_enums.get(&path.join("::"))?;
+        let (_, types, names) = layout
+            .variants
+            .iter()
+            .find(|(variant, _, _)| *variant == identity.declaration_name)?;
+        Some((types, names))
+    }
+
     /// RFC 164: the borrow a native reference parameter of `owner` spells at `slot` (`&T` shared, `&mut T` exclusive).
     /// The source-flow proof treats it as the same borrowed input its explicit spelling is, though it carries no
     /// contract mode; only a binding whose canonical identity is `owner` answers.

@@ -52,6 +52,42 @@ pub def test_editing_a_linked_rust_environment_input_rebuilds_its_dependent() ->
     return rust_case("ambient_linked", 'env!("OVEN_REPORTED_READING")', None, linked=true)
 
 
+pub def test_rust_session_receives_only_its_observed_request_environment() -> Result[None, str]:
+    """Change a required value, remove an optional one, then change an input rustc never reads."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    name = "request_environment"
+    expression = 'option_env!("OVEN_OPTIONAL_READING").unwrap_or(env!("OVEN_REPORTED_READING"))'
+    _ = setup_rust(root, name, expression, None, false)?
+    binary = oven_binary()
+    app = root.joinpath("app")
+    bakery = root.joinpath("bakery")
+    first = environment_request(binary, app, bakery, "optional", "ignored-a", Some("optional"))?
+    require_bake(first, "present optional input")?
+    changed = environment_request(binary, app, bakery, "required", "ignored-a", None)?
+    require_bake(changed, "absent optional input")?
+    reused = environment_request(binary, app, bakery, "required", "ignored-b", None)?
+    require_replay(reused, "unobserved input changed")?
+    assert proof_count(reused, "rust_unit_builds")? == 0
+    return stop_example_engine(binary, bakery)
+
+
+def environment_request(
+    binary: str, app: Path, bakery: Path, expected: str, ignored: str, optional: Option[str],
+) -> Result[JsonValue, str]:
+    """Inspect the same engine with different native inputs and the same launch configuration."""
+    mut child = command(binary, app, bakery, "session", expected, ignored)
+    child.arg("--engine-report").env("INCAN_RUST_INCREMENTAL", "1")
+    match optional:
+        Some(value) => _ = child.env("OVEN_OPTIONAL_READING", value)
+        None => _ = child.env_remove("OVEN_OPTIONAL_READING")
+    result = child.output().map_err((error) => str(error))?
+    output = from_utf8(result.stdout).map_err((error) => str(error))?
+    errors = from_utf8(result.stderr).map_err((error) => str(error))?
+    assert result.status.success() and output.endswith("\n" + expected + "\n"), f"{output}\n{errors}"
+    return command_proof(result.stdout)
+
+
 pub def test_editing_rust_include_str_changes_the_executable() -> Result[None, str]:
     """A string file omitted from authored source membership can invalidate the executable."""
     return rust_case("included_text", 'include_str!("reading.txt")', Some("src/reading.txt"))
@@ -287,15 +323,16 @@ def setup_rust(
     app = root.joinpath("app")
     make_directory(app.joinpath("src"))?
     mut members = ["app", "bridge", "idle"]
-    mut bridge = expression
     mut bridge_edges = ""
     mut provider = root.joinpath("bridge")
     if linked:
         members.append("leaf")
         provider = root.joinpath("leaf")
         rust_library(root, "leaf", f"{name}_leaf", expression)?
-        bridge = f"{name}_leaf::value()"
         bridge_edges = f'\n[dependencies]\n{name}_leaf = {{ loaf = "crates-io/{name}_leaf", path = "../leaf" }}\n'
+    bridge = match linked:
+        true => f"{name}_leaf::value()"
+        false => expression
     rust_library(root, "bridge", f"{name}_bridge", bridge, bridge_edges)?
     rust_library(root, "idle", f"{name}_idle", '"untouched"')?
     manifest = root.joinpath("loaf.toml")

@@ -103,12 +103,15 @@ def check_block(
     mut writer_keys: Option[ColumnDictionary] = None
     mut keys: Option[ColumnKeys] = None
     if len(input_keys) != 0:
-        mut key_type = stored_type
+        mut declared_key_type: Option[TypeNode] = None
         if not dictionary_type(stored_type):
             # Invalid block types still receive the independently declared external key context.
             # The reader must reject encoding/type compatibility before using these keys.
             supplied = array(example, "dictionary_values")?
-            key_type = crumb_result(parse_type(text(supplied[0], "type")?, setup))?
+            declared_key_type = Some(crumb_result(parse_type(text(supplied[0], "type")?, setup))?)
+        key_type = match declared_key_type:
+            Some(declared) => declared
+            None => stored_type
         built = crumb_result(build_keys(key_type, input_keys, dictionary, setup))?
         raw = crumb_result(encode_keys(key_type, built, dictionary, setup))?
         keys = Some(column_result(read_keys(key_type, backing(raw)?, 0, dictionary, setup))?)

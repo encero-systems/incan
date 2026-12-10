@@ -280,7 +280,7 @@ impl CheckedInputBody<'_> {
         Ok(())
     }
 
-    /// Resolve ordinary owners and explicit aliases through existing checked binding and field identities.
+    /// Resolve ordinary owners and explicit aliases through checked bindings, nominal fields, and tuple slots.
     pub(super) fn call_place(
         &self,
         expression: &Spanned<Expr>,
@@ -299,7 +299,11 @@ impl CheckedInputBody<'_> {
                     .ok_or("input place has no canonical identity")?;
                 // A closure local holds its closure value; its loan is the captured borrow, not an alias.
                 if let Some(id) = self.graph.local_loans.get(identity)
-                    && !self.graph.closures.values().any(|closure| &closure.local == identity)
+                    && !self
+                        .graph
+                        .closures
+                        .values()
+                        .any(|closure| closure.local.as_ref() == Some(identity))
                 {
                     let loan = self.graph.loans.get(id.0).ok_or("input alias loan is absent")?;
                     return Ok(Some((loan.source.clone(), Some(*id))));
@@ -324,9 +328,9 @@ impl CheckedInputBody<'_> {
             }
             Expr::Field(base, _) => {
                 let (mut place, through) = self.call_place(base)?.ok_or("input field has no stored owner")?;
-                let field = super::super::source::call_results::stored_projection_identity(self.facts, expression)
+                let fields = super::super::source::call_results::stored_field_projections(self.facts, expression)
                     .ok_or("input field has no canonical declaration")?;
-                place.projection.push(flow::Projection::Field(field.clone()));
+                place.projection.extend(fields);
                 Ok(Some((place, through)))
             }
             Expr::Index(base, index) => {

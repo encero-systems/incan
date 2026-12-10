@@ -21,10 +21,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Materialize a native owned argument's planned copy before later arguments can transfer its original owner.
     /// Borrowing display and formatting operations never acquire an owned snapshot from this boundary rule.
-    pub(super) fn retain_owned_native_argument(
+    fn retain_owned_native_argument(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
         value: bir::Operand,
+        later_arguments: bool,
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
@@ -34,6 +35,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return value;
         };
         if read.fact != bir::OwnershipFact::Clone
+            || (!later_arguments && read.place.local_id().is_some() && read.place.projection.is_empty())
             || bir::rust_item_identity(name).is_none()
             || !self.type_info.rust.storage_types.values().any(|storage| storage == &ty)
         {
@@ -215,18 +217,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// the caller, as the emitted route's `&mut T` does, so the argument is borrowed mutably instead of copied or
     /// moved: the caller keeps owning it (an operand that had selected a move is un-moved, so the caller still
     /// drops it) and sees the callee's changes. A scalar `Copy` argument stays a copy, matching the emitted route's
-    /// by-value `mut` scalar, and a compiler temporary keeps its move, since no caller can observe writes to it.
+    /// by-value `mut` scalar. A temporary owner keeps its move, but a retained indexed alias lends through its
+    /// temporary reference because the caller still owns the indexed value.
     pub(in crate::body_ir) fn borrow_for_mut_parameter(&mut self, operand: bir::Operand) -> bir::Operand {
         let operand = self.copy_nominal_mut_argument(operand, None);
         let bir::Operand::Place(mut source) = operand else {
             return operand;
         };
-        let is_temporary = source
-            .place
-            .local_id()
-            .and_then(|local| self.locals.get(local.index()))
-            .is_some_and(|decl| matches!(decl.origin, bir::LocalOrigin::Temporary));
-        if is_temporary
+        let is_temporary_owner = source.place.local_id().is_some_and(|local| {
+            self.locals
+                .get(local.index())
+                .is_some_and(|decl| matches!(decl.origin, bir::LocalOrigin::Temporary))
+                && !self.indexed_alias_sources.contains_key(&local)
+        });
+        if is_temporary_owner
             || !matches!(
                 source.fact,
                 bir::OwnershipFact::Move | bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow
@@ -304,7 +308,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Result<(Vec<bir::Operand>, bir::ArgumentBinding), String> {
-        self.lower_planned_args_with_declaration_order(planned, slot_count, mut_slots, slot_types, scope, out, false)
+        self.lower_planned_args_with_declaration_order(
+            planned,
+            slot_count,
+            mut_slots,
+            slot_types,
+            scope,
+            out,
+            false,
+            &[],
+        )
     }
 
     /// Evaluate a checked binding in its recorded order, preserving source coordinates separately from ownership.
@@ -325,6 +338,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
         declaration_order: bool,
+        snapshots: &[ast::Span],
     ) -> Result<(Vec<bir::Operand>, bir::ArgumentBinding), String> {
         // Both planners derive their slots from the same declaration surface they report the count of, so an
         // out-of-range slot is unreachable. It is still refused rather than skipped: dropping the operand while
@@ -341,7 +355,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             order.sort_by_key(|(_, (slot, _))| *slot);
             order
         });
-        let pending_start = self.pending_argument_reads.len();
         for position in 0..planned.len() {
             let (written_position, (slot, expr)) = match &evaluation {
                 Some(order) => order[position],
@@ -362,6 +375,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             } else {
                 self.lower_boundary_value(expr, slot_types.get(*slot), scope, out)
             };
+            if snapshots.contains(&expr.span)
+                && let bir::Operand::Place(read) = &mut operand
+            {
+                read.fact = bir::OwnershipFact::Clone;
+                read.last_use = false;
+                let ty = self.resolve_ty(expr.span);
+                operand = self.push_assign_temp(bir::Rvalue::Use(operand), ty, scope, hir_span(expr.span), out);
+            }
             if let Some(mutable) = reference {
                 if let Some(IncanType::Ref(referent) | IncanType::RefMut(referent)) = slot_types.get(*slot) {
                     operand = self.materialize_argument_loans(expr, operand, referent, scope, out);
@@ -374,15 +395,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 operand = self.borrow_for_mut_parameter(operand);
             } else {
                 operand = self.owned_parameter_operand(expr, operand);
-                operand = self.retain_owned_native_argument(expr, operand, scope, out);
+                operand = self.retain_owned_native_argument(expr, operand, position + 1 < planned.len(), scope, out);
                 operand = self.retain_evaluated_value_read(expr, operand, scope, out);
             }
-            self.retain_pending_operand_read(&operand);
             if let Some(entry) = lowered.get_mut(*slot) {
                 *entry = Some((operand, written_position));
             }
         }
-        self.pending_argument_reads.truncate(pending_start);
 
         let mut operands = Vec::with_capacity(planned.len());
         let mut arguments = Vec::with_capacity(planned.len());
@@ -423,28 +442,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     .is_some())
     }
 
-    /// Keep a local owner's deferred operand read live until the enclosing operation is fully evaluated.
-    /// Calls, aggregates, dictionary writes, and comprehensions share this reservation. Copy scalars and hidden
-    /// temporary values need none. The caller restores its stack boundary, preserving reservations made by an
-    /// enclosing operation.
-    pub(in crate::body_ir) fn retain_pending_operand_read(&mut self, operand: &bir::Operand) {
-        let bir::Operand::Place(read) = operand else {
-            return;
-        };
-        let Some(local) = read.place.local_id() else {
-            return;
-        };
-        let Some(declaration) = self.locals.get(local.index()) else {
-            return;
-        };
-        if matches!(declaration.origin, bir::LocalOrigin::Temporary)
-            || declaration.ty.abi_v0_facts().ownership.is_trivially_copy()
-        {
-            return;
-        }
-        self.pending_argument_reads.push(local);
-    }
-
     /// Bind only a checked imported SDK factory, with declaration-order effects and ownership from the frozen route.
     ///
     /// Declared slots and the canonical factory selection are already authenticated by the caller. Dynamic or rest
@@ -464,8 +461,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let planned = plan_declared_args(callee, &slots, args)?;
         let mutable = slots.iter().map(|slot| slot.is_mut).collect::<Vec<_>>();
         let types = slots.iter().map(|slot| slot.ty.clone()).collect::<Vec<_>>();
-        let (operands, binding) =
-            self.lower_planned_args_with_declaration_order(&planned, slots.len(), &mutable, &types, scope, out, true)?;
+        let (operands, binding) = self.lower_planned_args_with_declaration_order(
+            &planned,
+            slots.len(),
+            &mutable,
+            &types,
+            scope,
+            out,
+            true,
+            &[],
+        )?;
         Ok((fixed_elements(operands), binding))
     }
 
@@ -610,7 +615,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Result<(Vec<bir::ArgumentElement>, bir::ArgumentBinding), String> {
-        self.bind_declared_args_with_order(callee, declared, args, scope, out, false)
+        self.bind_declared_args_with_order(callee, declared, args, scope, out, false, None)
     }
 
     /// Share fixed/rest/spread planning while keeping frozen ordinary named-call evaluation explicit.
@@ -625,6 +630,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
         ordinary_direct: bool,
+        call_span: Option<ast::Span>,
     ) -> Result<(Vec<bir::ArgumentElement>, bir::ArgumentBinding), String> {
         // ---- Declaration authority ----
         let Some(slots) = declared else {
@@ -657,6 +663,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .iter()
                 .all(|arg| matches!(arg, ast::CallArg::Positional(_) | ast::CallArg::Named(_, _)))
             && planned.windows(2).any(|pair| pair[0].0 > pair[1].0);
+        let snapshots = call_span
+            .and_then(|span| self.type_info.call_input_overlaps(span))
+            .into_iter()
+            .flat_map(|overlaps| &overlaps.pairs)
+            .filter(|pair| matches!(pair.repair, crate::typechecker::OverlapRepair::Copy))
+            .filter_map(|pair| {
+                let (_, owner) = planned.iter().find(|(slot, _)| *slot == pair.owner_slot)?;
+                (owner.span != pair.owner_span
+                    && owner.span.expansion == pair.owner_span.expansion
+                    && owner.span.start <= pair.owner_span.start
+                    && pair.owner_span.end <= owner.span.end)
+                    .then_some(pair.projected_span)
+            })
+            .collect::<Vec<_>>();
         let (operands, binding) = self
             .lower_planned_args_with_declaration_order(
                 &planned,
@@ -666,6 +686,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 scope,
                 out,
                 declaration_order,
+                &snapshots,
             )
             .map_err(|description| format!("{callee}: {description}"))?;
         Ok((fixed_elements(operands), binding))

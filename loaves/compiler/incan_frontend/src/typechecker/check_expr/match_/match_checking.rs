@@ -223,9 +223,56 @@ impl TypeChecker {
                 (expected.is_option() || crate::typechecker::numeric_type_id_for_compat(expected).is_some())
                     && !Self::type_holds_union(expected)
             });
-        self.unify_branch_value_types(&arm_values, arm_destination.as_ref())
+        self.refine_match_list_seed(arms, &mut arm_values);
+        let unified = self.unify_branch_value_types(&arm_values, arm_destination.as_ref());
+        if let Some(result) = &unified
+            && Self::list_element_type(result).is_some()
+        {
+            for arm in arms {
+                if let MatchBody::Expr(value) = &arm.node.body
+                    && self.type_info.expr_type(value.span) != Some(result)
+                {
+                    self.retain_literal_carrier_types(value, result);
+                }
+            }
+        }
+        unified
             .or_else(|| arm_values.first().map(|(ty, _)| ty.clone()))
             .unwrap_or(ResolvedType::Unit)
+    }
+
+    /// Let a compatible peer settle holes from empty list literals in the first participating match arm. Preserve
+    /// the first arm's concrete leaves and let ordinary branch unification check every arm and record destinations.
+    fn refine_match_list_seed(&mut self, arms: &[Spanned<MatchArm>], values: &mut [(ResolvedType, Span)]) {
+        let Some(index) = values
+            .iter()
+            .position(|(ty, _)| !matches!(ty, ResolvedType::Unknown | ResolvedType::Never))
+        else {
+            return;
+        };
+        let (first, span) = &values[index];
+        let Some(mut leaf) = Self::list_element_type(first) else {
+            return;
+        };
+        while let Some(element) = Self::list_element_type(leaf) {
+            leaf = element;
+        }
+        if !matches!(leaf, ResolvedType::Unknown) {
+            return;
+        }
+        let Some(seed) = arms.iter().find_map(|arm| match &arm.node.body {
+            MatchBody::Expr(value) if value.span == *span => Some(value),
+            _ => None,
+        }) else {
+            return;
+        };
+        let mut refined = first.clone();
+        for (observed, _) in &values[index + 1..] {
+            if self.types_compatible(observed, &refined) {
+                Self::refine_empty_list_member(&mut refined, observed, &seed.node);
+            }
+        }
+        values[index].0 = refined;
     }
 
     /// Return the type represented by the as-yet-uncovered union members for wildcard and binding arms.
@@ -395,6 +442,7 @@ impl TypeChecker {
         arms: &[Spanned<MatchArm>],
         span: Span,
     ) {
+        let (subject_ty, _) = super::borrowed_pattern_subject(subject_ty);
         if let Some(members) = Self::expected_union_members(subject_ty) {
             let mut remaining = members.to_vec();
             let mut option_variants = HashSet::new();

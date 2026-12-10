@@ -3,57 +3,29 @@
 //! A records request publishes, beside its report's product events, the whole-program plan function of every keyed
 //! declaration, an entry binding for the ordinary `main`, and the native interface Bakery admits the unit by.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use incan_mir_plan_native::{
     ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, CompactAdmissionPin, EventReference, Function,
-    INTERFACE_REPORT, LoweringEvent, NATIVE_DEFINITIONS, NativeInterface, NominalKind, NominalReference, Plan,
-    PlanType, REPOSITION_MODULE_PAGE, carrier_position, compact_admission_pin, decode_lowering_event,
-    decode_lowering_refusal, decode_plan_function_record, decode_plan_module, encode_admitted_definitions,
-    encode_entry_record, encode_lowering_event, encode_native_interface, encode_record_plan, is_carrier_index,
-    place_admitted_event, product_frame_names, verify_entry_record,
+    LoweringEvent, NATIVE_DEFINITIONS, NominalKind, NominalReference, Plan, PlanType, REPOSITION_MODULE_PAGE,
+    carrier_position, compact_admission_pin, decode_lowering_event, decode_lowering_refusal,
+    decode_plan_function_record, encode_admitted_definitions, encode_entry_record, encode_lowering_event,
+    is_carrier_index, place_admitted_event, product_frame_names, verify_entry_record,
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
 
 use crate::file_access;
+use crate::native_interface::{INTERFACE_IDENTITY, publish_interface_record};
 use crate::plan_indices::plan_index;
 use crate::plan_modules::{
-    AdmittedProduct, PlanAdmissions, SettledModule, admitted_plan_page, module_page, publish_settled_module_note,
+    AdmittedProduct, PlanAdmissions, SettledMembers, admitted_plan_page, module_page, publish_settled_module_note,
 };
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::record_positions::placed_record;
 use crate::scalar_store::{
     event_positions, event_reference_kind, event_references, finalized_plan_product, report_scalar_refusal,
 };
-
-/// The identity a refusal of the whole-unit native interface is reported under.
-const INTERFACE_IDENTITY: &str = "native-interface";
-
-/// Publish the same checked native interface for either compilation route. A codec refusal leaves the native compile
-/// intact and gives consumers an explicit reason that there is no interface.
-pub fn publish_whole_plan_record(plan: &Plan, report: &Path) -> Result<(), String> {
-    publish_interface_record(plan, report).map(|_| ())
-}
-
-/// Report whether the shared codec produced an interface. Keyed publication binds an entry only for an accepted plan.
-fn publish_interface_record(plan: &Plan, report: &Path) -> Result<bool, String> {
-    let report_text = report.to_string_lossy();
-    let attempt = enter_producer("compiler", INTERFACE_IDENTITY, &report_text, "encode");
-    let plan = match encode_record_plan(plan) {
-        Ok(encoded) => encoded,
-        Err(refusal) => {
-            finish_producer(attempt, "refused");
-            report_scalar_refusal(Some(&report_text), INTERFACE_IDENTITY, INTERFACE_IDENTITY, &refusal)?;
-            return Ok(false);
-        }
-    };
-    let encoded = encode_native_interface(&NativeInterface { plan })?;
-    file_access::write_file(report.join(INTERFACE_REPORT), encoded)?;
-    finish_producer(attempt, "produced");
-    Ok(true)
-}
 
 #[cfg(test)]
 thread_local! {
@@ -79,16 +51,19 @@ pub fn publish_plan_records(
     products: &str,
     report: &str,
     admissions: &PlanAdmissions,
-) -> Result<Option<CompactAdmissionPin>, String> {
+) -> Result<PublishedPlanAdmissions, String> {
     let report_path = Path::new(report);
-    let scalar = scalar_events(report_path)?;
+    let (scalar, mut scalar_products) = scalar_events(report_path)?;
     let publication = append_admitted_events(scalar, products, report_path, plan.functions.len(), admissions)?;
     #[cfg(test)]
     MATERIALIZED_SETTLED_EVENTS.with(|count| {
         count.set(
             publication
                 .members()
-                .filter_map(PublicationMember::event)
+                .filter_map(|member| match member {
+                    PublicationMember::Admitted { event, .. } => event,
+                    PublicationMember::Scalar(_) => None,
+                })
                 .filter(|event| event.admitted && event.product.is_empty())
                 .count(),
         );
@@ -98,29 +73,30 @@ pub fn publish_plan_records(
     let (members, carrier_inputs) = publication.index_members();
     // Keyed declarations keep their own finalized products. A report can name additional generated functions that
     // lack a graph body witness, but their native definitions do not make those functions individual graph products.
-    let publishable = publication.scalar.len() + publication.settled.len() == plan.functions.len();
-    let mut carried = Vec::new();
-    let mut frame_names = HashMap::new();
+    let verify_complete = publication.scalar.len() + publication.settled.len() == plan.functions.len();
+    let mut carried = HashSet::new();
     finalize_plan_products(
         plan,
         products,
         report_path,
         &members,
-        publishable,
+        verify_complete,
         &mut carried,
-        &mut frame_names,
+        &mut scalar_products,
     )?;
-    publish_native_definitions(plan, report_path, &carrier_inputs, &members, &frame_names)?;
-    if !publishable {
-        refuse_interface(plan, report, &members, &carried)?;
-    }
-    if publish_interface_record(plan, report_path)? && publishable {
+    publish_native_definitions(plan, report_path, &carrier_inputs, &members, scalar_products)?;
+    let unwitnessed = plan
+        .functions
+        .iter()
+        .filter(|function| !members.contains_key(function.name.as_str()) && !carried.contains(&function.name));
+    let complete = report_unwitnessed_functions(report, unwitnessed.map(|function| function.name.as_str()))?;
+    if publish_interface_record(plan, report_path, Some(Path::new(products)))? && complete {
         match ordinary_entry(plan) {
             Ok(main) => {
                 let selected = members
                     .get(main.as_str())
                     .and_then(|member| *member)
-                    .and_then(PublicationMember::event)
+                    .map(PublicationMember::entry)
                     .ok_or("plan-function(entry) has no unique witnessed main function")?;
                 publish_entry_record(plan, products, report_path, &main, selected)?;
             }
@@ -130,6 +106,14 @@ pub fn publish_plan_records(
     Ok(publication.compact)
 }
 
+/// Compact notes and native definition inputs published from the same authenticated module admissions.
+pub struct PublishedPlanAdmissions {
+    /// The note set a separate rustc process must authenticate against its independent selection.
+    pub pin: Option<CompactAdmissionPin>,
+    /// The already authenticated inputs for rustc running in the lowering process.
+    pub definitions: Vec<AdmittedDefinition>,
+}
+
 /// Write the unit's ordinary entry record and its lowering event, reusing a record already placed under the same
 /// key.
 fn publish_entry_record(
@@ -137,7 +121,7 @@ fn publish_entry_record(
     products: &str,
     report_path: &Path,
     main: &str,
-    selected: &LoweringEvent,
+    selected: EntryWitness<'_>,
 ) -> Result<(), String> {
     let generation = file_access::read_text(Path::new(products).join("producer-profile"))?;
     let selection = if plan.programs.is_empty() {
@@ -145,7 +129,7 @@ fn publish_entry_record(
     } else {
         "selected-main"
     };
-    let inputs: Vec<String> = ["incan.plan-entry/2", &generation, main, selection, &selected.key]
+    let inputs: Vec<String> = ["incan.plan-entry/2", &generation, main, selection, selected.key]
         .iter()
         .map(|input| (*input).to_owned())
         .collect();
@@ -159,19 +143,19 @@ fn publish_entry_record(
         verify_entry_record(&value, main, &inputs)?;
         value
     } else {
-        let entry_attempt = enter_producer("compiler", "plan-function", &selected.identity, "entry");
+        let entry_attempt = enter_producer("compiler", "plan-function", selected.identity, "entry");
         let value = encode_entry_record(main, &inputs)?;
         finish_producer(entry_attempt, "produced");
         file_access::write_file(&path, &value)?;
         value
     };
     let entry = LoweringEvent {
-        identity: selected.identity.clone(),
+        identity: selected.identity.to_owned(),
         key: key.clone(),
         function: "entry".into(),
         role: "entry".into(),
-        module: selected.module.clone(),
-        demand: selected.key.clone(),
+        module: selected.module.to_owned(),
+        demand: selected.key.to_owned(),
         product: value,
         reused,
         ..LoweringEvent::default()
@@ -192,24 +176,17 @@ fn publish_native_definitions<'a>(
     report: &Path,
     carrier_inputs: &[PublicationMember<'a>],
     members: &PublicationIndex<'a>,
-    frame_names: &ScalarFrameNames<'a>,
+    mut scalar_products: Vec<ScalarPayload>,
 ) -> Result<(), String> {
     // Each helper frame by the key and product digest of the function that carries it.
     let mut carriers: HashMap<String, (String, String)> = HashMap::new();
     for &member in carrier_inputs {
-        let (key, frames, digest): (&str, Cow<'_, [String]>, Cow<'_, str>) = match member {
-            PublicationMember::Admitted { product, .. } => (
-                &product.key,
-                Cow::Borrowed(&product.helpers),
-                Cow::Borrowed(&product.digest),
-            ),
-            PublicationMember::Scalar(event) => {
-                let record = decode_plan_function_record(&event.product)?;
-                let frames = match frame_names.get(event.key.as_str()) {
-                    Some((product, names)) if *product == event.product.as_slice() => Cow::Borrowed(names.as_slice()),
-                    _ => Cow::Owned(product_frame_names(&record.function)?),
-                };
-                (&event.key, frames, Cow::Owned(record.digest))
+        let finalized;
+        let (key, frames, digest) = match member {
+            PublicationMember::Admitted { product, .. } => (&product.key, &product.helpers, &product.digest),
+            PublicationMember::Scalar(scalar) => {
+                finalized = std::mem::take(&mut scalar_products[scalar.index]).witness()?;
+                (&scalar.key, &finalized.frames, &finalized.digest)
             }
         };
         for frame in frames.iter() {
@@ -257,43 +234,25 @@ fn publish_native_definitions<'a>(
     Ok(())
 }
 
-/// Explain why a request's interface cannot be admitted as a graph product when a function has no body witness.
-///
-/// Helper frames travel inside their caller's product. Unit-level runtime resolution adds forwarders after every
-/// product was captured, so none witnesses them. Bakery retains these reasons alongside the individual products.
-fn refuse_interface(
-    plan: &Plan,
+/// Report functions that neither have a product nor are witnessed as a helper inside another function's product.
+fn report_unwitnessed_functions<'a>(
     report: &str,
-    members: &PublicationIndex<'_>,
-    carried: &[String],
-) -> Result<(), String> {
-    for frame in carried {
-        report_scalar_refusal(
-            Some(report),
-            frame,
-            frame,
-            "native-interface refuses a helper frame carried inside its caller's product",
-        )?;
-    }
-    if !carried.is_empty() || has_scalar_refusal(Path::new(report))? {
-        return Ok(());
-    }
-    let mut unwitnessed = 0;
-    for function in &plan.functions {
-        if !members.contains_key(function.name.as_str()) {
+    mut functions: impl Iterator<Item = &'a str>,
+) -> Result<bool, String> {
+    let Some(first) = functions.next() else {
+        return Ok(true);
+    };
+    if !has_scalar_refusal(Path::new(report))? {
+        for function in std::iter::once(first).chain(functions) {
             report_scalar_refusal(
                 Some(report),
-                &function.name,
-                &function.name,
-                "native-interface refuses a generated function without a graph body witness",
+                function,
+                function,
+                "generated function has no graph body witness",
             )?;
-            unwitnessed += 1;
         }
     }
-    if unwitnessed != 0 {
-        return Ok(());
-    }
-    Err("native-interface refuses generated functions without graph body witnesses".into())
+    Ok(false)
 }
 
 /// Make each keyed product byte-identical to its whole-plan function, relocated to the declaration's position.
@@ -311,8 +270,8 @@ fn finalize_plan_products<'a>(
     report: &Path,
     members: &PublicationIndex<'a>,
     publishable: bool,
-    carried: &mut Vec<String>,
-    frame_names: &mut ScalarFrameNames<'a>,
+    carried: &mut HashSet<String>,
+    scalar_products: &mut [ScalarPayload],
 ) -> Result<(), String> {
     let mut function_indexes: HashMap<&str, usize> = HashMap::new();
     for (index, function) in plan.functions.iter().enumerate() {
@@ -332,11 +291,12 @@ fn finalize_plan_products<'a>(
                 function.name
             ));
         };
-        let reported = match member {
+        match member {
             PublicationMember::Admitted {
                 function: row,
                 product,
                 event,
+                ..
             } => {
                 let decoded_names;
                 let names = if publishable {
@@ -364,42 +324,19 @@ fn finalize_plan_products<'a>(
                             "plan-function frame {name} is missing from the whole-program plan"
                         ));
                     }
-                    carried.push(name.clone());
+                    carried.insert(name.clone());
                 }
-                continue;
             }
-            PublicationMember::Scalar(event) => event,
-        };
-        if reported.admitted {
-            return Err(format!(
-                "admitted plan function {} has no product evidence",
-                reported.function
-            ));
-        }
-        let resolved = plan_positions(plan, base, &event_references(reported)?)?;
-        let nodes = event_positions(reported);
-        let mut event = reported.clone();
-        let (frames, names) = carried_frames(plan, &function_indexes, &reported.product)?;
-        carried.extend(names.iter().cloned());
-        frame_names.insert(reported.key.as_str(), (reported.product.as_slice(), names));
-        let attempt = enter_producer("compiler", "plan-function-finalize", &event.identity, &event.key);
-        let last = finalized_plan_product(
-            products,
-            &event.key,
-            function,
-            event.reused,
-            resolved,
-            &nodes,
-            &frames,
-            &event.product,
-        )?;
-        finish_producer(attempt, "produced");
-        if last != event.product {
-            event.product = last;
-            file_access::write_file(
-                &report.join(format!("{}.event", event.key)),
-                &encode_lowering_event(&event)?,
-            )?;
+            PublicationMember::Scalar(scalar) => {
+                let payload = &mut scalar_products[scalar.index];
+                let ScalarPayload::Pending(event) = std::mem::take(payload) else {
+                    return Err(format!("native plan repeats function {}", function.name));
+                };
+                let witness =
+                    finalize_scalar_event(plan, base, products, report, scalar, event, function, &function_indexes)?;
+                carried.extend(witness.frames.iter().cloned());
+                *payload = ScalarPayload::Finalized(witness);
+            }
         }
     }
     Ok(())
@@ -430,33 +367,110 @@ fn ordinary_entry(plan: &Plan) -> Result<String, String> {
     Ok(function.name.clone())
 }
 
-/// Read each actual scalar producer output in deterministic key order.
-fn scalar_events(report: &Path) -> Result<Vec<LoweringEvent>, String> {
-    let mut paths = file_access::read_dir(report)?;
-    paths.sort_by_key(|path| path.to_string_lossy().into_owned());
-    let mut events = Vec::new();
-    for path in paths {
-        if path.to_string_lossy().ends_with(".event") {
-            events.push(decode_lowering_event(&file_access::read_file(&path)?)?);
-        }
-    }
-    Ok(events)
+/// One scalar member's report metadata and its index in the disjoint payload table.
+struct ScalarMember {
+    index: usize,
+    function: String,
+    identity: String,
+    key: String,
+    module: String,
+    carries_frames: bool,
 }
 
-/// The helper frame names of each scalar product publication read, by event key, beside the exact product bytes they
-/// were read from; native definitions reuse them only for those same bytes.
-type ScalarFrameNames<'a> = HashMap<&'a str, (&'a [u8], Vec<String>)>;
+/// The few parts of a function event the ordinary entry record binds.
+struct EntryWitness<'a> {
+    identity: &'a str,
+    key: &'a str,
+    module: &'a str,
+}
 
-/// Select, in a product's order, the whole-plan helper frames it carries, with their names.
-fn carried_frames(
+/// The helper frames bound to the original product's digest, used after removal of its payload.
+struct ScalarWitness {
+    frames: Vec<String>,
+    digest: String,
+}
+
+impl ScalarWitness {
+    /// Decode the original product once for its helper names and their native definition evidence.
+    fn read(event: &LoweringEvent) -> Result<Self, String> {
+        let record = decode_plan_function_record(&event.product)?;
+        Ok(Self {
+            frames: product_frame_names(&record.function)?,
+            digest: record.digest,
+        })
+    }
+}
+
+/// One scalar row pending a whole-plan lookup, or its witness after consuming the original payload.
+#[derive(Default)]
+enum ScalarPayload {
+    /// The event's contents after moving its membership and entry fields out to the index.
+    Pending(LoweringEvent),
+    Finalized(ScalarWitness),
+    #[default]
+    Consumed,
+}
+
+impl ScalarPayload {
+    /// Read carrier evidence from an event with no active plan member, or use the evidence finalization read.
+    fn witness(self) -> Result<ScalarWitness, String> {
+        match self {
+            Self::Pending(event) => ScalarWitness::read(&event),
+            Self::Finalized(witness) => Ok(witness),
+            Self::Consumed => Err("native definitions have no scalar product witness".into()),
+        }
+    }
+}
+
+/// Read the request's scalar rows in key order. The index borrows their membership while the whole-plan join
+/// consumes the event payloads in declaration order, with no reread or second copy.
+fn scalar_events(report: &Path) -> Result<(Vec<ScalarMember>, Vec<ScalarPayload>), String> {
+    let mut paths = file_access::read_dir(report)?;
+    paths.sort_by_key(|path| path.to_string_lossy().into_owned());
+    let mut members = Vec::new();
+    let mut payloads = Vec::new();
+    for path in paths {
+        if !path.to_string_lossy().ends_with(".event") {
+            continue;
+        }
+        let mut event = decode_lowering_event(&file_access::read_file(&path)?)?;
+        members.push(ScalarMember {
+            index: payloads.len(),
+            function: std::mem::take(&mut event.function),
+            identity: std::mem::take(&mut event.identity),
+            key: std::mem::take(&mut event.key),
+            module: std::mem::take(&mut event.module),
+            carries_frames: event.role != "entry",
+        });
+        payloads.push(ScalarPayload::Pending(event));
+    }
+    Ok((members, payloads))
+}
+
+/// Keep the final native function under the original producer inputs. A fresh product can be updated after runtime
+/// resolution rewrites its calls, while a reused product must already match the whole plan.
+#[allow(clippy::too_many_arguments)]
+fn finalize_scalar_event(
     plan: &Plan,
+    base: usize,
+    products: &str,
+    report: &Path,
+    member: &ScalarMember,
+    mut event: LoweringEvent,
+    function: &Function,
     function_indexes: &HashMap<&str, usize>,
-    record: &[u8],
-) -> Result<(Vec<Function>, Vec<String>), String> {
-    let payload = decode_plan_function_record(record)?.function;
-    let names = product_frame_names(&payload)?;
-    let mut frames = Vec::with_capacity(names.len());
-    for name in &names {
+) -> Result<ScalarWitness, String> {
+    if event.admitted {
+        return Err(format!(
+            "admitted plan function {} has no product evidence",
+            member.function
+        ));
+    }
+    let references = plan_positions(plan, base, &event_references(&event)?)?;
+    let nodes = event_positions(&event);
+    let witness = ScalarWitness::read(&event)?;
+    let mut frames = Vec::with_capacity(witness.frames.len());
+    for name in &witness.frames {
         let Some(index) = function_indexes.get(name.as_str()) else {
             return Err(format!(
                 "plan-function frame {name} is missing from the whole-program plan"
@@ -464,7 +478,36 @@ fn carried_frames(
         };
         frames.push((*plan.functions[*index]).clone());
     }
-    Ok((frames, names))
+    let attempt = enter_producer("compiler", "plan-function-finalize", &member.identity, &member.key);
+    let last = finalized_plan_product(
+        products,
+        &member.key,
+        function,
+        event.reused,
+        references,
+        &nodes,
+        &frames,
+        &event.product,
+    )?;
+    finish_producer(attempt, "produced");
+    if last.encoded != event.product {
+        event.product = last.encoded;
+        if let Some(order) = last.reference_order {
+            event.references = order
+                .into_iter()
+                .map(|position| event.references[position].clone())
+                .collect();
+        }
+        event.identity = member.identity.clone();
+        event.key = member.key.clone();
+        event.function = member.function.clone();
+        event.module = member.module.clone();
+        file_access::write_file(
+            &report.join(format!("{}.event", event.key)),
+            &encode_lowering_event(&event)?,
+        )?;
+    }
+    Ok(witness)
 }
 
 /// Name each carrier a product reported at its lowering position by its place in the published plan.
@@ -520,6 +563,7 @@ fn plan_position(plan: &Plan, base: usize, kind: NominalKind, index: i64, name: 
 
 /// One settled function's existing evidence and the optional real product event read for a complete interface.
 struct SettledEvent<'a> {
+    module: &'a str,
     function: &'a AdmittedFunction,
     product: &'a AdmittedProduct,
     page_event: Option<usize>,
@@ -528,8 +572,9 @@ struct SettledEvent<'a> {
 /// A changed scalar report row or a settled definition with the same ordered publication membership.
 #[derive(Clone, Copy)]
 enum PublicationMember<'a> {
-    Scalar(&'a LoweringEvent),
+    Scalar(&'a ScalarMember),
     Admitted {
+        module: &'a str,
         function: &'a AdmittedFunction,
         product: &'a AdmittedProduct,
         event: Option<&'a LoweringEvent>,
@@ -540,26 +585,39 @@ impl<'a> PublicationMember<'a> {
     /// The whole-program function this member witnesses.
     fn function(self) -> &'a str {
         match self {
-            Self::Scalar(event) => &event.function,
+            Self::Scalar(scalar) => &scalar.function,
             Self::Admitted { function, .. } => &function.function,
         }
     }
 
-    /// The encoded product, when publication read a real scalar or selected module-page event.
-    fn event(self) -> Option<&'a LoweringEvent> {
+    /// Name the entry supplier from authenticated membership, including a module's compact record.
+    fn entry(self) -> EntryWitness<'a> {
         match self {
-            Self::Scalar(event) => Some(event),
-            Self::Admitted { event, .. } => event,
+            Self::Scalar(scalar) => EntryWitness {
+                identity: &scalar.identity,
+                key: &scalar.key,
+                module: &scalar.module,
+            },
+            Self::Admitted {
+                module,
+                function,
+                product,
+                ..
+            } => EntryWitness {
+                identity: &function.identity,
+                key: &product.key,
+                module,
+            },
         }
     }
 }
 
 /// Ordered scalar and admitted members and the independently hashed compact set from the same publication pass.
 struct AdmittedPublication<'a> {
-    scalar: Vec<LoweringEvent>,
+    scalar: Vec<ScalarMember>,
     settled: Vec<SettledEvent<'a>>,
     page_events: Vec<LoweringEvent>,
-    compact: Option<CompactAdmissionPin>,
+    compact: PublishedPlanAdmissions,
 }
 
 /// Borrowed publication membership. A duplicate name is present but has no unique witness.
@@ -576,7 +634,7 @@ impl AdmittedPublication<'_> {
                 .and_modify(|slot| *slot = None)
                 .or_insert(Some(member));
             let can_carry_helpers = match member {
-                PublicationMember::Scalar(event) => event.role != "entry",
+                PublicationMember::Scalar(scalar) => scalar.carries_frames,
                 PublicationMember::Admitted { product, .. } => !product.helpers.is_empty(),
             };
             if can_carry_helpers {
@@ -593,6 +651,7 @@ impl AdmittedPublication<'_> {
             .iter()
             .map(PublicationMember::Scalar)
             .chain(self.settled.iter().map(|settled| PublicationMember::Admitted {
+                module: settled.module,
                 function: settled.function,
                 product: settled.product,
                 event: settled.page_event.map(|index| &self.page_events[index]),
@@ -607,29 +666,29 @@ impl AdmittedPublication<'_> {
 /// witnessed product, the native publisher needs only the already checked keys, digests and helper names. A possible
 /// complete interface still reads the authoritative products and applies their current positions.
 fn append_admitted_events<'a>(
-    scalar: Vec<LoweringEvent>,
+    scalar: Vec<ScalarMember>,
     products: &str,
     report: &Path,
     functions_in_plan: usize,
     admissions: &'a PlanAdmissions,
 ) -> Result<AdmittedPublication<'a>, String> {
-    let mut reported: HashSet<String> = scalar.iter().map(|event| event.function.clone()).collect();
+    let mut reported: HashSet<String> = scalar.iter().map(|member| member.function.clone()).collect();
     let mut definitions = Vec::new();
     let mut restored = Vec::new();
     let mut page_events = Vec::new();
     let mut compact_notes = Vec::new();
+    let mut compact_definitions = Vec::new();
     let modules = admissions.modules();
     let candidates = modules
         .values()
-        .map(|module| module.note.functions.len())
+        .map(|module| module.members.note.functions.len())
         .sum::<usize>();
     let needs_products = functions_in_plan <= scalar.len() + candidates;
     for module in modules.values() {
-        let SettledModule {
+        let SettledMembers {
             note,
             products: settled,
-            ..
-        } = module;
+        } = module.members.as_ref();
         let path = module_page(products, &note.module);
         if path.to_string_lossy().ends_with(REPOSITION_MODULE_PAGE) && !note.inspected {
             return Err("inspected module lacks its placement report".into());
@@ -672,16 +731,15 @@ fn append_admitted_events<'a>(
             } else {
                 None
             };
-            if compact.is_none() {
-                definitions.push(AdmittedDefinition {
-                    function: function.function.clone(),
-                    identity: function.identity.clone(),
-                    key: product.key.clone(),
-                    digest: product.digest.clone(),
-                });
+            let definition = product.definition(function);
+            if compact.is_some() {
+                compact_definitions.push(definition);
+            } else {
+                definitions.push(definition);
             }
             reported.insert(function.function.clone());
             restored.push(SettledEvent {
+                module: &note.module,
                 function,
                 product,
                 page_event,
@@ -706,10 +764,13 @@ fn append_admitted_events<'a>(
         scalar,
         settled: restored,
         page_events,
-        compact: admissions
-            .selection()
-            .map(|_| compact_admission_pin(compact_notes))
-            .transpose()?,
+        compact: PublishedPlanAdmissions {
+            pin: admissions
+                .selection()
+                .map(|_| compact_admission_pin(compact_notes))
+                .transpose()?,
+            definitions: compact_definitions,
+        },
     })
 }
 

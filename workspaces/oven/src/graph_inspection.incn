@@ -6,6 +6,7 @@ from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue, parse
 from bakery import bakery, claim
+from codegen import rust_iteration
 from features import FeatureRequest
 from files import json_text, parse_json, read
 from graph_cache import (
@@ -19,10 +20,10 @@ from graph_cache import (
     unchecked_refusal,
     unchecked_warning,
 )
-from graph_dependencies import GraphDependencies, prepare_graph, unit_natives, unit_loaves
+from graph_dependencies import GraphDependencies, prepare_graph, unit_natives, unit_loaves, unit_rust_root
 from observation import Ledger, trace, watch_inputs, watched_inputs
 from graph_pages import GraphPage, publish_page, request_key, warm_page
-from graph_incan import inspect_incan
+from graph_incan import inspect_incan, inspect_incan_with_unit
 from graph_loaves import registry_artifacts, registry_graphs, standard_graphs
 from graph_queries import (
     QueryHit,
@@ -46,7 +47,7 @@ from graph_context import pack
 from graph_context_index import ContextIndex, with_author
 from graph_context_items import anchor_root, observe_anchor_root, observed_anchor_root, written_by
 from graph_process import process_facts
-from graph_rust import inspect_rust
+from graph_rust import inspect_rust, published_rust_graphs
 from json_fields import array_value, required_items, required_text, string_value
 from publication import publish
 from rust_manifest import rust_facet
@@ -153,7 +154,7 @@ pub model GraphOptions:
             return Ok("")
         source = entry_source(path)
         mut parts = [self.presentation_domain(), path.0, source.0, self.profile, self.cached_format(), self.query]
-        parts = parts + [self.term]
+        parts = parts + [self.term, str(rust_iteration(self.profile))]
         parts = parts + [str(self.limit), str(self.strict), str(self.allow_errors), self.stale]
         if self.match_export_modes:
             parts.append("status:export-modes/1")
@@ -1026,7 +1027,7 @@ pub def dependency_reference(unit: GraphUnit, mut ledger: Ledger) -> Result[Json
 
 def provider_keys(paths: list[GraphUnit], toolchain: Toolchain) -> Result[list[JsonValue], str]:
     """Read only identity columns from published declarations; dependency payloads never enter an export."""
-    columns = [JsonValue.string(field) for field in ["record", "id", "stable_identity"]]
+    columns = [JsonValue.string(field) for field in ["record", "id", "kind", "stable_identity"]]
     fields = json_text(JsonValue.object({"declaration": JsonValue.array(columns)}))?
     mut records: list[JsonValue] = []
     for unit in paths:
@@ -1034,11 +1035,15 @@ def provider_keys(paths: list[GraphUnit], toolchain: Toolchain) -> Result[list[J
         for line in unit.read_graph(toolchain, "declaration", fields)?.split("\n"):
             if line == "":
                 continue
-            record = parse_json(line)?
+            mut record = parse_json(line)?
             if text(record, "record") == "header":
                 check_identity(unit, record)?
                 package = text(record.get("package").unwrap_or(JsonValue.null()), "name")
             else:
+                if let Some(publication) = unit.native_publication:
+                    mut declared = json_result(record.expect_object())?
+                    declared["native_publication"] = publication
+                    record = JsonValue.object(declared)
                 records.append(keyed(record, package)?)
     return Ok(records)
 
@@ -1118,6 +1123,7 @@ def inspect_source(
             # 2. A project's dependencies contribute the graphs they published, and registry Loaves theirs.
             prepared = prepare_graph(root, profile, request, substitutes, toolchain)?
             mut paths = prepared.paths + registry_graphs(registry_artifacts(prepared.facets, prepared.request)?)
+            paths.extend(published_rust_graphs(prepared)?)
             # 3. A library is already among the prepared graphs; any other source adds the graph of its own unit.
             if source.name() != "lib.incn":
                 paths.append(own_unit_graph(source, root, prepared, toolchain)?)
@@ -1146,7 +1152,7 @@ def own_unit_graph(
         if facet.project == root.0 and facet.domain.value() == "target":
             loaves = unit_loaves(facet, prepared.interfaces, prepared.request.manifests)?
             natives = unit_natives(facet, prepared.built, prepared.request, loaves)?
-            graph = inspect_incan(
+            graph, _ = inspect_incan_with_unit(
                 source,
                 prepared.request.profile,
                 toolchain,
@@ -1158,6 +1164,7 @@ def own_unit_graph(
                 registry=Some(prepared.registry),
                 reader=prepared.request.manifests,
                 facets=prepared.facets,
+                own_rust=unit_rust_root(facet, prepared.built, prepared.request)?,
             )?
             return Ok(GraphUnit(path=graph, root=root, source_root=root.0))
     return Err("inspection selected no source unit")
@@ -1225,6 +1232,11 @@ def read_records(
             seen[key] = true
             if let Some(authority) = author:
                 record = with_author(record, authority)?
+            if text(record, "record") == "declaration":
+                if let Some(publication) = unit.native_publication:
+                    mut fields = json_result(record.expect_object())?
+                    fields["native_publication"] = publication
+                    record = JsonValue.object(fields)
             records.append(record)
         trace(f"graph records {unit.package}: {started.elapsed().as_millis()} ms")
     # 4. The header tells the reader the mode, whether any unit was unchecked, and every language and context involved.

@@ -87,7 +87,7 @@ fn a_program_checks_an_imported_function_from_its_declaration_records() -> Resul
         .map_err(|errors| format!("{errors:?}"))?;
     let read = thread_selection::read_keys();
     let reads = selection.0.reads();
-    let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
     assert!(
         read.iter()
             .any(|key| key.contains(&signature) && key.ends_with(&named("money::price"))),
@@ -232,7 +232,7 @@ fn a_program_checks_a_function_naming_the_loafs_own_type_from_its_records() -> R
         .map_err(|errors| format!("{errors:?}"))?;
     checker.seal_current_module_dependency_interface("main", &program, exports, true);
     let read = thread_selection::read_keys();
-    let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
     let named = format!("/{}", content_name(b"encoding::base64::b64decode"));
     assert!(
         read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
@@ -259,7 +259,7 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
         name: "a_program_checks_an_imported_function_without_parameters_from_its_records",
         source: "from pub::prices import money\n\ndef main() -> int:\n    return money.unit()\n",
         check: |_source, read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
             let named = format!("/{}", content_name(b"money::unit"));
             assert!(
                 read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
@@ -280,7 +280,7 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
         name: "a_program_checks_an_imported_constant_from_its_declaration_records",
         source: "from pub::prices import money\n\ndef main() -> int:\n    return money.RATE\n",
         check: |_source, read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
             let named = format!("/{}", content_name(b"money::RATE"));
             assert!(
                 read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
@@ -301,7 +301,7 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
         name: "a_program_checks_an_imported_static_from_its_declaration_records",
         source: "from pub::prices import money\n\ndef main() -> int:\n    return money.LIMIT\n",
         check: |_source, read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
             let named = format!("/{}", content_name(b"money::LIMIT"));
             assert!(
                 read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
@@ -322,7 +322,7 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
         name: "a_program_imports_a_function_by_name_from_its_declaration_records",
         source: "from pub::prices.money import price\n\ndef main() -> int:\n    return price(1999)\n",
         check: |_source, read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
             let named = format!("/{}", content_name(b"money::price"));
             assert!(
                 read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
@@ -343,7 +343,7 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
         name: "a_program_checks_an_imported_generic_function_from_its_declaration_records",
         source: "from pub::prices import money\n\ndef main() -> int:\n    return money.first([1, 2])\n",
         check: |_source, read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
             let named = format!("/{}", content_name(b"money::first"));
             assert!(
                 read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
@@ -378,7 +378,7 @@ const STANDARD_READS_CASES: &[MutRow<Vec<String>>] = &[
     MutRow {
         name: "a_program_checks_a_standard_module_import_from_its_records",
         check: |read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSignature.as_str());
+            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
             let named = format!("/{}", content_name(b"encoding::base64::b64encode"));
             assert!(
                 read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),

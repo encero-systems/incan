@@ -1,7 +1,7 @@
 """Write and compile one prepared unit through the installed compiler, without resolving dependencies."""
 
 from rust::incan_loaf_names import native_crate_name
-from rust::std::process import Command, Stdio
+from rust::std::process import Stdio
 from rust::std::fs import remove_dir_all
 from rust::std::mem import take
 from pub::incan_mir_plan import (
@@ -39,8 +39,10 @@ from c_interop import archive_arguments
 from darwin_executable import normalize_release_executable
 from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay, replay_checked_warnings
-from compiler_rust_records import bind_request_rust_records, supports_rust_records
+from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
 from compiler_worker import compile_resident, served_resident
+from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
+from core_process import wait_for_command
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
 from files import discard_file, json_text, open_stream, read, read_bytes
 from observation import trace, trace_boundary
@@ -71,6 +73,9 @@ pub model PlanRecordCounts:
     pub plan_evaluations: int = 0
     pub plan_reuses: int = 0
     pub native_interface_evaluations: int = 0
+    pub native_interface_bytes: int = 0
+    pub native_interface_write_ns: int = 0
+    pub native_interface_parts_written: int = 0
 
 
 pub model CompletedPlanEvents:
@@ -164,7 +169,7 @@ pub def compile_prepared_unit_completion(
             key = unit_key(unit, toolchain)?
     compiled = crate_name(unit)
     trace_boundary("unit_write_begin")
-    path = write_unit(
+    path, selected_rust = write_selected_unit(
         unit, compiled, None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
     )?
     trace_boundary("unit_written")
@@ -220,7 +225,9 @@ pub def compile_prepared_unit_completion(
     invocation = ["--unit", path.0, compiled, output.0, toolchain.sysroot]
     # 3. Refusal replay preserves the owner's request-local console routing.
     trace_boundary("compiler_request")
-    code = compile_or_replay(unit, toolchain, invocation, native, bakery()?, key, reason, checked_warnings)?
+    code = compile_or_replay(
+        unit, toolchain, invocation, native, bakery()?, key, reason, checked_warnings, selected_rust,
+    )?
     if code != 0:
         return Ok(PreparedUnitCompletion(code=code))
     if executable:
@@ -333,7 +340,7 @@ pub def executable_warnings(
     unit: UnitDescription, toolchain: Toolchain, store: Path, key: Key, identity: str, defer_publication: bool,
 ) -> Result[Option[PreparedWarnings], str]:
     """Replay a selected source check or admit a raw source edit which can reuse the native output."""
-    if replay_checked_warnings(store, identity, unit.project_root, toolchain.console)?:
+    if replay_checked_warnings(store, identity, unit.project_root, unit.source, toolchain.console)?:
         return Ok(None)
     path = write_unit(
         unit, crate_name(unit), None, described_by(key), Some(toolchain), typed=toolchain.typed_unit_descriptions(),
@@ -467,7 +474,10 @@ pub def graph_body_output_path(unit: UnitDescription, key: Key) -> Path:
     """Name the typed executable sidecar using this unit's descriptor key."""
     directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
     description = descriptor_path(directory, described_by(key), true)
-    return Path(description.0 + executable_graph_output_marker() + ".published" + scope_output_suffix())
+    return Path(
+        description.0 + PROJECT_SOURCE_MODULES_MARKER + executable_graph_output_marker()
+        + ".published" + scope_output_suffix(),
+    )
 
 
 pub def checker_record_counts(output: Path, issued_unit: Option[Path] = None) -> Result[CheckerRecordCounts, str]:
@@ -565,6 +575,12 @@ pub def plan_record_counts(
     if interface.is_file():
         _ = decode_native_interface(read_bytes(interface)?)?
         counts.native_interface_evaluations = 1
+        cost = report.joinpath("native-interface.cost.json")
+        if cost.is_file():
+            observed = json_result(parse(read(cost)?))?
+            counts.native_interface_bytes = required_int(observed, "bytes")?
+            counts.native_interface_write_ns = required_int(observed, "write_ns")?
+            counts.native_interface_parts_written = required_int(observed, "parts")?
     if not retain:
         return Ok((counts, None))
     mut events: list[LoweringEvent] = []
@@ -607,6 +623,15 @@ pub def write_unit(
     rust_reader: Option[Toolchain] = None,
     typed: bool = false,
 ) -> Result[Path, str]:
+    """Publish the complete description at its physical path."""
+    path, _ = write_selected_unit(unit, compiled, owner, described, rust_reader, typed)?
+    return Ok(path)
+
+
+def write_selected_unit(
+    unit: UnitDescription, compiled: str, owner: Option[Path], described: str,
+    rust_reader: Option[Toolchain], typed: bool,
+) -> Result[tuple[Path, str], str]:
     """
     Publish a description, retaining its generation only while the exact description witness remains valid.
 
@@ -627,25 +652,26 @@ pub def write_unit(
     path = descriptor_path(directory, name, typed)
     witness = Path(f"{path.0}.oven-description")
     # 2. The seed finds its index beside the description. Newer compilers read the selected set the unit names.
-    mut ready = unit
-    mut generation = described
+    mut ready = unit.clone()
+    mut generation = described.clone()
     if let Some(toolchain) = rust_reader:
         if supports_rust_records(toolchain):
             ready = bind_request_rust_records(ready, toolchain)?
-            if described != "" and ready.graph_rust_cache != "":
-                generation = fingerprint([described, ready.graph_rust_cache])?
         else:
             facts = directory.joinpath(f"{name}.rust-facts")
             facts.mkdir(true, true).map_err((error) => f"{facts.0}: {error.message()}")?
             refresh_rust_facts(bakery()?, facts, ready.project_root)?
+    if described != "" and ready.graph_rust_cache != "":
+        generation = fingerprint([described, ready.graph_rust_cache])?
+    selected_rust = rust_record_digest(ready.graph_rust_cache)
     # 3. This witness grants descriptor reuse, never source acceptance or artifact reuse.
     if generation != "" and description_current(path, witness, generation):
-        return Ok(path)
+        return Ok((path, selected_rust))
     # 4. Missing, changed and unwitnessed descriptions are published again.
     publish_unit_document(path, ready, typed)?
     if generation != "":
         publish(witness, description_witness(generation, artifact_identity(path)?))?
-    return Ok(path)
+    return Ok((path, selected_rust))
 
 
 pub def described_by(key: Key) -> str:
@@ -696,14 +722,7 @@ pub def run_compiler(toolchain: Toolchain, arguments: list[str]) -> Result[i32, 
         command.stdout(Stdio.from(open_stream(f"{toolchain.console}.out")?))
         command.stderr(Stdio.from(open_stream(f"{toolchain.console}.err")?))
     # 3. Signal termination remains a failure, like any other compiler exit.
-    return status_of(command, toolchain.driver)
-
-
-def status_of(mut command: BorrowedMut[Command], program: str) -> Result[i32, str]:
-    """Run with the caller's streams, mapping a signal termination to exit code one."""
-    match command.status():
-        Err(error) => return Err(f"cannot run {program}: {error}")
-        Ok(status) =>
-            match status.code():
-                Some(code) => return Ok(code)
-                None => return Ok(1)
+    status = wait_for_command(command, toolchain.driver)?
+    match status.code():
+        Some(code) => return Ok(code)
+        None => return Ok(1)

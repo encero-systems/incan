@@ -27,15 +27,13 @@ pub(in crate::typechecker::ownership_contracts::source) struct Reservation {
 impl Builder<'_> {
     /// Whether an exclusive argument is Rust's implicit reborrow of a `&mut` binding: the whole binding, holding an
     /// exclusive reference or bound to an exclusive borrowed input. An owned place lent exclusively is an explicit
-    /// borrow, which Rust does not reserve. Only the loan-conflict pass outside the whole-body proof reserves: a
-    /// proof body projects each argument's loan into its evaluation, so it keeps the borrow at the argument.
+    /// borrow, which Rust does not reserve. The loan-conflict pass outside the whole-body proof reserves each of
+    /// these. A proof body projects each argument's loan into its evaluation, so it keeps the borrow at the argument,
+    /// except for a local declared `BorrowedMut[T]` of an owned place: that local is the `&mut` binding (RFC 164).
     pub(in crate::typechecker::ownership_contracts::source) fn reborrowed_exclusive_argument(
         &mut self,
         expression: &Spanned<Expr>,
     ) -> Result<bool, Unavailable> {
-        if !self.checker.native_borrow_pass {
-            return Ok(false);
-        }
         let inner = match &expression.node {
             Expr::Paren(inner) => inner.as_ref(),
             _ => expression,
@@ -43,10 +41,19 @@ impl Builder<'_> {
         if !matches!(inner.node, Expr::Ident(_)) {
             return Ok(false);
         }
-        if matches!(
+        let reference = matches!(
             self.checker.type_info.expr_type(inner.span),
             Some(ResolvedType::RefMut(_))
-        ) {
+        );
+        if !self.checker.native_borrow_pass {
+            return Ok(reference
+                && self
+                    .checker
+                    .type_info
+                    .resolved_identity(inner.span)
+                    .is_some_and(|identity| self.aliases.contains_key(identity)));
+        }
+        if reference {
             return Ok(true);
         }
         let Some(path) = self.optional_place(inner)? else {

@@ -1,0 +1,42 @@
+# behavior: A generic trait default can append both an input and the result of a required method (#3920).
+# expect-stdout:
+#   ["input", "input"]
+#   ["result", "result"]
+#   [1, 1]
+
+trait Source[T]:
+    def make(self) -> T: ...
+
+    def put(self, value: T) -> list[T]:
+        mut items: list[T] = []
+        items.append(value)
+        items.append(value)
+        return items
+
+    def made(self) -> list[T]:
+        mut items: list[T] = []
+        value = self.make()
+        items.append(value)
+        items.append(value)
+        return items
+
+
+model Words with Source[str]:
+    value: str
+
+    def make(self) -> str:
+        return self.value
+
+
+def put_free[T](value: T) -> list[T]:
+    mut items: list[T] = []
+    items.append(value)
+    items.append(value)
+    return items
+
+
+def main() -> None:
+    words = Words(value="result")
+    println(words.put("input"))
+    println(words.made())
+    println(put_free(1))

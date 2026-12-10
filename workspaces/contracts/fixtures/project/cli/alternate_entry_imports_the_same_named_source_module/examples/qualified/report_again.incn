@@ -1,0 +1,6 @@
+import crate.report_again
+
+def main() -> None:
+    """Call a function through the bound source-root namespace."""
+    println("alternate entry")
+    println(report_again.from_source_root())

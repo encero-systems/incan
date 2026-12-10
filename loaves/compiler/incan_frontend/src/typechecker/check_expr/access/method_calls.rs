@@ -718,6 +718,10 @@ impl TypeChecker {
                 );
             }
         }
+        if let Err(error) = self.check_vocabulary_helper(base, method, args) {
+            self.errors.push(error);
+            return ResolvedType::Unknown;
+        }
         self.check_method_on_receiver(&call, base_ty, receiver_surface)
     }
 

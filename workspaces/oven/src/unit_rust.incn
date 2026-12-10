@@ -36,6 +36,7 @@ from rust_units import build_dependencies, closure_search
 from rust_build import BuiltUnit, RustBuild, facet_bindings, incan_artifacts
 from rust_registry import bind_installed_standard_registry, read_registry_units, registry_selection, selected_registry
 from rust_manifest import rust_facet
+from rust_library_items import append_linked_record_sets
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from search_index import search_index
@@ -51,7 +52,7 @@ from native_references import closure_reference, native_anchors
 from unit_compiler import PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
-from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records
+from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records, supports_rust_records
 from provider_call_shapes import (
     LIBRARY_CALL_SHAPES_PROFILE,
     PROVIDER_CALL_SHAPES,
@@ -61,7 +62,7 @@ from provider_call_shapes import (
 from scratch import scratch_directory
 from unit_freshness import Key, published_artifact_files, unit_key
 from unit_publication import record_payload
-from compiler_facts import admit_fact
+from compiler_facts import admit_fact, rust_fact_files
 from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
 from frozen_inputs import observation as frozen_observation
 from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
@@ -305,7 +306,7 @@ def retained_library(
     if library.publication_profile() is not None:
         _ = provider_call_shapes_member(store, fact)?
     if warnings != "":
-        _ = replay_checked_warnings(store, warnings, library.project_root, toolchain.console)?
+        _ = replay_checked_warnings(store, warnings, library.project_root, library.source, toolchain.console)?
     mut completed = PreparedUnitCompletion(code=0)
     completed.library_fact = Some(fact)
     return Ok(completed)
@@ -421,7 +422,7 @@ pub def prepare_linked_inputs(
     For checked metadata, all source interfaces bind the same validated registration path before export lookup.
 
     1. Name the search index and bind the toolchain's ABI caches, crates, declared libraries and available Loaves.
-    2. Link each Loaf, collecting the directories beyond the toolchain's that its closure searches.
+    2. Link prepared Loaves, collecting the directories beyond the toolchain's that their closures search.
     3. Keep each such directory once and admit ABI facts for installations that require it.
     """
     # 1. Every unit of the toolchain generation names the same index.
@@ -433,7 +434,7 @@ pub def prepare_linked_inputs(
     unit = with_toolchain_crates(unit, toolchain)
     unit = with_declared_libraries(unit, toolchain)?
     unit.loaves = [loaf for loaf in unit.loaves if standard_available(loaf)]
-    views = [loaf.dir for loaf in unit.loaves] + project_view_paths(
+    views = [loaf.dir for loaf in unit.loaves if loaf.name not in unit.not_prepared_loaves] + project_view_paths(
         [native.path for native in unit.externs] + unit.search,
     )
     unit.view_reads = Some(Rc.new(read_view_locks(views)?))
@@ -441,8 +442,11 @@ pub def prepare_linked_inputs(
     indexed = members(toolchain.search)
     toolchain_crates = [native.name for native in toolchain.externs]
     mut directories = [directory for directory in unit.search if directory not in indexed]
-    loaves = unit.loaves
+    loaves = unit.loaves.clone()
     for loaf in loaves:
+        # Trust preparation retains the Loaf in the description so the caller can see the refusal.
+        if loaf.name in unit.not_prepared_loaves:
+            continue
         # Checking-only exports supply a manifest, never a claim to an executable native artifact.
         if loaf.name in checking_interfaces and not available(loaf_library(loaf)):
             continue
@@ -460,8 +464,10 @@ pub def prepare_linked_inputs(
     # Installed ABI facts were admitted and sealed into the installation page. Synthetic and staged toolchains still
     # need the direct admission path used by installation preparation and focused tests.
     if len(toolchain.compiler_facts) != len(toolchain.rust_abi) + 1:
-        for cache in unit.rust_abi:
+        for cache in rust_fact_files(unit.rust_abi):
             admit_fact(Path(cache))?
+    if supports_rust_records(toolchain):
+        append_linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi)?
     return Ok(unit)
 
 
@@ -605,7 +611,7 @@ def resolve_dependencies(
     #    The registry's directories are in the toolchain's search index.
     mut result = prepared.clone()
     for key in sorted([key for key in built.keys()]):
-        selected = built[key]
+        selected = built[key].clone()
         result.search = result.search + [selected.directory] + selected.search
         if let Some(member) = selected.provider_call_shapes:
             result.provider_call_shapes[selected.directory] = (selected.provider_project, member)

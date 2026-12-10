@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 
+use super::super::fill_open_result_parts;
 use super::TypeChecker;
 use super::body_ir_generics::{concrete, normalized};
 use crate::ast::{Expr, Span, Spanned};
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
-use crate::symbols::{FunctionInfo, ResolvedType, TypeInfo};
+use crate::symbols::{FunctionInfo, MethodInfo, ResolvedType, TypeInfo};
 use crate::typechecker::type_info::{BodyIrOpenCall, BodyIrOpenValue};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
@@ -32,21 +33,78 @@ impl TypeChecker {
             || self.body_ir_decorator_factory_span == Some(span)
             || names.len() != info.type_params.len()
             || info.type_param_bound_details.values().any(|bounds| !bounds.is_empty())
-            || self.type_info.expressions.body_ir_open_values.contains_key(&span)
         {
             return;
         }
-        let result = normalized(&info.return_type, names, self);
+        self.retain_open_call_group(identity, &info.return_type, names, bindings, checked_bindings, span);
+    }
+
+    /// Keep a selected receiver method's result in the same lexical settlement used for a source function.
+    pub(in crate::typechecker) fn retain_open_source_method(
+        &mut self,
+        method: &MethodInfo,
+        result: &ResolvedType,
+        bindings: &HashMap<String, ResolvedType>,
+        checked_bindings: &HashMap<String, ResolvedType>,
+        span: Span,
+    ) {
+        let Some(identity) = method
+            .identity
+            .as_ref()
+            .filter(|identity| identity.kind == SemanticSourceTargetKind::Method)
+        else {
+            return;
+        };
+        let names = &method.type_params;
+        if method.is_async
+            || method.receiver.is_none()
+            || method
+                .type_param_bound_details
+                .values()
+                .any(|bounds| !bounds.is_empty())
+            || names.iter().all(|name| {
+                bindings.get(name).is_some_and(|ty| self.factory_type_is_bound(ty))
+                    || checked_bindings
+                        .get(name)
+                        .is_some_and(|ty| self.factory_type_is_bound(ty))
+            })
+        {
+            return;
+        }
+        let receiver = bindings
+            .iter()
+            .filter(|(name, _)| !names.contains(name))
+            .map(|(name, ty)| (name.clone(), ty.clone()))
+            .collect();
+        let result = substitute_resolved_type(result, &receiver);
+        self.retain_open_call_group(identity, &result, names, bindings, checked_bindings, span);
+    }
+
+    /// Allocate one independent binder scope for the exact selected call and its checked result template.
+    fn retain_open_call_group(
+        &mut self,
+        identity: &CanonicalSymbolId,
+        result: &ResolvedType,
+        names: &[String],
+        bindings: &HashMap<String, ResolvedType>,
+        checked_bindings: &HashMap<String, ResolvedType>,
+        span: Span,
+    ) {
+        if self.type_info.expressions.body_ir_open_values.contains_key(&span) {
+            return;
+        }
+        let result = normalized(result, names, self);
+        let mut executable = bindings.clone();
         let checked_parameters = names
             .iter()
             .enumerate()
             .filter_map(|(slot, name)| {
-                checked_bindings
+                let value = bindings
                     .get(name)
-                    .into_iter()
-                    .chain(bindings.get(name))
-                    .any(|ty| self.factory_type_is_bound(ty))
-                    .then_some(slot)
+                    .filter(|ty| self.factory_type_is_bound(ty))
+                    .or_else(|| checked_bindings.get(name).filter(|ty| self.factory_type_is_bound(ty)))?;
+                executable.insert(name.clone(), value.clone());
+                Some(slot)
             })
             .collect();
         let group = self.type_info.expressions.body_ir_open_calls.len();
@@ -55,7 +113,7 @@ impl TypeChecker {
             target: identity.clone(),
             parameters: names.to_vec(),
             result: result.clone(),
-            bindings: bindings.clone(),
+            bindings: executable,
             checked_parameters,
             invalidated: false,
             settled: false,
@@ -199,6 +257,40 @@ impl TypeChecker {
         }
     }
 
+    /// Constrain a result-only call from a branch destination that has separate checked evidence. An open call
+    /// cannot settle itself merely because one of its binder names also exists in the enclosing function.
+    pub(in crate::typechecker) fn constrain_open_branch_values(
+        &mut self,
+        values: &[(ResolvedType, Span)],
+        result: &ResolvedType,
+        contextual: bool,
+    ) {
+        let open = &self.type_info.expressions.body_ir_open_values;
+        if open.is_empty() || !values.iter().any(|(_, span)| open.contains_key(span)) {
+            return;
+        }
+        let witness = if contextual {
+            result.clone()
+        } else {
+            let mut independent = values.iter().filter(|(ty, span)| {
+                !matches!(ty, ResolvedType::Never | ResolvedType::Unknown) && !open.contains_key(span)
+            });
+            let Some((first, _)) = independent.next() else {
+                return;
+            };
+            let mut witness = first.clone();
+            for (ty, _) in independent {
+                fill_open_result_parts(&mut witness, ty, false);
+            }
+            witness
+        };
+        for (_, span) in values {
+            if let Some(value) = self.type_info.expressions.body_ir_open_values.get(span).cloned() {
+                self.constrain_open_value_parts(value.group, &value.ty, &witness, *span);
+            }
+        }
+    }
+
     /// Apply retained adaptation destinations and publish each complete lexical inference group.
     pub(in crate::typechecker) fn settle_open_value_destinations(&mut self) {
         self.check_work.open_value_settlements += 1;
@@ -207,6 +299,7 @@ impl TypeChecker {
 
     /// Settle one complete lexical owner from its checked destinations; no other body's state is consulted.
     pub(in crate::typechecker) fn settle_body_open_values(&mut self) {
+        self.publish_body_ir_empty_collections();
         let destinations = self.type_info.expressions.value_destination_types.clone();
         for (span, actual) in destinations {
             if let Some(value) = self.type_info.expressions.body_ir_open_values.get(&span).cloned()
@@ -248,22 +341,45 @@ impl TypeChecker {
 
     /// Apply the shared checker unifier to one group's holes, refusing contradictory concrete constraints.
     fn constrain_open_value(&mut self, group: usize, expected: &ResolvedType, actual: &ResolvedType, span: Span) {
-        if !concrete(actual) || self.type_info.expressions.body_ir_open_calls[group].invalidated {
+        if self.factory_type_is_bound(actual) {
+            self.constrain_open_value_parts(group, expected, actual, span);
+        }
+    }
+
+    /// Apply checked structural evidence, preserving holes in a complementary branch that supplies only some
+    /// parts of the result. A binder is executable only once its own substituted value is fixed.
+    fn constrain_open_value_parts(&mut self, group: usize, expected: &ResolvedType, actual: &ResolvedType, span: Span) {
+        if self.type_info.expressions.body_ir_open_calls[group].invalidated {
             return;
         }
         let mut bindings = self.type_info.expressions.body_ir_open_calls[group].bindings.clone();
         let expected = substitute_resolved_type(expected, &bindings);
-        if concrete(&expected) && !self.types_compatible(&expected, actual) {
+        let actual = normalized(actual, &[], self);
+        if concrete(&expected) && !self.types_compatible(&expected, &actual) {
             self.errors.push(errors::type_mismatch(
                 &self.diagnostic_type(&expected),
-                &self.diagnostic_type(actual),
+                &self.diagnostic_type(&actual),
                 span,
             ));
             self.type_info.expressions.body_ir_open_calls[group].invalidated = true;
             return;
         }
-        self.infer_type_param_bindings(&expected, actual, &mut bindings);
-        self.type_info.expressions.body_ir_open_calls[group].bindings = bindings;
+        self.infer_type_param_bindings(&expected, &actual, &mut bindings);
+        let call = &self.type_info.expressions.body_ir_open_calls[group];
+        let checked = call
+            .parameters
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, name)| {
+                let ty = bindings.get(name)?;
+                (self.factory_type_is_bound(ty)
+                    || (call.checked_parameters.contains(&slot) && call.bindings.get(name) == Some(ty)))
+                .then_some(slot)
+            })
+            .collect();
+        let call = &mut self.type_info.expressions.body_ir_open_calls[group];
+        call.checked_parameters = checked;
+        call.bindings = bindings;
         self.publish_open_value_group(group);
     }
 
@@ -289,7 +405,13 @@ impl TypeChecker {
         let arguments = call
             .parameters
             .iter()
-            .map(|name| call.bindings.get(name).filter(|ty| concrete(ty)).cloned())
+            .enumerate()
+            .map(|(slot, name)| {
+                call.bindings
+                    .get(name)
+                    .filter(|ty| concrete(ty) || call.checked_parameters.contains(&slot))
+                    .cloned()
+            })
             .collect::<Option<Vec<_>>>();
         let Some(arguments) = arguments else {
             return;
@@ -297,7 +419,7 @@ impl TypeChecker {
         for (span, value) in &self.type_info.expressions.body_ir_open_values {
             if value.group == group {
                 let ty = substitute_resolved_type(&value.ty, &call.bindings);
-                if concrete(&ty) {
+                if concrete(&ty) || self.factory_type_is_bound(&ty) {
                     self.type_info.expressions.body_ir_expr_types.insert(*span, ty);
                 }
             }
@@ -305,7 +427,7 @@ impl TypeChecker {
         for (identity, value) in &self.type_info.expressions.body_ir_open_bindings {
             if value.group == group {
                 let ty = substitute_resolved_type(&value.ty, &call.bindings);
-                if concrete(&ty) {
+                if concrete(&ty) || self.factory_type_is_bound(&ty) {
                     self.type_info
                         .expressions
                         .body_ir_binding_types

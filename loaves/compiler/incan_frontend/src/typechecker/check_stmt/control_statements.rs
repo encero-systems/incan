@@ -616,6 +616,8 @@ impl TypeChecker {
         iter_expr: &Spanned<Expr>,
         iter_ty: &ResolvedType,
     ) -> ResolvedType {
+        let settled = self.settled_empty_collection_receiver(iter_expr);
+        let iter_ty = settled.as_ref().unwrap_or(iter_ty);
         self.note_mut_param_iteration(iter_expr, iter_ty);
         if iter_ty.iterator_item_type().is_some()
             && let Expr::Ident(name) = &iter_expr.node
@@ -623,19 +625,10 @@ impl TypeChecker {
             self.consumed_iterator_bindings.insert(name.clone(), iter_expr.span);
         }
         let elem_ty = self.infer_iterator_element_type(iter_ty);
-        // A source protocol default can return its opaque Iterator contract while retaining a concrete source
-        // adopter. Keep its checked hooks rather than routing that value through builtin collection polling.
-        if iter_ty.iterator_item_type().is_some()
-            && self.type_info.resolved_method_call(iter_expr.span).is_some_and(|call| {
-                let super::ResolvedMethodDispatch::Trait { trait_name, .. } = &call.dispatch;
-                matches!(iter_ty, ResolvedType::Generic(name, _) if name == trait_name
-                || builtin_traits::from_qualified_str(name).is_some_and(|id| {
-                    builtin_traits::from_qualified_str(trait_name) == Some(id)
-                }))
-            })
-        {
+        // The source adapter supplies its checked poll, whether its result is used directly or through a local.
+        if let Some((_, dispatch)) = self.checked_source_iterator_dispatch(iter_expr, iter_ty) {
             return self
-                .retain_owned_source_iterator_protocol(iter_ty, iter_expr.span)
+                .retain_owned_source_iterator_protocol(iter_ty, iter_expr.span, dispatch)
                 .unwrap_or(ResolvedType::Unknown);
         }
         if !matches!(elem_ty, ResolvedType::Unknown) || matches!(iter_ty, ResolvedType::Unknown) {
@@ -659,6 +652,45 @@ impl TypeChecker {
                 .unwrap_or(ResolvedType::Unknown);
         }
         elem_ty
+    }
+
+    /// Remember the exact factory of an immutable iterator value so its later loop selects the same checked poll.
+    pub(super) fn retain_source_iterator_initializer(
+        &mut self,
+        binding: Span,
+        value: &Spanned<Expr>,
+        ty: &ResolvedType,
+    ) {
+        if let Some((source, _)) = self.checked_source_iterator_dispatch(value, ty) {
+            self.source_iterator_initializers.insert(binding, source);
+        }
+    }
+
+    /// Find a source trait adapter behind this iterator value or its immutable binding. Builtin iterators leave
+    /// no source dispatch here and continue to use their existing collection or generator poll.
+    fn checked_source_iterator_dispatch(
+        &self,
+        mut value: &Spanned<Expr>,
+        ty: &ResolvedType,
+    ) -> Option<(Span, super::ResolvedMethodDispatch)> {
+        ty.iterator_item_type()?;
+        while let Expr::Paren(inner) = &value.node {
+            value = inner;
+        }
+        let source = self
+            .type_info
+            .resolved_identity(value.span)
+            .filter(|binding| binding.kind == incan_semantics_core::SemanticSourceTargetKind::Local)
+            .and_then(|binding| self.source_iterator_initializers.get(&binding.declaration_span))
+            .copied()
+            .unwrap_or(value.span);
+        let call = self.type_info.resolved_method_call(source)?;
+        let super::ResolvedMethodDispatch::Trait { trait_name, .. } = &call.dispatch;
+        matches!(ty, ResolvedType::Generic(name, _) if name == trait_name
+        || builtin_traits::from_qualified_str(name).is_some_and(|id| {
+            builtin_traits::from_qualified_str(trait_name) == Some(id)
+        }))
+        .then(|| (source, call.dispatch.clone()))
     }
 
     /// Infer a loop item from a `for item in iterable?` header.

@@ -65,7 +65,15 @@ impl TypeChecker {
         if let Some(body) = &property.node.body
             && self.graph_body_records.ranked_owner().is_none()
         {
+            let place_body = self.enter_mut_param_body(
+                &property.node.name,
+                SemanticSourceTargetKind::Property,
+                property.span,
+                &[],
+                &[],
+            );
             self.check_property_body(body, property.span);
+            self.exit_mut_param_body(place_body);
         }
         self.current_return_error_type = None;
         self.symbols.exit_scope();

@@ -17,30 +17,33 @@ pub use source_imports::{
     canonicalize_library_declaration_module_path, canonicalize_source_module_segments,
     logical_module_segments_from_file, logical_source_import_candidates, logical_source_path_candidates,
     resolve_import_path, resolve_program_source_imports, resolve_source_module_import,
-    resolve_source_module_import_from_source_file, resolve_source_module_import_probing, resolve_source_module_path,
-    self_import_diagnostic_message,
+    resolve_source_module_import_from_source_file, resolve_source_module_import_probing,
+    resolve_standard_source_module, self_import_diagnostic_message,
 };
 
 /// A resolved local source module import.
 ///
-/// `file_path` is the concrete source file to read. `path_segments` is the canonical logical module identity derived
-/// from the source root and normalized so directory entrypoints such as `mod.incn` and `__init__.incn` do not become
-/// semantic module names. `module_name` is the underscore-joined key used by existing typechecker/codegen adapters.
+/// `file_path` is the concrete source file to read. `path_segments` comes from the source root when the file is in it,
+/// or from the directory that resolved the import for a file outside it. Directory entrypoints are normalized, so
+/// `mod.incn` and `__init__.incn` name their directory. `module_name` is the underscore-joined form of those segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceModuleRef {
     pub file_path: PathBuf,
     pub module_name: String,
     pub path_segments: Vec<String>,
+    /// Whether `path_segments` was derived from the supplied source root, including through a path alias.
+    pub in_source_root: bool,
 }
 
 impl SourceModuleRef {
-    /// Build a resolved source-module reference from an on-disk file path and logical path segments.
-    fn new(file_path: PathBuf, path_segments: Vec<String>) -> Self {
+    /// Retain the selected file and whether its logical path is rooted in the source root.
+    fn new(file_path: PathBuf, path_segments: Vec<String>, in_source_root: bool) -> Self {
         let module_name = path_segments.join("_");
         Self {
             file_path,
             module_name,
             path_segments,
+            in_source_root,
         }
     }
 }

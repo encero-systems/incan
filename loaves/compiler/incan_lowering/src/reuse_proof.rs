@@ -10,7 +10,6 @@ use incan_semantics_core::CompilerNodeId;
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
 
-use crate::checked_values::location;
 use crate::classes::body_module_identity;
 use crate::lowering::{PlanContexts, plan_contexts, source_file_index};
 use crate::native_type_identity::constructor_index_with_packages as index_constructors;
@@ -203,6 +202,7 @@ pub fn check_records_keys(
         &inputs.package_versions,
         retained,
         &empty_templates,
+        &inputs.recorded_layouts,
     )
     .map_err(refused)?;
     let admitted: BTreeMap<CompilerNodeId, String> = inputs.scalar_bodies.iter().cloned().collect();
@@ -235,16 +235,17 @@ pub fn check_records_keys(
                 true,
                 generation.as_deref(),
                 None,
+                &inputs.recorded_layouts,
             )
             .map_err(refused)?;
-            if let Some((key, positions)) = keyed {
+            if let Some(inputs) = keyed {
                 report.keyed += 1;
                 let label = format!("{}::{}", body_module_identity(body).unwrap_or_default(), body.name);
                 check_stored_product(
                     products,
-                    (&label, &key),
-                    &positions,
-                    &location(&body.span, frame.0, frame.1),
+                    (&label, &inputs.key),
+                    &inputs.positions,
+                    &inputs.span,
                     &mut report,
                 );
             }

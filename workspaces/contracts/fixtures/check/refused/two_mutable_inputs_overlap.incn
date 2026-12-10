@@ -1,0 +1,11 @@
+# behavior: the checker refuses two write-through inputs that select the same place (#4276)
+# expect-diagnostic: INCAN-T0126
+
+def update(mut first: list[int], mut second: list[int]) -> None:
+    first.append(2)
+    second.append(3)
+
+def main() -> None:
+    mut numbers = [1]
+    update(numbers, numbers)
+    println(numbers[0])

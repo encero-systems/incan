@@ -24,7 +24,7 @@ use crate::session::{CompilationSession, RustFactsSetup, imported_rust_paths};
 use crate::unit::{UnitDescription, UnitKind};
 
 mod editor_document;
-pub use editor_document::editor_loaves;
+pub use editor_document::{editor_callable_signature, editor_loaves};
 #[cfg(test)]
 mod editor_document_tests;
 mod retained_modules;
@@ -283,12 +283,12 @@ fn check_report_observed(
             },
         )
         .and_then(|mut checked| {
-            let mut warnings = std::mem::take(&mut checked.warnings);
+            let warnings = std::mem::take(&mut checked.warnings);
             let result: Result<(), CliDiagnosticFailure> = (|| {
                 session.check_receiver_inheritance(&modules, &checked)?;
                 if !checked.callable_inputs.is_empty() {
-                    let analysis = session.analysis_from_checked(&modules, imports, false, checked)?;
-                    crate::body_ir::check_callable_inputs(&modules, &analysis, &session, &mut warnings)?;
+                    let analysis = session.analysis_from_checked(&modules, imports, false, checked);
+                    crate::body_ir::check_callable_inputs(&modules, &analysis, &session)?;
                 }
                 Ok(())
             })();

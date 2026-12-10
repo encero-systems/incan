@@ -1,0 +1,16 @@
+# behavior: A Rust generic return preserves the inferred standard Loaf lock guard inside an Option (#4279)
+# expect-stdout:
+#   locked
+
+from rust::std::mem import take
+from std.fs import Path
+
+
+def main() -> Result[None, str]:
+    """Move the optional lock out through the native call and match its payload."""
+    path = Path("startup.lock")
+    mut available = path.try_lock_exclusive().map_err((error) => error.message())?
+    if let Some(held) = take(available):
+        assert available is None
+        println("locked")
+    return Ok(None)

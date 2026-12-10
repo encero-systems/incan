@@ -306,7 +306,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 |name| format!("__partial_preset_{name}"),
             );
             let previous = self.bindings.get(&name).copied();
-            let local = self.declare_new_local_with_reads(name.clone(), ty, frame.scope, span, 1);
+            let local = self.declare_new_local(name.clone(), ty, frame.scope, span);
             self.locals[local.index()].origin = bir::LocalOrigin::Captured;
             frame.operands.push(operand);
             frame.captures.push(local);
@@ -371,7 +371,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             };
             let ty = super::variadics::parameter_storage_type(ty, param.kind);
             let previous = self.bindings.get(name).copied();
-            let local = self.declare_new_local_with_reads(name.clone(), ty.clone(), frame.scope, span, 1);
+            let local = self.declare_new_local(name.clone(), ty.clone(), frame.scope, span);
             self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
             let source = target.defaults.as_ref().and_then(|defaults| defaults.get(index));
             let default = match frame.presets.get(name).copied() {

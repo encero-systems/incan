@@ -431,7 +431,7 @@ pub fn ordered_arguments(
 ) -> Result<Vec<Operand>, String> {
     let _ = module;
     // Legacy evaluates permuted generator calls in declaration order, after Body IR has evaluated written order.
-    if body.is_generator()
+    if builder.program.recorded.is_generator(body)?
         && let ArgumentBinding::Resolved { arguments, .. } = binding
         && arguments.iter().any(|bound| bound.slot != bound.written_position)
     {

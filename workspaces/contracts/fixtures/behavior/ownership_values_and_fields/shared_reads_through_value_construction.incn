@@ -1,0 +1,39 @@
+# behavior: Published and private readers build independent values from the same model while leaving the source available (#1605)
+# expect-stdout:
+#   ready: 2 ready: 2 sample
+
+enum State:
+    Ready
+    Waiting
+
+enum Level(int):
+    High = 2
+
+model Reading:
+    label: str
+    steps: int
+
+def limit(value: Reading) -> int:
+    return value.steps
+
+pub def describe(value: Reading) -> Result[str, str]:
+    state = State.Ready
+    level = Level.High
+    pair = (value.steps, level.value())
+    values = {"steps": pair.0}
+    label = match state:
+        State.Ready => "ready"
+        State.Waiting => "waiting"
+    units = values["steps"]
+    if isinstance(units, int):
+        return Ok(f"{label}: {units + pair.1 - limit(value)}")
+    return Err(value.label)
+
+def private_description(value: Reading) -> Result[str, str]:
+    return describe(value)
+
+def main() -> None:
+    reading = Reading(label="sample", steps=2)
+    if let Ok(first) = describe(reading):
+        if let Ok(second) = private_description(reading):
+            println(first, second, reading.label)

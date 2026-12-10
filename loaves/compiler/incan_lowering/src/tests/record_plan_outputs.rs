@@ -6,17 +6,16 @@ use incan_mir_plan_native::{
     ADMITTED_DEFINITIONS, AdmittedFunction, AdmittedPlacement, EventPosition, ExternalFunction, Function,
     INTERFACE_REPORT, Local, LoweringRefusal, ModelDeclaration, NATIVE_DEFINITIONS, NominalKind, Parameter, Plan,
     PlanType, ProductNominal, SourceSpan, TerminatorKind, block, decode_admitted_definitions, decode_lowering_event,
-    decode_lowering_refusal, decode_native_interface, decode_plan_function_record, decode_record_plan,
-    encode_lowering_refusal, product_nominals, read_module_admission, source_span,
+    decode_lowering_refusal, decode_plan_function_record, encode_lowering_refusal, product_nominals,
+    read_module_admission, source_span,
 };
 
 use crate::file_access;
+use crate::native_interface::{publish_whole_plan_record, read_report_plan};
 use crate::plan_modules::{
     AdmittedProduct, PlanAdmissions, PlanModuleSelection, admitted_page, report_admitted, staged_page_reads,
 };
-use crate::record_plan_outputs::{
-    materialized_settled_events, publication_member_visits, publish_plan_records, publish_whole_plan_record,
-};
+use crate::record_plan_outputs::{materialized_settled_events, publication_member_visits, publish_plan_records};
 use crate::scalar_store::{ProductEvent, record_scalar_inputs, report_scalar, retain_scalar};
 
 /// One request's product store and report directory, with its producer generation, under a fresh root.
@@ -60,7 +59,10 @@ impl Request {
 
     /// The encoded plan of the published native-interface record.
     fn interface_plan(&self) -> Result<Plan, String> {
-        decode_record_plan(&decode_native_interface(&file_access::read_file(&self.report(INTERFACE_REPORT))?)?.plan)
+        read_report_plan(
+            Path::new(&self.report),
+            &file_access::read_file(self.report(INTERFACE_REPORT))?,
+        )
     }
 
     /// Locate the explicit entry producer event independently of the unit interface.
@@ -133,8 +135,11 @@ fn retain_product(request: &Request, function: &Function, reused: bool) -> Resul
     )?;
     for path in file_access::read_dir(&request.report)? {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if let Some(key) = name.strip_suffix(".event") {
-            return Ok(key.to_owned());
+        if name.ends_with(".event") {
+            let event = decode_lowering_event(&file_access::read_file(&path)?)?;
+            if event.function == function.name {
+                return Ok(event.key);
+            }
         }
     }
     Err("lowering reported no plan-function event".into())
@@ -146,16 +151,22 @@ fn plan(functions: Vec<Function>, programs: &[&str]) -> Plan {
     plan
 }
 
-/// A product captured before unit-level runtime resolution is replaced by the function the unit compiles.
+/// Finalization replaces the provisional product and assembles the interface in plan order regardless of file order.
 #[test]
 fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
     let request = Request::new("fresh")?;
     let whole_report = Request::new("whole")?;
     let whole = unit_function("main", 1);
-    let unit = plan(vec![whole.clone()], &[]);
+    let other = unit_function("other", 3);
+    let key = retain_product(&request, &unit_function("main", 2), false)?;
+    let other_key = retain_product(&request, &other, false)?;
+    let mut functions = vec![whole.clone(), other];
+    if key < other_key {
+        functions.swap(0, 1);
+    }
+    let unit = plan(functions, &[]);
     publish_whole_plan_record(&unit, Path::new(&whole_report.report))?;
     assert_eq!(whole_report.interface_plan()?, unit);
-    let key = retain_product(&request, &unit_function("main", 2), false)?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
     assert_eq!(
@@ -167,6 +178,69 @@ fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
     let retained = file_access::read_file(&Path::new(&request.products).join(format!("{key}.incnfunction")))?;
     assert_eq!(reported.product, retained);
     assert_eq!(decode_plan_function_record(&reported.product)?.inputs, inputs(&whole));
+    Ok(())
+}
+
+/// A warm publication writes one changed source module and one changed unit table, with a fresh-equivalent root.
+#[test]
+fn interface_writes_only_changed_parts() -> Result<(), String> {
+    use incan_mir_plan_native::{INTERFACE_PART_SUFFIX, INTERFACE_PARTS, interface_module_id};
+
+    let original = Request::new("interface-original")?;
+    let edit = Request::new("interface-edit")?;
+    let fresh = Request::new("interface-fresh")?;
+    let main = unit_function("main", 1);
+    let mut helper = unit_function("helper", 2);
+    helper.span = source_span("helper.incn", 1, 1);
+    let plan = plan(vec![main, helper], &[]);
+    publish_whole_plan_record(&plan, Path::new(&original.report))?;
+    for part in file_access::read_dir(Path::new(&original.report))? {
+        let name = part
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid part name")?;
+        if name == INTERFACE_PARTS || name.ends_with(INTERFACE_PART_SUFFIX) {
+            file_access::copy_file(&part, Path::new(&edit.products).join(name))?;
+        }
+    }
+
+    let mut changed = plan;
+    let main = unit_function("main", 3);
+    let changed_part = format!(
+        "{}{INTERFACE_PART_SUFFIX}",
+        interface_module_id(main.span.file.as_str())?
+    );
+    changed.functions[0] = main.into();
+    changed.tests.push("helper".into());
+    let edit_report = Path::new(&edit.report);
+    assert!(crate::native_interface::publish_interface_record(
+        &changed,
+        edit_report,
+        Some(Path::new(&edit.products)),
+    )?);
+    publish_whole_plan_record(&changed, Path::new(&fresh.report))?;
+
+    let mut written = Vec::new();
+    for path in file_access::read_dir(edit_report)? {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid part name")?;
+        if name.ends_with(INTERFACE_PART_SUFFIX) {
+            assert_eq!(
+                file_access::read_file(&path)?,
+                file_access::read_file(fresh.report(name))?
+            );
+            written.push(name.to_owned());
+        }
+    }
+    written.sort();
+    assert_eq!(written, [changed_part, format!("unit-tests{INTERFACE_PART_SUFFIX}")]);
+    assert_eq!(
+        file_access::read_file(edit.report(INTERFACE_REPORT))?,
+        file_access::read_file(fresh.report(INTERFACE_REPORT))?,
+    );
+    assert_eq!(fresh.interface_plan()?, changed);
     Ok(())
 }
 
@@ -253,9 +327,9 @@ fn keyed_plan_naming_a_model_publishes_its_interface() -> Result<(), String> {
     Ok(())
 }
 
-/// A helper frame is part of the interface but has no independent graph body witness.
+/// A helper frame is witnessed by the caller's product and contributes to the complete interface.
 #[test]
-fn keyed_plan_carrying_a_frame_reports_the_plan_without_an_entry_event() -> Result<(), String> {
+fn keyed_plan_carrying_a_frame_publishes_the_interface_and_entry() -> Result<(), String> {
     let request = Request::new("frame")?;
     let caller = unit_function("main", 1);
     let frame = unit_function("__incan_closure_main_0", 2);
@@ -268,14 +342,8 @@ fn keyed_plan_carrying_a_frame_reports_the_plan_without_an_entry_event() -> Resu
     )?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
-    assert!(request.entry_event()?.is_none());
-    assert!(
-        request
-            .refusals()?
-            .iter()
-            .any(|refusal| refusal.refusal.contains("helper frame carried")),
-        "a missing graph witness carried no lowering refusal"
-    );
+    assert!(request.entry_event()?.is_some());
+    assert!(request.refusals()?.is_empty());
     Ok(())
 }
 
@@ -468,34 +536,14 @@ fn incomplete_compact_member(
 /// An incomplete interface retains real scalar, compact note and helper bytes while validating borrowed nominal
 /// references.
 fn verify_incomplete_compact_publication() -> Result<(), String> {
-    use incan_mir_plan_native::record_types::{CheckedPrimitiveType, CheckedType};
     use incan_mir_plan_native::{
-        ADMITTED_MODULE_NOTE, EnumDeclaration, EnumVariant, POSITIONED_MODULE_PAGE, carrier_index,
-        compact_admission_pin, decode_whole_module_admission, encode_whole_module_admission,
+        ADMITTED_MODULE_NOTE, POSITIONED_MODULE_PAGE, carrier_index, compact_admission_pin,
+        decode_whole_module_admission, encode_whole_module_admission,
     };
     use sha2::{Digest, Sha256};
 
     let mut request = Request::new("incomplete-positioned-compact")?;
-    let mut layout = EnumDeclaration::new(
-        "Option_i64".into(),
-        false,
-        vec![
-            EnumVariant {
-                name: "None".into(),
-                fields: Vec::new(),
-            },
-            EnumVariant {
-                name: "Some".into(),
-                fields: vec![PlanType::Int],
-            },
-        ],
-        Vec::new(),
-        keyed_span(),
-    );
-    layout.semantic_key = Some(CheckedType::Generic(
-        "Option".into(),
-        vec![CheckedType::Primitive(CheckedPrimitiveType::Int)],
-    ));
+    let layout = compact_option_layout();
     let mut unchanged = unit_function("unchanged", 1);
     unchanged.locals.push(Local {
         ty: PlanType::Enum(carrier_index(0), layout.name.clone()),
@@ -527,19 +575,8 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
         return_type: PlanType::Int,
         span: keyed_span(),
     });
-    let publish = |request: &mut Request, owner: AdmittedFunction| -> Result<_, String> {
-        report_admitted(
-            &mut request.admissions,
-            Some(&request.report),
-            "m",
-            vec![owner],
-            vec![evidence.clone()],
-            1,
-            false,
-            Some(&request.products),
-            Some(digest),
-        )?;
-        publish_plan_records(&unit, &request.products, &request.report, &request.admissions)
+    let publish = |request: &mut Request, owner: AdmittedFunction| {
+        publish_incomplete_admission(request, owner, &evidence, digest, &unit)
     };
     let page = Path::new(&request.products).join(format!("6d{POSITIONED_MODULE_PAGE}"));
     let before = staged_page_reads(&page);
@@ -557,13 +594,13 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     assert_eq!(note, encode_whole_module_admission(&decoded)?);
     assert_eq!(file_access::read_file(&request.report(&name))?, note);
     assert_eq!(
-        settled,
+        settled.pin,
         Some(compact_admission_pin([("m", Sha256::digest(&note).into())])?)
     );
     assert_eq!(ordinary_events(&request)?, ["main"]);
     assert_eq!(file_access::read_file(&changed_path)?, changed_bytes);
     assert_eq!(request.interface_plan()?, unit);
-    assert!(request.entry_event()?.is_none());
+    assert!(request.entry_event()?.is_some());
     assert!(!request.report(ADMITTED_DEFINITIONS).is_file());
     require_exact_helper_definitions(&request, &unit, &evidence)?;
 
@@ -589,6 +626,56 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     Ok(())
 }
 
+/// Settle a complete selected module beside the unit's other, scalar members.
+fn publish_incomplete_admission(
+    request: &mut Request,
+    owner: AdmittedFunction,
+    evidence: &AdmittedProduct,
+    digest: [u8; 32],
+    unit: &Plan,
+) -> Result<crate::PublishedPlanAdmissions, String> {
+    report_admitted(
+        &mut request.admissions,
+        Some(&request.report),
+        "m",
+        vec![owner],
+        vec![evidence.clone()],
+        1,
+        false,
+        Some(&request.products),
+        Some(digest),
+    )?;
+    publish_plan_records(unit, &request.products, &request.report, &request.admissions)
+}
+
+/// A checked `Option[int]` carrier whose pre-fold index crosses the compact admission boundary.
+fn compact_option_layout() -> incan_mir_plan_native::EnumDeclaration {
+    use incan_mir_plan_native::record_types::{CheckedPrimitiveType, CheckedType};
+    use incan_mir_plan_native::{EnumDeclaration, EnumVariant};
+
+    let mut layout = EnumDeclaration::new(
+        "Option_i64".into(),
+        false,
+        vec![
+            EnumVariant {
+                name: "None".into(),
+                fields: Vec::new(),
+            },
+            EnumVariant {
+                name: "Some".into(),
+                fields: vec![PlanType::Int],
+            },
+        ],
+        Vec::new(),
+        keyed_span(),
+    );
+    layout.semantic_key = Some(CheckedType::Generic(
+        "Option".into(),
+        vec![CheckedType::Primitive(CheckedPrimitiveType::Int)],
+    ));
+    layout
+}
+
 /// Decode the actual native inputs and require the helper order, keys and exact ABI-bound payload bytes.
 fn require_exact_helper_definitions(request: &Request, unit: &Plan, evidence: &AdmittedProduct) -> Result<(), String> {
     use incan_mir_plan_native::{AdmittedDefinition, encode_admitted_definitions};
@@ -611,24 +698,7 @@ fn require_exact_helper_definitions(request: &Request, unit: &Plan, evidence: &A
     let encoded = file_access::read_file(&request.report(NATIVE_DEFINITIONS))?;
     assert!(decode_admitted_definitions(&encoded)? == definitions);
     assert_eq!(encoded, encode_admitted_definitions(&definitions)?);
-    let mut refused = request
-        .refusals()?
-        .into_iter()
-        .map(|refusal| (refusal.function, refusal.refusal))
-        .collect::<Vec<_>>();
-    refused.sort();
-    assert_eq!(
-        refused,
-        ["helper_a", "helper_z"]
-            .into_iter()
-            .map(|name| {
-                (
-                    name.to_owned(),
-                    "native-interface refuses a helper frame carried inside its caller's product".to_owned(),
-                )
-            })
-            .collect::<Vec<_>>()
-    );
+    assert!(request.refusals()?.is_empty());
     Ok(())
 }
 
@@ -902,7 +972,7 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let before = staged_page_reads(&page);
     let settled = publish(&mut request, Some(selection), owner.clone(), evidence.clone(), &unit)?;
     assert_eq!(
-        settled.map_or(0, |pin| pin.count),
+        settled.pin.map_or(0, |pin| pin.count),
         1,
         "a settled complete positioned module emitted no compact note"
     );
@@ -914,7 +984,8 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let encoded = file_access::read_file(&note_path)?;
     let note_digest = Sha256::digest(&encoded);
     let verified = compact_admission_pin([("m", note_digest.into())])?;
-    assert_eq!(settled, Some(verified));
+    assert_eq!(settled.pin, Some(verified));
+    require_matching_handoff(&request, settled.definitions)?;
     let note = decode_whole_module_admission(&encoded)?;
     assert_eq!(
         (note.module, note.output, note.digest, note.count, note.selection),
@@ -930,18 +1001,29 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     assert_eq!(ordinary_events(&request)?, ["main"]);
     let interface = file_access::read_file(&request.report(INTERFACE_REPORT))?;
     file_access::remove_file(request.entry_event()?.ok_or("missing selected entry event")?)?;
-    assert_eq!(publish(&mut request, None, owner, evidence, &unit)?, None);
+    let scalar_publication = publish(&mut request, None, owner, evidence, &unit)?;
+    assert_eq!(scalar_publication.pin, None);
+    assert!(scalar_publication.definitions.is_empty());
     let scalar = read_module_admission(&note_path.to_string_lossy())?;
     assert!(scalar.complete && scalar.functions.len() == 1);
     assert_eq!(file_access::read_file(&request.report(INTERFACE_REPORT))?, interface);
-    println!(
-        "compact fixture notes={} set={} private_note={} interface={} full_page_reads=1",
-        verified.count,
-        hex::encode(verified.digest),
-        hex::encode(&encoded),
-        hex::encode(Sha256::digest(&interface)),
-    );
     assert_interface_plan_matches(&request, &unit)
+}
+
+/// Compare in-process definition fingerprints with what a separate native process authenticates from the selection.
+fn require_matching_handoff(
+    request: &Request,
+    definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
+) -> Result<(), String> {
+    let reread =
+        crate::plan_modules::read_plan_module_admissions(Path::new(&request.products), request.admissions.selection())?;
+    assert!(
+        definitions
+            .into_iter()
+            .eq(reread.into_iter().flat_map(|module| module.definitions)),
+        "the in-process fingerprints differ from the independently authenticated handoff"
+    );
+    Ok(())
 }
 
 /// Assert that the interface plan a request recorded encodes exactly as the unit plan it was built from.
@@ -981,6 +1063,158 @@ fn positioned_selection(digest: &str, output: &str, pin: [u8; 32]) -> PlanModule
         },
         pin,
     )
+}
+
+/// Produce one whole module, then reopen its sealed page without an executable or a per-frame declaration read.
+#[test]
+fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use incan_mir_plan_native::{
+        PLAN_MODULE_REUSE_REPORT, POSITIONED_MODULE_PAGE, PlanModuleFunction, PlanModuleValue,
+        encode_plan_module_with_reuse,
+    };
+    use incan_semantics_core::body_ir::BodyIrModule;
+    use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind};
+    use sha2::{Digest, Sha256};
+
+    use crate::plan_product_inputs::namespace_plan_frames;
+    use crate::program_context::synthetic_program_context;
+
+    const SOURCE: &str = "def unchanged() -> None:\n    pass\n";
+    let mut body = super::bodies::empty_body("unchanged");
+    body.canonical = Some(CanonicalSymbolId::module_declaration(
+        vec!["m".into()],
+        "unchanged",
+        SemanticSourceTargetKind::Function,
+        body.span,
+    ));
+    body.direct_call_id = CompilerNodeId::declaration_span("m", 0, 10);
+    let witnesses = BTreeMap::from([(body.direct_call_id.clone(), "checked reads".to_owned())]);
+    let mut module = BodyIrModule::declarations_only("m".into());
+    module.bodies.push(body);
+    let revision = "f1".repeat(32);
+    let admitted: BTreeSet<_> = witnesses.keys().collect();
+    let roster = namespace_plan_frames(&module, SOURCE, &admitted);
+    let mut recorded = crate::RecordedLayouts::default();
+    recorded.record_plan_frames("m", roster, Vec::new(), revision.clone())?;
+    let mut program = synthetic_program_context(&module, Arc::default());
+    program.recorded = Arc::new(recorded);
+
+    let mut fresh = Request::new("durable-module-producer")?;
+    let initial = lower_test_module(&mut fresh, &module, &mut program, SOURCE, &witnesses)?;
+    let events = file_access::read_dir(&fresh.report)?;
+    let path = events
+        .iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == "event"))
+        .ok_or("the ordinary frame did not produce an event")?;
+    let encoded = file_access::read_file(path)?;
+    let event = decode_lowering_event(&encoded)?;
+    let effects = file_access::read_file(&fresh.report(&format!("6d{PLAN_MODULE_REUSE_REPORT}")))?;
+    let page = encode_plan_module_with_reuse(
+        &PlanModuleValue {
+            module: "m".into(),
+            functions: vec![PlanModuleFunction {
+                identity: event.identity.clone(),
+                symbol: event.identity,
+                function: event.function,
+                key: event.key,
+                event: encoded,
+            }],
+        },
+        &effects,
+    )?;
+    let digest = hex::encode(Sha256::digest(&page));
+    let output = format!("plan-module\tincan.stable-declaration/1\tprobe\tm.incn\tchecked\t{digest}");
+    let mut reopened = Request::new("durable-module-consumer")?;
+    let products = Path::new(&reopened.products);
+    let basename = format!("6d{POSITIONED_MODULE_PAGE}");
+    file_access::write_file(products.join(&basename), page)?;
+    file_access::write_file(products.join(format!("{basename}.digest")), &digest)?;
+    reopened.admissions = PlanAdmissions::with_selection(Some(positioned_selection(&digest, &output, [0x67; 32])));
+    let mut selected = crate::RecordedLayouts::default();
+    selected.select_plan_frames("m", Arc::new(SealedRoster(revision)), Arc::default())?;
+    program.recorded = Arc::new(selected);
+
+    let restored = lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses)?;
+    let again = lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses)?;
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial, restored);
+    assert!(
+        std::ptr::eq(&*restored[0], &*again[0]),
+        "a settled slot was decoded again"
+    );
+    assert!(ordinary_events(&reopened)?.is_empty());
+
+    let mut changed = crate::RecordedLayouts::default();
+    changed.select_plan_frames("m", Arc::new(SealedRoster("2b".repeat(32))), Arc::default())?;
+    program.recorded = Arc::new(changed);
+    match lower_test_module(&mut reopened, &module, &mut program, SOURCE, &witnesses) {
+        Err(reason) => assert!(
+            reason.contains("whole module tried to read scalar position witnesses"),
+            "{reason}"
+        ),
+        Ok(_) => return Err("a different positioned companion reused the whole module".into()),
+    }
+    Ok(())
+}
+
+/// A selected namespace whose exact companion is enough to authorize whole-module replay.
+#[derive(Debug)]
+struct SealedRoster(String);
+
+impl crate::nominal_records::PlanFrameSource for SealedRoster {
+    /// Name the exact companion originally used to lower the module.
+    fn positioned_revision(&self) -> Option<&str> {
+        Some(&self.0)
+    }
+
+    /// Refuse a scalar position read because no changed frame was requested.
+    fn read_plan_frames(
+        &self,
+    ) -> Result<std::sync::Arc<[internal_models_native::namespace_layout_records::PlanFrameWitness]>, String> {
+        Err("whole module tried to read scalar position witnesses".into())
+    }
+
+    /// Refuse executable facts because no changed frame was requested.
+    fn read_nominal_frames(
+        &self,
+    ) -> Result<std::sync::Arc<[internal_models_native::namespace_nominal_records::NominalFrameFacts]>, String> {
+        Err("whole module tried to read nominal body witnesses".into())
+    }
+}
+
+/// Use the ordinary lowering entry point so the fixture exercises production and replay under the same module key.
+fn lower_test_module(
+    request: &mut Request,
+    module: &incan_semantics_core::body_ir::BodyIrModule,
+    program: &mut crate::program_context::ProgramContext,
+    source: &str,
+    witnesses: &std::collections::BTreeMap<incan_semantics_core::CompilerNodeId, String>,
+) -> Result<Vec<incan_mir_plan_native::FunctionSlot>, String> {
+    let mut inventories = crate::lowering::Inventories::default();
+    crate::program_entries::lower_ordinary_bodies(
+        module,
+        program,
+        &["m".into()],
+        &[source.to_owned()],
+        &["m.incn".into()],
+        0,
+        "program",
+        &[],
+        &mut Vec::new(),
+        &mut inventories,
+        &mut crate::program_entries::no_emitted_frames(),
+        &[],
+        false,
+        Some(request.products.clone()),
+        witnesses,
+        Some(&request.report),
+        &mut request.admissions,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(inventories.functions)
 }
 
 /// Report actual emitted scalar definitions, omitting the ordinary pseudo-entry binding.

@@ -339,7 +339,7 @@ impl TypeChecker {
     pub(in crate::typechecker) fn note_local_reassignment(&mut self, name: &str) {
         if let Some(symbol) = self
             .symbols
-            .lookup(name)
+            .lookup_declared(name)
             .and_then(|symbol_id| self.symbols.get(symbol_id))
             && matches!(symbol.kind, SymbolKind::Variable(_))
         {

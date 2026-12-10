@@ -108,11 +108,12 @@ def show_argument_iteration() -> None:
     println(len(arguments))
 
 
-def show_cloned_iterator() -> None:
-    """Close `Cloned<I>::Item` from the iterator implementation's associated equality."""
+def show_borrowed_iterator_adapters() -> None:
+    """Close the cloned and copied item types from the borrowed iterator's associated equality."""
     values: Vec[int] = [1, 2, 3]
     iterator: Iter[int] = values.iter()
     assert iterator.cloned().next() == Some(1)
+    assert values.iter().copied().next() == Some(1)
 
 
 pub def read_buffered_lines() -> None:
@@ -223,8 +224,7 @@ def show_native_constructor() -> None:
         Err(_) =>
             assert false
     match Command.new("true").spawn():
-        Ok(child) =>
-            mut running = child
+        Ok(mut running) =>
             assert running.id() > 0
             match running.wait():
                 Ok(status) =>
@@ -303,7 +303,7 @@ def main() -> None:
     # 1. Observe associated functions and argument iteration.
     show_associated_functions()
     show_argument_iteration()
-    show_cloned_iterator()
+    show_borrowed_iterator_adapters()
 
     # 2. Observe methods and constructed records.
     show_receiver_methods()

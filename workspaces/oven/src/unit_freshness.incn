@@ -38,11 +38,11 @@ from frozen_inputs import observation as frozen_observation
 from source_identity import absent_inputs, entry_scope, source_inputs
 from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
-from compiler_facts import admit_fact, fact_identity
+from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
-from std.environ import get_or
+from request_environment import get_or
 from error_text import json_result
 from target_link import platform_identity
 from target_selection import output_profile, targets_apple
@@ -58,13 +58,13 @@ pub def artifact_files(directory: Path, package: str) -> Result[list[Path], str]
     compiled = [f"lib{linked}.rlib", f"{artifact_stem(package)}.incnlib", f"{artifact_stem(package)}.incnbody"]
     described = [f"{artifact_stem(package)}.native.json"]
     mut artifacts = [directory.joinpath(name) for name in compiled + described]
-    cache = directory.joinpath(f"{artifact_stem(package)}.rustabi")
-    if artifact_available(cache):
-        artifacts.append(cache)
     # The semantic facts a library's compiler published travel with its manifest when it published them.
     facts = directory.joinpath(f"{artifact_stem(package)}.incnfacts")
     if artifact_available(facts):
         artifacts.append(facts)
+    declarations = directory.joinpath(f"{artifact_stem(package)}.incnrecords")
+    if artifact_available(declarations):
+        artifacts.append(declarations)
     manifest = directory.joinpath(f"{artifact_stem(package)}.incnlib")
     if artifact_available(manifest):
         declared = manifest_vocabulary(manifest)?
@@ -79,11 +79,11 @@ pub def artifact_available(path: Path) -> bool:
 
 
 pub def published_artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
-    """Include the checked body archive when recording a completed producer's output."""
+    """Include the checked body archive in a completed producer's output inventory."""
     mut files = artifact_files(directory, package)?
-    checked = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
-    if checked.is_file():
-        files.append(checked)
+    published = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
+    if published.is_file():
+        files.append(published)
     return Ok(files)
 
 
@@ -186,6 +186,11 @@ pub def unit_key(unit: UnitDescription, toolchain: Toolchain, compiler: str = ""
     return Ok(key)
 
 
+pub def descriptor_digest(unit: UnitDescription) -> Result[str, str]:
+    """Witness the exact published invocation, including facts that do not alter its portable compilation key."""
+    return fingerprint([json_text(unit.to_json())?])
+
+
 pub def unit_key_and_reach(
     unit: UnitDescription, toolchain: Toolchain, compiler: str = "",
 ) -> Result[tuple[Key, Option[SourceGraph]], str]:
@@ -200,7 +205,7 @@ pub def unit_key_and_reach(
                         parts=[],
                         provenance=[unit.project_root, unit.source],
                         refusal=reason,
-                        descriptor=fingerprint([json_text(unit.to_json())?])?,
+                        descriptor=descriptor_digest(unit)?,
                     ), None),
                 )
             return Err(reason)
@@ -217,7 +222,9 @@ def identified_unit(
     unit: UnitDescription, toolchain: Toolchain, compiler: str,
 ) -> Result[tuple[Key, Option[SourceGraph]], str]:
     """Finish identity only when the compiler and every linked unit have admitted identities."""
+    loading = begin()
     mut project = source_ledger(unit)
+    record_work(Operation.EngineGraphStaging, "unit-source-ledger-open", loading)
     mut base_compiler = compiler.clone()
     if base_compiler == "":
         base_compiler = compiler_fingerprint(toolchain)?
@@ -225,8 +232,12 @@ def identified_unit(
     selected_compiler = selected_unit_compiler(unit, toolchain, base_compiler)?
     described = description_digest(unit)?
     # A program or test unit is keyed by what its collection read and probed, as the compiler reports it.
+    collecting = begin()
     graph = source_graph(unit, toolchain, f"{selected_compiler} {described}", project)?
+    record_work(Operation.EngineGraphStaging, "unit-source-graph", collecting)
+    reconciling = begin()
     mut key = reconciled_key(unit, selected_compiler, described, project, graph)?
+    record_work(Operation.EngineGraphStaging, "unit-source-ledger-reconcile", reconciling)
     # Revalidation receives the reusable base and derives the unit-specific SDK dimension once again.
     key.compiler = base_compiler
     key.source_modules = collected_project_modules(unit, graph)
@@ -424,7 +435,7 @@ pub def cache_identities(caches: list[str]) -> Result[list[str], str]:
     """Read admitted Rust-fact digests in canonical order, independently of their installation paths."""
     mut inputs: list[str] = []
     for path in caches:
-        inputs.append(fact_identity(Path(path))?)
+        inputs.append(rust_fact_identity(Path(path))?)
     return Ok(sorted(inputs))
 
 
@@ -455,6 +466,9 @@ pub def description_digest(unit: UnitDescription, producers: bool = true) -> Res
         record_identity.append(f"project-library={library}")
     if unit.program_checks:
         record_identity.append("program-checks")
+    if unit.vocabulary:
+        scope = entry_scope(Path(unit.source_root).joinpath("lib.incn"), Path(unit.project_root))
+        record_identity.append(f"vocabulary-source-root={scope}")
     mut vocabulary = unit.vocab_admissions.clone()
     if not producers:
         vocabulary = vocabulary_symbol_bindings(unit)?
@@ -610,7 +624,7 @@ pub def unit_key_with(
             compiler, described, source_contents(unit, project, graph, false)?,
             artifacts, content_description, vocabulary,
         )?.digest
-    mut descriptor = fingerprint([json_text(unit.to_json())?])?
+    mut descriptor = descriptor_digest(unit)?
     if let Some(profile) = unit.publication_profile():
         if unit.kind == "library":
             # Reuse and refusal replay must select this output contract, even with the same driver and code generation.
@@ -643,7 +657,7 @@ def source_contents(
     created at one changes what collection reads. Any other unit reads every source under its roots.
     With `code`, an Incan source counts by its positioned code (`Ledger.code_digest`) instead of its bytes.
     """
-    root = Path(unit.source_root)
+    root = Path(unit_inventory_root(unit))
     declared = Path(unit.project_root)
     mut entry_digest = ""
     if code:
@@ -655,19 +669,20 @@ def source_contents(
         Some(collected) =>
             # The collection's own paths are physical; bind them under the physical root.
             physical = root.resolve().unwrap_or(root)
+            physical_project = declared.resolve().unwrap_or(declared)
             entry = Path(unit.source).resolve().unwrap_or(Path(unit.source)).0
             modules = [path for path in collected.read if path != entry and path != unit.source]
-            contents.extend(source_inputs(modules, physical, project, code)?)
-            contents.extend(["absent"] + absent_inputs(collected.absent, physical))
+            contents.extend(source_inputs(modules, physical, project, code, Some(physical_project))?)
+            contents.extend(["absent"] + absent_inputs(collected.absent, physical, physical_project))
         None =>
             # A project's shared library reads no test module, so editing a test never rebuilds it.
             modules = [path for path in unit_files(unit, project)? if path != unit.source and path not in unit.excluded_sources]
             contents.extend(source_inputs(modules, root, project, code)?)
     for entry in unit.program_entries:
-        contents.extend(["program-entry"] + source_inputs([declared.joinpath(entry).0], root, project)?)
+        contents.extend(["program-entry"] + source_inputs([declared.joinpath(entry).0], root, project, project_root=Some(declared))?)
     # A batch unit's further test modules are entries of their own, in run order.
     for entry in unit.test_batch:
-        contents.extend(["test-batch"] + source_inputs([declared.joinpath(entry).0], root, project)?)
+        contents.extend(["test-batch"] + source_inputs([declared.joinpath(entry).0], root, project, project_root=Some(declared))?)
     if let Some(entry) = unit.vocab_entry:
         contents.extend(["vocabulary-entry"] + source_inputs([declared.joinpath(entry).0], root, project)?)
     for schema in unit.contract_models:
@@ -747,7 +762,14 @@ def assembled(
 def unit_files(unit: UnitDescription, mut project: Ledger) -> Result[list[str], str]:
     """The source files and metadata inputs a unit's compilation reads, as a Loaf's admission names them too."""
     declared = unit.contract_models + unit.c_headers
-    return unit_source_files(unit.source, unit.source_root, unit.project_root, declared, project)
+    return unit_source_files(unit.source, unit_inventory_root(unit), unit.project_root, declared, project)
+
+
+def unit_inventory_root(unit: UnitDescription) -> str:
+    """Include the vocabulary's authored entry and its siblings even when they lie outside the library source root."""
+    if unit.vocabulary:
+        return unit.project_root
+    return unit.source_root
 
 
 pub def reusable(outputs: list[Path], stamp: Path, key: Key) -> Result[bool, str]:

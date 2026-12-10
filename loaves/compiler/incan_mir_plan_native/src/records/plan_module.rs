@@ -1,6 +1,7 @@
 //! A module's plan record: the plan function of every body of one module, as Bakery pages it for admission.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use internal_models_bindings::{MappedView, view_len};
 use internal_models_native::record_lengths::record_length;
@@ -17,6 +18,8 @@ use crate::wire::{
 pub const PLAN_MODULE_FAMILY: &str = "plan-module";
 /// The suffix of a module's plan record page.
 pub const PLAN_MODULE_PAGE: &str = ".incnmodule";
+/// Request-private effect evidence, committed inside a newly folded module's record.
+pub const PLAN_MODULE_REUSE_REPORT: &str = ".module-reuse";
 /// The suffix of a page whose recorded node positions are the current source's.
 pub const POSITIONED_MODULE_PAGE: &str = ".incnmodule.positioned";
 /// The suffix of a page whose bodies must be placed at the current source's node positions.
@@ -31,31 +34,59 @@ pub const PLAN_MODULE_SELECTION_PAGE: &str = "plan-module-selection.crumb";
 pub const MAX_PLAN_MODULE_SELECTION_BYTES: u64 = MAX_RECORD_BYTES.unsigned_abs();
 
 const PLAN_MODULE_SELECTOR: &[u8] = b"plnmod\x00";
+const SEALED_MODULE_SELECTOR: &[u8] = b"plnmu3\x00";
+const CARRIER_MODULE_SELECTOR: &[u8] = b"plnmu4\x00";
 const MAX_PLAN_MODULE_FUNCTIONS: usize = 65_536;
 const FUNCTION_FIELDS: usize = 4;
 
+const EVENTS: ShapeField = ShapeField {
+    identity: b"events",
+    name: "events",
+    storage: "list<binary>",
+};
+const FUNCTIONS: ShapeField = ShapeField {
+    identity: b"funcs_",
+    name: "functions",
+    storage: "list<string>",
+};
+const MODULE: ShapeField = ShapeField {
+    identity: b"module",
+    name: "module",
+    storage: "string",
+};
 static PLAN_MODULE: Shape = Shape {
     selector: PLAN_MODULE_SELECTOR,
     path: "incan.plan-module/2",
-    body: ShapeBody::Record(&[
-        ShapeField {
-            identity: b"events",
-            name: "events",
-            storage: "list<binary>",
-        },
-        ShapeField {
-            identity: b"funcs_",
-            name: "functions",
-            storage: "list<string>",
-        },
-        ShapeField {
-            identity: b"module",
-            name: "module",
-            storage: "string",
-        },
-    ]),
+    body: ShapeBody::Record(&[EVENTS, FUNCTIONS, MODULE]),
 };
 static PLAN_MODULE_SCHEMA: Schema = Schema::new(&[&PLAN_MODULE]);
+const SEALED_FIELDS: &[ShapeField] = &[
+    EVENTS,
+    FUNCTIONS,
+    MODULE,
+    ShapeField {
+        identity: b"reuse_",
+        name: "reuse",
+        storage: "binary",
+    },
+];
+static SEALED_MODULE: Shape = Shape {
+    selector: SEALED_MODULE_SELECTOR,
+    path: "incan.plan-module/3",
+    body: ShapeBody::Record(SEALED_FIELDS),
+};
+static SEALED_MODULE_SCHEMA: Schema = Schema::new(&[&SEALED_MODULE]);
+static CARRIER_MODULE: Shape = Shape {
+    selector: CARRIER_MODULE_SELECTOR,
+    path: "incan.plan-module/4",
+    body: ShapeBody::Record(SEALED_FIELDS),
+};
+static CARRIER_MODULE_SCHEMA: Schema = Schema::new(&[&CARRIER_MODULE]);
+
+/// Detect the optional committed reuse field from the bounded Crumb description reference.
+fn references_format(bytes: &[u8], selector: &[u8]) -> bool {
+    internal_models_bindings::single_row_reference_prefix(&bytes[..bytes.len().min(64)].to_vec(), &selector.to_vec())
+}
 
 /// One body of a module with a plan product: the owner its plan-function record is keyed by, the canonical identity of
 /// the body, its native function name, the key of its product, and the final lowering event with the product.
@@ -73,6 +104,96 @@ pub struct PlanModuleFunction {
 pub struct PlanModuleValue {
     pub module: String,
     pub functions: Vec<PlanModuleFunction>,
+}
+
+/// One Plan member's checked identity and the event's range relative to the admitted page.
+pub struct PlanModuleMember {
+    /// Stable source declaration identity.
+    pub identity: String,
+    /// Physical symbol named by this page's event.
+    pub symbol: String,
+    /// Native function name.
+    pub function: String,
+    /// Retained function's product key.
+    pub key: String,
+    /// Event extent, valid only against the exact page from which this directory was read.
+    pub event: Range<usize>,
+}
+
+/// Read a Plan page's directory without decoding or copying any of its stored events.
+///
+/// The caller binds the page bytes to their independently selected content before using any range.
+pub fn read_plan_module_directory(view: &MappedView) -> Result<(String, Vec<PlanModuleMember>), String> {
+    let (selector, schema) = module_format(view.0.as_bytes());
+    let mut page = admit_root_view(view, selector, schema, "Plan module")?;
+    let module = text(&page.row.read_field(b"module")?)?;
+    let names = page.row.read_field(b"funcs_")?;
+    let fields = items(&names)?;
+    let count = fields.len() / FUNCTION_FIELDS;
+    if module.is_empty() || count == 0 || count > MAX_PLAN_MODULE_FUNCTIONS || fields.len() != count * FUNCTION_FIELDS {
+        return Err("malformed plan-module record".into());
+    }
+    let events = page.binary_list_views(b"events", record_length(count))?;
+    let backing = view.0.as_bytes();
+    let base = backing.as_ptr().addr();
+    let mut members = Vec::with_capacity(count);
+    let mut previous = String::new();
+    for (fields, event) in fields.chunks_exact(FUNCTION_FIELDS).zip(events) {
+        let [identity, symbol, function, key] = fields else {
+            return Err("malformed Plan module member".into());
+        };
+        let (identity, symbol, function, key) = (
+            borrowed_text(identity)?,
+            borrowed_text(symbol)?,
+            borrowed_text(function)?,
+            borrowed_text(key)?,
+        );
+        previous = member_order(identity, symbol, function, key, &previous)?;
+        let bytes = event.0.as_bytes();
+        let start = bytes
+            .as_ptr()
+            .addr()
+            .checked_sub(base)
+            .ok_or("Plan event precedes its page")?;
+        let end = start.checked_add(bytes.len()).ok_or("Plan event range overflowed")?;
+        if bytes.is_empty() || end > backing.len() {
+            return Err("Plan event has no bounded content".into());
+        }
+        members.push(PlanModuleMember {
+            identity: identity.to_owned(),
+            symbol: symbol.to_owned(),
+            function: function.to_owned(),
+            key: key.to_owned(),
+            event: start..end,
+        });
+    }
+    Ok((module, members))
+}
+
+/// Open the exact compiler-authored reuse evidence from the already authenticated page.
+pub fn read_plan_module_reuse(view: &MappedView) -> Result<Option<crate::PlanModuleReuse>, String> {
+    let (selector, schema) = module_format(view.0.as_bytes());
+    if selector == PLAN_MODULE_SELECTOR {
+        return Ok(None);
+    }
+    let mut page = admit_root_view(view, selector, schema, "Plan module")?;
+    let payload = page.binary_view(b"reuse_")?;
+    let reuse = crate::PlanModuleReuse::decode(payload.0.as_bytes())?;
+    if (selector == CARRIER_MODULE_SELECTOR) == reuse.carriers.is_empty() {
+        return Err("positioned Plan module has the wrong carrier schema".into());
+    }
+    Ok(Some(reuse))
+}
+
+/// Choose the Crumb shape from the independently declared reference selector.
+fn module_format(bytes: &[u8]) -> (&'static [u8], &'static Schema) {
+    if references_format(bytes, SEALED_MODULE_SELECTOR) {
+        (SEALED_MODULE_SELECTOR, &SEALED_MODULE_SCHEMA)
+    } else if references_format(bytes, CARRIER_MODULE_SELECTOR) {
+        (CARRIER_MODULE_SELECTOR, &CARRIER_MODULE_SCHEMA)
+    } else {
+        (PLAN_MODULE_SELECTOR, &PLAN_MODULE_SCHEMA)
+    }
 }
 
 // Oven prints these records in the reference models' `Name(field=value, ...)` text.
@@ -112,6 +233,11 @@ fn member_order(identity: &str, symbol: &str, function: &str, key: &str, previou
 
 /// Encode one module's plan functions as one Crumb row, in strictly ascending order of owner and function.
 pub fn encode_plan_module(value: &PlanModuleValue) -> Result<Vec<u8>, String> {
+    encode_plan_module_with_reuse(value, &[])
+}
+
+/// Embed the compiler's complete reuse evidence only when its ordinary membership exactly matches the folded page.
+pub fn encode_plan_module_with_reuse(value: &PlanModuleValue, reuse: &[u8]) -> Result<Vec<u8>, String> {
     if value.module.is_empty() || value.functions.is_empty() || value.functions.len() > MAX_PLAN_MODULE_FUNCTIONS {
         return Err("malformed plan-module record".into());
     }
@@ -128,20 +254,43 @@ pub fn encode_plan_module(value: &PlanModuleValue) -> Result<Vec<u8>, String> {
         ]);
         events.push(Wire::Binary(function.event.clone()));
     }
-    encode_graph_row(
-        PLAN_MODULE_SELECTOR,
-        &PLAN_MODULE_SCHEMA,
-        vec![
-            required(b"events", Wire::List(events)),
-            required(b"funcs_", Wire::List(flattened)),
-            required(b"module", Wire::Text(value.module.clone())),
-        ],
-    )
+    let mut fields = vec![
+        required(b"events", Wire::List(events)),
+        required(b"funcs_", Wire::List(flattened)),
+        required(b"module", Wire::Text(value.module.clone())),
+    ];
+    if !reuse.is_empty() {
+        let summary = crate::PlanModuleReuse::decode(reuse)?;
+        let members: HashSet<_> = summary.members.iter().map(|member| member.function.as_str()).collect();
+        if members.len() != value.functions.len()
+            || value
+                .functions
+                .iter()
+                .any(|member| !members.contains(member.function.as_str()))
+        {
+            return Err("Plan module reuse differs from the module's folded membership".into());
+        }
+        fields.push(required(b"reuse_", Wire::Binary(reuse.to_vec())));
+        let (selector, schema) = if summary.carriers.is_empty() {
+            (SEALED_MODULE_SELECTOR, &SEALED_MODULE_SCHEMA)
+        } else {
+            (CARRIER_MODULE_SELECTOR, &CARRIER_MODULE_SCHEMA)
+        };
+        encode_graph_row(selector, schema, fields)
+    } else {
+        encode_graph_row(PLAN_MODULE_SELECTOR, &PLAN_MODULE_SCHEMA, fields)
+    }
 }
 
 /// Decode one complete module row and refuse unordered, empty or trailing function fields.
 pub fn decode_plan_module(encoded: &[u8]) -> Result<PlanModuleValue, String> {
-    let fields = decode_graph_row(encoded, PLAN_MODULE_SELECTOR, &PLAN_MODULE_SCHEMA, 3)?;
+    let (selector, schema) = module_format(encoded);
+    let fields = decode_graph_row(
+        encoded,
+        selector,
+        schema,
+        if selector == PLAN_MODULE_SELECTOR { 3 } else { 4 },
+    )?;
     let events = items(&fields[0].value)?;
     let flattened = items(&fields[1].value)?
         .iter()
@@ -238,41 +387,31 @@ pub fn read_positioned_plan_members(
     if format!("{:x}", Sha256::digest(view.0.as_bytes())) != selected.digest {
         return Err("positioned Plan bytes do not match the selected page digest".into());
     }
-    let mut page = admit_root_view(
-        view,
-        PLAN_MODULE_SELECTOR,
-        &PLAN_MODULE_SCHEMA,
-        "positioned Plan module",
-    )?;
-    let module = text(&page.row.read_field(b"module")?)?;
+    let (module, members) = read_plan_module_directory(view)?;
     if module != selected.module {
         return Err("positioned Plan page differs from its selected module name".into());
     }
-    let functions = page.row.read_field(b"funcs_")?;
-    let fields = items(&functions)?
-        .iter()
-        .map(borrowed_text)
-        .collect::<Result<Vec<_>, _>>()?;
-    if usize::try_from(selected.count)
-        .ok()
-        .and_then(|count| count.checked_mul(FUNCTION_FIELDS))
-        != Some(fields.len())
-    {
+    if record_length(members.len()) != selected.count {
         return Err("positioned Plan declarations differ from the selected count".into());
     }
-    let events = page.binary_list_views(b"events", selected.count)?;
-    let mut names = HashSet::with_capacity(events.len());
-    let mut definitions = Vec::with_capacity(events.len());
-    let mut previous = String::new();
-    for (member, event) in fields.chunks_exact(FUNCTION_FIELDS).zip(events) {
-        let [identity, symbol, function, key] = member else {
-            return Err("malformed positioned Plan module member".into());
-        };
-        previous = member_order(identity, symbol, function, key, &previous)?;
-        if !canonical_digest(key) || !names.insert(*function) {
+    let mut names = HashSet::with_capacity(members.len());
+    let mut definitions = Vec::with_capacity(members.len());
+    for member in &members {
+        if !canonical_digest(&member.key) || !names.insert(member.function.as_str()) {
             return Err("positioned Plan page repeats a function or has a malformed member key".into());
         }
-        definitions.push(projected_definition(&event, &module, function, symbol, key)?);
+        let mut event = view.clone();
+        event.0 = view
+            .0
+            .slice(record_length(member.event.start), record_length(member.event.len()))
+            .ok_or("positioned Plan event extends outside its admitted page")?;
+        definitions.push(projected_definition(
+            &event,
+            &module,
+            &member.function,
+            &member.symbol,
+            &member.key,
+        )?);
     }
     Ok(definitions)
 }
@@ -477,8 +616,9 @@ mod tests {
     use super::{
         AdmittedDefinition, CompactAdmissionPin, Digest, MAX_PLAN_MODULE_FUNCTIONS, PLAN_MODULE_SCHEMA,
         PlanModuleFunction, PlanModuleValue, PlanSelectedModule, Sha256, WholeModuleAdmission, compact_admission_pin,
-        decode_plan_module, decode_whole_module_admission, encode_plan_module, encode_whole_module_admission,
-        projected_definition, read_positioned_plan_members, record_length,
+        decode_plan_module, decode_whole_module_admission, encode_plan_module, encode_plan_module_with_reuse,
+        encode_whole_module_admission, projected_definition, read_plan_module_directory, read_plan_module_reuse,
+        read_positioned_plan_members, record_length,
     };
     use crate::records::lowering_events::{
         AdmittedFunction, AdmittedModule, LoweringEvent, decode_lowering_event, decode_module_note,
@@ -486,8 +626,9 @@ mod tests {
     };
     use crate::wire::{take_materialized_binary_bytes, take_owned_text_copies};
     use crate::{
-        Function, Local, PlanFunctionRecord, PlanType, RvalueKind, TerminatorKind, assign, block,
-        decode_plan_function_record, encode_plan_function_record, encode_product, integer, place, plan_function_digest,
+        Function, Local, PlanFunctionRecord, PlanType, RvalueKind, TerminatorKind, WirePositions, assign, block,
+        decode_plan_function_record, encode_plan_function_record, encode_product, integer, open_lowering_event,
+        open_plan_function_record, place, place_mapped_product_record, place_product_record, plan_function_digest,
         source_span,
     };
     use internal_models_bindings::{
@@ -546,10 +687,49 @@ mod tests {
     fn admitted_plan_events_keep_their_immutable_backing() -> Result<(), String> {
         let function = projected_event()?;
         let event = function.event.clone();
-        let encoded = encode_plan_module(&PlanModuleValue {
+        let value = PlanModuleValue {
             module: "probe".into(),
             functions: vec![function],
-        })?;
+        };
+        let sealed = crate::PlanModuleReuse {
+            carriers: vec![crate::EnumDeclaration::new(
+                "probe_carrier".into(),
+                false,
+                Vec::new(),
+                Vec::new(),
+                source_span("probe.incn", 11, 5),
+            )],
+            context: format!("sha256:{}", "ab".repeat(32)),
+            members: vec![crate::PlanModuleReuseMember {
+                function: "probe_run".into(),
+                line: 1,
+                helpers: Vec::new(),
+                references: Vec::new(),
+            }],
+            externals: Vec::new(),
+            requests: Vec::new(),
+        };
+        let bytes = encode_plan_module_with_reuse(&value, &sealed.encode()?)?;
+        let backing = complete_view(&mapped_bytes(&bytes)?).ok_or("sealed module has no backing")?;
+        assert_eq!(decode_plan_module(&bytes)?, value);
+        assert_eq!(read_plan_module_directory(&backing)?.1[0].function, "probe_run");
+        let restored = read_plan_module_reuse(&backing)?.ok_or("sealed module lost reuse")?;
+        assert_eq!(restored.context, sealed.context);
+        assert_eq!(restored.carriers, sealed.carriers);
+        assert!(
+            encode_plan_module_with_reuse(
+                &PlanModuleValue {
+                    module: "probe".into(),
+                    functions: vec![PlanModuleFunction {
+                        function: "another".into(),
+                        ..value.functions[0].clone()
+                    }],
+                },
+                &sealed.encode()?
+            )
+            .is_err()
+        );
+        let encoded = encode_plan_module(&value)?;
         let _ = take_materialized_binary_bytes();
         let decoded = decode_plan_module(&encoded)?;
         assert_eq!(decoded.functions[0].event, event);
@@ -557,10 +737,7 @@ mod tests {
         let old_product = decode_plan_function_record(&old_event.product)?;
         let body_bytes = old_product.function.len();
         assert!(body_bytes > 0);
-        assert_eq!(
-            take_materialized_binary_bytes(),
-            event.len() + old_event.product.len() + body_bytes
-        );
+        assert_eq!(take_materialized_binary_bytes(), event.len());
 
         let owner = mapped_bytes(&encoded)?;
         let backing = complete_view(&owner).ok_or("fixture has no bounded module view")?;
@@ -587,6 +764,28 @@ mod tests {
         assert_eq!(source.get(offset..offset + kept.len()), Some(kept));
         assert_eq!(kept, event);
         assert_eq!(take_materialized_binary_bytes(), 0);
+
+        let (mut indexed_event, product) = open_lowering_event(&view)?;
+        assert!(indexed_event.product.is_empty());
+        assert_eq!(product.0.as_bytes(), old_event.product);
+        let (mut indexed_product, function) = open_plan_function_record(&product)?;
+        assert!(indexed_product.function.is_empty());
+        assert_eq!(function.0.as_bytes(), old_product.function);
+        let body_start = function.0.as_bytes().as_ptr().addr() - source.as_ptr().addr();
+        assert_eq!(
+            source.get(body_start..body_start + body_bytes),
+            Some(function.0.as_bytes())
+        );
+        assert_eq!(take_materialized_binary_bytes(), 0);
+        indexed_event.product = product.0.as_bytes().to_vec();
+        indexed_product.function = function.0.as_bytes().to_vec();
+        assert_eq!(indexed_event, old_event);
+        assert_eq!(indexed_product, old_product);
+        let placement = WirePositions::preserve();
+        let linked = std::collections::BTreeSet::new();
+        let mapped = place_mapped_product_record(&function, &placement)?;
+        let owned = place_product_record(&old_product.function, &placement)?;
+        assert_eq!(mapped.restore(&[], &linked)?, owned.restore(&[], &linked)?);
 
         for (count, bytes, reason) in [(2, 1_048_576, "arity_mismatch"), (1, 1, "limit_exceeded")] {
             let refused = binary_list_field_views(&admitted, &backing, &field, count, &mut budget(bytes)?)

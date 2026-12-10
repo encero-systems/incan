@@ -39,6 +39,8 @@ enum CoverageKey {
     Variant(Vec<String>),
     /// `Option`'s `None`, written as the `None` literal or the `None` constructor.
     OptionNone,
+    /// The sole value of the `None` type, written as the `None` literal.
+    Unit,
     /// One of the two `bool` literals.
     Bool(bool),
     /// The single constructor of a tuple.
@@ -94,7 +96,7 @@ impl CoverageConstructor {
     pub(super) fn missing_label(&self, partially_covered: bool) -> String {
         let name = match &self.key {
             CoverageKey::Variant(spellings) => spellings.first().cloned().unwrap_or_default(),
-            CoverageKey::OptionNone => constructors::as_str(ConstructorId::None).to_string(),
+            CoverageKey::OptionNone | CoverageKey::Unit => constructors::as_str(ConstructorId::None).to_string(),
             CoverageKey::Bool(value) => value.to_string(),
             CoverageKey::Tuple => String::new(),
             CoverageKey::Record(type_name) => type_name.clone(),
@@ -311,7 +313,7 @@ impl TypeChecker {
             (CoverageKey::Bool(expected), Pattern::Literal(Literal::Bool(value))) => {
                 (*expected == *value).then(Vec::new)
             }
-            (CoverageKey::OptionNone, Pattern::Literal(Literal::None)) => Some(Vec::new()),
+            (CoverageKey::OptionNone | CoverageKey::Unit, Pattern::Literal(Literal::None)) => Some(Vec::new()),
             (CoverageKey::OptionNone, Pattern::Constructor(name, _)) => {
                 let (_, variant) = Self::split_pattern_constructor_name(name.node.as_str());
                 (constructors::from_str(variant) == Some(ConstructorId::None)).then(Vec::new)
@@ -401,10 +403,13 @@ impl TypeChecker {
 
     /// Enumerate the constructors of a column type, or `None` when the checker cannot enumerate its values.
     ///
-    /// `bool`, `Option`, `Result`, tuples, retained native enums, source enums, models and classes are enumerable; an
-    /// enum's and a record's payload types are instantiated with the column's type arguments. Everything else
-    /// (scalars, unions, type parameters, opaque Rust types, newtypes) is not.
+    /// `None`, `bool`, `Option`, `Result`, tuples, retained native enums, source enums, models and classes are
+    /// enumerable; an enum's and a record's payload types are instantiated with the column's type arguments.
+    /// Everything else (scalars, unions, type parameters, opaque Rust types, newtypes) is not.
     fn coverage_constructors(&self, column: &ResolvedType) -> Option<Vec<CoverageConstructor>> {
+        if matches!(column, ResolvedType::Unit) {
+            return Some(vec![CoverageConstructor::unit(CoverageKey::Unit)]);
+        }
         if matches!(column, ResolvedType::Bool) {
             return Some(vec![
                 CoverageConstructor::unit(CoverageKey::Bool(true)),

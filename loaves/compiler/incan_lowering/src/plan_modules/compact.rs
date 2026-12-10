@@ -38,6 +38,23 @@ pub fn read_plan_module_admissions(
     products: &Path,
     selection: Option<&PlanModuleSelection>,
 ) -> Result<Vec<AuthenticatedWholeAdmission>, String> {
+    read_admissions(products, selection, true)
+}
+
+/// Authenticate the notes when lowering has already authenticated and projected their backing definitions.
+pub fn read_plan_module_admission_notes(
+    products: &Path,
+    selection: Option<&PlanModuleSelection>,
+) -> Result<Vec<AuthenticatedWholeAdmission>, String> {
+    read_admissions(products, selection, false)
+}
+
+/// Apply identical note, placement and selection checks to both sources of native definition inputs.
+fn read_admissions(
+    products: &Path,
+    selection: Option<&PlanModuleSelection>,
+    read_definitions: bool,
+) -> Result<Vec<AuthenticatedWholeAdmission>, String> {
     let directory = products.join("admissions");
     let paths = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
@@ -75,7 +92,11 @@ pub fn read_plan_module_admissions(
                 check_note_name(name, suffix, &note.module, true)?;
                 let selected = selected_positioned_module(selection, expected, &note)?;
                 no_sparse_placement(&entry.path())?;
-                let definitions = selected_module_definitions(products, selected, &frames)?;
+                let definitions = if read_definitions {
+                    selected_module_definitions(products, selected, &frames)?
+                } else {
+                    Vec::new()
+                };
                 let module = note.module.clone();
                 let replaced = compact.insert(
                     module,

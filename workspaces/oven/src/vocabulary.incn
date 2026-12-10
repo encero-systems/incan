@@ -15,13 +15,24 @@ from toolchain import Toolchain
 from unit import UnitDescription
 from unit_compiler import compile_prepared_unit
 from unit_freshness import Key, fingerprint, unit_key
-from bakery import bakery, claim, find, seal, staging, view
+from bakery import bakery, bind_library_fact, claim, find, seal, staging, view
 from bakery_roots import register_root
 from unit_publication import record_payload, record_verified_payload
 from vocabulary_policy import admit_vocabulary
 from compile_time_trust import cover_loaf, missing_stop
 from error_text import json_result
 from target_selection import cross_target
+
+
+model RegistrationUnit:
+    """The host program, its complete key, and the staged names of its products."""
+
+    program: UnitDescription
+    key: Key
+    identity: str
+    directory: Path
+    entry: str
+    import_module: str
 
 
 pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
@@ -39,25 +50,14 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
         return host_registration(admitted)
     # 1. The wrapper imports the authored entry, so the compiler checks its export and complete import closure.
     mut unit = admitted.clone()
-    directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("vocabulary")
-    directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
-    entry = entry_module(unit)?
-    wrapper = directory.joinpath("main.incn")
-    write_changed(wrapper, registration_main(entry))?
-    mut registration = unit.clone()
-    registration.source = wrapper.0
-    registration.source_root = unit.project_root
-    registration.package = unit.package
-    registration.kind = "program"
-    registration.program_entries = []
-    registration.vocabulary = true
-    registration.vocab = None
-    key = unit_key(registration, toolchain)?
+    registration = registration_unit(unit, toolchain)?
+    directory = registration.directory
+    key = registration.key
     output = directory.joinpath("register")
     metadata = directory.joinpath("registration.json")
     # 2. Descriptors are a bakery unit bound to native inputs, source imports and the produced descriptor's identity.
     store = bakery()?
-    identity = fingerprint(["incan.vocabulary-registration/1", key.digest])?
+    identity = registration.identity
     held = claim(store, identity)?
     if key.refusal == "":
         if view_registration(store, identity, directory)?:
@@ -72,7 +72,7 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
                 if unit.trust_stop == "":
                     unit.trust_stop = missing_stop(unit.package, unit.project_root)
                 return Ok(unit)
-    code = compile_prepared_unit(registration, toolchain, output, Some(key))?
+    code = compile_prepared_unit(registration.program, toolchain, output, Some(key))?
     if code != 0:
         return Err(f"vocabulary entry for {unit.package} was refused (exit {code})")
     record_payload(output, key.digest, key.provenance, key.refusal)?
@@ -80,7 +80,7 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
     payload = run_registration(output)?
     mut worker = JsonValue.null()
     if not nested(payload, "desugarer").is_null():
-        worker_unit = worker_description(registration, entry, directory)?
+        worker_unit = worker_description(registration.program, registration.import_module, directory)?
         worker_key = unit_key(worker_unit, toolchain)?
         executable = directory.joinpath("desugar")
         worker_code = compile_prepared_unit(worker_unit, toolchain, executable, Some(worker_key))?
@@ -89,15 +89,64 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
             return Err(f"{contract} ({worker_unit.package}; compiler {Path(toolchain.driver).name()})")
         worker = worker_metadata(executable, worker_key, nested(nested(payload, "desugarer"), "abi_version"))?
     prepared = JsonValue.object(
-        {"crate_path": JsonValue.string(entry.replace(".", "/") + ".incn"), "package_name": JsonValue.string(
-            unit.package,
-        ), "unit_identity": JsonValue.string(wire_digest(key)?), "metadata": payload, "worker": worker},
+        {
+            "crate_path": JsonValue.string(registration.entry.replace(".", "/") + ".incn"),
+            "package_name": JsonValue.string(unit.package),
+            "unit_identity": JsonValue.string(wire_digest(key)?),
+            "metadata": payload,
+            "worker": worker,
+        },
     )
     publish(metadata, json_text(prepared)?)?
     if key.refusal == "":
         bake_registration(store, identity, directory, unit)?
     unit.vocab = Some(metadata.0)
     return Ok(unit)
+
+
+pub def read_vocabulary(described: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
+    """Bind the matching published registration for source metadata without building or running a producer."""
+    if described.vocab_entry is None:
+        return Ok(described)
+    mut unit = admit_vocabulary(described)?
+    registration = registration_unit(unit, toolchain)?
+    store = bakery()?
+    if registration.key.refusal == "":
+        if let Some(fact) = find(store, registration.identity)?:
+            directory = bind_library_fact(store, fact)?
+            unit.vocab = Some(directory.joinpath("registration.json").0)
+            return Ok(unit)
+    return Err(f"{unit.package}: build the Loaf for {unit.profile} to publish its current vocabulary registration")
+
+
+def registration_unit(unit: UnitDescription, toolchain: Toolchain) -> Result[RegistrationUnit, str]:
+    """Derive the same host registration identity for the producer and every read-only caller."""
+    directory = Path(unit.project_root).joinpath("target/incan/vocabulary")
+    directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    entry = entry_module(unit)?
+    import_module = vocabulary_import_module(unit, entry)
+    wrapper = directory.joinpath("main.incn")
+    write_changed(wrapper, registration_main(import_module))?
+    mut program = unit.clone()
+    program.source = wrapper.0
+    program.kind = "program"
+    program.program_entries = []
+    program.vocabulary = true
+    program.vocab = None
+    key = unit_key(program, toolchain)?
+    identity = fingerprint(["incan.vocabulary-registration/1", key.digest])?
+    return Ok(RegistrationUnit(
+        program=program, key=key, identity=identity, directory=directory, entry=entry, import_module=import_module,
+    ))
+
+
+def vocabulary_import_module(unit: UnitDescription, entry: str) -> str:
+    """Name an entry in the authored source root there, or an external entry in the generated adapter's root."""
+    relative = entry.replace(".", "/")
+    path = Path(unit.project_root).joinpath(relative).0
+    if path.startswith(unit.source_root + "/"):
+        return "crate." + path[len(unit.source_root) + 1:].replace("/", ".")
+    return "crate." + entry
 
 
 def host_registration(described: UnitDescription) -> Result[UnitDescription, str]:

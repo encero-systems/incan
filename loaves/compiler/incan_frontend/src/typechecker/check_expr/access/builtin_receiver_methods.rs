@@ -394,7 +394,13 @@ impl TypeChecker {
         let element = arguments.first().cloned().unwrap_or(ResolvedType::Unknown);
         Some(match list_methods::from_str(call.method)? {
             list_methods::ListMethodId::Append => {
-                let clone_ty = arg_types.first().unwrap_or(&element);
+                let argument_ty = arg_types.first().unwrap_or(&element);
+                // A method result can carry the declaration's TypeVar for a binder that the local list
+                // annotation represents as a scoped placeholder. Use the store's spelling of the same binder.
+                let clone_ty = match self.generic_placeholder_name(&element) {
+                    Some(binder) if self.generic_placeholder_name(argument_ty) == Some(binder) => &element,
+                    _ => argument_ty,
+                };
                 if let Some(argument) = arg_types.first()
                     && !self.types_compatible(argument, &element)
                 {
@@ -417,7 +423,7 @@ impl TypeChecker {
                 };
                 let fresh = value.is_some_and(|value| self.is_fresh_value(value));
                 if !fresh && !self.is_copy_type(clone_ty) && !self.is_clone_type(clone_ty) {
-                    let element = self.diagnostic_type(clone_ty);
+                    let element = self.diagnostic_source_type(clone_ty);
                     if !value.is_some_and(|value| self.retain_appended_binding(call.span, value, &element)) {
                         self.errors
                             .push(errors::list_append_requires_clone(&element, call.span));

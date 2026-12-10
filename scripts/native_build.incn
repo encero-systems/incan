@@ -962,7 +962,7 @@ def tool_paths(context: NativeContext, name: str) -> Result[tuple[Path, Path, Pa
     return Err(f"unknown native tool: {name}")
 
 
-def project_name(manifest: Path) -> Result[str, str]:
+pub def project_name(manifest: Path) -> Result[str, str]:
     """Read the first project `name` declaration from a Loaf manifest."""
     text = read(manifest)?
     for line in text.split("\n"):

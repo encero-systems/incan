@@ -14,14 +14,6 @@ thread_local! {
     static REQUEST_PLAN: RefCell<Option<Arc<PlanReader>>> = const { RefCell::new(None) };
 }
 
-/// Preserve a typed plan refusal when an admitted external signature cannot name its native representation.
-pub(super) fn native_type_or_refuse<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Ty<'tcx> {
-    match types::native_type(tcx, ty) {
-        Ok(ty) => ty,
-        Err(error) => refuse(tcx, error),
-    }
-}
-
 /// Make compilation and typed failure handling usable again after a contained panic.
 pub(crate) fn recover() {
     COMPILATION.clear_poison();
@@ -61,6 +53,15 @@ pub(super) fn replace_active_plan(expected: &Arc<PlanReader>, reader: Arc<PlanRe
             }
             _ => Err(DriverError::State),
         }
+    })
+}
+
+/// Release the reader on the compiler thread after rustc leaves the global query context.
+pub(super) fn retire_active_plan() -> Result<(), DriverError> {
+    REQUEST_PLAN.with(|slot| {
+        let reader = slot.borrow_mut().take().ok_or(DriverError::State)?;
+        drop(reader);
+        Ok(())
     })
 }
 
@@ -244,7 +245,7 @@ fn record_main_signature<'tcx>(
     (stock, native): (rustc_middle::ty::PolyFnSig<'tcx>, rustc_middle::ty::PolyFnSig<'tcx>),
 ) {
     if std::env::var_os("INCAN_NATIVE_TIMING").as_deref() != Some(std::ffi::OsStr::new("incremental"))
-        || std::env::var_os("INCAN_NATIVE_FINGERPRINT_REPORT").is_none()
+        || incan_driver::invocation_inputs::setting("INCAN_NATIVE_FINGERPRINT_REPORT").is_none()
         || std::env::var_os("INCAN_ENGINE_TRACE").is_none()
     {
         return;

@@ -377,10 +377,22 @@ pub(super) fn discover_source_root_from_layout(base_dir: &Path) -> PathBuf {
     }
 }
 
-/// Resolve a module path under `source_root` to its source file, the way a crate-root import of it resolves; a
-/// standard package reaches its own `std.<root>` modules this way.
-pub fn resolve_source_module_path(source_root: &Path, segments: &[String]) -> Option<SourceModuleRef> {
-    resolve_first_source_candidate(source_root, Some(source_root), &[segments.to_vec()], &mut Vec::new())
+/// Resolve one of a standard package's own modules under its physical source root.
+///
+/// The caller checks namespace ownership and strips `std`. A directory's standard prelude and the namespace it
+/// defines share one logical module identity. Record each absent candidate before the chosen file.
+pub fn resolve_standard_source_module(
+    source_root: &Path,
+    segments: &[String],
+    probes: &mut Vec<PathBuf>,
+) -> Option<SourceModuleRef> {
+    let mut candidates = vec![segments.to_vec()];
+    if !segments.is_empty() && segments != [stdlib::STDLIB_PRELUDE_SEGMENT] {
+        let mut prelude = segments.to_vec();
+        prelude.push(stdlib::STDLIB_PRELUDE_SEGMENT.to_owned());
+        candidates.push(prelude);
+    }
+    resolve_first_source_candidate(source_root, Some(source_root), &candidates, probes)
 }
 
 /// Resolve the first candidate path that exists under `base`, appending each absent path looked for to `probes`.
@@ -395,11 +407,12 @@ pub(super) fn resolve_first_source_candidate(
             continue;
         }
         if let Some(file_path) = resolve_module_path_from_base(base, candidate, probes) {
-            let logical_segments = identity_root
-                .and_then(|root| logical_module_segments_from_file(root, &file_path))
+            let rooted_segments = identity_root.and_then(|root| logical_module_segments_from_file(root, &file_path));
+            let in_source_root = rooted_segments.is_some();
+            let logical_segments = rooted_segments
                 .or_else(|| logical_module_segments_from_file(base, &file_path))
                 .unwrap_or_else(|| candidate.clone());
-            return Some(SourceModuleRef::new(file_path, logical_segments));
+            return Some(SourceModuleRef::new(file_path, logical_segments, in_source_root));
         }
     }
     None

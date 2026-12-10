@@ -818,20 +818,55 @@ impl TypeChecker {
 
     /// Load the standard package declaration of each builtin trait among `supertraits` and their own
     /// supertraits, so [`Self::supertrait_info_for_methods`] can read it.
-    pub(super) fn load_builtin_supertrait_sources(&mut self, supertraits: &[(String, Vec<ResolvedType>)]) {
-        let mut pending = supertraits.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+    ///
+    /// A standard trait names its other supertraits in the module that declares it, as `Reconstruct` names `Walk`
+    /// in `std.reflection`. `owner` is the trait whose supertraits these are; a supertrait that is no builtin trait
+    /// loads from its standard namer's module into the same standard trait registry (#4308).
+    pub(super) fn load_builtin_supertrait_sources(
+        &mut self,
+        owner: Option<&TraitInfo>,
+        supertraits: &[(String, Vec<ResolvedType>)],
+    ) {
+        let named_in = owner.and_then(|info| self.standard_trait_declaring_module(info));
+        let mut pending = supertraits
+            .iter()
+            .map(|(name, _)| (name.clone(), named_in.clone()))
+            .collect::<Vec<_>>();
         let mut seen = HashSet::new();
-        while let Some(name) = pending.pop() {
+        while let Some((name, named_in)) = pending.pop() {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            if let Some(info) = self.standard_trait(&name) {
-                pending.extend(info.supertraits.iter().map(|(supertrait, _)| supertrait.clone()));
-            }
-            if let Some(info) = self.lookup_semantic_trait_info(&name) {
-                pending.extend(info.supertraits.iter().map(|(supertrait, _)| supertrait.clone()));
+            let standard = self
+                .standard_trait(&name)
+                .or_else(|| named_in.and_then(|module| self.standard_supertrait(&module, &name)));
+            let semantic = self.lookup_semantic_trait_info(&name).cloned();
+            for info in standard.iter().chain(semantic.iter()) {
+                let module = self.standard_trait_declaring_module(info);
+                pending.extend(
+                    info.supertraits
+                        .iter()
+                        .map(|(supertrait, _)| (supertrait.clone(), module.clone())),
+                );
             }
         }
+    }
+
+    /// Load a standard trait's supertrait that is no builtin trait from the standard module that names it, when that
+    /// declaration is itself a standard trait.
+    fn standard_supertrait(&mut self, module: &[String], name: &str) -> Option<TraitInfo> {
+        let info = self.loaf_trait(module, name)?;
+        self.standard_trait_declaring_module(&info)?;
+        self.standard_traits.insert(name.to_owned(), info.clone());
+        Some(info)
+    }
+
+    /// The standard module that declares a trait's slots, or `None` for a trait outside the standard packages.
+    fn standard_trait_declaring_module(&self, info: &TraitInfo) -> Option<Vec<String>> {
+        info.methods
+            .values()
+            .filter_map(|method| method.identity.as_ref())
+            .find_map(|identity| self.standard_declaring_module(identity))
     }
 
     /// Collect all properties from an instantiated trait and its supertraits with type arguments applied.

@@ -7,10 +7,10 @@ grammar section.
 
 from std.json import JsonValue
 from json_fields import array_value
-from std.vocab import DeclarationSurface, DslSurface, ScopedSurfaceDescriptor, ScopedSurfaceSyntax
+from error_text import json_result
 
 
-pub def api_markdown(api: JsonValue, vocabulary: list[DslSurface]) -> Result[str, str]:
+pub def api_markdown(api: JsonValue, vocabulary: Option[JsonValue]) -> Result[str, str]:
     """
     Render one checked API metadata package as Markdown.
 
@@ -30,35 +30,39 @@ pub def api_markdown(api: JsonValue, vocabulary: list[DslSurface]) -> Result[str
         output += f"## Module `{"::".join(texts(module.get("module_path"))?)}`\n\n"
         for declaration in items(module.get("declarations"))?:
             output += declaration_markdown(declaration)?
-    # 2. Keep the checked surface and the authored order of each descriptor list.
+    # 2. Keep the surface and the authored order of each published descriptor list.
     mut grammar = ""
-    for surface in vocabulary:
-        for declaration in surface.declarations:
-            grammar += declaration_grammar(declaration, "")
-        for fragment in surface.embedded_fragments:
-            key = grammar_code(fragment.key)
-            mode = grammar_code(fragment.submode.value())
+    mut surfaces: list[JsonValue] = []
+    if let Some(record) = vocabulary:
+        surfaces = items(record.get("dsl_surfaces"))?
+    for surface in surfaces:
+        for declaration in items(surface.get("declarations"))?:
+            grammar += declaration_grammar(declaration, "")?
+        for fragment in items(surface.get("embedded_fragments"))?:
+            key = grammar_code(text_or(fragment.get("key"), ""))
+            mode = grammar_code(text_or(fragment.get("submode"), ""))
             grammar += f"- embedded fragment {key} (mode {mode})\n"
-        for descriptor in surface.scoped_surfaces:
-            grammar += scoped_syntax_grammar(descriptor)
+        for descriptor in items(surface.get("scoped_surfaces"))?:
+            grammar += scoped_syntax_grammar(descriptor)?
     if grammar != "":
         output += "## Vocabulary\n\n" + grammar + "\n"
     return Ok(output)
 
 
-def scoped_syntax_grammar(descriptor: ScopedSurfaceDescriptor) -> str:
+def scoped_syntax_grammar(descriptor: JsonValue) -> Result[str, str]:
     """Render a registered glyph or leading-dot path with its stable key."""
-    key = grammar_code(descriptor.key)
-    match descriptor.syntax:
-        ScopedSurfaceSyntax.Glyph(spelling) =>
-            glyph = grammar_code(spelling)
-            return f"- {glyph} (scoped glyph {key})\n"
-        ScopedSurfaceSyntax.LeadingDotPath(minimum, maximum) =>
-            count = match maximum:
-                Some(limit) => f"{minimum} to {limit}"
-                None => f"{minimum} or more"
-
-            return f"- `.name` (scoped path {key}, {count} segments)\n"
+    key = grammar_code(text_or(descriptor.get("key"), ""))
+    syntax = field(descriptor, "syntax")
+    if let Some(glyph) = syntax.get("Glyph"):
+        spelling = grammar_code(text_or(glyph.get("spelling"), ""))
+        return Ok(f"- {spelling} (scoped glyph {key})\n")
+    bounds = json_result(syntax.require("LeadingDotPath"))?
+    minimum = json_result(field(bounds, "min_segments").expect_int())?
+    maximum = field(bounds, "max_segments")
+    mut count = f"{minimum} or more"
+    if not maximum.is_null():
+        count = f"{minimum} to {json_result(maximum.expect_int())?}"
+    return Ok(f"- `.name` (scoped path {key}, {count} segments)\n")
 
 
 def grammar_code(text: str) -> str:
@@ -72,18 +76,23 @@ def grammar_code(text: str) -> str:
     return f"{delimiter} {text} {delimiter}"
 
 
-def declaration_grammar(declaration: DeclarationSurface, indent: str) -> str:
+def declaration_grammar(declaration: JsonValue, indent: str) -> Result[str, str]:
     """Render a declaration, then its clauses and nested declarations in source order."""
-    spelling = " ".join([declaration.keyword] + declaration.compound_tokens)
+    spelling = grammar_spelling(declaration)?
     mut grammar = f"{indent}- `{spelling}`\n"
-    for clause in declaration.clauses:
-        clause_spelling = " ".join([clause.keyword] + clause.compound_tokens)
-        kind = clause.body_kind.value().lower()
-        cardinality = clause.cardinality.value().lower()
+    for clause in items(declaration.get("clauses"))?:
+        clause_spelling = grammar_spelling(clause)?
+        kind = text_or(clause.get("body_kind"), "").lower()
+        cardinality = text_or(clause.get("cardinality"), "").lower()
         grammar += f"{indent}  - `{clause_spelling}` ({kind}, {cardinality})\n"
-    for nested in declaration.declarations:
-        grammar += declaration_grammar(nested, indent + "  ")
-    return grammar
+    for nested in items(declaration.get("declarations"))?:
+        grammar += declaration_grammar(nested, indent + "  ")?
+    return Ok(grammar)
+
+
+def grammar_spelling(descriptor: JsonValue) -> Result[str, str]:
+    """Render the keyword and any ordered compound tokens of a declaration or clause."""
+    return Ok(" ".join([text_or(descriptor.get("keyword"), "")] + texts(descriptor.get("compound_tokens"))?))
 
 
 def declaration_markdown(declaration: JsonValue) -> Result[str, str]:

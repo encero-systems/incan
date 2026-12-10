@@ -252,7 +252,7 @@ def compiled_output_controls(source: str) -> Result[None, str]:
     match decode_compiled_body_row(legacy[0].clone()).map_err((_) => "legacy namespace decode")?:
         CompiledBodyOutput.Namespace(decoded) => assert decoded.call_contracts is None
         _ => return Err("legacy namespace row lost")
-    mut scoped = value
+    mut scoped = value.clone()
     scoped.scope_names = ["main", "str"]
     assert encoded_body_rows(CompiledBodyOutputs(values=[scoped], fallbacks=[])).is_err()
     scoped.dependency_reads = []
@@ -264,7 +264,7 @@ def compiled_output_controls(source: str) -> Result[None, str]:
     assert encoded_body_rows(CompiledBodyOutputs(values=[scoped], fallbacks=[])).is_err()
     scoped.scope_names = ["main", "str\talias"]
     assert encoded_body_rows(CompiledBodyOutputs(values=[scoped], fallbacks=[])).is_err()
-    mut supplied = namespace
+    mut supplied = namespace.clone()
     supplied.call_contracts = Some([SettledCallContract(target="provider", digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", reader="supplier#1", owner="stable/supplier")])
     encoded = encoded_body_rows(
         CompiledBodyOutputs(namespaces=[supplied], values=[value], fallbacks=[fallback, identityless]),

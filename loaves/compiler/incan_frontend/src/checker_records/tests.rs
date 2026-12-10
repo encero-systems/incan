@@ -95,7 +95,7 @@ fn provider_index_with_identities(
         .collect();
     let manifest = LibraryManifest::from_checked_exports("provider", "0.1.0", &exports);
     let directory = tempfile::tempdir()?;
-    std::fs::write(directory.path().join("provider.incnlib"), manifest.to_json_string()?)?;
+    manifest.write_checked_interface(&directory.path().join("provider.incnlib"))?;
     let entry = LoafIndex::dependency("provider", "provider", directory.path())?;
     Ok((Arc::new(LoafIndex::new([entry])?), directory, identities))
 }

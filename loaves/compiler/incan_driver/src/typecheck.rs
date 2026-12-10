@@ -20,6 +20,7 @@ use incan_frontend::module::{ExportedSymbol, exported_symbols};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::{
     CBindingDescriptor, DependencyInterfacePreparationCache, ModuleDependencyInterface, TypeCheckInfo,
+    VocabularyPackage,
 };
 use incan_frontend::{diagnostics, typechecker};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
@@ -42,10 +43,8 @@ pub struct TypecheckedModules {
     pub namespace_package_roots: std::collections::BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     /// The checked headers of complete Body IR namespaces admitted in this pass.
     pub lowering_namespaces: Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
-    /// Modules admitted whole by their namespace header, aligned with `type_infos`: checking read no frame of theirs
-    /// beyond the interfaces it installed, so their Body IR, witnesses and package roots are still to be read by a
-    /// consumer that lowers them.
-    pub header_admitted: Vec<bool>,
+    /// Selected headers aligned with `type_infos`. Checking installs only the interfaces its consumers use.
+    pub header_admitted: Vec<Option<incan_frontend::checker_records::GraphNamespaceAdmission>>,
     /// Non-fatal parser and typechecker diagnostics, for reports that expose them.
     ///
     /// Ordered by module, then by parser-before-typechecker within each module, so a machine-readable report is
@@ -102,6 +101,7 @@ pub(crate) fn typecheck_modules(
         unit,
         loaves,
         own_standard_package,
+        vocabulary_package: vocabulary_package(unit, modules, own_standard_package),
         package,
         graph_body_records,
         body_reuse,
@@ -231,6 +231,7 @@ struct CheckContext<'a> {
     unit: &'a UnitDescription,
     loaves: &'a Arc<LoafIndex>,
     own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
+    vocabulary_package: Option<Arc<VocabularyPackage>>,
     package: Option<&'a str>,
     graph_body_records: &'a incan_frontend::checker_records::GraphBodyRecords,
     body_reuse: &'a dyn crate::session::CallableBodySource,
@@ -245,6 +246,37 @@ struct CheckContext<'a> {
     memory_trace: bool,
 }
 
+/// Select the same source-module domain the vocabulary's library publishes, excluding unrelated adapter scripts.
+fn vocabulary_package(
+    unit: &UnitDescription,
+    modules: &[ParsedModule],
+    standard: Option<&StandardPackageNamespacePolicy>,
+) -> Option<Arc<VocabularyPackage>> {
+    unit.vocab_entry.as_ref()?;
+    let script = unit.source_root.join("main.incn");
+    let library = unit.source_root.join("lib.incn");
+    let modules = modules
+        .iter()
+        .filter(|module| {
+            module.file_path.starts_with(&unit.source_root)
+                && module.file_path != script
+                && !unit.excluded_sources.contains(&module.file_path)
+                && (module.file_path == library
+                    || standard.is_none_or(|policy| {
+                        module
+                            .path_segments
+                            .first()
+                            .is_some_and(|root| policy.namespace_roots.contains(&root.as_str()))
+                    }))
+        })
+        .map(|module| module.path_segments.clone())
+        .collect();
+    Some(Arc::new(VocabularyPackage {
+        name: unit.package.clone(),
+        modules,
+    }))
+}
+
 /// What one typecheck pass produces, module by module.
 struct CheckProducts {
     defer_warnings: bool,
@@ -256,7 +288,7 @@ struct CheckProducts {
     namespace_bodies: Vec<Option<incan_semantics_core::body_ir::BodyIrModule>>,
     namespace_package_roots: std::collections::BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     lowering_namespaces: Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
-    header_admitted: Vec<bool>,
+    header_admitted: Vec<Option<incan_frontend::checker_records::GraphNamespaceAdmission>>,
     dependency_interfaces: Vec<Option<Arc<ModuleDependencyInterface>>>,
 }
 
@@ -287,6 +319,9 @@ impl CheckContext<'_> {
         checker.set_not_prepared_loaves(self.not_prepared.clone());
         if let Some(policy) = self.own_standard_package {
             checker.set_own_standard_package(policy);
+        }
+        if let Some(package) = &self.vocabulary_package {
+            checker.set_vocabulary_package(Arc::clone(package));
         }
         checker.set_graph_body_records(self.graph_body_records.clone());
         checker
@@ -363,9 +398,8 @@ impl CheckContext<'_> {
                 let info = Arc::new(checker.into_type_info());
                 input_checks.extend(info.call_overlap_checks());
                 products.callable_inputs.record(idx, input_checks);
-                if products.defer_warnings {
-                    products.callable_inputs.record_migration(idx, &info);
-                }
+                products.callable_inputs.record_place_aliases(idx, &info);
+                if products.defer_warnings {}
                 if info.c_abi.bindings.is_empty()
                     && let (Some(cache), Some(interface), Some(warnings)) =
                         (retained, products.dependency_interfaces[idx].as_ref(), warnings)
@@ -503,7 +537,7 @@ impl CheckProducts {
             namespace_bodies: Vec::with_capacity(count),
             namespace_package_roots: std::collections::BTreeSet::new(),
             lowering_namespaces: Vec::new(),
-            header_admitted: vec![false; count],
+            header_admitted: vec![None; count],
             dependency_interfaces: vec![None; count],
         }
     }
@@ -527,9 +561,9 @@ impl CheckProducts {
                 self.namespace_package_roots
                     .extend(record.header.package_roots.iter().cloned());
             }
-            NamespaceAdmission::Header(_) => {
+            NamespaceAdmission::Header(header) => {
                 self.namespace_bodies.push(None);
-                self.header_admitted[idx] = true;
+                self.header_admitted[idx] = Some(header);
             }
         }
     }
@@ -543,7 +577,7 @@ impl CheckProducts {
         self.type_infos.push(Arc::clone(&entry.type_info));
         self.callable_inputs
             .record(index, entry.type_info.call_overlap_checks().collect());
-        self.callable_inputs.record_migration(index, &entry.type_info);
+        self.callable_inputs.record_place_aliases(index, &entry.type_info);
         self.namespace_bodies.push(None);
     }
 
@@ -604,10 +638,10 @@ fn trace_typecheck_memory(enabled: bool, stage: &str, module: &Path, dependencie
     if !enabled {
         return;
     }
-    let footprint = incan_platform::current_process_footprint()
+    let footprint = incan_platform_clock::current_process_footprint()
         .map(|bytes| bytes.to_string())
         .unwrap_or_else(|error| format!("unavailable:{error}"));
-    let live = incan_platform::current_process_live_allocated()
+    let live = incan_platform_clock::current_process_live_allocated()
         .map(|bytes| bytes.to_string())
         .unwrap_or_else(|error| format!("unavailable:{error}"));
     incan_frontend::trace_line!(
@@ -853,8 +887,8 @@ fn restore_dependency_interfaces(
         return restore(selected, &parent, loaves);
     }
     let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let jobs = std::env::var("INCAN_JOBS")
-        .ok()
+    let jobs = crate::invocation_inputs::setting("INCAN_JOBS")
+        .and_then(|value| value.into_string().ok())
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(MAX_WORKERS);
     let workers = available.min(jobs).clamp(1, MAX_WORKERS);

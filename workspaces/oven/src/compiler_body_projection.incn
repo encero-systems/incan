@@ -2,7 +2,7 @@
 records selected from a recreated projection, and the dependency read, span and signature keys they expose."""
 
 from std.fs import Path
-from std.environ import get_or
+from request_environment import get_or
 from compiler_executable_metadata import typed_owner_metadata
 from pub::internal_models.executable_body_wire import prepare_executable_owner_reader
 from pub::incan_platform.store import Snapshot, get
@@ -19,7 +19,6 @@ from compiler_source_projection import (
     SourceProjectionRecord,
     compiled_owner_source,
     project_source,
-    signature_record,
 )
 from compiler_projection_cache import (
     cached_editable_dependency_header_record,
@@ -58,7 +57,9 @@ pub def projection_refusal_mode() -> Result[ProjectionRefusalMode, str]:
     return Err("OVEN_BODY_REFUSALS must be default or list")
 
 
-pub def projection_refusals(unit: UnitDescription, origin: str, values: list[CompiledBodyValue]) -> list[str]:
+pub def projection_refusals(
+    unit: UnitDescription, origin: str, values: list[CompiledBodyValue], project_sources: Borrowed[Dict[str, str]],
+) -> list[str]:
     """Preflight every body and editable-source dependency projection, retaining one refusal per reference."""
     mut refusals: list[str] = []
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
@@ -91,7 +92,7 @@ pub def projection_refusals(unit: UnitDescription, origin: str, values: list[Com
                             )
                             Ok(_) => pass
                 None =>
-                    match project_dependency_module(unit, dependency.module):
+                    match project_dependency_module(project_sources, dependency.module):
                         Err(reason) => refusals.append(
                             dependency_projection_refusal(reason, value.module, value.name, value.identity, dependency),
                         )
@@ -106,10 +107,9 @@ pub def projection_refusals(unit: UnitDescription, origin: str, values: list[Com
                                         dependency,
                                     ),
                                 )
-                                Ok(_) =>
-                                    match project_signature_record(
-                                        unit,
-                                        origin,
+                                Ok(projection) =>
+                                    match dependency_owner(
+                                        projection,
                                         dependency.module,
                                         dependency.name,
                                         dependency.identity,
@@ -373,40 +373,18 @@ pub def dependency_projection_refusal(
     return (error + f"; body_owner={owner_module}:{owner_name}; body_identity={owner_identity}" + f"; reference_subject={dependency.reference_subject}")
 
 
-def project_signature_record(
-    unit: UnitDescription,
-    origin: str,
-    module: str,
-    name: str,
-    identity: str,
-) -> Result[SourceProjectionRecord, str]:
-    """Bind a checked project callee to its body-independent source header under its stable identity."""
-    projection = source_projection(unit, origin, project_dependency_module(unit, module)?)?
-    return Ok(signature_record(dependency_owner(projection, module, name, identity)?))
-
-
 pub def dependency_signature_key(
     projections: Borrowed[Dict[str, SourceProjection]],
-    unit: UnitDescription,
-    origin: str,
+    project_sources: Borrowed[Dict[str, str]],
     dependency: CompiledBodyDependencyRead,
-    editable_packages: list[str],
 ) -> Result[Option[RecordKey], str]:
     """Expose each editable callee's signature as a direct checker and lowering invalidation dependency."""
-    match dependency.package:
-        None =>
-            return Ok(
-                Some(
-                    cached_project_signature_record(
-                        projections,
-                        unit,
-                        dependency.module,
-                        dependency.name,
-                        dependency.identity,
-                    )?.key,
-                ),
-            )
-        Some(_) => return Ok(None)
+    if dependency.package is not None:
+        return Ok(None)
+    record = cached_project_signature_record(
+        projections, project_sources, dependency.module, dependency.name, dependency.identity,
+    )?
+    return Ok(Some(record.key))
 
 
 pub def root(encoded: bytes) -> Result[str, str]:

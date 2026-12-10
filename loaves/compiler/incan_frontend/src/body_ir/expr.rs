@@ -321,7 +321,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             bir::Constant::None => {
                 let place =
                     self.materialize_operand_to_place(bir::Operand::Constant(constant), ty.clone(), scope, span, out);
-                return self.source_place_operand(place, &ty);
+                return self.source_place_operand(place, &ty, span);
             }
             _ if ty == IncanType::Primitive(IncanPrimitiveType::FrozenBytes) => ty,
             _ => return bir::Operand::Constant(constant),
@@ -383,6 +383,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
+        if let Some(token) = self.type_info.expressions.vocabulary_helper_tokens.get(&expr.span) {
+            return Some(bir::Operand::Constant(bir::Constant::Bytes(token.clone())));
+        }
         if let Some(value) = self.type_info.c_abi.enum_value_for_access(expr.span) {
             return Some(bir::Operand::Constant(bir::Constant::Int(value)));
         }
@@ -434,15 +437,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         out,
                     );
                 };
-                self.source_place_operand(place, &ty)
+                self.source_place_operand(place, &ty, span)
             }
             ast::Expr::Literal(lit) => bir::Operand::Constant(lower_checked_literal(lit, &self.resolve_ty(expr.span))),
             ast::Expr::Paren(inner) | ast::Expr::BracketCallee(inner) => self.lower_expr_to_operand(inner, scope, out),
             ast::Expr::Field(base, name) => self.lower_field_value(expr, base, name, scope, span, out),
             ast::Expr::Index(base, index) => {
-                if let Some(super::CompoundIndexRead::Projection(place)) = self.take_compound_index_read(expr.span) {
+                if let Some(super::CompoundPlaceRead::Projection(place)) = self.take_compound_place_read(expr.span) {
                     let ty = self.resolve_ty(expr.span);
-                    return self.source_place_operand(place, &ty);
+                    return self.source_place_operand(place, &ty, span);
                 }
                 if let Some(call) = self.type_info.rust.checked_calls.get(&expr.span).cloned() {
                     return self.lower_checked_native_index(base, index, &call, expr.span, scope, out);
@@ -452,7 +455,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 let index_operand = self.lower_checked_index_operand(base, index, scope, out);
                 place.projection.push(bir::PlaceElem::Index(Box::new(index_operand)));
                 let ty = self.resolve_ty(expr.span);
-                self.source_place_operand(place, &ty)
+                self.source_place_operand(place, &ty, span)
             }
             ast::Expr::Slice(base, slice) => self.lower_slice(base, slice, expr.span, scope, out),
             ast::Expr::Unary(ast::UnaryOp::Neg, inner) => {
@@ -551,7 +554,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(value) = self.model_constant_operand(&place, scope, span, out) {
             return value;
         }
-        self.source_place_operand(place, &ty)
+        self.source_place_operand(place, &ty, span)
     }
 
     /// Lower a field's checked callable, property, enum, module or projected value before retaining ownership facts.
@@ -564,6 +567,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if let Some(super::CompoundPlaceRead::Projection(place)) = self.take_compound_place_read(expr.span) {
+            let ty = self.resolve_ty(expr.span);
+            return self.source_place_operand(place, &ty, span);
+        }
         if self
             .type_info
             .expressions
@@ -624,14 +631,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             if let Some(constant) = self.checked_constant(&place, &ty) {
                 return self.checked_constant_operand(constant, ty, scope, span, out);
             }
-            return self.source_place_operand(place, &ty);
+            return self.source_place_operand(place, &ty, span);
         }
         let mut place = self.lower_checked_field_base(base, expr.span, scope, out);
         place
             .projection
             .extend(self.lower_checked_field_projections(base, name, expr.span));
         let ty = self.resolve_ty(expr.span);
-        self.source_place_operand(place, &ty)
+        self.source_place_operand(place, &ty, span)
     }
 
     /// Materialize an already selected function item as a capture-free partial and retain its callable storage.
@@ -762,7 +769,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             // A `__getitem__` hook returns a value; it is not a projection of its receiver.
             ast::Expr::Index(base, index) if self.type_info.resolved_operator_call(expr.span).is_none() => {
-                if let Some(super::CompoundIndexRead::Projection(place)) = self.take_compound_index_read(expr.span) {
+                if let Some(super::CompoundPlaceRead::Projection(place)) = self.take_compound_place_read(expr.span) {
                     return place;
                 }
                 // Written order: the indexed value, then the index (#3886).

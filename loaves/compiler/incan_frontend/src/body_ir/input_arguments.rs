@@ -124,7 +124,6 @@ impl BodyBuilder<'_, '_> {
             (Some(CheckedInputSource::Place { root, fields, elements }), false) => {
                 let place = self.lower_expr_to_place(receiver, scope, out);
                 self.authenticate_input_place(&place, &root, &fields, &elements)?;
-                self.consume_input_source_read(receiver, &place);
                 let place = self.through_borrow_local(place, access);
                 let fact = if checked.exclusive {
                     bir::OwnershipFact::MutBorrow
@@ -231,7 +230,12 @@ impl BodyBuilder<'_, '_> {
                     let place = self.lower_expr_to_place(expression, scope, out);
                     self.authenticate_input_place(&place, &root, &fields, &elements)?;
                     let place = self.through_borrow_local(place, argument.access);
-                    self.explicit_place_operand(place, &ty, argument.access, expression)?
+                    if argument.access == IncanInputAccess::Inferred && argument.copies_if_overlapping {
+                        // Keep the checked ordinary read available for call-copy settlement before its owner moves.
+                        self.source_place_operand(place, &ty, hir_span(expression.span))
+                    } else {
+                        self.explicit_place_operand(place, &ty, argument.access, expression)?
+                    }
                 }
                 Some(CheckedInputSource::CarriedLocal) => {
                     return Err("explicit input argument cannot use a retained carrier local proof".into());
@@ -344,32 +348,48 @@ impl BodyBuilder<'_, '_> {
 
     /// Confirm `place` is the checked source place of an explicit input: a local whose identity is `root`, entered
     /// through a whole borrow local's dereference when there is one, then exactly the checked `fields`, with an index
-    /// at each of the `elements` positions. Any other storage is an error.
+    /// or the checked structural tuple field at each of the `elements` positions.
     pub(super) fn authenticate_input_place(
         &self,
         place: &bir::Place,
         root: &CanonicalSymbolId,
         fields: &[CanonicalSymbolId],
-        elements: &[usize],
+        elements: &[(usize, Option<usize>)],
     ) -> Result<(), String> {
-        let local = place
-            .local_id()
-            .and_then(|id| self.locals.get(id.index()))
-            .ok_or("explicit input has no local owner storage")?;
-        // RFC 164: a place reached through a whole native borrow local starts with that borrow's dereference.
-        let through_borrow = usize::from(
-            matches!(place.projection.first(), Some(bir::PlaceElem::Deref))
-                && matches!(local.ty, IncanType::Ref(_) | IncanType::RefMut(_)),
-        );
-        if local.identity.as_deref() != Some(root)
-            || place.projection.len() != fields.len() + elements.len() + through_borrow
-        {
+        let place = self.indexed_alias_source(place);
+        let (identity, through_borrow) = if let Some(global) = place.global() {
+            (Some(&global.identity), 0)
+        } else {
+            let local = place
+                .local_id()
+                .and_then(|id| self.locals.get(id.index()))
+                .ok_or("explicit input has no owner storage")?;
+            // A whole native reference local adds its physical dereference before the checked projections.
+            let through_borrow = usize::from(
+                matches!(place.projection.first(), Some(bir::PlaceElem::Deref))
+                    && matches!(local.ty, IncanType::Ref(_) | IncanType::RefMut(_)),
+            );
+            (local.identity.as_deref(), through_borrow)
+        };
+        if identity != Some(root) || place.projection.len() != fields.len() + elements.len() + through_borrow {
             return Err("explicit input storage differs from its checked source owner".into());
         }
         let mut fields = fields.iter();
         for (position, projection) in place.projection.iter().enumerate().skip(through_borrow) {
-            if elements.contains(&position) {
-                if !matches!(projection, bir::PlaceElem::Index(_)) {
+            if let Some((_, tuple_slot)) = elements.iter().find(|(at, _)| *at == position) {
+                let expected = match (tuple_slot, projection) {
+                    (None, bir::PlaceElem::Index(_)) => true,
+                    (
+                        Some(slot),
+                        bir::PlaceElem::Field {
+                            name,
+                            canonical: None,
+                            structural: true,
+                        },
+                    ) => name.parse::<usize>() == Ok(*slot),
+                    _ => false,
+                };
+                if !expected {
                     return Err("explicit input storage differs from its checked element projection".into());
                 }
             } else {
@@ -432,7 +452,6 @@ impl BodyBuilder<'_, '_> {
                 return Err("ordinary non-Copy input requires its inferred access proof".into());
             }
         };
-        self.consume_input_source_read(expression, &place);
         Ok(bir::Operand::place(place, fact, last_use))
     }
 

@@ -37,7 +37,7 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     source = root.joinpath("src").joinpath("main.incn")
     io_result(source.parent().mkdir(true, true))?
     io_result(source.write_text("def main() -> int:\n    return 1\n", "utf-8", "strict", None))?
-    unit = UnitDescription(
+    mut unit = UnitDescription(
         source=source.0, project_root=root.0, source_root=source.parent().0, package="app", version="0.1.0",
         profile="debug", declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[],
         c_headers=[],
@@ -73,12 +73,11 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     same = prepare_captured_source_inputs(published.snapshot, begin(published.snapshot), unit, inputs, "compiler-a")?
     assert generation not in same.keys, "the writing compiler's capture reported a compiler change"
     assert body_owners_reading(published.snapshot, same.keys, CHECKER_PROFILE)? == []
-    mut changed_rust = unit
-    changed_rust.rust_facts_context = "another admitted Rust generation"
+    unit.rust_facts_context = "another admitted Rust generation"
     edited = prepare_captured_source_inputs(
         published.snapshot,
         begin(published.snapshot),
-        changed_rust,
+        unit,
         inputs,
         "compiler-a",
     )?

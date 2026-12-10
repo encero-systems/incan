@@ -5,6 +5,7 @@ use super::{
     RustPathMethodCall, RustTraitAssoc, RustTypeInfo, TraitCandidate, TypeChecker, contextual_integer_literal_fits,
     numerics, render_resolved_type_as_rust_arg,
 };
+use incan_lang::lang::traits::TraitId;
 
 impl TypeChecker {
     /// Keep impl and method binders in distinct scopes when both declarations use the same source name.
@@ -381,6 +382,21 @@ impl TypeChecker {
         if has_receiver != value_receiver {
             return None;
         }
+        if let Some(trait_path) = trait_path
+            && let Some(metadata) = self.rust_item_metadata_for_path(trait_path)
+            && let RustItemKind::Trait(trait_info) = &metadata.kind
+            && let Some(arguments) = selected.arguments.get(1..1 + trait_info.type_params.len())
+            && self.refuse_disproved_native_trait(
+                &selected.self_type,
+                trait_path,
+                arguments,
+                Some(call.receiver_expr),
+                &selected.path,
+                call.span,
+            )
+        {
+            return Some(ResolvedType::Unknown);
+        }
         if let Some(result) = self.watch_open_rust_trait_result(&call, &selected) {
             return Some(result);
         }
@@ -739,6 +755,20 @@ impl TypeChecker {
         call: &RustPathMethodCall<'_>,
         selected: TraitCandidate,
     ) -> Option<()> {
+        if call.method == "clone"
+            && let Some((trait_path, _)) = selected.path.rsplit_once("::")
+            && self.rust_trait_matches(trait_path, TraitId::Clone)
+            && self.refuse_disproved_native_trait(
+                &selected.self_type,
+                trait_path,
+                &[],
+                Some(call.receiver_expr),
+                &selected.path,
+                call.span,
+            )
+        {
+            return Some(());
+        }
         let has_receiver = Self::rust_signature_has_receiver(&selected.signature);
         let mut parameters = self
             .type_info

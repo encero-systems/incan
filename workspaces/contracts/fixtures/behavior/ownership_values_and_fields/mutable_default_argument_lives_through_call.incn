@@ -1,0 +1,26 @@
+# behavior: an omitted mutable default owns fresh storage through the call that borrows it (#4253).
+# expect-stdout:
+#   1
+#   1
+#   1
+#   2
+
+class Counter:
+    value: int = 0
+
+    pub def advance(mut self) -> int:
+        self.value += 1
+        return self.value
+
+
+def next(mut counter: Counter = Counter()) -> Result[int, str]:
+    return Ok(counter.advance())
+
+
+def main() -> Result[None, str]:
+    println(next()?)
+    println(next()?)
+    mut counter = Counter()
+    println(next(counter)?)
+    println(next(counter)?)
+    return Ok(None)

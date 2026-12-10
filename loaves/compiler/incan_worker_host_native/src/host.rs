@@ -6,11 +6,15 @@
 //! caller required teardown after one activation. Between requests the worker waits on its socket without polling and
 //! decides for itself: it retires once it has been idle for its idle period, or once nothing can reach it any more.
 
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use incan_worker_host_bindings::{
-    Clock, Connection, Emitter, Listener, SocketFile, bound_reads, bound_writes, close_connection,
-    connection_descriptor, dial, emit_activation, listen, open_emitter, peer_uid, poll_listener, reachable,
+    Clock, Connection, Emitter, Listener, Operation, SocketFile, bound_reads, bound_writes, close_connection,
+    connection_descriptor, dial, emit_worker_operation, listen, open_emitter, peer_uid, poll_listener, reachable,
     receive_frame, send_frame, socket_file, socket_owner, trace_begin, wait_for_caller, withdraw,
 };
 
@@ -21,8 +25,9 @@ use crate::lifecycle::{
 };
 use crate::protocol::{Admission, CompileRequest, MISMATCH, Reply, WorkerCommand, admit, ready_frame, reply_frame};
 use crate::record_protocol::{RecordAdmission, RecordMessage, accept_record_reply, admit_record, record_frame};
+use crate::retention::{Retention, Selection};
 
-/// The seconds a connected caller has to send its request, and to take the reply.
+/// An incoming activation has no authenticated caller lifetime. Bound its request and reply I/O.
 const READ_SECONDS: u64 = 5;
 const WRITE_SECONDS: u64 = 10;
 /// Lower-only bounds for tests and constrained machines, both read once by [`lowered`] when the worker starts: each
@@ -68,6 +73,53 @@ pub enum WorkerActivation {
     Idle,
 }
 
+/// Data the host accepts for one invocation and the executable consumes with that invocation.
+#[derive(Default)]
+pub struct ActivationContext {
+    /// The request's issuing Oven, which may reopen staged peer data for this compiler.
+    pub oven: String,
+    /// The request's absolute temporary directory.
+    pub temporary: String,
+    /// The request's compiler-side settings.
+    pub environment: BTreeMap<String, String>,
+    /// The record request's absolute snapshot authority.
+    pub authority: String,
+}
+
+impl ActivationContext {
+    /// Read the context before admitting the existing typed compile or record message.
+    fn decode(frame: &[u8]) -> Result<(Self, &[u8]), String> {
+        let Some(end) = frame.iter().position(|byte| *byte == b'\n') else {
+            return Err("compiler activation context is missing".to_owned());
+        };
+        let (schema, oven, temporary, authority, environment): (
+            String,
+            String,
+            String,
+            String,
+            BTreeMap<String, String>,
+        ) = serde_json::from_slice(&frame[..end]).map_err(|error| format!("compiler activation context: {error}"))?;
+        if schema != "incan.compiler-activation/1" {
+            return Err("compiler activation context version mismatch".to_owned());
+        }
+        if ![&oven, &temporary, &authority]
+            .into_iter()
+            .all(|path| path.is_empty() || path.starts_with('/'))
+        {
+            return Err("compiler activation context paths must be absolute".to_owned());
+        }
+        Ok((
+            Self {
+                oven,
+                temporary,
+                authority,
+                environment,
+            },
+            &frame[end + 1..],
+        ))
+    }
+}
+
 /// What waiting for a caller ended with.
 enum Waited {
     Caller(Connection),
@@ -86,6 +138,7 @@ pub struct WorkerHost {
     policy: Lifecycle,
     active: Option<Connection>,
     active_record: Option<RecordMessage>,
+    context: Option<ActivationContext>,
     retire_after: bool,
     /// Whether the open activation only reads sources, which the footprint policy holds only to its ceiling.
     active_light: bool,
@@ -95,9 +148,17 @@ pub struct WorkerHost {
     activation_clock: Option<Clock>,
     /// Whether this idle period's idle turn was handed out; the next activation starts a new period.
     idle_released: bool,
+    /// The home-wide idle charge, absent for hosts constructed directly by protocol clients.
+    retention: Option<Retention>,
+    /// A native claim protects the activation even after its caller's slot lock is dropped.
+    activation_lock: Option<File>,
 }
 
 impl WorkerHost {
+    /// Transfer the context of the admitted activation to the executable, leaving nothing in the host.
+    pub fn take_context(&mut self) -> Option<ActivationContext> {
+        self.context.take()
+    }
     /// The explicit home this resident worker was started to serve.
     pub fn selected_home(&self) -> String {
         self.home.clone()
@@ -179,10 +240,12 @@ impl WorkerHost {
         if self.retire_after {
             self.retire(Retirement::ActivationComplete);
         }
+        self.finish_retention(footprint);
         if let Some(caller) = self.active.take() {
             self.answer(caller, &settled.reply);
         }
         self.active_record = None;
+        self.activation_lock = None;
     }
 
     /// Apply ordinary worker lifetime policy, then send the already validated record reply.
@@ -193,10 +256,41 @@ impl WorkerHost {
         if let Some(reason) = settled.retirement {
             self.retire(reason);
         }
+        self.finish_retention(footprint);
         if let Some(caller) = self.active.take() {
             self.answer_record(caller, &reply);
         }
         self.active_record = None;
+        self.activation_lock = None;
+    }
+
+    /// Apply the idle budget only after the compiler has finished and cleaned up its activation.
+    fn finish_retention(&mut self, footprint: i64) {
+        if self.phase != Phase::Serving {
+            return;
+        }
+        self.update_retention(|retention| retention.retain(footprint));
+    }
+
+    /// Refresh the idle charge when the compiler has dropped retained pages between requests.
+    pub fn refresh_idle_footprint(&mut self, footprint: i64) {
+        self.update_retention(|retention| retention.refresh(footprint));
+    }
+
+    /// Withdraw this worker when the home cannot retain it; preserve the reason before any reply.
+    fn update_retention(&mut self, update: impl FnOnce(&Retention) -> io::Result<bool>) {
+        if let Some(retention) = &self.retention {
+            match update(retention) {
+                Ok(true) => {}
+                Ok(false) => self.retire(Retirement::Budget),
+                Err(error) => {
+                    let _ = retention.report(&format!(
+                        "compiler worker retired: idle memory accounting failed ({error})"
+                    ));
+                    self.retire(Retirement::Budget);
+                }
+            }
+        }
     }
 
     /// End the unsafe worker and close its caller without inventing a reply from another request's set.
@@ -207,12 +301,13 @@ impl WorkerHost {
             hang_up(&caller);
         }
         self.active_record = None;
+        self.activation_lock = None;
     }
 
     /// Flush one activation before its reply, so the caller's request span encloses the worker record.
     fn finish_observation(&mut self) {
         if let (Some(emitter), Some(clock)) = (&self.observer, &self.activation_clock) {
-            emit_activation(emitter, clock);
+            emit_worker_operation(emitter, clock, &Operation::DriverRequest, "activation".to_owned());
         }
         self.activation_clock = None;
     }
@@ -236,6 +331,10 @@ impl WorkerHost {
     fn connection(&mut self) -> Waited {
         let mut reachability = Instant::now();
         while self.phase == Phase::Serving {
+            if self.retention.as_ref().is_some_and(Retention::withdrawing) {
+                self.retire(Retirement::Budget);
+                return Waited::Closed;
+            }
             match poll_listener(&mut self.listener) {
                 Ok(Some(found)) => return Waited::Caller(found),
                 Ok(None) => {}
@@ -284,23 +383,69 @@ impl WorkerHost {
     /// own user is served; a frame that is not a request is refused; a request of another protocol or generation
     /// retires the worker; an admitted request opens the activation.
     fn receive(&mut self, connection: Connection) -> Option<WorkerActivation> {
+        let activity = match &self.retention {
+            Some(retention) => match retention.protect_activation() {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) | Err(_) => {
+                    self.retire(Retirement::Budget);
+                    return None;
+                }
+            },
+            None => None,
+        };
+        let activation = self.receive_protected(connection);
+        if activation.is_some() {
+            self.activation_lock = activity;
+        }
+        activation
+    }
+
+    /// Authenticate and decode one caller while the native activity guard excludes idle retirement.
+    fn receive_protected(&mut self, connection: Connection) -> Option<WorkerActivation> {
         let mut caller = connection;
         bound_reads(&mut caller, READ_SECONDS);
-        bound_writes(&caller, WRITE_SECONDS);
+        bound_writes(&mut caller, WRITE_SECONDS);
         if !self.served_peer(&caller) {
             hang_up(&caller);
             return None;
         }
-        let payload = match receive_frame(&caller) {
+        let socket_clock = trace_begin(self.observer.is_some());
+        let received = receive_frame(&caller);
+        if let (Some(emitter), Some(clock)) = (&self.observer, socket_clock) {
+            emit_worker_operation(emitter, &clock, &Operation::WorkerSocketIo, "read request".to_owned());
+        }
+        let payload = match received {
             Err(reason) => {
                 self.answer(caller, &Reply::Refused(reason));
                 return None;
             }
             Ok(payload) => payload,
         };
-        match admit_record(&payload, &self.generation) {
+        let (context, payload) = if self.retention.is_some() {
+            match ActivationContext::decode(&payload) {
+                Ok((context, payload)) => (Some(context), payload),
+                Err(reason) => {
+                    self.answer(caller, &Reply::Refused(reason));
+                    return None;
+                }
+            }
+        } else {
+            (None, payload.as_slice())
+        };
+        let activation = self.admit_payload(caller, payload);
+        if activation.is_some() {
+            self.context = context;
+        }
+        activation
+    }
+
+    /// Route the authenticated activation's payload through its compiler or record protocol.
+    fn admit_payload(&mut self, caller: Connection, payload: &[u8]) -> Option<WorkerActivation> {
+        match admit_record(payload, &self.generation) {
             RecordAdmission::Admitted(request) => {
-                self.open(caller, false, false);
+                if !self.open(caller, false, false) {
+                    return None;
+                }
                 self.active_record = Some(request.clone());
                 Some(WorkerActivation::Record(request))
             }
@@ -314,7 +459,7 @@ impl WorkerHost {
                 hang_up(&caller);
                 None
             }
-            RecordAdmission::NotRecordProtocol => self.receive_compile(caller, &payload),
+            RecordAdmission::NotRecordProtocol => self.receive_compile(caller, payload),
         }
     }
 
@@ -332,7 +477,9 @@ impl WorkerHost {
                 None
             }
             Admission::Admitted(request) => {
-                self.open(caller, request.retire_after, request.command.light());
+                if !self.open(caller, request.retire_after, request.command.light()) {
+                    return None;
+                }
                 self.active_editor = request.command == WorkerCommand::Check
                     && request
                         .arguments
@@ -353,11 +500,22 @@ impl WorkerHost {
     }
 
     /// Open an activation for this caller: the caller stays connected until its activation is answered.
-    fn open(&mut self, caller: Connection, retire_after: bool, light: bool) {
+    fn open(&mut self, caller: Connection, retire_after: bool, light: bool) -> bool {
+        if let Some(retention) = &self.retention
+            && let Err(error) = retention.activate()
+        {
+            self.retire(Retirement::Budget);
+            self.answer(
+                caller,
+                &Reply::Refused(format!("compiler worker idle memory accounting: {error}")),
+            );
+            return false;
+        }
         self.activation_clock = trace_begin(self.observer.is_some());
         self.active = Some(caller);
         self.retire_after = retire_after;
         self.active_light = light;
+        true
     }
 
     /// Whether the OS reports the caller as the user this worker serves.
@@ -387,7 +545,10 @@ impl WorkerHost {
         if self.phase == Phase::Serving {
             withdraw(&self.socket);
         }
-        if matches!(reason, Retirement::Unsafe | Retirement::ActivationComplete) {
+        if matches!(
+            reason,
+            Retirement::Unsafe | Retirement::ActivationComplete | Retirement::Budget
+        ) {
             self.phase = Phase::Ended;
             return;
         }
@@ -396,8 +557,9 @@ impl WorkerHost {
 }
 
 /// Start the worker host of `--resident SOCKET GENERATION READY HOME [SNAPSHOT_AUTHORITY]`. The endpoints and the
-/// home are absolute, because the worker leaves its caller's directory; its own directory is the root.
-pub fn start(arguments: &[String]) -> Result<WorkerHost, String> {
+/// home are absolute, because the worker leaves its caller's directory; its own directory is the root. The
+/// startup footprint is the launch's initial idle-budget admission charge.
+pub fn start(arguments: &[String], footprint: i64) -> Result<WorkerHost, String> {
     if !(4..=5).contains(&arguments.len()) {
         return Err("usage: --resident SOCKET GENERATION READY SOCKET_DIRECTORY [SNAPSHOT_AUTHORITY]".to_owned());
     }
@@ -412,7 +574,7 @@ pub fn start(arguments: &[String]) -> Result<WorkerHost, String> {
         authority = selected.clone();
     }
     std::env::set_current_dir("/").map_err(|error| format!("cannot leave the starting directory: {error}"))?;
-    host_for(&HostSettings {
+    let settings = HostSettings {
         socket: arguments[0].clone(),
         generation: arguments[1].clone(),
         ready: arguments[2].clone(),
@@ -427,7 +589,29 @@ pub fn start(arguments: &[String]) -> Result<WorkerHost, String> {
             )
         },
         owner: None,
-    })
+    };
+    bind_host(&settings, retention_selection(&settings.ready)?, footprint)
+}
+
+/// Read the launcher-owned settings beside readiness, outside the environment visible to compiled code.
+fn retention_selection(ready: &str) -> Result<Option<Selection>, String> {
+    let path = format!("{ready}.retention");
+    let encoded = match fs::read(&path) {
+        Ok(encoded) => encoded,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("compiler worker retention settings: {error}")),
+    };
+    let (root, bytes, slot, report): (String, u64, String, String) =
+        serde_json::from_slice(&encoded).map_err(|error| format!("compiler worker retention settings: {error}"))?;
+    if !root.starts_with('/') || !slot.starts_with('/') || !report.starts_with('/') {
+        return Err("compiler worker retention paths must be absolute".to_owned());
+    }
+    Ok(Some(Selection {
+        root: PathBuf::from(root),
+        bytes,
+        slot,
+        report: PathBuf::from(report),
+    }))
 }
 
 /// The resident worker's explicit home, for its native executable entry.
@@ -438,6 +622,11 @@ pub fn selected_home(host: &WorkerHost) -> String {
 /// A listening worker host: bind the private socket, polled, remember the exact file it created and the home it
 /// belongs to, and tell the starting process the worker listens.
 pub fn host_for(settings: &HostSettings) -> Result<WorkerHost, String> {
+    bind_host(settings, None, -1)
+}
+
+/// Set up the endpoint and any idle-memory registration before telling the starter it can submit.
+fn bind_host(settings: &HostSettings, selection: Option<Selection>, footprint: i64) -> Result<WorkerHost, String> {
     let listener = listen(&settings.socket, false)?;
     let bound = socket_file(settings.socket.clone(), settings.home.clone())?;
     let home = if settings.snapshot_authority.is_empty() {
@@ -446,7 +635,7 @@ pub fn host_for(settings: &HostSettings) -> Result<WorkerHost, String> {
         settings.snapshot_authority.clone()
     };
     let owner = settings.owner.unwrap_or_else(|| socket_owner(&bound));
-    let host = WorkerHost {
+    let mut host = WorkerHost {
         generation: settings.generation.clone(),
         phase: Phase::Serving,
         home,
@@ -456,6 +645,7 @@ pub fn host_for(settings: &HostSettings) -> Result<WorkerHost, String> {
         policy: lifecycle(settings.bounds),
         active: None,
         active_record: None,
+        context: None,
         retire_after: false,
         active_light: false,
         active_editor: false,
@@ -463,7 +653,29 @@ pub fn host_for(settings: &HostSettings) -> Result<WorkerHost, String> {
         observer: worker_observer(),
         activation_clock: None,
         idle_released: false,
+        retention: None,
+        activation_lock: None,
     };
+    if let Some(selection) = selection {
+        let clock = trace_begin(host.observer.is_some());
+        let admitted = Retention::register(selection, settings.socket.clone()).and_then(|retention| {
+            retention.admit(footprint, &settings.ready)?;
+            Ok(retention)
+        });
+        if let (Some(emitter), Some(clock)) = (&host.observer, clock) {
+            emit_worker_operation(emitter, &clock, &Operation::WorkerBudgetAdmission, "startup".to_owned());
+        }
+        match admitted {
+            Ok(retention) => host.retention = Some(retention),
+            Err(error) => {
+                host.retire(Retirement::Budget);
+                let reason = format!("compiler worker idle memory admission: {error}");
+                // The starter only reads this private readiness receipt after reaping this child.
+                let _ = fs::write(PathBuf::from(&settings.ready).with_extension("failed"), &reason);
+                return Err(reason);
+            }
+        }
+    }
     // A worker that cannot announce itself is never sent a request.
     if !settings.ready.is_empty() {
         let announcing = dial(&settings.ready)?;

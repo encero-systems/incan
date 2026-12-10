@@ -4,7 +4,7 @@ toolchain's libraries, and rustc invocation.
 """
 
 from rust::std::env::consts import OS
-from std.environ import get_or
+from request_environment import get_or
 from apple_sdk import sdk_paths, selected_sdk
 from compiler_facts import admit_fact, fact_identity
 from frozen_inputs import observation as admitted_observation
@@ -172,6 +172,11 @@ pub model RustBuild:
 pub def rust_output(project: Path, profile: str) -> Path:
     """Where a project's Rust units and the receipt of its last build are stored for a profile."""
     return project.joinpath("target").joinpath("incan").joinpath("rust").joinpath(output_profile(profile))
+
+
+pub def rust_library_view(output: Path, facet: LocalFacet, declared: RustFacet, profile: str) -> Path:
+    """Locate a local Rust library's build view for both production and admission."""
+    return output.joinpath(f"{declared.crate_name}-{facet_slot(facet, profile)}")
 
 
 pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:

@@ -287,6 +287,44 @@ pub def test_release_builds_use_the_selected_path_loaf_version() -> Result[None,
     return stopped
 
 
+pub def test_a_source_reexport_reads_the_selected_path_loaf_declaration() -> Result[None, str]:
+    """A release rebuild follows a facade call's declaration when an unrelated path Loaf body moves it."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    provider = (
+        "pub def untouched() -> str:\n    return \"a\"\n\n"
+        + "pub def compare(left: int, right: int) -> int:\n    return left - right\n"
+    )
+    main = "from facade import compare\n\ndef main() -> None:\n    println(compare(1, 2))\n"
+    app = write_path_dependency(root, provider, main)?
+    module = root.joinpath("lib/src/lib.incn")
+    write(app.joinpath("src/facade.incn"), "pub from pub::pathlib import compare\n")?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("store")
+    output = root.joinpath("out")
+    source = app.joinpath("src/main.incn")
+    assert build_facade_probe(binary, source, output, store)? == b"-1\n"
+    write(module, provider.replace("return \"a\"", "return \"a longer dependency edit\""))?
+    assert build_facade_probe(binary, source, output, store)? == b"-1\n"
+    return stop_example_engine(binary, store)
+
+
+def build_facade_probe(binary: str, source: Path, output: Path, store: Path) -> Result[bytes, str]:
+    """Build and launch the fixture through the selected Bakery."""
+    built = Command
+        .new(binary)
+        .args(["build", source.0, output.0, "--profile", "release"])
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))?
+    if not built.status.success():
+        return Err(built.stderr.decode().unwrap_or("<non-UTF-8 build diagnostics>"))
+    launched = Command.new(output.joinpath("pathapp").0).output().map_err((error) => str(error))?
+    if not launched.status.success():
+        return Err(launched.stderr.decode().unwrap_or("<non-UTF-8 program diagnostics>"))
+    return Ok(launched.stdout)
+
+
 def exercise_release_versions(root: Path, binary: str, warm: Path, fresh: Path) -> Result[None, str]:
     """
     1. Release-build a program that passes a model from its project library to a path Loaf.
@@ -342,6 +380,64 @@ def release_version_run(binary: str, source: Path, store: Path) -> Result[tuple[
         return Err(f"release run: status={outcome.status.code()} stdout={output} stderr={diagnostics}")
     report = command_proof(outcome.stdout)?
     return Ok(("\n".join(output.split("\n")[1:]), report))
+
+
+pub def test_release_builds_rebind_a_moved_path_loaf_type_across_source_trees() -> Result[None, str]:
+    """
+    # behavior: A release build accepts a moved path Loaf type after reusing an unchanged namespace (#3574).
+
+    1. Build the first tree's entry to retain its helper's namespace.
+    2. Compare the second tree's release execution in the warm and fresh Bakeries.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    warm = root.joinpath("warm")
+    fresh = root.joinpath("fresh")
+    first = moved_type_fixture(root.joinpath("first"), "")?
+    second = moved_type_fixture(root.joinpath("second"), "# Move the declaration without changing its signature.\n")?
+
+    # 1. The first entry reaches the helper without reading the model in its own body.
+    assert release_tree_output(binary, first, "prime", warm)? == "40\n"
+
+    # 2. The second entry passes its own spelling of the model to the provider's signature.
+    assert release_tree_output(binary, second, "main", fresh)? == "42\n"
+    assert release_tree_output(binary, second, "main", warm)? == "42\n"
+    return Ok(None)
+
+
+def moved_type_fixture(root: Path, leading_comment: str) -> Result[Path, str]:
+    """Write the same workspace with the imported model at the selected byte position."""
+    imported = "from pub::pathlib.store import Snapshot, lease\n"
+    app = write_path_dependency(
+        root,
+        "import store\n",
+        imported + "from helper import marker\n\ndef pin(view: Snapshot) -> int:\n    return lease(view)\n\n"
+        + "def main() -> None:\n    println(pin(Snapshot(number=2)) + marker())\n",
+    )?
+    write(app.joinpath("src/helper.incn"), imported + "\npub def marker() -> int:\n    return 40\n")?
+    write(app.joinpath("src/prime.incn"), "from helper import marker\n\ndef main() -> None:\n    println(marker())\n")?
+    write(
+        root.joinpath("lib/src/store.incn"),
+        leading_comment + "pub model Snapshot:\n    pub number: int\n\n"
+        + "pub def lease(view: Snapshot) -> int:\n    return view.number\n",
+    )?
+    return Ok(app)
+
+
+def release_tree_output(binary: str, app: Path, entry: str, store: Path) -> Result[str, str]:
+    """Run an entry through the installed command with the selected Bakery and report a refusal verbatim."""
+    outcome = Command
+        .new(binary)
+        .current_dir(app.0)
+        .env("INCAN_BAKERY", store.0)
+        .args(["run", f"src/{entry}.incn", "--profile", "release"])
+        .output()
+        .map_err((error) => str(error))?
+    if not outcome.status.success():
+        errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+        return Err(f"release entry {entry} refused: {errors}")
+    return Ok(str(from_utf8(outcome.stdout).map_err((error) => str(error))?))
 
 
 def class_dependency_fixture(root: Path, member: bool = true) -> Result[Path, str]:

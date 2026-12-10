@@ -1,0 +1,26 @@
+"""A provider with a helper reference checked during its build."""
+
+import crate.lib as api
+from std.vocab import (
+    DeclarationSurface,
+    DesugarError,
+    DesugarOutput,
+    DesugarRequest,
+    DesugarResponse,
+    DslSurface,
+    IncanExpr,
+    VocabRegistration,
+)
+
+
+pub def library_vocab() -> VocabRegistration:
+    """Register the recipe expression."""
+    declaration = DeclarationSurface.named("recipe").with_statement_body().desugars_to_expression()
+    surface = DslSurface.on_import("recipes").with_declaration(declaration)
+    return VocabRegistration.new().with_surface(surface).with_desugarer()
+
+
+pub def desugar(request: DesugarRequest) -> Result[DesugarResponse, DesugarError]:
+    """Return a call to the referenced helper."""
+    callee = IncanExpr.helper(b"helper", request.node.span())
+    return Ok(DesugarResponse(output=DesugarOutput.Expression(IncanExpr.call(callee, []))))

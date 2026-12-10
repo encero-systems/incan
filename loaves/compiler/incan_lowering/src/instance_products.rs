@@ -10,22 +10,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use incan_mir_plan_native::{
     CHECKED_MEMBER_INSTANCE, ExternalFunction, Function, UnitNominals, decode_instance_request, encode_instance_request,
 };
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault};
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
 use incan_semantics_core::{
-    CompilerNodeId, IncanCallableParam, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
-    encode_incan_symbol_identity,
+    CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
+    decode_incan_symbol_identity, encode_incan_symbol_identity,
 };
 use internal_models_native::compiler_records::RUNTIME_INSTANCE_IDENTITY;
 use sha2::{Digest, Sha256};
 
-use crate::checked_values::location;
 use crate::compiler_record_adapters::{checked_type, checked_type_matches_native, native_checked_type};
 use crate::nominal_frames::closed_type;
 use crate::nominal_records::retain_named_scalar;
-use crate::plan_product_inputs::{graph_owner, linked_crates, ordinary_product_inputs, producer_generation};
+use crate::plan_product_inputs::{
+    ProductInputs, graph_owner, linked_crates, ordinary_product_inputs, producer_generation, recorded_frame,
+    signed_template,
+};
 use crate::program_context::ProgramContext;
 use crate::scalar_store::{ProductEvent, report_scalar, report_scalar_refusal, reported, retained_scalar};
 use crate::trace_channel::frame_product;
@@ -35,6 +36,8 @@ use crate::type_parameters::{Instance, request_instance};
 const INSTANCE_FUNCTION: &str = "incan.instance-function/2";
 /// A checker-qualified member name and exact closed receiver frame in a generic request.
 const MEMBER_REQUEST: &str = "incan.member-instance-request/1:";
+/// An already authenticated dependency's exact member and checked receiver.
+const DEPENDENCY_MEMBER_REQUEST: &str = "incan.dependency-member-instance-request/1:";
 /// The toolchain Loaf whose generics lowering instantiates for list and copy operations.
 const RUNTIME_LIBRARY: &str = "incan_native_runtime";
 /// Stands in for a checker witness in a runtime generic's instance key; its checked meaning is keyed beside it.
@@ -69,8 +72,11 @@ pub struct InstanceSource<'a> {
 /// A freshly lowered closed instance: its function, runtime demand, synthesized frames and its own requests.
 pub type LoweredInstance<'a> = (&'a Function, &'a [ExternalFunction], &'a [Function], &'a [Instance]);
 
-/// A closed instance's product key inputs, generic positions and event identity.
-type InstanceKey = (Vec<String>, Vec<(i64, i64)>, String);
+/// A located instance product and the exact declaration identity used for its event.
+pub struct InstanceKey<'a> {
+    inputs: ProductInputs<'a>,
+    identity: String,
+}
 
 /// Name a free generic request without source coordinates, preserving its existing wire.
 ///
@@ -117,13 +123,16 @@ pub fn encode_requests(
         .collect()
 }
 
-/// Member frames need a unique current receiver; stored module requests keep their existing encoding.
+/// Select the checked source or frozen dependency member at its unique current receiver.
 fn encode_selected_request(
     request: &Instance,
     context: &BodyIrModule,
     program: &ProgramContext,
 ) -> Result<Vec<u8>, String> {
     if graph_owner(&request.body) {
+        if let Some(frame) = recorded_frame(&program.recorded, &request.body)? {
+            return encode_named_request(request, &frame.declaration);
+        }
         return request_identity(request);
     }
     let id = request
@@ -131,6 +140,25 @@ fn encode_selected_request(
         .canonical
         .as_ref()
         .ok_or("generic member has no checked identity")?;
+    if matches!(id.origin, SymbolOrigin::Package { .. })
+        && !program
+            .recorded
+            .has_source_roster(&crate::classes::body_module_identity(&request.body)?)
+    {
+        let frame = dependency_member_frame(&request.body).ok_or("generic dependency member has no checked frame")?;
+        let position = dependency_member_position(context, program, id, &frame)
+            .ok_or("generic dependency member has no unique checked receiver")?;
+        if context.bodies.get(position) != Some(&request.body) {
+            return Err("generic dependency member request selects another checked frame".into());
+        }
+        return encode_named_request(
+            request,
+            &format!(
+                "{DEPENDENCY_MEMBER_REQUEST}{}|{frame}",
+                encode_incan_symbol_identity(id)
+            ),
+        );
+    }
     let owner = program
         .member_owners
         .get(id)
@@ -142,6 +170,65 @@ fn encode_selected_request(
         return Err("generic member request selects another checked frame".into());
     }
     encode_named_request(request, &format!("{MEMBER_REQUEST}{owner}|{frame}"))
+}
+
+/// Qualify a dependency template by its checked callable shape and closing bindings. A nongeneric method can
+/// still be a lazy instance when the method belongs to a generic receiver.
+fn dependency_member_frame(body: &Body) -> Option<String> {
+    let canonical = body.canonical.as_ref()?;
+    if canonical.namespace != SymbolNamespace::Member
+        || canonical.kind != SemanticSourceTargetKind::Method
+        || !matches!(canonical.origin, SymbolOrigin::Package { .. })
+        || (body.type_parameters.is_empty()
+            && body.nominal_instantiation.is_empty()
+            && body.trait_default_instantiation.is_none())
+        || !body
+            .nominal_instantiation
+            .iter()
+            .all(|binding| closed_type(&binding.argument))
+    {
+        return None;
+    }
+    let inputs = (
+        &body.type_parameters,
+        &body.nominal_instantiation,
+        body.declaring_receiver_type(),
+        &body.params,
+        &body.return_type,
+        &body.implements,
+        &body.callable_representation,
+        &body.checked_input_profile,
+    );
+    match &body.trait_default_instantiation {
+        Some(adoption) => semantic_digest(&(inputs, &adoption.receiver_type, &adoption.arguments)),
+        None => semantic_digest(&inputs),
+    }
+    .ok()
+}
+
+/// Restore a frozen dependency request only at the independently selected and uniquely matching template.
+fn dependency_member_position(
+    context: &BodyIrModule,
+    program: &ProgramContext,
+    identity: &CanonicalSymbolId,
+    frame: &str,
+) -> Option<usize> {
+    let mut matching = program
+        .body_indices
+        .positions(identity)
+        .iter()
+        .copied()
+        .filter(|&position| {
+            context
+                .bodies
+                .get(position)
+                .filter(|body| body.canonical.as_ref() == Some(identity))
+                .and_then(dependency_member_frame)
+                .as_deref()
+                == Some(frame)
+        });
+    let position = matching.next()?;
+    matching.next().is_none().then_some(position)
 }
 
 /// Derive the receiver discriminator from its checked ordered owner bindings, independent of the method body.
@@ -188,11 +275,15 @@ pub fn restore_requests(
     let mut restored = Vec::new();
     for row in encoded {
         let (declaration, authored, slots, original) = decode_instance_request(row).ok()?;
-        let position = if let Some(member) = declaration.strip_prefix(MEMBER_REQUEST) {
+        let position = if let Some(member) = declaration.strip_prefix(DEPENDENCY_MEMBER_REQUEST) {
+            let (identity, frame) = member.rsplit_once('|')?;
+            let identity = decode_incan_symbol_identity(identity).ok()??;
+            dependency_member_position(context, program?, &identity, frame)?
+        } else if let Some(member) = declaration.strip_prefix(MEMBER_REQUEST) {
             let (owner, frame) = member.rsplit_once('|')?;
             member_position(context, program?, owner, frame)?
         } else {
-            template_position(context, &declaration)?
+            template_position(context, program, &declaration)?
         };
         let mut arguments = Vec::with_capacity(authored.len());
         for ty in &authored {
@@ -205,52 +296,44 @@ pub fn restore_requests(
 
 /// Read a closed instance's product when its generic body and request identity are unchanged.
 ///
-/// 1. Key the instance by its generic body's witness and the request identity; an unkeyable instance has none.
-/// 2. Restore the product at the template's current node positions, with the requests it carries.
-/// 3. Report it as a reuse, unless an earlier pass of this request already reported it.
+/// Restore the product at the template's current node positions with the requests it carries. Report the reuse
+/// unless an earlier pass of the request already reported it.
 pub fn reused_instance(
     products: &InstanceProducts,
     context: &BodyIrModule,
     program: &ProgramContext,
-    request: &Instance,
-    body: &Body,
-    frame: &InstanceSource<'_>,
+    InstanceKey { inputs, identity }: &InstanceKey<'_>,
     nominals: &UnitNominals,
 ) -> Result<Option<InstanceProduct>, String> {
-    // 1. The generic must have a current checker witness and a unique request identity.
-    let Some((inputs, positions, identity)) = instance_key(products, context, program, request, frame)? else {
-        return Ok(None);
-    };
     // A runtime retry drains the instances again. The first pass already reused or retained this product and reported
     // which, so the retry restores the same product and keeps that verdict.
-    let settled = reported(products.report.as_deref(), &inputs)?;
-    let current = location(&body.span, frame.source, frame.file);
-    // 2. A missing or stale product, or a generic it requests that is gone, is an ordinary miss.
+    let settled = reported(products.report.as_deref(), &inputs.key)?;
+    // A missing or stale product, or a generic it requests that is gone, is an ordinary miss.
     let Some((function, runtime, references, frames, encoded)) = retained_scalar(
         &products.directory,
-        &inputs,
+        &inputs.key,
         nominals,
         &products.linked,
         None,
-        Some(&current),
-        &positions,
+        Some(&inputs.span),
+        &inputs.positions,
     ) else {
         return Ok(None);
     };
     let Some(requests) = restore_requests(&encoded, context, Some(program)) else {
         return Ok(None);
     };
-    // 3. Only the first pass that reads the product counts it.
+    // Only the first pass that reads the product counts it.
     if !settled {
         let event = ProductEvent {
             products: &products.directory,
-            inputs: &inputs,
-            identity: &identity,
+            inputs: &inputs.key,
+            identity,
             function: &function.name,
             reused: true,
             runtime: runtime.len(),
             references: &references,
-            positions: &positions,
+            positions: &inputs.positions,
             module: "",
         };
         report_scalar(products.report.as_deref(), &event)?;
@@ -271,74 +354,71 @@ pub fn retain_instance_product(
     products: &InstanceProducts,
     context: &BodyIrModule,
     program: &ProgramContext,
-    request: &Instance,
+    key: Result<&InstanceKey<'_>, &str>,
     (function, runtime, frames, pending): LoweredInstance<'_>,
-    frame: &InstanceSource<'_>,
     nominals: &UnitNominals,
 ) -> Result<(), String> {
     let report = products.report.as_deref();
-    let Some((inputs, positions, identity)) = instance_key(products, context, program, request, frame)? else {
-        return report_scalar_refusal(
-            report,
-            "",
-            &function.name,
-            "generic instance has no checked body witness",
-        );
+    let InstanceKey { inputs, identity } = match key {
+        Ok(key) => key,
+        Err(reason) => return report_scalar_refusal(report, "", &function.name, reason),
     };
     frame_product("lowered", "instance", &function.name);
     let encoded = match encode_requests(pending, context, program) {
         Ok(encoded) => encoded,
-        Err(reason) => return report_scalar_refusal(report, &identity, &function.name, &reason),
+        Err(reason) => return report_scalar_refusal(report, identity, &function.name, &reason),
     };
     match retain_named_scalar(
         &products.directory,
-        &inputs,
+        &inputs.key,
         function,
         runtime,
         nominals,
-        &positions,
+        &inputs.positions,
         frames,
         &encoded,
     ) {
         Ok(references) => {
             let event = ProductEvent {
                 products: &products.directory,
-                inputs: &inputs,
-                identity: &identity,
+                inputs: &inputs.key,
+                identity,
                 function: &function.name,
                 reused: false,
                 runtime: runtime.len(),
                 references: &references,
-                positions: &positions,
+                positions: &inputs.positions,
                 module: "",
             };
             report_scalar(report, &event)
         }
-        Err(reason) => report_scalar_refusal(report, &identity, &function.name, &reason),
+        Err(reason) => report_scalar_refusal(report, identity, &function.name, &reason),
     }
 }
 
 /// Key one closed instance by its generic body's witness and request identity, with the generic's positions.
+/// The inner refusal is a valid lowered instance without a reusable product. The outer error means a checked input
+/// could not be read and stops the compile.
 ///
-/// A generic of the toolchain's runtime Loaf has no checker witness: no consumer checks its published body. It keys by
-/// its own checked meaning under the installed producer instead, and its event names the generic as a runtime
-/// instance.
-fn instance_key(
+/// A governed dependency body has already been checked by its producer. Its own checked meaning and the selected
+/// provider generation anchor its native product when the consumer has no authored witness for that body.
+pub fn instance_key<'a>(
     products: &InstanceProducts,
     context: &BodyIrModule,
-    program: &ProgramContext,
+    program: &'a ProgramContext,
     request: &Instance,
     frame: &InstanceSource<'_>,
-) -> Result<Option<InstanceKey>, String> {
+) -> Result<Result<InstanceKey<'a>, String>, String> {
     let Some(canonical) = &request.body.canonical else {
-        return Ok(None);
+        return Ok(Err("generic instance template has no checked identity".into()));
     };
-    let mut identity = encode_incan_symbol_identity(canonical);
-    let mut unchecked = None;
-    if runtime_generic(&canonical.origin) {
-        identity = format!("{RUNTIME_INSTANCE_IDENTITY}{identity}");
-        unchecked = Some(RUNTIME_BODY);
-    }
+    let witness = dependency_witness(&request.body, program)?;
+    let symbol = encode_incan_symbol_identity(canonical);
+    let identity = if witness.is_some() {
+        format!("{RUNTIME_INSTANCE_IDENTITY}{symbol}")
+    } else {
+        symbol
+    };
     let selected = ordinary_product_inputs(
         context,
         &request.body,
@@ -349,55 +429,63 @@ fn instance_key(
         &products.admitted,
         products.report.is_some(),
         products.generation.as_deref(),
-        unchecked,
+        witness.as_deref(),
+        &program.recorded,
     )?;
-    let Some((mut inputs, positions)) = selected else {
-        return Ok(None);
+    let Some(mut inputs) = selected else {
+        return Ok(Err("generic instance has no checked body witness".into()));
     };
-    let Ok(named) = encode_selected_request(request, context, program) else {
-        return Ok(None);
+    let named = match encode_selected_request(request, context, program) {
+        Ok(named) => named,
+        Err(reason) => return Ok(Err(reason)),
     };
-    inputs.push(INSTANCE_FUNCTION.to_owned());
-    inputs.push(format!("sha256:{}", hex::encode(Sha256::digest(&named))));
+    inputs.key.push(INSTANCE_FUNCTION.to_owned());
+    inputs
+        .key
+        .push(format!("sha256:{}", hex::encode(Sha256::digest(&named))));
     if let Some(owner) = program.member_owners.get(canonical) {
-        inputs.push(format!("{CHECKED_MEMBER_INSTANCE}{owner}"));
+        inputs.key.push(format!("{CHECKED_MEMBER_INSTANCE}{owner}"));
     }
-    Ok(Some((inputs, positions, identity)))
+    Ok(Ok(InstanceKey { inputs, identity }))
 }
 
-/// Whether a generic is published by the toolchain's runtime Loaf, whose bodies are fixed for an installation.
-fn runtime_generic(origin: &SymbolOrigin) -> bool {
-    matches!(origin, SymbolOrigin::Package { library, .. } if library == RUNTIME_LIBRARY)
-}
-
-/// Project the checked generic overload through the same source signature used by the checker.
-fn signed_template(body: &Body) -> Option<StableDeclarationId> {
-    let canonical = body.canonical.as_ref()?;
-    let parameters: Vec<IncanCallableParam> = body
-        .params
-        .iter()
-        .map(|param| IncanCallableParam {
-            name: None,
-            ty: param.ty.clone(),
-            kind: param.kind.clone(),
-            has_default: !matches!(param.default, CallableParamDefault::Required),
-            is_partial_preset: false,
-            is_mut: param.mutable,
-            native_owned: param.native_owned,
-            input_access: param.input_access,
-        })
-        .collect();
-    let signature = SourceSignatureContext {
-        nominals: body.named_type_identities.as_ref(),
-        binders: &body.type_parameters,
+/// Select installed runtime authority or the exact dependency manifest already admitted by the frontend.
+fn dependency_witness(body: &Body, program: &ProgramContext) -> Result<Option<std::sync::Arc<str>>, String> {
+    let Some(CanonicalSymbolId {
+        origin: SymbolOrigin::Package { library, .. },
+        ..
+    }) = &body.canonical
+    else {
+        return Ok(None);
     };
-    let value = signature.method(&parameters, &body.return_type, body.is_async, &body.implements)?;
-    StableDeclarationId::from_canonical(canonical, Some(value), None)
+    if library == RUNTIME_LIBRARY {
+        return Ok(Some(RUNTIME_BODY.into()));
+    }
+    if program
+        .recorded
+        .has_source_roster(&crate::classes::body_module_identity(body)?)
+    {
+        return Ok(None);
+    }
+    Ok(program.recorded.dependency_generation(library))
 }
 
 /// Restore one uniquely matching overload. Older unsigned requests require a unique declaration.
-fn template_position(context: &BodyIrModule, declaration: &str) -> Option<usize> {
+fn template_position(context: &BodyIrModule, program: Option<&ProgramContext>, declaration: &str) -> Option<usize> {
     let name = declaration.split('|').next().unwrap_or_default();
+    if let Some(program) = program.filter(|program| program.body_indices.count == context.bodies.len()) {
+        let mut positions = program
+            .body_indices
+            .templates(name)
+            .iter()
+            .copied()
+            .filter(|&position| {
+                name == declaration
+                    || signed_template(&context.bodies[position]).is_some_and(|id| id.render_compact() == declaration)
+            });
+        let selected = positions.next()?;
+        return positions.next().is_none().then_some(selected);
+    }
     let mut selected = None;
     for (position, body) in context.bodies.iter().enumerate() {
         let Some(canonical) = &body.canonical else {
