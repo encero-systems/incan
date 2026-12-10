@@ -11,6 +11,7 @@ use crate::checked_values::scalar_place;
 use crate::closure_lifting::{adopt_lifted, bind_closure_input, lifted_frame, synthesize};
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::generator_expressions::step_pointer;
+use crate::helper_sites::HelperSite;
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::table_position;
 use crate::statements::{finish_return, lower_statement, return_operand, source_future_place};
@@ -34,12 +35,14 @@ pub fn lower_native_race(
     let mut futures: Vec<Place> = Vec::with_capacity(2);
     let mut inputs: Vec<PlanType> = Vec::with_capacity(2);
     let mut callbacks: Vec<Operand> = Vec::with_capacity(2);
-    for arm in arms {
+    for (index, arm) in arms.iter().enumerate() {
         futures.push(source_future_place(builder, &arm.awaitable, span)?);
         let binding = builder.plan_local(arm.binding);
         let input = builder.locals[table_position(binding)].ty.clone();
         inputs.push(input.clone());
-        callbacks.push(race_callback(module, builder, arm, input, &ty, span)?);
+        callbacks.push(builder.at_helper_site(HelperSite::RaceArm(index), |builder| {
+            race_callback(module, builder, arm, input, &ty, span)
+        })?);
     }
     let types = vec![
         inputs[0].clone(),
@@ -86,7 +89,7 @@ fn race_callback(
     result: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let name = format!("__incan_race_callback_{}_{}", builder.name, arm.binding.0);
+    let name = format!("__incan_race_callback_{}{}", builder.name, builder.helper_site_suffix());
     let mut lifted = lifted_frame(builder, &name, std::slice::from_ref(&input), result.clone(), span);
     let binding = i64::from(arm.binding.0) + 2;
     let root = i64::from(arm.body.scope.0);

@@ -172,8 +172,8 @@ pub fn lower_local_assignment(
     if let Rvalue::Closure { params, .. } = value
         && let Some(item) = source_function_item(module, builder, value, span)?
     {
-        let binding = binding.ok_or("invalid Body IR named callable without a checked expression binding")?;
-        let item = crate::callable_adapters::adapt_item(builder, &target, binding, item, params, span)?;
+        binding.ok_or("invalid Body IR named callable without a checked expression binding")?;
+        let item = crate::callable_adapters::adapt_item(builder, &target, item, params, span)?;
         return assign_function_item(builder, target, item, span);
     }
     match value {
@@ -182,8 +182,8 @@ pub fn lower_local_assignment(
             captured_operands,
             body,
         } => {
+            binding.ok_or("invalid Body IR closure without a checked expression binding")?;
             let closure = ClosureExpression {
-                binding: binding.ok_or("invalid Body IR closure without a checked expression binding")?,
                 parameters: params,
                 captures: captured_operands,
                 capture_locals: &body.capture_locals,

@@ -672,6 +672,48 @@ fn declared_closure_constructors_supply_the_native_callback_abi() -> Result<(), 
     Ok(())
 }
 
+/// Keep callback identities when an unrelated branch allocates more checked locals.
+#[test]
+fn callback_symbols_use_checked_sites_instead_of_local_slots() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "def apply(callback: Callable[int, int], value: int) -> int:\n",
+        "    return callback(value)\n\n",
+        "def answer(value: int) -> int:\n",
+        "    if False:\n        pass\n",
+        "    first = apply((item) => item + value, 2)\n",
+        "    return apply((item) => item + first, 3)\n",
+    );
+    let moved_source = source.replace("        pass", "        discarded = 37");
+    let original = check_fixture_for(source, Some("probe"))?;
+    let moved = check_fixture_for(&moved_source, Some("probe"))?;
+    let locals = |module: &BodyIrModule| {
+        module
+            .bodies
+            .iter()
+            .find(|body| body.name == "answer")
+            .map(|body| body.locals.len())
+    };
+    assert!(locals(&moved) > locals(&original));
+    let directory = tempfile::tempdir()?;
+    let original = eager_fixture_plan_for(directory.path(), source, "library", &[], original)?;
+    let moved = eager_fixture_plan_for(directory.path(), &moved_source, "library", &[], moved)?;
+    let callbacks = |plan: &Plan| {
+        plan.functions
+            .iter()
+            .filter_map(|function| {
+                function
+                    .name
+                    .starts_with("__incan_closure_answer")
+                    .then(|| function.name.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = callbacks(&original);
+    assert_eq!(original.len(), 4);
+    assert_eq!(original, callbacks(&moved));
+    Ok(())
+}
+
 /// Compare the checked handoff with the current eager unit contract using the same physical source.
 fn eager_fixture_plan(
     directory: &Path,

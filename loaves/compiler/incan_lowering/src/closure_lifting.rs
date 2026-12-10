@@ -213,8 +213,6 @@ pub fn synthesize(builder: &mut Builder, function: Function) {
 
 /// The checked parts of one closure expression.
 pub struct ClosureExpression<'a> {
-    /// The checked temporary created for this expression, in the enclosing frame's local namespace.
-    pub binding: LocalId,
     pub parameters: &'a [CallableParam],
     pub captures: &'a [SourceOperand],
     pub capture_locals: &'a [LocalId],
@@ -268,7 +266,7 @@ pub fn lower_closure(
         operands.push(operand);
         capture_types.push(ty);
     }
-    let name = format!("__incan_closure_{}_{}", builder.name, closure.binding.0);
+    let name = format!("__incan_closure_{}{}", builder.name, builder.helper_site_suffix());
     let boxed = !capture_types.is_empty() || is_owned_callable(&place_type(&builder.locals, &target));
     let storage =
         boxed.then(|| prepare_environment_storage(builder, &target, &capture_types, closure, &signature, &flags));
@@ -742,7 +740,7 @@ pub fn lower_generator_expression(
         return Err("invalid Body IR generator expression capture layout".into());
     }
     let item_local = first_clause_item(body)?;
-    let name = generator_step_name(&builder.name, item_local);
+    let name = generator_step_name(builder);
     let mut evaluated = generator_source_value(builder, source, span)?;
     if builder.consuming_closure_frame && !matches!(value_type(builder, &evaluated)?, PlanType::ZipIterator(..)) {
         return Err("unsupported Body IR consuming closure generator source outside canonical zip".into());
@@ -950,7 +948,7 @@ pub fn lower_later_clause(
     if item_local < 0 {
         return Err("unsupported Body IR generator expression later for clause poll".into());
     }
-    let name = generator_step_name(&builder.name, item_local);
+    let name = generator_step_name(builder);
     let first = clause_source(builder, source + 1 + builder.local_offset, span)?;
     let item = checked_step_item(builder, item_local, &first)?;
     let mut environment: Vec<i64> = Vec::new();
@@ -983,9 +981,13 @@ pub fn lower_later_clause(
     finish_return(builder, read_place(output, true, span), span)
 }
 
-/// Use the clause's checked item binding to identify its step within the enclosing native frame.
-fn generator_step_name(owner: &str, item_local: i64) -> String {
-    format!("__incan_generator_step_{owner}_{item_local}")
+/// Identify a generated step by its checked position within the enclosing native frame.
+fn generator_step_name(builder: &Builder) -> String {
+    format!(
+        "__incan_generator_step_{}{}",
+        builder.name,
+        builder.helper_site_suffix()
+    )
 }
 
 /// Snapshot a list, set or zip source per item, or move a generator the step built.
