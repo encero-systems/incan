@@ -169,7 +169,18 @@ impl rustc_driver::Callbacks for Callbacks {
             rustc_session::EarlyDiagCtxt::new(config.opts.error_format)
                 .early_fatal("Incan requires a serial native front end (-Z threads above 1 is unsupported)");
         }
-        let reader = self.reader.take();
+        let mut reader = self.reader.take();
+        // The parsed rustc settings also cover explicit incremental library and direct driver requests.
+        if config.opts.incremental.is_some()
+            && let Some(reader) = reader.as_mut()
+        {
+            let diagnostics = rustc_session::EarlyDiagCtxt::new(config.opts.error_format);
+            let reader = Arc::get_mut(reader)
+                .unwrap_or_else(|| diagnostics.early_fatal("native query inputs already have a reader"));
+            if let Err(error) = reader.issue_query_inputs() {
+                diagnostics.early_fatal(error);
+            }
+        }
         config.psess_created = Some(Box::new(move |session| {
             let Some(reader) = reader else {
                 session.dcx().fatal("native session has no unclaimed plan reader");

@@ -306,6 +306,9 @@ impl PlanReader {
 
     /// Issue independent HIR input owners for a request with an incremental session.
     pub(super) fn issue_query_inputs(&mut self) -> Result<(), String> {
+        if self.alias_inputs.is_empty() {
+            self.alias_inputs = Arc::new(Self::layout_inputs(&self.plan)?);
+        }
         self.query_inputs = Arc::new(QueryInputs::issued(self)?);
         Ok(())
     }
