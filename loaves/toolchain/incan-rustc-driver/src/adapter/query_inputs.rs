@@ -35,9 +35,6 @@ impl QueryInputs {
     /// including the const-argument equation at a call site when one exists.
     pub(super) fn issued(plan: &PlanReader) -> Result<Self, String> {
         let mut inputs = Self::default();
-        if !plan.has_record_inputs() {
-            return Ok(inputs);
-        }
         for (position, owner) in plan.query_owners().enumerate() {
             let injected = plan.injected_body(&owner.name);
             if owner.has_executable(injected) {
@@ -197,15 +194,12 @@ fn positioned_body_input(plan: &PlanReader, position: usize, owner: &str) -> Res
         .preflight_products()
         .get(position)
         .ok_or_else(|| format!("missing positioned native body for {owner}"))?;
-    let input = plan
-        .function_input(owner)
-        .ok_or_else(|| format!("missing native body input for {owner}"))?;
     let placed = hex::encode(
         function
             .positioned_digest()
             .map_err(|error| format!("cannot fingerprint placed native body {owner}: {error}"))?,
     );
-    match input.checked_body() {
+    match plan.function_input(owner).and_then(|input| input.checked_body()) {
         Some(checked) => digest(&(checked, &placed)),
         None => Ok(placed),
     }

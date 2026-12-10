@@ -13,12 +13,13 @@ const EDIT_FIXTURE: &str = "INCAN_CHECKED_MIR_EDIT_TEST_FIXTURE";
 const EDIT_SESSION: &str = "INCAN_CHECKED_MIR_EDIT_TEST_SESSION";
 const EDIT_CASE: &str =
     "adapter::active_plan::checked_source_tests::edits::checked_native_inputs_reuse_equal_rustc_mir";
+const LIBRARY: &str = "libchecked_edits.rlib";
 
 /// Run a native-only activation, opening the same checked record transport as the order fixture.
 fn compile_checked_edit(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let session = std::env::var_os(EDIT_SESSION).ok_or("checked fixture has no native session path")?;
     let identity = crate::identity::verify_loaded_test_sysroot()?;
-    let output = directory.join("libchecked_edits.rlib");
+    let output = directory.join(LIBRARY);
     let mut args = compilation_arguments("checked_edits", &output, &identity, UnitKind::Library, false, &[]);
     let session = session.to_str().ok_or("invalid checked fixture session path")?;
     args.extend(["-C".to_owned(), format!("incremental={session}")]);
@@ -99,7 +100,7 @@ fn observe_edit(directory: &Path) -> Result<String, Box<dyn std::error::Error>> 
     Ok(std::fs::read_to_string(report)?)
 }
 
-/// Reevaluate the checked owner of a discarded literal while reusing equal native results downstream.
+/// Reuse equal MIR, invalidate an edited result, and compare the incremental archive with an independent build.
 #[test]
 fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(directory) = std::env::var_os(EDIT_FIXTURE) {
@@ -107,12 +108,14 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
     }
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
-    let source = |discarded: i64| {
-        format!("def other() -> int:\n    return 23\n\ndef answer() -> int:\n    {discarded}\n    return 17\n")
+    let source = |discarded: i64, answer: i64| {
+        format!(
+            "pub def other() -> int:\n    return 23\n\npub def answer() -> int:\n    {discarded}\n    return {answer}\n"
+        )
     };
-    issue_fixture(directory, &source(1))?;
+    issue_fixture(directory, &source(1, 17))?;
     observe_edit(directory)?;
-    issue_fixture(directory, &source(2))?;
+    issue_fixture(directory, &source(2, 17))?;
     let verdicts = observe_edit(directory)?;
     assert_eq!(
         query_row(&verdicts, "answer", "mir_built")?,
@@ -129,5 +132,20 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
             assert_eq!(query_row(&verdicts, owner, kind)?, ("green", "false"), "{verdicts}");
         }
     }
+
+    let previous = std::fs::read(directory.join(LIBRARY))?;
+    issue_fixture(directory, &source(2, 19))?;
+    let verdicts = observe_edit(directory)?;
+    assert_eq!(query_row(&verdicts, "answer", "mir_built")?, ("red", "true"));
+    assert_eq!(query_row(&verdicts, "other", "mir_built")?, ("green", "false"));
+    let warm = std::fs::read(directory.join(LIBRARY))?;
+    assert!(previous != warm, "the edited library must publish a new archive");
+
+    std::fs::rename(directory.join("incremental"), directory.join("retained"))?;
+    observe_edit(directory)?;
+    assert!(
+        warm == std::fs::read(directory.join(LIBRARY))?,
+        "checked incremental and independently fresh archives differ after the result edit"
+    );
     Ok(())
 }

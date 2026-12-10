@@ -106,7 +106,7 @@ impl CompilationSession<'_> {
         // ---- Fresh rustc session and planned MIR ----
         let _capture =
             crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
-        let mut reader = prepare_reader(std::mem::take(&mut requirements.injected_bodies))?;
+        let reader = prepare_reader(std::mem::take(&mut requirements.injected_bodies))?;
         reader.write_fingerprint_report()?;
         *FAILURE.lock().map_err(|_| DriverError::State)? = None;
         let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
@@ -133,9 +133,6 @@ impl CompilationSession<'_> {
             }
             _ => None,
         };
-        if private.as_ref().is_some_and(|private| private.session.is_some()) {
-            reader.issue_query_inputs().map_err(DriverError::Invocation)?;
-        }
         let stores_objects = shared_store.is_some() && identity.target.ends_with("-apple-darwin");
         let mut completed = native_object_products::LinkCapture::issue(
             private.as_ref().zip(shared_store).filter(|_| stores_objects),
