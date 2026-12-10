@@ -147,7 +147,10 @@ pub fn owned_list_next(
     );
     builder.select(exhausted);
     drop_owned(builder, poll.local, span);
-    if builder.loop_owners.last() != Some(&builder.owned) {
+    if !builder.loop_owners.last().is_some_and(|incoming| {
+        incoming.fixed.len() + incoming.carried.len() == builder.owned.len()
+            && builder.owned.iter().all(|owner| incoming.contains(owner))
+    }) {
         return Err("unsupported Body IR consuming poll with initialized loop-local owners".into());
     }
     exhaust_loop(builder, span);

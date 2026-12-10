@@ -1,5 +1,7 @@
 //! Body checking of functions, declaration owners, callables and properties, settlement, and checked body reuse.
 
+use crate::diagnostics::ErrorKind;
+
 use super::{
     AnchorFault, AnchoredDiagnostic, Arc, BodyCheckInput, BodyCheckScope, BodyDiagnosticOrder, BodyIrBaselineInputs,
     CallableSource, CheckedBodyView, CompileError, DiagnosticPositions, DiagnosticValueFault, FunctionDecl,
@@ -168,14 +170,15 @@ impl TypeChecker {
         )
         .entered();
         self.record_check_work("body", "callable", span);
+        let first_statement_diagnostic = self.errors.len();
         #[cfg(test)]
         if self.legacy_body_checking {
             self.retain_callable_input_bindings(ownership_source);
             let previous_native_result = self.enter_native_result_body(ownership_source);
             self.check_callable_body_in_frame(body, is_async, context);
             self.native_result_reach = previous_native_result;
-            self.settle_appended_bindings(body);
-            self.record_explicit_input_flow(ownership_source, span);
+            self.settle_appended_bindings(body, Some(ownership_source));
+            self.record_callable_input_flow(ownership_source, span, first_statement_diagnostic);
             self.record_mutation_flow(span);
             return None;
         }
@@ -185,8 +188,8 @@ impl TypeChecker {
         let previous_native_result = self.enter_native_result_body(ownership_source);
         self.check_callable_body_in_frame(body, is_async, context);
         self.native_result_reach = previous_native_result;
-        self.settle_appended_bindings(body);
-        self.record_explicit_input_flow(ownership_source, span);
+        self.settle_appended_bindings(body, Some(ownership_source));
+        self.record_callable_input_flow(ownership_source, span, first_statement_diagnostic);
         self.record_mutation_flow(span);
         if let Some(layout) = records::CallableScopeLayout::capture(&self.symbols, first_child) {
             self.callable_scope_layouts.insert(span, layout);
@@ -196,6 +199,17 @@ impl TypeChecker {
         let index = self.body_checks.len();
         self.body_checks.push(BodyCheckInput::Local(local));
         Some(index)
+    }
+
+    /// Settle ownership for accepted statements even when they emit warnings or lint advisories. A fatal diagnostic
+    /// leaves no executable ownership effects to project into the rest of the body.
+    fn record_callable_input_flow(&mut self, source: CallableSource<'_>, span: Span, first_diagnostic: usize) {
+        if self.errors[first_diagnostic..]
+            .iter()
+            .all(|diagnostic| matches!(diagnostic.kind, ErrorKind::Warning | ErrorKind::Lint))
+        {
+            self.record_explicit_input_flow(source, span);
+        }
     }
 
     /// Check one computed property's statements in its own writer, preserving its original synchronous block rules.
@@ -222,13 +236,13 @@ impl TypeChecker {
         #[cfg(test)]
         if self.legacy_body_checking {
             self.check_property_body_in_frame(body);
-            self.settle_appended_bindings(body);
+            self.settle_appended_bindings(body, None);
             self.record_property_place_bindings(body, span);
             return;
         }
         let scope = BodyCheckScope::enter(self);
         self.check_property_body_in_frame(body);
-        self.settle_appended_bindings(body);
+        self.settle_appended_bindings(body, None);
         self.record_property_place_bindings(body, span);
         let mut local = scope.finish(self);
         local.owner = span;

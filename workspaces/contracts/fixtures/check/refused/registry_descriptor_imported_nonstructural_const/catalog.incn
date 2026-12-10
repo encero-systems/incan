@@ -1,1 +1,1 @@
-pub const LIMIT: int = 1 + 2
+pub const ENABLED: bool = not false
