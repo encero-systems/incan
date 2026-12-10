@@ -121,10 +121,10 @@ pub def check_prepared(
     2. Name the page directory and the sidecar the compiler reports its bodies in.
     3. Replay the stored report for this key and format, or check and retain a certified report.
     """
-    # 1. An unchanged description is kept as it is. A whole-unit check admits an already produced extraction.
+    # 1. A whole-unit check selects the same bounded Rust declarations as compilation.
     ready = match pages:
         Some(_) => unit
-        None => bind_request_rust_records(unit, toolchain, produce=false)?
+        None => bind_request_rust_records(unit, toolchain, produce=not editor)?
     key = match keyed:
         Some(known) => known
         None => unit_key(ready, toolchain)?

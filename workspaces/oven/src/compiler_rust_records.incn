@@ -121,7 +121,7 @@ pub def prepare_rust_records(
     store: Path, unit: UnitDescription, toolchain: Toolchain, demand: list[str], exact: bool = false,
     produce: bool = true,
 ) -> Result[Option[SelectedRustRecords], str]:
-    """Select one bounded extraction by its native bindings and import surface. Checks read admitted sets."""
+    """Select one bounded extraction by its native bindings and import surface. Editor requests read admitted sets."""
     if not supports_rust_records(toolchain) or (len(demand) == 0 and not unit.rust_public_records):
         return Ok(None)
     target = cross_target()

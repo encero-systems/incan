@@ -1,4 +1,4 @@
-# behavior: a source return type naming a lifetime-bearing Rust type is refused before Body IR, while borrowed and by-value parameters of that type stay accepted (rust-6, #2368)
+# behavior: a cold standalone check refuses a source return naming a lifetime-bearing Rust type, while borrowed and by-value parameters stay accepted (rust-6, #2368)
 # expect-diagnostic: INCAN-T0120
 
 """A returned native value that borrows its input needs a lifetime contract the source signature cannot state."""

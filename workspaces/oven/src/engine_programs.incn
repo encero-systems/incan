@@ -171,7 +171,8 @@ pub def check_program(
     # The request's graph also names Rust imports from ambient toolchain libraries.
     keyed, graph = unit_key_and_reach(ready, toolchain)?
     ready = select_graph_rust_facts(ready, graph)?
-    ready = bind_program_rust_records(store, ready, toolchain, graph, produce=false)?
+    # An explicit check can obtain the same bounded Rust declarations as a build on a cold request.
+    ready = bind_program_rust_records(store, ready, toolchain, graph, produce=not is_editor_view(view))?
     mut key = keyed.clone()
     if ready.graph_rust_cache != "":
         key.descriptor = descriptor_digest(ready)?

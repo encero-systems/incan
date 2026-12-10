@@ -649,6 +649,7 @@ interop/calls/consumer_rust_reexport
 interop/calls/generic_receiver
 interop/calls/incan_value_arguments
 interop/calls/index_cloned_fixed_array
+interop/calls/lifetime_bearing_return_refused
 interop/calls/native_async_futures
 interop/calls/native_calls_refused
 interop/calls/native_closed_trait_arguments
