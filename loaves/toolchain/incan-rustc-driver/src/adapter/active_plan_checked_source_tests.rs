@@ -2,6 +2,7 @@
 
 use super::super::{COMPILATION, Callbacks, active_plan, compilation_arguments, external_verification};
 use super::{NativeBodySource, PlanReader};
+use crate::frontend::checked_unit_spool::CheckedUnitSpool;
 use crate::native_declarations::{CallableHeader, NativeBodyDeclarations, NativeUnitDeclarations};
 use crate::native_requirements::NativeRequirements;
 use incan_driver::unit::UnitKind;
@@ -14,8 +15,8 @@ use incan_frontend::typechecker::executable_frames::{
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
     CheckedExecutableIdentity, ClosureConstructor, NamespaceBodyDemand, NamespaceExecutableSource, PlanAdmissions,
-    PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, SpooledExecutables, UnitBodySpool, UnitPlanning,
-    namespace_nominal_frames, unit_plan,
+    PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, SpooledExecutables, UnitPlanning, namespace_nominal_frames,
+    unit_plan,
 };
 use incan_mir_plan_native::{
     FunctionSlot, Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type, source_span,
@@ -48,7 +49,7 @@ struct CheckedFixtureReceipt {
     declarations: Vec<u8>,
     scopes: BTreeMap<String, Vec<u8>>,
     nominal: Vec<u8>,
-    executables: UnitBodySpool,
+    executables: CheckedUnitSpool,
 }
 
 type CheckedScope = Weak<BTreeMap<String, CanonicalSymbolId>>;
@@ -176,8 +177,7 @@ fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::erro
     let declarations = encode_graph_namespace_declarations("lease", &mut module, &scopes.digests, &scopes.slots)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames("lease", Vec::new(), frames, "test".into())?;
-    let executables = layouts
-        .spool_selected_modules(File::create(directory.join("checked.incnbody"))?, [&module])?
+    let executables = CheckedUnitSpool::issue(directory, &layouts, [&module])?
         .ok_or("checked fixture had no selected spool bodies")?;
     let receipt = CheckedFixtureReceipt {
         declarations,
@@ -211,9 +211,7 @@ fn prepare_frames(
         "test".into(),
     )?;
     let mut admitted = layouts.clone();
-    let source = receipt
-        .executables
-        .install(&mut admitted, File::open(directory.join("checked.incnbody"))?)?;
+    let source = receipt.executables.install(directory, &mut admitted)?;
     drop(admitted);
     let spool = Arc::new(ObservedSpool {
         source,

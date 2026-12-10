@@ -88,7 +88,11 @@ impl RuntimePlanRecords {
             };
             let planning = complete_recorded_runtime_plan(preserved, &inputs, admissions).map_err(|error| {
                 options.receipt.deterministic();
-                super::checked_program::executable_diagnostics::lowering_refusal(error, program, options.loaves)
+                super::checked_program::executable_diagnostics::LoweringDiagnostics::from_program(
+                    program,
+                    options.loaves,
+                )
+                .render(error)
             })?;
             let UnitAttempt::NeedsRuntime(next, live) = planning else {
                 return Ok(planning);

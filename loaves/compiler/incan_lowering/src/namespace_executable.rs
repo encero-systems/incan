@@ -290,6 +290,25 @@ pub struct UnitBodySpool {
     lease: CheckedBodySpoolLease,
 }
 
+/// Exact unpublished checked bodies selected under one unit's declaration rosters.
+pub struct UnitBodySpoolInputs<'a> {
+    modules: BTreeSet<String>,
+    selected: Vec<(&'a Body, CheckedBodyRole)>,
+}
+
+impl UnitBodySpoolInputs<'_> {
+    /// Write one immutable checked archive after every selected role has been authorized.
+    pub fn write(self, writer: impl Write) -> Result<UnitBodySpool, String> {
+        let lease = write_checked_body_roles(writer, self.selected)
+            .map_err(|why| why.to_string())?
+            .ok_or("checked spool selection contains no executable roles")?;
+        Ok(UnitBodySpool {
+            modules: self.modules,
+            lease,
+        })
+    }
+}
+
 impl UnitBodySpool {
     /// Open the exact checked spool while retaining its independent module admission.
     fn open<R: Read + Seek>(self, backing: R) -> Result<(BTreeSet<String>, SpooledExecutables<R>), String> {
@@ -348,7 +367,9 @@ impl RecordedLayouts {
         writer: impl Write,
         bodies: impl IntoIterator<Item = &'a Body>,
     ) -> Result<Option<UnitBodySpool>, String> {
-        self.spool_roles(writer, bodies.into_iter().map(|body| (body, CheckedBodyRole::Callable)))
+        self.select_spool_roles(bodies.into_iter().map(|body| (body, CheckedBodyRole::Callable)))?
+            .map(|selected| selected.write(writer))
+            .transpose()
     }
 
     /// Issue the unit's authored callable, decorator, and computed storage bodies under the same module selection.
@@ -357,16 +378,25 @@ impl RecordedLayouts {
         writer: impl Write,
         modules: impl IntoIterator<Item = &'a BodyIrModule>,
     ) -> Result<Option<UnitBodySpool>, String> {
-        let roles = modules.into_iter().flat_map(BodyIrModule::executable_roles);
-        self.spool_roles(writer, roles)
+        self.select_authored_spool(modules)?
+            .map(|selected| selected.write(writer))
+            .transpose()
+    }
+
+    /// Select only the unit's authored bodies without an authenticated published executable address.
+    /// The caller can acquire storage after verifying that at least one frame requires a spool.
+    pub fn select_authored_spool<'a>(
+        &self,
+        modules: impl IntoIterator<Item = &'a BodyIrModule>,
+    ) -> Result<Option<UnitBodySpoolInputs<'a>>, String> {
+        self.select_spool_roles(modules.into_iter().flat_map(BodyIrModule::executable_roles))
     }
 
     /// Select each exact checked role before writing any file bytes. Published executables retain their own lease.
-    fn spool_roles<'a>(
+    fn select_spool_roles<'a>(
         &self,
-        writer: impl Write,
         bodies: impl IntoIterator<Item = (&'a Body, CheckedBodyRole)>,
-    ) -> Result<Option<UnitBodySpool>, String> {
+    ) -> Result<Option<UnitBodySpoolInputs<'a>>, String> {
         let mut modules = BTreeSet::new();
         let mut selected = Vec::new();
         for (body, role) in bodies {
@@ -388,8 +418,7 @@ impl RecordedLayouts {
             modules.insert(module);
             selected.push((body, role));
         }
-        let lease = write_checked_body_roles(writer, selected).map_err(|why| why.to_string())?;
-        Ok(lease.map(|lease| UnitBodySpool { modules, lease }))
+        Ok((!selected.is_empty()).then_some(UnitBodySpoolInputs { modules, selected }))
     }
 
     /// Whether a checked frame is represented by a declaration projection in this invocation.

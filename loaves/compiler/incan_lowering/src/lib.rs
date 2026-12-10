@@ -214,7 +214,7 @@ pub use lowering::{
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
 pub use namespace_executable::{
     BodyExecution, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, SpooledExecutables,
-    UnitBodySpool,
+    UnitBodySpool, UnitBodySpoolInputs,
 };
 pub use nominal_frames::namespace_nominal_frames;
 pub use nominal_records::{PlanDependencySource, PlanFrameSource, RecordedLayouts};
