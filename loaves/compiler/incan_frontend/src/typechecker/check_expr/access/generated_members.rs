@@ -445,21 +445,33 @@ impl TypeChecker {
     /// spelling.
     pub(super) fn reflection_metadata_type(&mut self) -> ResolvedType {
         let name = surface_types::as_str(SurfaceTypeId::FieldInfo);
+        ResolvedType::FrozenList(Box::new(
+            self.reflection_carrier_type(name)
+                .unwrap_or_else(|| ResolvedType::Named(name.to_owned())),
+        ))
+    }
+
+    /// Resolve a primitive reflection carrier without making its bare name a binding in the caller's source.
+    pub(super) fn reflection_carrier_type(&mut self, name: &str) -> Option<ResolvedType> {
         let module = vec![stdlib::STDLIB_ROOT.to_owned(), stdlib::STDLIB_REFLECTION.to_owned()];
-        if let Some(identity) = self.loaf_member_identity(&module, name) {
-            let SymbolOrigin::Package { library, module_path } = &identity.origin else {
-                return ResolvedType::FrozenList(Box::new(ResolvedType::Named(name.to_owned())));
-            };
-            let mut path = module_path.clone();
-            path.push(identity.declaration_name.clone());
-            let carrier = crate::typechecker::canonical_public_library_type_name(library, &path.join("::"));
-            self.type_info
-                .declarations
-                .body_ir_native_type_identities
-                .insert(carrier.clone(), identity);
-            return ResolvedType::FrozenList(Box::new(ResolvedType::Named(carrier)));
+        let identity = self.loaf_member_identity(&module, name)?;
+        let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+            return None;
+        };
+        if library != stdlib::STDLIB_PRIMITIVES_LOAF || module_path.as_slice() != stdlib::PRIMITIVE_REFLECTION_MODULE {
+            return None;
         }
-        ResolvedType::FrozenList(Box::new(ResolvedType::Named(name.to_owned())))
+        if name == stdlib::SHAPE_INFO {
+            self.cache_transitive_pub_export_semantics(library);
+        }
+        let mut path = module_path.clone();
+        path.push(identity.declaration_name.clone());
+        let carrier = crate::typechecker::canonical_public_library_type_name(library, &path.join("::"));
+        self.type_info
+            .declarations
+            .body_ir_native_type_identities
+            .insert(carrier.clone(), identity);
+        Some(ResolvedType::Named(carrier))
     }
 
     /// Validate a reflection magic-method call.

@@ -58,6 +58,12 @@ pub const WALK_TRAIT: &str = "Walk";
 /// The stored-state reconstruction trait.
 pub const RECONSTRUCT_TRAIT: &str = "Reconstruct";
 
+/// Primitive reflection carrier returned by the generated stored shape member.
+pub const SHAPE_INFO: &str = "ShapeInfo";
+
+/// Native accessor prefix for one closed, immutable stored shape.
+pub const STORED_SHAPE_ACCESSOR_PREFIX: &str = "__incan_stored_shape_";
+
 /// `std::this` module name (`import this`).
 pub const STDLIB_THIS: &str = "this";
 

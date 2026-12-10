@@ -35,6 +35,7 @@ pub(crate) struct ShapeField {
 }
 
 /// One described enum alternative and its positional payload fields.
+#[derive(Clone, Copy)]
 pub(crate) struct ShapeVariant {
     pub identity: &'static [u8],
     pub name: &'static str,

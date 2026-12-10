@@ -26,6 +26,7 @@ mod wire_layout_records;
 mod wire_layout_type_records;
 mod wire_nominal_identities;
 pub(crate) mod wire_schema;
+mod wire_shape_metadata;
 
 /// Everything the profile's shape projections name.
 mod prelude {

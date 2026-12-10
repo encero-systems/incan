@@ -253,6 +253,7 @@ pub fn program_context(
     let comparisons = comparison_functions(constructor_view, module, intrinsics)?;
     Ok(ProgramContext {
         body_indices,
+        stored_shapes: Arc::default(),
         nominal_signatures: Arc::default(),
         member_owners: Arc::default(),
         display_functions: Arc::new(display),

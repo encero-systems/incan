@@ -359,3 +359,25 @@ pub(crate) const MODULE_TARGET_VARIANTS: &[ShapeVariant] = &[
         &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
     ),
 ];
+
+pub(crate) const SHAPE_METADATA: &[u8] = b"\x62\x20\x76\xc8\x4b\x44";
+/// A stored shape links its checked primitive carrier and the rooted constant description.
+pub(crate) const SHAPE_TARGET_VARIANTS: &[ShapeVariant] = &[
+    MODULE_TARGET_VARIANTS[0],
+    MODULE_TARGET_VARIANTS[1],
+    MODULE_TARGET_VARIANTS[2],
+    MODULE_TARGET_VARIANTS[3],
+    MODULE_TARGET_VARIANTS[4],
+    MODULE_TARGET_VARIANTS[5],
+    MODULE_TARGET_VARIANTS[6],
+    MODULE_TARGET_VARIANTS[7],
+    variant(
+        SHAPE_METADATA,
+        "ShapeMetadata",
+        &[
+            field(b"_\xec\xebf\xff\xc8", "0", "string"),
+            field(b"k\x86\xb2s\xff4", "1", "i64"),
+            field(b"\xd4s^:&^", "2", super::wire_shape_metadata::SHAPE_TABLE),
+        ],
+    ),
+];

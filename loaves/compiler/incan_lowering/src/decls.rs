@@ -546,7 +546,7 @@ impl ViewLifetimeLayout {
 }
 
 /// Keep the five source-checked labels as ordinary plan data.
-fn planned_lifecycle(value: &Option<LifecycleMetadata>) -> Option<FieldLifecycle> {
+pub(super) fn planned_lifecycle(value: &Option<LifecycleMetadata>) -> Option<FieldLifecycle> {
     value.as_ref().map(|labels| FieldLifecycle {
         since: labels.since.clone(),
         retire_in: labels.retire_in.clone(),
@@ -570,33 +570,43 @@ fn planned_field_metadata(
     Some(
         fields
             .map(|field| {
-                let selection = declaration
-                    .field_types
-                    .get(field.position)
-                    .map(|ty| stored_type(module, constructors, ty));
-                let (stored_type, stored_identity_absence) = match selection {
-                    Some(Ok(selector)) => (Some(selector), None),
-                    Some(Err(StoredTypeUnavailable::MissingIdentity(cause))) => (None, Some(cause.detail().to_owned())),
-                    _ => (None, None),
-                };
-                FieldMetadata {
-                    name: field.name.clone(),
-                    record_identity: field.record_identity.iter().map(|byte| i64::from(*byte)).collect(),
-                    record_canonical: field.record_canonical,
-                    renamed_from: field.renamed_from.clone(),
-                    renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
-                    position: plan_index(field.position),
-                    default_is_empty: field.default_is_empty,
-                    stored_type,
-                    stored_identity_absence,
-                    alias: field.alias.clone(),
-                    description: field.description.clone(),
-                    type_name: field.type_name.clone(),
-                    has_default: field.has_default,
-                }
+                planned_field(
+                    field,
+                    declaration
+                        .field_types
+                        .get(field.position)
+                        .map(|ty| stored_type(module, constructors, ty)),
+                )
             })
             .collect(),
     )
+}
+
+/// Carry a checked field into either the public field table or the complete stored shape.
+pub(super) fn planned_field(
+    field: &incan_semantics_core::body_ir::FieldMetadata,
+    selection: Option<Result<String, StoredTypeUnavailable>>,
+) -> FieldMetadata {
+    let (stored_type, stored_identity_absence) = match selection {
+        Some(Ok(selector)) => (Some(selector), None),
+        Some(Err(StoredTypeUnavailable::MissingIdentity(cause))) => (None, Some(cause.detail().to_owned())),
+        _ => (None, None),
+    };
+    FieldMetadata {
+        name: field.name.clone(),
+        record_identity: field.record_identity.iter().map(|byte| i64::from(*byte)).collect(),
+        record_canonical: field.record_canonical,
+        renamed_from: field.renamed_from.clone(),
+        renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
+        position: plan_index(field.position),
+        default_is_empty: field.default_is_empty,
+        stored_type,
+        stored_identity_absence,
+        alias: field.alias.clone(),
+        description: field.description.clone(),
+        type_name: field.type_name.clone(),
+        has_default: field.has_default,
+    }
 }
 
 /// The nominals a serde-deriving declaration's fields hold: those reached under Serialize, then Deserialize.

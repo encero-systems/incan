@@ -1,4 +1,4 @@
-# behavior: field metadata for an imported model builds by value, by type and through a type parameter while private fields stay hidden (#2519)
+# behavior: field metadata for an imported model builds by value, by type and through a type parameter while only its complete stored shape includes private fields (#2519)
 # expect-stdout:
 #   type_:type, balance:balance, external_id:externalId, title:title
 #   type_:type, balance:balance, external_id:externalId, title:title
@@ -9,7 +9,7 @@
 
 from std.primitives import copy_frozen_bytes, hexlify
 from pub::catalog import Account, local_fields, local_record_metadata, metadata
-from std.reflection import FieldInfo, LifecycleInfo
+from std.reflection import FieldInfo, LifecycleInfo, ShapeInfo
 
 
 def fields_by_type[T]() -> list[str]:
@@ -28,6 +28,22 @@ def record_metadata_by_type[T]() -> list[str]:
     return result
 
 
+def assert_stored_shape() -> None:
+    """The bare producer package still publishes complete metadata, including private fields."""
+    direct = Account.__shape__()
+    generic = ShapeInfo.of[Account]()
+    assert direct.identity is None
+    assert direct.selector is None
+    assert direct.spelling is not None
+    assert len(direct.fields) == 5
+    assert len(generic.fields) == 5
+    assert direct.fields[0].name == "balance"
+    assert direct.fields[0].position == 1
+    assert direct.fields[0].renamed_from[0] == "mail"
+    assert not direct.fields[0].canonical
+    assert ["hidden"] == [str(field.name) for field in generic.fields if field.position == 4]
+
+
 def main() -> None:
     """Read the provider and consumer views of one imported model."""
     account = Account(type="savings", externalId="external")
@@ -44,3 +60,4 @@ def main() -> None:
     println(", ".join(fields_by_type[Account]()))
     println(", ".join(local_record_metadata()))
     println(", ".join(record_metadata_by_type[Account]()))
+    assert_stored_shape()

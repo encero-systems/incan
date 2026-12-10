@@ -52,11 +52,16 @@ pub fn result(plan: &Plan, owner: i64, info: i64) -> Result<PlanType, PlanError>
 /// Inject each selected metadata accessor and its immutable static records once, retaining native const evaluation.
 pub fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut seen = BTreeSet::new();
+    let mut shapes = crate::shape_metadata::ShapeItems::default();
     let mut items = Vec::new();
     for block in plan.functions.iter().flat_map(|function| &function.blocks) {
         let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
             continue;
         };
+        if let CalleeKind::ShapeMetadata(name, carrier, data) = &callee.kind {
+            shapes.insert(plan, name, *carrier, data, span, &mut items)?;
+            continue;
+        }
         let CalleeKind::FieldMetadata(owner, info) = &callee.kind else {
             continue;
         };
@@ -92,7 +97,7 @@ fn accessor(owner: i64, output: &PlanType, span: Span) -> Box<ast::Item> {
         thin_vec![local(&storage_name(owner), span)],
         span,
     );
-    accessor_item(owner, output, value, span)
+    accessor_item(&name(owner), output, value, span)
 }
 
 /// Name the private static slice independently from its accessor's function identity.
@@ -153,12 +158,12 @@ fn storage(
     )
 }
 
-/// Declare the native accessor with its exact validated frozen-list result type.
-fn accessor_item(owner: i64, output: &PlanType, value: Box<ast::Expr>, span: Span) -> Box<ast::Item> {
+/// Declare a native accessor with its exact validated metadata return type.
+pub(super) fn accessor_item(accessor: &str, output: &PlanType, value: Box<ast::Expr>, span: Span) -> Box<ast::Item> {
     crate::declarations::item(
         ast::ItemKind::Fn(Box::new(ast::Fn {
             defaultness: ast::Defaultness::Implicit,
-            ident: ident(&name(owner), span),
+            ident: ident(accessor, span),
             generics: ast::Generics::default(),
             sig: ast::FnSig {
                 header: ast::FnHeader::default(),
@@ -178,7 +183,7 @@ fn accessor_item(owner: i64, output: &PlanType, value: Box<ast::Expr>, span: Spa
 }
 
 /// Initialize the Incan-declared record; native type checking verifies these facts against its actual field layout.
-fn entry(field: &FieldMetadata, carrier: &str, lifecycle: &str, span: Span) -> Box<ast::Expr> {
+pub(super) fn entry(field: &FieldMetadata, carrier: &str, lifecycle: &str, span: Span) -> Box<ast::Expr> {
     let values = [
         ("name", frozen_text(&field.name, span)),
         ("identity", frozen_bytes(&field.record_identity, span)),
@@ -205,7 +210,7 @@ fn entry(field: &FieldMetadata, carrier: &str, lifecycle: &str, span: Span) -> B
 }
 
 /// Emit the owning namespace refusal through the checked field's descriptive metadata.
-fn extra_metadata(absence: Option<&str>, span: Span) -> Box<ast::Expr> {
+pub(super) fn extra_metadata(absence: Option<&str>, span: Span) -> Box<ast::Expr> {
     let entries = absence
         .map(|detail| {
             expression(
@@ -238,7 +243,7 @@ fn extra_metadata(absence: Option<&str>, span: Span) -> Box<ast::Expr> {
 }
 
 /// Initialize a checked Incan model layout by its actual native carrier, with no parallel runtime declaration.
-fn record<const N: usize>(carrier: &str, values: [(&str, Box<ast::Expr>); N], span: Span) -> Box<ast::Expr> {
+pub(super) fn record<const N: usize>(carrier: &str, values: [(&str, Box<ast::Expr>); N], span: Span) -> Box<ast::Expr> {
     let mut carrier_path = ast::Path::from_ident(ident("crate", span));
     carrier_path
         .segments
@@ -266,7 +271,7 @@ fn record<const N: usize>(carrier: &str, values: [(&str, Box<ast::Expr>); N], sp
 }
 
 /// Obtain the lifecycle model from the checked FieldInfo field's Option payload, never from a short type name.
-fn lifecycle_carrier<'a>(plan: &'a Plan, metadata: &ModelDeclaration) -> Result<&'a str, PlanError> {
+pub(super) fn lifecycle_carrier<'a>(plan: &'a Plan, metadata: &ModelDeclaration) -> Result<&'a str, PlanError> {
     let refused = || PlanError::Invalid {
         function: metadata.name.clone(),
         reason: "field metadata lifecycle must retain its checked Option model layout".into(),
@@ -302,7 +307,7 @@ fn lifecycle_carrier<'a>(plan: &'a Plan, metadata: &ModelDeclaration) -> Result<
 }
 
 /// Construct the same optional lifecycle model used by all public reflection carriers.
-fn optional_lifecycle(value: &Option<FieldLifecycle>, carrier: &str, span: Span) -> Box<ast::Expr> {
+pub(super) fn optional_lifecycle(value: &Option<FieldLifecycle>, carrier: &str, span: Span) -> Box<ast::Expr> {
     let Some(value) = value else {
         return optional_text(&None, span);
     };
@@ -337,7 +342,7 @@ fn integer(value: i64, span: Span) -> Box<ast::Expr> {
 }
 
 /// Construct frozen identity bytes from one exact static byte-string literal.
-fn frozen_bytes(bytes: &[i64], span: Span) -> Box<ast::Expr> {
+pub(super) fn frozen_bytes(bytes: &[i64], span: Span) -> Box<ast::Expr> {
     let escaped = bytes.iter().map(|byte| format!("\\x{byte:02x}")).collect::<String>();
     let literal = expression(
         ast::ExprKind::Lit(ast::token::Lit::new(
@@ -355,8 +360,12 @@ fn frozen_bytes(bytes: &[i64], span: Span) -> Box<ast::Expr> {
 }
 
 /// Construct an immutable list of frozen earlier-name strings from static storage.
-fn frozen_text_list(values: &[String], span: Span) -> Box<ast::Expr> {
-    let entries = values.iter().map(|value| frozen_text(value, span)).collect();
+pub(super) fn frozen_text_list(values: &[String], span: Span) -> Box<ast::Expr> {
+    frozen_list(values.iter().map(|value| frozen_text(value, span)).collect(), span)
+}
+
+/// Initialize a frozen list over a slice in the containing static initializer.
+pub(super) fn frozen_list(entries: ThinVec<Box<ast::Expr>>, span: Span) -> Box<ast::Expr> {
     let array = expression(ast::ExprKind::Array(entries), span);
     let slice = expression(
         ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, array),
@@ -387,7 +396,7 @@ fn boolean(value: bool, span: Span) -> Box<ast::Expr> {
 }
 
 /// Construct one frozen text value from an escaped native literal, preserving all source bytes.
-fn frozen_text(text: &str, span: Span) -> Box<ast::Expr> {
+pub(super) fn frozen_text(text: &str, span: Span) -> Box<ast::Expr> {
     let literal = expression(
         ast::ExprKind::Lit(ast::token::Lit::new(
             ast::token::LitKind::Str,
@@ -404,7 +413,7 @@ fn frozen_text(text: &str, span: Span) -> Box<ast::Expr> {
 }
 
 /// Preserve the distinction between absent metadata and an explicitly empty string.
-fn optional_text(value: &Option<String>, span: Span) -> Box<ast::Expr> {
+pub(super) fn optional_text(value: &Option<String>, span: Span) -> Box<ast::Expr> {
     match value {
         Some(text) => call(
             &["core", "option", "Option", RUST_OPTION_SOME_SYMBOL],
@@ -422,7 +431,7 @@ fn optional_text(value: &Option<String>, span: Span) -> Box<ast::Expr> {
 }
 
 /// Call an exact native path structurally without parsing generated Rust text.
-fn call(path: &[&str], arguments: ThinVec<Box<ast::Expr>>, span: Span) -> Box<ast::Expr> {
+pub(super) fn call(path: &[&str], arguments: ThinVec<Box<ast::Expr>>, span: Span) -> Box<ast::Expr> {
     expression(
         ast::ExprKind::Call(
             expression(ast::ExprKind::Path(None, global_path(path, span)), span),

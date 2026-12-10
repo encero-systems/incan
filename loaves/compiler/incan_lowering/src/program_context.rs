@@ -1,9 +1,9 @@
 //! Immutable program mappings shared by ordinary, instantiated, and lifted function frames.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use incan_mir_plan_native::CalleeKind;
+use incan_mir_plan_native::{CalleeKind, SharedShape};
 use incan_semantics_core::body_ir::{
     BodyIrModule, DecoratedBinding, EnumDeclaration, NominalDeclaration, StaticDeclaration, ValueEnumDeclaration,
 };
@@ -26,6 +26,8 @@ pub struct DisplayFunction {
 #[derive(Clone)]
 pub struct ProgramContext {
     pub body_indices: BodyIndex,
+    /// Demand-selected constants shared by functions lowering the same closed type in this request.
+    pub(crate) stored_shapes: Arc<Mutex<BTreeMap<IncanType, SharedShape>>>,
     /// Signature slots computed while nominal method frames still retain their declaration binders.
     pub(crate) nominal_signatures: Arc<NominalSignatures>,
     /// The request's existing authenticated checker names for closed member frame admission.
@@ -60,6 +62,7 @@ pub struct ProgramContext {
 pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<ConstructorIndex>) -> ProgramContext {
     ProgramContext {
         body_indices: empty_body_index(),
+        stored_shapes: Arc::default(),
         nominal_signatures: Arc::default(),
         member_owners: Arc::default(),
         display_functions: Arc::new(Vec::new()),

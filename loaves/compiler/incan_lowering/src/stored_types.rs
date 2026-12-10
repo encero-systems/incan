@@ -1,13 +1,15 @@
 //! Canonical stored-type selectors from checked types and their retained producer declarations.
 
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, NominalDeclaration, nominal_carrier_key};
 use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence, RecordPackageIdentity};
 use incan_semantics_core::{
     CanonicalSymbolId, IncanPrimitiveType, IncanType, NumericTypeId, SemanticSourceTargetKind, SymbolOrigin,
 };
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
-use crate::native_type_identity::{ConstructorIndex, named_positions};
+use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::nominal_symbol;
 use crate::type_parameters::substitute;
 
@@ -44,13 +46,8 @@ fn type_selector(
             if ty.is_union() {
                 return composite_selector(module, constructors, "union", args, unwrapping);
             }
-            let kind = match base.as_str() {
-                "List" | "FrozenList" | "$FrozenList" => "list",
-                "Set" | "FrozenSet" | "$FrozenSet" => "set",
-                "Dict" | "FrozenDict" | "$FrozenDict" => "map",
-                "Tuple" => "tuple",
-                "Option" => "option",
-                _ => return nominal_selector(module, constructors, base, args, unwrapping),
+            let Some(kind) = collection_spelling(base) else {
+                return nominal_selector(module, constructors, base, args, unwrapping);
             };
             composite_selector(module, constructors, kind, args, unwrapping)
         }
@@ -59,7 +56,7 @@ fn type_selector(
 }
 
 /// Map the checked builtin vocabulary, refusing target-dependent integer widths.
-fn primitive_selector(primitive: &IncanPrimitiveType) -> Option<String> {
+pub(super) fn primitive_selector(primitive: &IncanPrimitiveType) -> Option<String> {
     let name = match primitive {
         IncanPrimitiveType::Bool => "boolean",
         IncanPrimitiveType::Int => "i64",
@@ -109,6 +106,11 @@ fn composite_selector(
     unwrapping: &[String],
 ) -> Result<String, StoredTypeUnavailable> {
     let names = selectors(module, constructors, arguments, unwrapping)?;
+    Ok(composite_spelling(kind, names))
+}
+
+/// Build the canonical spelling of components with a deterministic order for unions.
+pub(super) fn composite_spelling(kind: &str, names: Vec<String>) -> String {
     if kind == "union" {
         let mut keyed: Vec<(String, String)> = names
             .into_iter()
@@ -116,9 +118,9 @@ fn composite_selector(
             .collect();
         keyed.sort();
         let ordered: Vec<String> = keyed.into_iter().map(|(_, name)| name).collect();
-        return Ok(format!("union<{}>", ordered.join(",")));
+        return format!("union<{}>", ordered.join(","));
     }
-    Ok(format!("{kind}<{}>", names.join(",")))
+    format!("{kind}<{}>", names.join(","))
 }
 
 /// The native carrier name of a nominal base closed over `arguments`, or the base itself when it takes none.
@@ -137,114 +139,131 @@ fn nominal_selector(
     arguments: &[IncanType],
     unwrapping: &[String],
 ) -> Result<String, StoredTypeUnavailable> {
-    let carrier = selected_carrier(base, arguments);
-    if let Some(position) = constructors.owners.get(&carrier) {
-        let declaration = &module.nominal_declarations[*position];
-        if declaration.carrier_name() == carrier {
-            return retained_nominal_selector(module, constructors, declaration, unwrapping);
-        }
-    }
-    for position in named_positions(constructors, &carrier) {
-        let declaration = &module.nominal_declarations[position];
-        if declaration.carrier_name() == carrier {
-            return retained_nominal_selector(module, constructors, declaration, unwrapping);
-        }
-    }
-    // A checked use may refer to a published generic template whose native carrier stays provider-owned.
-    if let Some(position) = constructors.generic_owners.get(base) {
-        let declaration = &module.nominal_declarations[*position];
-        if declaration.type_parameters.len() != arguments.len() {
-            return Err(StoredTypeUnavailable::Unsupported);
-        }
-        if declaration.canonical.kind == SemanticSourceTargetKind::Newtype {
+    let Some(selection) = stored_nominal(module, constructors, base, arguments) else {
+        return Err(StoredTypeUnavailable::Unsupported);
+    };
+    match selection {
+        StoredNominal::Fields(declaration, arguments)
+            if declaration.canonical.kind == SemanticSourceTargetKind::Newtype =>
+        {
+            let carrier = selected_carrier(base, arguments);
             if unwrapping.contains(&carrier) || declaration.field_types.len() != 1 {
                 return Err(StoredTypeUnavailable::Unsupported);
             }
-            let inner = substitute(&declaration.field_types[0], &declaration.type_parameters, arguments)
-                .map_err(|_| StoredTypeUnavailable::Unsupported)?;
+            let inner = close_stored_slot(&declaration.field_types[0], &declaration.type_parameters, arguments)?;
             let mut nested = unwrapping.to_vec();
             nested.push(carrier);
-            return type_selector(module, constructors, &inner, &nested);
+            type_selector(module, constructors, &inner, &nested)
         }
-        if declaration.canonical.kind != SemanticSourceTargetKind::Model {
-            return Err(StoredTypeUnavailable::Unsupported);
-        }
-        return declared_selector(
-            module,
-            constructors,
-            StoredDeclaration::model(declaration),
-            arguments,
-            unwrapping,
-        );
-    }
-    for declaration in &module.enum_declarations {
-        if declaration.carrier_name() == carrier {
-            return declared_selector(
+        StoredNominal::Fields(declaration, arguments)
+            if declaration.canonical.kind == SemanticSourceTargetKind::Model =>
+        {
+            declared_selector(
                 module,
                 constructors,
-                StoredDeclaration::enumeration(declaration),
-                &declaration.native_type_arguments,
+                StoredDeclaration::model(declaration),
+                arguments,
                 unwrapping,
-            );
+            )
+        }
+        StoredNominal::Enum(declaration, arguments) => declared_selector(
+            module,
+            constructors,
+            StoredDeclaration::enumeration(declaration),
+            arguments,
+            unwrapping,
+        ),
+        _ => Err(StoredTypeUnavailable::Unsupported),
+    }
+}
+
+/// A selected checked declaration paired with the arguments that close its retained layout.
+pub(super) enum StoredNominal<'a> {
+    Fields(&'a NominalDeclaration, &'a [IncanType]),
+    Enum(&'a EnumDeclaration, &'a [IncanType]),
+}
+
+/// Find exact closed and template layouts without resolving diagnostic or consumer-facing type names.
+pub(super) fn stored_nominal<'a>(
+    module: &'a BodyIrModule,
+    constructors: &ConstructorIndex,
+    base: &str,
+    arguments: &'a [IncanType],
+) -> Option<StoredNominal<'a>> {
+    let carrier = selected_carrier(base, arguments);
+    let owner = constructors.owners.get(&carrier).copied();
+    for position in owner
+        .into_iter()
+        .chain(constructors.named.get(&carrier).into_iter().flatten().copied())
+    {
+        let declaration = &module.nominal_declarations[position];
+        if declaration.carrier_name() == carrier
+            && declaration.type_parameters.len() == declaration.native_type_arguments.len()
+        {
+            return Some(StoredNominal::Fields(declaration, &declaration.native_type_arguments));
+        }
+    }
+    if let Some(position) = constructors.generic_owners.get(base) {
+        let declaration = &module.nominal_declarations[*position];
+        if declaration.type_parameters.len() == arguments.len() {
+            return Some(StoredNominal::Fields(declaration, arguments));
+        }
+    }
+    for declaration in &module.enum_declarations {
+        if declaration.carrier_name() == carrier
+            && declaration.type_parameters.len() == declaration.native_type_arguments.len()
+        {
+            return Some(StoredNominal::Enum(declaration, &declaration.native_type_arguments));
         }
         if nominal_carrier_key(&declaration.canonical).as_deref() == Some(base)
             && declaration.type_parameters.len() == arguments.len()
         {
-            return declared_selector(
-                module,
-                constructors,
-                StoredDeclaration::enumeration(declaration),
-                arguments,
-                unwrapping,
-            );
+            return Some(StoredNominal::Enum(declaration, arguments));
         }
     }
-    Err(StoredTypeUnavailable::Unsupported)
+    None
 }
 
-/// Use a retained closed model or transparent newtype; an open template has no closed selector.
-fn retained_nominal_selector(
-    module: &BodyIrModule,
-    constructors: &ConstructorIndex,
-    declaration: &NominalDeclaration,
-    unwrapping: &[String],
-) -> Result<String, StoredTypeUnavailable> {
-    if declaration.type_parameters.len() != declaration.native_type_arguments.len() {
-        return Err(StoredTypeUnavailable::Unsupported);
+/// Borrow a closed slot or substitute its own retained binders when only a template is available.
+pub(super) fn close_stored_slot<'a>(
+    ty: &'a IncanType,
+    parameters: &[String],
+    arguments: &[IncanType],
+) -> Result<Cow<'a, IncanType>, StoredTypeUnavailable> {
+    if parameters.is_empty() {
+        Ok(Cow::Borrowed(ty))
+    } else {
+        substitute(ty, parameters, arguments)
+            .map(Cow::Owned)
+            .map_err(|_| StoredTypeUnavailable::Unsupported)
     }
-    let carrier = declaration.carrier_name();
-    if declaration.canonical.kind == SemanticSourceTargetKind::Newtype {
-        if unwrapping.contains(&carrier) || declaration.field_types.len() != 1 {
-            return Err(StoredTypeUnavailable::Unsupported);
-        }
-        let mut nested = unwrapping.to_vec();
-        nested.push(carrier);
-        return type_selector(module, constructors, &declaration.field_types[0], &nested);
-    }
-    if declaration.canonical.kind != SemanticSourceTargetKind::Model {
-        return Err(StoredTypeUnavailable::Unsupported);
-    }
-    declared_selector(
-        module,
-        constructors,
-        StoredDeclaration::model(declaration),
-        &declaration.native_type_arguments,
-        unwrapping,
-    )
+}
+
+/// Classify a canonical checked container before spelling either its selector or its shape.
+pub(super) fn collection_spelling(base: &str) -> Option<&'static str> {
+    Some(match collections::from_str(base.strip_prefix('$').unwrap_or(base))? {
+        CollectionTypeId::List | CollectionTypeId::FrozenList => "list",
+        CollectionTypeId::Set | CollectionTypeId::FrozenSet => "set",
+        CollectionTypeId::Dict | CollectionTypeId::FrozenDict => "map",
+        CollectionTypeId::Tuple => "tuple",
+        CollectionTypeId::Option => "option",
+        CollectionTypeId::Result => "result",
+        CollectionTypeId::Generator => return None,
+    })
 }
 
 /// Borrow the already-checked storage namespace and history of one selected layout.
-struct StoredDeclaration<'a> {
+pub(super) struct StoredDeclaration<'a> {
     kind: &'static str,
-    symbol: &'a CanonicalSymbolId,
+    pub(super) symbol: &'a CanonicalSymbolId,
     package: Option<&'a RecordPackageIdentity>,
-    rename: Option<&'a CheckedRename>,
-    absence: Option<RecordIdentityAbsence>,
+    pub(super) rename: Option<&'a CheckedRename>,
+    pub(super) absence: Option<RecordIdentityAbsence>,
 }
 
 impl<'a> StoredDeclaration<'a> {
     /// Read the checked identity inputs of a selected source model.
-    fn model(declaration: &'a NominalDeclaration) -> Self {
+    pub(super) fn model(declaration: &'a NominalDeclaration) -> Self {
         Self {
             kind: "record",
             symbol: &declaration.canonical,
@@ -255,7 +274,7 @@ impl<'a> StoredDeclaration<'a> {
     }
 
     /// Read the checked identity inputs of a selected source enum.
-    fn enumeration(declaration: &'a EnumDeclaration) -> Self {
+    pub(super) fn enumeration(declaration: &'a EnumDeclaration) -> Self {
         Self {
             kind: "enum",
             symbol: &declaration.canonical,
@@ -263,6 +282,24 @@ impl<'a> StoredDeclaration<'a> {
             rename: declaration.renamed_from.as_ref(),
             absence: declaration.record_identity_absence,
         }
+    }
+
+    /// Compute the checked declaration identity independently of any selected arguments.
+    pub(super) fn identity(
+        &self,
+    ) -> Result<incan_semantics_core::record_identity::RecordMemberIdentity, StoredTypeUnavailable> {
+        let namespace = self.package.ok_or_else(|| {
+            self.absence.map_or(
+                StoredTypeUnavailable::Unsupported,
+                StoredTypeUnavailable::MissingIdentity,
+            )
+        })?;
+        let module_path = match &self.symbol.origin {
+            SymbolOrigin::Module(parts) => parts,
+            SymbolOrigin::Package { module_path, .. } => module_path,
+            _ => return Err(StoredTypeUnavailable::Unsupported),
+        };
+        Ok(namespace.declaration_identity(module_path, &self.symbol.declaration_name, self.rename))
     }
 }
 
@@ -274,19 +311,7 @@ fn declared_selector(
     arguments: &[IncanType],
     unwrapping: &[String],
 ) -> Result<String, StoredTypeUnavailable> {
-    let namespace = declaration.package.ok_or_else(|| {
-        declaration.absence.map_or(
-            StoredTypeUnavailable::Unsupported,
-            StoredTypeUnavailable::MissingIdentity,
-        )
-    })?;
-    let module_path = match &declaration.symbol.origin {
-        SymbolOrigin::Module(parts) => parts,
-        SymbolOrigin::Package { module_path, .. } => module_path,
-        _ => return Err(StoredTypeUnavailable::Unsupported),
-    };
-    let identity =
-        namespace.declaration_identity(module_path, &declaration.symbol.declaration_name, declaration.rename);
+    let identity = declaration.identity()?;
     let selector = format!("{}@{}", declaration.kind, hex::encode(identity));
     let names = selectors(module, constructors, arguments, unwrapping)?;
     if names.is_empty() {

@@ -77,7 +77,19 @@ impl TypeChecker {
             MagicMethodId::Reconstruct => stdlib::RECONSTRUCT_TRAIT,
             _ => return None,
         };
-        let bound = TypeBoundInfo {
+        let bound = Self::generated_stored_bound(name);
+        let failure = self.visit_stored_protocol(ty, &bound).err()?;
+        failure.declaration.as_ref()?;
+        let error = CompileError::type_error(
+            format!("Cannot call '{method}' through the stored-value contract"),
+            span,
+        );
+        Some(failure.explain(error, name))
+    }
+
+    /// A concrete generated call uses the same standard bound as calls through generic parameters.
+    pub(in crate::typechecker) fn generated_stored_bound(name: &str) -> TypeBoundInfo {
+        TypeBoundInfo {
             name: name.into(),
             source_name: Some(name.into()),
             type_args: Vec::new(),
@@ -89,14 +101,30 @@ impl TypeChecker {
             ),
             implementation_type_params: Vec::new(),
             inferred: false,
+        }
+    }
+
+    /// Check that the selected nominal can provide an automatic member.
+    pub(in crate::typechecker) fn generated_stored_owner<'a>(
+        &self,
+        ty: &'a ResolvedType,
+        trait_name: &str,
+    ) -> Option<&'a str> {
+        let name = match ty {
+            ResolvedType::Named(name) | ResolvedType::Generic(name, _) => name,
+            _ => return None,
         };
-        let failure = self.visit_stored_protocol(ty, &bound).err()?;
-        failure.declaration.as_ref()?;
-        let error = CompileError::type_error(
-            format!("Cannot call '{method}' through the stored-value contract"),
-            span,
-        );
-        Some(failure.explain(error, name))
+        let methods = match self.lookup_semantic_type_info(name)? {
+            TypeInfo::Model(model) => &model.methods,
+            TypeInfo::Enum(enumeration) => &enumeration.methods,
+            TypeInfo::Newtype(newtype) if !newtype.is_rusttype => &newtype.methods,
+            _ => return None,
+        };
+        if writes_stored_protocol(methods) {
+            return None;
+        }
+        let bound = Self::generated_stored_bound(trait_name);
+        self.visit_stored_protocol(ty, &bound).is_ok().then_some(name)
     }
 
     /// Check the concrete stored graph. A recursive declaration can refer back to itself once its arguments

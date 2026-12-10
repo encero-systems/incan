@@ -175,6 +175,8 @@ mod static_methods;
 mod static_observations;
 mod static_projections;
 mod static_storage;
+mod stored_members;
+mod stored_shapes;
 mod stored_types;
 mod string_conversion;
 mod string_conversion_contracts;

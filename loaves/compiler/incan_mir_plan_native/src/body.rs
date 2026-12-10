@@ -273,6 +273,8 @@ pub enum CalleeKind {
     Foreign(ForeignFunction),
     /// A declaring Loaf's guarded callback accessor and the closed consumer helper it invokes.
     LinkedStaticMethod(String, String),
+    /// The stable accessor name, checked ShapeInfo layout and immutable declaration table.
+    ShapeMetadata(String, i64, crate::shape_metadata::SharedShape),
 }
 
 /// One target-verified C function with its exact symbol, explicit library, and native signature.

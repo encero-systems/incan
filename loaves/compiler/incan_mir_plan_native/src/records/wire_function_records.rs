@@ -6,9 +6,11 @@
 
 use super::schema_function_records::{
     CALL_EXCLUSIVE_CLOSURE, COLLECT_GENERATOR, FIELD_METADATA, INSTALL_PANIC_HOOK, MODULE_COMPLETE, MODULE_INITIALIZED,
-    SPAWN_GENERATOR, YIELD_GENERATOR,
+    SHAPE_METADATA, SPAWN_GENERATOR, YIELD_GENERATOR,
 };
 use super::wire_layout_type_records::{read_list_leaf, wire_list_leaf};
+use super::wire_shape_metadata::{read_shape, wire_shape};
+use crate::SharedShape;
 use crate::records::prelude::{
     ProductNominal, StoredOperand, StoredPlace, StoredSpan, StoredStatement, StoredType, Wire, WireField,
     WirePositions, alternative, boolean_value, list, number, read_list, read_product_nominal, read_stored_operand,
@@ -396,6 +398,7 @@ pub(crate) enum StoredTarget {
     YieldGenerator(ListLeaf, i64),
     CollectGenerator(ListLeaf, i64),
     FieldMetadata(i64, i64),
+    ShapeMetadata(String, i64, SharedShape),
 }
 
 /// Project one `StoredTarget` alternative onto its identity and positional payload.
@@ -468,6 +471,10 @@ pub(crate) fn wire_stored_target(value: &StoredTarget) -> Result<Wire, String> {
         StoredTarget::FieldMetadata(owner, carrier) => {
             alternative(FIELD_METADATA, vec![Wire::integer(*owner), Wire::integer(*carrier)])
         }
+        StoredTarget::ShapeMetadata(name, carrier, shape) => alternative(
+            SHAPE_METADATA,
+            vec![Wire::Text(name.clone()), Wire::integer(*carrier), wire_shape(shape)?],
+        ),
     })
 }
 
@@ -551,6 +558,11 @@ fn read_stored_target_alternative(
         FIELD_METADATA if fields.len() == 2 => {
             StoredTarget::FieldMetadata(number(&fields[0].value)?, number(&fields[1].value)?)
         }
+        SHAPE_METADATA if fields.len() == 3 => StoredTarget::ShapeMetadata(
+            text(&fields[0].value)?,
+            number(&fields[1].value)?,
+            read_shape(&fields[2].value, positions)?.into(),
+        ),
         _ => return Err("unknown or incomplete StoredTarget alternative".to_owned()),
     })
 }

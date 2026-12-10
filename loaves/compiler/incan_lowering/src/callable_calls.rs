@@ -103,7 +103,9 @@ pub fn lower_named_target(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if lower_static_field_metadata(builder, target, arguments, destination, span)? {
+    if crate::stored_members::lower_stored_shape(module, builder, target, arguments, destination, span)?
+        || lower_static_field_metadata(builder, target, arguments, destination, span)?
+    {
         return Ok(());
     }
     if let Some(builtin) = target.builtin {
