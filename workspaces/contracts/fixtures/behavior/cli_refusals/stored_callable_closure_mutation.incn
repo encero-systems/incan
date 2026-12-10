@@ -4,7 +4,7 @@
 #   Callable field 'callback' requires a read-only receiver
 #   Callable list element requires a read-only receiver
 #   Callable dict value requires a read-only receiver
-#   Callable return requires a read-only receiver
+#   Cannot return a closure that borrows local storage 'state'
 #   model Holder[F with Callable[
 
 from std.traits.callable import Callable

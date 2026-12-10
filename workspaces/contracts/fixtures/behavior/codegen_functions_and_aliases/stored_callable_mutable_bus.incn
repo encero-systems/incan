@@ -1,0 +1,34 @@
+# behavior: looping over a mutably reachable list calls repeated stateful and stateless handlers in place
+# expect-stdout:
+#   15
+#   20
+
+from std.traits.callable import Callable
+
+
+model Tally with Callable[(int) -> int]:
+    seen: int
+
+    def __call__(mut self, value: int) -> int:
+        self.seen += value
+        return self.seen
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+model Bus:
+    handlers: list[Callable[(int) -> int]]
+
+    def publish(mut self, value: int) -> int:
+        mut total = 0
+        for handler in self.handlers:
+            total += handler(value)
+        return total
+
+
+def main() -> None:
+    mut bus = Bus(handlers=[Tally(seen=0), double])
+    println(bus.publish(5))
+    println(bus.publish(5))

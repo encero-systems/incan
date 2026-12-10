@@ -157,6 +157,115 @@ def command(binary: str, project: Path, bakery: Path, action: str) -> Result[tup
     return Ok((completed.status.success(), completed.stdout, completed.stderr))
 
 
+const CALLABLE_PROJECT: str = """[project]
+name = "stored_slot_scope"
+version = "0.1.0"
+
+[project.scripts]
+one = "src/one.incn"
+main = "src/main.incn"
+"""
+
+
+const CALLABLE_PROVIDER: str = """pub model Button:
+    pub on_click: Callable[() -> int]
+
+    pub def click(mut self) -> int:
+        return self.on_click()
+"""
+
+
+const MUTABLE_CALLABLE_READER: str = """from button import Button
+
+
+model Counter with Callable[() -> int]:
+    count: int
+
+    def __call__(mut self) -> int:
+        self.count += 1
+        return self.count
+
+
+def main() -> None:
+    mut button = Button(on_click=Counter(count=0))
+    println(button.click())
+    println(button.click())
+"""
+
+
+const READ_ONLY_CALLABLE_READER: str = """from button import Button
+
+
+def answer() -> int:
+    return 42
+
+
+def preview(button: Button) -> int:
+    return button.on_click()
+
+
+def main() -> None:
+    button = Button(on_click=answer)
+    println(preview(button))
+"""
+
+
+const READ_ONLY_CALLABLE_TEST: str = """from button import Button
+
+
+def answer() -> int:
+    return 42
+
+
+def test_preview() -> None:
+    button = Button(on_click=answer)
+    assert button.on_click() == 42
+"""
+
+
+pub def test_project_scripts_consume_the_librarys_stored_callable_guarantee() -> Result[None, str]:
+    """Two linked entry scripts share the same library guarantee, including its diagnostic witness."""
+    scratch = scratch_directory()?
+    project = scratch.path()
+    source = project.joinpath("src")
+    make_directory(source)?
+    write(project.joinpath("loaf.toml"), CALLABLE_PROJECT)?
+    write(source.joinpath("button.incn"), CALLABLE_PROVIDER)?
+    write(source.joinpath("one.incn"), MUTABLE_CALLABLE_READER)?
+    write(source.joinpath("main.incn"), READ_ONLY_CALLABLE_READER)?
+    write(source.joinpath("test_preview.incn"), READ_ONLY_CALLABLE_TEST)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mutating = callable_project_command(binary, project, "run", "src/one.incn")?
+    refused = callable_project_command(binary, project, "run", "src/main.incn")?
+    refused_test = callable_project_command(binary, project, "test", "src/test_preview.incn")?
+    again = callable_project_command(binary, project, "run", "src/one.incn")?
+    assert mutating == (True, "1\n2\n"), mutating[1]
+    assert not refused[0], "the read-only script must honor the library's mutable guarantee"
+    assert "click" in refused[1] and "mut button" in refused[1], refused[1]
+    assert not refused_test[0], "the read-only test must honor the library's mutable guarantee"
+    assert "click" in refused_test[1] and "mut button" in refused_test[1], refused_test[1]
+    assert again == mutating, again[1]
+    return Ok(None)
+
+
+def callable_project_command(binary: str, project: Path, action: str, entry: str) -> Result[tuple[bool, str], str]:
+    """Run one entry against its project's shared library and retain the output or diagnostic."""
+    completed = Command
+        .new(binary)
+        .arg(action)
+        .arg(entry)
+        .arg("--profile")
+        .arg("release")
+        .current_dir(project.0)
+        .output()
+        .map_err((error) => str(error))?
+    stdout = completed.stdout.decode().unwrap_or("<non-UTF-8 stdout>")
+    if completed.status.success():
+        return Ok((True, stdout))
+    stderr = completed.stderr.decode().unwrap_or("<non-UTF-8 stderr>")
+    return Ok((False, stdout + stderr))
+
+
 @test_fixture(autouse=true)
 def private_resident_scratch() -> None:
     """Retire the residents of each case before deleting its scratch."""

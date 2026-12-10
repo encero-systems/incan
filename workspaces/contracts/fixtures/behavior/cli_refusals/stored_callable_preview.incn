@@ -1,0 +1,38 @@
+# behavior: a read-only preview fixes the callback field guarantee and refuses a stateful carrier at construction
+# expect-exit: 1
+# expect-stderr-contains:
+#   Button.on_click
+#   preview
+#   model Button[F with Callable[
+
+from std.traits.callable import Callable
+
+
+model Counter with Callable[() -> int]:
+    total: int
+
+    def __call__(mut self) -> int:
+        self.total += 1
+        return self.total
+
+
+def answer() -> int:
+    return 42
+
+
+model Button:
+    on_click: Callable[() -> int]
+
+    def click(mut self) -> int:
+        return self.on_click()
+
+    def preview(self) -> int:
+        return self.on_click()
+
+
+def main() -> None:
+    mut counted = Button(on_click=Counter(total=0))
+    println(counted.click())
+    mut plain = Button(on_click=answer)
+    println(plain.click())
+    println(plain.preview())

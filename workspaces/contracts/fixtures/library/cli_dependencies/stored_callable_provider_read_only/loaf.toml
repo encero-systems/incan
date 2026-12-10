@@ -1,0 +1,9 @@
+[project]
+name = "stored_callable_provider_read_only"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+buttons = { path = "deps/buttons" }

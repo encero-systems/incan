@@ -1,0 +1,48 @@
+# behavior: returned callbacks infer their guarantee from all returned carriers
+# expect-stdout:
+#   12
+#   12
+#   4
+#   8
+
+from std.traits.callable import Callable
+
+
+model Scale with Callable[(int) -> int]:
+    factor: int
+
+    def __call__(self, value: int) -> int:
+        return value * self.factor
+
+
+model Tally with Callable[(int) -> int]:
+    seen: int
+
+    def __call__(mut self, value: int) -> int:
+        self.seen += value
+        return self.seen
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def scaler(triple: bool) -> Callable[(int) -> int]:
+    if triple:
+        return Scale(factor=3)
+    return (value) => value + 1
+
+
+def tally_or_double(tally: bool) -> Callable[(int) -> int]:
+    if tally:
+        return Tally(seen=0)
+    return double
+
+
+def main() -> None:
+    f = scaler(True)
+    println(f(4))
+    println(f(4))
+    mut g = tally_or_double(True)
+    println(g(4))
+    println(g(4))

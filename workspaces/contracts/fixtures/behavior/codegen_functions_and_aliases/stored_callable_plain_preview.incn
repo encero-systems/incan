@@ -1,0 +1,34 @@
+# behavior: the read-only preview and the mutable click can call the same stateless function
+# expect-stdout:
+#   42
+#   42
+
+from std.traits.callable import Callable
+
+
+model Counter with Callable[() -> int]:
+    total: int
+
+    def __call__(mut self) -> int:
+        self.total += 1
+        return self.total
+
+
+def answer() -> int:
+    return 42
+
+
+model Button:
+    on_click: Callable[() -> int]
+
+    def click(mut self) -> int:
+        return self.on_click()
+
+    def preview(self) -> int:
+        return self.on_click()
+
+
+def main() -> None:
+    mut button = Button(on_click=answer)
+    println(button.click())
+    println(button.preview())

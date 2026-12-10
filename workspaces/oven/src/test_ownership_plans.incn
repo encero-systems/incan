@@ -814,9 +814,35 @@ def main() -> None:
 """
 
 
+const STATELESS_MUTABLE_CALLABLES: str = """model Holder:
+    callback: Callable[(int) -> int]
+
+    def apply(mut self, value: int) -> int:
+        return self.callback(value)
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def main() -> None:
+    mut first = Holder(callback=double)
+    mut second = Holder(callback=(value) => value + 1)
+    println(first.apply(3) + second.apply(3))
+"""
+
+
 pub def test_stateless_stored_callables_need_no_environment_allocation() -> Result[None, str]:
     """Named functions and noncapturing closures enter the same view through a zero-capture constructor."""
-    report = plan_report("stateless_stored_callables", STATELESS_STORED_CALLABLES, "10")?
+    shared = plan_report("stateless_stored_callables", STATELESS_STORED_CALLABLES, "10")?
+    mutable_view = plan_report("stateless_mutable_callables", STATELESS_MUTABLE_CALLABLES, "10")?
+    assert_stateless_callable_constructors(shared)?
+    assert_stateless_callable_constructors(mutable_view)?
+    return Ok(None)
+
+
+def assert_stateless_callable_constructors(report: str) -> Result[None, str]:
+    """Each stateless supplier uses a constructor whose only local is its result."""
     names = plan_function_names(report)
     constructors = [name for name in names if name.startswith("__incan_item_closure_")]
     assert len(constructors) == 2, "each stateless carrier must use a zero-capture constructor"

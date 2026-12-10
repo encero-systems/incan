@@ -1,0 +1,23 @@
+# behavior: a field with no calls in its declaring package requires a read-only callback
+# expect-exit: 1
+# expect-stderr-contains:
+#   Holder.callback
+#   model Holder[F with Callable[
+
+from std.traits.callable import Callable
+
+
+model Holder:
+    callback: Callable[() -> int]
+
+
+model Counter with Callable[() -> int]:
+    total: int
+
+    def __call__(mut self) -> int:
+        self.total += 1
+        return self.total
+
+
+def main() -> None:
+    holder = Holder(callback=Counter(total=0))

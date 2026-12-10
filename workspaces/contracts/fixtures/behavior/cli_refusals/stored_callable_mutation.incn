@@ -4,7 +4,6 @@
 #   Callable field 'callback' requires a read-only receiver
 #   Callable list element requires a read-only receiver
 #   Callable dict value requires a read-only receiver
-#   Callable return requires a read-only receiver
 #   model Holder[F with Callable[
 
 from std.traits.callable import Callable
@@ -20,12 +19,6 @@ model Counter with Callable[(int) -> int]:
     def __call__(mut self, value: int) -> int:
         self.total += value
         return self.total
-
-
-def mixed(use_counter: bool) -> Callable[(int) -> int]:
-    if use_counter:
-        return Counter(total=0)
-    return (value) => value
 
 
 def main() -> None:

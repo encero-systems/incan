@@ -1,0 +1,33 @@
+# behavior: a stored closure can call through a writable borrow while the borrowed owner stays alive
+# expect-stdout:
+#   4
+#   7
+
+from std.traits.callable import Callable
+
+
+model Counter:
+    total: int
+
+    def add(mut self, amount: int) -> int:
+        self.total += amount
+        return self.total
+
+
+model State:
+    counter: Counter
+
+
+model Button:
+    callback: Callable[(int) -> int]
+
+    def click(mut self, amount: int) -> int:
+        return self.callback(amount)
+
+
+def main() -> None:
+    mut state = State(counter=Counter(total=1))
+    mut counter: BorrowedMut[Counter] = state.counter
+    mut button = Button(callback=(amount) => counter.add(amount))
+    println(button.click(3))
+    println(button.click(3))
