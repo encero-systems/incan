@@ -17,7 +17,7 @@ use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
     exclusive_capture, function_assignment, packed_input, reference_capture,
 };
-use crate::collections::is_owned_collection;
+use crate::collections::{collection_owned, is_collection, is_owned_collection};
 use crate::element_places::is_element_place;
 use crate::explicit_arguments::{explicit_place_argument, reference_contract};
 use crate::frame::{
@@ -25,7 +25,8 @@ use crate::frame::{
 };
 use crate::generator_clauses::{LaterClause, clause_item, later_clauses};
 use crate::generator_expressions::{
-    construct_chain, first_clause_item, source_generator, source_item, step_capture_type, step_pointer, step_result,
+    GeneratorStepInput, checked_step_item, construct_chain, first_clause_item, source_generator, step_capture_type,
+    step_pointer, step_result,
 };
 use crate::generators::{generator_element, generator_shape};
 use crate::hashed_collections::cloned_collection;
@@ -37,7 +38,7 @@ use crate::lists::{is_exclusive_borrow, is_owned_list, list_element, list_shape,
 use crate::partial_callables::{bind_defaulted_parameter, default_flags, record_partial, with_supplied_flags};
 use crate::plan_indices::{plan_index, table_position};
 use crate::shared_callables::{record_scalar_closure, scalar_capture};
-use crate::slice_inputs::vector_input_item;
+use crate::slice_inputs::{require_viewed_list_shape, vector_input_item};
 use crate::statements::{finish_return, is_nominal_type, is_owned_callable, lower_statement, return_operand};
 use crate::text_plan::clone_text;
 use crate::tuple_iterators::clone_zip;
@@ -253,8 +254,8 @@ pub fn lower_closure(
     }
     let mut operands = Vec::with_capacity(closure.captures.len());
     let mut capture_types = Vec::with_capacity(closure.captures.len());
-    for capture in closure.captures {
-        let (operand, ty) = capture_operand(builder, capture, span)?;
+    for (capture, &binding) in closure.captures.iter().zip(closure.capture_locals) {
+        let (operand, ty) = capture_operand(builder, capture, binding, span)?;
         if let PlanType::ZipIterator(..) = ty
             && !closure.consumes_environment
         {
@@ -385,6 +386,7 @@ fn construct_environment(
 fn capture_operand(
     builder: &mut Builder,
     capture: &SourceOperand,
+    binding: LocalId,
     span: &SourceSpan,
 ) -> Result<(Operand, PlanType), String> {
     if let SourceOperand::Place(read) = capture
@@ -416,9 +418,49 @@ fn capture_operand(
             return Ok((loan, expected));
         }
     }
-    let operand = value_operand(builder, capture, span)?;
-    let carrier = value_type(builder, &operand)?;
-    Ok((operand, carrier))
+    let carrier = captured_value_carrier(builder, capture, binding)?;
+    Ok((value_operand(builder, capture, span)?, carrier))
+}
+
+/// Read the checked binding's native value carrier before materializing its captured operand.
+///
+/// Whole-local reads preserve the checked source storage when it is a first-class reference or the exact
+/// callable representation. Inferred collection and string views instead contribute the owned snapshot
+/// promised by a value capture. Projected operands carry their value type in the checked capture binding.
+fn captured_value_carrier(builder: &Builder, capture: &SourceOperand, binding: LocalId) -> Result<PlanType, String> {
+    let checked = builder
+        .locals
+        .get(table_position(builder.plan_local(binding)))
+        .ok_or("invalid Body IR capture binding")?;
+    let SourceOperand::Place(read) = capture else {
+        return Ok(checked.ty.clone());
+    };
+    let Some(local) = read.place.local_id().filter(|_| read.place.projection.is_empty()) else {
+        return Ok(checked.ty.clone());
+    };
+    let source = builder.plan_local(local);
+    let storage = &builder
+        .locals
+        .get(table_position(source))
+        .ok_or("invalid Body IR capture source")?
+        .ty;
+    if builder.reference_values.contains(&source) {
+        return Ok(storage.clone());
+    }
+    match storage {
+        PlanType::StringRef => Ok(PlanType::String),
+        PlanType::SliceRef(_) | PlanType::ListRef(..) | PlanType::ListMutRef(..) => {
+            let (leaf, depth) = require_viewed_list_shape(storage, "unsupported Body IR capture list carrier")?;
+            Ok(PlanType::List(leaf, depth))
+        }
+        PlanType::ModelRef(owner, name) if matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) => {
+            Ok(PlanType::Model(*owner, name.clone()))
+        }
+        PlanType::EnumRef(owner, name) if read.fact == OwnershipFact::Clone => Ok(PlanType::Enum(*owner, name.clone())),
+        PlanType::ScalarRef(_) | PlanType::ScalarMutRef(_) => Ok(checked.ty.clone()),
+        ty if is_collection(ty) => Ok(collection_owned(ty)),
+        ty => Ok(ty.clone()),
+    }
 }
 
 /// Build a closure body as a planned function taking its captures, then its inputs, by value.
@@ -714,9 +756,9 @@ pub fn lower_generator_expression(
     // The step's environment holds each capture by value, read once now, as legacy's `move` closure takes it.
     let mut operands = Vec::with_capacity(captures.len());
     let mut capture_types = Vec::with_capacity(captures.len());
-    for capture in captures {
+    for (capture, &binding) in captures.iter().zip(&body.capture_locals) {
+        let ty = captured_value_carrier(builder, capture, binding)?;
         let operand = value_operand(builder, capture, span)?;
-        let ty = value_type(builder, &operand)?;
         if !step_capture_type(&ty) {
             let reason = format!(
                 "unsupported Body IR generator expression capture {ty:?} in {}",
@@ -728,7 +770,7 @@ pub fn lower_generator_expression(
         capture_types.push(ty);
     }
     let bindings: Vec<i64> = body.capture_locals.iter().map(|local| i64::from(local.0)).collect();
-    let item = source_item(builder, &first)?;
+    let item = checked_step_item(builder, item_local, &first)?;
     let StatementKind::Loop { body: block } = &body.stmts[1].kind else {
         return Err("unsupported Body IR generator expression body shape".into());
     };
@@ -774,7 +816,7 @@ fn generator_source_value(builder: &mut Builder, source: &SourceOperand, span: &
 }
 
 /// Pass a capture-free step as its function pointer, and a capturing one as a boxed environment over its captures.
-pub fn step_callable(
+pub(crate) fn step_callable(
     builder: &mut Builder,
     name: &str,
     item: PlanType,
@@ -782,10 +824,14 @@ pub fn step_callable(
     captures: &[PlanType],
     operands: Vec<Operand>,
     span: &SourceSpan,
-) -> Operand {
-    let signature = vec![item, result];
+) -> GeneratorStepInput {
+    let signature = vec![item.clone(), result];
     if captures.is_empty() {
-        return step_pointer(builder, name, signature, span);
+        return GeneratorStepInput {
+            item,
+            captures: false,
+            operand: step_pointer(builder, name, signature, span),
+        };
     }
     let constructor_name = format!("{name}_new");
     let constructor = closure_constructor(
@@ -809,7 +855,11 @@ pub fn step_callable(
         span,
     );
     builder.owned.push(environment.local);
-    read_place(environment, true, span)
+    GeneratorStepInput {
+        item,
+        captures: true,
+        operand: read_place(environment, true, span),
+    }
 }
 
 /// One generator-expression step to lift: its name, item, captured environment and result.
@@ -903,16 +953,16 @@ pub fn lower_later_clause(
     }
     let name = generator_step_name(&builder.name, item_local);
     let first = clause_source(builder, source + 1 + builder.local_offset, span)?;
-    let item = source_item(builder, &first)?;
+    let item = checked_step_item(builder, item_local, &first)?;
     let mut environment: Vec<i64> = Vec::new();
     let mut types = Vec::new();
     let mut operands = Vec::new();
     let bound: Vec<i64> = builder.step_bindings.iter().chain(&assigned).copied().collect();
     for local in bound {
         if local != iterator && local != source && !environment.contains(&local) {
-            let operand = environment_operand(builder, local + 1 + builder.local_offset, span)?;
+            let (operand, carrier) = environment_operand(builder, local + 1 + builder.local_offset, span)?;
             environment.push(local);
-            types.push(value_type(builder, &operand)?);
+            types.push(carrier);
             operands.push(operand);
         }
     }
@@ -965,12 +1015,12 @@ fn clause_source(builder: &mut Builder, slot: i64, span: &SourceSpan) -> Result<
             "unsupported Body IR generator expression later for clause source outside lists and generators".into(),
         );
     }
-    let snapshot = environment_operand(builder, slot, span)?;
+    let (snapshot, _) = environment_operand(builder, slot, span)?;
     source_generator(builder, snapshot, span)
 }
 
 /// Copy a scalar or clone an owned snapshot or callable so the outer step retains its reusable environment.
-fn environment_operand(builder: &mut Builder, slot: i64, span: &SourceSpan) -> Result<Operand, String> {
+fn environment_operand(builder: &mut Builder, slot: i64, span: &SourceSpan) -> Result<(Operand, PlanType), String> {
     let place = plan_place(slot, span);
     let ty = builder.locals[table_position(slot)].ty.clone();
     if !step_capture_type(&ty) {
@@ -979,17 +1029,17 @@ fn environment_operand(builder: &mut Builder, slot: i64, span: &SourceSpan) -> R
         );
     }
     match &ty {
-        PlanType::ZipIterator(..) => return clone_zip(builder, place, span),
-        PlanType::Closure(_) => return target_read(builder, place, OwnershipFact::Clone, span),
+        PlanType::ZipIterator(..) => return Ok((clone_zip(builder, place, span)?, ty)),
+        PlanType::Closure(_) => return Ok((target_read(builder, place, OwnershipFact::Clone, span)?, ty)),
         _ => {}
     }
     if ty == PlanType::String {
         let text = clone_text(builder, place, span)?;
         builder.owned.push(text.local);
-        return Ok(read_place(text, true, span));
+        return Ok((read_place(text, true, span), ty));
     }
     let Some((leaf, depth)) = list_shape(&ty) else {
-        return Ok(read_place(place, false, span));
+        return Ok((read_place(place, false, span), ty));
     };
     let reference = list_borrow(builder, place, false, span)?;
     let copy = temporary(builder, ty.clone(), span);
@@ -998,13 +1048,13 @@ fn environment_operand(builder: &mut Builder, slot: i64, span: &SourceSpan) -> R
         "clone_list",
         list_element(&leaf, depth),
         vec![PlanType::ListRef(leaf, depth)],
-        ty,
+        ty.clone(),
         vec![reference],
         copy.clone(),
         span,
     );
     builder.owned.push(copy.local);
-    Ok(read_place(copy, true, span))
+    Ok((read_place(copy, true, span), ty))
 }
 
 /// Move each step argument into the Body IR local the deferred body reads; an owned one is the step's to drop.
