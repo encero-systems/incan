@@ -1,0 +1,9 @@
+# behavior: A result-only type parameter with no determining use is refused at the call (#4136)
+# expect-diagnostic: INCAN-T0001
+
+def refuse[T](reason: str) -> Result[T, str]:
+    return Err(reason)
+
+def main() -> None:
+    outcome = refuse("refused")
+    println(outcome.is_err())

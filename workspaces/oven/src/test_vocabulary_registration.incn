@@ -1,12 +1,15 @@
 """Publication, checking and documentation use the provider's recorded registration."""
 
 from rust::std::process import Command
+from rust::std::os::unix::process import CommandExt
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from api_markdown import api_markdown
-from files import json_text, make_directory, read, read_json, write
+from error_text import json_result
+from files import json_text, make_directory, parse_json, read, read_json, write
+from graph_queries import text
 from json_fields import required_items
 from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
@@ -39,6 +42,92 @@ pub def test_vocabulary_readers_refuse_invalid_registration() -> Result[None, st
             failures.append(f"{label}: {error}")
     if len(failures) > 0:
         return Err("\n".join(failures))
+    return Ok(None)
+
+
+pub def test_unattended_description_keeps_the_refusal_and_excludes_the_native_loaf() -> Result[None, str]:
+    """
+    1. Describe a fresh program that depends on an untrusted local vocabulary Loaf.
+    2. Require the exact trust stop and retain the Loaf as unprepared in the descriptor.
+    3. Require the native extern and search path to be absent.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("consumer")
+    store = scratch.path().joinpath("bakery")
+    # 1. The fixture's registration refuses if unattended preparation runs it.
+    copy_vocabulary_case("project/vocabulary/unattended_registration", project, [
+        "loaf.toml", "src/main.incn", "deps/words/loaf.toml", "deps/words/src/lib.incn", "deps/words/src/vocab.incn",
+    ])?
+    mut command = Command.new(engine_binary())
+    command.arg0("oven").current_dir(project.0).args(["describe-unit", "--unattended", "src/main.incn"])
+    described = run(command, store)?
+    assert described.succeeded, described.errors
+    # 2. The diagnostic remains visible both to the terminal and to the descriptor's reader.
+    assert len([line for line in described.errors.split("\n") if line.startswith("error[INCAN-T0134]")]) == 1
+    descriptor = parse_json(described.output)?
+    assert text(descriptor, "trust_stop").startswith("error[INCAN-T0134]")
+    unprepared = required_items(descriptor, "not_prepared_loaves")?
+    assert len(unprepared) == 1
+    assert json_result(unprepared[0].expect_str())? == "words"
+    held = [item for item in required_items(descriptor, "loaves")? if text(item, "name") == "words"]
+    assert len(held) == 1
+    # 3. A refused Loaf contributes no native input an unattended caller could select.
+    assert len([item for item in required_items(descriptor, "externs")? if text(item, "name") == "words"]) == 0
+    directory = text(held[0], "dir")
+    for path in required_items(descriptor, "search")?:
+        assert json_result(path.expect_str())? != directory
+    stop_engine(store)?
+    return Ok(None)
+
+
+pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, str]:
+    """
+    1. Build a consumer against its workspace member's public helper.
+    2. Remove the helper re-export with the provider and consumer still using the same Bakery.
+    3. Require a refusal of the removed export exactly once.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("consumer")
+    store = scratch.path().joinpath("bakery")
+    # 1. A workspace member has live sources, so the second build can see this edit without a lock update.
+    copy_vocabulary_case("library/vocabulary/checked_helper_references", project, [
+        "loaf.toml", "src/main.incn", "deps/recipes/loaf.toml", "deps/recipes/src/lib.incn",
+        "deps/recipes/src/facade.incn", "deps/recipes/src/implementation.incn",
+        "deps/recipes/vocabulary/entry.incn",
+    ])?
+    manifest = project.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + "\n[workspace]\nmembers = [\"deps/recipes\"]\n")?
+    before = build_vocabulary_consumer(project, store)?
+    assert before.succeeded, before.errors
+    # 2. The helper implementation and vocabulary entry stay in place while the public spelling is withdrawn.
+    exports = project.joinpath("deps/recipes/src/lib.incn")
+    original = read(exports)?
+    removed = original.replace("pub from crate.facade import projected\n", "")
+    assert removed != original
+    write(exports, removed)?
+    after = build_vocabulary_consumer(project, store)?
+    # 3. The next build must resolve against the edited provider surface.
+    assert not after.succeeded, after.output
+    diagnostic = "error: no public vocabulary helper `api.projected`"
+    assert len([line for line in after.errors.split("\n") if line == diagnostic]) == 1, after.errors
+    stop_engine(store)?
+    return Ok(None)
+
+
+def build_vocabulary_consumer(project: Path, store: Path) -> Result[Run, str]:
+    """Build the same executable entry against the same physical store across a provider edit."""
+    mut command = Command.new(engine_binary())
+    command.current_dir(project.0).args(["build", "src/main.incn", "--profile", "release"])
+    return run(command, store)
+
+
+def copy_vocabulary_case(fixture: str, project: Path, paths: list[str]) -> Result[None, str]:
+    """Stage selected authored fixture sources in a fresh project that the test can edit."""
+    origin = Path("../contracts/fixtures").joinpath(fixture)
+    for relative in paths:
+        destination = project.joinpath(relative)
+        make_directory(destination.parent())?
+        write(destination, read(origin.joinpath(relative))?)?
     return Ok(None)
 
 

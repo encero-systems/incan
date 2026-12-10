@@ -332,6 +332,8 @@ pub model CaptureRequest:
     pub project_library: bool = false
     # A settlement receives invocation values only after it has observed the request's native reach.
     pub defer_environment: bool = false
+    # Output projection can change a directory whose membership the request still needs to publish.
+    pub after_projection: bool = false
 
 
 pub model AdmittedHome:
@@ -444,7 +446,9 @@ pub def capture_with(
     """
     if request.selection.command not in ["run", "build", "bake"]:
         return Err(f"capture knows the roots of `run`, `build` and `bake`, not of `{request.selection.command}`")
-    mut state = Capture(admitted=admitted, reader=reader, probe_only=probe_only)
+    mut state = Capture(
+        admitted=admitted, reader=reader, probe_only=probe_only, after_projection=request.after_projection,
+    )
     state.remember(previous)
     # 1. Frozen roots come first, so that nothing under them is ever checked.
     state.take_frozen_roots()?
@@ -472,6 +476,7 @@ model Capture:
     admitted: AdmittedHome
     reader: (Path) -> Result[bytes, str]
     probe_only: bool
+    after_projection: bool
     readings: Dict[str, SourceReading] = {}
     clock: ObservationClock = ObservationClock()
     # The frozen roots: the home's own, and those the pin names (sorted and distinct). A path is frozen when it or one
@@ -703,7 +708,7 @@ model Capture:
         mut dependency = LocalDependency(alias="", path=entry)
         if let Some(request) = git_request_of(entry):
             dependency = LocalDependency(alias="", path="", git=Some(request))
-        match self.git.read_source(root, dependency, resolve=false)?:
+        match self.git.read_source(root, dependency, self.clock, resolve=false)?:
             Some(found) => return Ok(Some(found.directory.0))
             None => return Ok(None)
 
@@ -798,7 +803,7 @@ model Capture:
                     if recorded.settled and recorded.metadata == observed:
                         self.listed[directory] = recorded
                         return Ok(Some(recorded))
-                settled = self.clock.proves(Path(directory), observed)
+                settled = self.listing_is_settled(directory, observed)
                 entry = children(Path(directory), "", include_nested=true)?
                 self.counters.in_reach.listings += 1
                 self.counters.in_reach.stats += entry.checked
@@ -811,6 +816,13 @@ model Capture:
                 )
                 self.listed[directory] = listing
                 return Ok(Some(listing))
+
+    def listing_is_settled(mut self, directory: str, observed: FileMetadata) -> bool:
+        """Give a captured listing that projection could change the bounded wait before reading its membership."""
+        path = Path(directory)
+        if self.after_projection and directory in self.recorded_listings:
+            return self.clock.settle(path, observed)
+        return self.clock.proves(path, observed)
 
     def recorded_declarations_of(self, manifest: str) -> Declarations:
         """What the previous epoch recorded `manifest` as declaring; a manifest it does not know declares nothing."""

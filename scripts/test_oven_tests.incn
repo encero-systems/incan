@@ -836,12 +836,12 @@ def test_start_error_drains_every_owned_process_tree() -> Result[None, str]:
     make_directory(logs)?
     mut planned: list[Invocation] = []
     for index in range(2):
+        # The drain signals the group and its leader. Record the first TERM without spawning a command inside the trap.
+        trap = f"trap 'trap \"\" TERM; wait \"$child\" || :; : > stopped-{index}; exit 0' TERM; "
+        shell = trap + f"echo $$ > root-{index}.pid; sleep 60 & child=$!; echo $child > child-{index}.pid; "
         planned.append(
             Invocation(
-                arguments=[
-                    "-c",
-                    f"trap 'touch stopped-{index}; exit 0' TERM; echo $$ > root-{index}.pid; " + f"sleep 60 & echo $! > child-{index}.pid; touch ready-{index}; wait",
-                ],
+                arguments=["-c", shell + f": > ready-{index}; wait"],
                 directory=root.0,
                 reservation=GIB,
                 log=logs.joinpath(f"00{index}-running.log"),
@@ -865,15 +865,16 @@ def test_start_error_drains_every_owned_process_tree() -> Result[None, str]:
     )
     message = refusal(run_all_failures("/bin/sh", planned, 3, 0))
     assert message.contains("cannot start `/bin/sh`"), message
-    assert root.joinpath("stopped-0").exists()
-    assert root.joinpath("stopped-1").exists()
     pids = [
         read_pid(root.joinpath("root-0.pid"))?,
         read_pid(root.joinpath("child-0.pid"))?,
         read_pid(root.joinpath("root-1.pid"))?,
         read_pid(root.joinpath("child-1.pid"))?,
     ]
-    assert live_pids(pids)? == [], f"start-error cleanup left processes alive: {pids}"
+    stopped = [index for index in range(2) if root.joinpath(f"stopped-{index}").is_file()]
+    alive = live_pids(pids)?
+    assert stopped == [0, 1], f"TERM markers found for invocations {stopped}; live PIDs {alive}; {message}"
+    assert alive == [], f"start-error cleanup left processes alive: {alive}"
     return Ok(None)
 
 

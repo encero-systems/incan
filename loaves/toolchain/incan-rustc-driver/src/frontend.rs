@@ -812,7 +812,7 @@ fn lower_compilation_plan(
             UnitPlanning::NeedsRuntime(preserved, requirements) => {
                 // The attempt's worker contexts and temporaries are freed; return their pages before runtime
                 // resolution and the resumed attempt allocate.
-                incan_platform::release_free_heap();
+                incan_platform_clock::release_free_heap();
                 timing.mark("lowering_attempt_heap_released");
                 let prepared = prepare_runtime_requirements(program, &program.dependencies.loaves, &requirements)?;
                 retry_indices = Some(apply_runtime_requirements(program, &requirements, prepared)?);

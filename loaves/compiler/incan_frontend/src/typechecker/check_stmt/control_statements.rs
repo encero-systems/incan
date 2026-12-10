@@ -616,6 +616,8 @@ impl TypeChecker {
         iter_expr: &Spanned<Expr>,
         iter_ty: &ResolvedType,
     ) -> ResolvedType {
+        let settled = self.settled_empty_collection_receiver(iter_expr);
+        let iter_ty = settled.as_ref().unwrap_or(iter_ty);
         self.note_mut_param_iteration(iter_expr, iter_ty);
         if iter_ty.iterator_item_type().is_some()
             && let Expr::Ident(name) = &iter_expr.node

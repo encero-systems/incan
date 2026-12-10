@@ -1,0 +1,6 @@
+# behavior: An empty dictionary with no determining write needs a type annotation at its declaration (#4151)
+# expect-diagnostic: INCAN-T0001
+
+def main() -> None:
+    mut ages = {}
+    println(len(ages))

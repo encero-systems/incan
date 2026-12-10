@@ -38,12 +38,16 @@ impl TypeChecker {
 
     /// Answer one marker obligation. An unavailable or unsupported record leaves the obligation unresolved.
     pub(super) fn native_thread_safety(&self, ty: &ResolvedType, marker: &'static str) -> Option<bool> {
-        ThreadSafety {
-            checker: self,
-            visiting: HashSet::new(),
-            back_edges: 0,
-        }
-        .prove(ty, marker)
+        ThreadSafety::new(self).prove(ty, marker)
+    }
+
+    /// Distinguish an unavailable storage record from an open or unsupported obligation.
+    pub(super) fn native_thread_safety_evidence(
+        &self,
+        ty: &ResolvedType,
+        marker: &'static str,
+    ) -> (Option<bool>, bool) {
+        ThreadSafety::new(self).proof(ty, marker, true)
     }
 
     /// Reuse an admitted Rusttype proof when its alias has crossed a source-module boundary or its carrier was
@@ -69,12 +73,7 @@ impl TypeChecker {
         if !display.starts_with('[') || !matches!(syn::parse_str(display), Ok(syn::Type::Array(_))) {
             return None;
         }
-        ThreadSafety {
-            checker: self,
-            visiting: HashSet::new(),
-            back_edges: 0,
-        }
-        .prove_array_impl(ty, path)
+        ThreadSafety::new(self).prove_array_impl(ty, path)
     }
 }
 
@@ -86,19 +85,37 @@ struct ThreadSafety<'a> {
     back_edges: usize,
 }
 
-impl ThreadSafety<'_> {
-    /// Memoize native closed obligations. Source names and open types depend on the active declaration and scope.
+impl<'a> ThreadSafety<'a> {
+    /// Begin a proof with no recursive assumptions.
+    fn new(checker: &'a TypeChecker) -> Self {
+        Self {
+            checker,
+            visiting: HashSet::new(),
+            back_edges: 0,
+        }
+    }
+
+    /// Answer a dependent proof using its retained observations.
     fn prove(&mut self, ty: &ResolvedType, marker: &'static str) -> Option<bool> {
+        self.proof(ty, marker, false).0
+    }
+
+    /// Memoize native closed obligations. Source names and open types depend on the active declaration and scope.
+    fn proof(&mut self, ty: &ResolvedType, marker: &'static str, report_missing: bool) -> (Option<bool>, bool) {
         if self.visiting.len() == 128 {
-            return None;
+            return (None, false);
         }
         let query = (ty.clone(), marker);
         if let Some(proven) = self.checker.native_queries.thread_safety.borrow().get(&query) {
-            return proven.read(self.checker);
+            let result = proven.read(self.checker);
+            return (
+                result,
+                report_missing && result.is_none() && proven.lacks_thread_safety_record(),
+            );
         }
         if !self.visiting.insert(query.clone()) {
             self.back_edges += 1;
-            return Some(true);
+            return (Some(true), false);
         }
         let previous = self.back_edges;
         let ((result, reusable), memo) = RustReadMemo::capture(self.checker, || {
@@ -107,6 +124,7 @@ impl ThreadSafety<'_> {
             let reusable = (previous == self.back_edges || self.visiting.is_empty()) && self.is_native_closed(ty);
             (result, reusable)
         });
+        let missing = report_missing && result.is_none() && memo.lacks_thread_safety_record();
         if reusable {
             self.checker
                 .native_queries
@@ -114,7 +132,7 @@ impl ThreadSafety<'_> {
                 .borrow_mut()
                 .insert(query, memo.map(|(result, _)| result));
         }
-        result
+        (result, missing)
     }
 
     /// Only invocation-stable native identities can be reused across source scopes.
@@ -554,6 +572,7 @@ mod tests {
             kind: RustItemKind::Trait(RustTraitInfo {
                 implementation_templates_complete: false,
                 is_auto_trait: None,
+                compiler_provided: false,
                 is_in_prelude: true,
                 type_params: Vec::new(),
                 bounds: Vec::new(),

@@ -549,7 +549,6 @@ impl TypeChecker {
             self.publish_checked_nominal_scope();
             self.publish_rust_storage_types(program);
             self.type_info.body_ir_newtypes = native_newtype_facts::project(program, &self.type_info);
-            self.publish_body_ir_empty_lists();
             self.checking_nominal_scope.get_mut().take();
             if let Err(error) = self.loaves.validate_demands() {
                 return Err(vec![CompileError::type_error(error.to_string(), Span::default())]);

@@ -438,7 +438,7 @@ pub fn nominal_owner(module: &BodyIrModule, actual: &PlanType) -> Option<PlanTyp
         PlanType::Model(owner, name) | PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => {
             Some(PlanType::Model(*owner, name.clone()))
         }
-        PlanType::Enum(owner, name) | PlanType::EnumRef(owner, name)
+        PlanType::Enum(owner, name) | PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name)
             if table_position(*owner) < module.enum_declarations.len() =>
         {
             Some(PlanType::Enum(*owner, name.clone()))
@@ -619,7 +619,9 @@ fn receiver_matches(receiver: &PlanType, owner: &PlanType) -> bool {
         (PlanType::Model(owner_index, _), PlanType::ModelRef(index, _) | PlanType::ModelMutRef(index, _)) => {
             index == owner_index
         }
-        (PlanType::Enum(owner_index, _), PlanType::EnumRef(index, _)) => index == owner_index,
+        (PlanType::Enum(owner_index, _), PlanType::EnumRef(index, _) | PlanType::EnumMutRef(index, _)) => {
+            index == owner_index
+        }
         _ => false,
     }
 }
@@ -673,12 +675,16 @@ fn method_receiver(
                 let referent = dereferenced_place(&receiver, PlanType::Enum(*owner, name.clone()), span)?;
                 return Ok((receiver_type, RvalueKind::Borrow(referent)));
             }
+            PlanType::EnumMutRef(owner, name) => {
+                let referent = dereferenced_place(&receiver, PlanType::Enum(*owner, name.clone()), span)?;
+                return Ok((receiver_type, RvalueKind::MutBorrow(referent)));
+            }
             _ => {}
         }
     }
     match &receiver_type {
         PlanType::ModelRef(..) | PlanType::EnumRef(..) => Ok((receiver_type, RvalueKind::Borrow(receiver))),
-        PlanType::ModelMutRef(..) => Ok((receiver_type, RvalueKind::MutBorrow(receiver))),
+        PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..) => Ok((receiver_type, RvalueKind::MutBorrow(receiver))),
         _ => Err("invalid Body IR Method receiver type".into()),
     }
 }

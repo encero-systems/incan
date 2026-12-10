@@ -168,7 +168,7 @@ impl CheckedUnit<'_> {
         // resolution, so release the items rather than carry them through lowering and rustc.
         program.dependencies.loaves.release_resolved_rust_items();
         // Checking freed its analysis and the session; return those pages before lowering allocates its contexts.
-        incan_platform::release_free_heap();
+        incan_platform_clock::release_free_heap();
         self.timing.mark("checked_heap_released");
         let mut fragments = prepare_native_executable_surface(program)?;
         let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
@@ -285,7 +285,7 @@ impl CheckedUnit<'_> {
         // The checked program, its Body IR and the lowering's temporaries are gone; return their pages before rustc
         // runs here or the footprint that decides a handoff is read, so neither counts the frontend's freed
         // heap.
-        incan_platform::release_free_heap();
+        incan_platform_clock::release_free_heap();
         self.timing.mark("frontend_heap_released");
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;

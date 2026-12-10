@@ -29,6 +29,13 @@ pub def read_view_lock(directory: Path) -> Result[Option[FileLock], str]:
     return Ok(Some(hold(directory, false)?))
 
 
+pub def read_existing_view_lock(directory: Path) -> Result[Option[FileLock], str]:
+    """Share a publisher's hold without creating the output tree for a project that has never built."""
+    if not directory.parent().is_dir():
+        return Ok(None)
+    return Ok(Some(hold(directory, false)?))
+
+
 pub def read_view_locks(directories: list[str]) -> Result[list[FileLock], str]:
     """Hold the selected project views together until the caller finishes reading them."""
     mut held: list[FileLock] = []

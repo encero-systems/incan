@@ -20,14 +20,13 @@ from request_environment import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from view_lock import read_view_lock
-from std.json import JsonValue
 from codegen import macro_link_arguments, remap_arguments, rust_incremental_arguments, rust_metadata
 from files import json_text, read
 from home import dependency_artifact_dir, standard_artifact_dir, standard_packages
-from json_fields import field, strings
 from intake import library_source, ManifestReader
 from native_closure_input import NativeClosureInput
-from native_references import closure_reference, native_anchors, rust_native_document
+from native_references import native_anchors, rust_native_document
+pub from native_references import closure_search, native_search
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from observation import trace
 from publication import publish
@@ -71,7 +70,7 @@ from rust_build import (
     extern_artifacts,
     facet_bindings,
     facet_search,
-    facet_slot,
+    rust_library_view,
     incan_artifacts,
     incremental_directory,
     invoke_rustc,
@@ -763,12 +762,13 @@ def installed_rust_library(
         graph_stamp = directory.joinpath("library.graph-inputs")
         record_graph_observation(graph_stamp, rust_library_graph_key(key, toolchain.driver)?, graph)?
         relocation = Some(portable)
-    retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, key)?
+    written = retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, key)?
     portable = match relocation:
         Some(selected) => selected
         None => key
 
-    record_portable(directory, portable, [artifact] + graph_members(graph) + [dependencies])?
+    proof_outputs = [artifact] + graph_members(graph) + [dependencies]
+    record_portable(directory, portable, proof_outputs, Some(written))?
     # 3. Consumers search the same graph-selected native closure as the installed producer.
     select_compiler_observations(key.compiler_observations)?
     trace(f"unit {declared.crate_name} rust: reused installed producer identity={key.digest}")
@@ -845,13 +845,12 @@ def retain_rust_library_graph(
     request: RustBuild,
     toolchain: Toolchain,
     native: Key,
-) -> Result[None, str]:
-    """
-    Refresh a stale checked graph only after the native producer's full input/output proof was validated.
+) -> Result[list[str], str]:
+    """Keep a current graph or return the graph written by a refresh of a validated native producer.
 
     1. Reuse a graph from the current driver generation.
     2. Analyze unchanged native inputs without code generation or dependency-file replacement.
-    3. Require unchanged native outputs, inputs and graph producer before replacing the graph and both proofs.
+    3. Require unchanged native outputs, inputs and graph producer before replacing the graph and reporting the write.
     """
     # 1. The caller holds the producer directory lock across validation and graph publication.
     directory = artifact.parent()
@@ -859,7 +858,7 @@ def retain_rust_library_graph(
     graph_stamp = directory.joinpath("library.graph-inputs")
     selected = rust_library_graph_key(native, toolchain.driver)?
     if reusable(graph_members(graph), graph_stamp, selected)?:
-        return Ok(None)
+        return Ok([])
     # 2. Graph observation stops after analysis; only its pending graph may be written.
     dependencies = directory.joinpath("library.d")
     native_output = artifact_identity(artifact)?
@@ -890,8 +889,10 @@ def retain_rust_library_graph(
     if rust_library_graph_key(native, toolchain.driver)?.digest != selected.digest:
         return Err(f"Rust graph producer changed while refreshing {declared.crate_name}")
     publish_rust_graph(pending, graph)?
-    record(directory.joinpath("library.oven-inputs"), native, [artifact] + graph_members(graph) + [dependencies])?
-    return record_graph_observation(graph_stamp, selected, graph)
+    members = graph_members(graph)
+    record(directory.joinpath("library.oven-inputs"), native, [artifact] + members + [dependencies])?
+    record_graph_observation(graph_stamp, selected, graph)?
+    return Ok([member.0 for member in members])
 
 
 def compile_local_rust_library(
@@ -911,8 +912,7 @@ def compile_local_rust_library(
     3. Otherwise compile, require unchanged inputs, and bake the library, graph and dependency evidence together.
     """
     # 1. The directory is a view; the unit's dependency evidence names what its identity covers.
-    unit = facet_slot(facet, request.profile)
-    directory = output.joinpath(f"{declared.crate_name}-{unit}")
+    directory = rust_library_view(output, facet, declared, request.profile)
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     dependencies = directory.joinpath("library.d")
     graph = directory.joinpath(f"{declared.crate_name}.incngraph")
@@ -1040,12 +1040,12 @@ def refresh_baked_rust_graph(
     if native.refusal != "" or not portable_reusable(directory, native, prior_outputs)?:
         return Ok(None)
 
-    retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, native)?
+    written = retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, native)?
     current = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
     if current.digest != native.digest:
         return Err(f"Rust producer inputs changed while refreshing {declared.crate_name}'s baked graph")
     outputs = [artifact] + graph_members(graph) + [dependencies]
-    record_portable(directory, native, outputs)?
+    record_portable(directory, native, outputs, Some(written))?
     identity = rust_library_graph_key(native, toolchain.driver)?.digest
     portable = directory.joinpath("library.portable-inputs")
     seal_rust(
@@ -1279,20 +1279,3 @@ def provider_dependencies(
     provider.all_features = false
     provider.rust_facet_dependencies = false
     return build_dependencies(provider, dependencies, false)
-
-
-pub def native_search(closure: Path, readings: NativeClosureInput = NativeClosureInput()) -> Result[list[str], str]:
-    """Read a Loaf's transitive search directories, resolving packed paths relative to its artifact directory."""
-    if not closure.is_file():
-        return Ok([])
-    return closure_search(closure, readings.read(closure)?)
-
-
-pub def closure_search(closure: Path, document: JsonValue) -> Result[list[str], str]:
-    """The search directories of the native closure `document` read from `closure`, resolved in the current home."""
-    match strings(field(document, "search", []).map_err((_) => f"{closure.0}: missing search")?, ["search"]):
-        Err(field_path) =>
-            return Err(f"{closure.0}: search is not a list of directories at `{".".join(field_path)}`")
-        Ok(directories) =>
-            anchors = native_anchors()?
-            return Ok([closure_reference(closure.parent(), directory, anchors)? for directory in directories])

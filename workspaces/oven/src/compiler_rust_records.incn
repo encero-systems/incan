@@ -101,7 +101,7 @@ pub def bind_request_rust_records(unit: UnitDescription, toolchain: Toolchain) -
 pub def prepare_rust_records(
     store: Path, unit: UnitDescription, toolchain: Toolchain, demand: list[str], exact: bool = false,
 ) -> Result[Option[SelectedRustRecords], str]:
-    """Select one bounded extraction by the native bindings and the authored Rust import surface."""
+    """Select one bounded extraction by its native bindings and import surface, for checks and builds alike."""
     if not supports_rust_records(toolchain) or (len(demand) == 0 and not unit.rust_public_records):
         return Ok(None)
     target = cross_target()
@@ -119,14 +119,22 @@ pub def prepare_rust_records(
         + scope + demand + native_options,
     )?
     mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"
+    fact = obtain_rust_records(store, identity, mark, unit, toolchain, native_options)?
+    cache = required_member(store, fact, FACTS)?
+    slots = required_member(store, fact, SLOTS)?
+    return Ok(Some(SelectedRustRecords(cache=cache, slots=slots)))
+
+
+def obtain_rust_records(
+    store: Path, identity: str, mark: str, unit: UnitDescription, toolchain: Toolchain, native_options: list[str],
+) -> Result[Fact, str]:
+    """Keep the extractor's claim until the selected set is registered for this unit."""
     held = claim(store, identity)?
     fact = match find(store, identity)?:
         Some(ready) => ready
         None => extract_records(store, identity, unit, toolchain, native_options)?
     register_root(store, unit.project_root, mark, [identity])?
-    cache = required_member(store, fact, FACTS)?
-    slots = required_member(store, fact, SLOTS)?
-    return Ok(Some(SelectedRustRecords(cache=cache, slots=slots)))
+    return Ok(fact)
 
 
 pub def bind_provider_rust_records(

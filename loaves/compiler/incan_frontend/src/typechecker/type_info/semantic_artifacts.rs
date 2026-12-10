@@ -106,17 +106,17 @@ pub struct DerivationArtifacts {
     pub trait_rust_derive_paths: HashMap<String, Vec<String>>,
 }
 
-/// Transient requirements for one exact mutable empty-list initializer; only successful checked uses can close it.
+/// Transient requirements for one exact empty collection initializer, closed by successful checked writes.
 #[derive(Debug, Clone)]
-pub(crate) struct BodyIrEmptyListRequirement {
-    /// Source span of the syntactically empty initializer whose element is still unknown.
+pub(crate) struct BodyIrEmptyCollectionRequirement {
+    /// Source span of the syntactically empty initializer whose type arguments are still unknown.
     pub(crate) initializer: crate::ast::Span,
     /// The declaration's only authorized write; any additional write prevents publication for this initializer.
     pub(crate) declaration_write: crate::ast::Span,
-    /// Checked builtin collection name, preserved when the agreed element replaces its hole.
-    pub(crate) list_name: String,
-    /// Agreed fully closed append element, absent until a validated append supplies one.
-    pub(crate) element: Option<ResolvedType>,
+    /// The checked builtin collection name whose representation takes these arguments.
+    pub(crate) collection_name: String,
+    /// Closed type arguments supplied by the collection's validated writes, in storage order.
+    pub(crate) arguments: Option<Vec<ResolvedType>>,
     /// A conflict, reassignment or unproven method prevents later appends from reinstating a grant.
     pub(crate) invalidated: bool,
     /// Exact receiver and length-argument reads whose checked contracts do not escape the candidate binding.
@@ -134,9 +134,9 @@ pub struct ExpressionArtifacts {
     pub(crate) body_ir_open_values: HashMap<crate::ast::Span, BodyIrOpenValue>,
     /// Lexical aliases of a symbolic result; spelling never joins independent factory calls.
     pub(crate) body_ir_open_bindings: HashMap<CanonicalSymbolId, BodyIrOpenValue>,
-    /// Candidate empty-list constraints collected during checking and consumed by successful final publication.
+    /// Candidate empty collection constraints collected during checking and consumed at body settlement.
     /// Legacy never reads this state; overload transactions preserve it with the rest of TypeCheckInfo.
-    pub(crate) body_ir_empty_list_requirements: HashMap<CanonicalSymbolId, BodyIrEmptyListRequirement>,
+    pub(crate) body_ir_empty_collection_requirements: HashMap<CanonicalSymbolId, BodyIrEmptyCollectionRequirement>,
     /// Body IR-only callable-name reads selected by checking the receiver, keyed by the full field expression span.
     /// Ordinary source fields and metadata on type expressions do not enter this set; legacy member tables stay
     /// intact.

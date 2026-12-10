@@ -37,7 +37,14 @@ impl TypeChecker {
                     &signature.type_params,
                     bindings,
                 );
-                if self.native_thread_safety(&subject, marker) == Some(false) {
+                let (answer, missing) = self.native_thread_safety_evidence(&subject, marker);
+                if missing {
+                    let ty = self.diagnostic_rust_type(&subject);
+                    self.errors
+                        .push(crate::diagnostics::errors::rust_thread_safety_evidence_missing(
+                            &ty, marker, span,
+                        ));
+                } else if answer == Some(false) {
                     self.errors.push(CompileError::type_error(
                         format!(
                             "Rust type `{}` does not satisfy bound `{}`",
@@ -89,17 +96,7 @@ impl TypeChecker {
             {
                 continue;
             }
-            let Some(metadata) = self.rust_item_metadata_for_path(&predicate.path) else {
-                continue;
-            };
-            let RustItemKind::Trait(info) = &metadata.kind else {
-                continue;
-            };
-            if info.implementations.iter().any(|implementation| {
-                self.rust_impl_predicate_arguments(implementation, &subject, &expected, &[])
-                    .is_some()
-                    && self.rust_impl_may_apply(implementation, &subject)
-            }) {
+            if self.native_trait_reference_evidence(&subject, &predicate.path, &expected) != Some(false) {
                 continue;
             }
             let arguments = expected

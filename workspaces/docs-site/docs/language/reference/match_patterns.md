@@ -85,13 +85,15 @@ def fill(mut cart: Cart, fixed: Cart) -> None:
 | Float, such as `1.5` | A float type: `float` (`f64`) or `f32` | For `f32`, the value is finite in `f32`. |
 | String, such as `"a"` | `str` | |
 | `true`, `false` | `bool` | |
-| `None` | `Option[T]` | |
+| `None` | `None`, `Option[T]` | Matches the sole value of `None` and the absent variant of `Option[T]`. |
 | Decimal, such as `1.5d` | None | |
 | Bytes, such as `b"ab"` | None | |
 
 A literal's position is the subject, or the payload, element, or field the literal sits in. An integer literal is an `int` and never matches a float position.
 
 Refused (`INCAN-T0001`): a literal in a position its type does not admit, an integer or float literal outside its position's range, and every decimal and bytes literal.
+
+An empty tuple pattern `()` in a `None` position is refused with `INCAN-T0001`.
 
 ```incan
 def small(byte: u8) -> str:

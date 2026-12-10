@@ -638,10 +638,10 @@ fn trace_typecheck_memory(enabled: bool, stage: &str, module: &Path, dependencie
     if !enabled {
         return;
     }
-    let footprint = incan_platform::current_process_footprint()
+    let footprint = incan_platform_clock::current_process_footprint()
         .map(|bytes| bytes.to_string())
         .unwrap_or_else(|error| format!("unavailable:{error}"));
-    let live = incan_platform::current_process_live_allocated()
+    let live = incan_platform_clock::current_process_live_allocated()
         .map(|bytes| bytes.to_string())
         .unwrap_or_else(|error| format!("unavailable:{error}"));
     incan_frontend::trace_line!(

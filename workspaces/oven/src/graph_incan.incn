@@ -33,11 +33,11 @@ from unit_freshness import (
     vocabulary_facts,
 )
 from bakery_views import read_view
-from observation import observe
+from observation import observe, settle_watched_publication
 from unit_compiler import crate_name, run_compiler, write_unit
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription, UnitLoaf, describe
-from unit_rust import prepare_linked, prepare_linked_inputs
+from unit_rust import add_rust_root, prepare_linked, prepare_linked_inputs
 from vocabulary import read_vocabulary
 from registry_units import RegistryUnits
 from intake import ManifestReader
@@ -94,6 +94,7 @@ pub def inspect_incan_with_unit(
     reader: ManifestReader = ManifestReader(),
     facets: list[LocalFacet] = [],
     metadata: Option[RustMetadataInputs] = None,
+    own_rust: Option[NativeCrate] = None,
 ) -> Result[Tuple[Path, UnitDescription], str]:
     """
     Export one unit, checked or not, once per digest; dependency interfaces stay in the inspection cache and never
@@ -131,7 +132,7 @@ pub def inspect_incan_with_unit(
         checked_loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
         unit = inputs.bind(unit)
         reads_rust_facts = inputs.reads_facts
-    mut ready = prepared_unit(unit, toolchain, built, interfaces, checked_loaves, registry, metadata_only)?
+    mut ready = prepared_unit(unit, toolchain, built, interfaces, checked_loaves, registry, metadata_only, own_rust)?
     if metadata_only:
         ready = read_vocabulary(ready, toolchain)?
     # 2. Export the prepared unit through the same cache used by explicit native-library publication.
@@ -259,7 +260,10 @@ pub def publish_prepared_graph(
     exported = replay_key(key)
     if staleness([graph], stamp, exported)? != "":
         publish_binary(graph, read_bytes(cached)?)?
+        settle_watched_publication(graph)?
         record(stamp, exported, [graph])?
+        # The proof and payload receipt also changed directory membership.
+        settle_watched_publication(directory)?
     return Ok(Some(observe(graph)?.stamp))
 
 
@@ -271,19 +275,25 @@ pub def prepared_unit(
     source_loaves: list[UnitLoaf],
     registry: Option[RegistryUnits],
     metadata_only: bool = false,
+    own_rust: Option[NativeCrate] = None,
 ) -> Result[UnitDescription, str]:
     """
     The unit as the exporting compiler is told about it.
 
     It searches the toolchain's directories and reads its Rust ABI caches. Its native crates are the toolchain's, with
-    each built crate replacing the toolchain's of the same name. Its standard Loaves are kept, and every other Loaf it
-    reaches is linked to its checked interface.
+    each built crate replacing the toolchain's of the same name. The unit's own selected Rust library is also an
+    import root. Standard Loaves are kept, and every other Loaf it reaches is linked to its checked interface.
     """
     mut selected = unit.clone()
     selected.loaves = linked_loaves(
         [loaf for loaf in unit.loaves if not loaf.is_dependency()] + source_loaves,
         interfaces,
     )?
+    mut own_name = ""
+    if let Some(native) = own_rust:
+        selected = add_rust_root(selected, native)?
+        own_name = native.name
+        selected.search.append(Path(native.path).parent().0)
     checking = [loaf.name for loaf in source_loaves]
     mut ready = selected.clone()
     if metadata_only:
@@ -291,6 +301,8 @@ pub def prepared_unit(
     else:
         ready = prepare_linked(selected, toolchain, checking, registry)?
     for name in sorted([key for key in built.keys()]):
+        if name == own_name:
+            continue
         native = built[name]
         ready.externs = [item for item in ready.externs if item.name != name] + [native]
         ready.search.append(Path(native.path).parent().0)

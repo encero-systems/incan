@@ -1,9 +1,12 @@
 """A published graph's relationships are read by the keys a term selects; its origins and digest once."""
 
 from std.fs import Path
+from rust::incan_stdlib::testing import TestEnv
+from rust::std::time import Instant
 from std.json import JsonValue, parse
 from std.tempfile import TemporaryDirectory
-from files import write
+from files import make_directory, read_bytes, write
+from freshness_fixtures import write as write_fixture
 from graph_cache import (
     AuthorKind,
     GraphUnit,
@@ -15,11 +18,19 @@ from graph_cache import (
     save_observations,
     write_relationships,
 )
-from graph_inspection import dependency_reference
-from observation import load_ledger
-from scratch import wait_past_tick
+from graph_incan import prepared_unit
+from graph_inspection import GraphOptions, dependency_reference, prepare_inspection
+from observation import load_ledger, note_directory
+from scratch import scratch_directory, wait_past_tick, wait_past_ticks
 from graph_context_items import compact_line, node_item
 from graph_queries import portable_source_anchor, selection_keys
+from features import FeatureRequest
+from home import dependency_artifact_dir
+from intake import ManifestReader
+from toolchain import Toolchain, load_toolchain
+from unit import describe
+from unit_freshness import artifact_files, record, unit_key
+from unit_rust import compile_library_unit
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
@@ -133,6 +144,124 @@ pub def test_an_export_hashes_a_settled_dependency_graph_once() -> Result[None, 
     assert dependency_reference(unit, second)?.to_json().unwrap() == reference.to_json().unwrap()
     assert second.hashed == 0
     return Ok(None)
+
+
+pub def test_a_cold_question_keeps_the_graph_it_publishes() -> Result[None, str]:
+    """
+    1. Ask fresh questions that select a compiled dependency with no published graph.
+    2. Require the first answer to be kept with the graph and its output listing, then reuse the warm page.
+    """
+    scratch = scratch_directory()?
+    toolchain = load_toolchain()?
+    mut times: list[int] = []
+    mut cold_repeats = 0
+    for sample in range(7):
+        selected, directory = graph_question(scratch.path().joinpath(str(sample)), toolchain)?
+        # 1. The source and native publication are settled; preparation must write the missing graph.
+        started = Instant.now()
+        answer = cold_graph_answer(selected, directory)?
+        times.append(int(started.elapsed().as_nanos()))
+        assert "provider_value" in answer, answer
+        # 2. A warm answer must use the page of that very request.
+        repeated = prepare_inspection(selected)?
+        if repeated.page is None:
+            cold_repeats += 1
+        assert repeated.respond()? == answer
+    ordered = sorted(times)
+    println(f"Cold graph question: n={len(ordered)}, median={ordered[3]} ns, worst={ordered[6]} ns")
+    assert cold_repeats == 0, f"{cold_repeats} unchanged questions prepared their graph again"
+    return Ok(None)
+
+
+pub def test_a_cold_question_keeps_the_source_copy_it_admits(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Ask cold questions that each admit a path Loaf outside the workspace into a new Bakery outside the home.
+    2. Require the unchanged question to use the first answer page.
+    """
+    scratch = scratch_directory()?
+    toolchain = load_toolchain()?
+    mut times: list[int] = []
+    mut cold_repeats = 0
+    for sample in range(7):
+        # 1. The source copy does not exist until the timed question admits it.
+        root = scratch.path().joinpath(str(sample))
+        store = root.joinpath("bakery")
+        env.set("INCAN_BAKERY", store.0)
+        selected, directory = graph_question(root.joinpath("app"), toolchain, external=true)?
+        assert not store.joinpath("git/local").exists()
+        started = Instant.now()
+        answer = cold_graph_answer(selected, directory)?
+        times.append(int(started.elapsed().as_nanos()))
+        assert store.joinpath("git/local/current").is_dir()
+        assert "provider_value" in answer, answer
+        # 2. The repeat must find the page, with the same answer and no new preparation.
+        repeated = prepare_inspection(selected)?
+        if repeated.page is None:
+            cold_repeats += 1
+        assert repeated.respond()? == answer
+    ordered = sorted(times)
+    println(f"Cold source-copy question: n={len(ordered)}, median={ordered[3]} ns, worst={ordered[6]} ns")
+    assert cold_repeats == 0, f"{cold_repeats} unchanged questions prepared their graph again"
+    return Ok(None)
+
+
+def cold_graph_answer(selected: GraphOptions, directory: Path) -> Result[str, str]:
+    """Answer the cold question and release its view locks before testing the next request."""
+    graph = directory.joinpath("provider.incngraph")
+    cold = prepare_inspection(selected)?
+    assert cold.page is None and graph.is_file(), f"the cold question did not publish {graph.0}"
+    assert graph.0 in [unit.path.0 for unit in cold.paths]
+    note_directory(directory)?
+    return cold.respond()
+
+
+def graph_question(root: Path, toolchain: Toolchain, external: bool = false) -> Result[tuple[GraphOptions, Path], str]:
+    """Put a native dependency in the ordinary project view with a direct-release record and no checked graph."""
+    app = root.joinpath("src/main.incn")
+    mut location = "dep"
+    mut workspace = "[workspace]\nmembers = ['dep']\n"
+    if external:
+        location = "../dep"
+        workspace = ""
+    provider = root.joinpath(location)
+    source = provider.joinpath("src/lib.incn")
+    write_fixture(
+        root.joinpath("loaf.toml"),
+        "[project]\nname = 'question'\nversion = '0.1.0'\n[project.scripts]\nmain = 'src/main.incn'\n"
+            + f"[dependencies]\nprovider = {{ path = '{location}' }}\n" + workspace,
+    )?
+    write_fixture(
+        app,
+        f"# {root.0}\nfrom pub::provider import provider_value\ndef main() -> None:\n    println(provider_value())\n",
+    )?
+    write_fixture(provider.joinpath("loaf.toml"), "[project]\nname = 'provider'\nversion = '0.1.0'\n")?
+    write_fixture(source, f"# {root.0}\npub def provider_value() -> int:\n    return 17\n")?
+    mut unit = describe(source, "debug", FeatureRequest(default_features=false), ManifestReader(), Some(toolchain))?
+    unit.kind = "library"
+    ready = prepared_unit(unit, toolchain, {}, {}, [], None)?
+    built = root.joinpath(".built")
+    assert compile_library_unit(ready, toolchain, built.joinpath("libprovider.rlib"))? == 0
+    directory = dependency_artifact_dir(root.0, "provider", "debug")
+    make_directory(directory)?
+    outputs = artifact_files(built, "provider")?
+    for output in outputs:
+        io_result(directory.joinpath(output.name()).write_bytes(read_bytes(output)?))?
+    native = artifact_files(directory, "provider")?
+    stamp = directory.joinpath(".oven-inputs.sha256")
+    record(stamp, unit_key(ready, toolchain)?, native)?
+    wait_past_ticks(native + [
+        root,
+        root.joinpath("loaf.toml"),
+        app.parent(),
+        app,
+        provider,
+        provider.joinpath("loaf.toml"),
+        source.parent(),
+        source,
+        directory,
+        stamp,
+    ])?
+    return Ok((GraphOptions(path=app.0, query="defs", term="provider_value", format="json"), directory))
 
 
 pub def test_one_reading_covers_each_graphs_origins_once() -> Result[None, str]:

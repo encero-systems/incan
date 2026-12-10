@@ -227,7 +227,7 @@ pub fn element_method_receiver(
         return Err("unsupported Body IR Method receiver ownership".into());
     }
     match receiver_type {
-        PlanType::ModelMutRef(..) => mutable_element_reference(builder, &read.place, span),
+        PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..) => mutable_element_reference(builder, &read.place, span),
         PlanType::ModelRef(..) | PlanType::EnumRef(..) => {
             shared_element_receiver(builder, &read.place, receiver_type, span)
         }
@@ -260,7 +260,7 @@ pub fn mutable_element_reference(
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let place = mutable_element_place(builder, source, span)?;
-    model_reference(builder, place, span)
+    nominal_reference(builder, place, span)
 }
 
 /// Reach the storage a list or dictionary place selects, so a change through it lands in the container.
@@ -521,6 +521,7 @@ fn dereferenced(builder: &Builder, place: Place) -> Place {
     }
     let referent = match &builder.locals[table_position(place.local)].ty {
         PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
+        PlanType::EnumMutRef(owner, name) => PlanType::Enum(*owner, name.clone()),
         PlanType::TupleMutRef(elements) => PlanType::Tuple(elements.clone()),
         _ => return place,
     };
@@ -531,12 +532,13 @@ fn dereferenced(builder: &Builder, place: Place) -> Place {
     }
 }
 
-/// Return the element's exclusive reference, reborrowing a field path inside it as a reference of its own.
-fn model_reference(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Place, String> {
-    match place_type(&builder.locals, &place) {
-        PlanType::ModelMutRef(..) if place.projection == Projection::Whole => Ok(place),
-        PlanType::Model(owner, name) => {
-            let reference = temporary(builder, PlanType::ModelMutRef(owner, name), span);
+/// Return the element's exclusive nominal reference, reborrowing a field path inside it as a reference of its own.
+fn nominal_reference(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Place, String> {
+    let ty = place_type(&builder.locals, &place);
+    match ty {
+        PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..) if place.projection == Projection::Whole => Ok(place),
+        PlanType::Model(..) | PlanType::Enum(..) => {
+            let reference = temporary(builder, mutable_receiver_type(ty)?, span);
             builder.emit(plan_assign(reference.clone(), RvalueKind::MutBorrow(place), span));
             Ok(reference)
         }

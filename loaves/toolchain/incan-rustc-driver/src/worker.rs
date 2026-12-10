@@ -52,7 +52,7 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
                     timing.mark("worker_observer_detached");
                 } else {
                     timing.mark("worker_observer_joined");
-                    incan_platform::release_free_heap();
+                    incan_platform_clock::release_free_heap();
                     timing.mark("worker_heap_released");
                 }
                 let resident_bytes = footprint();
@@ -73,7 +73,7 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
                 let authority = context.as_ref().map_or(home.as_str(), |value| value.authority.as_str());
                 let reply = crate::compiler_record_service::activate(request, authority);
                 incan_frontend::loaf_index::settle_retained_loaves(true);
-                incan_platform::release_free_heap();
+                incan_platform_clock::release_free_heap();
                 incan_worker_host_native::complete_record(&mut host, reply, footprint(), live_heap());
             }
             WorkerActivation::Idle => {
@@ -146,7 +146,7 @@ fn release_idle() {
     crate::frontend::namespace_pages::release_resident();
     incan_frontend::loaf_index::release_every_loaf_reading();
     incan_lowering::resident_products::release_resident();
-    incan_platform::release_free_heap();
+    incan_platform_clock::release_free_heap();
     tracing::trace!(
         target: "incan::invocation",
         physical_bytes = footprint(),
@@ -171,7 +171,7 @@ fn resident_stores() -> Vec<(&'static str, usize, u64)> {
 
 /// The process's physical footprint in bytes, or -1 when it cannot be read.
 pub(crate) fn footprint() -> i64 {
-    incan_platform::current_process_footprint()
+    incan_platform_clock::current_process_footprint()
         .ok()
         .and_then(|bytes| i64::try_from(bytes).ok())
         .unwrap_or(-1)
