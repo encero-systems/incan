@@ -8,6 +8,7 @@ use incan_semantics_core::wire_digest::WireDigest;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::body::{BasicBlock, Callee, FieldMetadata, Local, Parameter};
+use crate::body_uses::{NativeBodyUse, NativeBodyUseIndex};
 use crate::record_types::CheckedType;
 use crate::types::{PlanType, SourceSpan, TupleElement};
 
@@ -108,6 +109,7 @@ pub struct FunctionSlot {
 pub struct PositionedFunction {
     body: Function,
     digest: OnceLock<Result<[u8; 32], String>>,
+    uses: OnceLock<NativeBodyUseIndex>,
 }
 
 impl Deref for PositionedFunction {
@@ -138,6 +140,21 @@ impl FunctionSlot {
             .map_err(String::as_str)
     }
 
+    /// Lend only the declaration effects indexed under this exact placement. An independently restored wire
+    /// product establishes the same process-local index once, because it carries no in-memory placement facts.
+    pub fn native_uses(&self) -> impl Iterator<Item = NativeBodyUse<'_>> {
+        let body = &self.function.body;
+        self.function
+            .uses
+            .get_or_init(|| NativeBodyUseIndex::for_body(body))
+            .uses(body)
+    }
+
+    /// Attach the declaration index computed while folding this immutable native product.
+    pub(crate) fn attach_native_uses(&self, uses: NativeBodyUseIndex) {
+        let _ = self.function.uses.set(uses);
+    }
+
     /// Mark a checked function whose product has no enum positions to change during the carrier fold.
     pub(crate) fn keep_placement(&mut self) {
         self.placement_independent = true;
@@ -153,6 +170,7 @@ impl FunctionSlot {
         self.placement_independent = false;
         let function = Arc::make_mut(&mut self.function);
         drop(function.digest.take());
+        drop(function.uses.take());
         &mut function.body
     }
 }
@@ -163,6 +181,7 @@ impl From<Function> for FunctionSlot {
             function: Arc::new(PositionedFunction {
                 body: function,
                 digest: OnceLock::new(),
+                uses: OnceLock::new(),
             }),
             placement_independent: false,
         }

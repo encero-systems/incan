@@ -1,0 +1,156 @@
+//! Indexed references to the declaration effects of one positioned native frame.
+
+use crate::body::{Callee, CalleeKind, Constant, Operand, OperandKind, RvalueKind, StatementKind, TerminatorKind};
+use crate::plan::Function;
+
+/// One selected native declaration effect, lent in the order the frame owns it.
+pub enum NativeBodyUse<'a> {
+    /// A named Rust constant whose path must bind in this unit.
+    RustItem(&'a str),
+    /// An exact native operation with a preflight declaration or metadata obligation.
+    Call(&'a Callee),
+}
+
+/// Positions are meaningful only within the immutable native product that owns this index.
+#[derive(Clone, Default)]
+pub(crate) struct NativeBodyUseIndex(Vec<Site>);
+
+#[derive(Clone, Copy)]
+struct Site {
+    block: usize,
+    statement: Option<usize>,
+}
+
+impl NativeBodyUseIndex {
+    /// Index an existing positioned product whose wire bytes do not carry the process-local index.
+    pub(crate) fn for_body(body: &Function) -> Self {
+        let mut uses = Self::default();
+        let has_parameters = !body.parameters.is_empty();
+        for (block, data) in body.blocks.iter().enumerate() {
+            for (position, statement) in data.statements.iter().enumerate() {
+                uses.note_statement(block, position, &statement.kind);
+            }
+            uses.note_exit(block, &data.terminator.kind, has_parameters);
+        }
+        uses
+    }
+
+    /// Record the Rust item declaration selected by this positioned statement.
+    pub(crate) fn note_statement(&mut self, block: usize, position: usize, statement: &StatementKind) {
+        if rust_item(statement).is_some() {
+            self.0.push(Site {
+                block,
+                statement: Some(position),
+            });
+        }
+    }
+
+    /// Record a call only when native preflight needs its declaration.
+    pub(crate) fn note_exit(&mut self, block: usize, exit: &TerminatorKind, has_parameters: bool) {
+        if let TerminatorKind::Call(callee, ..) = exit
+            && selects_declaration(&callee.kind, has_parameters)
+        {
+            self.0.push(Site { block, statement: None });
+        }
+    }
+
+    /// Lend the selected declarations without a block or statement traversal at the preflight boundary.
+    pub(crate) fn uses<'a>(&'a self, body: &'a Function) -> impl Iterator<Item = NativeBodyUse<'a>> {
+        self.0.iter().filter_map(|site| {
+            let block = &body.blocks[site.block];
+            if let Some(position) = site.statement {
+                rust_item(&block.statements[position].kind).map(NativeBodyUse::RustItem)
+            } else if let TerminatorKind::Call(callee, ..) = &block.terminator.kind {
+                Some(NativeBodyUse::Call(callee))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// Read the exact constant path of the assignment responsible for a Rust declaration use.
+fn rust_item(statement: &StatementKind) -> Option<&str> {
+    let StatementKind::Assign(_, value) = statement else {
+        return None;
+    };
+    match &value.kind {
+        RvalueKind::Use(Operand {
+            kind: OperandKind::Literal(Constant::RustItem(path, _)),
+            ..
+        }) => Some(path),
+        _ => None,
+    }
+}
+
+/// Generated spawn needs a native callback only when its constructor has an explicit capture environment.
+fn selects_declaration(callee: &CalleeKind, has_parameters: bool) -> bool {
+    match callee {
+        CalleeKind::SpawnGenerator(..) => has_parameters,
+        CalleeKind::StaticLoad(_)
+        | CalleeKind::StaticMethod(..)
+        | CalleeKind::LinkedStaticMethod(..)
+        | CalleeKind::ClosureBody(..)
+        | CalleeKind::ClosureBodyOnce(..)
+        | CalleeKind::SharedCallableBody(_)
+        | CalleeKind::FormatValue(..)
+        | CalleeKind::FieldMetadata(..)
+        | CalleeKind::InstallPanicHook(_)
+        | CalleeKind::Foreign(_)
+        | CalleeKind::CloneEnum(..)
+        | CalleeKind::CloneModel(..) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NativeBodyUse;
+    use crate::{
+        Callee, CalleeKind, Constant, Function, Operand, OperandKind, Plan, PlanType, RvalueKind, TerminatorKind,
+        Unwind, assign, block, carrier_index, fold_carrier_positions, place, source_span,
+    };
+
+    /// Placement, wire restore and copy-on-write mutations retain only their exact declaration effects.
+    #[test]
+    fn positioned_body_uses_follow_their_immutable_placement() -> Result<(), String> {
+        let span = source_span("test.incn", 1, 1);
+        let destination = place(0, &span);
+        let source = Operand {
+            kind: OperandKind::Literal(Constant::RustItem("dep::VALUE".into(), PlanType::Int)),
+            span: span.clone(),
+        };
+        let callee = Callee {
+            kind: CalleeKind::CloneEnum(carrier_index(2), "Option[int]".into()),
+            span: span.clone(),
+        };
+        let body = Function::new(
+            "test".into(),
+            Vec::new(),
+            PlanType::Int,
+            Vec::new(),
+            vec![block(
+                vec![assign(destination.clone(), RvalueKind::Use(source), &span)],
+                TerminatorKind::Call(callee, Vec::new(), destination, 0, Unwind::Continue),
+                &span,
+            )],
+            span.clone(),
+        );
+        let plan = fold_carrier_positions(Plan::new(Vec::new(), Vec::new(), vec![body], Vec::new(), span), 3)?;
+        let encoded = postcard::to_allocvec(&plan).map_err(|why| why.to_string())?;
+        let reopened: Plan = postcard::from_bytes(&encoded).map_err(|why| why.to_string())?;
+        for slot in [&plan.functions[0], &reopened.functions[0]] {
+            let mut uses = slot.native_uses();
+            assert!(matches!(uses.next(), Some(NativeBodyUse::RustItem("dep::VALUE"))));
+            assert!(
+                matches!(uses.next(), Some(NativeBodyUse::Call(callee)) if matches!(callee.kind, CalleeKind::CloneEnum(5, _)))
+            );
+            assert!(uses.next().is_none());
+        }
+        let mut changed = plan.functions[0].clone();
+        changed.make_mut().blocks[0].terminator.kind = TerminatorKind::Return;
+        assert_eq!(changed.native_uses().count(), 1);
+        assert_eq!(plan.functions[0].native_uses().count(), 2);
+        Ok(())
+    }
+}

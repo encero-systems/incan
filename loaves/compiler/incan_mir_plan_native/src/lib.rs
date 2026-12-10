@@ -7,6 +7,7 @@
 // construct and match directly.
 #![allow(clippy::large_enum_variant)]
 
+mod body_uses;
 mod debug;
 
 pub mod body;
@@ -26,6 +27,7 @@ pub use body::{
     ForeignFunction, FrozenValue, Local, Operand, OperandKind, Parameter, Place, Projection, Rvalue, RvalueKind,
     Statement, StatementKind, Terminator, TerminatorKind, UnaryOp, Unwind, assign, block, copy, integer, place,
 };
+pub use body_uses::NativeBodyUse;
 pub use carriers::{
     fold_carrier_positions, fold_function_slots, fold_inventories, fold_native_callee, fold_native_frame,
     fold_native_type,

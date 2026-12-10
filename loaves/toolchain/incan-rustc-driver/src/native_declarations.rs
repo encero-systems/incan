@@ -1,13 +1,14 @@
 //! Indexed declarations shared by compact preflight and the rustc adapter.
 
-use incan_mir_plan_native::{FunctionSlot, GenericLoan, Local, ZipCarrier, fold_native_callee, fold_native_type};
+use incan_mir_plan_native::{
+    FunctionSlot, GenericLoan, Local, NativeBodyUse, ZipCarrier, fold_native_callee, fold_native_type,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::plan::{
-    Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, Function, GenericEnumDeclaration,
-    GenericModelDeclaration, ModelDeclaration, NativeAttribute, Operand, OperandKind, Parameter, Plan, PlanType,
-    RvalueKind, SourceSpan, StatementKind, StaticCell, TerminatorKind,
+    Callee, EnumDeclaration, ExternalFunction, Function, GenericEnumDeclaration, GenericModelDeclaration,
+    ModelDeclaration, NativeAttribute, Parameter, Plan, PlanType, SourceSpan, StaticCell,
 };
 
 /// Stable positions in a compilation's native declaration roster. Metadata may refine values at the same positions.
@@ -266,19 +267,17 @@ impl<'a> From<&'a Plan> for NativeUnitDeclarations<'a> {
     }
 }
 
-/// A native requirement already selected by one body producer, in source execution order.
-pub(crate) enum NativeDeclarationUse<'a> {
-    /// A Rust constant whose path must bind in this unit.
-    RustItem(&'a str),
-    /// A compiler-owned operation with a native declaration or metadata obligation.
-    Call(&'a Callee),
-}
-
 /// The body producer's owned ABI effects and borrowed checked storage for one declaration.
 pub(crate) struct NativeBodyDeclarations<'a> {
     pub(crate) callable: CallableDeclaration<'a>,
     locals: DeclaredLocals<'a>,
-    pub(crate) uses: Vec<NativeDeclarationUse<'a>>,
+    uses: DeclaredUses<'a>,
+}
+
+/// Effects issued by the source declaration or indexed on its immutable placed product.
+enum DeclaredUses<'a> {
+    Header(Option<&'a Callee>),
+    Positioned(&'a FunctionSlot),
 }
 
 /// Locals declared independently of a frame, or lent by an existing positioned product.
@@ -294,7 +293,7 @@ impl<'a> NativeBodyDeclarations<'a> {
         Self {
             callable: CallableDeclaration::from(header),
             locals: declared_locals.map_or(DeclaredLocals::Header, DeclaredLocals::Checked),
-            uses: header.generator_spawn.iter().map(NativeDeclarationUse::Call).collect(),
+            uses: DeclaredUses::Header(header.generator_spawn.as_ref()),
         }
     }
 
@@ -320,53 +319,22 @@ impl<'a> NativeBodyDeclarations<'a> {
         }
     }
 
-    /// Project a retained product's native requirements once. The declaration reader receives only these effects
-    /// and never reads the blocks. A generated spawn carries captures exactly when its constructor has parameters.
-    pub(crate) fn from_product(function: &'a Function) -> Self {
-        let callable = CallableDeclaration::from(function);
-        let mut uses = Vec::new();
-        for block in &function.blocks {
-            for statement in &block.statements {
-                if let StatementKind::Assign(_, value) = &statement.kind
-                    && let RvalueKind::Use(Operand {
-                        kind: OperandKind::Literal(Constant::RustItem(path, _)),
-                        ..
-                    }) = &value.kind
-                {
-                    uses.push(NativeDeclarationUse::RustItem(path));
-                }
-            }
-            if let TerminatorKind::Call(callee, ..) = &block.terminator.kind
-                && retained_native_requirement(&callee.kind, !callable.parameters.is_empty())
-            {
-                uses.push(NativeDeclarationUse::Call(callee));
-            }
-        }
-        Self {
-            callable,
-            locals: DeclaredLocals::Positioned(&function.locals),
-            uses,
+    /// Visit the exact declaration effects in their established order without assembling a new collection.
+    pub(crate) fn visit_uses(&self, mut visit: impl FnMut(NativeBodyUse<'a>)) {
+        match self.uses {
+            DeclaredUses::Header(Some(callee)) => visit(NativeBodyUse::Call(callee)),
+            DeclaredUses::Header(None) => {}
+            DeclaredUses::Positioned(function) => function.native_uses().for_each(visit),
         }
     }
-}
 
-/// Select native declaration effects. Ordinary planned or already-declared external calls add no body effects.
-fn retained_native_requirement(callee: &CalleeKind, has_parameters: bool) -> bool {
-    match callee {
-        CalleeKind::SpawnGenerator(..) => has_parameters,
-        CalleeKind::StaticLoad(_)
-        | CalleeKind::StaticMethod(..)
-        | CalleeKind::LinkedStaticMethod(..)
-        | CalleeKind::ClosureBody(..)
-        | CalleeKind::ClosureBodyOnce(..)
-        | CalleeKind::SharedCallableBody(_)
-        | CalleeKind::FormatValue(..)
-        | CalleeKind::FieldMetadata(..)
-        | CalleeKind::InstallPanicHook(_)
-        | CalleeKind::Foreign(_)
-        | CalleeKind::CloneEnum(..)
-        | CalleeKind::CloneModel(..) => true,
-        _ => false,
+    /// Use the preflight index issued when the current eager producer places its product.
+    pub(crate) fn from_product(function: &'a FunctionSlot) -> Self {
+        Self {
+            callable: CallableDeclaration::from(&**function),
+            locals: DeclaredLocals::Positioned(&function.locals),
+            uses: DeclaredUses::Positioned(function),
+        }
     }
 }
 

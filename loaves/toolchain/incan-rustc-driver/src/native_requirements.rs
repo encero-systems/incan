@@ -2,13 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use incan_mir_plan_native::NativeBodyUse;
 use serde::{Deserialize, Serialize};
 
 use crate::closures::{CaptureTransfer, capture_transfer};
 use crate::native_crates::callee_root;
-use crate::native_declarations::{
-    CallableDeclaration, NativeBodyDeclarations, NativeDeclarationUse, NativeUnitDeclarations,
-};
+use crate::native_declarations::{CallableDeclaration, NativeBodyDeclarations, NativeUnitDeclarations};
 use crate::plan::{Callee, CalleeKind, ForeignFunction, Plan, PlanType};
 
 /// An exact foreign declaration and the first frame that requires it, in diagnostic order.
@@ -144,9 +143,7 @@ impl NativeRequirements {
     pub(crate) fn from_plan(plan: &Plan) -> Self {
         Self::from_declarations(
             NativeUnitDeclarations::from(plan),
-            plan.functions
-                .iter()
-                .map(|slot| NativeBodyDeclarations::from_product(slot)),
+            plan.functions.iter().map(NativeBodyDeclarations::from_product),
         )
     }
 
@@ -179,13 +176,13 @@ impl NativeRequirements {
             let frame = &body.callable;
             requirements.retain_frame_types(&body);
             let mut injected = InjectedBody::default();
-            for usage in body.uses {
+            body.visit_uses(|usage| {
                 let callee = match usage {
-                    NativeDeclarationUse::RustItem(path) => {
+                    NativeBodyUse::RustItem(path) => {
                         requirements.require_path(path);
-                        continue;
+                        return;
                     }
-                    NativeDeclarationUse::Call(callee) => callee,
+                    NativeBodyUse::Call(callee) => callee,
                 };
                 match &callee.kind {
                     CalleeKind::StaticLoad(slot) => {
@@ -250,7 +247,7 @@ impl NativeRequirements {
                     }
                     _ => {}
                 }
-            }
+            });
             if let Some(closure) = &injected.closure {
                 requirements.note_closure_clones(frame, closure);
             }
