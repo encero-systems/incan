@@ -375,6 +375,14 @@ struct ScheduledFrame<'a> {
     decoration: Option<&'a DecoratedBinding>,
 }
 
+/// A checked direct function application that needs no separate callable-storage selection.
+pub(crate) struct ClosedCallable {
+    /// The positioned template declaration selected by the checked call.
+    pub(crate) template: CanonicalSymbolId,
+    /// Arguments closed against all enclosing binders.
+    pub(crate) arguments: Vec<IncanType>,
+}
+
 impl<'a> ScheduledFrame<'a> {
     /// A closed decorated wrapper materializes its original and one initializer under separate checked roles.
     fn roles(&self) -> impl Iterator<Item = (&'a Body, CheckedBodyRole)> {
@@ -422,10 +430,11 @@ pub(crate) fn computed_static_frames(module: &BodyIrModule) -> impl Iterator<Ite
 }
 
 /// Prepare only newly closed callable frames. Complete scheduling before the caller consumes the layout inputs.
-pub fn instantiated_nominal_frames<'a>(
+pub(crate) fn instantiated_nominal_frames<'a>(
     constructors: &ConstructorIndex,
     module: &'a BodyIrModule,
     recorded: &'a RecordedLayouts,
+    mut callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<Vec<NominalFrame<'a>>, String> {
     let mut frames = Vec::new();
     let mut pending = ScheduledFrames::default();
@@ -448,6 +457,19 @@ pub fn instantiated_nominal_frames<'a>(
         };
         let mut ancestry = request.ancestors.clone();
         ancestry.push(identity.render_compact());
+        if let Some(callables) = callables.as_deref_mut()
+            && identity.kind == SemanticSourceTargetKind::Function
+            && request.decoration.is_none()
+            && !request
+                .arguments
+                .iter()
+                .any(|ty| matches!(ty, IncanType::Function { .. }))
+        {
+            callables.push(ClosedCallable {
+                template: identity.clone(),
+                arguments: request.arguments.clone(),
+            });
+        }
         for (body, role) in request.roles() {
             // An unresolved owner binder contributes no layout. Every other instantiation failure is refused.
             match NominalFrame::instantiated(body, role, &request.arguments, recorded) {

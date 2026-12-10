@@ -6,9 +6,12 @@ use std::sync::Arc;
 
 use incan_driver::unit::{ToolchainAccess, UnitKind};
 
+use super::active_plan::NativeBodySource;
+use super::active_plan::checked_frames::CheckedNativeRoster;
 use super::{
     COMPILATION, Callbacks, DriverError, FAILURE, NATIVE_INCREMENTAL_QUALIFIED, PlanReader, append_native_linkage,
-    compilation_arguments, native_incremental, native_object_products, publish_loader_witness, run_plan_compiler,
+    compilation_arguments, declared_features, ensure_no_active_plan, force_plan_failure_once, native_incremental,
+    native_object_products, publish_loader_witness, run_plan_compiler, validate_crate_name,
 };
 use crate::identity::DriverIdentity;
 use crate::library_exports::LibraryFacade;
@@ -37,6 +40,23 @@ pub(crate) struct CompilationSession<'a> {
 }
 
 impl CompilationSession<'_> {
+    /// Run rustc with checked declarations and a role-aware body source that claims only the requested owner.
+    pub(super) fn compile_checked(
+        self,
+        roster: CheckedNativeRoster,
+        bodies: Arc<dyn NativeBodySource>,
+    ) -> Result<(), DriverError> {
+        ensure_no_active_plan()?;
+        force_plan_failure_once()?;
+        let features = declared_features(self.access)?;
+        validate_crate_name(self.crate_name)?;
+        let kind = self.kind;
+        let (declarations, callables, requirements) = roster.into_declarations();
+        self.compile(requirements, features, Timing::requested(), |injected| {
+            PlanReader::for_checked_unit(declarations, callables, bodies, injected, kind)
+        })
+    }
+
     /// Start rustc from the same declaration reader and preserve native publication order after code generation.
     pub(super) fn compile(
         self,

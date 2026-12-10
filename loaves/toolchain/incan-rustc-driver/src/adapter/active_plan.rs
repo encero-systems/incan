@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 
 #[path = "active_checked_frames.rs"]
-mod checked_frames;
+pub(super) mod checked_frames;
 
 /// The fixed number of native codegen partitions; a `u64` so the partition hash is reduced the same way on every host.
 const NATIVE_CGU_PARTITIONS: u64 = 16;

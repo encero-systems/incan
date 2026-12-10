@@ -86,6 +86,7 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         &modules[entry],
         &empty_templates,
         &crate::RecordedLayouts::default(),
+        None,
     )?;
     let mut context = context;
     let (constructor_table, body_indices, unions, initial_intrinsics) = layout_tables(

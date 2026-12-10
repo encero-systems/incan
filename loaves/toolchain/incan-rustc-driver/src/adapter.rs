@@ -165,6 +165,11 @@ fn validate_compile_plan(
     let declarations = DeclarationInputs::from_plan(plan, indexes);
     write_validation_report(&declarations, &plan.functions, kind)?;
     validation::validate(&declarations, &plan.functions, kind != UnitKind::Program)?;
+    validate_crate_name(crate_name)
+}
+
+/// Check the crate spelling before it becomes part of rustc arguments or native artifact names.
+fn validate_crate_name(crate_name: &str) -> Result<(), DriverError> {
     if crate_name.is_empty() || !crate_name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
         return Err(DriverError::Invocation("crate name must be a Rust identifier".into()));
     }

@@ -6,7 +6,8 @@ use incan_lowering::{NamespaceBodyDemand, OrdinaryDeclarationTables, PreparedOrd
 use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, SourceSpan, fold_native_product, fold_native_type};
 
 use super::NativeBodySource;
-use crate::native_declarations::{CallableHeader, DeclarationInputs};
+use crate::native_declarations::{CallableHeader, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations};
+use crate::native_requirements::NativeRequirements;
 
 /// Native declaration tables and the separately owned checked executable provider of one unit.
 pub(super) struct CheckedNativeInputs {
@@ -18,6 +19,41 @@ pub(super) struct CheckedNativeInputs {
     pub(super) locals: Vec<Option<Vec<PlanType>>>,
     /// The single source of all checked executable demands.
     pub(super) bodies: CheckedBodyProvider,
+}
+
+/// Native layouts, callables and storage prepared before rustc opens a checked executable.
+pub(in crate::adapter) struct CheckedNativeRoster {
+    declarations: Plan,
+    callables: Vec<CallableHeader>,
+    requirements: NativeRequirements,
+}
+
+impl CheckedNativeRoster {
+    /// Associate every callable with the checked storage for the same owner.
+    pub(in crate::adapter) fn new(
+        declarations: Plan,
+        callables: Vec<CallableHeader>,
+        locals: &[Option<Vec<PlanType>>],
+    ) -> Result<Self, String> {
+        if !declarations.functions.is_empty() || callables.len() != locals.len() {
+            return Err("native declaration roster does not cover its exact checked owners".into());
+        }
+        let bodies = callables
+            .iter()
+            .zip(locals)
+            .map(|(callable, locals)| NativeBodyDeclarations::from_header(callable, locals.as_deref()));
+        let requirements = NativeRequirements::from_declarations(NativeUnitDeclarations::from(&declarations), bodies);
+        Ok(Self {
+            declarations,
+            callables,
+            requirements,
+        })
+    }
+
+    /// Move the declaration tables and their preflight together into one native session.
+    pub(in crate::adapter) fn into_declarations(self) -> (Plan, Vec<CallableHeader>, NativeRequirements) {
+        (self.declarations, self.callables, self.requirements)
+    }
 }
 
 impl CheckedNativeInputs {
@@ -97,10 +133,8 @@ impl NativeBodySource for CheckedBodyProvider {
 
     /// Consume the selected owner, release checked storage, and verify its native declaration requirements.
     fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
-        let (function, mut externals, instances, helpers) = self
-            .pending
-            .lock()
-            .map_err(|why| why.to_string())?
+        let mut frames = self.pending.lock().map_err(|why| why.to_string())?;
+        let (function, mut externals, instances, helpers) = frames
             .lower(
                 position,
                 NamespaceBodyDemand::OrdinaryFrame {
@@ -108,9 +142,10 @@ impl NativeBodySource for CheckedBodyProvider {
                 },
             )
             .map_err(String::from)?;
-        if !instances.is_empty() {
+        if !frames.admits_instances(&instances) {
             return Err("checked body selected a native instance outside its declared roster".into());
         }
+        drop(frames);
         if !helpers.is_empty() {
             return Err("checked body produced a helper outside its declared roster".into());
         }
