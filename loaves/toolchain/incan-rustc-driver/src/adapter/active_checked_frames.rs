@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use incan_lowering::{NamespaceBodyDemand, OrdinaryDeclarationTables, PreparedOrdinaryFrames};
 use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, SourceSpan, fold_native_product, fold_native_type};
 
-use super::NativeBodySource;
+use super::{NativeBodyError, NativeBodySource};
 use crate::native_declarations::{CallableHeader, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations};
 use crate::native_requirements::NativeRequirements;
 
@@ -132,8 +132,13 @@ impl NativeBodySource for CheckedBodyProvider {
     }
 
     /// Consume the selected owner, release checked storage, and verify its native declaration requirements.
-    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+    fn claim(
+        &self,
+        position: usize,
+        declarations: &DeclarationInputs<'_>,
+    ) -> Result<Arc<PositionedFunction>, NativeBodyError> {
         let mut frames = self.pending.lock().map_err(|why| why.to_string())?;
+        let owner = frames.executable_owner(position);
         let (function, mut externals, instances, helpers) = frames
             .lower(
                 position,
@@ -141,13 +146,13 @@ impl NativeBodySource for CheckedBodyProvider {
                     page_miss: "native MIR demand",
                 },
             )
-            .map_err(String::from)?;
+            .map_err(|reason| NativeBodyError::Lowering { owner, reason })?;
         if !frames.admits_instances(&instances) {
-            return Err("checked body selected a native instance outside its declared roster".into());
+            return Err("checked body selected a native instance outside its declared roster".to_owned().into());
         }
         drop(frames);
         if !helpers.is_empty() {
-            return Err("checked body produced a helper outside its declared roster".into());
+            return Err("checked body produced a helper outside its declared roster".to_owned().into());
         }
         let placed = fold_native_product(function, &mut externals, self.source_enums)?;
         for used in &externals {
@@ -159,7 +164,8 @@ impl NativeBodySource for CheckedBodyProvider {
                 return Err(format!(
                     "checked body selected an undeclared native dependency `{}`",
                     used.path
-                ));
+                )
+                .into());
             }
         }
         Ok(placed.share_body())

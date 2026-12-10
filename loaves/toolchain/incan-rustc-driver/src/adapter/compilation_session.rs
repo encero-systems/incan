@@ -51,9 +51,10 @@ impl CompilationSession<'_> {
         let features = declared_features(self.access)?;
         validate_crate_name(self.crate_name)?;
         let kind = self.kind;
+        let interface_report = self.plan_record_report;
         let (declarations, callables, requirements) = roster.into_declarations();
         self.compile(requirements, features, Timing::requested(), |injected| {
-            PlanReader::for_checked_unit(declarations, callables, bodies, injected, kind)
+            PlanReader::for_checked_unit(declarations, callables, bodies, injected, kind, interface_report)
         })
     }
 

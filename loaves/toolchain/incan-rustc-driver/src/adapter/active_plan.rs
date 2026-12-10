@@ -14,6 +14,9 @@ use std::sync::{Mutex, OnceLock};
 
 #[path = "active_checked_frames.rs"]
 pub(super) mod checked_frames;
+#[path = "active_plan_products.rs"]
+mod products;
+use products::CheckedPlanReport;
 
 /// The fixed number of native codegen partitions; a `u64` so the partition hash is reduced the same way on every host.
 const NATIVE_CGU_PARTITIONS: u64 = 16;
@@ -140,7 +143,32 @@ pub(super) trait NativeBodySource: Send + Sync {
     }
 
     /// Claim one body for MIR conversion without retaining a source lock across rustc queries.
-    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String>;
+    fn claim(
+        &self,
+        position: usize,
+        declarations: &DeclarationInputs<'_>,
+    ) -> Result<Arc<PositionedFunction>, NativeBodyError>;
+}
+
+/// A pending source can refuse during checked lowering or fail native admission for the requested owner.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum NativeBodyError {
+    /// Loss of the checked authority or a mismatch with the native declaration roster.
+    #[error("{0}")]
+    Admission(String),
+    /// The original typed lowering refusal, including the authoring site.
+    #[error("{reason}")]
+    Lowering {
+        owner: usize,
+        reason: incan_lowering::LoweringError,
+    },
+}
+
+impl From<String> for NativeBodyError {
+    /// Keep a reader or placement error on its requested native declaration.
+    fn from(reason: String) -> Self {
+        Self::Admission(reason)
+    }
 }
 
 /// One offer per checked owner whose executable product has already been positioned.
@@ -148,12 +176,12 @@ struct PositionedBodySource(Mutex<Vec<Option<Arc<PositionedFunction>>>>);
 
 impl NativeBodySource for PositionedBodySource {
     /// Transfer the selected positioned product out of its slot so another demand cannot consume it twice.
-    fn claim(&self, position: usize, _: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
-        let mut executable = self.0.lock().map_err(|_| "native body provider state is unavailable")?;
+    fn claim(&self, position: usize, _: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, NativeBodyError> {
+        let mut executable = self.0.lock().map_err(|_| "native body provider state is unavailable".to_owned())?;
         executable
             .get_mut(position)
             .and_then(Option::take)
-            .ok_or_else(|| "native body requested without a pending executable product".into())
+            .ok_or_else(|| "native body requested without a pending executable product".to_owned().into())
     }
 }
 
@@ -164,6 +192,8 @@ enum ReaderDeclarations {
         headers: Arc<[CallableHeader]>,
         library: bool,
         validation: Arc<BodyValidation>,
+        report: Option<Arc<Mutex<Option<CheckedPlanReport>>>>,
+        placed: Arc<[std::sync::atomic::AtomicBool]>,
     },
 }
 
@@ -268,6 +298,7 @@ impl PlanReader {
         executable: Arc<dyn NativeBodySource>,
         injected_bodies: BTreeMap<String, InjectedBody>,
         kind: crate::adapter::UnitKind,
+        interface_report: Option<&Path>,
     ) -> Result<Self, DriverError> {
         if !plan.functions.is_empty() {
             return Err(DriverError::Invocation(
@@ -280,6 +311,10 @@ impl PlanReader {
         let validation = BodyValidation::prepare(&declarations, library)?;
         let query_owners = headers.iter().map(NativeQueryOwner::from).collect();
         let alias_inputs = Self::layout_inputs(&plan).map_err(DriverError::Invocation)?;
+        let report = CheckedPlanReport::requested(headers.len(), interface_report)
+            .map_err(DriverError::Invocation)?
+            .map(|report| Arc::new(Mutex::new(Some(report))));
+        let placed = (0..headers.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         Ok(Self {
             static_names: Arc::new(crate::static_native_names::StaticNativeNames::new(
                 &plan.statics,
@@ -290,6 +325,8 @@ impl PlanReader {
                 headers: headers.into(),
                 library,
                 validation: Arc::new(validation),
+                report,
+                placed,
             },
             inferred_externals: None,
             indexes: Arc::new(indexes),
@@ -355,12 +392,20 @@ impl PlanReader {
     ) -> Result<Self, super::PlanError> {
         let declarations = match &self.declarations {
             ReaderDeclarations::Positioned(products) => ReaderDeclarations::Positioned(products.clone()),
-            ReaderDeclarations::Checked { headers, library, .. } => {
+            ReaderDeclarations::Checked {
+                headers,
+                library,
+                report,
+                placed,
+                ..
+            } => {
                 let declarations = self.declarations_for(&plan);
                 ReaderDeclarations::Checked {
                     headers: Arc::clone(headers),
                     library: *library,
                     validation: Arc::new(BodyValidation::prepare(&declarations, *library)?),
+                    report: report.clone(),
+                    placed: Arc::clone(placed),
                 }
             }
         };
@@ -602,38 +647,6 @@ impl PlanReader {
             .map_err(|_| DriverError::Invocation("native preflight products still have a declaration reader".into()))?;
         drop(products);
         Ok(())
-    }
-
-    /// Move one selected executable into rustc's provider, ending the lock before MIR can request other owners.
-    pub(super) fn take_body(
-        &self,
-        position: usize,
-        owner: &NativeQueryOwner,
-    ) -> Result<Arc<PositionedFunction>, super::PlanError> {
-        let invalid = |reason| super::PlanError::Invalid {
-            function: owner.name.clone(),
-            reason,
-        };
-        let declarations = self.declarations_for(self);
-        let body = self.executable.claim(position, &declarations).map_err(invalid)?;
-        if body.name != owner.name {
-            return Err(invalid(
-                "native executable disagrees with its selected declaration".into(),
-            ));
-        }
-        if let ReaderDeclarations::Checked {
-            headers, validation, ..
-        } = &self.declarations
-        {
-            let Some(header) = headers.get(position).filter(|header| header.matches(&body)) else {
-                return Err(invalid(
-                    "native executable disagrees with its selected declaration".into(),
-                ));
-            };
-            header.verify_effects(&body).map_err(invalid)?;
-            validation.verify(&declarations, &body)?;
-        }
-        Ok(body)
     }
 
     /// Resolve a checked definition's generated environment without inspecting its executable blocks.

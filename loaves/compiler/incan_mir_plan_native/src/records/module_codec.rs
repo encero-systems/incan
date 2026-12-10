@@ -5,13 +5,14 @@
 //! backward-only. Each function is materialized and restored before reading the next one.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::rc::Rc;
 
 use super::function::{project_positioned_function, restore_positioned_function};
 use super::module_bytes::{Input, put_count, put_signed, put_unsigned};
 use super::module_schema::{Body, Cell, Field, Profile, Table};
-use crate::nominal::{NominalKind, NominalReference, bind_module_remap, capture_module_remap};
-use crate::plan::FunctionSlot;
+use crate::nominal::{NominalKind, NominalReference, NominalRemap, bind_module_remap, capture_module_remap};
+use crate::plan::{Function, FunctionSlot};
 use crate::positions::WirePositions;
 use crate::wire::{Wire, WireField, required, text};
 
@@ -20,15 +21,18 @@ const MODULE_TEXT_BYTES: usize = 134_217_728;
 const DEPTH: usize = 128;
 
 /// Encode positioned functions in their joined order, using only module-local ordinals.
-pub(super) fn encode(members: &[(usize, &FunctionSlot)]) -> Result<Vec<u8>, String> {
+pub(super) fn encode<Body: Deref<Target = Function>>(
+    members: impl ExactSizeIterator<Item = Result<Body, String>>,
+) -> Result<Vec<u8>, String> {
     let profile = Profile::get()?;
     let mut writer = Writer::new(profile);
     let mut remap = capture_module_remap();
     let mut functions = Vec::new();
     put_count(members.len(), &mut functions);
-    for (_, function) in members {
+    for function in members {
+        let function = function?;
         let wire =
-            project_positioned_function(function, &mut remap).map_err(|error| format!("{}: {error}", function.name))?;
+            project_positioned_function(&function, &mut remap).map_err(|error| format!("{}: {error}", function.name))?;
         writer.shape(profile.function, wire, &mut functions)?;
     }
 
@@ -46,28 +50,78 @@ pub(super) fn encode(members: &[(usize, &FunctionSlot)]) -> Result<Vec<u8>, Stri
 
 /// Read the exact versioned profile and restore the positioned functions without creating boxed function envelopes.
 pub(super) fn decode(row: &[u8]) -> Result<Vec<FunctionSlot>, String> {
-    let profile = Profile::get()?;
-    let mut input = Input::new(row, MODULE_CELLS, MODULE_TEXT_BYTES);
-    if input.take(profile.digest.len())? != profile.digest {
-        return Err("unrecognized positioned module schema".into());
+    let mut bodies = ModuleBodies::open(row)?;
+    let mut functions = Vec::with_capacity(bodies.count);
+    for _ in 0..bodies.count {
+        functions.push(bodies.read()?.into());
     }
-    let mut reader = Reader::new(profile);
-    reader.read_text(&mut input)?;
-    let mut remap = bind_module_remap(reader.read_nominals(&mut input)?, MODULE_TEXT_BYTES);
-    for table in Table::ALL {
-        reader.read_table(table, &mut input)?;
+    bodies.finish()?;
+    Ok(functions)
+}
+
+/// Verify publication against the original body reader without retaining a second decoded module.
+pub(super) fn verify<Body: Deref<Target = Function>>(
+    row: &[u8],
+    expected: impl ExactSizeIterator<Item = Result<Body, String>>,
+) -> Result<(), String> {
+    let mut bodies = ModuleBodies::open(row)?;
+    if bodies.count != expected.len() {
+        return Err("native interface codec changed a positioned module".into());
+    }
+    for function in expected {
+        if bodies.read()? != *function? {
+            return Err("native interface codec changed a positioned module".into());
+        }
+    }
+    bodies.finish()
+}
+
+/// The immutable row and the dictionaries shared by each successive body read.
+struct ModuleBodies<'a> {
+    input: Input<'a>,
+    reader: Reader<'static>,
+    remap: NominalRemap,
+    positions: WirePositions,
+    count: usize,
+}
+
+impl<'a> ModuleBodies<'a> {
+    /// Validate the profile and all shared declarations before making a function visible.
+    fn open(row: &'a [u8]) -> Result<Self, String> {
+        let profile = Profile::get()?;
+        let mut input = Input::new(row, MODULE_CELLS, MODULE_TEXT_BYTES);
+        if input.take(profile.digest.len())? != profile.digest {
+            return Err("unrecognized positioned module schema".into());
+        }
+        let mut reader = Reader::new(profile);
+        reader.read_text(&mut input)?;
+        let remap = bind_module_remap(reader.read_nominals(&mut input)?, MODULE_TEXT_BYTES);
+        for table in Table::ALL {
+            reader.read_table(table, &mut input)?;
+        }
+        let count = input.count()?;
+        Ok(Self {
+            input,
+            reader,
+            remap,
+            positions: WirePositions::preserve(),
+            count,
+        })
     }
 
-    let count = input.count()?;
-    let mut functions = Vec::with_capacity(count);
-    let positions = WirePositions::preserve();
-    for _ in 0..count {
+    /// Restore the next body using the already authenticated declarations and offset budget.
+    fn read(&mut self) -> Result<Function, String> {
         let mut height = 0;
-        let function = reader.shape(profile.function, &mut input, 0, &mut height, false)?;
-        functions.push(restore_positioned_function(&function, &positions, &mut remap)?.into());
+        let function = self
+            .reader
+            .shape(self.reader.profile.function, &mut self.input, 0, &mut height, false)?;
+        restore_positioned_function(&function, &self.positions, &mut self.remap)
     }
-    input.finish()?;
-    Ok(functions)
+
+    /// Refuse trailing bytes after the caller has consumed the full declared roster.
+    fn finish(self) -> Result<(), String> {
+        self.input.finish()
+    }
 }
 
 /// Write dictionary values in their assigned order, retaining the existing payload allocation until it is emitted.

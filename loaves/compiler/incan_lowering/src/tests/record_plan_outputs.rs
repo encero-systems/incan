@@ -873,6 +873,19 @@ fn complete_admitted_interface_matches_the_whole_plan_bytes() -> Result<(), Stri
     let whole = plan(vec![function], &[]);
     publish_plan_records(&whole, &request.products, &request.report, &request.admissions)?;
     assert_interface_plan_matches(&request, &whole)?;
+    let interface = file_access::read_file(request.report(INTERFACE_REPORT))?;
+    let mut tables = whole.clone();
+    tables.functions.clear();
+    crate::publish_plan_records_from(
+        &tables,
+        &whole.functions[..],
+        &request.products,
+        &request.report,
+        &request.admissions,
+    )
+    .map_err(String::from)?;
+    assert_eq!(file_access::read_file(request.report(INTERFACE_REPORT))?, interface);
+    assert_interface_plan_matches(&request, &whole)?;
     file_access::remove_file(request.entry_event()?.ok_or("missing selected entry event")?)?;
 
     evidence.digest = format!("sha256:{}", "ef".repeat(32));

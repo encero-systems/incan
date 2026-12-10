@@ -2,7 +2,7 @@
 
 use super::super::{COMPILATION, Callbacks, active_plan, compilation_arguments, external_verification};
 use super::{
-    NativeBodySource, PlanReader,
+    NativeBodyError, NativeBodySource, PlanReader,
     checked_frames::{CheckedBodyProvider, CheckedNativeInputs},
 };
 use crate::frontend::checked_declaration_archive::CheckedDeclarationArchive;
@@ -118,7 +118,7 @@ struct CheckedFrames {
 
 impl CheckedFrames {
     /// Request a product directly when a fixture compares checked frame bytes without opening a native session.
-    fn claim_from(&self, position: usize, plan: &Plan) -> Result<Arc<PositionedFunction>, String> {
+    fn claim_from(&self, position: usize, plan: &Plan) -> Result<Arc<PositionedFunction>, NativeBodyError> {
         let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
         self.claim(position, &DeclarationInputs::from_plan(plan, &indexes))
     }
@@ -131,7 +131,11 @@ impl NativeBodySource for CheckedFrames {
     }
 
     /// Observe the requested order and declared locals after the native provider releases the selected checked body.
-    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+    fn claim(
+        &self,
+        position: usize,
+        declarations: &DeclarationInputs<'_>,
+    ) -> Result<Arc<PositionedFunction>, NativeBodyError> {
         let function = self.native.claim(position, declarations)?;
         if let Some(types) = &self.local_types[position] {
             assert!(function.locals.len() >= types.len());
@@ -381,6 +385,7 @@ fn checked_fixture_callbacks(directory: &Path) -> Result<(Callbacks, Arc<Checked
         checked.clone(),
         std::mem::take(&mut requirements.injected_bodies),
         UnitKind::Library,
+        None,
     )?;
     reader.issue_query_inputs()?;
     let callbacks = Callbacks {
@@ -461,6 +466,39 @@ fn native_checked_spool_frames_can_lower_at_mir_built() -> Result<(), Box<dyn st
         first == fresh,
         "fresh placement changed the checked fixture's rlib bytes"
     );
+    compare_checked_refusal_order()
+}
+
+/// A checked request observes the ordinary first lowering refusal even when it opens a later owner first.
+fn compare_checked_refusal_order() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::body_ir::StatementKind;
+
+    let source = "pub def first() -> int:\n    return 17\n\npub def second() -> int:\n    return 23\n";
+    let directory = tempfile::tempdir()?;
+    let mut module = check_fixture_for(source, Some("proof"))?;
+    for frame in &mut module.bodies {
+        let statement = frame.block.stmts.first_mut().ok_or("fixture has no executable statement")?;
+        statement.kind = StatementKind::Unsupported {
+            description: format!("fixture refusal in {}", frame.name),
+        };
+    }
+    let ordinary = eager_fixture_plan_for(directory.path(), source, "library", &[], module.clone())
+        .err()
+        .ok_or("ordinary lowering did not refuse the fixture")?;
+    assert!(ordinary.to_string().contains("fixture refusal in first"));
+    issue_fixture_module(directory.path(), source, module)?;
+    for position in [0, 1] {
+        let (callbacks, checked) = checked_fixture_callbacks(directory.path())?;
+        let reader = callbacks.reader.ok_or("fixture has no native declaration reader")?;
+        let owner = reader.query_owners.get(position).ok_or("fixture has no requested owner")?;
+        let refusal = reader.take_body(position, owner).err().ok_or("checked lowering did not refuse")?;
+        let crate::error::PlanError::CheckedLowering { owner: refused, reason } = refusal else {
+            return Err(format!("unexpected checked refusal {refusal}").into());
+        };
+        assert_eq!(refused, 0);
+        assert_eq!(reason.to_string(), ordinary.to_string());
+        assert!(checked.requested.lock().map_err(|why| why.to_string())?.is_empty());
+    }
     Ok(())
 }
 

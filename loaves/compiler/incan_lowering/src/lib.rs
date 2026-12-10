@@ -151,7 +151,9 @@ mod ranges;
 #[cfg(test)]
 mod record_codec_parity;
 mod record_plan_outputs;
-pub use native_interface::{INTERFACE_COST, publish_whole_plan_record, read_report_plan, resolve_report_plan};
+pub use native_interface::{
+    INTERFACE_COST, publish_whole_plan_record, publish_whole_plan_record_from, read_report_plan, resolve_report_plan,
+};
 mod record_positions;
 mod redo_counts;
 mod reflection;
@@ -222,7 +224,7 @@ pub use nominal_frames::namespace_nominal_frames;
 pub use nominal_records::{PlanDependencySource, PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
 pub use plan_product_inputs::namespace_plan_frames;
-pub use record_plan_outputs::{PublishedPlanAdmissions, read_native_definition_event};
+pub use record_plan_outputs::{PublicationBodies, PublishedPlanAdmissions, read_native_definition_event};
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
 pub use trace_channel::emit as emit_engine_trace;
 
@@ -447,6 +449,21 @@ pub fn publish_plan_records(
     admissions: &PlanAdmissions,
 ) -> Result<PublishedPlanAdmissions, LoweringError> {
     record_plan_outputs::publish_plan_records(plan, products, report, admissions).map_err(LoweringError::Publication)
+}
+
+/// Commit native records in declaration order from an indexed body source and its executable-free unit tables.
+pub fn publish_plan_records_from(
+    tables: &Plan,
+    bodies: &(impl PublicationBodies + ?Sized),
+    products: &str,
+    report: &str,
+    admissions: &PlanAdmissions,
+) -> Result<PublishedPlanAdmissions, LoweringError> {
+    if !tables.functions.is_empty() {
+        return Err(LoweringError::Publication("native publication tables contain executable products".into()));
+    }
+    record_plan_outputs::publish_records_from_bodies(tables, bodies, products, report, admissions)
+        .map_err(LoweringError::Publication)
 }
 
 /// Read all exact compact admissions the current activation staged under `products`, in canonical module-name order,

@@ -14,6 +14,7 @@ const EDIT_SESSION: &str = "INCAN_CHECKED_MIR_EDIT_TEST_SESSION";
 const EDIT_CASE: &str =
     "adapter::active_plan::checked_source_tests::edits::checked_native_inputs_reuse_equal_rustc_mir";
 const LIBRARY: &str = "libchecked_edits.rlib";
+const PLAN_REPORT: &str = "plan-report";
 
 /// Run a native-only activation, opening the same checked record transport as the order fixture.
 fn compile_checked_edit(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -90,6 +91,7 @@ fn observe_edit(directory: &Path) -> Result<String, Box<dyn std::error::Error>> 
         .env(EDIT_SESSION, directory.join("incremental"))
         .env("INCAN_NATIVE_TIMING", "incremental")
         .env("INCAN_NATIVE_FINGERPRINT_REPORT", &report)
+        .env("INCAN_NATIVE_PLAN_REPORT", directory.join(PLAN_REPORT))
         .output()?;
     assert!(
         child.status.success(),
@@ -139,6 +141,7 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
     assert_eq!(query_row(&verdicts, "answer", "mir_built")?, ("red", "true"));
     assert_eq!(query_row(&verdicts, "other", "mir_built")?, ("green", "false"));
     let warm = std::fs::read(directory.join(LIBRARY))?;
+    let warm_plan = std::fs::read(directory.join(PLAN_REPORT))?;
     assert!(previous != warm, "the edited library must publish a new archive");
 
     std::fs::rename(directory.join("incremental"), directory.join("retained"))?;
@@ -146,6 +149,10 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
     assert!(
         warm == std::fs::read(directory.join(LIBRARY))?,
         "checked incremental and independently fresh archives differ after the result edit"
+    );
+    assert!(
+        warm_plan == std::fs::read(directory.join(PLAN_REPORT))?,
+        "checked incremental and independently fresh Plan reports differ after the result edit"
     );
     Ok(())
 }

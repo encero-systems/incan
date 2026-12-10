@@ -1057,17 +1057,22 @@ impl PreparedOrdinaryFrames {
         if let Some(function) = self.lifted.take(position) {
             return Ok(function);
         }
-        let owner = self
+        let owner = self.executable_owner(position);
+        let mut product = self.lower_owner(owner, demand)?;
+        self.bind_runtime_product(owner, &mut product)?;
+        self.lifted.partition(owner, position, product).map_err(Into::into)
+    }
+
+    /// Identify the checked owner of a generated helper before opening their shared executable.
+    pub fn executable_owner(&self, position: usize) -> usize {
+        self
             .pending
             .get(position)
             .and_then(|frame| match &frame.declaration {
                 Some(OrdinaryRecipe::Lifted { owner, .. }) => Some(*owner),
                 _ => None,
             })
-            .unwrap_or(position);
-        let mut product = self.lower_owner(owner, demand)?;
-        self.bind_runtime_product(owner, &mut product)?;
-        self.lifted.partition(owner, position, product).map_err(Into::into)
+            .unwrap_or(position)
     }
 
     /// Apply only the facade declarations this owner was authorized to use before producing its executable.

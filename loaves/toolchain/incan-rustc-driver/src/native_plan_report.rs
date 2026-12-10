@@ -50,7 +50,7 @@ impl PlanReport {
     }
 
     /// Gather a canonical native report from ordered executable readers. Each product is lent or reopened once.
-    fn capture_from<'a, Body: Deref<Target = Function>>(
+    pub(crate) fn capture_from<'a, Body: Deref<Target = Function>>(
         path: PathBuf,
         plan: &Plan,
         count: usize,
@@ -73,6 +73,12 @@ impl PlanReport {
     /// Append the native analysis of the same unit, using the cached monomorphization query codegen consumes.
     pub(crate) fn write(mut self, tcx: TyCtxt<'_>) -> Result<(), String> {
         write_monomorphization(tcx, &mut self.rows)?;
+        self.finish("")
+    }
+
+    /// Publish the ordered rows, followed by any analysis lent by a completed native activation.
+    pub(crate) fn finish(mut self, analysis: &str) -> Result<(), String> {
+        self.rows.push_str(analysis);
         std::fs::write(&self.path, self.rows).map_err(|error| format!("cannot write native plan report: {error}"))
     }
 }
@@ -507,7 +513,7 @@ fn cleanup_chain_length(function: &Function, root: i64) -> usize {
 }
 
 /// Record rustc's codegen partitions and rank unique mono items by rustc's MIR-derived size estimate.
-fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), String> {
+pub(crate) fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), String> {
     let partitions = tcx.collect_and_partition_mono_items(());
     let mut records: BTreeMap<String, MonoRecord> = BTreeMap::new();
     let mut cross_crate_calls = BTreeSet::new();
