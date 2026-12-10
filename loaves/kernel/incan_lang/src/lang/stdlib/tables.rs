@@ -74,6 +74,13 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
         typechecker_only: false,
     },
     StdlibNamespace {
+        name: super::STDLIB_DB,
+        package: Some("incan_stdlib_db"),
+        facet: None,
+        submodules: &[],
+        typechecker_only: false,
+    },
+    StdlibNamespace {
         name: "testing",
         package: Some("incan_stdlib_testing"),
         facet: Some(facets::TESTING),

@@ -43,6 +43,9 @@ pub const STDLIB_WEB_INTO_RESPONSE_TRAIT: &str = "IntoResponse";
 /// `std.web.macros.FromRequestParts`, the derive that makes a wrapper type usable as a route handler parameter.
 pub const STDLIB_WEB_FROM_REQUEST_PARTS_TRAIT: &str = "FromRequestParts";
 
+/// The optional application database namespace.
+pub const STDLIB_DB: &str = "db";
+
 /// `std.reflection` module name.
 pub const STDLIB_REFLECTION: &str = "reflection";
 
