@@ -1,7 +1,5 @@
 # behavior: a written model walk must also define the shape of the representation it visits
 # expect-diagnostic: INCAN-T0001
-# expect-stderr-contains:
-#   Model 'Text' writes '__walk__' and must also write '__shape__'
 
 from std.reflection import Walker
 

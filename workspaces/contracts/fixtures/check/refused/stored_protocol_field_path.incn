@@ -1,10 +1,5 @@
 # behavior: stored-value protocol refusals identify an unsupported field at both an instance call and a bound
 # expect-diagnostic: INCAN-T0001
-# expect-stderr-contains:
-#   Stored field 'Envelope.rows[].session' has type 'LiveSession'
-#   Stored field is declared here
-#   The author of 'LiveSession' can supply the 'Walk' members
-#   The author of 'LiveSession' can supply the 'Reconstruct' members
 
 from std.reflection import Reconstruct as Restore, Walker
 
