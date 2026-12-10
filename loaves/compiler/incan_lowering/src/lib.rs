@@ -70,6 +70,7 @@ mod foreign_calls;
 mod formatting;
 mod frame;
 mod frame_instances;
+mod frame_storage_inputs;
 mod frozen_equality;
 mod frozen_key_probes;
 mod frozen_list_equality;

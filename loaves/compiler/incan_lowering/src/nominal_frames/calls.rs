@@ -1,6 +1,6 @@
 //! The checked call inputs that can introduce nominal types or select a concrete member.
 
-use incan_semantics_core::body_ir::{ArgumentElement, CallableTarget, Callee, Rvalue, Statement, StatementKind};
+use incan_semantics_core::body_ir::{ArgumentElement, CallableTarget, Callee, Statement, StatementKind};
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 use internal_models_native::namespace_nominal_records::GenericCallFacts;
 
@@ -67,38 +67,12 @@ pub(super) fn visit_nominal_calls<E>(
     statements: &[Statement],
     visit: &mut impl FnMut(&Callee, &[ArgumentElement], usize) -> Result<(), E>,
 ) -> Result<(), E> {
-    for statement in statements {
-        match &statement.kind {
-            StatementKind::Call { callee, args, .. } => visit(callee, args, statement.span.start)?,
-            StatementKind::Assign {
-                rvalue: Rvalue::Match { arms, .. },
-                ..
-            } => {
-                for arm in arms {
-                    visit_nominal_calls(&arm.guard_stmts, visit)?;
-                    visit_nominal_calls(&arm.body_stmts, visit)?;
-                }
-            }
-            StatementKind::Race { arms, .. } => {
-                for arm in arms {
-                    visit_nominal_calls(&arm.body.stmts, visit)?;
-                }
-            }
-            StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
-                visit_nominal_calls(&body.stmts, visit)?;
-            }
-            StatementKind::If {
-                then_block, else_block, ..
-            } => {
-                visit_nominal_calls(&then_block.stmts, visit)?;
-                if let Some(nested) = else_block {
-                    visit_nominal_calls(&nested.stmts, visit)?;
-                }
-            }
-            _ => {}
+    crate::frame_storage_inputs::visit_frame_statements(statements, &mut |statement| {
+        if let StatementKind::Call { callee, args, .. } = &statement.kind {
+            visit(callee, args, statement.span.start)?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]

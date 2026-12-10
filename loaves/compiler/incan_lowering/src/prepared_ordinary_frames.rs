@@ -192,7 +192,10 @@ impl PreparedOrdinaryFrames {
                 if !ordinary_body(&self.context, selected.body, &emitted, kind) {
                     continue;
                 }
-                let declaration = selected.declare(&self.intrinsics);
+                let mut declaration = selected.declare(&self.intrinsics);
+                if let Ok(frame) = &mut declaration {
+                    selected.declare_locals(&self.intrinsics, frame)?;
+                }
                 let name: Arc<str> = match &declaration {
                     Ok(declaration) => Arc::from(declaration.native_owner()),
                     Err(_) => Arc::from(evaluator_name(&self.context, selected.body)),
@@ -287,6 +290,20 @@ impl PreparedOrdinaryFrames {
             }
             OrdinaryRecipe::BoxedFuture(export) => Ok(export.signature()),
         }
+    }
+
+    /// Lend the initial checked local carrier order without opening a pending executable.
+    ///
+    /// A generated wrapper declares its storage in its signature. An authored frame can lend more locals from
+    /// its authenticated layout record, before executable lowering creates any additional temporaries.
+    pub fn local_types(&self, position: usize) -> Result<Option<impl Iterator<Item = &PlanType>>, String> {
+        let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
+        Ok(
+            match frame.declaration.as_ref().ok_or("ordinary frame was already claimed")? {
+                OrdinaryRecipe::Checked(Ok(declaration)) => declaration.local_types(),
+                _ => None,
+            },
+        )
     }
 
     /// Fingerprint the selected checked authority without opening its executable or inspecting its output.

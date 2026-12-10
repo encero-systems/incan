@@ -10,6 +10,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKin
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{FrameMemberRead, FrameMemberReceiver, NominalFrameFacts};
 
+use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_records::RecordedLayouts;
 use crate::type_parameters::{
@@ -146,16 +147,21 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut generic_calls = Vec::new();
             let mut member_reads = Vec::new();
             let mut runtime_calls = Vec::new();
+            let mut storage = FrameStorageProjection::default();
             visit_runtime_calls(body, |path, start| runtime_calls.push((path.to_owned(), start)));
-            let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args, _| {
-                if let Some(read) = member_read(callee, args) {
-                    member_reads.push(read);
-                }
-                if let Some(call) = GenericCall::from_callee(callee) {
-                    generic_calls.push(call.record());
+            let _: Result<(), Infallible> = visit_frame_statements(&body.block.stmts, &mut |statement| {
+                storage.observe(body, &statement.kind);
+                if let incan_semantics_core::body_ir::StatementKind::Call { callee, args, .. } = &statement.kind {
+                    if let Some(read) = member_read(callee, args) {
+                        member_reads.push(read);
+                    }
+                    if let Some(call) = GenericCall::from_callee(callee) {
+                        generic_calls.push(call.record());
+                    }
                 }
                 Ok(())
             });
+            let storage = storage.finish();
             Some(NominalFrameFacts {
                 owner: owner.to_owned(),
                 canonical: body.canonical.clone()?,
@@ -164,9 +170,10 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 demands: internal_models_native::namespace_nominal_records::FrameDemandFacts {
                     generator: body.is_generator(),
                     receiver_aliases: crate::class_inheritance::receiver_alias_edges(body),
-                    carriers: crate::carrier_reads::record_carrier_reads(body),
+                    carriers: crate::carrier_reads::record_carrier_reads(body, &storage.taking),
                     members: member_reads,
                     runtime_calls,
+                    storage,
                 },
             })
         })

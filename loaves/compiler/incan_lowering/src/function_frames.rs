@@ -10,7 +10,7 @@ use incan_semantics_core::body_ir::{
     Body, BodyIrModule, CallableParam, EntrypointEffect, EnumDeclaration as SourceEnumDeclaration, LocalDecl,
     NominalDeclaration,
 };
-use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
 
 use crate::async_::{AsyncEvaluator, evaluator_name, future_type, integer_entry, is_future};
 use crate::attributes::native_attributes;
@@ -27,13 +27,14 @@ use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name,
 use crate::explicit_arguments::direct_view_access;
 use crate::frame::{Builder, drop_all_owned, external_call, literal, read_place, temporary};
 use crate::frame_instances::entry_result;
+use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::generators::{generator_shape, producer_frame, producer_name};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::frozen_list_snapshot_type;
-use crate::lists::{list_iterator_locals, list_parameter_type, taking_iterator_locals};
+use crate::lists::list_parameter_type;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
-use crate::pair_generators::{pair_generator_locals, pair_generator_type};
+use crate::pair_generators::pair_generator_type;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::redo_counts::record_lowering;
@@ -45,6 +46,7 @@ use crate::traits::append_default_type_bindings;
 use crate::tuple_iterators::zip_shape;
 use crate::type_parameters::{Instance, substitute};
 use crate::unions::retain_body_unions;
+use internal_models_native::namespace_nominal_records::FrameStorageFacts;
 
 /// A lowered frame with the runtime externals it calls, the instances it requests and the functions it lifted.
 pub type LoweredFrame = (Function, Vec<ExternalFunction>, Vec<Instance>, Vec<Function>);
@@ -64,12 +66,21 @@ pub(crate) struct FrameDeclaration {
     attributes: Vec<NativeAttribute>,
     retained_result_source: i64,
     signature_loans: Result<FrameSignatureLoans, String>,
+    locals: Option<CheckedFrameLocals>,
 }
 
 /// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
 struct ProducerDeclaration {
     name: String,
     yield_parameter: Parameter,
+}
+
+/// Native local carriers resolved from a checked declaration and its authenticated iteration facts.
+struct CheckedFrameLocals {
+    /// Return slot and source locals in checked order.
+    types: Vec<PlanType>,
+    /// The slots polled by this frame, in checked local numbering.
+    iteration: Vec<i64>,
 }
 
 /// Lifetime inputs of the frame's native declaration. They can be prepared from the checked signature alone.
@@ -87,7 +98,7 @@ struct FrameStart<'a> {
     selected_name: String,
     cached_decorator: i64,
     initializing_decorator: Option<CanonicalSymbolId>,
-    span: &'a SourceSpan,
+    locals: Option<CheckedFrameLocals>,
 }
 
 /// Build a concrete frame and retain its instance requests and lifted functions.
@@ -180,6 +191,39 @@ impl<'a> FrameSelection<'a> {
             self.type_arguments,
             self.role,
         )
+    }
+
+    /// Settle preflight's local carriers when a selected ordinary frame already has checked storage facts.
+    /// A refusal remains at the body storage boundary so its source explanation can use the selected executable.
+    pub(crate) fn declare_locals(
+        &self,
+        intrinsics: &[EnumDeclaration],
+        declaration: &mut FrameDeclaration,
+    ) -> Result<(), String> {
+        if !self.body.nominal_instantiation.is_empty() || self.body.trait_default_instantiation.is_some() {
+            return Ok(());
+        }
+        let Some(recorded) = self.program.recorded.namespace_frame(self.body)? else {
+            return Ok(());
+        };
+        let storage = &recorded.facts.demands.storage;
+        if let Ok(types) = frame_local_storage(
+            &self.program.constructors,
+            self.module,
+            self.body,
+            &declaration.return_type,
+            self.file,
+            intrinsics,
+            !matches!(&declaration.producer, Ok(None)),
+            storage,
+            |ty, _| ty,
+        ) {
+            declaration.locals = Some(CheckedFrameLocals {
+                types,
+                iteration: storage.polls.clone(),
+            });
+        }
+        Ok(())
     }
 
     /// Rejoin the prepared declaration with this exact scope ahead of demand.
@@ -294,6 +338,19 @@ impl FrameDeclaration {
         self.producer.as_ref().is_ok_and(Option::is_some)
     }
 
+    /// Lend the complete initial native storage order independently of executable locals and temporaries.
+    pub(crate) fn local_types(&self) -> Option<impl Iterator<Item = &PlanType>> {
+        let storage = self.locals.as_ref()?;
+        let (output, authored) = storage.types.split_first()?;
+        let yield_type = self
+            .producer
+            .as_ref()
+            .ok()?
+            .as_ref()
+            .map(|producer| &producer.yield_parameter.ty);
+        Some(std::iter::once(output).chain(yield_type).chain(authored))
+    }
+
     /// Lend the checked location shared by a native frame and the storage it initializes.
     pub(crate) fn span(&self) -> &SourceSpan {
         &self.span
@@ -385,6 +442,7 @@ pub(crate) fn prepare_frame_declaration(
         attributes: native_attributes(body),
         retained_result_source: retained_result_source(body),
         signature_loans: prepare_signature_loans(body, program, module, unions, intrinsics, file, type_arguments),
+        locals: None,
     })
 }
 
@@ -433,6 +491,7 @@ pub(crate) fn lower_frame_body(
         attributes,
         retained_result_source,
         signature_loans,
+        locals,
     } = declaration;
     // ---- Executable locals and blocks ----
     let generator = !matches!(&producer, Ok(None));
@@ -443,7 +502,7 @@ pub(crate) fn lower_frame_body(
         selected_name,
         cached_decorator,
         initializing_decorator,
-        span: &span,
+        locals,
     };
     let mut builder = body_builder(
         module,
@@ -662,17 +721,36 @@ fn body_builder(
     let mut selected_unions = unions.to_vec();
     retain_body_unions(&mut selected_unions, &program.union_types, body);
     let (scoped_locals, scope_parents) = frame_scopes(body);
-    let locals = frame_locals(
-        &program.constructors,
-        module,
-        body,
-        start.return_type,
-        start.span,
-        source,
-        file,
-        intrinsics,
-        start.generator,
-    )?;
+    let line_starts = line_starts(source);
+    let place_local = |ty, span: &HirSourceSpan| Local {
+        ty,
+        span: indexed_location(&line_starts, span, file),
+    };
+    let (locals, iteration_locals) = if let Some(CheckedFrameLocals { types, iteration }) = start.locals {
+        let spans = std::iter::once(&body.span).chain(body.locals.iter().map(|local| &local.span));
+        (
+            types
+                .into_iter()
+                .zip(spans)
+                .map(|(ty, span)| place_local(ty, span))
+                .collect(),
+            iteration,
+        )
+    } else {
+        let storage = FrameStorageProjection::for_body(body);
+        let locals = frame_local_storage(
+            &program.constructors,
+            module,
+            body,
+            start.return_type,
+            file,
+            intrinsics,
+            start.generator,
+            &storage,
+            place_local,
+        )?;
+        (locals, storage.polls)
+    };
     let module_identity = body_module_identity(body)?;
     let reference_values = reference_value_storage(body, &names, &bindings)?;
     let callable_name_dynamic_profile = callable_name_profile(module, &module_identity)?;
@@ -684,7 +762,7 @@ fn body_builder(
         current: 0,
         source: source.to_string(),
         file: file.to_string(),
-        line_starts: line_starts(source),
+        line_starts,
         refusal_span: None,
         module_identity,
         callable_identity: body.canonical.clone(),
@@ -721,7 +799,7 @@ fn body_builder(
         materialized_closures: Vec::new(),
         step_element: None,
         anchor: None,
-        iteration_locals: list_iterator_locals(&body.block),
+        iteration_locals,
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals,
@@ -886,27 +964,26 @@ fn frame_scopes(body: &Body) -> (Vec<(i64, i64)>, Vec<(i64, i64)>) {
     (scoped_locals, scope_parents)
 }
 
-/// The frame's locals: the return slot first, then Body IR's locals in `LocalId` order.
+/// The frame's checked local carriers in slot order, excluding the native generator handle and later temporaries.
 #[allow(clippy::too_many_arguments)]
-fn frame_locals(
+fn frame_local_storage<T>(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
     body: &Body,
     return_type: &PlanType,
-    span: &SourceSpan,
-    source: &str,
     file: &str,
     intrinsics: &[EnumDeclaration],
     generator: bool,
-) -> Result<Vec<Local>, String> {
-    let iterators = list_iterator_locals(&body.block);
-    let taking = taking_iterator_locals(&body.block);
-    let pairs = pair_generator_locals(body);
-    let starts = line_starts(source);
-    let mut locals = vec![Local {
-        ty: return_type.clone(),
-        span: span.clone(),
-    }];
+    storage: &FrameStorageFacts,
+    mut finish: impl FnMut(PlanType, &HirSourceSpan) -> T,
+) -> Result<Vec<T>, String> {
+    let FrameStorageFacts {
+        polls: iterators,
+        taking,
+        pairs,
+    } = storage;
+    let mut locals = Vec::with_capacity(body.locals.len() + 1);
+    locals.push(finish(return_type.clone(), &body.span));
     // Borrow each local and parameter: every frame types every local, so copied declarations cost per frame.
     for local in &body.locals {
         if local.id.index() + 1 != locals.len() {
@@ -954,10 +1031,7 @@ fn frame_locals(
                 ty = stored_parameter_type_for_frame(body, parameter, represented, generator)?;
             }
         }
-        locals.push(Local {
-            ty,
-            span: indexed_location(&starts, &local.span, file),
-        });
+        locals.push(finish(ty, &local.span));
     }
     Ok(locals)
 }

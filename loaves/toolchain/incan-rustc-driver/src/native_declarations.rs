@@ -283,16 +283,17 @@ pub(crate) struct NativeBodyDeclarations<'a> {
 
 /// Locals declared independently of a frame, or lent by an existing positioned product.
 enum DeclaredLocals<'a> {
-    Header(&'a [PlanType]),
+    Checked(&'a [PlanType]),
+    Header,
     Positioned(&'a [Local]),
 }
 
 impl<'a> NativeBodyDeclarations<'a> {
     /// Admit placed ABI and additional locals, including the captured generator's explicit spawn declaration.
-    pub(crate) fn from_header(header: &'a CallableHeader, additional_locals: &'a [PlanType]) -> Self {
+    pub(crate) fn from_header(header: &'a CallableHeader, declared_locals: Option<&'a [PlanType]>) -> Self {
         Self {
             callable: CallableDeclaration::from(header),
-            locals: DeclaredLocals::Header(additional_locals),
+            locals: declared_locals.map_or(DeclaredLocals::Header, DeclaredLocals::Checked),
             uses: header.generator_spawn.iter().map(NativeDeclarationUse::Call).collect(),
         }
     }
@@ -300,11 +301,13 @@ impl<'a> NativeBodyDeclarations<'a> {
     /// Lend the local carriers in their declaration order without looking at executable operations.
     pub(crate) fn visit_local_types(&self, mut visit: impl FnMut(&'a PlanType)) {
         match self.locals {
-            DeclaredLocals::Header(locals) => {
+            DeclaredLocals::Header => {
                 visit(self.callable.return_type);
                 for parameter in self.callable.parameters {
                     visit(&parameter.ty);
                 }
+            }
+            DeclaredLocals::Checked(locals) => {
                 for local in locals {
                     visit(local);
                 }

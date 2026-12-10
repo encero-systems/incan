@@ -2,8 +2,8 @@
 
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, GenericCallFacts, NominalFrameFacts,
-    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts,
+    NominalFrameFacts, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -92,6 +92,18 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             FrameMemberReceiver::Local(slot) => invalid(*slot),
             FrameMemberReceiver::Token(_) => false,
         })
+        || demands
+            .storage
+            .polls
+            .iter()
+            .chain(&demands.storage.taking)
+            .chain(&demands.storage.pairs)
+            .any(|&slot| usize::try_from(slot).map_or(true, |slot| slot == 0 || slot > locals))
+        || demands
+            .storage
+            .taking
+            .iter()
+            .any(|slot| !demands.storage.polls.contains(slot))
     {
         return Err("namespace demand names a local outside its authored frame".into());
     }
@@ -106,6 +118,11 @@ fn project_demands(demands: &FrameDemandFacts) -> Cell {
         Cell::List(demands.carriers.iter().map(project_carrier_read).collect()),
         Cell::List(demands.members.iter().map(project_member_read).collect()),
         <(String, usize)>::project_list(&demands.runtime_calls),
+        Cell::Tuple(vec![
+            i64::project_list(&demands.storage.polls),
+            i64::project_list(&demands.storage.taking),
+            i64::project_list(&demands.storage.pairs),
+        ]),
     ])
 }
 
@@ -147,10 +164,14 @@ fn restore_demands(value: Cell) -> Result<FrameDemandFacts, String> {
         Cell::List(carriers),
         Cell::List(members),
         runtime_calls,
-    ]: [_; 5] = fields.try_into().map_err(|_| "invalid namespace frame demand fields")?
+        Cell::Tuple(storage),
+    ]: [_; 6] = fields.try_into().map_err(|_| "invalid namespace frame demand fields")?
     else {
         return Err("invalid namespace frame demand fields".into());
     };
+    let [polls, taking, pairs] = storage
+        .try_into()
+        .map_err(|_| "invalid namespace frame storage fields")?;
     Ok(FrameDemandFacts {
         generator: bool::restore(generator)?,
         receiver_aliases: Vec::<(usize, usize)>::restore(aliases)?,
@@ -160,6 +181,11 @@ fn restore_demands(value: Cell) -> Result<FrameDemandFacts, String> {
             .collect::<Result<_, _>>()?,
         members: members.into_iter().map(restore_member_read).collect::<Result<_, _>>()?,
         runtime_calls: Vec::<(String, usize)>::restore(runtime_calls)?,
+        storage: FrameStorageFacts {
+            polls: i64::restore_list(polls)?,
+            taking: i64::restore_list(taking)?,
+            pairs: i64::restore_list(pairs)?,
+        },
     })
 }
 
@@ -280,6 +306,11 @@ mod tests {
                     super::FrameCarrierRead::Argument(IncanType::SelfType),
                 ],
                 runtime_calls: vec![("incan_stdlib_primitives::decode_utf8".into(), 5)],
+                storage: super::FrameStorageFacts {
+                    polls: vec![1],
+                    taking: vec![1],
+                    pairs: vec![2],
+                },
                 members: vec![super::FrameMemberRead {
                     target: canonical.generated_member("borrow", SemanticSourceTargetKind::Method),
                     receiver: super::FrameMemberReceiver::Token(receiver),

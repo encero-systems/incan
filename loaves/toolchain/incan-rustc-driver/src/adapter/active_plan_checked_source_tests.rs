@@ -16,7 +16,9 @@ use incan_lowering::{
     NamespaceBodyDemand, PlanAdmissions, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, UnitBodySpool,
     UnitPlanning, namespace_nominal_frames, unit_plan,
 };
-use incan_mir_plan_native::{FunctionSlot, Plan, PositionedFunction, fold_native_frame, source_span};
+use incan_mir_plan_native::{
+    FunctionSlot, Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type, source_span,
+};
 use incan_semantics_core::body_ir::BodyIrModule;
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
 use rustc_hir::def::DefKind;
@@ -46,6 +48,7 @@ struct CheckedFixtureReceipt {
 struct CheckedFrames {
     pending: Mutex<PreparedOrdinaryFrames>,
     source_enums: i64,
+    local_types: Vec<Option<Vec<PlanType>>>,
     requested: Mutex<Vec<usize>>,
 }
 
@@ -70,6 +73,16 @@ impl NativeBodySource for CheckedFrames {
             .map_err(String::from)?;
         assert!(externals.is_empty() && instances.is_empty() && helpers.is_empty());
         fold_native_frame(&mut function, self.source_enums)?;
+        if let Some(types) = &self.local_types[position] {
+            assert!(
+                function
+                    .locals
+                    .iter()
+                    .take(types.len())
+                    .map(|local| &local.ty)
+                    .eq(types)
+            );
+        }
         self.requested.lock().map_err(|why| why.to_string())?.push(position);
         Ok(FunctionSlot::from(function).share_body())
     }
@@ -153,11 +166,22 @@ fn prepare_frames(
     };
     let (pending, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
     let mut declarations = Vec::new();
+    let mut local_types = Vec::new();
     for position in 0..pending.owners().len() {
         declarations.push(CallableHeader::try_from((
             pending.signature(position)?,
             tables.source_enums,
         ))?);
+        local_types.push(
+            pending
+                .local_types(position)?
+                .map(|types| {
+                    types
+                        .map(|ty| fold_native_type(ty, tables.source_enums))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?,
+        );
     }
     let encoded = postcard::to_allocvec(&declarations)?;
     Ok((
@@ -172,6 +196,7 @@ fn prepare_frames(
         Arc::new(CheckedFrames {
             pending: Mutex::new(pending),
             source_enums: tables.source_enums,
+            local_types,
             requested: Mutex::new(Vec::new()),
         }),
     ))
@@ -263,7 +288,8 @@ fn checked_fixture_archive(
         NativeUnitDeclarations::from(&plan),
         declarations
             .iter()
-            .map(|header| NativeBodyDeclarations::from_header(header, &[])),
+            .zip(&checked.local_types)
+            .map(|(header, locals)| NativeBodyDeclarations::from_header(header, locals.as_deref())),
     );
     let mut reader = PlanReader::for_unit(plan, indexes, Default::default(), None, Vec::new(), false)?;
     reader.query_owners = declarations.iter().map(NativeQueryOwner::from).collect();
@@ -341,7 +367,8 @@ fn native_checked_spool_frames_can_lower_at_mir_built() -> Result<(), Box<dyn st
 /// Compare an independently selected generator wrapper to the eager ABI and byte product before demanding its producer.
 #[test]
 fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "def numbers(value: int) -> Generator[int]:\n    yield value\n";
+    let source =
+        "def numbers(value: int) -> Generator[int]:\n    for item in [value, value + 1]:\n        yield item\n";
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
     issue_fixture(directory, source)?;
@@ -373,7 +400,8 @@ fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Res
         NativeUnitDeclarations::from(&tables),
         headers
             .iter()
-            .map(|header| NativeBodyDeclarations::from_header(header, &[])),
+            .zip(&checked.local_types)
+            .map(|(header, locals)| NativeBodyDeclarations::from_header(header, locals.as_deref())),
     );
     let old_declarations = NativeRequirements::from_plan(&eager);
     let spawn = declarations
@@ -396,6 +424,34 @@ fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Res
     assert!(
         checked.checked_input(0)?.is_some(),
         "generator producer's checked frame was consumed by its wrapper"
+    );
+    let mut pending = checked.pending.lock().map_err(|why| why.to_string())?;
+    let (mut producer, _, _, _) = pending.lower(
+        0,
+        NamespaceBodyDemand::OrdinaryFrame {
+            page_miss: "checked fixture",
+        },
+    )?;
+    fold_native_frame(&mut producer, checked.source_enums)?;
+    let carried = checked.local_types[0]
+        .as_deref()
+        .ok_or("missing generator local declarations")?;
+    assert!(
+        carried
+            .iter()
+            .any(|ty| matches!(ty, PlanType::ListRef(..) | PlanType::ListIntoIter(..)))
+    );
+    assert!(
+        producer
+            .locals
+            .iter()
+            .take(carried.len())
+            .map(|local| &local.ty)
+            .eq(carried)
+    );
+    assert_eq!(
+        postcard::to_allocvec(&producer)?,
+        postcard::to_allocvec(&*eager.functions[0])?
     );
     Ok(())
 }

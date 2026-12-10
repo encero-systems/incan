@@ -62,6 +62,19 @@ pub struct FrameDemandFacts {
     pub members: Vec<FrameMemberRead>,
     /// Primitive facades selected directly by checked calls, with their original byte offsets.
     pub runtime_calls: Vec<(String, usize)>,
+    /// Which checked locals need the cursor representation of this exact frame.
+    pub storage: FrameStorageFacts,
+}
+
+/// Declaration-side choices for checked locals that participate in iteration.
+#[derive(Debug, Default, PartialEq)]
+pub struct FrameStorageFacts {
+    /// One-past-LocalId native slots polled by a builtin iteration.
+    pub polls: Vec<i64>,
+    /// Polled slots whose checked initializer moves an owned source.
+    pub taking: Vec<i64>,
+    /// Slots whose producer or alias lends a generator of pairs.
+    pub pairs: Vec<i64>,
 }
 
 /// One checked method invocation's receiver selection.
@@ -107,7 +120,7 @@ static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
     let mut descriptions = executable_type_descriptions(false);
     descriptions.push(model_description(
         ROOT,
-        "incan.compiler.namespace-nominal-frames/3",
+        "incan.compiler.namespace-nominal-frames/4",
         &[ModelField::new(
             b"frames",
             "frames",
@@ -117,7 +130,7 @@ static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
                 "tuple<boolean,list<tuple<u64,u64>>,",
                 "list<tuple<i64,option<string>,list<enum@b0e0f36c4c22>,option<u64>,boolean>>,",
                 "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>,",
-                "list<tuple<string,u64>>>>>",
+                "list<tuple<string,u64>>,tuple<list<i64>,list<i64>,list<i64>>>>>",
             ),
         )],
     ));
