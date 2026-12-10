@@ -17,23 +17,23 @@ use crate::native_shared::InstalledNative;
 use crate::native_timing::Timing;
 
 /// Immutable unit and link inputs for the one native rustc session.
-pub(super) struct CompilationSession<'a> {
-    pub(super) crate_name: &'a str,
-    pub(super) output: &'a Path,
-    pub(super) identity: &'a DriverIdentity,
-    pub(super) externs: &'a [(String, PathBuf)],
-    pub(super) dependency_search_paths: &'a [PathBuf],
-    pub(super) rustc_args: &'a [String],
-    pub(super) access: &'a ToolchainAccess,
-    pub(super) shared_store: Option<&'a Path>,
-    pub(super) installed: &'a InstalledNative,
-    pub(super) kind: UnitKind,
-    pub(super) overflow_checks: bool,
-    pub(super) library_facades: Vec<LibraryFacade>,
-    pub(super) plan_record_report: Option<&'a Path>,
-    pub(super) previous_link_locator: Option<&'a Path>,
-    pub(super) captured_sources: Option<PathBuf>,
-    pub(super) captured_texts: BTreeMap<String, String>,
+pub(crate) struct CompilationSession<'a> {
+    pub(crate) crate_name: &'a str,
+    pub(crate) output: &'a Path,
+    pub(crate) identity: &'a DriverIdentity,
+    pub(crate) externs: &'a [(String, PathBuf)],
+    pub(crate) dependency_search_paths: &'a [PathBuf],
+    pub(crate) rustc_args: &'a [String],
+    pub(crate) access: &'a ToolchainAccess,
+    pub(crate) shared_store: Option<&'a Path>,
+    pub(crate) installed: &'a InstalledNative,
+    pub(crate) kind: UnitKind,
+    pub(crate) overflow_checks: bool,
+    pub(crate) library_facades: Vec<LibraryFacade>,
+    pub(crate) plan_record_report: Option<&'a Path>,
+    pub(crate) previous_link_locator: Option<&'a Path>,
+    pub(crate) captured_sources: Option<PathBuf>,
+    pub(crate) captured_texts: BTreeMap<String, String>,
 }
 
 impl CompilationSession<'_> {

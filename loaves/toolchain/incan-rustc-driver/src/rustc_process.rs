@@ -21,6 +21,7 @@ use incan_mir_plan_native::CompactAdmissionPin;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::adapter::CompilationSession;
 use crate::identity::DriverIdentity;
 use crate::library_exports::LibraryFacade;
 use crate::native_plan_report::PlanDigest;
@@ -104,23 +105,25 @@ impl RustcHandoff {
         crate::adapter::compile(
             self.plan,
             self.requirements,
-            &self.crate_name,
-            &self.output,
-            identity,
-            &self.externs,
-            &self.dependency_search_paths,
-            &self.rustc_args,
-            &self.access,
-            self.shared_store.as_deref(),
-            &self.installed,
-            self.kind,
-            self.overflow_checks,
-            self.library_facades,
-            self.plan_record_report.as_deref(),
+            CompilationSession {
+                crate_name: &self.crate_name,
+                output: &self.output,
+                identity,
+                externs: &self.externs,
+                dependency_search_paths: &self.dependency_search_paths,
+                rustc_args: &self.rustc_args,
+                access: &self.access,
+                shared_store: self.shared_store.as_deref(),
+                installed: &self.installed,
+                kind: self.kind,
+                overflow_checks: self.overflow_checks,
+                library_facades: self.library_facades,
+                plan_record_report: self.plan_record_report.as_deref(),
+                previous_link_locator: previous_link.as_deref(),
+                captured_sources: self.captured_sources,
+                captured_texts: self.captured_texts,
+            },
             compact,
-            previous_link.as_deref(),
-            self.captured_sources,
-            self.captured_texts,
         )
         .map_err(|error| error.to_string())?;
         drop(native);

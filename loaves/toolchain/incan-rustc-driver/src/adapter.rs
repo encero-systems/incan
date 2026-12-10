@@ -35,6 +35,7 @@ mod rustc_queries;
 pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
+pub(crate) use compilation_session::CompilationSession;
 pub(crate) use external_verification::VerifiedExternals;
 use library_verification::{
     add_source_backed_declarations, has_opaque_return_abi, instantiate_generic_externals, native_bridge_items,
@@ -126,58 +127,27 @@ struct Callbacks {
 pub(crate) fn compile(
     plan: Plan,
     requirements: NativeRequirements,
-    crate_name: &str,
-    output: &Path,
-    identity: &DriverIdentity,
-    externs: &[(String, PathBuf)],
-    dependency_search_paths: &[PathBuf],
-    rustc_args: &[String],
-    access: &ToolchainAccess,
-    shared_store: Option<&Path>,
-    installed: &crate::native_shared::InstalledNative,
-    kind: UnitKind,
-    overflow_checks: bool,
-    library_facades: Vec<crate::library_exports::LibraryFacade>,
-    plan_record_report: Option<&Path>,
+    session: CompilationSession<'_>,
     compact_definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
-    previous_link_locator: Option<&Path>,
-    captured_sources: Option<PathBuf>,
-    captured_texts: BTreeMap<String, String>,
 ) -> Result<(), DriverError> {
     ensure_no_active_plan()?;
     let mut timing = crate::native_timing::Timing::requested();
     force_plan_failure_once()?;
-    let features = declared_features(access)?;
+    let features = declared_features(session.access)?;
 
     // ---- Validated source plan ----
     let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
-    validate_compile_plan(&plan, &indexes, kind, crate_name)?;
+    let kind = session.kind;
+    let report = session.plan_record_report;
+    validate_compile_plan(&plan, &indexes, kind, session.crate_name)?;
     timing.mark("validated_plan");
 
-    compilation_session::CompilationSession {
-        crate_name,
-        output,
-        identity,
-        externs,
-        dependency_search_paths,
-        rustc_args,
-        access,
-        shared_store,
-        installed,
-        kind,
-        overflow_checks,
-        library_facades,
-        plan_record_report,
-        previous_link_locator,
-        captured_sources,
-        captured_texts,
-    }
-    .compile(requirements, features, timing, |injected_bodies| {
+    session.compile(requirements, features, timing, |injected_bodies| {
         PlanReader::for_unit(
             plan,
             indexes,
             injected_bodies,
-            plan_record_report,
+            report,
             compact_definitions,
             kind == UnitKind::Program,
         )
@@ -806,23 +776,25 @@ pub def owned(limit: int) -> bool:
         super::compile(
             plan,
             requirements,
-            "callable_lending",
-            &output,
-            &crate::identity::verify_loaded_test_sysroot()?,
-            &dependencies.externs,
-            &dependencies.directories,
-            &[],
-            &unit.toolchain_access,
-            None,
-            &Default::default(),
-            UnitKind::Library,
-            false,
+            super::CompilationSession {
+                crate_name: "callable_lending",
+                output: &output,
+                identity: &crate::identity::verify_loaded_test_sysroot()?,
+                externs: &dependencies.externs,
+                dependency_search_paths: &dependencies.directories,
+                rustc_args: &[],
+                access: &unit.toolchain_access,
+                shared_store: None,
+                installed: &Default::default(),
+                kind: UnitKind::Library,
+                overflow_checks: false,
+                library_facades: Vec::new(),
+                plan_record_report: None,
+                previous_link_locator: None,
+                captured_sources: None,
+                captured_texts: Default::default(),
+            },
             Vec::new(),
-            None,
-            Vec::new(),
-            None,
-            None,
-            Default::default(),
         )?;
         assert!(output.is_file());
         Ok(())

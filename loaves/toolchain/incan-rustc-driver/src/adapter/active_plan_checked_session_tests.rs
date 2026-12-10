@@ -7,8 +7,7 @@ use std::process::Command;
 use incan_driver::unit::{ToolchainAccess, UnitKind};
 
 use super::{check_fixture_for, eager_fixture_plan_for, issue_fixture_module, prepare_frames};
-use crate::adapter::PlanReader;
-use crate::adapter::compilation_session::CompilationSession;
+use crate::adapter::{CompilationSession, PlanReader};
 use crate::native_declarations::{NativeBodyDeclarations, NativeUnitDeclarations};
 use crate::native_requirements::NativeRequirements;
 use crate::native_shared::InstalledNative;
@@ -72,23 +71,25 @@ fn positioned_session(directory: &Path, output: &Path) -> Result<Vec<u8>, Box<dy
     crate::adapter::compile(
         plan,
         requirements,
-        "checked_session",
-        output,
-        &identity,
-        &[],
-        &[],
-        &[],
-        &ToolchainAccess::default(),
-        None,
-        &InstalledNative::default(),
-        UnitKind::Library,
-        false,
+        CompilationSession {
+            crate_name: "checked_session",
+            output,
+            identity: &identity,
+            externs: &[],
+            dependency_search_paths: &[],
+            rustc_args: &[],
+            access: &ToolchainAccess::default(),
+            shared_store: None,
+            installed: &InstalledNative::default(),
+            kind: UnitKind::Library,
+            overflow_checks: false,
+            library_facades: Vec::new(),
+            plan_record_report: None,
+            previous_link_locator: None,
+            captured_sources: None,
+            captured_texts: BTreeMap::new(),
+        },
         Vec::new(),
-        None,
-        Vec::new(),
-        None,
-        None,
-        BTreeMap::new(),
     )?;
     Ok(std::fs::read(output)?)
 }
