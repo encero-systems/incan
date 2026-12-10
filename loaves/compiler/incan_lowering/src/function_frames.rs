@@ -8,8 +8,8 @@ use incan_mir_plan_native::{
     Parameter, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, CallableParam, CheckedForeignCall, EntrypointEffect, EnumDeclaration as SourceEnumDeclaration,
-    LocalDecl, NominalDeclaration,
+    Block, Body, BodyIrModule, CallableParam, CheckedForeignCall, EntrypointEffect,
+    EnumDeclaration as SourceEnumDeclaration, LocalDecl, NominalDeclaration,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
@@ -1082,7 +1082,7 @@ fn frame_local_storage<T>(
                 constructors,
                 &module.nominal_declarations,
                 &module.enum_declarations,
-                body,
+                (body, &body.block),
                 local,
                 intrinsics,
                 file,
@@ -1142,7 +1142,7 @@ fn body_frame_type(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
     enums: &[SourceEnumDeclaration],
-    body: &Body,
+    (body, executable): (&Body, &Block),
     local: &LocalDecl,
     intrinsics: &[EnumDeclaration],
     file: &str,
@@ -1151,7 +1151,7 @@ fn body_frame_type(
         Ok(ty) => Ok(ty),
         Err(reason) => {
             let mut context = format!("{reason} in {} frame local {} in {file}", body.name, local.id.index());
-            if let Some(gap) = body.first_representation_gap() {
+            if let Some((gap, _)) = body.first_representation_gap_with(executable) {
                 context = format!("{context}; unsupported source construct: {gap}");
             }
             Err(format!(
@@ -1180,11 +1180,12 @@ pub fn frame_parameter_type(
         parameter,
         intrinsics,
         file,
-        body.is_generator(),
+        (body.is_generator(), &body.block),
     )
 }
 
-/// Convert an exact checked parameter using the deferred flag of its selected callable.
+/// Convert an exact checked parameter using the selected callable's deferred flag. Statement diagnostics can
+/// borrow the original template even when the effective declaration owns no executable fields.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn frame_parameter_type_for_frame(
     constructors: &ConstructorIndex,
@@ -1194,13 +1195,21 @@ pub(crate) fn frame_parameter_type_for_frame(
     parameter: &CallableParam,
     intrinsics: &[EnumDeclaration],
     file: &str,
-    generator: bool,
+    (generator, executable): (bool, &Block),
 ) -> Result<PlanType, String> {
     let local = &body.locals[parameter.local.index()];
     let ty = parameter_representation(
         body,
         parameter.local.index(),
-        body_frame_type(constructors, nominals, enums, body, local, intrinsics, file)?,
+        body_frame_type(
+            constructors,
+            nominals,
+            enums,
+            (body, executable),
+            local,
+            intrinsics,
+            file,
+        )?,
     )?;
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
@@ -1254,7 +1263,7 @@ fn frame_parameters_at(
             parameter,
             intrinsics,
             file,
-            generator,
+            (generator, &body.block),
         )?;
         if parameter.local.index() != parameters.len() {
             return Err("Body IR parameter order disagrees with scalar frame".into());

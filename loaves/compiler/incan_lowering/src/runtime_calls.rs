@@ -9,6 +9,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, CallableTarget, Callee as CheckedCallee, HelperOp,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin};
 
 use crate::body_index::BodyIndex;
@@ -16,13 +17,13 @@ use crate::builtin_calls::{VALIDATE_NEWTYPE_CONSTRAINT, VALIDATE_RANGE};
 use crate::classes::function_name;
 use crate::frame_instances::merge_externals;
 use crate::frame_runtime::PRINTLN_TEXT;
-use crate::function_frames::frame_parameter_type;
+use crate::function_frames::{frame_parameter_type, frame_parameter_type_for_frame};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::newtype_hooks::{CHECKED_NEWTYPE_FIELD_RESULT, CHECKED_NEWTYPE_RESULT};
 use crate::newtype_sums::CHECKED_SUM_RESULT;
 use crate::nominal_instances::{NominalInstance, retain_frame_nominals};
-use crate::options::retain_body_carriers;
+use crate::options::retain_instance_carriers;
 use crate::plan_indices::plan_index;
 use crate::program_context::{ProgramContext, retain_nominal_tables};
 use crate::runtime_arguments::{RuntimeTypes, runtime_argument};
@@ -30,7 +31,7 @@ use crate::runtime_frames::runtime_frame_adapter;
 use crate::runtime_futures::retain_runtime_future_instances;
 use crate::runtime_requirements::RuntimeRequirement;
 use crate::text_primitives::checked_text_primitives;
-use crate::type_parameters::{Instance, instantiate, request_instance};
+use crate::type_parameters::{Instance, instantiate_declaration, request_instance};
 use crate::unions::collect_unions;
 use crate::validation_errors::{MAKE_CODED_VALIDATION_ERROR, MAKE_VALIDATION_ERROR};
 
@@ -117,14 +118,21 @@ impl RuntimeDeclarations {
         bodies: &BodyIndex,
         path: &str,
     ) -> Result<Option<&'a Body>, String> {
+        Ok(self
+            .body_position(module, bodies, path)?
+            .map(|position| &module.bodies[position]))
+    }
+
+    /// Keep the exact admitted position while neighboring nominal tables change during runtime registration.
+    fn body_position(&self, module: &BodyIrModule, bodies: &BodyIndex, path: &str) -> Result<Option<usize>, String> {
         let Some(identity) = self.canonical(module, path)? else {
             return Ok(None);
         };
         let mut candidates = bodies
             .positions(identity)
             .iter()
-            .map(|&position| &module.bodies[position])
-            .filter(|body| body.type_parameters.is_empty());
+            .copied()
+            .filter(|&position| module.bodies[position].type_parameters.is_empty());
         let body = candidates.next();
         if candidates.next().is_some() {
             return Err(format!("ambiguous governed runtime declaration {path}"));
@@ -637,14 +645,12 @@ pub fn retain_runtime_instances(
         if runtime_redirect(redirects, &runtime_selection(&external)).is_some() {
             continue;
         }
-        if let Some(body) = governed
-            .frames
-            .program
-            .runtime
-            .body(module, &governed.frames.program.body_indices, &external.path)?
-            .cloned()
-        {
-            retain_governed_body(module, &mut governed, functions, &external, &body, redirects)?;
+        if let Some(body) = governed.frames.program.runtime.body_position(
+            module,
+            &governed.frames.program.body_indices,
+            &external.path,
+        )? {
+            retain_governed_body(module, &mut governed, functions, &external, body, redirects)?;
             continue;
         }
         let constructors = governed.frames.program.constructors.clone();
@@ -679,9 +685,10 @@ fn retain_governed_body(
     governed: &mut GovernedRuntime<'_, '_>,
     functions: &mut Vec<FunctionSlot>,
     external: &ExternalFunction,
-    body: &Body,
+    body_position: usize,
     redirects: &mut RuntimeRedirects,
 ) -> Result<(), String> {
+    let body = &module.bodies[body_position];
     if body.type_parameters.len() != external.type_arguments.len() {
         return Err(format!(
             "invalid governed runtime type argument arity for {}",
@@ -702,7 +709,7 @@ fn retain_governed_body(
     }
     let owned = runtime_owned_slots(body, external)?;
     // 2. Close frame layouts before reading their parameter and result storage.
-    let closed = instantiate(body, &arguments, &owned)?;
+    let closed = instantiate_declaration(body, &arguments, &owned)?;
     let frames = &mut governed.frames;
     let added = retain_frame_nominals(
         frames.template_constructors,
@@ -719,20 +726,24 @@ fn retain_governed_body(
     }
     let file = external.span.file.to_string();
     let constructors = frames.program.constructors.clone();
-    retain_body_carriers(
+    let body = &module.bodies[body_position];
+    retain_instance_carriers(
         &constructors,
         module,
         governed.intrinsics,
         &closed,
+        body,
         &file,
         &frames.program.recorded,
+        CheckedBodyRole::Callable,
     )?;
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
     let symbol = function_name(module, &closed);
     let mut parameters = Vec::with_capacity(closed.params.len());
+    let generator = !closed.params.is_empty() && frames.program.recorded.is_generator(body)?;
     for parameter in &closed.params {
-        parameters.push(frame_parameter_type(
+        parameters.push(frame_parameter_type_for_frame(
             &constructors,
             nominals,
             enums,
@@ -740,6 +751,7 @@ fn retain_governed_body(
             parameter,
             governed.intrinsics,
             &file,
+            (generator, &body.block),
         )?);
     }
     let result = native_source_type(
@@ -834,7 +846,7 @@ fn retain_runtime_frame_call(
             tables.constructors,
             nominals,
             enums,
-            &frame,
+            frame,
             parameter,
             tables.intrinsics,
             &file,
@@ -849,7 +861,7 @@ fn retain_runtime_frame_call(
         tables.intrinsics,
         "",
     )?;
-    let symbol = function_name(module, &frame);
+    let symbol = function_name(module, frame);
     // 2. Adapt declared storage; an exact ABI calls the compiled item directly.
     let mut target = callee.clone();
     if let Some(adapter) = runtime_frame_adapter(module, external, &parameters, &result, &symbol, &callee)? {
@@ -898,18 +910,18 @@ fn retain_runtime_adapter(functions: &mut Vec<FunctionSlot>, adapter: Function) 
 }
 
 /// Select an authenticated compiled frame after the caller has ruled out a checked body in this unit.
-fn runtime_callable_frame(
-    module: &BodyIrModule,
+fn runtime_callable_frame<'a>(
+    module: &'a BodyIrModule,
     program: &ProgramContext,
     path: &str,
-) -> Result<Option<(Body, CalleeKind)>, String> {
+) -> Result<Option<(&'a Body, CalleeKind)>, String> {
     let Some(identity) = program.runtime.canonical(module, path)? else {
         return Ok(None);
     };
     let Some(positions) = program.runtime.compiled.get(identity) else {
         return Ok(None);
     };
-    let mut found: Option<(Body, String)> = None;
+    let mut found: Option<(&Body, String)> = None;
     for &position in positions {
         let declaration = &module.loaf_callables[position];
         if !declaration.type_parameters.is_empty() {
@@ -920,11 +932,11 @@ fn runtime_callable_frame(
         };
         match &found {
             Some((previous, selected)) => {
-                if previous != candidate || *selected != native {
+                if *previous != candidate || *selected != native {
                     return Err(format!("ambiguous compiled runtime frame for {path}"));
                 }
             }
-            None => found = Some((candidate.clone(), native)),
+            None => found = Some((candidate, native)),
         }
     }
     Ok(found.map(|(frame, native)| (frame, CalleeKind::External(native))))

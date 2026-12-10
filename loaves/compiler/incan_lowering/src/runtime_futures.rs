@@ -5,13 +5,13 @@ use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::async_::evaluator_name;
-use crate::function_frames::frame_parameter_type;
+use crate::function_frames::frame_parameter_type_for_frame;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::program_context::ProgramContext;
 use crate::runtime_arguments::{RuntimeTypes, runtime_argument};
 use crate::runtime_calls::{RuntimeRedirects, runtime_owned_slots};
-use crate::type_parameters::{Instance, instantiate, request_instance};
+use crate::type_parameters::{Instance, instantiate_declaration, request_instance};
 
 /// Select governed async bodies behind boxing shims.
 ///
@@ -60,23 +60,23 @@ pub fn retain_runtime_future_instances(
             };
             arguments.push(runtime_argument(&typed, argument)?);
         }
-        let parameters: Vec<PlanType> = function
-            .parameters
-            .iter()
-            .map(|parameter| parameter.ty.clone())
-            .collect();
         let external = ExternalFunction {
             path: path.clone(),
             type_arguments: types,
-            parameters: parameters.clone(),
+            parameters: function
+                .parameters
+                .iter()
+                .map(|parameter| parameter.ty.clone())
+                .collect(),
             return_type: function.return_type.clone(),
             span: span.clone(),
         };
         let owned = runtime_owned_slots(body, &external)?;
-        let closed = instantiate(body, &arguments, &owned)?;
+        let closed = instantiate_declaration(body, &arguments, &owned)?;
         // 2. Verify the coroutine's exact captures and output before selecting its deferred evaluator.
+        let generator = !closed.params.is_empty() && program.recorded.is_generator(body)?;
         for (slot, parameter) in closed.params.iter().enumerate() {
-            let expected = frame_parameter_type(
+            let expected = frame_parameter_type_for_frame(
                 constructors,
                 &module.nominal_declarations,
                 &module.enum_declarations,
@@ -84,8 +84,9 @@ pub fn retain_runtime_future_instances(
                 parameter,
                 intrinsics,
                 &span.file,
+                (generator, &body.block),
             )?;
-            if parameters.get(slot) != Some(&expected) {
+            if external.parameters.get(slot) != Some(&expected) {
                 return Err(format!("unsupported governed runtime future capture ABI for {path}"));
             }
         }

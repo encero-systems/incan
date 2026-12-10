@@ -470,10 +470,16 @@ impl Body {
 
     /// Identify the rejected form without losing its position inside a deferred or nested computation.
     pub fn first_representation_gap_at(&self) -> Option<(&str, HirSourceSpan)> {
+        self.first_representation_gap_with(&self.block)
+    }
+
+    /// Check the effective declaration and its original statements in diagnostic order.
+    /// A closed declaration can borrow the executable checked under the same template without copying it.
+    pub fn first_representation_gap_with<'a>(&'a self, executable: &'a Block) -> Option<(&'a str, HirSourceSpan)> {
         self.input_profile_gap()
             .map(|description| (description, self.span))
             .or_else(|| params_default_representation_gap(&self.params))
-            .or_else(|| statements_representation_gap(&self.block.stmts, self.has_checked_nested_callables()))
+            .or_else(|| statements_representation_gap(&executable.stmts, self.has_checked_nested_callables()))
     }
 
     /// Whether this declaration's authenticated body admits independently checked nested callable frames.
