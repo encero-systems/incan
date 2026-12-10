@@ -1,6 +1,6 @@
 //! A checked ordinary roster that can lower one executable without opening its siblings.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -103,6 +103,14 @@ pub struct PreparedOrdinaryFrames {
     pending: Vec<PendingFrame>,
 }
 
+/// Placement lookups needed to settle root declarations before releasing the roster builder.
+struct DeclaredFrames {
+    positions: BTreeMap<Arc<str>, usize>,
+    statics: Vec<StaticCell>,
+    library_bodies: Vec<usize>,
+    static_exports: Vec<PlanExport>,
+}
+
 /// One ordinary declaration in its source scope, still waiting for its executable reader.
 struct PendingFrame {
     name: Arc<str>,
@@ -192,10 +200,11 @@ impl OrdinaryRecipe {
 
 impl PendingFrame {
     /// Reserve a single executable slot without replacing a previously admitted owner.
-    fn admit(self, names: &mut BTreeSet<Arc<str>>, pending: &mut Vec<Self>) -> Result<(), String> {
-        if !names.insert(Arc::clone(&self.name)) {
+    fn admit(self, positions: &mut BTreeMap<Arc<str>, usize>, pending: &mut Vec<Self>) -> Result<(), String> {
+        let Entry::Vacant(slot) = positions.entry(Arc::clone(&self.name)) else {
             return Err("ordinary frame roster repeats a native declaration".into());
-        }
+        };
+        slot.insert(pending.len());
         pending.push(self);
         Ok(())
     }
@@ -243,8 +252,12 @@ impl PreparedOrdinaryFrames {
             checked_witnesses: std::mem::take(&mut inputs.scalar_bodies).into_iter().collect(),
             pending: Vec::new(),
         };
-        let (statics, selected_bodies, static_exports) =
-            prepared.declare(&owners, entry, kind, &inputs, &mut inventories.externals, roots)?;
+        let DeclaredFrames {
+            positions,
+            statics,
+            library_bodies,
+            static_exports,
+        } = prepared.declare(&owners, entry, kind, &inputs, &mut inventories.externals, roots)?;
         let mut library = if kind == "library" {
             publish_local_layouts(&mut inventories.models, &mut inventories.enums);
             LibraryDeclarationInputs {
@@ -253,7 +266,7 @@ impl PreparedOrdinaryFrames {
                 closed: &prepared.context,
                 references: &template_references,
                 instances: &nominal_instances,
-                bodies: &selected_bodies,
+                bodies: &library_bodies,
                 intrinsics: &prepared.intrinsics,
                 file: &prepared.files[entry],
             }
@@ -298,16 +311,14 @@ impl PreparedOrdinaryFrames {
             &inputs.tests,
         )?
         .resolve(&tables.enums, |evaluator, visit| {
-            for (position, name) in prepared.owners().enumerate() {
-                if name == evaluator {
-                    let signature = prepared.signature(position).map_err(String::from)?;
-                    let output = fold_native_type(signature.return_type, source_enums)?;
-                    visit(TestEntryAbi {
-                        has_parameters: !signature.parameters.is_empty(),
-                        output: &output,
-                        is_async: signature.is_async,
-                    })?;
-                }
+            if let Some(&position) = positions.get(evaluator) {
+                let signature = prepared.signature(position).map_err(String::from)?;
+                let output = fold_native_type(signature.return_type, source_enums)?;
+                visit(TestEntryAbi {
+                    has_parameters: !signature.parameters.is_empty(),
+                    output: &output,
+                    is_async: signature.is_async,
+                })?;
             }
             Ok(())
         })?;
@@ -336,21 +347,21 @@ impl PreparedOrdinaryFrames {
         inputs: &SourceInputs,
         externals: &mut Vec<ExternalFunction>,
         roots: Vec<GeneratedRoot>,
-    ) -> Result<(Vec<StaticCell>, Vec<usize>, Vec<PlanExport>), String> {
+    ) -> Result<DeclaredFrames, String> {
         let sources = &inputs.sources;
         let locations: Vec<_> = sources.iter().map(|text| SourcePositions::new(text)).collect();
         let tests = &inputs.tests;
         let emitted = no_emitted_frames();
         let mut pending = Vec::new();
         let mut selected_bodies = Vec::new();
-        let mut names = BTreeSet::new();
+        let mut frame_positions = BTreeMap::new();
         for root in roots {
             PendingFrame {
                 name: Arc::from(root.signature().name),
                 source: entry_source,
                 declaration: Some(OrdinaryRecipe::Generated(root)),
             }
-            .admit(&mut names, &mut pending)?;
+            .admit(&mut frame_positions, &mut pending)?;
         }
         let positions = self.program.body_indices.modules()?;
         for (source, owner) in owners.iter().enumerate() {
@@ -412,14 +423,14 @@ impl PreparedOrdinaryFrames {
                     source,
                     declaration: Some(OrdinaryRecipe::Checked(body, declaration)),
                 }
-                .admit(&mut names, &mut pending)?;
+                .admit(&mut frame_positions, &mut pending)?;
                 if let Some(export) = export {
                     PendingFrame {
                         name: Arc::from(export.signature().name),
                         source,
                         declaration: Some(OrdinaryRecipe::BoxedFuture(export)),
                     }
-                    .admit(&mut names, &mut pending)?;
+                    .admit(&mut frame_positions, &mut pending)?;
                 }
                 if let Some(entry) = entry {
                     PendingFrame {
@@ -427,7 +438,7 @@ impl PreparedOrdinaryFrames {
                         source,
                         declaration: Some(OrdinaryRecipe::IntegerEntry(entry)),
                     }
-                    .admit(&mut names, &mut pending)?;
+                    .admit(&mut frame_positions, &mut pending)?;
                 }
                 if let Some(entry) = async_entry {
                     let (runner, constructor) = entry?;
@@ -437,13 +448,13 @@ impl PreparedOrdinaryFrames {
                         source,
                         declaration: Some(OrdinaryRecipe::AsyncRunner(runner)),
                     }
-                    .admit(&mut names, &mut pending)?;
+                    .admit(&mut frame_positions, &mut pending)?;
                     PendingFrame {
                         name: Arc::from(constructor.signature().name),
                         source,
                         declaration: Some(OrdinaryRecipe::BoxedFuture(constructor)),
                     }
-                    .admit(&mut names, &mut pending)?;
+                    .admit(&mut frame_positions, &mut pending)?;
                 }
                 merge_externals(externals, prologue)?;
                 if let Some(constructor) = constructor {
@@ -456,11 +467,11 @@ impl PreparedOrdinaryFrames {
                         source,
                         declaration: Some(OrdinaryRecipe::GeneratorConstructor(constructor)),
                     }
-                    .admit(&mut names, &mut pending)?;
+                    .admit(&mut frame_positions, &mut pending)?;
                 }
             }
         }
-        let statics = self.declare_statics(owners, &locations, externals, &mut names, &mut pending)?;
+        let statics = self.declare_statics(owners, &locations, externals, &mut frame_positions, &mut pending)?;
         let mut exports = Vec::new();
         if kind == "library" {
             declare_static_accessors(
@@ -475,12 +486,17 @@ impl PreparedOrdinaryFrames {
                         source: entry_source,
                         declaration: Some(OrdinaryRecipe::ScalarAccessor(accessor)),
                     }
-                    .admit(&mut names, &mut pending)
+                    .admit(&mut frame_positions, &mut pending)
                 },
             )?;
         }
         self.pending = pending;
-        Ok((statics, selected_bodies, exports))
+        Ok(DeclaredFrames {
+            positions: frame_positions,
+            statics,
+            library_bodies: selected_bodies,
+            static_exports: exports,
+        })
     }
 
     /// Declare cells and their initializer recipes without materializing either literal or computed storage.
@@ -489,7 +505,7 @@ impl PreparedOrdinaryFrames {
         owners: &[String],
         locations: &[SourcePositions<'_>],
         externals: &mut Vec<ExternalFunction>,
-        names: &mut BTreeSet<Arc<str>>,
+        frame_positions: &mut BTreeMap<Arc<str>, usize>,
         pending: &mut Vec<PendingFrame>,
     ) -> Result<Vec<StaticCell>, String> {
         let mut keys = BTreeSet::new();
@@ -517,7 +533,7 @@ impl PreparedOrdinaryFrames {
                     source,
                     declaration: Some(OrdinaryRecipe::LiteralStatic(recipe)),
                 }
-                .admit(names, pending)?;
+                .admit(frame_positions, pending)?;
                 continue;
             }
             let StaticInitializer::Computed(_) = &storage.initial else {
@@ -531,7 +547,7 @@ impl PreparedOrdinaryFrames {
             )?;
             for &position in originals.get(&storage.canonical).into_iter().flatten() {
                 self.declare_module_original(position, source, locations[source].shared(), externals)?
-                    .admit(names, pending)?;
+                    .admit(frame_positions, pending)?;
             }
             let address = FrameAddress::StaticInitializer(slot);
             let selected = self.frame(address, source)?;
@@ -573,14 +589,14 @@ impl PreparedOrdinaryFrames {
                     source,
                     declaration: Some(OrdinaryRecipe::ModuleInitializer(initializer)),
                 }
-                .admit(names, pending)?;
+                .admit(frame_positions, pending)?;
             }
             PendingFrame {
                 name: Arc::from(cell.initializer.as_str()),
                 source,
                 declaration: Some(OrdinaryRecipe::Checked(address, Ok(declaration))),
             }
-            .admit(names, pending)?;
+            .admit(frame_positions, pending)?;
             cells.push(cell);
         }
         Ok(cells)
