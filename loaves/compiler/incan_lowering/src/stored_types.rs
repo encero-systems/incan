@@ -1,9 +1,7 @@
 //! Canonical stored-type selectors from checked types and their retained producer declarations.
 
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, NominalDeclaration, nominal_carrier_key};
-use incan_semantics_core::record_identity::{
-    CheckedRename, RecordIdentityAbsence, RecordPackageIdentity, qualify_rename_name,
-};
+use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence, RecordPackageIdentity};
 use incan_semantics_core::{
     CanonicalSymbolId, IncanPrimitiveType, IncanType, NumericTypeId, SemanticSourceTargetKind, SymbolOrigin,
 };
@@ -287,23 +285,9 @@ fn declared_selector(
         SymbolOrigin::Package { module_path, .. } => module_path,
         _ => return Err(StoredTypeUnavailable::Unsupported),
     };
-    let name = CheckedRename::earliest_name(declaration.rename, &declaration.symbol.declaration_name);
-    let path = qualify_rename_name(module_path, name);
-    let registry = declaration
-        .rename
-        .and_then(|rename| rename.registry.as_deref())
-        .unwrap_or(&namespace.registry_id);
-    let package = declaration
-        .rename
-        .and_then(|rename| rename.package.as_deref())
-        .unwrap_or(&namespace.scoped_name);
-    let mut hasher = Sha256::new();
-    for component in [registry, package, &path] {
-        hasher.update(component.as_bytes());
-        hasher.update(b"\x00");
-    }
-    let digest = hex::encode(hasher.finalize());
-    let selector = format!("{}@{}", declaration.kind, &digest[..12]);
+    let identity =
+        namespace.declaration_identity(module_path, &declaration.symbol.declaration_name, declaration.rename);
+    let selector = format!("{}@{}", declaration.kind, hex::encode(identity));
     let names = selectors(module, constructors, arguments, unwrapping)?;
     if names.is_empty() {
         return Ok(selector);

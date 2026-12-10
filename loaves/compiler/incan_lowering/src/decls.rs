@@ -556,16 +556,19 @@ fn planned_lifecycle(value: &Option<LifecycleMetadata>) -> Option<FieldLifecycle
     })
 }
 
-/// Retain checked visibility and defaults; derive stored selectors from each original typed field slot.
+/// Select the checked reflection-visible records and derive their stored selectors from the original typed slots.
 fn planned_field_metadata(
     module: &BodyIrModule,
     constructors: &ConstructorIndex,
     declaration: &NominalDeclaration,
 ) -> Option<Vec<FieldMetadata>> {
     let fields = declaration.reflection_metadata.as_ref()?;
+    let mut visible_slots = declaration.reflection_fields.as_ref()?.iter().copied().peekable();
+    let fields = fields
+        .iter()
+        .filter(|field| visible_slots.next_if_eq(&field.position).is_some());
     Some(
         fields
-            .iter()
             .map(|field| {
                 let selection = declaration
                     .field_types

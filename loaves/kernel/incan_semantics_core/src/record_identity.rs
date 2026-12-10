@@ -46,6 +46,33 @@ pub struct RecordPackageIdentity {
     pub scoped_name: String,
 }
 
+impl RecordPackageIdentity {
+    /// Derive the declaration's six-byte identity from its earliest checked owning namespace and qualified name.
+    /// Type arguments are excluded, so all instantiations of the same declaration share this identity.
+    pub fn declaration_identity(
+        &self,
+        module_path: &[String],
+        declaration_name: &str,
+        rename: Option<&CheckedRename>,
+    ) -> RecordMemberIdentity {
+        let name = CheckedRename::earliest_name(rename, declaration_name);
+        let path = qualify_rename_name(module_path, name);
+        let registry = rename
+            .and_then(|rename| rename.registry.as_deref())
+            .unwrap_or(&self.registry_id);
+        let package = rename
+            .and_then(|rename| rename.package.as_deref())
+            .unwrap_or(&self.scoped_name);
+        let mut hasher = Sha256::new();
+        for component in [registry, package, &path] {
+            hasher.update(component.as_bytes());
+            hasher.update(b"\x00");
+        }
+        let digest = hasher.finalize();
+        std::array::from_fn(|index| digest[index])
+    }
+}
+
 /// Checked continuity of a stored declaration or variant, independent of source spans and executable bodies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

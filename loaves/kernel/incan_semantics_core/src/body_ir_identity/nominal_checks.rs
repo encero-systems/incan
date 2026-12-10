@@ -283,7 +283,8 @@ impl BodyIrModule {
             && contract.required_fields.windows(2).all(|pair| pair[0] < pair[1])
     }
 
-    /// Require each retained reflection record to name its selected physical field in the same order.
+    /// Require the declaration's metadata inventory to match its checked field slots and identities.
+    /// Models retain every stored record. Class metadata retains only reflection-visible slots.
     pub(super) fn nominal_reflection_metadata_matches_fields(declaration: &NominalDeclaration) -> bool {
         let Some(metadata) = &declaration.reflection_metadata else {
             return true;
@@ -291,14 +292,27 @@ impl BodyIrModule {
         let Some(slots) = &declaration.reflection_fields else {
             return false;
         };
-        slots.len() == metadata.len()
-            && slots.iter().zip(metadata).all(|(slot, record)| {
-                declaration.fields.get(*slot) == Some(&record.name)
-                    && record.position == *slot
-                    && (!record.default_is_empty || record.has_default)
-                    && (record.renamed_from_lifecycle.is_none() || !record.renamed_from.is_empty())
-                    && Self::reflection_record_identity_is_well_formed(record)
-            })
+        let matches_field = |slot: usize, record: &crate::body_ir::FieldMetadata| {
+            declaration.fields.get(slot) == Some(&record.name)
+                && record.position == slot
+                && (!record.default_is_empty || record.has_default)
+                && (record.renamed_from_lifecycle.is_none() || !record.renamed_from.is_empty())
+                && Self::reflection_record_identity_is_well_formed(record)
+        };
+        if declaration.canonical.kind == SemanticSourceTargetKind::Model {
+            metadata.len() == declaration.fields.len()
+                && metadata
+                    .iter()
+                    .enumerate()
+                    .all(|(slot, record)| matches_field(slot, record))
+        } else {
+            slots.len() == metadata.len()
+                && slots
+                    .iter()
+                    .copied()
+                    .zip(metadata)
+                    .all(|(slot, record)| matches_field(slot, record))
+        }
     }
 
     /// Require one retained field identity to match the earliest name carried beside it.

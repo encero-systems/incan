@@ -224,8 +224,8 @@ pub struct NominalDeclaration {
     /// private fields of a private model remain visible, while type-private fields are excluded.
     #[serde(default)]
     pub reflection_fields: Option<Vec<usize>>,
-    /// Complete immutable records of reflection-visible source fields. None grants no metadata hook; presentation
-    /// values do not change field types or access authority.
+    /// Immutable records of all stored model fields, or of reflection-visible class fields. None grants no
+    /// metadata hook. The reflection slot table independently determines which records public reflection may expose.
     #[serde(default)]
     pub reflection_metadata: Option<Vec<FieldMetadata>>,
     /// Canonical source body selected for a model, class or newtype's standard Eq native equality slot. Carrier
