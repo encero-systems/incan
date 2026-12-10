@@ -759,9 +759,9 @@ pub fn initial_plan_roots(
         .extend(string_functions.into_iter().map(FunctionSlot::from));
     inventories.externals.extend(checked_runtime);
     merge_externals(&mut inventories.externals, conversion_runtime)?;
-    merge_instance_requests(&mut inventories.instances, &checked_instances);
+    merge_instance_requests(&mut inventories.instances, checked_instances);
     let bridges = comparison_bridge_instances(context, &inventories.models, &inventories.enums);
-    merge_instance_requests(&mut inventories.instances, &bridges);
+    merge_instance_requests(&mut inventories.instances, bridges);
     Ok(program)
 }
 
@@ -823,9 +823,9 @@ fn resume_plan_roots(
         .extend(string_functions.into_iter().map(FunctionSlot::from));
     inventories.externals.extend(checked_runtime);
     merge_externals(&mut inventories.externals, conversion_runtime)?;
-    merge_instance_requests(&mut inventories.instances, &checked_instances);
+    merge_instance_requests(&mut inventories.instances, checked_instances);
     let bridges = comparison_bridge_instances(context, &new_models, &[]);
-    merge_instance_requests(&mut inventories.instances, &bridges);
+    merge_instance_requests(&mut inventories.instances, bridges);
     inventories.models.extend(new_models);
     Ok(())
 }

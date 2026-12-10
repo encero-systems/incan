@@ -259,7 +259,7 @@ fn lower_ordinary_module_frames(
                 &format!("lowering: body {owner} {} {}", body.name, body.span.start),
             );
         }
-        merge_instance_requests(&mut inventories.instances, &pending);
+        merge_instance_requests(&mut inventories.instances, pending);
         if let Some(&existing) = named_functions(names, &inventories.functions, &function.name).first() {
             return Err(frame_name_collision(&inventories.functions[existing], &function).into());
         }

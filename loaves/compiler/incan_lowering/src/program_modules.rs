@@ -351,7 +351,7 @@ impl PositionedModule {
         }
         settle_members(admissions, report, directory, &self.members, content)?;
         merge_indexed(&mut inventory.externals, signatures, self.externals.clone())?;
-        merge_instance_requests(&mut inventory.instances, &requests);
+        merge_instance_requests(&mut inventory.instances, requests);
         // The context digest binds the carrier prefix. Every member position after it names this sealed suffix.
         intrinsics.extend(self.carriers.iter().cloned());
         let mut shared = shared.into_iter().peekable();

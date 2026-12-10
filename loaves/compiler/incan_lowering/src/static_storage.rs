@@ -102,7 +102,7 @@ pub fn lower_computed_statics(
                 inventories.functions.push(original.into());
                 append_synthesized(&mut inventories.functions, &mut names, synthesized)?;
                 merge_externals(&mut inventories.externals, runtime)?;
-                merge_instance_requests(&mut inventories.instances, &pending);
+                merge_instance_requests(&mut inventories.instances, pending);
             }
         }
         match &declaration.initial {
@@ -234,7 +234,7 @@ fn computed_static_cell(
     inventories.functions.push(initializer.into());
     append_synthesized(&mut inventories.functions, names, synthesized)?;
     merge_externals(&mut inventories.externals, runtime)?;
-    merge_instance_requests(&mut inventories.instances, &pending);
+    merge_instance_requests(&mut inventories.instances, pending);
     Ok(cell)
 }
 

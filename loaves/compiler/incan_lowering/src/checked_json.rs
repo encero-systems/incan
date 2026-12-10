@@ -93,7 +93,7 @@ pub fn lower_checked_deserialize(
             checked_json_function(constructors.clone(), module, ingress, intrinsics, &span)?;
         functions.push(function);
         externals.extend(runtime);
-        merge_instance_requests(&mut pending, &scheduled);
+        merge_instance_requests(&mut pending, scheduled);
     }
     Ok((functions, externals, pending))
 }

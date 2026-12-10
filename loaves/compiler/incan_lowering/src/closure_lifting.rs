@@ -713,7 +713,7 @@ pub fn lifted_frame(
 /// Transfer a lifted frame's runtime signatures, checked instantiations and guard selections to its enclosing plan.
 pub fn adopt_lifted(builder: &mut Builder, lifted: &mut Builder) {
     builder.externals.append(&mut lifted.externals);
-    merge_instance_requests(&mut builder.instances, &lifted.instances);
+    merge_instance_requests(&mut builder.instances, std::mem::take(&mut lifted.instances));
     builder.guarded_methods.append(&mut lifted.guarded_methods);
 }
 

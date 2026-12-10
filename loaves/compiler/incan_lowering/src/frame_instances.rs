@@ -441,7 +441,7 @@ fn retain_generic_decorator_frames(
         retain_instance(&mut inventories.functions, names, function)?;
         append_synthesized(&mut inventories.functions, names, synthesized)?;
         merge_externals(&mut inventories.externals, runtime)?;
-        merge_instance_requests(instances, &pending);
+        merge_instance_requests(instances, pending);
         let initializer = instantiate(template, arguments, &[])?;
         let (init_function, init_runtime, init_pending, init_synthesized) = lower_function(
             module,
@@ -462,7 +462,7 @@ fn retain_generic_decorator_frames(
         retain_instance(&mut inventories.functions, names, init_function)?;
         append_synthesized(&mut inventories.functions, names, init_synthesized)?;
         merge_externals(&mut inventories.externals, init_runtime)?;
-        merge_instance_requests(instances, &init_pending);
+        merge_instance_requests(instances, init_pending);
         let cached = CachedBinding {
             base: evaluator_name(module, body),
             original: original_name,

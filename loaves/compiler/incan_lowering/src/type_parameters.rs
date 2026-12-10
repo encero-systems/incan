@@ -106,16 +106,20 @@ pub fn request_instance(
     });
 }
 
-/// Merge independent request lists in first-occurrence order, retaining each checked frame once.
-pub fn merge_instance_requests(instances: &mut Vec<Instance>, additions: &[Instance]) {
+/// Transfer independent request lists in first-occurrence order, retaining each checked frame once.
+pub fn merge_instance_requests(instances: &mut Vec<Instance>, additions: Vec<Instance>) {
     for added in additions {
-        request_instance(
-            instances,
-            &added.body,
-            added.arguments.clone(),
-            added.owned_callable_slots.clone(),
-            added.original_callable,
-        );
+        if !instances.iter().any(|retained| {
+            instance_matches(
+                retained,
+                &added.body,
+                &added.arguments,
+                &added.owned_callable_slots,
+                added.original_callable,
+            )
+        }) {
+            instances.push(added);
+        }
     }
 }
 
