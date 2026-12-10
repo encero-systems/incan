@@ -64,7 +64,7 @@ use crate::unions::{collect_unions, extend_unions, publish_unions, trace_union_s
 
 #[path = "prepared_ordinary_frames.rs"]
 mod prepared_ordinary_frames;
-pub use prepared_ordinary_frames::{OrdinaryFrameSignature, PreparedOrdinaryFrames};
+pub use prepared_ordinary_frames::{OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames};
 
 /// Ordinary-frame work retained while the frontend resolves only the runtime declarations that work selected.
 pub struct UnitContinuation {

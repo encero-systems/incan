@@ -11,7 +11,10 @@ use super::{
 
 /// Replace the session's plan with one refined against native metadata; MIR building reads the replacement.
 fn replace_plan(tcx: TyCtxt<'_>, active: &mut Arc<PlanReader>, plan: Plan, inferred_externals: Option<Vec<usize>>) {
-    let reader = Arc::new(active.with_plan(Arc::new(plan), inferred_externals));
+    let reader = match active.with_plan(Arc::new(plan), inferred_externals) {
+        Ok(reader) => Arc::new(reader),
+        Err(error) => refuse(tcx, error),
+    };
     if let Err(error) = replace_active_plan(active, Arc::clone(&reader)) {
         tcx.dcx().fatal(error.to_string());
     }

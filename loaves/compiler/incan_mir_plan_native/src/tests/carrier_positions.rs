@@ -1,7 +1,7 @@
 //! A carrier keeps its lowering position when source enums are appended, and publication folds it into the plan.
 
 use super::support::{block, local, returning};
-use crate::carriers::fold_carrier_positions;
+use crate::carriers::{fold_carrier_positions, fold_native_frame};
 use crate::nominal::{
     NominalKind, NominalReference, ProductNominal, carrier_index, describe_nominals, resolve_nominals, unit_nominals,
 };
@@ -108,8 +108,14 @@ fn publication_folds_each_carrier_after_the_source_enums() -> Result<(), String>
         &span,
     );
     option.carrier = Carrier::Option;
+    let mut placed = function.clone();
+    fold_native_frame(&mut placed, 1)?;
     let plan = Plan::new(vec![tone, option], Vec::new(), vec![function], Vec::new(), span);
     let folded = fold_carrier_positions(plan, 1)?;
+    assert!(
+        placed == *folded.functions[0],
+        "individual placement changed the native frame"
+    );
     assert!(folded.functions[0].return_type == PlanType::Enum(1, "__IncanCarrier0".to_owned()));
     assert!(folded.functions[0].locals[0].ty == PlanType::Enum(1, "__IncanCarrier0".to_owned()));
     assert!(

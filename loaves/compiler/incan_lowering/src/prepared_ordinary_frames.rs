@@ -1,19 +1,24 @@
 //! A checked ordinary roster that can lower one executable without opening its siblings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use incan_mir_plan_native::{EnumDeclaration, GenericLoan, NativeAttribute, Parameter, PlanType, SourceSpan};
+use incan_mir_plan_native::{
+    EnumDeclaration, ExternalFunction, GenericLoan, ModelDeclaration, NativeAttribute, Parameter, PlanType, SourceSpan,
+    fold_function_slots,
+};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
 use super::{PreparedLowering, prepared_lowering};
 use crate::async_::evaluator_name;
+use crate::decls::publish_local_layouts;
 use crate::decorator_caches::DecoratorFrame;
 use crate::function_frames::{FrameDeclaration, FrameSelection, LoweredFrame};
 use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
+use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::program_entries::{no_emitted_frames, ordinary_body};
 use crate::{LoweringError, SourceInputs};
@@ -42,6 +47,18 @@ pub struct OrdinaryFrameSignature<'a> {
     pub retained_result_source: i64,
 }
 
+/// The native layout and linkage tables settled by ordinary declaration preparation.
+pub struct OrdinaryDeclarationTables {
+    /// Ordered model layouts.
+    pub models: Vec<ModelDeclaration>,
+    /// Source enums followed by the intrinsic carriers they share with this invocation.
+    pub enums: Vec<EnumDeclaration>,
+    /// Externals selected by the initial declaration producers.
+    pub externals: Vec<ExternalFunction>,
+    /// Number of source enums, the placement base for callable declarations and their bodies.
+    pub source_enums: i64,
+}
+
 /// One checked unit's selected ordinary frame declarations and their shared prepared lowering inputs.
 pub struct PreparedOrdinaryFrames {
     context: Arc<BodyIrModule>,
@@ -51,14 +68,15 @@ pub struct PreparedOrdinaryFrames {
     sources: Vec<String>,
     files: Vec<String>,
     checked_witnesses: BTreeMap<CompilerNodeId, String>,
-    pending: BTreeMap<String, PendingFrame>,
+    pending: Vec<PendingFrame>,
 }
 
 /// One ordinary declaration in its source scope, still waiting for its executable reader.
 struct PendingFrame {
+    name: Arc<str>,
     body: usize,
     source: usize,
-    declaration: Result<FrameDeclaration, FrameRefusal>,
+    declaration: Option<Result<FrameDeclaration, FrameRefusal>>,
 }
 
 impl PreparedOrdinaryFrames {
@@ -71,7 +89,7 @@ impl PreparedOrdinaryFrames {
         inputs: SourceInputs,
         entry: i64,
         kind: &str,
-    ) -> Result<Self, LoweringError> {
+    ) -> Result<(Self, OrdinaryDeclarationTables), LoweringError> {
         if !matches!(kind, "program" | "library" | "test") {
             return Err(format!("unsupported unit kind {kind}").into());
         }
@@ -82,8 +100,27 @@ impl PreparedOrdinaryFrames {
             intrinsics,
             unions,
             owners,
+            mut inventories,
             ..
         } = prepared_lowering(modules, &selected, false)?;
+        let source_enums = plan_index(inventories.enums.len());
+        inventories.enums.extend(intrinsics.iter().cloned());
+        if kind == "library" {
+            publish_local_layouts(&mut inventories.models, &mut inventories.enums);
+        }
+        fold_function_slots(
+            &mut [],
+            &mut inventories.models,
+            &mut inventories.enums,
+            &mut inventories.externals,
+            source_enums,
+        )?;
+        let declarations = OrdinaryDeclarationTables {
+            models: inventories.models,
+            enums: inventories.enums,
+            externals: inventories.externals,
+            source_enums,
+        };
         program.dependency_diagnostics = Arc::clone(&inputs.dependency_diagnostics);
         let mut prepared = Self {
             context,
@@ -93,16 +130,17 @@ impl PreparedOrdinaryFrames {
             sources: inputs.sources,
             files: inputs.files,
             checked_witnesses: inputs.scalar_bodies.into_iter().collect(),
-            pending: BTreeMap::new(),
+            pending: Vec::new(),
         };
         prepared.declare(&owners, kind)?;
-        Ok(prepared)
+        Ok((prepared, declarations))
     }
 
     /// Bind an ordinary owner once using its canonical module order and checked native frame name.
     fn declare(&mut self, owners: &[String], kind: &str) -> Result<(), String> {
         let emitted = no_emitted_frames();
-        let mut pending = BTreeMap::new();
+        let mut pending = Vec::new();
+        let mut names = BTreeSet::new();
         let positions = self.program.body_indices.modules()?;
         for (source, owner) in owners.iter().enumerate() {
             let Some(bodies) = positions.get(owner) else {
@@ -114,27 +152,28 @@ impl PreparedOrdinaryFrames {
                     continue;
                 }
                 let declaration = selected.declare(&self.intrinsics);
-                let name = match &declaration {
-                    Ok(declaration) => declaration.native_owner().to_owned(),
-                    Err(_) => evaluator_name(&self.context, selected.body),
+                let name: Arc<str> = match &declaration {
+                    Ok(declaration) => Arc::from(declaration.native_owner()),
+                    Err(_) => Arc::from(evaluator_name(&self.context, selected.body)),
                 };
-                if pending
-                    .insert(
-                        name,
-                        PendingFrame {
-                            body,
-                            source,
-                            declaration,
-                        },
-                    )
-                    .is_some()
-                {
+                if !names.insert(Arc::clone(&name)) {
                     return Err("ordinary frame roster repeats a native declaration".into());
                 }
+                pending.push(PendingFrame {
+                    name,
+                    body,
+                    source,
+                    declaration: Some(declaration),
+                });
             }
         }
         self.pending = pending;
         Ok(())
+    }
+
+    /// Lend the native owner names in the same canonical order used for declaration and body positions.
+    pub fn owners(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.pending.iter().map(|frame| frame.name.as_ref())
     }
 
     /// Borrow the declaration and placement tables of exactly this frame, before reading its executable.
@@ -152,14 +191,13 @@ impl PreparedOrdinaryFrames {
     }
 
     /// Lend a selected ABI before opening its body or consuming the declaration.
-    pub fn signature(&self, owner: &str) -> Result<OrdinaryFrameSignature<'_>, LoweringError> {
-        let frame = self
-            .pending
-            .get(owner)
-            .ok_or_else(|| format!("no pending ordinary frame for {owner}"))?;
+    pub fn signature(&self, position: usize) -> Result<OrdinaryFrameSignature<'_>, LoweringError> {
+        let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
         let body = &self.context.bodies[frame.body];
         frame
             .declaration
+            .as_ref()
+            .ok_or("ordinary frame was already claimed")?
             .as_ref()
             .map_err(|why| why.in_frame(&body.name, &self.files[frame.source]))?
             .ordinary_signature()
@@ -170,11 +208,11 @@ impl PreparedOrdinaryFrames {
     ///
     /// The checker witness carries its source and dependency inputs. The executable identity independently binds
     /// those inputs to the frame supplied under the selected declaration scope.
-    pub fn body_input(&self, owner: &str) -> Result<Option<String>, String> {
-        let selected = self
-            .pending
-            .get(owner)
-            .ok_or_else(|| format!("no pending ordinary frame for {owner}"))?;
+    pub fn body_input(&self, position: usize) -> Result<Option<String>, String> {
+        let selected = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
+        if selected.declaration.is_none() {
+            return Err("ordinary frame was already claimed".into());
+        }
         let frame = self.frame(selected.body, selected.source);
         let Some(identity) = self.program.recorded.executable_identity(frame.body)? else {
             return Ok(None);
@@ -194,15 +232,20 @@ impl PreparedOrdinaryFrames {
 
     /// Consume the selected frame and return its product and requests. The body lease ends before the caller
     /// converts or publishes the native product.
-    pub fn lower(&mut self, owner: &str, demand: NamespaceBodyDemand) -> Result<LoweredFrame, LoweringError> {
+    pub fn lower(&mut self, position: usize, demand: NamespaceBodyDemand) -> Result<LoweredFrame, LoweringError> {
         let PendingFrame {
+            name,
             body,
             source,
             declaration,
         } = self
             .pending
-            .remove(owner)
-            .ok_or_else(|| format!("no pending ordinary frame for {owner}"))?;
+            .get_mut(position)
+            .ok_or("missing ordinary frame declaration")?;
+        let declaration = declaration
+            .take()
+            .ok_or_else(|| format!("ordinary frame {name} was already claimed"))?;
+        let (body, source) = (*body, *source);
         let frame = self.frame(body, source);
         let name = frame.body.name.as_str();
         let file = frame.file;

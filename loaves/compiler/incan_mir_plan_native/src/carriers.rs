@@ -15,6 +15,7 @@ use crate::plan::{
     EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericEnumDeclaration, GenericLayoutType,
     GenericModelDeclaration, ModelDeclaration, Plan, ZipCarrier,
 };
+use crate::types::PlanType;
 
 /// Name every carrier by its place in the plan's enum table, after the `sources` source enums.
 ///
@@ -80,6 +81,16 @@ pub fn fold_function_slots(
         externals,
         &mut folding_remap(sources),
     )
+}
+
+/// Place one requested native frame against the unit's already settled source enum prefix.
+pub fn fold_native_frame(function: &mut Function, source_enums: i64) -> Result<(), String> {
+    fold_function(function, &mut folding_remap(source_enums))
+}
+
+/// Place a declared ABI type independently of a native executable.
+pub fn fold_native_type(ty: &PlanType, source_enums: i64) -> Result<PlanType, String> {
+    remap_type(ty, &mut folding_remap(source_enums))
 }
 
 /// Fold every function, model, enum and external of a unit in place through one fold.

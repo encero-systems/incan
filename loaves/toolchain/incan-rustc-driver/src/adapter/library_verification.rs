@@ -193,7 +193,7 @@ pub(super) fn verify_library_layouts(
     let declarations = plan.declarations_for(&refined);
     let validation = validation::BodyValidation::prepare(&declarations, true)?;
     for body in plan.preflight_products() {
-        validation.verify(body)?;
+        validation.verify(&declarations, body)?;
     }
     Ok(Some(refined))
 }

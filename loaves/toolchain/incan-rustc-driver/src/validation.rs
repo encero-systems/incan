@@ -394,24 +394,23 @@ fn invalid_declaration(name: &str, reason: impl Into<String>) -> PlanError {
 }
 
 /// Shared validation context for individual native body products at a fixed declaration generation.
-pub(crate) struct BodyValidation<'a, 'declarations> {
-    plan: &'a DeclarationInputs<'declarations>,
+pub(crate) struct BodyValidation {
     borrowed_aliases: BorrowedAliasInventory,
 }
 
-impl<'a, 'declarations> BodyValidation<'a, 'declarations> {
+impl BodyValidation {
     /// Validate the unit's declarations once and retain the resolved alias dependencies for its body readers.
-    pub(crate) fn prepare(plan: &'a DeclarationInputs<'declarations>, library: bool) -> Result<Self, PlanError> {
+    pub(crate) fn prepare(plan: &DeclarationInputs<'_>, library: bool) -> Result<Self, PlanError> {
         let borrowed_aliases = BorrowedAliasInventory::collect(plan);
         validate_declarations(plan, library, &borrowed_aliases)?;
-        Ok(Self { plan, borrowed_aliases })
+        Ok(Self { borrowed_aliases })
     }
 
     /// Validate the selected executable against this exact declaration generation.
-    pub(crate) fn verify(&self, function: &Function) -> Result<(), PlanError> {
+    pub(crate) fn verify(&self, plan: &DeclarationInputs<'_>, function: &Function) -> Result<(), PlanError> {
         validate_closure_constructor(function)?;
         crate::shared_callables::validate(function)?;
-        validate_function(self.plan, function, &self.borrowed_aliases)
+        validate_function(plan, function, &self.borrowed_aliases)
     }
 }
 
@@ -422,7 +421,7 @@ pub(crate) fn validate(
     library: bool,
 ) -> Result<(), PlanError> {
     let checked = BodyValidation::prepare(plan, library)?;
-    bodies.iter().try_for_each(|function| checked.verify(function))
+    bodies.iter().try_for_each(|function| checked.verify(plan, function))
 }
 
 /// Collect each function's first adapter refusal after the shared declaration context has passed validation.
@@ -438,7 +437,7 @@ pub(crate) fn refusals(
     };
     bodies
         .iter()
-        .filter_map(|function| match checked.verify(function) {
+        .filter_map(|function| match checked.verify(plan, function) {
             Ok(()) => None,
             Err(error @ PlanError::Invalid { .. }) => Some(error),
             Err(error) => Some(invalid(function, error.to_string())),

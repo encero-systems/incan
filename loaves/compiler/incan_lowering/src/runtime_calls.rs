@@ -985,24 +985,29 @@ pub fn redirect_runtime_calls(functions: &mut [FunctionSlot], redirects: &Runtim
     if redirects.entries.is_empty() {
         return Ok(());
     }
-    for function in functions.iter_mut() {
-        for position in 0..function.blocks.len() {
-            let TerminatorKind::Call(callee, ..) = &function.blocks[position].terminator.kind else {
-                continue;
-            };
-            let Some(index) = runtime_redirect(redirects, &callee.kind) else {
-                continue;
-            };
-            let binding = &redirects.bindings[index];
-            if function.name == binding.original {
-                return Err(format!(
-                    "unsupported governed runtime body reenters {}; its primitive must use Rust interop",
-                    binding.path
-                ));
-            }
-            if let TerminatorKind::Call(callee, ..) = &mut function.make_mut().blocks[position].terminator.kind {
-                callee.kind = binding.replacement.clone();
-            }
+    functions
+        .iter_mut()
+        .try_for_each(|function| redirect_runtime_frame(function, redirects))
+}
+
+/// Apply resolved runtime bindings to one product at its stable native placement.
+fn redirect_runtime_frame(function: &mut FunctionSlot, redirects: &RuntimeRedirects) -> Result<(), String> {
+    for position in 0..function.blocks.len() {
+        let TerminatorKind::Call(callee, ..) = &function.blocks[position].terminator.kind else {
+            continue;
+        };
+        let Some(index) = runtime_redirect(redirects, &callee.kind) else {
+            continue;
+        };
+        let binding = &redirects.bindings[index];
+        if function.name == binding.original {
+            return Err(format!(
+                "unsupported governed runtime body reenters {}; its primitive must use Rust interop",
+                binding.path
+            ));
+        }
+        if let TerminatorKind::Call(callee, ..) = &mut function.make_mut().blocks[position].terminator.kind {
+            callee.kind = binding.replacement.clone();
         }
     }
     Ok(())

@@ -1,6 +1,6 @@
 //! Indexed declarations shared by compact preflight and the rustc adapter.
 
-use incan_mir_plan_native::{FunctionSlot, GenericLoan, Local, ZipCarrier};
+use incan_mir_plan_native::{FunctionSlot, GenericLoan, Local, ZipCarrier, fold_native_type};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
@@ -94,32 +94,45 @@ pub(crate) struct CallableHeader {
     pub(crate) leading_slots: [Option<PlanType>; 2],
 }
 
-impl From<incan_lowering::OrdinaryFrameSignature<'_>> for CallableHeader {
-    /// Transfer the checked declaration for the native evaluator before its body source is available.
-    fn from(signature: incan_lowering::OrdinaryFrameSignature<'_>) -> Self {
+impl TryFrom<(incan_lowering::OrdinaryFrameSignature<'_>, i64)> for CallableHeader {
+    type Error = String;
+
+    /// Place the checked declaration for the native evaluator before its body source is available.
+    fn try_from((signature, source_enums): (incan_lowering::OrdinaryFrameSignature<'_>, i64)) -> Result<Self, String> {
         let parameters: Vec<_> = signature
             .yield_parameter
             .into_iter()
             .chain(signature.parameters)
-            .cloned()
-            .collect();
+            .map(|parameter| {
+                Ok(Parameter {
+                    name: parameter.name.clone(),
+                    ty: fold_native_type(&parameter.ty, source_enums)?,
+                    span: parameter.span.clone(),
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        let return_type = fold_native_type(signature.return_type, source_enums)?;
         let leading_slots = [
-            Some(signature.return_type.clone()),
+            Some(return_type.clone()),
             parameters.first().map(|parameter| parameter.ty.clone()),
         ];
-        Self {
+        let mut generic_loans = signature.generic_loans.to_vec();
+        for loan in &mut generic_loans {
+            loan.ty = fold_native_type(&loan.ty, source_enums)?;
+        }
+        Ok(Self {
             name: signature.name.to_owned(),
             parameters,
-            return_type: signature.return_type.clone(),
+            return_type,
             is_async: signature.is_async,
             span: signature.span.clone(),
             future_callee: None,
             attributes: signature.attributes.to_vec(),
             signature_lifetimes: signature.signature_lifetimes.to_vec(),
-            generic_loans: signature.generic_loans.to_vec(),
+            generic_loans,
             retained_result_source: signature.retained_result_source,
             leading_slots,
-        }
+        })
     }
 }
 

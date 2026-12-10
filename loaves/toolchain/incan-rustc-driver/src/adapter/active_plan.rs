@@ -4,6 +4,7 @@ use super::query_inputs::{ExternalSite, QueryInputs};
 use super::{Arc, DriverError, Path, Plan, TyCtxt};
 use crate::native_declarations::{CallableDeclarations, CallableHeader, DeclarationIndexes, DeclarationInputs};
 use crate::native_requirements::{InjectedBody, LiftedClosure};
+use crate::validation::BodyValidation;
 use incan_mir_plan_native::{AdmittedDefinition, Callee, Function, FunctionSlot, GenericLoan, PositionedFunction};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
@@ -161,6 +162,8 @@ pub(crate) struct PlanReader {
     preflight: Option<Arc<Vec<FunctionSlot>>>,
     /// Source-owned callable headers available before executable claims.
     headers: Option<Arc<[CallableHeader]>>,
+    /// Validated declaration generation for a source-owned executable that has yet to be lowered.
+    checked_validation: Option<(bool, Arc<BodyValidation>)>,
     /// External positions whose original checked type arguments were empty before native inference.
     inferred_externals: Option<Arc<[usize]>>,
     indexes: Arc<DeclarationIndexes>,
@@ -199,6 +202,7 @@ impl PlanReader {
             plan: Arc::new(plan),
             preflight: Some(Arc::new(functions)),
             headers: None,
+            checked_validation: None,
             inferred_externals: None,
             indexes: Arc::new(indexes),
             injected_bodies: Arc::new(injected_bodies),
@@ -268,6 +272,13 @@ impl PlanReader {
         Ok(Some(input.trim_start_matches("sha256:").to_owned()))
     }
 
+    /// Admit the declaration context used by executable products lowered at query demand.
+    pub(super) fn admit_body_validation(&mut self, library: bool) -> Result<(), super::PlanError> {
+        let validation = BodyValidation::prepare(&self.declarations_for(self), library)?;
+        self.checked_validation = Some((library, Arc::new(validation)));
+        Ok(())
+    }
+
     /// Validate refined declaration values at the same indexed positions as the input unit.
     pub(super) fn declarations_for<'a>(&'a self, refined: &'a Plan) -> DeclarationInputs<'a> {
         let functions = self.headers.as_deref().map_or_else(
@@ -283,11 +294,24 @@ impl PlanReader {
     }
 
     /// Keep authenticated definition inputs when native metadata refines only invocation-local plan facts.
-    pub(super) fn with_plan(&self, plan: Arc<Plan>, inferred_externals: Option<Vec<usize>>) -> Self {
-        Self {
+    pub(super) fn with_plan(
+        &self,
+        plan: Arc<Plan>,
+        inferred_externals: Option<Vec<usize>>,
+    ) -> Result<Self, super::PlanError> {
+        let validation = self
+            .checked_validation
+            .as_ref()
+            .map(|(library, _)| {
+                let declarations = self.declarations_for(&plan);
+                BodyValidation::prepare(&declarations, *library).map(|validation| (*library, Arc::new(validation)))
+            })
+            .transpose()?;
+        Ok(Self {
             plan,
             preflight: self.preflight.clone(),
             headers: self.headers.clone(),
+            checked_validation: validation,
             inferred_externals: inferred_externals
                 .map(Arc::from)
                 .or_else(|| self.inferred_externals.clone()),
@@ -300,7 +324,7 @@ impl PlanReader {
             named_items: OnceLock::new(),
             partition: self.partition,
             query_inputs: Arc::clone(&self.query_inputs),
-        }
+        })
     }
 
     /// Validate each authenticated compact definition against the existing indexed active plan exactly once.
@@ -540,6 +564,13 @@ impl PlanReader {
         {
             return Err(invalid(
                 "native executable disagrees with its selected declaration".into(),
+            ));
+        }
+        if let Some((_, validation)) = &self.checked_validation {
+            validation.verify(&self.declarations_for(self), &body)?;
+        } else if self.headers.is_some() {
+            return Err(invalid(
+                "native executable has no validated declaration generation".into(),
             ));
         }
         Ok(body)

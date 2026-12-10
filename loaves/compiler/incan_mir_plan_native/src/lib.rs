@@ -26,7 +26,9 @@ pub use body::{
     ForeignFunction, FrozenValue, Local, Operand, OperandKind, Parameter, Place, Projection, Rvalue, RvalueKind,
     Statement, StatementKind, Terminator, TerminatorKind, UnaryOp, Unwind, assign, block, copy, integer, place,
 };
-pub use carriers::{fold_carrier_positions, fold_function_slots, fold_inventories};
+pub use carriers::{
+    fold_carrier_positions, fold_function_slots, fold_inventories, fold_native_frame, fold_native_type,
+};
 pub use nominal::{
     CARRIER_BASE, NominalKind, NominalReference, NominalRemap, ProductNominal, UnitNominals, carrier_index,
     carrier_position, describe_nominals, is_carrier_index, resolve_nominals, unit_nominals, unresolved_nominal,
