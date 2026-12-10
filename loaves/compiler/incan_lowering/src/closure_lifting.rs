@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
-    Block, BodyIrModule, CallableParam, CallableParamDefault, GeneratorBody, LocalId, NativeClosureStorage,
-    Operand as SourceOperand, OwnershipFact, Statement, StatementKind,
+    Block, BodyIrModule, CallableParam, CallableParamDefault, Callee as SourceCallee, GeneratorBody, LocalId,
+    NativeClosureStorage, Operand as SourceOperand, OwnershipFact, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
 
@@ -47,7 +47,8 @@ use crate::type_parameters::merge_instance_requests;
 /// Store a Copy callable with its retained item type or the source-required function-pointer coercion.
 ///
 /// An owned closure binding that receives a function item or pointer boxes it in a forwarding environment. A pointer
-/// binding receives an item whose frame lends slices through that item's vector-input forwarder.
+/// binding receives an item whose frame lends slices through that item's vector-input forwarder. A callable with
+/// supplied flags moves as a single environment, preserving its actual call signature and omission behavior.
 pub fn assign_callable(
     builder: &mut Builder,
     target: Place,
@@ -64,11 +65,29 @@ pub fn assign_callable(
     } else {
         value
     };
+    let source = value_type(builder, &value)?;
+    if let OperandKind::Move(place) = &value.kind
+        && partial_flags(builder, place.local).is_some()
+    {
+        let consuming = matches!(source, PlanType::ClosureOnce(_));
+        let borrowing = matches!(
+            source,
+            PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
+        );
+        return move_closure(
+            builder,
+            target,
+            value,
+            callable_signature(&source)?,
+            consuming,
+            span,
+            borrowing,
+        );
+    }
     if let PlanType::ExclusiveClosure(signature) = &declared {
         let owned = crate::callable_values::callable_view_value(builder, value, signature, true, span)?;
         return move_closure(builder, target, owned, signature.clone(), false, span, true);
     }
-    let source = value_type(builder, &value)?;
     if let PlanType::Closure(signature) = &declared {
         // A closure holding borrowed captures keeps its borrowing object in the binding.
         if matches!(&source, PlanType::BorrowingClosure(held) | PlanType::ExclusiveClosure(held) | PlanType::LendingClosure(held) if held == signature)
@@ -109,7 +128,7 @@ pub fn move_closure(
         && let Some(held) = partial_flags(builder, source.local)
     {
         let held = held.to_vec();
-        declared = with_supplied_flags(&declared, &held)?;
+        declared = with_supplied_flags(builder, &declared, &held)?;
         flags = held;
     }
     if declared != signature {
@@ -229,7 +248,8 @@ pub struct ClosureExpression<'a> {
 /// Lift a closure expression's body into a planned function, then bind the value the source requires.
 ///
 /// A closure without captures is that function's item, so it reuses item storage, pointer reification, and calls. A
-/// capturing closure boxes one environment holding its captures by value, which is the checker's snapshot contract.
+/// capturing closure boxes one environment. A bound mutable method over a temporary lends its owned receiver
+/// to the lifted call, so invocation keeps changes in the environment.
 pub fn lower_closure(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -247,12 +267,13 @@ pub fn lower_closure(
         return Err("invalid Body IR closure capture layout".into());
     }
     let flags = default_flags(closure.parameters);
-    let mut signature = callable_signature(&place_type(&builder.locals, &target))?;
+    let target_type = place_type(&builder.locals, &target);
+    let mut signature = callable_signature(&target_type)?;
     if flags.contains(&true) {
         if closure.captures.is_empty() {
             return Err("unsupported Body IR partial without presets".into());
         }
-        signature = with_supplied_flags(&signature, &flags)?;
+        signature = with_supplied_flags(builder, &signature, &flags)?;
     }
     let mut operands = Vec::with_capacity(closure.captures.len());
     let mut capture_types = Vec::with_capacity(closure.captures.len());
@@ -272,7 +293,22 @@ pub fn lower_closure(
         capture_types.push(ty);
     }
     let name = format!("__incan_closure_{}_{}", builder.name, builder.synthesized.len());
-    let lifted = lift_closure(module, builder, &name, &capture_types, closure, &signature, span)?;
+    let owned_receiver = match capture_types.as_slice() {
+        [receiver] if matches!(target_type, PlanType::ExclusiveClosure(_)) && owns_bound_receiver(closure) => {
+            Some(crate::layout_types::mutable_receiver_type(receiver.clone())?)
+        }
+        _ => None,
+    };
+    let lifted = lift_closure(
+        module,
+        builder,
+        &name,
+        &capture_types,
+        closure,
+        &signature,
+        owned_receiver.as_ref(),
+        span,
+    )?;
     synthesize(builder, lifted);
     let item = RvalueKind::FunctionItem(Callee {
         kind: CalleeKind::Planned(name.clone()),
@@ -299,11 +335,38 @@ pub fn lower_closure(
         closure,
         signature,
         flags,
+        owned_receiver.is_some(),
         span,
     )
 }
 
-/// Box a capturing closure's environment through its synthesized constructor and bind the owned object.
+/// A bound method over a temporary moves its single capture in, then lends that capture as the method receiver.
+fn owns_bound_receiver(closure: &ClosureExpression<'_>) -> bool {
+    let ([SourceOperand::Place(capture)], [binding], [statement]) =
+        (closure.captures, closure.capture_locals, closure.statements)
+    else {
+        return false;
+    };
+    if capture.fact != OwnershipFact::Move || closure.consumes_environment {
+        return false;
+    }
+    let StatementKind::Call {
+        callee: SourceCallee::Method(_),
+        args,
+        ..
+    } = &statement.kind
+    else {
+        return false;
+    };
+    matches!(
+        args.first().and_then(|argument| argument.as_one()),
+        Some(SourceOperand::Place(read))
+            if read.fact == OwnershipFact::MutBorrow && read.place.local_id() == Some(*binding)
+    )
+}
+
+/// Box a capturing closure's environment and record its call ABI. Supplied flags are ordinary call inputs,
+/// independent of loans retained by the environment.
 #[allow(clippy::too_many_arguments)] // The target, lifted name, captures with their values, closure, signature and flags.
 fn construct_environment(
     builder: &mut Builder,
@@ -314,6 +377,7 @@ fn construct_environment(
     closure: &ClosureExpression<'_>,
     signature: Vec<PlanType>,
     flags: Vec<bool>,
+    lend_owned_receiver: bool,
     span: &SourceSpan,
 ) -> Result<(), String> {
     if builder.function_pointer_locals.contains(&target.local) {
@@ -323,9 +387,6 @@ fn construct_environment(
     // An environment holding references lives no longer than their shortest borrow, which checking keeps
     // alive. Its object takes that common bound while each capture retains its independent source lifetime.
     let borrowing = capture_types.iter().any(borrowed_capture);
-    if borrowing && flags.contains(&true) {
-        return Err("unsupported Body IR closure holding borrowed captures with default parameters".into());
-    }
     let (native_send, native_sync) = match closure.native_storage {
         Some(storage) => {
             if borrowing {
@@ -348,7 +409,7 @@ fn construct_environment(
         span,
         native_send,
         native_sync,
-        false,
+        lend_owned_receiver,
     );
     let object_type = constructor.return_type.clone();
     synthesize(builder, constructor);
@@ -399,11 +460,12 @@ fn capture_operand(builder: &mut Builder, capture: &SourceOperand, span: &Source
     value_operand(builder, capture, span)
 }
 
-/// Build a closure body as a planned function taking its captures, then its inputs, by value.
+/// Build a closure body as a planned function taking its captures, then its inputs.
 ///
 /// The enclosing frame's locals keep their Body IR slots after those arguments, so the closure's statements lower with
 /// the ordinary local offset; a prologue moves each argument into the capture or parameter local the body reads. A
 /// parameter that carries a default takes a supplied flag before its value (see `partial_callables`).
+#[allow(clippy::too_many_arguments)] // The lifted signature includes captures, invocation slots and the receiver loan.
 fn lift_closure(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -411,6 +473,7 @@ fn lift_closure(
     captures: &[PlanType],
     closure: &ClosureExpression<'_>,
     signature: &[PlanType],
+    owned_receiver: Option<&PlanType>,
     span: &SourceSpan,
 ) -> Result<Function, String> {
     let supplied_flags = default_flags(closure.parameters).iter().filter(|flag| **flag).count();
@@ -420,7 +483,10 @@ fn lift_closure(
     let Some((result, inputs)) = signature.split_last() else {
         return Err("invalid Body IR closure parameter count".into());
     };
-    let mut arguments = captures.to_vec();
+    let mut arguments = match owned_receiver {
+        Some(receiver) => vec![receiver.clone()],
+        None => captures.to_vec(),
+    };
     arguments.extend_from_slice(inputs);
     let count = plan_index(arguments.len());
     let lifted_parameters = argument_parameters(&arguments, span);

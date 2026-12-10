@@ -307,8 +307,8 @@ pub(super) fn closure_clone_signature(
     Ok((vec![Scalar::ClosureRef(signature.clone())], Scalar::Closure(signature)))
 }
 
-/// Separate capture inputs from a retained lifted function's callable signature, preserving consuming closure
-/// precedence over a native closure result's Send/Sync facts. Invalid capture counts retain the caller's diagnostic.
+/// Separate capture inputs from a retained lifted function's callable signature. An exclusive environment accepts
+/// the owned receiver at construction and supplies its loan only when invoked.
 pub(super) fn lifted_closure_signature(
     plan: &Plan,
     function: &Function,
@@ -343,13 +343,18 @@ pub(super) fn lifted_closure_signature(
     } else {
         Scalar::Closure(object)
     };
-    Ok((
-        lifted.parameters[..count]
-            .iter()
-            .map(|parameter| scalar(&parameter.ty))
-            .collect(),
-        result,
-    ))
+    let inputs = lifted.parameters[..count]
+        .iter()
+        .enumerate()
+        .map(|(slot, parameter)| {
+            let owned_receiver = function.parameters.get(slot).filter(|capture| {
+                matches!(function.return_type, PlanType::ExclusiveClosure(_))
+                    && crate::closures::loans_owned_receiver(&capture.ty, &parameter.ty)
+            });
+            scalar(owned_receiver.map_or(&parameter.ty, |capture| &capture.ty))
+        })
+        .collect();
+    Ok((inputs, result))
 }
 
 /// Project the exact parameter/result carriers of a retained planned function without copying its declaration.

@@ -6,14 +6,20 @@ use super::{
     is_direct_replacement_checked_newtype,
 };
 
-/// Collect the source expressions a synthesized partial needs to retain target defaults in Body IR: a function's
-/// parameter defaults, a model's or class's field defaults, or a plain newtype's required value parameter, in
-/// declaration order.
+/// The key under which a method's parameter defaults are recorded beside the function and constructor ones. A type
+/// name never contains a dot, so a method key cannot collide with a function or constructor key.
+pub(in crate::body_ir) fn method_default_key(owner: &str, method: &str) -> String {
+    format!("{owner}.{method}")
+}
+
+/// Collect the source expressions a synthesized partial or bound method needs to retain target defaults in Body IR: a
+/// function's parameter defaults, a model's or class's field defaults, a plain newtype's required value parameter,
+/// and each method's parameter defaults, in declaration order.
 pub(in crate::body_ir) fn collect_function_default_sources(
     program: &ast::Program,
     type_info: &TypeCheckInfo,
 ) -> FunctionDefaultSources {
-    program
+    let mut sources: FunctionDefaultSources = program
         .declarations
         .iter()
         .filter_map(|decl| match &decl.node {
@@ -49,7 +55,28 @@ pub(in crate::body_ir) fn collect_function_default_sources(
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    for declaration in &program.declarations {
+        let (owner, methods) = match &declaration.node {
+            ast::Declaration::Model(model) => (&model.name, &model.methods),
+            ast::Declaration::Class(class) => (&class.name, &class.methods),
+            ast::Declaration::Newtype(newtype) => (&newtype.name, &newtype.methods),
+            _ => continue,
+        };
+        for method in methods {
+            let parameters = method
+                .node
+                .params
+                .iter()
+                .map(|param| FunctionDefaultSource {
+                    param_span: param.span,
+                    default: param.node.default.clone(),
+                })
+                .collect();
+            sources.insert(method_default_key(owner, &method.node.name), parameters);
+        }
+    }
+    sources
 }
 
 /// Retain each declared field's default expression in declaration order, as a constructor's parameter defaults.

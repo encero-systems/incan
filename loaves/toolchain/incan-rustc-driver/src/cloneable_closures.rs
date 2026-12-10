@@ -247,19 +247,20 @@ pub(crate) fn clone_method(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
 /// Check Clone for erased environments and for reusable callbacks that clone an owned capture on each call.
 pub(crate) fn verify_captures(
     tcx: TyCtxt<'_>,
-    plan: &Plan,
+    plan: &crate::adapter::PlanReader,
     verification: &mut crate::adapter::VerifiedExternals,
 ) -> Result<(), PlanError> {
     let clone = callees::clone_method(tcx)?;
     for function in &plan.functions {
-        if closures::constructor(function).is_none() {
+        let Some((lifted, _)) = closures::constructor(function) else {
             continue;
-        }
+        };
+        let lifted = plan.function(lifted);
         let erased = matches!(function.return_type, PlanType::Closure(_));
-        for capture in &function.parameters {
+        for (slot, capture) in function.parameters.iter().enumerate() {
             if !(erased
                 || matches!(
-                    closures::capture_transfer(function, &capture.ty),
+                    closures::capture_transfer(function, lifted, slot),
                     closures::CaptureTransfer::Clone
                 ))
             {

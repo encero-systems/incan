@@ -1,0 +1,21 @@
+# behavior: a mutable method bound to a temporary retains its owned receiver's changes across calls (#1752)
+# expect-stdout:
+#   12
+#   15
+
+model Counter:
+    value: int
+
+    def bump(mut self, step: int) -> int:
+        self.value = self.value + step
+        return self.value
+
+
+def counter() -> Counter:
+    return Counter(value=10)
+
+
+def main() -> None:
+    mut bump = counter().bump
+    println(bump(2))
+    println(bump(3))

@@ -41,7 +41,8 @@ impl Callbacks {
                     compiler.sess.dcx().fatal(message);
                 }
             };
-            let mut item = match declarations::function(plan, function, span) {
+            let lifted = crate::closures::constructor(function).and_then(|(name, _)| plan.function(name));
+            let mut item = match declarations::function(plan, function, lifted, span) {
                 Ok(item) => item,
                 Err(error) => compiler.sess.dcx().fatal(error.to_string()),
             };

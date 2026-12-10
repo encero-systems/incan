@@ -127,7 +127,7 @@ fn block(stmts: ThinVec<ast::Stmt>, span: Span) -> Box<ast::Block> {
 ///
 /// The placeholder selects closure access from the captures. It never runs because [`callback`] replaces its MIR.
 /// Preflight proves the constructor's object kind and exact capture parameters.
-pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Block>> {
+pub fn declaration_body(function: &Function, lifted: Option<&Function>, span: Span) -> Option<Box<ast::Block>> {
     constructor(function)?;
     let (PlanType::Closure(signature)
     | PlanType::ClosureOnce(signature)
@@ -147,7 +147,8 @@ pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Bloc
     let borrows = function
         .parameters
         .iter()
-        .map(|parameter| {
+        .enumerate()
+        .map(|(index, parameter)| {
             let capture = expression(
                 ast::ExprKind::Path(None, ast::Path::from_ident(identifier(&parameter.name, span))),
                 span,
@@ -155,14 +156,13 @@ pub fn declaration_body(function: &Function, span: Span) -> Option<Box<ast::Bloc
             if consumes_environment {
                 return capture;
             }
-            let mutable_capture = exclusive && crate::plan::exclusive_capture(&parameter.ty);
-            let (mode, place) = if mutable_capture {
-                (
+            let (mode, place) = match capture_transfer(function, lifted, index) {
+                CaptureTransfer::Reborrow => (
                     ast::Mutability::Mut,
                     expression(ast::ExprKind::Unary(ast::UnOp::Deref, capture), span),
-                )
-            } else {
-                (ast::Mutability::Not, capture)
+                ),
+                CaptureTransfer::BorrowOwned => (ast::Mutability::Mut, capture),
+                _ => (ast::Mutability::Not, capture),
             };
             expression(ast::ExprKind::AddrOf(ast::BorrowKind::Ref, mode, place), span)
         })
@@ -272,18 +272,42 @@ fn consume_captures(captures: Box<ast::Expr>, span: Span) -> Box<ast::Expr> {
 
 /// How a native callback supplies one environment field to its lifted function.
 pub(crate) enum CaptureTransfer {
+    /// Transfer the capture from a consuming environment.
     Move,
+    /// Reborrow the referent of a stored loan.
     Reborrow,
+    /// Lend the owned receiver's storage for one invocation.
+    BorrowOwned,
+    /// Give a reusable snapshot's lifted call its own owned value.
     Clone,
+    /// Pass an independently copyable value.
     Copy,
 }
 
+/// Match an owned bound receiver with the lifted function's exclusive loan of that exact native carrier.
+pub(crate) fn loans_owned_receiver(owner: &PlanType, input: &PlanType) -> bool {
+    match (owner, input) {
+        (PlanType::Model(owner, name), PlanType::ModelMutRef(input, input_name))
+        | (PlanType::Enum(owner, name), PlanType::EnumMutRef(input, input_name)) => {
+            owner == input && name == input_name
+        }
+        _ => false,
+    }
+}
+
 /// Select capture transfer once for both the callback and its native trait check.
-pub(crate) fn capture_transfer(function: &Function, capture: &PlanType) -> CaptureTransfer {
+pub(crate) fn capture_transfer(function: &Function, lifted: Option<&Function>, slot: usize) -> CaptureTransfer {
+    let capture = &function.parameters[slot].ty;
     if matches!(function.return_type, PlanType::ClosureOnce(_)) {
         CaptureTransfer::Move
     } else if crate::plan::exclusive_capture(capture) {
         CaptureTransfer::Reborrow
+    } else if matches!(function.return_type, PlanType::ExclusiveClosure(_))
+        && lifted
+            .and_then(|callee| callee.parameters.get(slot))
+            .is_some_and(|parameter| loans_owned_receiver(capture, &parameter.ty))
+    {
+        CaptureTransfer::BorrowOwned
     } else if crate::plan::owned_capture(capture.clone()) {
         CaptureTransfer::Clone
     } else {
@@ -295,11 +319,13 @@ pub(crate) fn capture_transfer(function: &Function, capture: &PlanType) -> Captu
 ///
 /// rustc retains the closure's inferred ABI and by-value capture layout. Each call forwards captures followed by
 /// inputs, preserving the lifted result. Reusable environments copy scalars, clone owned snapshots, and reborrow
-/// exclusive captures. Consuming environments move their fields exactly once.
+/// exclusive captures. An exclusive environment can lend an owned receiver in place. Consuming environments
+/// move their fields exactly once.
 pub fn callback<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
     constructor_function: &Function,
+    lifted_function: Option<&Function>,
 ) -> Result<mir::Body<'tcx>, PlanError> {
     let (lifted, count) =
         constructor(constructor_function).ok_or_else(|| PlanError::UnknownCallee(constructor_function.name.clone()))?;
@@ -309,10 +335,12 @@ pub fn callback<'tcx>(
     let span = body.span;
     let environment = body.local_decls[mir::Local::from_usize(1)].ty;
     let consumes_environment = matches!(constructor_function.return_type, PlanType::ClosureOnce(_));
-    let has_exclusive_capture = constructor_function
-        .parameters
-        .iter()
-        .any(|parameter| crate::plan::exclusive_capture(&parameter.ty));
+    let has_exclusive_capture = constructor_function.parameters.iter().enumerate().any(|(slot, _)| {
+        matches!(
+            capture_transfer(constructor_function, lifted_function, slot),
+            CaptureTransfer::Reborrow | CaptureTransfer::BorrowOwned
+        )
+    });
     let closure = if consumes_environment {
         environment
     } else {
@@ -362,11 +390,15 @@ pub fn callback<'tcx>(
             &[mir::ProjectionElem::Field(rustc_abi::FieldIdx::from_usize(index), ty)],
             tcx,
         );
-        let capture_type = &constructor_function.parameters[index].ty;
-        let node = match capture_transfer(constructor_function, capture_type) {
+        let node = match capture_transfer(constructor_function, lifted_function, index) {
             CaptureTransfer::Move => mir::Operand::Move(field),
-            CaptureTransfer::Reborrow => {
-                let (loan, reference) = reborrow_capture(tcx, &mut body, field, ty, span);
+            transfer @ (CaptureTransfer::Reborrow | CaptureTransfer::BorrowOwned) => {
+                let (referent, reference_type) = if matches!(transfer, CaptureTransfer::Reborrow) {
+                    (field.project_deeper(&[mir::ProjectionElem::Deref], tcx), ty)
+                } else {
+                    (field, ty::Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, ty))
+                };
+                let (loan, reference) = borrow_capture(tcx, &mut body, referent, reference_type, span);
                 loans.push(loan);
                 mir::Operand::Move(reference.into())
             }
@@ -404,11 +436,11 @@ pub fn callback<'tcx>(
     Ok(body)
 }
 
-/// Reborrow the referent for this call without moving its capture loan out of the exclusive receiver.
-fn reborrow_capture<'tcx>(
+/// Lend a capture's owned storage or its original referent for the duration of this call.
+fn borrow_capture<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &mut mir::Body<'tcx>,
-    field: mir::Place<'tcx>,
+    referent: mir::Place<'tcx>,
     ty: ty::Ty<'tcx>,
     span: Span,
 ) -> (mir::Statement<'tcx>, mir::Local) {
@@ -418,7 +450,7 @@ fn reborrow_capture<'tcx>(
         mir::BorrowKind::Mut {
             kind: mir::MutBorrowKind::Default,
         },
-        field.project_deeper(&[mir::ProjectionElem::Deref], tcx),
+        referent,
     );
     let loan = mir::Statement::new(
         mir::SourceInfo::outermost(span),

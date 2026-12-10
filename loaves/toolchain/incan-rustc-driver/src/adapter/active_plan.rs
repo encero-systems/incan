@@ -332,7 +332,7 @@ impl PlanReader {
     }
 
     /// Find one active function by its indexed name and borrow the existing slot's value.
-    pub(super) fn function(&self, name: &str) -> Option<&crate::plan::Function> {
+    pub(crate) fn function(&self, name: &str) -> Option<&crate::plan::Function> {
         self.by_name.get(name).map(|position| &*self.plan.functions[*position])
     }
 

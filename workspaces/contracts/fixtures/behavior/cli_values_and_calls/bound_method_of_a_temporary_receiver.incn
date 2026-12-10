@@ -1,0 +1,25 @@
+# behavior: a method read from a temporary receiver binds a callable that owns the receiver (#1752, RFC 128)
+# expect-stdout:
+#   7
+#   9
+#   12
+#   14
+
+model Invoice:
+    total: int
+
+    def send(self, value: int) -> int:
+        return self.total + value
+
+
+def make(total: int) -> Invoice:
+    return Invoice(total=total)
+
+
+def main() -> None:
+    send = make(4).send
+    println(send(3))
+    println(send(value=5))
+    other = make(10).send
+    println(other(2))
+    println(other(value=4))

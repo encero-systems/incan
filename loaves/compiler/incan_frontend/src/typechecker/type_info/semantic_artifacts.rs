@@ -228,6 +228,8 @@ pub struct BoundMethodValue {
     pub method: String,
     /// Whether reading the method lends its receiver exclusively until the value's last use.
     pub mutable: bool,
+    /// Whether the receiver is a temporary the bound value owns, as in `make().send`, instead of a place it lends.
+    pub owned_receiver: bool,
 }
 
 /// One accepted source call's independent inference scope; unresolved and conflicting groups grant no storage.

@@ -1,0 +1,33 @@
+# behavior: a bound method value omits an argument its method declares a default for, by position or by name (#1752, RFC 128)
+# expect-stdout:
+#   6
+#   9
+#   11
+#   9
+#   13
+
+model Invoice:
+    total: int
+
+    def send(self, value: int = 2) -> int:
+        return self.total + value
+
+
+model Ledger:
+    entries: int
+
+    def add(mut self, amount: int = 1) -> int:
+        self.entries = self.entries + amount
+        return self.entries
+
+
+def main() -> None:
+    invoice = Invoice(total=4)
+    send = invoice.send
+    println(send())
+    println(send(5))
+    println(send(value=7))
+    mut ledger = Ledger(entries=8)
+    mut add = ledger.add
+    println(add())
+    println(add(amount=4))

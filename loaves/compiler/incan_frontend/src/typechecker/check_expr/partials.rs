@@ -334,8 +334,8 @@ impl TypeChecker {
         Ok(Some(method_ty))
     }
 
-    /// Read one unambiguous method from an existing value. The receiver supplies its own place and access,
-    /// so only the method's ordinary parameters remain in the callable's signature.
+    /// Read one unambiguous method from a value. A place lends its receiver, while a temporary transfers the
+    /// receiver into the environment. The callable exposes only the method's ordinary parameters.
     pub(super) fn check_bound_method_value(
         &mut self,
         base: &Spanned<Expr>,
@@ -343,7 +343,8 @@ impl TypeChecker {
         member: &str,
         span: Span,
     ) -> Option<ResolvedType> {
-        if !self.partial_receiver_is_a_value_place(base) {
+        let owned_receiver = Self::bound_method_receiver_is_temporary(base);
+        if !owned_receiver && !self.partial_receiver_is_a_value_place(base) {
             return None;
         }
         let (owner, arguments) = match receiver {
@@ -360,7 +361,7 @@ impl TypeChecker {
         let identity = target.info.identity.clone()?;
         let mutable = mode == Receiver::Mutable;
         self.refuse_inaccessible_method(&target.method, &target.info, receiver, span);
-        if mutable {
+        if mutable && !owned_receiver {
             self.refuse_write_through_read_only_binding(base, span);
         }
         self.note_native_borrow_body();
@@ -370,6 +371,7 @@ impl TypeChecker {
             BoundMethodValue {
                 method: target.method,
                 mutable,
+                owned_receiver,
             },
         );
         if mutable {
@@ -446,6 +448,16 @@ impl TypeChecker {
             &bindings,
         );
         ResolvedType::Function(params, Box::new(ret))
+    }
+
+    /// Whether a bound method's receiver is the result of a call: a temporary the bound value owns, evaluated once when
+    /// the method is read, instead of a place it lends.
+    fn bound_method_receiver_is_temporary(base: &Spanned<Expr>) -> bool {
+        match &base.node {
+            Expr::Call(..) | Expr::MethodCall(..) => true,
+            Expr::Paren(inner) => Self::bound_method_receiver_is_temporary(inner),
+            _ => false,
+        }
     }
 
     /// Return whether a local partial's target base names a value the partial can hold: a local, `self`, or a field

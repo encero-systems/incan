@@ -376,10 +376,13 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
                     Ok(body) => tcx.alloc_steal_mir(body),
                     Err(error) => refuse(tcx, error),
                 },
-                (None, Some(function)) => match crate::closures::callback(tcx, def, function) {
-                    Ok(body) => tcx.alloc_steal_mir(body),
-                    Err(error) => refuse(tcx, error),
-                },
+                (None, Some(function)) => {
+                    let lifted = crate::closures::constructor(function).and_then(|(name, _)| plan.function(name));
+                    match crate::closures::callback(tcx, def, function, lifted) {
+                        Ok(body) => tcx.alloc_steal_mir(body),
+                        Err(error) => refuse(tcx, error),
+                    }
+                }
                 (None, None) => (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def),
             }
         }

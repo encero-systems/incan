@@ -451,6 +451,9 @@ impl TypeChecker {
                 Some("A closure that captures local values".to_string())
             }
             Expr::Partial(_) => Some("A local partial, which holds its presets,".to_string()),
+            Expr::Field(..) if self.type_info.expressions.bound_method_values.contains_key(&expr.span) => {
+                Some("A method read, which borrows its receiver,".to_string())
+            }
             Expr::Ident(name) => {
                 let symbol = self.lookup_symbol(name)?;
                 (matches!(symbol.kind, SymbolKind::Variable(_))

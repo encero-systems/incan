@@ -296,7 +296,8 @@ impl Builder<'_> {
         })
     }
 
-    /// A bound method always lends its actual receiver place. It cannot snapshot the receiver or upgrade a loan.
+    /// A place lends its receiver to the bound callable. A temporary is evaluated once and transfers into the
+    /// bound callable together with any dependencies carried by its value.
     fn evaluate_method_capture(
         &mut self,
         expression: &Spanned<Expr>,
@@ -308,7 +309,39 @@ impl Builder<'_> {
                 reason: "bound method expression has no receiver".into(),
             });
         };
-        let mutable = self.checker.type_info.expressions.bound_method_values[&expression.span].mutable;
+        let selected = &self.checker.type_info.expressions.bound_method_values[&expression.span];
+        let mutable = selected.mutable;
+        if selected.owned_receiver {
+            let result = if let Some(result) = self.retained_result(receiver, incoming.clone(), false)? {
+                result
+            } else {
+                RetainedResult {
+                    incoming: self.expression(receiver, incoming, true)?,
+                    loans: Vec::new(),
+                }
+            };
+            let mut captured = EvaluatedCaptures {
+                incoming: result.incoming,
+                identities: Vec::new(),
+                borrowed: Vec::new(),
+                loans: Vec::new(),
+                reads: Vec::new(),
+                snapshot_candidates: Vec::new(),
+                consumes_environment: false,
+            };
+            for loan in result.loans {
+                let source = &self.graph.loans[loan.0].source;
+                let Root::Binding(identity) = &source.root else {
+                    continue;
+                };
+                captured.borrowed.push(Path {
+                    place: source.clone(),
+                    through: Some(loan),
+                });
+                captured.loans.push((identity.clone(), loan));
+            }
+            return Ok(captured);
+        }
         let source = self.place(receiver)?;
         let Root::Binding(identity) = &source.place.root else {
             return Err(Unavailable {

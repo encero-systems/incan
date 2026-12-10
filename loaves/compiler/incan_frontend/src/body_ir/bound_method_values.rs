@@ -1,6 +1,7 @@
 //! Instance method reads retain the receiver place and the selected declaration.
 
 use super::args::fixed_elements;
+use super::collect::method_default_key;
 use super::{BodyBuilder, HirSourceSpan, IncanCallableParamKind, IncanType, SemanticSourceTargetKind, ast, bir};
 
 impl BodyBuilder<'_, '_> {
@@ -16,6 +17,7 @@ impl BodyBuilder<'_, '_> {
         let selected = self.type_info.expressions.bound_method_values.get(&expression.span)?;
         let method = selected.method.clone();
         let mutable = selected.mutable;
+        let owned_receiver = selected.owned_receiver;
         let canonical = self
             .type_info
             .resolved_identity(expression.span)
@@ -27,21 +29,34 @@ impl BodyBuilder<'_, '_> {
         };
         let capture = self.lower_expr_to_place(receiver, scope, out);
         let receiver_type = self.resolve_ty(receiver.span);
+        let defaults = match &receiver_type {
+            IncanType::Named(owner) | IncanType::Generic { base: owner, .. } => self
+                .function_default_sources
+                .get(&method_default_key(owner, &method))
+                .cloned(),
+            _ => None,
+        };
         let frame_scope = self.new_scope(Some(scope), span);
-        let receiver_local = self.new_temp(receiver_type, frame_scope, span);
+        let receiver_local = self.new_temp(receiver_type.clone(), frame_scope, span);
         self.locals[receiver_local.index()].origin = bir::LocalOrigin::Captured;
         let receiver_access = if mutable {
             bir::OwnershipFact::MutBorrow
         } else {
             bir::OwnershipFact::Borrow
         };
-        let captured = bir::Operand::place(capture, receiver_access, false);
+        // A temporary receiver moves into the closure, which owns it; a place stays lent.
+        let captured = if owned_receiver {
+            bir::Operand::place(capture, bir::OwnershipFact::Move, true)
+        } else {
+            bir::Operand::place(capture, receiver_access, false)
+        };
         let mut arguments = vec![bir::Operand::place(
             bir::Place::from_local(receiver_local),
             receiver_access,
             false,
         )];
         let mut parameters = Vec::with_capacity(params.len());
+        let declared_defaults: Vec<bool> = params.iter().map(|parameter| parameter.has_default).collect();
         for parameter in params {
             let storage = match parameter.kind {
                 IncanCallableParamKind::Normal => parameter.ty.clone(),
@@ -73,6 +88,27 @@ impl BodyBuilder<'_, '_> {
                 native_owned: parameter.native_owned,
                 input_access: parameter.input_access,
             });
+        }
+        // Deferred defaults may introduce temporaries; every parameter must already occupy its declaration slot.
+        for (index, parameter) in parameters.iter_mut().enumerate() {
+            let sourced = defaults
+                .as_ref()
+                .and_then(|defaults| defaults.get(index))
+                .map(|source| self.lower_callable_default(source.default.as_ref(), frame_scope));
+            parameter.default = match sourced {
+                Some(bir::CallableParamDefault::Required) | None if declared_defaults[index] => {
+                    bir::CallableParamDefault::Unsupported {
+                        span,
+                        description: format!(
+                            "bound method {method} declares a default Body IR could not source (receiver {:?}, parameter {index}, sources found: {})",
+                            receiver_type,
+                            defaults.is_some()
+                        ),
+                    }
+                }
+                Some(default) => default,
+                None => bir::CallableParamDefault::Required,
+            };
         }
         let target = bir::MethodTarget {
             native_trait_delegation: None,

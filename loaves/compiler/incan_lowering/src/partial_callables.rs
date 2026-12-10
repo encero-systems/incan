@@ -32,8 +32,8 @@ pub fn default_flags(parameters: &[CallableParam]) -> Vec<bool> {
         .collect()
 }
 
-/// Insert a `bool` supplied flag before each input whose parameter carries a default.
-pub fn with_supplied_flags(signature: &[PlanType], flags: &[bool]) -> Result<Vec<PlanType>, String> {
+/// Use the direct closure ABI for defaults, peeling an erased signature's presence slot before adding its flag.
+pub fn with_supplied_flags(builder: &Builder, signature: &[PlanType], flags: &[bool]) -> Result<Vec<PlanType>, String> {
     if signature.len() != flags.len() + 1 {
         return Err("invalid Body IR partial callable signature".into());
     }
@@ -41,6 +41,10 @@ pub fn with_supplied_flags(signature: &[PlanType], flags: &[bool]) -> Result<Vec
     for (flag, input) in flags.iter().zip(signature) {
         if *flag {
             expanded.push(PlanType::Bool);
+            if let Some((_, payload)) = crate::callable_optionals::optional_slot(builder, input) {
+                expanded.push(payload);
+                continue;
+            }
         }
         expanded.push(input.clone());
     }
@@ -196,7 +200,10 @@ pub fn bind_defaulted_parameter(
 ) -> Result<(), String> {
     let slot = table_position(destination);
     if list_parameter_type(&lifted.locals[slot].ty, false) != ty {
-        return Err("invalid Body IR closure argument type".into());
+        return Err(format!(
+            "invalid Body IR default argument type: expected {:?}, found {ty:?}",
+            lifted.locals[slot].ty
+        ));
     }
     lifted.locals[slot].ty = ty.clone();
     let mut holder = -1;
@@ -308,6 +315,9 @@ fn default_value(
             }
             call_argument_operand(lifted, &computation.result, ty, span, false, IncanInputAccess::Inferred)
         }
-        _ => Err("unsupported Body IR partial parameter default".into()),
+        CallableParamDefault::Unsupported { description, .. } => {
+            Err(format!("unsupported Body IR partial parameter default: {description}"))
+        }
+        CallableParamDefault::Required => Err("unsupported Body IR partial parameter default".into()),
     }
 }
