@@ -253,6 +253,9 @@ def test_generated_stored_members() -> Result[None, str]:
     stored.__walk__(walker)?
     assert walker.values == ["hidden", "public"]
     shape = StoredNames.__shape__()
+    assert shape.identity is None
+    assert shape.selector is None
+    assert shape.spelling is not None
     assert [str(field.name) for field in shape.fields] == ["x", "z"]
 
     mut source = TextSource(text="stored", restore_fields=true)
@@ -277,6 +280,10 @@ model IndependentFields:
     pub z: int
 
 
+model NarrowInteger:
+    pub value: i8
+
+
 @derive(Validate)
 model ValidatedText:
     pub text: str
@@ -294,12 +301,14 @@ def test_generated_optional_layers_and_absence() -> Result[None, str]:
     missing = restore_stored[LayeredField, str, TextSource](absent)?
     assert missing.value.is_none()
 
-    mut present = TextSource(text="", restore_fields=true, optional_layers=0, number=Some(i128(7)))
+    mut present = TextSource(text="", restore_fields=true, optional_layers=0, number=Some(7i128))
     outer_none = restore_stored[LayeredField, str, TextSource](present)?
     assert outer_none.value.is_none()
     present.optional_layers = 1
     inner_none = restore_stored[LayeredField, str, TextSource](present)?
-    assert inner_none.value == Some(None)
+    match inner_none.value:
+        Some(inner) => assert inner.is_none()
+        None => return Err("missing outer optional layer")
     present.optional_layers = 2
     both_present = restore_stored[LayeredField, str, TextSource](present)?
     assert both_present.value == Some(Some(7))
@@ -308,6 +317,14 @@ def test_generated_optional_layers_and_absence() -> Result[None, str]:
     match restore_stored[LayeredField, str, TextSource](present):
         Ok(_) => return Err("unavailable optional field returned a model")
         Err(error) => assert error == "input:1: optional read"
+
+    mut integer = TextSource(text="", restore_fields=true, number=Some(127i128))
+    admitted = restore_stored[NarrowInteger, str, TextSource](integer)?
+    assert admitted.value == 127i8
+    integer.number = Some(128i128)
+    match restore_stored[NarrowInteger, str, TextSource](integer):
+        Ok(_) => return Err("out-of-range integer returned a model")
+        Err(error) => assert error == "input:1: range i8"
     return Ok(None)
 
 
@@ -338,4 +355,45 @@ def test_generated_final_validation() -> Result[None, str]:
     match source.validation_failure:
         Some(error) => assert str(error) == str(ValidationError("invalid stored text"))
         None => return Err("missing original ValidationError")
+    return Ok(None)
+
+
+model EmptyDefault:
+    pub labels: list[str] = []
+
+
+model CurrentDefault:
+    pub label: str = "current"
+
+
+def test_generated_default_policy() -> Result[None, str]:
+    """The source controls absent defaults and a present value always wins."""
+    mut allowed = TextSource(text="", allow_empty_default=true)
+    empty = restore_stored[EmptyDefault, str, TextSource](allowed)?
+    assert len(empty.labels) == 0
+
+    mut required = TextSource(text="", allow_empty_default=true)
+    match restore_stored[CurrentDefault, str, TextSource](required):
+        Ok(_) => return Err("required field accepted without source permission")
+        Err(error) => assert error == "input:1: missing label"
+
+    mut present = TextSource(text="stored", restore_fields=true)
+    existing = restore_stored[CurrentDefault, str, TextSource](present)?
+    assert existing.label == "stored"
+    return Ok(None)
+
+
+model GeneratedReferences:
+    values: list[ReferenceValue] = []
+
+
+def test_generated_walk_borrows_a_large_list() -> Result[None, str]:
+    """Visit every reference and count the walker-owned output independently."""
+    mut values: list[ReferenceValue] = []
+    for _ in range(4096):
+        values.append(ReferenceValue(identity=b"nested"))
+    stored = GeneratedReferences(values=values)
+    mut walker = ReferenceCollector(identities=[])
+    stored.__walk__(walker)?
+    assert len(walker.identities) == 4096
     return Ok(None)

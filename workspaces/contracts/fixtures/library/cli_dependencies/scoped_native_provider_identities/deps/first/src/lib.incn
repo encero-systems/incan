@@ -29,6 +29,14 @@ pub model Node:
     pub children: list[Node]
 
 
+pub model Moved [renamed_from { name=["old.Legacy", "Interim"], since="0.6" }]:
+    pub item: Item
+
+
+pub model Original [renamed_from { name="Legacy", since="0.6" }]:
+    pub item: Item
+
+
 pub model Record:
     pub item: Item
     hidden: bool = false

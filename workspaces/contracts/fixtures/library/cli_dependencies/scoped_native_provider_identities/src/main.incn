@@ -2,13 +2,40 @@
 # expect-stdout:
 #   11,22,33,44,55
 
-from pub::first import Record as LeftRecord, Node, own_selector as left_selector
+from pub::first import Record as LeftRecord, Moved, Node, Original, own_selector as left_selector
 from pub::second import Record as RightRecord, own_selector as right_selector
 from pub::first import make as make_first
 from pub::second import make as make_second
 from pub::folded_left import make as make_folded_left
 from pub::folded_right import make as make_folded_right
 from pub::longest import make as make_longest
+
+
+def assert_complete_shape() -> None:
+    """Follow all the selectors even when a value has no children, and retain the original declaration paths."""
+    shape = LeftRecord.__shape__()
+    assert shape.identity is not None
+    assert len(shape.fields) == 9
+    assert [selected(item.selector) for item in shape.declarations] == [
+        "enum@4562ae4736ec",
+        "enum@a56613f0bb37<record@6ba6d2cdde1c>",
+        "enum@f9da9eaca86f",
+        "record@2c40b8ba0f28<i64>",
+        "record@2c40b8ba0f28<list<record@6ba6d2cdde1c>>",
+        "record@6ba6d2cdde1c",
+        "record@e598a76e434e",
+    ]
+    for item in shape.declarations:
+        assert len(item.declarations) == 0
+    node = Node.__shape__()
+    assert len(node.declarations) == 0
+    assert "backref<1>" in selected(node.spelling)
+    moved = Moved.__shape__()
+    original = Original.__shape__()
+    assert selected(moved.selector) == "record@0526e96620fe"
+    assert selected(original.selector) == "record@240dff0ee816"
+    assert str(moved.renamed_from[0]) == "old.Legacy"
+    assert str(original.renamed_from[0]) == "Legacy"
 
 
 def selected(value: Option[FrozenStr]) -> str:
@@ -38,4 +65,5 @@ def main() -> None:
     assert selected(first_fields[7].stored_type) == "enum@4562ae4736ec"
     assert left_selector() == selected(first_fields[0].stored_type)
     assert right_selector() == selected(second_fields[0].stored_type)
+    assert_complete_shape()
     println(f"{first.value},{second.value},{folded_left.value},{folded_right.value},{longest.value}")

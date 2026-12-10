@@ -1,4 +1,4 @@
-# behavior: field metadata for an imported model builds by value, by type and through a type parameter while only its complete stored shape includes private fields (#2519)
+# behavior: imported models expose public field metadata and round-trip private state through generated hooks (#2519)
 # expect-stdout:
 #   type_:type, balance:balance, external_id:externalId, title:title
 #   type_:type, balance:balance, external_id:externalId, title:title
@@ -8,7 +8,10 @@
 #   type_:82244417f956:true:email, balance:00d8d3f11739:false:mail,cached_at, title:aaf232064610:true:
 
 from std.primitives import copy_frozen_bytes, hexlify
-from pub::catalog import Account, local_fields, local_record_metadata, metadata
+from pub::catalog import (
+    Account, PreviousVersionedRow, StoredChoice, StoredEnvelope, StoredLabel, StoredRow, VersionedRow, decode, encode,
+    local_fields, local_record_metadata, metadata, write_identified,
+)
 from std.reflection import FieldInfo, LifecycleInfo, ShapeInfo
 
 
@@ -44,6 +47,64 @@ def assert_stored_shape() -> None:
     assert ["hidden"] == [str(field.name) for field in generic.fields if field.position == 4]
 
 
+def assert_library_codec() -> Result[None, str]:
+    """Use a package's own codec and the generated hooks for containing and nested types."""
+    envelope_shape = StoredEnvelope.__shape__()
+    assert envelope_shape.identity is None
+    assert envelope_shape.selector is None
+    assert envelope_shape.spelling is not None
+    assert len(envelope_shape.fields) == 1
+    for field in envelope_shape.fields:
+        assert field.stored_type is None
+    assert len(envelope_shape.declarations) == 0
+    assert [str(name) for name in envelope_shape.renamed_from] == ["old.Envelope", "InterimEnvelope"]
+    assert envelope_shape.renamed_from_lifecycle == Some(LifecycleInfo(since="0.6"))
+    enum_shape = StoredChoice.__shape__()
+    assert enum_shape.renamed_from[0] == "OldChoice"
+    assert enum_shape.renamed_from_lifecycle == Some(LifecycleInfo(since="0.6"))
+    for variant in enum_shape.variants:
+        if variant.name == "Empty":
+            assert variant.renamed_from[0] == "Missing"
+            assert variant.renamed_from_lifecycle == Some(LifecycleInfo(since="0.6", issue="retention"))
+
+    stored = StoredEnvelope(values=[
+        StoredRow(option=Some(StoredChoice.Selected(StoredLabel("public")))),
+        StoredRow(option=None),
+    ])
+    mut untouched: list[str] = []
+    match write_identified(stored, untouched):
+        Ok(_) => return Err("bare package model acquired a persistent selector")
+        Err(error) => assert error == "unidentified field values"
+    assert len(untouched) == 0
+
+    encoded = encode(stored)?
+    assert "retained" in encoded
+    restored = decode[StoredEnvelope](encoded)?
+    assert encode(restored)? == encoded
+
+    previous_shape = PreviousVersionedRow.__shape__()
+    current_shape = VersionedRow.__shape__()
+    assert [field.identity for field in previous_shape.fields] == [field.identity for field in current_shape.fields]
+    assert [field.position for field in previous_shape.fields] != [field.position for field in current_shape.fields]
+    previous = encode(PreviousVersionedRow(name="original"))?
+    assert "previous" in previous
+    assert "current" in encode(VersionedRow(name="original"))?
+    assert encode(decode[VersionedRow](previous)?)? == previous
+
+    pair = (StoredLabel("first"), StoredChoice.Empty)
+    encoded_pair = encode(pair)?
+    assert encoded_pair == ["tuple", "text", "first", "variant:Empty", "end variant", "end sequence"]
+    decoded_pair = decode[tuple[StoredLabel, StoredChoice]](encoded_pair)?
+    assert encode(decoded_pair)? == encoded_pair
+    match decode[tuple[StoredLabel, StoredChoice]](["tuple", "text", "first", "end sequence"]):
+        Ok(_) => return Err("truncated tuple returned a value")
+        Err(error) => assert error == "stored tuple has fewer values than its checked type"
+    match decode[StoredChoice](["variant:unknown", "end variant"]):
+        Ok(_) => return Err("unknown variant returned a value")
+        Err(error) => assert error == "unknown variant variant:unknown"
+    return Ok(None)
+
+
 def main() -> None:
     """Read the provider and consumer views of one imported model."""
     account = Account(type="savings", externalId="external")
@@ -61,3 +122,6 @@ def main() -> None:
     println(", ".join(local_record_metadata()))
     println(", ".join(record_metadata_by_type[Account]()))
     assert_stored_shape()
+    match assert_library_codec():
+        Ok(_) => pass
+        Err(error) => assert false, error

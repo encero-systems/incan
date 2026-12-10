@@ -1,0 +1,249 @@
+"""A package-owned tagged text format using only the ordinary reflection protocols."""
+
+from std.reflection import (
+    DecimalValue, FieldInfo, Reconstruct, SequenceKind, ShapeInfo, Source, VariantInfo, Walk, Walker,
+)
+
+
+pub def encode[T with Walk](value: T) -> Result[list[str], str]:
+    """Record the complete typed stream using the codec's own tags."""
+    mut writer = TokenWriter(tokens=[])
+    value.__walk__(writer)?
+    return Ok(writer.tokens)
+
+
+pub def write_identified[T with Walk](value: T, mut tokens: list[str]) -> Result[None, str]:
+    """Check persistent field and declaration selectors before writing anything."""
+    shape = ShapeInfo.of[T]()
+    for field in shape.fields:
+        if field.stored_type is None:
+            return Err("unidentified field " + str(field.name))
+    if shape.selector is None:
+        return Err("unidentified model " + str(shape.name))
+    encoded = encode(value)?
+    for token in encoded:
+        tokens.append(token)
+    return Ok(None)
+
+
+pub def decode[T with Reconstruct](tokens: list[str]) -> Result[T, str]:
+    """Read exactly one typed value and reject trailing input."""
+    mut source = TokenSource(tokens=tokens)
+    value = T.__reconstruct__(source)?
+    if source.offset != len(tokens):
+        return Err("trailing text")
+    return Ok(value)
+
+
+class TokenWriter with Walker[str]:
+    """Append tags and scalar values in the order the checked value visits them."""
+
+    pub tokens: list[str]
+
+    def str(mut self, value: str) -> Result[None, str]:
+        """Emit a string token after its tag."""
+        self.tokens.append("text")
+        self.tokens.append(value.clone())
+        return Ok(None)
+
+    def none(mut self) -> Result[None, str]:
+        """Emit the absent optional tag."""
+        self.tokens.append("none")
+        return Ok(None)
+
+    def some[V with Walk](mut self, value: V) -> Result[None, str]:
+        """Emit a present optional tag and then walk the typed payload."""
+        self.tokens.append("some")
+        return value.__walk__(self)
+
+    def begin_model(mut self, shape: ShapeInfo) -> Result[None, str]:
+        """Name the model selected by this format."""
+        self.tokens.append("model:" + str(shape.name))
+        return Ok(None)
+
+    def end_model(mut self) -> Result[None, str]:
+        """Close a model frame."""
+        self.tokens.append("end model")
+        return Ok(None)
+
+    def begin_variant(mut self, info: VariantInfo) -> Result[None, str]:
+        """Name the selected enum alternative."""
+        self.tokens.append("variant:" + str(info.name))
+        return Ok(None)
+
+    def end_variant(mut self) -> Result[None, str]:
+        """Close the alternative's payload."""
+        self.tokens.append("end variant")
+        return Ok(None)
+
+    def begin_sequence(mut self, kind: SequenceKind, length: int) -> Result[None, str]:
+        """Distinguish list and tuple frames."""
+        match kind:
+            SequenceKind.List => self.tokens.append("list")
+            SequenceKind.Tuple => self.tokens.append("tuple")
+            SequenceKind.Set => return Err("set is unsupported")
+        return Ok(None)
+
+    def end_sequence(mut self) -> Result[None, str]:
+        """Close the current sequence frame."""
+        self.tokens.append("end sequence")
+        return Ok(None)
+
+
+class TokenSource with Source[str]:
+    """Read the selected tagged text frame under a single cursor."""
+
+    pub tokens: list[str]
+    pub offset: int = 0
+
+    def next(mut self) -> Result[str, str]:
+        """Consume the next token or report exact exhaustion."""
+        if self.offset >= len(self.tokens):
+            return Err("unexpected end")
+        value = self.tokens[self.offset]
+        self.offset += 1
+        return Ok(value)
+
+    def tag(mut self, expected: str) -> Result[None, str]:
+        """Consume one required tag before decoding its content."""
+        actual = self.next()?
+        if expected != actual:
+            return Err("expected " + expected + ", found " + actual)
+        return Ok(None)
+
+    def str(mut self) -> Result[str, str]:
+        """Read a tagged string."""
+        self.tag("text")?
+        return self.next()
+
+    def some[V with Reconstruct](mut self) -> Result[Option[V], str]:
+        """Decode the optional layer before reading a present payload."""
+        marker = self.next()?
+        if marker == "none":
+            return Ok(None)
+        if marker != "some":
+            return Err("invalid optional marker")
+        return Ok(Some(V.__reconstruct__(self)?))
+
+    def begin_model(mut self, shape: ShapeInfo) -> Result[None, str]:
+        """Require the model the consumer selected."""
+        return self.tag("model:" + str(shape.name))
+
+    def field[V with Reconstruct](mut self, info: FieldInfo) -> Result[Option[V], str]:
+        """Read the present field through its own checked reconstruction."""
+        return Ok(Some(V.__reconstruct__(self)?))
+
+    def end_model(mut self) -> Result[None, str]:
+        """Require exact model-frame consumption."""
+        return self.tag("end model")
+
+    def begin_variant(mut self, shape: ShapeInfo) -> Result[VariantInfo, str]:
+        """Read the variant against the alternatives declared by the requested type."""
+        tag = self.next()?
+        for info in shape.variants:
+            if tag == "variant:" + str(info.name):
+                return Ok(info)
+        return Err("unknown variant " + tag)
+
+    def end_variant(mut self) -> Result[None, str]:
+        """Require exact variant payload consumption."""
+        return self.tag("end variant")
+
+    def begin_sequence(mut self, kind: SequenceKind) -> Result[None, str]:
+        """Require the marker matching the requested sequence kind."""
+        match kind:
+            SequenceKind.List => return self.tag("list")
+            SequenceKind.Tuple => return self.tag("tuple")
+            SequenceKind.Set => return Err("set is unsupported")
+
+    def element[V with Reconstruct](mut self) -> Result[Option[V], str]:
+        """Lend the end marker to the frame closer or read the next typed item."""
+        if self.offset >= len(self.tokens):
+            return Err("missing sequence end")
+        if self.tokens[self.offset] == "end sequence":
+            return Ok(None)
+        return Ok(Some(V.__reconstruct__(self)?))
+
+    def end_sequence(mut self) -> Result[None, str]:
+        """Consume the selected sequence's end marker."""
+        return self.tag("end sequence")
+
+    def bool(mut self) -> Result[bool, str]:
+        """Refuse an unsupported value kind."""
+        return Err("bool is unsupported")
+
+    def bytes(mut self) -> Result[bytes, str]:
+        """Refuse an unsupported value kind."""
+        return Err("bytes are unsupported")
+
+    def integer(mut self) -> Result[i128, str]:
+        """Refuse an unsupported value kind."""
+        return Err("integer is unsupported")
+
+    def unsigned(mut self) -> Result[u128, str]:
+        """Refuse an unsupported value kind."""
+        return Err("unsigned is unsupported")
+
+    def float(mut self) -> Result[f64, str]:
+        """Refuse an unsupported value kind."""
+        return Err("float is unsupported")
+
+    def decimal(mut self) -> Result[DecimalValue, str]:
+        """Refuse an unsupported value kind."""
+        return Err("decimal is unsupported")
+
+    def none(mut self) -> Result[None, str]:
+        """Read a unit value encoded as an empty optional layer."""
+        return self.tag("none")
+
+    def begin_dict(mut self) -> Result[None, str]:
+        """Refuse an unsupported value kind."""
+        return Err("dict is unsupported")
+
+    def entry[K with Reconstruct, V with Reconstruct](mut self) -> Result[Option[tuple[K, V]], str]:
+        """Refuse an unsupported value kind."""
+        return Err("entry is unsupported")
+
+    def end_dict(mut self) -> Result[None, str]:
+        """Refuse an unsupported value kind."""
+        return Err("dict is unsupported")
+
+    def member(mut self) -> Result[FrozenStr, str]:
+        """Refuse an unsupported value kind."""
+        return Err("union is unsupported")
+
+    def reference(mut self, kind: FrozenStr) -> Result[FrozenBytes, str]:
+        """Refuse an unsupported value kind."""
+        return Err("references are unsupported")
+
+    def missing(mut self, info: FieldInfo) -> str:
+        """Identify the missing value by its checked declaration."""
+        return "missing " + str(info.name)
+
+    def takes_default(self, info: FieldInfo) -> bool:
+        """Require every field declared by the requested text frame."""
+        return false
+
+    def invalid(mut self, error: ValidationError) -> str:
+        """Convert failed final-state validation into a codec error."""
+        return str(error)
+
+    def collects(self) -> bool:
+        """Stop at the first unreadable token because subsequent positions are uncertain."""
+        return false
+
+    def collected(self) -> Option[str]:
+        """There is no retained error list under this source's fail-fast policy."""
+        return None
+
+    def malformed(mut self, reason: str) -> str:
+        """Retain the compiler-provided explanation in the codec's own error channel."""
+        return reason
+
+    def numeric_range(mut self, requested_type: FrozenStr) -> str:
+        """Identify the declared type that cannot hold the read number."""
+        return "range " + str(requested_type)
+
+    def shape_mismatch(mut self, expected: FrozenStr, actual: FrozenStr) -> str:
+        """Retain both shape names for a format mismatch."""
+        return "expected " + str(expected) + ", found " + str(actual)

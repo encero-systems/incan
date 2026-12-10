@@ -1,3 +1,5 @@
+pub from crate.token_codec import encode, decode, write_identified
+pub from crate.previous_storage import VersionedRow as PreviousVersionedRow
 from std.primitives import copy_frozen_bytes, hexlify
 from std.primitives.reflection import FieldInfo
 
@@ -29,3 +31,27 @@ pub def local_record_metadata() -> list[str]:
 pub def metadata() -> FrozenList[FieldInfo]:
     """Return the actual primitive-owned records across the provider boundary."""
     return Account.__fields__()
+
+
+pub type StoredLabel = newtype str
+
+
+pub enum StoredChoice [renamed_from { name="OldChoice", since="0.6" }]:
+    Selected(StoredLabel)
+    Empty [renamed_from { name="Missing", since="0.6", issue="retention" }]
+
+
+pub model StoredRow:
+    pub option: Option[StoredChoice]
+    private_label: str = "retained"
+
+
+pub model StoredEnvelope [renamed_from { name=["old.Envelope", "InterimEnvelope"], since="0.6" }]:
+    pub values: list[StoredRow]
+
+
+pub model VersionedRow:
+    """Current stored row with a reordered and renamed private field and a different default."""
+
+    pub name: str
+    stored_label [renamed_from=["private_label"]]: str = "current"

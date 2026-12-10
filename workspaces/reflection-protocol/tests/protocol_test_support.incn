@@ -63,7 +63,7 @@ pub class RecordingWalker with Walker[str]:
         """Record values in order or propagate the unchanged test failure."""
         if self.refuse:
             return Err("located failure")
-        self.values.append(value)
+        self.values.append(value.clone())
         return Ok(None)
 
 
@@ -82,6 +82,7 @@ pub class TextSource with Source[str]:
     pub failures: list[str] = []
     pub validation_failure: Option[ValidationError] = None
     pub restore_fields: bool = false
+    pub allow_empty_default: bool = false
     pub optional_layers: int = -1
     pub number: Option[i128] = None
     pub collect_failures: bool = true
@@ -197,8 +198,8 @@ pub class TextSource with Source[str]:
         return self.malformed("missing " + str(info.name))
 
     def takes_default(self, info: FieldInfo) -> bool:
-        """No missing field is repaired by a current constructor default."""
-        return false
+        """Permit an explicitly empty collection when the fixture enables compatible defaults."""
+        return self.allow_empty_default and info.default_is_empty
 
     def invalid(mut self, error: ValidationError) -> str:
         """Retain this scalar source's final validation error separately from the diagnostic summary."""
