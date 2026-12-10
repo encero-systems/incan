@@ -43,7 +43,8 @@ pub class TextValue with Walk, Reconstruct:
 
     def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
         """Pass the actual typed string to the selected walker."""
-        return walker.str(text_view(self.text))
+        value = text_view(self.text)
+        return walker.str(value)
 
     @staticmethod
     def __shape__() -> ShapeInfo:

@@ -58,10 +58,7 @@ def test_all_scalar_defaults() -> Result[None, str]:
     """An otherwise empty adopter accepts every declared scalar protocol member."""
     mut walker = QuietWalker()
     walker.bool(true)?
-    text = "text"
-    octets = b"bytes"
-    walker.str(text_view(text))?
-    walker.bytes(byte_view(octets))?
+    walk_scalar_views(walker)?
     walker.integer(-170141183460469231731687303715884105728)?
     walker.unsigned(340282366920938463463374607431768211455)?
     walker.float(1.5)?
@@ -71,6 +68,16 @@ def test_all_scalar_defaults() -> Result[None, str]:
     walker.member("string")?
     walker.reference("record", b"identity")?
     return Ok(None)
+
+
+def walk_scalar_views(mut walker: QuietWalker) -> Result[None, str]:
+    """Keep the owners of the scalar views alive through each callback."""
+    text = "text"
+    octets = b"bytes"
+    text_input = text_view(text)
+    bytes_input = byte_view(octets)
+    walker.str(text_input)?
+    return walker.bytes(bytes_input)
 
 
 def test_manual_reconstruction_and_errors() -> Result[None, str]:
@@ -252,7 +259,8 @@ model WrittenValue with Reconstruct:
     def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
         """Use the written scalar representation through the inherited Walk slot."""
         text = "written " + self.value
-        return walker.str(text_view(text))
+        value = text_view(text)
+        return walker.str(value)
 
     @staticmethod
     def __shape__() -> ShapeInfo:

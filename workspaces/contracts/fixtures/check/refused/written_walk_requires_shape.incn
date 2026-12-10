@@ -7,4 +7,5 @@ model Text:
     pub value: str
 
     def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
-        return walker.str(text_view(self.value))
+        value = text_view(self.value)
+        return walker.str(value)

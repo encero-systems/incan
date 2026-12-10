@@ -1,4 +1,4 @@
-# behavior: the primitive and convenient reflection imports share handwritten protocols with recursive defaults and the same scalar slots for owned and baked values
+# behavior: reflection imports share recursive defaults and the scalar slots for owned and baked values
 # expect-stdout-contains:
 #   test_reflection_protocol.incn::test_public_recursive_walker PASSED
 #   test_reflection_protocol.incn::test_checked_decimal_carrier PASSED
@@ -48,7 +48,8 @@ class StoredText with Walk:
 
     def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
         """Send the text through the supplied mutable walker."""
-        return walker.str(text_view(self.value))
+        value = text_view(self.value)
+        return walker.str(value)
 
     @staticmethod
     def __shape__() -> ShapeInfo:
