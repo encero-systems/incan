@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::CalleeKind;
 use incan_semantics_core::body_ir::{
-    BodyIrModule, DecoratedBinding, EnumDeclaration, NominalDeclaration, StaticDeclaration, ValueEnumDeclaration,
+    BodyIrModule, DecoratedBinding, EnumDeclaration, NominalDeclaration, StaticDeclaration, StaticInitializer,
+    ValueEnumDeclaration,
 };
 use incan_semantics_core::executable_representation::ExecutableDiagnosticFacts;
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
@@ -35,6 +36,7 @@ pub struct ProgramContext {
     pub member_owners: Arc<BTreeMap<CanonicalSymbolId, String>>,
     /// This immutable copy keeps the specialized module's order, so the checked index selects the same facts.
     pub display_functions: Arc<Vec<DisplayFunction>>,
+    /// Ordered storage declarations. A computed initializer's executable stays with its checked module.
     pub statics: Arc<Vec<StaticDeclaration>>,
     pub comparison_functions: Arc<Vec<Vec<String>>>,
     /// Source enum positions whose native Plan layout retained a checked equality bridge.
@@ -59,6 +61,29 @@ pub struct ProgramContext {
     pub dependency_diagnostics: Arc<ExecutableDiagnosticFacts>,
 }
 
+/// Share the storage roster across frames without copying any computed initializer statements.
+pub(crate) fn static_storage_declarations(module: &BodyIrModule) -> Arc<Vec<StaticDeclaration>> {
+    Arc::new(
+        module
+            .static_declarations
+            .iter()
+            .map(static_storage_declaration)
+            .collect(),
+    )
+}
+
+/// Keep primitive literal and linked storage inputs intact while lending only computed initializer headers.
+fn static_storage_declaration(declaration: &StaticDeclaration) -> StaticDeclaration {
+    match &declaration.initial {
+        StaticInitializer::Computed(body) => StaticDeclaration {
+            canonical: declaration.canonical.clone(),
+            ty: declaration.ty.clone(),
+            initial: StaticInitializer::Computed(Box::new(body.declaration_view())),
+        },
+        _ => declaration.clone(),
+    }
+}
+
 /// Module storage but no dispatch mappings for external-only synthetic frames.
 pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<ConstructorIndex>) -> ProgramContext {
     ProgramContext {
@@ -67,7 +92,7 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
         nominal_signatures: Arc::default(),
         member_owners: Arc::default(),
         display_functions: Arc::new(Vec::new()),
-        statics: Arc::new(module.static_declarations.clone()),
+        statics: static_storage_declarations(module),
         comparison_functions: Arc::new(Vec::new()),
         enum_equality_bridges: Arc::default(),
         union_types: Arc::new(BTreeSet::new()),
@@ -120,7 +145,11 @@ pub fn extend_program_context(
         return Err("invalid Body IR program context generation".into());
     }
     let statics = program.statics.len();
-    Arc::make_mut(&mut program.statics).extend(module.static_declarations[statics..].iter().cloned());
+    Arc::make_mut(&mut program.statics).extend(
+        module.static_declarations[statics..]
+            .iter()
+            .map(static_storage_declaration),
+    );
     let nominals = program.nominals.len();
     Arc::make_mut(&mut program.nominals).extend(module.nominal_declarations[nominals..].iter().cloned());
     let enums = program.enums.len();

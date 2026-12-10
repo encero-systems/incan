@@ -6,14 +6,12 @@ use incan_mir_plan_native::{
     describe_nominals, encode_checked_layout, product_nominals, unit_nominals,
 };
 use incan_semantics_core::body_ir::{
-    EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration,
+    EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration, StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
-};
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, SymbolOrigin};
 use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
@@ -563,11 +561,19 @@ fn linked_layout(
     record.map(|witness| witness.as_ref().clone())
 }
 
-/// Describe one static cell by its stable declaration identity and the digest of its whole checked declaration: its
-/// type and its initializer decide how a reader loads it and whether the reader first initializes its module.
+/// Describe the static storage a consumer reads, including the representation and initialization policy.
 fn static_nominal(declaration: &StaticDeclaration) -> ProductNominal {
     let identity = StableDeclarationId::from_canonical(&declaration.canonical, None, None);
-    match (identity, semantic_digest(declaration)) {
+    let meaning = match &declaration.initial {
+        // A consumer calls the independently declared cell. The initializer's body keys its own executable.
+        StaticInitializer::Computed(_) => semantic_digest(&(
+            "incan.static-computed-storage/1",
+            &declaration.canonical,
+            &declaration.ty,
+        )),
+        _ => semantic_digest(declaration),
+    };
+    match (identity, meaning) {
         (Some(stable), Ok(digest)) => ProductNominal {
             kind: NominalKind::Static,
             identity: format!("static:{}", stable.render_compact()),

@@ -40,7 +40,7 @@ use crate::nominal_instances::{NominalInstance, specialize_nominals_with_instanc
 use crate::options::{ClosedCarrierSignatures, intrinsic_declarations};
 use crate::plan_indices::plan_index;
 use crate::plan_modules::PlanAdmissions;
-use crate::program_context::{ProgramContext, extend_program_context};
+use crate::program_context::{ProgramContext, extend_program_context, static_storage_declarations};
 use crate::program_entries::{
     EmittedFrames, PlanEntries, comparison_bridge_instances, loaf_exports, lower_ordinary_bodies, no_emitted_frames,
     validate_program_entry_selection,
@@ -269,7 +269,7 @@ pub fn program_context(
         nominal_signatures: Arc::default(),
         member_owners: Arc::default(),
         display_functions: Arc::new(display),
-        statics: Arc::new(module.static_declarations.clone()),
+        statics: static_storage_declarations(module),
         comparison_functions: Arc::new(comparisons),
         enum_equality_bridges: Arc::default(),
         union_types: union_index(unions),
