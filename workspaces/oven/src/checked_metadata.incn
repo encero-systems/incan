@@ -11,16 +11,13 @@ from rust::std::io import Write, stdout
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from std.vocab import DslSurface
 from api_markdown import api_markdown
-from checked_vocabulary import project_vocabulary
 from features import FeatureRequest
 from files import parse_json, read, read_json
 from json_fields import required_text
 from scratch import scratch_directory
 from cli_help import render
 from graph_dependencies import prepare_metadata_unit
-from graph_incan import finalize_checked_vocabulary
 from intake import ManifestReader, entry_source
 from registry_inspection import inspect_registry
 from rust_metadata_admission import write_metadata_unit
@@ -28,8 +25,8 @@ from toolchain import load_toolchain
 from error_text import json_result
 from unit import UnitDescription, describe
 from unit_compiler import run_compiler
-from unit_freshness import fingerprint
 from unit_rust import toolchain_for
+from vocabulary import read_vocabulary
 from pub::incan_platform.error_text import io_result
 
 pub const API_USAGE: str = "incan tools metadata api [PATH] [--format json|markdown]"
@@ -123,7 +120,8 @@ pub def checked_metadata(request: MetadataRequest) -> Result[i32, str]:
     """Print the requested view; a model or registry the package does not hold is refused with the ones it does."""
     if request.view == MetadataView.Model:
         return print_model(request)
-    checked = checked_source(Path(request.path), request.view == MetadataView.Api)?
+    vocabulary = request.view == MetadataView.Api and request.format == "markdown"
+    checked = checked_source(Path(request.path), vocabulary)?
     metadata = checked.metadata
     if request.view == MetadataView.Registry:
         match metadata.get("registry"):
@@ -135,13 +133,9 @@ pub def checked_metadata(request: MetadataRequest) -> Result[i32, str]:
         None => return Err(f"{request.path}: the compiler published no checked API metadata")
         Some(api) =>
             if request.format == "markdown":
-                vocabulary: list[DslSurface] = match checked.registration:
-                    Some(registration) => project_vocabulary(registration)?
-                    None => []
-
                 # The reference ends with its own blank line, as 0.5.1 printed it.
                 mut out = stdout()
-                match out.write_all(api_markdown(api, vocabulary)?.encode("utf-8")):
+                match out.write_all(api_markdown(api, checked.registration)?.encode("utf-8")):
                     Err(error) => return Err(str(error))
                     Ok(_) => pass
             else:
@@ -232,37 +226,31 @@ def checked_source(path: Path, include_vocabulary: bool) -> Result[CheckedSource
 
     1. Describe the source as a library unit and bind its exact dependencies.
     2. Read the checked source interface from this invocation's private directory.
-    3. Admit a vocabulary only through the step publication uses, so its rules refuse here what they refuse there.
+    3. Read the selected producer's descriptors from the resulting manifest.
     """
     # 1. Every declaration a library would export is checked exactly as a dependent sees it.
     unit = described_library(path, "debug")?
     toolchain = toolchain_for(unit)?
     prepared = prepare_metadata_unit(unit, toolchain)?
-    ready = prepared.unit
+    ready = match include_vocabulary:
+        true => read_vocabulary(prepared.unit, toolchain)?
+        false => prepared.unit
     # 2. Keep the description, its admitted facts and its checked interface together until the metadata has been read.
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
     description = write_metadata_unit(ready, toolchain, directory, prepared.reads_rust_facts)?
-    arguments = ["--source-interface", description.0, toolchain.sysroot, directory.0]
-    mut check = arguments + ["--checked-metadata"]
-    vocabulary = include_vocabulary and ready.vocab_entry is not None
-    claim = fingerprint(["checked-api-metadata", ready.package])?
-    if vocabulary:
-        check.extend(["--export-digest", claim])
-    check.append("--inspection")
+    check = ["--source-interface", description.0, toolchain.sysroot, directory.0, "--checked-metadata", "--inspection"]
     code = run_compiler(toolchain, check)?
     if code != 0:
         return Err(f"{unit.source}: the compiler could not check the source interface (exit {code})")
-    manifest = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
-    mut report = read_json(directory.joinpath("checked-vocabulary.json"))?
-    # 3. A docs reader sees no grammar that publication would refuse.
-    if vocabulary:
-        finalize_checked_vocabulary(toolchain, arguments, directory, claim, ready.package)?
-        report = json_result(report.require("registration"))?
-    mut registration: Option[JsonValue] = None
-    if not report.is_null():
-        registration = Some(report)
-    return Ok(CheckedSource(metadata=contract_metadata(manifest)?, unit=ready, registration=registration))
+    # 3. Native publication and source metadata use the same validated descriptor record.
+    manifest_path = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
+    manifest = read_json(manifest_path)?
+    return Ok(CheckedSource(
+        metadata=contract_metadata(manifest, manifest_path)?,
+        unit=ready,
+        registration=manifest.get("vocab"),
+    ))
 
 
 def described_library(path: Path, profile: str) -> Result[UnitDescription, str]:
@@ -277,11 +265,11 @@ def described_library(path: Path, profile: str) -> Result[UnitDescription, str]:
     return Ok(unit)
 
 
-def contract_metadata(manifest: Path) -> Result[JsonValue, str]:
+def contract_metadata(manifest: JsonValue, path: Path) -> Result[JsonValue, str]:
     """The checked `contract_metadata` a library manifest carries."""
-    match read_json(manifest)?.get("contract_metadata"):
+    match manifest.get("contract_metadata"):
         Some(metadata) => return Ok(metadata)
-        None => return Err(f"{manifest.0}: the library manifest carries no checked metadata")
+        None => return Err(f"{path.0}: the library manifest carries no checked metadata")
 
 
 pub def metadata_help(view: MetadataView) -> str:
