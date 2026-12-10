@@ -315,7 +315,7 @@ pub(crate) fn capture_transfer(function: &Function, lifted: Option<&Function>, s
             .is_some_and(|parameter| loans_owned_receiver(capture, &parameter.ty))
     {
         CaptureTransfer::BorrowOwned
-    } else if matches!(capture, PlanType::BorrowingClosure(_))
+    } else if matches!(capture, PlanType::Closure(_) | PlanType::BorrowingClosure(_))
         && lifted.and_then(|callee| callee.parameters.get(slot)).is_some_and(|parameter| {
             matches!(&parameter.ty, PlanType::ScalarRef(referent) if matches!(referent.as_slice(), [value] if value == capture))
         })

@@ -57,6 +57,7 @@ fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<
         computed_property_accesses,
         ident_kinds: _,
         value_destination_types: _,
+        nominal_callable_projections: _,
         numeric_conversion_destinations,
         read_only_dict_lookups,
         chained_values_written_per_target,

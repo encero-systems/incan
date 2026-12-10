@@ -32,7 +32,120 @@ struct PartialClosureFrame {
     previous_bindings: Vec<(String, Option<bir::LocalId>)>,
 }
 
+/// One erased argument layout and the checked supplier slots to which it forwards.
+pub(super) struct StoredCallableProjection {
+    supplied: Vec<CallableParam>,
+    required: Vec<CallableParam>,
+    slots: Vec<usize>,
+    supplier_type: IncanType,
+    erases_nominal: bool,
+    view_type: IncanType,
+    result: IncanType,
+}
+
 impl BodyBuilder<'_, '_> {
+    /// Retain the checked projection for a supplier already held in erased storage. A named declaration continues
+    /// through the named-item path, where its own defaults remain available.
+    pub(super) fn stored_callable_projection(&self, span: ast::Span) -> Option<StoredCallableProjection> {
+        let view = self.type_info.value_destination_type(span)?;
+        let ResolvedType::Function(required, result) = view.stored_callable_signature().unwrap_or(view) else {
+            return None;
+        };
+        if self.type_info.resolved_identity(span).is_some_and(|identity| {
+            identity.kind == SemanticSourceTargetKind::Function
+                && identity.namespace == incan_semantics_core::SymbolNamespace::OrdinaryLexical
+        }) {
+            return None;
+        }
+        let nominal = self.type_info.expressions.nominal_callable_projections.get(&span);
+        let supplier = nominal.or_else(|| self.type_info.expr_type(span))?;
+        let ResolvedType::Function(supplied, _) = supplier.stored_callable_signature().unwrap_or(supplier) else {
+            return None;
+        };
+        let slots = callable_slot_projection(supplied, required)?;
+        if !projection_changes_layout(supplied, required, &slots) {
+            return None;
+        }
+        Some(StoredCallableProjection {
+            supplied: supplied.clone(),
+            required: required.clone(),
+            slots,
+            supplier_type: self.checked_type(supplier),
+            erases_nominal: nominal.is_some(),
+            view_type: self.checked_type(view),
+            result: self.checked_type(result),
+        })
+    }
+
+    /// Capture the evaluated supplier and forward exactly the retained argument permutation and rest packs.
+    /// Omitted inputs pass through as presence carriers, so only the supplier evaluates its defaults.
+    pub(super) fn lower_projected_stored_callable(
+        &mut self,
+        projection: StoredCallableProjection,
+        supplier: bir::Operand,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        let StoredCallableProjection {
+            supplied,
+            required,
+            slots,
+            supplier_type,
+            erases_nominal,
+            view_type,
+            result,
+        } = projection;
+        let supplier = if erases_nominal {
+            self.push_assign_temp(bir::Rvalue::Use(supplier), supplier_type.clone(), scope, span, out)
+        } else {
+            supplier
+        };
+        let frame = self.new_scope(Some(scope), span);
+        let captured = self.new_temp(supplier_type, frame, span);
+        self.locals[captured.index()].origin = bir::LocalOrigin::Captured;
+        let parameters = self.projected_callable_parameters(&required, &slots, None, frame, span);
+        let mut statements = Vec::new();
+        let (arguments, binding) =
+            self.projected_callable_arguments(&supplied, &parameters, &slots, frame, span, &mut statements);
+        let target = bir::LocalCallableTarget {
+            operand: bir::PlaceOperand {
+                place: bir::Place::from_local(captured),
+                fact: bir::OwnershipFact::Borrow,
+                last_use: false,
+            },
+            binding,
+        };
+        let result = self.push_call_temp(
+            bir::Callee::Function(bir::CallableTarget::Local(target)),
+            arguments,
+            result,
+            frame,
+            span,
+            false,
+            &mut statements,
+        );
+        self.push_assign_temp(
+            bir::Rvalue::Closure {
+                params: parameters,
+                captured_operands: vec![supplier],
+                body: Box::new(bir::ClosureBody {
+                    native_storage: None,
+                    function_item: false,
+                    consumes_environment: false,
+                    original_callable: None,
+                    capture_locals: vec![captured],
+                    stmts: statements,
+                    result,
+                }),
+            },
+            view_type,
+            scope,
+            span,
+            out,
+        )
+    }
+
     /// Materialize the checked erased layout by forwarding to the exact named supplier. Slot selection uses the
     /// source-level parameter roles, before Body IR flattens fixed inputs into native slots.
     pub(super) fn lower_projected_function_item(
@@ -70,7 +183,7 @@ impl BodyBuilder<'_, '_> {
         let result_type = self.checked_type(result);
         let required = required.clone();
         let frame = self.new_scope(Some(scope), span);
-        let parameters = self.projected_callable_parameters(&required, &projection, &target, frame, span);
+        let parameters = self.projected_callable_parameters(&required, &projection, Some(&target), frame, span);
         let mut statements = Vec::new();
         let (arguments, binding) = self.projected_callable_arguments(
             &target.binding.params,
@@ -124,7 +237,7 @@ impl BodyBuilder<'_, '_> {
         &mut self,
         required: &[CallableParam],
         projection: &[usize],
-        target: &PartialClosureTarget,
+        target: Option<&PartialClosureTarget>,
         scope: bir::ScopeId,
         span: HirSourceSpan,
     ) -> Vec<bir::CallableParam> {
@@ -133,9 +246,16 @@ impl BodyBuilder<'_, '_> {
             .zip(projection)
             .map(|(parameter, supplied)| {
                 let ty = super::variadics::parameter_storage_type(self.checked_type(&parameter.ty), parameter.kind);
+                let ty = if target.is_none() && parameter.has_default {
+                    incan_semantics_core::generic(incan_semantics_core::OPTIONAL_CALLABLE_INPUT.to_owned(), vec![ty])
+                } else {
+                    ty
+                };
                 let local = self.new_temp(ty.clone(), scope, span);
                 self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
-                let default = if parameter.has_default {
+                let default = if parameter.has_default
+                    && let Some(target) = target
+                {
                     match target.defaults.as_ref().and_then(|sources| sources.get(*supplied)) {
                         Some(source) => self.lower_callable_default(source.default.as_ref(), scope),
                         None => bir::CallableParamDefault::Unsupported {

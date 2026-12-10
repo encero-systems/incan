@@ -40,6 +40,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         computed_property_accesses,
         ident_kinds,
         value_destination_types,
+        nominal_callable_projections,
         numeric_conversion_destinations,
         read_only_dict_lookups,
         chained_values_written_per_target,
@@ -72,6 +73,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
     target.computed_property_accesses.extend(computed_property_accesses);
     target.ident_kinds.extend(ident_kinds);
     target.value_destination_types.extend(value_destination_types);
+    target.nominal_callable_projections.extend(nominal_callable_projections);
     target
         .numeric_conversion_destinations
         .extend(numeric_conversion_destinations);

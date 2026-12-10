@@ -407,6 +407,17 @@ impl TypeChecker {
                 .expressions
                 .value_destination_types
                 .insert(expression.span, expected.clone());
+            if matches!(signature, Cow::Owned(_)) {
+                let base = if receiver == CallableReceiver::Mutable {
+                    incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+                } else {
+                    incan_semantics_core::OWNED_CALLABLE_STORAGE
+                };
+                self.type_info.expressions.nominal_callable_projections.insert(
+                    expression.span,
+                    ResolvedType::Generic(base.to_owned(), vec![signature.into_owned()]),
+                );
+            }
         }
         if matches!(boundary, StoredBoundary::Returned)
             && let Some(origin) = self.native_closure_origin(expression)
@@ -432,7 +443,7 @@ impl TypeChecker {
         }
         self.refuse_unshareable_stored_callable(expression, actual, receiver);
         if matches!(boundary, StoredBoundary::Returned) && receiver != CallableReceiver::Consuming {
-            self.record_stored_callable_return(expression, actual, receiver);
+            self.record_stored_callable_return(expression, actual, receiver, inputs);
         } else if receiver == CallableReceiver::Mutable
             && !expected.stored_callable_requires_mut()
             && matches!(boundary, StoredBoundary::Collection)
@@ -490,12 +501,14 @@ impl TypeChecker {
         expression: &Spanned<Expr>,
         actual: &ResolvedType,
         receiver: CallableReceiver,
+        inputs: &[crate::symbols::CallableParam],
     ) {
         let Some(owner) = self.current_body_identity().cloned() else {
             return;
         };
         let mutable = receiver == CallableReceiver::Mutable;
-        let producer = if mutable || actual.stored_callable_signature().is_some() {
+        let carries_slots = inputs.iter().any(|slot| slot.has_default || !slot.kind.is_fixed());
+        let producer = if mutable || carries_slots || actual.stored_callable_signature().is_some() {
             None
         } else {
             let producer = self.stored_result_producer(expression).cloned();

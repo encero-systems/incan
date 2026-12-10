@@ -34,6 +34,7 @@ use crate::lists::{is_list, is_mutable_list_reference};
 use crate::mutable_parameters::{exclusive_referent, mutable_argument};
 use crate::numerics::numeric_carrier;
 use crate::operand_borrows::{borrow_scalar_operand, borrow_slice_operand, borrow_str_operand, borrow_text_operand};
+use crate::plan_indices::table_position;
 use crate::slice_inputs::{read_only_list_slot, slice_element, vector_input_item};
 use crate::statements::is_nominal_type;
 use crate::static_storage::computed_static_root;
@@ -308,6 +309,13 @@ pub fn call_argument_operand(
     input_access: IncanInputAccess,
 ) -> Result<Operand, String> {
     if let Some((owner, payload)) = crate::callable_optionals::optional_slot(builder, ty) {
+        if let SourceOperand::Place(read) = value
+            && read.place.projection.is_empty()
+            && let Some(local) = read.place.local_id()
+            && builder.locals[table_position(builder.plan_local(local))].ty == *ty
+        {
+            return boundary_operand(builder, value, ty, span);
+        }
         let value = call_argument_operand(builder, value, &payload, span, owned, input_access)?;
         return Ok(crate::callable_optionals::pack_optional_slot(
             builder,

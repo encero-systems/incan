@@ -349,6 +349,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         self.retain_result_scalar_context(expr);
         let span = hir_span(expr.span);
+        if let Some(projection) = self.stored_callable_projection(expr.span) {
+            let value = self.lower_expression_form(expr, scope, span, out);
+            return self.lower_projected_stored_callable(projection, value, scope, span, out);
+        }
         if let Some((actual, expected)) = self.type_info.held_callable_conversion(expr) {
             let actual = self.checked_type(actual);
             let destination = self

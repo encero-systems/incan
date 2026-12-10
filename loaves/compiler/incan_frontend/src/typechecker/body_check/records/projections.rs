@@ -267,6 +267,7 @@ pub(super) fn project_expressions(
         ("body-expr", &expressions.body_ir_expr_types),
         ("assignment", &expressions.assignment_binding_types),
         ("destination", &expressions.value_destination_types),
+        ("nominal-callable", &expressions.nominal_callable_projections),
     ] {
         for (span, ty) in values {
             let selector = if selector == "expr" && expressions.unchecked_vocabulary_spans.contains(span) {

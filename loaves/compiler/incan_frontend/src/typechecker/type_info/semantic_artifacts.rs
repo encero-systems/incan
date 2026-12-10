@@ -190,6 +190,9 @@ pub struct ExpressionArtifacts {
     /// (`box.count = small` for an `i8` value and an `int` field). Lowering wraps such a value in the `Some` layers
     /// the destination adds and widens it to the numeric type the destination holds.
     pub value_destination_types: HashMap<crate::ast::Span, ResolvedType>,
+    /// An adapting nominal callable's checked adoption signature, keyed by the supplied value's span.
+    /// The nominal type remains the value's actual type until its checked adapter is constructed.
+    pub(crate) nominal_callable_projections: HashMap<crate::ast::Span, ResolvedType>,
     /// Explicitly admitted numeric conversions keyed by the complete boundary expression span. Unlike ordinary
     /// lossless destination adaptation, these facts authorize a source conversion that compatibility alone rejects.
     /// Body IR materializes the selected destination through its ordinary numeric assignment machinery.

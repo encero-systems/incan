@@ -2,6 +2,18 @@
 # expect-stdout:
 #   27
 #   38
+#   52
+#   38
+#   28
+
+from std.traits.callable import Callable
+
+
+model Pair with Callable[(*, b: int, a: int) -> int]:
+    adjustment: int
+
+    def __call__(self, *, b: int, a: int) -> int:
+        return a * 10 + b + self.adjustment
 
 def pair(*, b: int, a: int) -> int:
     return a * 10 + b
@@ -14,8 +26,32 @@ def total(*values: int) -> int:
     return result
 
 
+def pair_with_defaults(*, b: int = 2, a: int = 1) -> int:
+    return a * 10 + b
+
+
+def held_pair() -> Callable[(*, b: int = ..., a: int = ...) -> int]:
+    return pair_with_defaults
+
+
+def held_total() -> Callable[(*values: int) -> int]:
+    return total
+
+
+def call_pair(view: Callable[(*, a: int = ..., b: int = ...) -> int]) -> int:
+    return view(a=5)
+
+
+def call_total(view: Callable[(int, int) -> int]) -> int:
+    return view(3, 8)
+
+
 def main() -> None:
     arranged: Callable[(*, a: int, b: int) -> int] = pair
     packed: Callable[(int, int) -> int] = total
     println(arranged(a=2, b=7))
     println(packed(3, 8))
+    println(call_pair(held_pair()))
+    println(call_total(held_total()))
+    adopted: Callable[(*, a: int, b: int) -> int] = Pair(adjustment=1)
+    println(adopted(a=2, b=7))

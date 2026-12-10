@@ -96,6 +96,7 @@ impl TypeChecker {
             .chain(&expressions.body_ir_expr_types)
             .chain(&expressions.assignment_binding_types)
             .chain(&expressions.value_destination_types)
+            .chain(&expressions.nominal_callable_projections)
             .chain(&self.type_info.calls.inferred_call_result_types)
             .chain(&self.type_info.calls.body_ir_constructor_types)
         {

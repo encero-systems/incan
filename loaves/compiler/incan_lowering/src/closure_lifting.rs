@@ -487,8 +487,12 @@ fn lift_closure(
         Some(receiver) => vec![receiver.clone()],
         None => captures
             .iter()
-            .map(|storage| match storage {
+            .zip(closure.capture_locals)
+            .map(|(storage, binding)| match storage {
                 PlanType::BorrowingClosure(_) if !closure.consumes_environment => {
+                    PlanType::ScalarRef(vec![storage.clone()])
+                }
+                PlanType::Closure(_) if !closure.consumes_environment && only_invokes_capture(closure, *binding) => {
                     PlanType::ScalarRef(vec![storage.clone()])
                 }
                 _ => storage.clone(),
@@ -556,6 +560,46 @@ fn lift_closure(
         lifted.blocks,
         span.clone(),
     ))
+}
+
+/// Lend an owned callable capture through its lifted invocation when no operation reads it as an owned value.
+/// The narrow straight-line proof admits the argument packs prepared by a signature projection.
+fn only_invokes_capture(closure: &ClosureExpression<'_>, binding: incan_semantics_core::body_ir::LocalId) -> bool {
+    use incan_semantics_core::body_ir::{CallableTarget, StorageAccess};
+
+    let names = |place: &incan_semantics_core::body_ir::Place| place.local_id() == Some(binding);
+    if matches!(closure.result, SourceOperand::Place(read) if names(&read.place)) {
+        return false;
+    }
+    let mut invoked = false;
+    for statement in closure.statements {
+        match &statement.kind {
+            StatementKind::Call {
+                callee: SourceCallee::Function(CallableTarget::Local(target)),
+                ..
+            } => {
+                if names(&target.operand.place) {
+                    if !target.operand.place.projection.is_empty() || target.operand.fact == OwnershipFact::MutBorrow {
+                        return false;
+                    }
+                    invoked = true;
+                }
+            }
+            StatementKind::Assign { .. } | StatementKind::Call { .. } => {}
+            _ => return false,
+        }
+        let mut read = false;
+        statement.kind.visit_storage_accesses(|access| match access {
+            StorageAccess::Operand(SourceOperand::Place(operand), _) => read |= names(&operand.place),
+            StorageAccess::Destination(place) => read |= names(place),
+            StorageAccess::Unsupported => read = true,
+            _ => {}
+        });
+        if read {
+            return false;
+        }
+    }
+    invoked
 }
 
 /// Find the planned helpers selected as static operations by this closure or its synthesized functions.
