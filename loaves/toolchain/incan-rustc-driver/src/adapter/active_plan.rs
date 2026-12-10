@@ -809,6 +809,7 @@ mod tests {
     use super::super::{active_plan, external_verification};
     use super::PlanReader;
     use crate::plan::{Callee, CalleeKind, Function, Parameter, Plan, PlanType, Terminator, TerminatorKind, Unwind};
+    use incan_driver::invocation_inputs::{InvocationInputs, InvocationScope};
     use incan_driver::unit::UnitKind;
     use incan_mir_plan_native::{
         AdmittedDefinition, BasicBlock, Local, NATIVE_DEFINITIONS, NativeInterface, admitted_definitions_filename,
@@ -1010,6 +1011,16 @@ mod tests {
         let _compilation = COMPILATION.lock().map_err(|error| error.to_string())?;
         let identity = crate::identity::verify_loaded_test_sysroot()?;
         let directory = tempfile::tempdir()?;
+        let native_report = directory.path().join("native.tsv");
+        let _settings = InvocationScope::enter(InvocationInputs {
+            oven: String::new(),
+            temporary: directory.path().to_string_lossy().into_owned(),
+            environment: [(
+                "INCAN_NATIVE_PLAN_REPORT".into(),
+                native_report.to_string_lossy().into_owned(),
+            )]
+            .into(),
+        });
         let source = directory.path().join("source.incn");
         std::fs::write(
             &source,
@@ -1068,10 +1079,19 @@ mod tests {
                 .map_err(|_| "native body request order test did not compile")?;
             assert!(callbacks.witnessed);
             let produced = std::fs::read(&output)?;
-            if let Some(expected) = &previous {
-                assert_eq!(&produced, expected, "native artifact changed with body request order");
+            let reported = std::fs::read(&native_report)?;
+            assert!(reported.starts_with(b"incan-native-plan-report\t2\nplan-postcard\t"));
+            if let Some((expected_artifact, expected_report)) = &previous {
+                assert_eq!(
+                    &produced, expected_artifact,
+                    "native artifact changed with body request order"
+                );
+                assert_eq!(
+                    &reported, expected_report,
+                    "native Plan report changed with body request order"
+                );
             }
-            previous = Some(produced);
+            previous = Some((produced, reported));
         }
         Ok(())
     }
