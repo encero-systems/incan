@@ -53,8 +53,7 @@ fn validate(plan: &DeclarationInputs<'_>, owner: usize, model: &ModelDeclaration
         .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone));
     let mut copy_equality_operand = false;
     for (slot, symbol) in model.comparison_methods.iter().enumerate() {
-        let mut candidates = plan.functions().filter(|function| function.name == symbol);
-        let Some(function) = candidates.next() else {
+        let Some((function, unique)) = plan.function_with_uniqueness(symbol) else {
             return Err(refused("selected body is absent"));
         };
         let operand = function.parameters.get(1).map(|param| &param.ty);
@@ -66,7 +65,7 @@ fn validate(plan: &DeclarationInputs<'_>, owner: usize, model: &ModelDeclaration
         } else {
             &value
         };
-        if candidates.next().is_some()
+        if !unique
             || function.parameters.len() != 2
             || function.parameters[0].ty != reference
             || operand != Some(other)
@@ -160,8 +159,7 @@ fn validate_enum(
         .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone));
     let mut copy_equality_operand = false;
     for (slot, symbol) in declaration.comparison_methods.iter().enumerate() {
-        let mut candidates = plan.functions().filter(|function| function.name == symbol);
-        let Some(function) = candidates.next() else {
+        let Some((function, unique)) = plan.function_with_uniqueness(symbol) else {
             return Err(refused("selected body is absent"));
         };
         let operand = function.parameters.get(1).map(|param| &param.ty);
@@ -173,7 +171,7 @@ fn validate_enum(
         } else {
             &value
         };
-        if candidates.next().is_some()
+        if !unique
             || function.parameters.len() != 2
             || function.parameters[0].ty != reference
             || operand != Some(other)

@@ -264,10 +264,10 @@ fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<()
         let value = output.scope_values.get(digest).ok_or("missing selected scope")?;
         super::open_graph_executable_scope(value, source, digest).map_err(String::from)
     };
-    let value = internal_models::decode_executable_namespace_frame(bytes)?;
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let value = internal_models::decode_executable_namespace_view(&reader, &view.body_ir)?;
     let mut complete = restore_graph_executable_namespace(value, source, scope)?;
     let scope_count = incan_semantics_core::executable_representation::executable_owner_scopes(&mut complete).count();
-    let reader = internal_models::prepare_executable_namespace_reader()?;
     let open = |source| {
         GraphExecutableBodyRows::open(
             &reader,

@@ -80,12 +80,12 @@ impl Callbacks {
                 .extend(declarations::partition_module(partition, items, krate.spans.inner_span));
         }
         if !plan.programs.is_empty() {
-            krate
-                .items
-                .push(match crate::program_entries::dispatcher(plan, krate.spans.inner_span) {
+            krate.items.push(
+                match crate::program_entries::dispatcher(&plan.programs, krate.spans.inner_span) {
                     Ok(item) => item,
                     Err(error) => compiler.sess.dcx().fatal(error.to_string()),
-                });
+                },
+            );
         }
     }
 
@@ -107,7 +107,7 @@ impl Callbacks {
         }
         // A library unit re-exports its public names at the crate root (see `library_exports`).
         match crate::library_exports::items(
-            plan,
+            &plan.exports,
             &self.library_facades,
             &compiler.sess.psess.attr_id_generator,
             krate.spans.inner_span,

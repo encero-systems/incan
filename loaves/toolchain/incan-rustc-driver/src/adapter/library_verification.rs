@@ -84,8 +84,8 @@ pub(super) fn native_bridge_items(
     )?);
     items.extend(crate::field_metadata::items(plan, &requirements.field_metadata, span)?);
     items.extend(crate::comparison_bridges::items(declarations, span)?);
-    items.extend(crate::fallible_bridges::items(plan, span)?);
-    items.extend(crate::fallible_bridges::ordinary_items(plan, span)?);
+    items.extend(crate::fallible_bridges::items(declarations, span)?);
+    items.extend(crate::fallible_bridges::ordinary_items(declarations, span)?);
     items.extend(crate::callable_bridges::items(plan, span)?);
     items.extend(crate::native_trait_bridges::items(plan, span)?);
     Ok(items)

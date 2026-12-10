@@ -1,7 +1,7 @@
 //! Indexed declarations shared by compact preflight and the rustc adapter.
 
 use incan_mir_plan_native::FunctionSlot;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::plan::{
     Callee, EnumDeclaration, ExternalFunction, Function, GenericEnumDeclaration, GenericModelDeclaration,
@@ -11,6 +11,7 @@ use crate::plan::{
 /// Stable positions in a compilation's native declaration roster. Metadata may refine values at the same positions.
 pub(crate) struct DeclarationIndexes {
     functions: HashMap<String, usize>,
+    repeated_functions: HashSet<usize>,
     externals: HashMap<String, Vec<usize>>,
 }
 
@@ -18,8 +19,16 @@ impl DeclarationIndexes {
     /// Index the first function by name and every external in its admitted order.
     pub(crate) fn new(functions: &[FunctionSlot], externals: &[ExternalFunction]) -> Self {
         let mut function_positions = HashMap::with_capacity(functions.len());
+        let mut repeated_functions = HashSet::new();
         for (position, function) in functions.iter().enumerate() {
-            function_positions.entry(function.name.clone()).or_insert(position);
+            match function_positions.entry(function.name.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(position);
+                }
+                Entry::Occupied(slot) => {
+                    repeated_functions.insert(*slot.get());
+                }
+            }
         }
         let mut external_positions: HashMap<String, Vec<usize>> = HashMap::new();
         for (position, external) in externals.iter().enumerate() {
@@ -32,6 +41,7 @@ impl DeclarationIndexes {
         }
         Self {
             functions: function_positions,
+            repeated_functions,
             externals: external_positions,
         }
     }
@@ -125,6 +135,15 @@ impl<'a> DeclarationInputs<'a> {
     pub(crate) fn function(&self, name: &str) -> Option<CallableDeclaration<'a>> {
         Some(CallableDeclaration::from(
             &*self.functions[self.indexes.function(name)?],
+        ))
+    }
+
+    /// Resolve a checked bridge target and preserve the distinction between absent and ambiguous declarations.
+    pub(crate) fn function_with_uniqueness(&self, name: &str) -> Option<(CallableDeclaration<'a>, bool)> {
+        let position = self.indexes.function(name)?;
+        Some((
+            CallableDeclaration::from(&*self.functions[position]),
+            !self.indexes.repeated_functions.contains(&position),
         ))
     }
 

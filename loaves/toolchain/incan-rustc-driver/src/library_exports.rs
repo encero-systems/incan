@@ -98,13 +98,12 @@ pub(crate) fn resolve_facades(
 /// Publish canonical ABI items, nongeneric public Loaf facades and checked Rust item reexports. Facade aliases point
 /// to those same items; they introduce neither layouts nor callable implementations. An executable has no manifest.
 pub(crate) fn items(
-    plan: &Plan,
+    exports: &[incan_mir_plan_native::PlanExport],
     facades: &[LibraryFacade],
     generator: &ast::attr::AttrIdGenerator,
     span: Span,
 ) -> Result<Vec<Box<ast::Item>>, PlanError> {
-    let mut items = plan
-        .exports
+    let mut items = exports
         .iter()
         .map(|export| {
             let mut item = public_use(&export.name, &export.path, span);
