@@ -27,7 +27,7 @@ use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
 use crate::list_methods::materialized_receiver;
 use crate::list_values::{list_borrow, value_operand};
 use crate::lists::{is_exclusive_borrow, is_list, list_element, require_list_shape};
-use crate::model_lists::{prefix_place, structural_prefix};
+use crate::model_lists::{lent_carrier_prefix, prefix_place, structural_prefix};
 use crate::models::field_steps;
 use crate::operand_borrows::list_slice_view;
 use crate::plan_indices::{plan_index, table_position};
@@ -411,7 +411,8 @@ fn exclusive_referent(reference: &PlanType) -> Option<PlanType> {
     })
 }
 
-/// Count the structural steps before the first element index; a list or dictionary root has none.
+/// Count the structural steps before the first element index; a list or dictionary root has none. A lent optional or
+/// result input reaches a list in its narrowed payload through its reference.
 fn element_start(builder: &Builder, source: &SourcePlace) -> Result<usize, String> {
     let Some(local) = source.local_id() else {
         return Err("unsupported Body IR mutable borrow of a static element".into());
@@ -425,6 +426,12 @@ fn element_start(builder: &Builder, source: &SourcePlace) -> Result<usize, Strin
         return Ok(0);
     }
     if let Some((count, _)) = structural_prefix(builder, source)?
+        && count > 0
+        && count < source.projection.len()
+    {
+        return Ok(count);
+    }
+    if let Some(count) = lent_carrier_prefix(builder, source)?
         && count > 0
         && count < source.projection.len()
     {

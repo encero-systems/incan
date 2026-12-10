@@ -4,7 +4,7 @@
 def collatz_steps(n: int) -> int:
     """Count the Collatz steps from a positive integer to one."""
     mut count = 0
-    mut num = n
+    mut num = n.clone()
     while num != 1:
         if num % 2 == 0:
             num = num // 2

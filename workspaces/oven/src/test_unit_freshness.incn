@@ -78,7 +78,7 @@ pub def test_unchanged_unit_is_keyed_without_reading_or_listing() -> Result[None
 
 def verify_clove_symbol_identity(setup: Fixture) -> Result[None, str]:
     """Clove compiler provenance invalidates freshness. The linked archive bytes determine the namespace."""
-    mut unit = setup.unit
+    mut unit = setup.unit.clone()
     unit.kind = "library"
     configuration = CloveConfigurationUnit(name="native", definitions=[], archive="", identity="first archive")
     clove = CloveUnit(
@@ -99,7 +99,7 @@ def verify_clove_symbol_identity(setup: Fixture) -> Result[None, str]:
 def verify_vocabulary_symbol_identity(scratch: Path) -> Result[None, str]:
     """Keep admission producer proofs in freshness and bind only their worker contents in native symbols."""
     setup = fixture(scratch)?
-    mut unit = setup.unit
+    mut unit = setup.unit.clone()
     unit.kind = "library"
     manifest = Path(unit.loaves[0].dir).joinpath("dep.incnlib")
     first_worker = fingerprint(["first worker producer"])?
@@ -161,14 +161,14 @@ def verify_be34_position_changes(scratch: Path) -> Result[None, str]:
 
 def verify_source_move(scratch: Path) -> Result[None, str]:
     """Moving or renaming the root source without changing code or invocation facts preserves identity."""
-    setup = fixture(scratch)?
+    mut setup = fixture(scratch)?
     before = reconcile(scratch, setup)?
-    mut moved = setup
-    moved.unit.source_root = setup.root.joinpath("moved-sources").0
-    moved.unit.source = Path(moved.unit.source_root).joinpath("another-name.incn").0
-    write(Path(moved.unit.source), read(Path(setup.unit.source))?)?
-    remove(Path(setup.unit.source))?
-    assert reconcile(scratch, moved)?.key == before.key
+    original = Path(setup.unit.source)
+    setup.unit.source_root = setup.root.joinpath("moved-sources").0
+    setup.unit.source = Path(setup.unit.source_root).joinpath("another-name.incn").0
+    write(Path(setup.unit.source), read(original)?)?
+    remove(original)?
+    assert reconcile(scratch, setup)?.key == before.key
     return Ok(None)
 
 
@@ -192,7 +192,7 @@ def verify_project_entries(scratch: Path) -> Result[None, str]:
 
 def verify_descriptor_selection(setup: Fixture) -> Result[None, str]:
     """Equal invocation facts never let a descriptor for another source entry satisfy compilation."""
-    mut other = setup.unit
+    mut other = setup.unit.clone()
     other.source = Path(other.source_root).joinpath("another.incn").0
     write(Path(other.source), "def main() -> None:\n    println(\"another\")\n")?
     first = unit_key(setup.unit, setup.toolchain)?
@@ -215,14 +215,14 @@ def verify_descriptor_selection(setup: Fixture) -> Result[None, str]:
 def verify_invocation_identity(setup: Fixture) -> Result[None, str]:
     """Changing one effective invocation fact changes identity, while changing only locations does not."""
     first = description_digest(setup.unit)?
-    mut changed = setup.unit
+    mut changed = setup.unit.clone()
     changed.package = "another_crate"
     assert description_digest(changed)? != first
     # The same text describes distinct inputs when it names a native crate and when it admits a vocabulary.
-    mut rust_input = setup.unit
+    mut rust_input = setup.unit.clone()
     rust_input.rust_crates = ["same"]
     rust_input.vocab_admissions = []
-    mut vocabulary_input = setup.unit
+    mut vocabulary_input = setup.unit.clone()
     vocabulary_input.rust_crates = []
     vocabulary_input.vocab_admissions = ["same"]
     assert description_digest(rust_input)? != description_digest(vocabulary_input)?
@@ -328,29 +328,29 @@ def verify_declared_access(setup: Fixture) -> Result[None, str]:
         ToolchainAccess(sysroot_dependencies=["rustc_driver"]),
         driver_access(),
     ]:
-        mut changed = setup.unit
+        mut changed = setup.unit.clone()
         changed.toolchain_access = access
         digest = description_digest(changed)?
         assert digest not in seen
         seen.append(digest)
-    mut reordered = setup.unit
+    mut reordered = setup.unit.clone()
     reordered.toolchain_access = ToolchainAccess(sysroot_dependencies=["rustc_interface", "rustc_driver"])
-    mut sorted_unit = setup.unit
+    mut sorted_unit = setup.unit.clone()
     sorted_unit.toolchain_access = ToolchainAccess(sysroot_dependencies=["rustc_driver", "rustc_interface"])
     assert description_digest(reordered)? == description_digest(sorted_unit)?
-    mut located = setup.unit
+    mut located = setup.unit.clone()
     located.toolchain_access = driver_access()
     located.runtime_sysroot = "/rust/1.98.0-aarch64-apple-darwin"
     assert description_digest(located)? not in seen
     mut library = located
     library.kind = "library"
-    mut unlocated = library
+    mut unlocated = library.clone()
     unlocated.runtime_sysroot = ""
     assert description_digest(library)? == description_digest(unlocated)?
     # 3. The declared library is bound by its name; the compiler fingerprint already identifies the pinned toolchain.
     sysroot_library = setup.root.joinpath("sysroot").joinpath("librustc_driver-0123456789abcdef.dylib")
     write(sysroot_library, "rustc driver")?
-    mut linking = setup.unit
+    mut linking = setup.unit.clone()
     linking.externs = setup.unit.externs + [NativeCrate(name="rustc_driver", path=sysroot_library.0)]
     assert unit_key(linking, setup.toolchain)?.refusal != ""
     linking.toolchain_access = driver_access()
@@ -409,7 +409,7 @@ pub def test_source_edit_rekeys_and_hashes_only_what_changed() -> Result[None, s
     write(setup.root.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.2.0\"\n")?
     manifest = reconcile(scratch.path(), setup)?
     assert manifest.key == rewritten.key
-    mut test_unit = setup.unit
+    mut test_unit = setup.unit.clone()
     test_unit.source = setup.root.joinpath("tests").joinpath("test_app.incn").0
     write(Path(test_unit.source), "def test_app() -> None:\n    assert true\n")?
     write(setup.root.joinpath("tests").joinpath("helpers.incn"), "pub def helper() -> int:\n    return 1\n")?
@@ -481,7 +481,7 @@ def verify_import_records(scratch: Path) -> Result[None, str]:
     assert len(standalone_crates(setup.unit, setup.toolchain)?) == 0
     assert len(standalone_crates(setup.unit, setup.toolchain)?) == 0
     assert read(attempts)? == "xx"
-    mut featured = setup.unit
+    mut featured = setup.unit.clone()
     featured.active_features = ["extra"]
     assert len(standalone_crates(featured, setup.toolchain)?) == 0
     assert read(attempts)? == "xxx"
@@ -541,7 +541,7 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
     expected = b"\xffoutnamed refusal\x00tail"
     assert retained[len(retained) - len(expected):] == expected
     assert io_result(attempts.read_text("utf-8", "strict"))? == "x"
-    mut capturing = setup.toolchain
+    mut capturing = setup.toolchain.clone()
     capturing.console = scratch.joinpath("console").0
     assert compile_or_replay(setup.unit, capturing, invocation, options, cache, key, "test")? == 1
     assert compile_or_replay(setup.unit, capturing, invocation, options, cache, key, "test")? == 1
@@ -551,7 +551,7 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
     assert error == b"named refusal\x00tailnamed refusal\x00tail"
     assert io_result(attempts.read_text("utf-8", "strict"))? == "x"
     # 2. The declaration is part of the key, so the refusal kept for the undeclared unit is never replayed for it.
-    mut declared = setup.unit
+    mut declared = setup.unit.clone()
     declared.toolchain_access = driver_access()
     granted = unit_key(declared, setup.toolchain)?
     assert granted.digest != key.digest
@@ -622,7 +622,7 @@ def verify_relocated_outcomes(scratch: Path) -> Result[None, str]:
     write(driver, script)?
     make_executable(driver)?
     # 1. Key the same project at two paths: the keys agree, because only content enters them.
-    mut consumer = second.toolchain
+    mut consumer = second.toolchain.clone()
     consumer.driver = driver.0
     produced = unit_key(first.unit, first.toolchain)?
     relocated = unit_key(second.unit, consumer)?
@@ -651,7 +651,7 @@ def outcome_streams(
     console: Path,
 ) -> Result[str, str]:
     """Compile or check `setup` with a request-local console; what that console received, as one text."""
-    mut selected = toolchain
+    mut selected = toolchain.clone()
     selected.console = console.0
     description = setup.root.joinpath("target").joinpath("incan").joinpath("units").joinpath("app.json")
     if kind == "check":
@@ -696,13 +696,13 @@ def verify_check_replay(scratch: Path) -> Result[None, str]:
     assert check_or_replay(setup.unit, setup.toolchain, description, "text", record, refused)? == 1
     mut expected = "xx"
     assert io_result(attempts.read_text("utf-8", "strict"))? == expected
-    mut capturing = setup.toolchain
+    mut capturing = setup.toolchain.clone()
     capturing.console = scratch.joinpath("console").0
     assert check_or_replay(setup.unit, capturing, description, "text", record, refused)? == 1
     assert read_bytes(Path(f"{capturing.console}.out"))? == b"\xffreport"
     assert read_bytes(Path(f"{capturing.console}.err"))? == b"warning\x00tail"
     # 2. Check again once the unit declares access, for another report format, and after an edit.
-    mut declared = setup.unit
+    mut declared = setup.unit.clone()
     declared.toolchain_access = driver_access()
     declared_key = unit_key(declared, setup.toolchain)?
     assert check_or_replay(declared, setup.toolchain, description, "text", record, declared_key)? == 1

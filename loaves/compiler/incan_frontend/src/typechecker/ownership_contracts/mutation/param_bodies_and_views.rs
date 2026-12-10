@@ -1,12 +1,11 @@
 //! `mut` parameter bodies, caller-visible parameters, and the views loops, comprehensions and patterns take.
 
 use super::{
-    BTreeSet, BuiltinFnId, CallArg, CallableParam, CanonicalSymbolId, CollectionTypeId, DeclaredParamSlot,
-    DictMethodId, Expr, HashMap, InferredParameterField, InferredParameterFields, KeywordId, MutParamBody,
-    MutParamBodyState, Param, ParamView, Pattern, ReadOnlyPlace, ResolvedType, SemanticSourceTargetKind, Span, Spanned,
-    SymbolKind, TypeChecker, ViewAccess, ViewSource, advances_when_read, builtins, collect_mut_pattern_bindings,
-    collect_pattern_bindings, collection_type_id, dict_methods, dict_of_changeable_values, errors, keywords,
-    list_of_changeable_elements, place_root_name,
+    BuiltinFnId, CallArg, CallableParam, CanonicalSymbolId, CollectionTypeId, DeclaredParamSlot, DictMethodId, Expr,
+    HashMap, KeywordId, MutParamBody, MutParamBodyState, Param, ParamView, Pattern, ReadOnlyPlace, ResolvedType,
+    SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeChecker, ViewAccess, ViewSource, advances_when_read,
+    builtins, collect_mut_pattern_bindings, collect_pattern_bindings, collection_type_id, dict_methods,
+    dict_of_changeable_values, errors, keywords, list_of_changeable_elements, place_root_name,
 };
 
 impl TypeChecker {
@@ -50,7 +49,7 @@ impl TypeChecker {
     // Bodies
     // ========================================================================
 
-    /// Enter the body of a function or method declared as `name` at `span`, returning the enclosing body's state.
+    /// Enter a callable declared as `name` at `span`, returning the enclosing body's state.
     ///
     /// `kind` selects the identity namespace the declaration was collected under. The body's ordinary caller-visible
     /// `mut` parameters become the places whose changes and rebinding this module tracks until
@@ -65,7 +64,9 @@ impl TypeChecker {
         resolved: &[ResolvedType],
     ) -> MutParamBodyState {
         let identity = match kind {
-            SemanticSourceTargetKind::Method => self.symbols.member_declaration_identity(name, kind, span),
+            SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property => {
+                self.symbols.member_declaration_identity(name, kind, span)
+            }
             _ => self.symbols.module_declaration_identity(name, kind, span),
         };
         let caller_visible = params
@@ -86,317 +87,15 @@ impl TypeChecker {
             params: caller_visible,
             closure_depth: 0,
             views: Vec::new(),
-            inferred_fields: None,
         };
         MutParamBodyState(self.mutation.current.replace(next))
     }
 
-    /// Recognize one checked stored field of a direct caller-visible parameter in its original statement owner.
-    pub(in crate::typechecker) fn current_mut_parameter_field(&self, value: &Spanned<Expr>) -> Option<String> {
-        use super::super::flow::{Projection, Root};
-
-        let mut field = value;
-        while let Expr::Paren(inner) = &field.node {
-            field = inner;
-        }
-        let Expr::Field(base, _) = &field.node else {
-            return None;
-        };
-        let Expr::Ident(name) = &base.node else {
-            return None;
-        };
-        let frame = self.mutation.current.as_ref()?;
-        let parameter = frame.params.get(name)?;
-        if frame.inferred_fields.is_none()
-            || frame.closure_depth != 0
-            || field.span.expansion.is_some()
-            || self.type_info.computed_property_access(field.span).is_some()
-        {
-            return None;
-        }
-        let place = super::super::checked_graph_place(field, &self.type_info)?;
-        let (Root::Binding(root), [Projection::Field(member)]) = (&place.root, place.projection.as_slice()) else {
-            return None;
-        };
-        (root.kind == SemanticSourceTargetKind::Parameter
-            && root.declaration_span == *parameter
-            && self.type_info.resolved_write_identity(*parameter, name) == Some(root)
-            && member.origin == frame.identity.origin)
-            .then(|| name.clone())
-    }
-
-    /// Bind provisional fields to the actual statement writer before it can emit warnings or child outputs.
-    pub(in crate::typechecker) fn begin_inferred_parameter_fields(&mut self) {
-        if let Some(frame) = self.mutation.current.as_mut().filter(|frame| !frame.params.is_empty()) {
-            debug_assert!(frame.inferred_fields.is_none());
-            frame.inferred_fields = Some(InferredParameterFields {
-                child_start: self.diagnostic_owner_ranges.len(),
-                output_start: self.body_checks.len(),
-                locals: Vec::new(),
-                closure_bindings: Vec::new(),
-                capture_writes: Vec::new(),
-                last_suspension: None,
-            });
-        }
-    }
-
-    /// Remember the new checked destination without publishing a mode or changing the existing warning writer.
-    pub(in crate::typechecker) fn stage_inferred_parameter_field(
-        &mut self,
-        assignment: &crate::ast::AssignmentStmt,
-        statement: Span,
-        warning_slot: usize,
-        parameter: String,
-    ) {
-        let Some(destination) = self
-            .type_info
-            .resolved_write_identity(assignment.name_span, &assignment.name)
-        else {
-            return;
-        };
-        if destination.kind == SemanticSourceTargetKind::Local
-            && destination.declaration_span == assignment.name_span
-            && let Some(fields) = self
-                .mutation
-                .current
-                .as_mut()
-                .and_then(|frame| frame.inferred_fields.as_mut())
-        {
-            fields.locals.push(InferredParameterField {
-                destination: destination.clone(),
-                statement,
-                initializer: assignment.value.span,
-                warning_slot,
-                parameter,
-                writable: assignment.binding == crate::ast::BindingKind::Mutable,
-            });
-        }
-    }
-
-    /// Defer a captured-copy diagnostic for an actual write while a checked writable field is still provisional.
-    /// Settlement must admit this exact direct closure and field or restore the original diagnostic.
-    pub(in crate::typechecker) fn note_inferred_field_capture_write(
-        &mut self,
-        binding: &CanonicalSymbolId,
-        span: Span,
-    ) -> bool {
-        let Some(fields) = self
-            .mutation
-            .current
-            .as_mut()
-            .filter(|frame| frame.closure_depth == 1)
-            .and_then(|frame| frame.inferred_fields.as_mut())
-        else {
-            return false;
-        };
-        if !fields
-            .locals
-            .iter()
-            .any(|field| field.writable && &field.destination == binding)
-        {
-            return false;
-        }
-        let write = (binding.clone(), span);
-        if !fields.capture_writes.contains(&write) {
-            fields.capture_writes.push(write);
-        }
-        true
-    }
-
-    /// Remember the span of a fresh local's direct closure, the assignment form selected by the flow builder.
-    pub(in crate::typechecker) fn note_inferred_field_capture(&mut self, assignment: &crate::ast::AssignmentStmt) {
-        if self.in_async_body
-            || !matches!(assignment.value.node, Expr::Closure(..))
-            || assignment.value.span.expansion.is_some()
-            || assignment.name_span.expansion.is_some()
-        {
-            return;
-        }
-        let Some(fields) = self
-            .mutation
-            .current
-            .as_mut()
-            .filter(|frame| frame.closure_depth == 0)
-            .and_then(|frame| frame.inferred_fields.as_mut())
-        else {
-            return;
-        };
-        if !fields.locals.is_empty()
-            && let Some(binding) = self
-                .type_info
-                .resolved_write_identity(assignment.name_span, &assignment.name)
-            && binding.kind == SemanticSourceTargetKind::Local
-            && binding.declaration_span == assignment.name_span
-            && !self.type_info.protocols.explicit_local_modes.contains_key(binding)
-        {
-            fields.closure_bindings.push(assignment.value.span);
-        }
-    }
-
-    /// Remember an authored suspension when this writer has direct field bindings to offer to flow analysis.
-    pub(in crate::typechecker) fn note_inferred_field_suspension(&mut self, span: Span) {
-        if span.expansion.is_none()
-            && let Some(fields) = self
-                .mutation
-                .current
-                .as_mut()
-                .filter(|frame| frame.closure_depth == 0)
-                .and_then(|frame| frame.inferred_fields.as_mut())
-            && !fields.locals.is_empty()
-            && fields
-                .last_suspension
-                .is_none_or(|previous| previous.start < span.start)
-        {
-            fields.last_suspension = Some(span);
-        }
-    }
-
-    /// Offer checked direct field bindings captured by a closure or declared before a suspension to the flow solver.
-    /// The solver's graph decides whether a loan is live at a competing operation.
-    pub(in crate::typechecker) fn settle_inferred_parameter_fields(&mut self) {
-        let Some(frame) = self.mutation.current.as_mut() else {
-            return;
-        };
-        let Some(fields) = frame.inferred_fields.take() else {
-            return;
-        };
-        let owner = frame.identity.clone();
-        self.publish_inferred_parameter_fields(&owner, &fields);
-        for (binding, span) in &fields.capture_writes {
-            if !self.settle_inferred_field_capture_write(&owner, &fields, binding, *span) {
-                self.errors
-                    .push(errors::change_through_closure_capture(&binding.declaration_name, *span));
-            }
-        }
-    }
-
-    /// Publish selected aliases only after the statement writer has retained their checked local bindings.
-    fn publish_inferred_parameter_fields(&mut self, owner: &CanonicalSymbolId, fields: &InferredParameterFields) {
-        use super::super::LocalMode;
-        use incan_lang::lang::types::ownership::OwnershipMode;
-
-        // Older native/conditional activations retain their modes, reservations and original warning order.
-        if (fields.closure_bindings.is_empty() && fields.last_suspension.is_none())
-            || self.native_borrow_bodies.contains(owner)
-            || self.iteration_replacement_bodies.contains(owner)
-            || self.dictionary_lookup_bodies.contains(owner)
-            || self.loop_item_bodies.contains(owner)
-            || self.lazy_result_bodies.contains(owner)
-            || fields.child_start != self.diagnostic_owner_ranges.len()
-            || fields.output_start != self.body_checks.len()
-        {
-            return;
-        }
-
-        let captures = fields
-            .closure_bindings
-            .iter()
-            .filter_map(|span| self.closure_captures(*span))
-            .filter(|captures| captures.iter().all(|capture| capture.identity.is_some()))
-            .flatten()
-            .filter_map(|capture| capture.identity.as_ref())
-            .collect::<BTreeSet<_>>();
-        let Some(warnings) = &self.place_binding_warnings else {
-            return;
-        };
-        let mut first_allowed_slot = 0;
-        let mut seen = BTreeSet::new();
-        let mut checked = Vec::with_capacity(fields.locals.len());
-        for field in &fields.locals {
-            let declared_before_suspension = fields
-                .last_suspension
-                .is_some_and(|suspension| field.initializer.end <= suspension.start);
-            if !declared_before_suspension && !captures.contains(&field.destination) {
-                continue;
-            }
-            let Some(value_type) = self.type_info.assignment_binding_type(field.statement) else {
-                return;
-            };
-            if field.warning_slot < first_allowed_slot
-                || !warnings
-                    .get(field.warning_slot)
-                    .is_some_and(|warning| warning.span == field.initializer)
-                || self.type_info.expr_type(field.initializer) != Some(value_type)
-                || self
-                    .type_info
-                    .protocols
-                    .explicit_local_modes
-                    .contains_key(&field.destination)
-                || !seen.insert(field.destination.clone())
-            {
-                return;
-            }
-
-            first_allowed_slot = field.warning_slot + 1;
-            let mode = LocalMode {
-                owner: owner.clone(),
-                mode: if field.writable {
-                    OwnershipMode::BorrowedMut
-                } else {
-                    OwnershipMode::Borrowed
-                },
-                value_type: value_type.clone(),
-                writable: field.writable,
-                annotation: field.destination.declaration_span,
-            };
-            checked.push((field.warning_slot, field.destination.clone(), mode));
-        }
-
-        // These slots belong to pending migration diagnostics. Reverse removal preserves earlier indices.
-        if let Some(warnings) = &mut self.place_binding_warnings {
-            for (warning_slot, destination, mode) in checked.into_iter().rev() {
-                warnings.remove(warning_slot);
-                self.type_info.protocols.explicit_local_modes.insert(destination, mode);
-            }
-        }
-    }
-
-    /// Confirm a deferred write against the admitted local and the direct closure whose checked captures include it.
-    fn settle_inferred_field_capture_write(
-        &mut self,
-        owner: &CanonicalSymbolId,
-        fields: &InferredParameterFields,
-        binding: &CanonicalSymbolId,
-        span: Span,
-    ) -> bool {
-        let writable = self
-            .type_info
-            .protocols
-            .explicit_local_modes
-            .get(binding)
-            .is_some_and(|mode| &mode.owner == owner && mode.writable);
-        if !writable {
-            return false;
-        }
-        let Some(field) = fields.locals.iter().find(|field| &field.destination == binding) else {
-            return false;
-        };
-        for closure in &fields.closure_bindings {
-            if closure.start <= span.start
-                && span.end <= closure.end
-                && closure.expansion == span.expansion
-                && let Some(capture) = self.capturing_callables.captures.get_mut(closure).and_then(|captures| {
-                    captures
-                        .iter_mut()
-                        .find(|capture| capture.identity.as_ref() == Some(binding))
-                })
-            {
-                capture.writes = true;
-                self.mutation
-                    .source
-                    .changed
-                    .entry(owner.clone())
-                    .or_default()
-                    .insert(field.parameter.clone());
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Return the declaration identity of the function or method whose body is being checked, if any.
+    /// Return the declaration identity of the callable whose body is being checked, if any.
     pub(in crate::typechecker) fn current_body_identity(&self) -> Option<&CanonicalSymbolId> {
-        self.mutation.current.as_ref().map(|body| &body.identity)
+        self.deferred_callable
+            .as_ref()
+            .or_else(|| self.mutation.current.as_ref().map(|body| &body.identity))
     }
 
     /// Detach a validated declaration's mutation frame before its independent body producer is entered. Knowing a

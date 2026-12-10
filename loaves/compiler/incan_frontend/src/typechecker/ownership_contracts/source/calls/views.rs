@@ -277,7 +277,7 @@ impl Builder<'_> {
         self.evaluate_native_result_loans(expression, relation, incoming, false)
     }
 
-    /// Keep a direct native receiver loan while its value is used as another input in the same statement.
+    /// Keep a direct native result loan while its value is used as another input in the same statement.
     pub(super) fn evaluate_native_input(
         &mut self,
         expression: &Spanned<Expr>,
@@ -292,14 +292,14 @@ impl Builder<'_> {
         )
     }
 
-    /// Retain the checked native source loans. Only an enclosing input evaluation can keep a direct temporary
-    /// receiver live. A binding or returned value requires storage that survives that evaluation.
+    /// Retain the checked native source loans. Only an enclosing input evaluation can keep a direct call
+    /// temporary live. A binding or returned value requires storage that survives that evaluation.
     fn evaluate_native_result_loans(
         &mut self,
         expression: &Spanned<Expr>,
         relation: &native::NativeResultDependencies,
         incoming: Vec<usize>,
-        temporary_receiver: bool,
+        temporary_inputs: bool,
     ) -> Result<(Vec<usize>, Vec<LoanId>), Unavailable> {
         let expression = builtins::view_call(expression);
         let span = expression.span;
@@ -322,14 +322,18 @@ impl Builder<'_> {
                     .arguments
                     .iter()
                     .find(|argument| argument.slot == *slot)
-                    .and_then(|argument| argument.loan)
                     .into_iter()
+                    .flat_map(|argument| argument.loan.into_iter().chain(argument.dependencies.iter().copied()))
                     .collect(),
             };
             if invocation_loans.is_empty() {
+                let input = match source {
+                    SourceSlot::Receiver => "its receiver".to_string(),
+                    SourceSlot::Parameter(slot) => format!("argument {}", slot + 1),
+                };
                 return Err(Unavailable {
                     span,
-                    reason: "native borrowed result source is not an admitted borrowed input".into(),
+                    reason: format!("native call `{}` has no checked loan for {input}", relation.call),
                 });
             }
             for invocation_loan in invocation_loans {
@@ -337,9 +341,7 @@ impl Builder<'_> {
                     span,
                     reason: "native borrowed result source is not an admitted borrowed input".into(),
                 })?;
-                if matches!(base.source.root, Root::Temporary { .. })
-                    && !(temporary_receiver && *source == SourceSlot::Receiver)
-                {
+                if matches!(base.source.root, Root::Temporary { .. }) && !temporary_inputs {
                     return Err(Unavailable {
                         span,
                         reason: format!("native call `{}` returns a borrow of temporary storage", relation.call),

@@ -5,7 +5,7 @@
 /// an explicit invocation. Fresh concatenation stays source-less; an existing string local is replayed as one Read.
 #[test]
 fn signature_block_admits_exact_str_encode_builtin_and_replays_receiver() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "def fresh(seed: Owned[int], left: str, right: str) -> bytes:\n    return (left + \"\\n\" + right).encode()\ndef stored(seed: Owned[int], value: str) -> bytes:\n    saved = value\n    return saved.encode()\n";
+    let source = "def fresh(seed: Owned[int], left: str, right: str) -> bytes:\n    return (left + \"\\n\" + right).encode()\ndef stored(seed: Owned[int], value: str) -> bytes:\n    let saved: Owned[str] = value\n    return saved.encode()\n";
     let checker = checked(source)?;
     require_checked(&checker, "fresh")?;
     require_checked(&checker, "stored")?;

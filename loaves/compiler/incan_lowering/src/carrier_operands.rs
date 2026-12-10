@@ -31,7 +31,9 @@ use crate::list_values::{cloned_list, sequence_read_storage};
 use crate::lists::exclusive_reference;
 use crate::lists::is_exclusive_borrow;
 use crate::lists::is_list;
-use crate::matches::{bind_enum_payload, bind_structural_pattern, enum_payload_read};
+use crate::matches::{
+    bind_enum_payload, bind_structural_pattern, enum_payload_read, move_pattern_place, pattern_tuple_moves,
+};
 use crate::numerics::numeric_carrier;
 use crate::operators::enum_comparison_tag;
 use crate::option_tests::{is_option_carrier, option_isinstance};
@@ -157,6 +159,16 @@ pub fn boundary_plan_operand(
     }
     // A borrowed source model that reaches a destination owning one was admitted by the checker there, so it is cloned.
     match (&source, target) {
+        (PlanType::TupleRef(from) | PlanType::TupleMutRef(from), PlanType::Tuple(to))
+            if let OperandKind::Copy(place) | OperandKind::Move(place) = value.kind =>
+        {
+            let snapshot = clone_tuple_operand(builder, place, span)?;
+            return if from == to {
+                Ok(snapshot)
+            } else {
+                converted_tuple_operand(builder, snapshot, from, to, span)
+            };
+        }
         (PlanType::Tuple(from), PlanType::Tuple(to)) => {
             if source != *target {
                 return converted_tuple_operand(builder, value, from, to, span);
@@ -187,8 +199,19 @@ pub fn boundary_plan_operand(
         }
         _ => {}
     }
-    let mut operand = value;
-    if source == PlanType::FrozenStr && frozen_text_union_member(builder, target)? {
+    inject_boundary_value(builder, value, &source, target, span)
+}
+
+/// Materialize the checked union or carrier injection after explicit representation conversions have settled.
+/// A native alias keeps its target type and transfers the same storage and drop obligation.
+fn inject_boundary_value(
+    builder: &mut Builder,
+    mut operand: Operand,
+    source: &PlanType,
+    target: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    if *source == PlanType::FrozenStr && frozen_text_union_member(builder, target)? {
         let text = display_plan_operand(builder, operand, span)?;
         operand = read_place(text, true, span);
     }
@@ -276,7 +299,7 @@ fn owned_union_member(
 }
 
 /// Copy a signature-borrowed scalar through its native reference when the checked boundary expects its referent.
-fn copied_native_scalar_referent(
+pub(crate) fn copied_native_scalar_referent(
     value: &Operand,
     source: &PlanType,
     target: &PlanType,
@@ -625,6 +648,12 @@ fn bind_nested_payload(
     let mut projection = FieldProjection::new(plan_index(slot), types[slot].clone());
     projection.variant = variant;
     let payload = appended_field(source, projection, span)?;
+    if pattern_tuple_moves(pattern) && source.projection == Projection::Whole {
+        // The checked move transfers the whole tuple out of this carrier's single payload slot.
+        forget_owned(builder, source.local);
+        let tuple = move_pattern_place(builder, &payload, span);
+        return bind_structural_pattern(builder, &tuple, pattern, span);
+    }
     match place_type(&builder.locals, &payload) {
         PlanType::Enum(nested_owner, _) => {
             let nested = carrier_pattern_slot(builder, nested_owner, pattern)?;

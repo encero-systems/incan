@@ -97,14 +97,16 @@ impl SymbolTable {
     /// The synthetic symbol therefore replaces the active registration while preserving the declaration identity it
     /// refines. An unresolved refinement retains the ordinary declaration-site fallback for recovery paths.
     pub fn define_refined_binding(&mut self, symbol: Symbol) -> SymbolId {
-        let identity = self
-            .lookup(&symbol.name)
-            .and_then(|id| self.identities.get(&id))
-            .cloned();
+        let declaration = self.lookup_declared(&symbol.name);
+        let identity = declaration.and_then(|id| self.identities.get(&id)).cloned();
         let identity = identity.map_or(BindingIdentity::Declaration, |identity| {
             BindingIdentity::Target(Some(identity))
         });
-        self.define_registered(symbol, identity, false, BindingDefinitionMode::AllowExplicitShadow)
+        let refined = self.define_registered(symbol, identity, false, BindingDefinitionMode::AllowExplicitShadow);
+        if let Some(declaration) = declaration {
+            self.refinement_origins.insert(refined, declaration);
+        }
+        refined
     }
 
     /// Define a symbol whose identity kind the defining site states explicitly.

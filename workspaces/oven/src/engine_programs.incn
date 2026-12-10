@@ -3,7 +3,7 @@
 from pub::incan_platform.store import stage_put
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from std.environ import get_or
+from request_environment import get_or
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
 from engine_body_selection import body_reading, select_bodies, trust_mark_key
@@ -61,9 +61,9 @@ from unit_compiler import (
 from unit_rust import compile_library_unit, prepare_native
 from unit_transport import CompilerSourceCapture
 from callable_products import desugared_by_a_dependency, select_graph_rust_facts
-from compiler_rust_records import bind_program_rust_records, supports_rust_records
+from compiler_rust_records import bind_program_rust_records, bind_request_rust_records, supports_rust_records
 from home_paths import bakery as selected_bakery
-from unit_freshness import Key, collect_program_reach, fingerprint, unit_key, unit_key_and_reach
+from unit_freshness import Key, fingerprint, unit_key, unit_key_and_reach
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
 from shared_link import development_link, linkage_key
@@ -169,13 +169,7 @@ pub def check_program(
         trace(f"unit {ready.package} {ready.kind}: whole-unit check ({whole})")
         whole_check = check_prepared(ready, toolchain, format, None, is_editor_view(view))?
         return Ok(CheckOutcome(code=whole_check.code, console=console))
-    if (
-        len(ready.rust_crates) > 0 or len(ready.rust_fact_facades) > 0
-        or ready.rust_fact_imported_abi != "" or ready.rust_public_records
-    ):
-        graph = collect_program_reach(ready, toolchain)?
-        ready = select_graph_rust_facts(ready, graph)?
-        ready = bind_program_rust_records(store, ready, toolchain, graph)?
+    ready = bind_request_rust_records(ready, toolchain)?
     # Only the owners this request's edit reaches change between keystrokes; the view's pages are kept for the rest.
     reading = body_reading(admission, view, ready, epoch.inputs, record_writer)?
     invalidating = begin_work()

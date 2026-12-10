@@ -17,7 +17,7 @@ pub fn validate_result_requirements(
         return Ok(());
     };
     if profile.result_requirements.is_empty() {
-        if profile.version == 3 || profile.version == 4 {
+        if matches!(profile.frame_version(), 3 | 4) {
             return Err("generic result profile lost its dependency requirements".into());
         }
         return Ok(());

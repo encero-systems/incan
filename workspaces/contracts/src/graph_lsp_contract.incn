@@ -242,7 +242,7 @@ def observe_editor(
     check_typed_hover(peer, uri, revised)?
     check_independent_document(peer, project)?
     check_model_command(peer, project)?
-    mut matches = observed[0]
+    mut matches = observed[0].clone()
     for view in observed[1:]:
         matches = [candidate for candidate in matches if candidate in view]
     return Ok(matches)

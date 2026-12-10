@@ -341,7 +341,7 @@ pub fn closure_value_type(ty: &PlanType) -> bool {
 /// Reusable environments copy scalars and clone owned text, collection, model, and enum snapshots for every call.
 /// A reusable environment can also hold checked loans. Each invocation copies a shared reference or reborrows an
 /// exclusive reference for the duration of the call.
-/// A proven consuming environment instead transfers its canonical zip into the lifted body once.
+/// A proven consuming environment transfers its captured owners into the lifted body once.
 pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
     match ty {
         PlanType::ZipIterator(..) => consumes_environment,

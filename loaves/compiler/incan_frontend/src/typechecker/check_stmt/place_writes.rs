@@ -57,7 +57,13 @@ impl TypeChecker {
             return false;
         }
         if let Some(binding) = self.symbols.identity_of(symbol_id).cloned()
-            && self.note_inferred_field_capture_write(&binding, span)
+            && self
+                .type_info
+                .protocols
+                .explicit_local_modes
+                .get(&binding)
+                .is_some_and(|mode| mode.writable)
+            && self.note_place_capture_write(&binding)
         {
             return false;
         }

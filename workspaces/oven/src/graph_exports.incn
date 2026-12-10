@@ -7,16 +7,18 @@ query.
 
 from std.fs import Path
 from std.primitives.locking import LockGuard
-from bakery import bakery, claim, find, seal, staging
+from bakery import bakery, claim, find, payload_current, seal, staging
 from bakery_records import Fact
 from files import make_directory
+from observation import observe
 from publication import publish
+from unit_publication import record_verified_payload
 from store_path_conversion import payload_path
 from unit_freshness import fingerprint
 
 # The name of a unit's graph inside its export, and of the marker that completes a binding.
 const ENTRY: str = "unit.incngraph"
-const BOUND: str = ".bound"
+const BOUND: str = ".bound-with-interface-producer"
 
 
 pub def exported(identity: str) -> Result[Option[Path], str]:
@@ -79,6 +81,12 @@ def bound(store: Path, fact: Fact) -> Result[Path, str]:
         make_directory(target.parent())?
         if target.is_symlink():
             target.unlink().map_err((error) => f"cannot {error.message()}")?
-        target.symlink_to(payload_path(store, file.digest)).map_err((error) => f"cannot {error.message()}")?
+        source = payload_path(store, file.digest)
+        target.symlink_to(source).map_err((error) => f"cannot {error.message()}")?
+        if target.name().endswith(".incnlib"):
+            stamp = observe(source)?.stamp
+            if not payload_current(store, file):
+                return Err(f"{target.0}: checked graph interface payload is damaged")
+            record_verified_payload(target, "sha256:" + fact.identity, file.digest, stamp)?
     publish(marker, fact.identity)?
     return Ok(directory)

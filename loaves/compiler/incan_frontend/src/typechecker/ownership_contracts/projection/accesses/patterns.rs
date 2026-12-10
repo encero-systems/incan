@@ -84,7 +84,7 @@ impl SourceAccesses<'_, '_> {
                 }
                 Ok(())
             }
-            Pattern::Constructor(_, arguments) => {
+            Pattern::Constructor(constructor, arguments) => {
                 for (index, argument) in arguments.iter().enumerate() {
                     let (element, child) = match argument {
                         PatternArg::Positional(element) => {
@@ -97,9 +97,9 @@ impl SourceAccesses<'_, '_> {
                                     let field = self
                                         .proof
                                         .facts
-                                        .resolved_identity(name.span)
+                                        .pattern_field_projection(constructor.span, name)
                                         .ok_or("pattern field lacks checked stored identity")?;
-                                    Ok(source.projected(flow::Projection::Field(field.clone())))
+                                    Ok(source.projected(field))
                                 })
                                 .transpose()?;
                             (element, child)

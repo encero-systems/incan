@@ -121,7 +121,8 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Select only the checker-authenticated optional dictionary lookup and its one evaluated key.
+    /// Select a checked optional lookup that needs to keep its uncopyable payload in the dictionary.
+    /// A copyable lookup constructs its ordinary owned Option even in a body that also declares place loans.
     fn dictionary_lookup<'a>(&self, expression: &'a Spanned<Expr>) -> Option<(&'a Spanned<Expr>, &'a Spanned<Expr>)> {
         let Expr::MethodCall(receiver, _, _, arguments) = &expression.node else {
             return None;
@@ -134,7 +135,10 @@ impl Builder<'_> {
         let [CallArg::Positional(key)] = arguments.as_slice() else {
             return None;
         };
-        Some((receiver, key))
+        let payload = self.checker.type_info.expr_type(expression.span)?.option_inner_type()?;
+        self.checker
+            .value_type_cannot_be_copied(payload)
+            .then_some((receiver, key))
     }
 
     /// Resolve every binding introduced by one accepted match pattern to its canonical declaration identity.

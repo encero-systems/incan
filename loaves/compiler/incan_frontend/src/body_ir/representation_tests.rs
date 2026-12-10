@@ -11,6 +11,7 @@ use super::{
 use crate::typechecker::{CheckedBodyInputError, TypeCheckInfo, TypeChecker};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod alias_hand_over;
 mod appended_bindings;
 mod baselines;
 mod borrowed_plans;
@@ -46,7 +47,7 @@ use carriers::{
 use comparison::assert_same_module;
 use equality::assert_equality_contract;
 use read_patterns::assert_declared_record_namespace;
-use seed::checked_seed;
+use seed::{checked_seed, checked_seed_with_standard};
 use shared_loans::{
     assert_complete_shared_read_shapes, assert_lent_and_moved_read, assert_projected_shared_loans, assert_shared_loans,
 };

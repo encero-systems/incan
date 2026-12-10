@@ -599,7 +599,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     """
     # 1. This synthetic producer's compiler path is deliberately not executable.
     setup = rust_crate(scratch)?
-    consumer = fixture(scratch.joinpath("consumer"))?
+    mut consumer = fixture(scratch.joinpath("consumer"))?
     mut facet = LocalFacet(
         project=setup.facet.0,
         domain=DependencyDomain.Target,
@@ -628,7 +628,7 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     write(included, "one included value")?
     escaped = included.0.replace(" ", "\\ ")
     write(dependencies, f"library: {declared.library} {escaped}\n\n# env-dep:CARGO_PKG_VERSION=0.1.0\n")?
-    mut toolchain = consumer.toolchain
+    mut toolchain = consumer.toolchain.clone()
     toolchain.externs.append(NativeCrate(name="data", path=artifact.0))
     # #2427: supply the fresh empty reader before later fields instead of deferring its nested default.
     mut request = RustBuild(
@@ -726,7 +726,7 @@ def verify_changed_dependency_symbols(
     replacement = directory.joinpath("libcore-replacement.rlib")
     write(replacement, f"another core producer for {directory.0}")?
     record_payload(replacement, fingerprint([read(replacement)?])?)?
-    mut changed = built
+    mut changed = built.clone()
     changed["native-core@target"] = BuiltUnit(crate_name="core", artifact=replacement.0, directory=directory.0)
     linked = library_compile_arguments(facet, declared, directory, request, changed, [], false)?
     second = rust_library_producer_key(facet, directory, linked, environment, request, toolchain)?
@@ -758,7 +758,7 @@ def verify_relocated_rust_producer(
     3. Reuse those bytes, then refuse replaced native and dependency bytes.
     """
     # 1. Only graph analysis is permitted after the producer was already completed.
-    selected = request
+    selected = request.clone()
     toolchain = match selected.toolchain:
         Some(value) => value
         None => return Err("relocation fixture has no selected toolchain")
@@ -780,10 +780,10 @@ def verify_relocated_rust_producer(
     write(dependency, read(Path(built["native-core@target"].artifact))?)?
     write(record_path(dependency), read(record_path(Path(built["native-core@target"].artifact)))?)?
     admit_payload(dependency)?
-    mut relocated = built
+    mut relocated = built.clone()
     relocated["native-core@target"] = BuiltUnit(crate_name="core", artifact=dependency.0, directory=directory.0)
     moved = directory.joinpath(artifact.name())
-    mut moved_request = request
+    mut moved_request = request.clone()
     moved_request.installed["data"] = [moved.0]
     # Another installation of the same compiler retains its content identity independently of its location.
     moved_request.native_compiler = request.native_compiler
@@ -833,7 +833,7 @@ def verify_installed_graph_refresh(
     3. Reuse its graph, then refuse a changed source before invoking another observer generation.
     """
     # 1. The test driver accepts only the graph observation command.
-    selected = request
+    selected = request.clone()
     toolchain = match selected.toolchain:
         Some(value) => value
         None => return Err("graph fixture has no selected toolchain")
@@ -888,9 +888,9 @@ def require_installed_refusal(
 ) -> Result[None, str]:
     """Require an invalid output refusal, or a changed input to enter the local producer."""
     rebuild = cause in ["compiler", "sources", "environment"]
-    mut local = output
-    if rebuild:
-        local = output.joinpath(cause)
+    local = match rebuild:
+        true => output.joinpath(cause)
+        false => output
     match compile_rust_library(facet, declared, local, request, built, []):
         Ok(unit) =>
             assert rebuild and not unit.reused, f"changed {cause} authorized stale installed support"

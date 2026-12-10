@@ -74,6 +74,24 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Register the enclosing values carried into the invocation as independent inputs.
+    pub(super) fn captured_inputs(&mut self, span: Span) {
+        for capture in self.checker.closure_captures(span).into_iter().flatten() {
+            if let Some(identity) = &capture.identity {
+                let root = Root::Binding(identity.clone());
+                self.graph.permissions.insert(
+                    root.clone(),
+                    Permission {
+                        exclusive: false,
+                        writable: false,
+                        transferable: true,
+                    },
+                );
+                self.constrained.insert(root);
+            }
+        }
+    }
+
     /// Connect each current predecessor to one evaluated operation, preserving distinct branch paths.
     pub(super) fn event(&mut self, incoming: Vec<usize>, event: Event, span: Span) -> Vec<usize> {
         let next = self.graph.nodes.len();
@@ -101,7 +119,7 @@ impl Builder<'_> {
             let permission = match identity.kind {
                 SemanticSourceTargetKind::Static => {
                     if !self.prospective {
-                        self.project_after_executable_stop(Unavailable {
+                        self.require_source_profile(Unavailable {
                             span,
                             reason: "place is not a prepared parameter or checked local".into(),
                         })?;
@@ -162,11 +180,11 @@ impl Builder<'_> {
                                  passed"
                             .into(),
                     };
-                    if !captures.is_empty() {
+                    if !captures.borrowed.is_empty() || captures.consumes_environment {
                         return Err(stop);
                     }
                     if !self.prospective {
-                        self.project_after_executable_stop(stop)?;
+                        self.require_source_profile(stop)?;
                     }
                 }
                 match self.aliases.get(&identity) {
@@ -179,37 +197,14 @@ impl Builder<'_> {
             }
             Expr::Paren(inner) => self.place(inner),
             Expr::Field(base, _) => {
-                if self.prospective
-                    && let Some(slot) = super::call_results::stored_tuple_field(&self.checker.type_info, expression)
-                {
-                    let mut path = self.place(base)?;
-                    path.place.projection.push(Projection::TupleSlot(slot));
-                    return Ok(path);
-                }
-                if self
-                    .checker
-                    .type_info
-                    .computed_property_access(expression.span)
-                    .is_some()
-                {
-                    return Err(Unavailable {
-                        span: expression.span,
-                        reason: "computed property access".into(),
-                    });
-                }
-                let identity = super::call_results::stored_projection_identity(&self.checker.type_info, expression)
-                    .ok_or(Unavailable {
-                        span: expression.span,
-                        reason: "field lacks a checked stored identity".into(),
-                    })?
-                    .clone();
+                let projections = self.stored_field_projections(expression)?;
                 let mut place = self.place(base)?;
-                place.place.projection.push(Projection::Field(identity));
+                place.place.projection.extend(projections);
                 Ok(place)
             }
             Expr::Index(base, index) => {
                 let mut place = self.place(base)?;
-                if !self.place_binding_candidates.is_empty()
+                if self.prospective
                     && let Some(slot) = self.checked_read_only_index(base, index)
                 {
                     self.graph.place_binding_read_only_indices.insert(index.span, slot);
@@ -231,6 +226,21 @@ impl Builder<'_> {
                 reason: "expression is not a stored place".into(),
             }),
         }
+    }
+
+    /// Resolve a checked structural tuple slot or a nominal field for every storage-path consumer.
+    fn stored_field_projections(&self, expression: &Spanned<Expr>) -> Result<Vec<Projection>, Unavailable> {
+        let facts = &self.checker.type_info;
+        if facts.computed_property_access(expression.span).is_some() {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "computed property access".into(),
+            });
+        }
+        super::call_results::stored_field_projections(facts, expression).ok_or(Unavailable {
+            span: expression.span,
+            reason: "field lacks a checked stored identity".into(),
+        })
     }
 
     /// Retain the receiver's immutable slot and, for tuples, its checked ordinal for disjointness.
@@ -324,24 +334,7 @@ impl Builder<'_> {
                 let Some((incoming, mut path)) = self.projected_view_place(base, incoming)? else {
                     return Ok(None);
                 };
-                if self
-                    .checker
-                    .type_info
-                    .computed_property_access(expression.span)
-                    .is_some()
-                {
-                    return Err(Unavailable {
-                        span: expression.span,
-                        reason: "computed property access".into(),
-                    });
-                }
-                let identity = super::call_results::stored_projection_identity(&self.checker.type_info, expression)
-                    .ok_or(Unavailable {
-                        span: expression.span,
-                        reason: "field lacks a checked stored identity".into(),
-                    })?
-                    .clone();
-                path.place.projection.push(Projection::Field(identity));
+                path.place.projection.extend(self.stored_field_projections(expression)?);
                 Ok(Some((incoming, path)))
             }
             Expr::Index(base, index) => {
@@ -565,7 +558,7 @@ impl Builder<'_> {
         if projected && !self.prospective {
             match self.place(expression) {
                 Ok(path) => return Ok(Some(path)),
-                Err(stop) => self.project_after_executable_stop(stop)?,
+                Err(stop) => self.require_source_profile(stop)?,
             }
         }
         Ok(None)

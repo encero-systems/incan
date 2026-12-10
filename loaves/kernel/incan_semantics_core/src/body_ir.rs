@@ -55,6 +55,7 @@ use crate::{
     SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
 };
 
+mod accesses;
 mod bodies;
 mod callable_values;
 mod callees;
@@ -67,6 +68,7 @@ mod patterns_and_formats;
 mod statements;
 mod values;
 
+pub use accesses::{OperandAccess, OperandUse, StorageAccess};
 use bodies::render_runtime_requirement;
 pub use bodies::{
     Body, CheckedInputParameter, CheckedInputProfile, CheckedOwnedInitializer, ExplicitInputBinding, NativeAttribute,

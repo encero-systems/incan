@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
 use super::retained_results::RetainedResult;
@@ -143,14 +144,18 @@ impl Builder<'_> {
                 reason: "tuple construction needs checked component types".into(),
             })?;
         for (item, expected) in items.iter().zip(components) {
-            if self.fresh_or_copy_field(item) {
+            if self.fresh_or_copy_field(item)
+                || self
+                    .checker
+                    .native_result_is_independent(super::super::builtins::view_call(item).span)
+            {
                 incoming = self.expression(item, incoming, false)?;
             } else if let Some(plan) =
                 self.classify_value_use(item, super::value_uses::ValueUseContext::AggregateElement(expected))?
             {
                 incoming = self.apply_value_use(item, plan, incoming)?;
             } else {
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: item.span,
                     reason: "tuple element needs checked retained-owner projection".into(),
                 })?;
@@ -294,7 +299,7 @@ impl Builder<'_> {
             };
             if !self.fresh_or_copy_field(value) {
                 let Some(place) = self.optional_place(value)? else {
-                    self.project_after_executable_stop(Unavailable {
+                    self.require_source_profile(Unavailable {
                         span: value.span,
                         reason: "non-Copy variant payload needs checked ownership transfer materialization".into(),
                     })?;
@@ -311,6 +316,10 @@ impl Builder<'_> {
                     continue;
                 };
                 if place.through.is_some() || self.borrowed_inputs.contains(&place.place.root) {
+                    if self.inferred_element_copy(value, &place) {
+                        incoming = self.expression(value, incoming, false)?;
+                        continue;
+                    }
                     return Err(Unavailable {
                         span: value.span,
                         reason: super::BORROWED_VALUE_IN_OWNED_FIELD.into(),
@@ -324,6 +333,27 @@ impl Builder<'_> {
             incoming = self.expression(value, incoming, false)?;
         }
         Ok(incoming)
+    }
+
+    /// An inferred element alias may supply an independent stored value through its ordinary copy operation.
+    /// Keep the loan active for the read. An explicit borrowed local still requires an owned value at the boundary.
+    fn inferred_element_copy(&self, mut value: &Spanned<Expr>, source: &super::Path) -> bool {
+        while let Expr::Paren(inner) = &value.node {
+            value = inner;
+        }
+        if !matches!(source.place.projection.last(), Some(super::Projection::Element(_))) {
+            return false;
+        }
+        let facts = &self.checker.type_info;
+        facts.resolved_identity(value.span).is_some_and(|identity| {
+            facts.protocols.explicit_local_modes.get(identity).is_some_and(|mode| {
+                mode.mode == OwnershipMode::Borrowed
+                    && mode.annotation == identity.declaration_span
+                    && !self.checker.type_holds_borrow(&mode.value_type)
+                    && !self.checker.type_holds_native_loan(&mode.value_type)
+                    && self.source_can_copy(&mode.value_type)
+            })
+        })
     }
 
     /// Mark constructor arguments whose declared field is exactly the type parameter selected by a carried view.
@@ -507,7 +537,7 @@ impl Builder<'_> {
                 continue;
             }
             if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: value.span,
                     reason: "list element needs checked retained-owner projection".into(),
                 })?;
@@ -557,7 +587,7 @@ impl Builder<'_> {
         let facts = &self.checker.type_info;
         let projected = facts.constructor_field_binding(span).is_none();
         if projected && !self.prospective {
-            self.project_after_executable_stop(Unavailable {
+            self.require_source_profile(Unavailable {
                 span,
                 reason: "call has no selected explicit input access facts".into(),
             })?;
@@ -629,7 +659,7 @@ impl Builder<'_> {
                 let borrowed = self
                     .optional_place(value)?
                     .is_some_and(|path| path.through.is_some() || self.borrowed_inputs.contains(&path.place.root));
-                self.project_after_executable_stop(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: value.span,
                     reason: if borrowed {
                         super::BORROWED_VALUE_IN_OWNED_FIELD.into()
@@ -746,7 +776,7 @@ impl Builder<'_> {
                         .proves(owner, binding.field_count, &binding.defaulted_slots)
             })
         {
-            self.project_after_executable_stop(Unavailable {
+            self.require_source_profile(Unavailable {
                 span,
                 reason: "construction needs declaration-owned fresh defaults for all omitted fields".into(),
             })?;

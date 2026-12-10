@@ -185,6 +185,9 @@ impl TypeCheckInfo {
         callable: CallableSource<'_>,
         conditionals: bool,
     ) -> Result<Option<CheckedInputBody<'a>>, &'static str> {
+        if self.ordinary_place_body(owner) {
+            return Ok(None);
+        }
         let Some(proof) = self.checked_input_body(owner)? else {
             return Ok(None);
         };
@@ -318,6 +321,12 @@ impl CheckedInputBody<'_> {
                     })
                     && !argument.closed_enum_parameter_observer
                     && !super::projection::closure_argument(self.graph, argument)
+                    // A classified stored read supplies a copy of one element; the parameter is not passed on.
+                    && !self
+                        .graph
+                        .value_uses
+                        .get(&argument.span)
+                        .is_some_and(|value_use| value_use.kind == super::flow::ValueUseKind::Read)
                 {
                     return Err("ordinary non-Copy input requires its inferred access proof");
                 }

@@ -16,6 +16,7 @@ use crate::frame::{
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
+use crate::mutable_parameters::exclusive_referent;
 use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
 
@@ -263,8 +264,8 @@ fn unreachable_slot(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> 
 
 /// Isolate default-local identities from caller locals and drop temporary owners after extracting the result.
 ///
-/// With `owned`, a collection default is moved into the slot that stores it; otherwise the call borrows it and its
-/// owner stays in the caller frame until the call returns.
+/// With `owned`, the result moves into the slot that stores it. A reference parameter lends fresh default storage
+/// through the invocation that receives it.
 pub fn evaluate_default(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -318,8 +319,14 @@ pub fn evaluate_default(
         }
     }
     builder.anchor = anchor;
-    if access == IncanInputAccess::InferredShared {
-        let referent = reference_contract(ty)?.0;
+    let loan = if access == IncanInputAccess::InferredShared {
+        Some((reference_contract(ty)?.0, false))
+    } else if !owned {
+        exclusive_referent(ty).map(|referent| (referent, true))
+    } else {
+        None
+    };
+    if let Some((referent, mutable)) = loan {
         let value = call_argument_operand(
             builder,
             &computation.result,
@@ -333,8 +340,13 @@ pub fn evaluate_default(
         let owner = temporary(builder, referent, span);
         builder.emit(assign(owner.clone(), RvalueKind::Use(value), span));
         let reference = temporary(builder, ty.clone(), span);
-        builder.emit(assign(reference.clone(), RvalueKind::Borrow(owner.clone()), span));
-        let argument = read_place(reference, false, span);
+        let borrow = if mutable {
+            RvalueKind::MutBorrow(owner.clone())
+        } else {
+            RvalueKind::Borrow(owner.clone())
+        };
+        builder.emit(assign(reference.clone(), borrow, span));
+        let argument = read_place(reference, mutable, span);
         lend_invocation_storage(builder, &owner, &argument);
         let retained = builder.owned.clone();
         for temporary in retained.into_iter().rev() {

@@ -1,20 +1,19 @@
 //! Materialize a call-scoped copy of a projection before an overlapping owner transfers.
 
-use super::{
-    Candidate, FieldTypes, HashMap, HashSet, Signatures, bir, call_argument_slot, call_parameter, overlapping,
-    place_type,
-};
-use crate::typechecker::CallInputOverlaps;
+use super::{Candidate, FieldTypes, HashMap, HashSet, Signatures, bir, call_argument_slot, call_parameter, place_type};
+use crate::typechecker::{CallInputOverlaps, OverlapRepair};
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType};
 
 /// One fresh owned value and its last-use point, both part of the call's existing execution scope.
 pub(super) struct CallCopy {
     init: bir::Statement,
-    local: bir::LocalId,
+    /// Only a snapshot lent into the call continues to own the value afterward.
+    drop_after_call: Option<bir::LocalId>,
 }
 
 /// Replace an argument's exact storage with its own call-scoped copy only when the selected call simultaneously
-/// lends that argument and transfers the uncopyable owner. A retained result cannot borrow the fresh temporary.
+/// lends or keeps that argument while transferring or borrowing its owner exclusively. A retained result cannot
+/// borrow the fresh temporary.
 pub(super) fn prepare(
     statement: &mut bir::Statement,
     locals: &mut Vec<bir::LocalDecl>,
@@ -28,7 +27,7 @@ pub(super) fn prepare(
     };
     let mut copies = Vec::new();
     for pair in &inputs.pairs {
-        if pair.uncloneable.is_some() {
+        if pair.requires_refusal_check() {
             continue;
         }
         let index = |slot| {
@@ -40,24 +39,41 @@ pub(super) fn prepare(
         let Some((projected, owner)) = index(pair.projected_slot).zip(index(pair.owner_slot)) else {
             continue;
         };
+        if pair.repair == OverlapRepair::CopyOwner {
+            if takes_argument(callee, owner, signatures, candidates)
+                && let bir::ArgumentElement::One(bir::Operand::Place(read)) = &mut args[owner]
+                && matches!(read.fact, bir::OwnershipFact::Move | bir::OwnershipFact::Clone)
+            {
+                read.fact = bir::OwnershipFact::Clone;
+                read.last_use = false;
+            }
+            continue;
+        }
         let Some(parameter) = call_parameter(callee, projected, signatures, candidates) else {
             continue;
         };
-        if parameter.result_holds_loan || !takes_argument(callee, owner, signatures, candidates) {
+        let shared = parameter.shared_owner(candidates);
+        let lends = shared.is_some();
+        if (lends && parameter.result_holds_loan)
+            || (!lends && !takes_argument(callee, projected, signatures, candidates))
+        {
             continue;
         }
-        let Some(referent) = parameter.shared_owner(candidates) else {
-            continue;
-        };
         let (Some(bir::Operand::Place(view)), Some(bir::Operand::Place(taken))) =
             (args[projected].as_one(), args[owner].as_one())
         else {
             continue;
         };
-        if !(taken.fact == bir::OwnershipFact::Move || taken.fact == bir::OwnershipFact::Clone && taken.last_use)
-            || !overlapping(&view.place, &taken.place)
-            || projection_type(&view.place, locals, field_types).as_ref() != Some(referent)
-        {
+        let exclusive = taken.fact == bir::OwnershipFact::MutBorrow;
+        let moves = takes_argument(callee, owner, signatures, candidates)
+            && (taken.fact == bir::OwnershipFact::Move || taken.fact == bir::OwnershipFact::Clone && taken.last_use);
+        if !(exclusive || moves) || !field_types.places.overlaps(&view.place, &taken.place, locals) {
+            continue;
+        }
+        let Some(ty) = projection_type(&view.place, locals, field_types) else {
+            continue;
+        };
+        if shared.is_some_and(|referent| referent != &ty) {
             continue;
         }
         let Some(from) = view.place.local_id().and_then(|id| locals.get(id.index())) else {
@@ -71,7 +87,7 @@ pub(super) fn prepare(
             id: local,
             name: None,
             identity: None,
-            ty: referent.clone(),
+            ty,
             origin: bir::LocalOrigin::Temporary,
             scope: from.scope,
             span: pair.projected_span,
@@ -81,8 +97,12 @@ pub(super) fn prepare(
             &mut args[projected],
             bir::ArgumentElement::One(bir::Operand::Place(bir::PlaceOperand {
                 place: place.clone(),
-                fact: bir::OwnershipFact::Borrow,
-                last_use: false,
+                fact: if lends {
+                    bir::OwnershipFact::Borrow
+                } else {
+                    bir::OwnershipFact::Move
+                },
+                last_use: !lends,
             })),
         );
         if let bir::ArgumentElement::One(bir::Operand::Place(mut copy)) = replaced {
@@ -96,9 +116,9 @@ pub(super) fn prepare(
                     },
                     span: pair.projected_span,
                 },
-                local,
+                drop_after_call: lends.then_some(local),
             });
-            if let bir::ArgumentElement::One(bir::Operand::Place(taken)) = &mut args[owner] {
+            if moves && let bir::ArgumentElement::One(bir::Operand::Place(taken)) = &mut args[owner] {
                 taken.fact = bir::OwnershipFact::Move;
             }
         }
@@ -114,10 +134,11 @@ pub(super) fn takes_argument(
     candidates: &HashSet<Candidate>,
 ) -> bool {
     call_parameter(callee, argument, signatures, candidates).is_some_and(|parameter| {
-        matches!(
-            parameter.access(candidates),
-            IncanInputAccess::Owned | IncanInputAccess::Inferred
-        )
+        parameter.transfers
+            && matches!(
+                parameter.access(candidates),
+                IncanInputAccess::Owned | IncanInputAccess::Inferred
+            )
     })
 }
 
@@ -148,16 +169,20 @@ pub(super) fn insert(statements: &mut Vec<bir::Statement>, copies: &mut HashMap<
         if matches!(statements[index].kind, bir::StatementKind::Call { .. })
             && let Some(prepared) = copies.remove(&span)
         {
-            for (offset, copy) in prepared.into_iter().enumerate() {
+            let mut drop_count = 0;
+            for copy in prepared {
                 statements.insert(index, copy.init);
                 index += 1;
-                statements.insert(
-                    index + 1 + offset,
-                    bir::Statement {
-                        kind: bir::StatementKind::Drop { local: copy.local },
-                        span,
-                    },
-                );
+                if let Some(local) = copy.drop_after_call {
+                    statements.insert(
+                        index + 1 + drop_count,
+                        bir::Statement {
+                            kind: bir::StatementKind::Drop { local },
+                            span,
+                        },
+                    );
+                    drop_count += 1;
+                }
             }
         }
         index += 1;

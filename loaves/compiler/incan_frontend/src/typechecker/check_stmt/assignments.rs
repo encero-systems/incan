@@ -31,7 +31,6 @@ impl TypeChecker {
             .is_some_and(|symbol| symbol.span == assign.name_span);
         if declares {
             self.note_capturing_binding(&assign.value, assign.name_span, span);
-            self.note_inferred_field_capture(assign);
         } else {
             self.refuse_capturing_reassignment(Some(&assign.name), &assign.value, assign.name_span);
         }
@@ -114,6 +113,16 @@ impl TypeChecker {
         } else {
             self.check_new_binding_value(assign, annotated_ty.as_ref())
         };
+        let place_mode = (new_local && explicit_mode.is_none())
+            .then(|| self.assignment_place_mode(assign, annotated_ty.as_ref(), &value_ty))
+            .flatten();
+        // The value checks below see the referent an annotated borrow's place loan names.
+        let declared_reference =
+            place_mode.is_some() && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
+        let annotated_ty = match (place_mode, annotated_ty) {
+            (Some(_), Some(ResolvedType::Ref(inner) | ResolvedType::RefMut(inner))) => Some(*inner),
+            (_, annotation) => annotation,
+        };
         let direct_alias = new_local
             && explicit_mode.is_none()
             && matches!(assign.value.node, Expr::Ident(_))
@@ -123,7 +132,7 @@ impl TypeChecker {
             self.require_copyable_static_value(&assign.value, &value_ty);
         }
         // A local borrow lends its value for the borrow's life (RFC 164); it does not hold a `mut` parameter's value.
-        if !matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))) {
+        if place_mode.is_none() && !matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))) {
             self.refuse_mut_param_held_by(&assign.value);
         }
 
@@ -131,36 +140,15 @@ impl TypeChecker {
             return;
         }
 
-        // A local borrow takes a reference to the place rather than copying it, so it is not a place copy.
-        let local_borrow = matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
         self.check_local_element_borrow(
             &assign.value,
             annotated_ty.as_ref(),
-            explicit_mode.as_ref().map(|mode| mode.mode),
+            place_mode.or_else(|| explicit_mode.as_ref().map(|mode| mode.mode)),
             &value_ty,
         );
-        let inferred_field = (explicit_mode.is_none()
-            && !local_borrow
-            && new_local
-            && matches!(
-                assign.binding,
-                BindingKind::Inferred | BindingKind::Let | BindingKind::Mutable
-            )
-            && assign.name_span.expansion.is_none()
-            && annotated_ty.as_ref().is_none_or(|annotation| annotation == &value_ty)
-            && !matches!(
-                &value_ty,
-                ResolvedType::Unknown | ResolvedType::TypeVar(_) | ResolvedType::Ref(_) | ResolvedType::RefMut(_)
-            ))
-        .then(|| self.current_mut_parameter_field(&assign.value))
-        .flatten();
-        let warning_slot = self.place_binding_warnings.as_ref().map(Vec::len);
-        if new_local && explicit_mode.is_none() && !local_borrow {
-            self.warn_place_binding_migration(assign);
-        }
-
         // New binding
         let is_mutable = matches!(assign.binding, BindingKind::Mutable)
+            && place_mode != Some(OwnershipMode::Borrowed)
             && explicit_mode
                 .as_ref()
                 .is_none_or(|mode| mode.mode != incan_lang::lang::types::ownership::OwnershipMode::Borrowed);
@@ -174,16 +162,89 @@ impl TypeChecker {
             explicit_mode.is_none() && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)));
         let ty = self.new_assignment_binding_type(assign, annotated_ty, value_ty);
         let ty = self.retain_qualified_assignment_binding_owner(assign, ty);
-        self.declare_assignment_binding(assign, ty.clone(), is_mutable, introduces_binding, span);
+        let binding = Self::place_loan_binding(place_mode, declared_reference, &ty);
+        self.declare_assignment_binding(assign, binding, is_mutable, introduces_binding, span);
         self.retain_qualified_assignment_storage(assign, span);
         self.record_explicit_local_mode(assign, explicit_mode, is_mutable);
-        if let Some(parameter) = inferred_field
-            && let Some(warning_slot) = warning_slot
-        {
-            self.stage_inferred_parameter_field(assign, span, warning_slot, parameter);
+        if let Some(mode) = place_mode {
+            self.record_place_mode(assign, mode, &ty, is_mutable);
         }
         if local_borrow_of_value {
             self.record_native_local_borrow(assign, ty, is_mutable);
+        }
+    }
+
+    /// The type a new local binds. An annotated `Borrowed[T]` or `BorrowedMut[T]` borrow of an owned place is both a
+    /// place loan of `T` and a binding of its declared type, the reference in the loan's mode (RFC 164). Any other
+    /// local binds the value's type.
+    fn place_loan_binding(mode: Option<OwnershipMode>, declared_reference: bool, ty: &ResolvedType) -> ResolvedType {
+        match mode {
+            Some(OwnershipMode::BorrowedMut) if declared_reference => ResolvedType::RefMut(Box::new(ty.clone())),
+            Some(_) if declared_reference => ResolvedType::Ref(Box::new(ty.clone())),
+            _ => ty.clone(),
+        }
+    }
+
+    /// Assign a local place loan to the same checked storage used by an authored local ownership mode.
+    /// A lossless numeric conversion produces a value in the destination type instead of naming a place of that type.
+    /// An annotated `Borrowed[T]` or `BorrowedMut[T]` local of an owned place borrows that place in its mode and keeps
+    /// its declared type. A value that is already a borrow, an item a Rust iterator lends say, is no owned place: the
+    /// local reborrows it on RFC 164's native reference route.
+    fn assignment_place_mode(
+        &self,
+        assignment: &AssignmentStmt,
+        annotation: Option<&ResolvedType>,
+        value_ty: &ResolvedType,
+    ) -> Option<OwnershipMode> {
+        if !super::super::ownership_contracts::place_bindings::checked_place(&self.type_info, &assignment.value) {
+            return None;
+        }
+        match annotation {
+            Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_))
+                if matches!(value_ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) =>
+            {
+                None
+            }
+            Some(ResolvedType::Ref(_)) => Some(OwnershipMode::Borrowed),
+            Some(ResolvedType::RefMut(_)) => Some(OwnershipMode::BorrowedMut),
+            Some(target)
+                if target != value_ty
+                    && (self.numeric_values_compatible(value_ty, target)
+                        || super::super::helpers::decimal_types_compatible(value_ty, target) == Some(true)) =>
+            {
+                None
+            }
+            _ if assignment.binding == BindingKind::Mutable => Some(OwnershipMode::BorrowedMut),
+            _ => Some(OwnershipMode::Borrowed),
+        }
+    }
+
+    /// Retain the requested permission at the canonical declaration. The graph proves its source and lifetime.
+    fn record_place_mode(
+        &mut self,
+        assignment: &AssignmentStmt,
+        mode: OwnershipMode,
+        ty: &ResolvedType,
+        writable: bool,
+    ) {
+        let (Some(owner), Some(identity)) = (
+            self.current_body_identity().cloned(),
+            self.type_info
+                .resolved_write_identity(assignment.name_span, &assignment.name),
+        ) else {
+            return;
+        };
+        if identity.declaration_span == assignment.name_span {
+            self.type_info.protocols.explicit_local_modes.insert(
+                identity.clone(),
+                super::ownership_contracts::LocalMode {
+                    owner,
+                    mode,
+                    value_type: ty.clone(),
+                    writable,
+                    annotation: assignment.name_span,
+                },
+            );
         }
     }
 
@@ -519,6 +580,9 @@ impl TypeChecker {
         span: Span,
     ) {
         let target_span = assign.name_span;
+        if !is_mutable {
+            self.retain_source_iterator_initializer(target_span, &assign.value, &ty);
+        }
         self.record_assignment_binding_type(span, ty.clone());
         self.validate_protected_builtin_binding(&assign.name, span);
         let symbol = Symbol {
@@ -563,10 +627,18 @@ impl TypeChecker {
         self.symbols.define_explicit_shadow(symbol);
     }
 
-    /// Require retained ownership evidence for a foreign tuple field bound by value. Explicit references keep
-    /// the existing loan representation; unsupported owned bindings refuse before Body IR requests Clone.
+    /// Require retained ownership evidence for a foreign tuple field bound by value. A checked place loan
+    /// already has a source proof and an unsupported owned binding refuses before Body IR requests Clone.
     pub(super) fn refuse_owned_native_tuple_field(&mut self, assign: &AssignmentStmt) {
         if !self.is_tuple_field_read(&assign.value) {
+            return;
+        }
+        if self
+            .type_info
+            .resolved_write_identity(assign.name_span, &assign.name)
+            .and_then(|identity| self.type_info.protocols.explicit_local_modes.get(identity))
+            .is_some_and(|mode| matches!(mode.mode, OwnershipMode::Borrowed | OwnershipMode::BorrowedMut))
+        {
             return;
         }
         let Some(target) = self.lookup_variable_info_in_scope_chain(&assign.name) else {
@@ -735,6 +807,8 @@ impl TypeChecker {
         if !compatible {
             let error = self.reassignment_mismatch(name, declared, value, value_span);
             self.errors.push(error);
+        } else if is_mutable {
+            self.symbols.end_binding_refinements(name);
         }
         self.consumed_iterator_bindings.remove(name);
         self.transferred_c_resource_bindings.remove(name);
@@ -769,7 +843,7 @@ impl TypeChecker {
 
     /// Preserve the binding selected for a write at its exact authored target span.
     pub(in crate::typechecker) fn record_write_target_identity(&mut self, span: Span, name: &str) {
-        let resolved = self.symbols.lookup(name).and_then(|symbol_id| {
+        let resolved = self.symbols.lookup_declared(name).and_then(|symbol_id| {
             let identity = self.symbols.identity_of(symbol_id)?.clone();
             let ty = match &self.symbols.get(symbol_id)?.kind {
                 SymbolKind::Variable(info) => info.ty.clone(),

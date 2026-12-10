@@ -246,11 +246,13 @@ impl Builder<'_> {
         mut incoming: Vec<usize>,
         invocation: &mut Invocation,
     ) -> Result<Vec<usize>, Unavailable> {
-        let source = self.optional_place(receiver)?.map(|path| path.place);
+        let receiver_path = self.optional_place(receiver)?;
+        let retained_alias = receiver_path.as_ref().and_then(|path| path.through);
+        let source = receiver_path.map(|path| path.place);
         if let Some(source) = &source {
             self.constrained.insert(source.root.clone());
         }
-        let dependencies = if self.prospective && source.is_none() {
+        let mut dependencies = if self.prospective && source.is_none() {
             let result = self.evaluate_input_value(receiver, incoming, true)?;
             incoming = result.incoming;
             result.loans
@@ -269,6 +271,16 @@ impl Builder<'_> {
             incoming = self.expression(receiver, incoming, true)?;
             dependencies
         };
+        if let Some(alias) = retained_alias
+            && !dependencies.contains(&alias)
+            && self
+                .checker
+                .type_info
+                .expr_type(receiver.span)
+                .is_some_and(|ty| self.checker.type_holds_native_signature_loan(ty))
+        {
+            dependencies.push(alias);
+        }
         let source_node = source.as_ref().map(|_| self.graph.nodes.len() - 1);
         let end_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, receiver.span);
@@ -401,7 +413,7 @@ impl Builder<'_> {
             })?;
         // An independent closure uses the selected ordinary slot just like other stored callable values.
         if let Some(closure) = self.closure_local(expression)
-            && (!self.closures[&closure].is_empty()
+            && (!self.closures[&closure].borrowed.is_empty()
                 || self.checker.closure_parameter_only_called(&site.call.callee, slot))
         {
             let (outgoing, argument) = self.closure_argument(
@@ -533,11 +545,13 @@ impl Builder<'_> {
             result
         } else if (projecting || computed_dependency) && source.is_none() {
             self.evaluate_input_value(expression, incoming, true)?
+        } else if source.is_none() && Self::ordinary_held_input(access, call, slot) {
+            self.evaluate_independent_callable_argument(expression, incoming)?
         } else if ordinary || held {
             self.read_ordinary_argument(expression, source, incoming, held && !read)?
         } else {
             let ordinary_argument = match call.kind {
-                InputCallKind::Ordinary => Some(OrdinaryArgumentKind::Direct),
+                InputCallKind::Ordinary | InputCallKind::Explicit => Some(OrdinaryArgumentKind::Direct),
                 InputCallKind::Indirect if call.indirect_text_slot(slot) => Some(OrdinaryArgumentKind::CallbackText),
                 _ => None,
             };
@@ -606,7 +620,7 @@ impl Builder<'_> {
         if resolved == access && !copied && !held && !Self::ordinary_source_input(resolved, site.call, slot) {
             return Err(stop);
         }
-        self.project_after_executable_stop(stop)?;
+        self.require_source_profile(stop)?;
         if resolved == IncanInputAccess::Exclusive {
             let reserved = self.reborrowed_exclusive_argument(expression)?;
             let (result, loan) = self.evaluate_prospective_loan(expression, site.span, incoming, !reserved, true)?;
@@ -747,11 +761,11 @@ impl Builder<'_> {
     /// Once the existing executable proof has stopped, its projected remainder can use ordinary input settlement
     /// without publishing that access as part of the executable record.
     fn projecting_ordinary_inputs(&self) -> bool {
-        self.prospective || self.executable_stop.is_some()
+        self.prospective
     }
 
     /// A copyable ordinary argument observes its source even when the executable frame takes a by-value input.
-    fn argument_supplies_copy(&self, expression: &Spanned<Expr>) -> bool {
+    pub(super) fn argument_supplies_copy(&self, expression: &Spanned<Expr>) -> bool {
         self.checker.type_info.expr_type(expression.span).is_some_and(|ty| {
             let value: &ResolvedType = match ty {
                 ResolvedType::Ref(value) | ResolvedType::RefMut(value) => value,

@@ -3,7 +3,6 @@
 use super::args::fixed_elements;
 use super::control_flow::intersect_local_states;
 use super::free_vars::free_vars_in_generator_deferred_body;
-use super::reads::{count_reads_in_comprehension_clauses, count_reads_in_expr, count_reads_in_generator_deferred_body};
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, HirSourceSpan, IncanType, ast, bir, hir_span,
     semantic_type_from_resolved,
@@ -264,9 +263,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let (fact, last_use) = self.ownership_fact_for_place(&outer_place, &outer_ty);
             captured_operands.push(bir::Operand::place(outer_place, fact, last_use));
 
-            let total_reads = count_reads_in_generator_deferred_body(name, generator);
-            let capture_local =
-                self.declare_new_local_with_reads(name.clone(), outer_ty, generator_scope, span, total_reads);
+            let capture_local = self.declare_new_local(name.clone(), outer_ty, generator_scope, span);
             self.locals[capture_local.index()].origin = bir::LocalOrigin::Captured;
             if let Some(identity) = self.locals[outer_local.index()].identity.as_deref().cloned() {
                 self.locals[capture_local.index()].identity = Some(Box::new(identity.clone()));
@@ -300,10 +297,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             &first_item_ty,
             first_loop_scope,
             hir_span(first_pattern.span),
-            &|name| {
-                count_reads_in_expr(name, &generator.expr.node)
-                    + count_reads_in_comprehension_clauses(name, remaining_clauses)
-            },
         );
 
         let mut generator_stmts = Vec::new();
@@ -344,10 +337,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             &first_item_ty,
             first_local,
             first_loop_scope,
-            &|name| {
-                count_reads_in_expr(name, &generator.expr.node)
-                    + count_reads_in_comprehension_clauses(name, remaining_clauses)
-            },
             &mut first_loop_stmts,
         );
         let terminal = ComprehensionTerminal::GeneratorYield {
@@ -422,7 +411,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// Lower a comprehension/generator clause chain with bindings that are lexical to that expression. The clause
-    /// lowering itself declares each `for` pattern binding through [`Self::declare_new_local_with_reads`] so normal
+    /// lowering itself declares each `for` pattern binding through [`Self::declare_new_local`] so normal
     /// operand lowering can resolve it. Those bindings must disappear when the expression ends, however: unlike a
     /// statement `for`, a comprehension's `x` in `[x for x in values]` cannot shadow an enclosing `x` in the next
     /// enclosing statement. Preserve the outer lookup map while retaining the locals and ownership facts the nested
@@ -493,12 +482,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 // comprehension clauses exactly as it does for a statement `for`.
                 let item_ty = self.for_item_type(pattern, &self.retained_expression_type(iter));
                 let loop_scope = self.new_scope(Some(scope), span);
-                // One counter, used by both helpers: a clause name is read by the remaining clauses and by the
-                // terminal, and the two helpers must agree on that or a binding's last-use lands in the wrong place.
-                let reads =
-                    move |name: &str| terminal.count_reads(name) + count_reads_in_comprehension_clauses(name, tail);
-                let item_local =
-                    self.declare_for_item_local(pattern, &item_ty, loop_scope, hir_span(pattern.span), &reads);
+                let item_local = self.declare_for_item_local(pattern, &item_ty, loop_scope, hir_span(pattern.span));
                 let bind_ty = item_ty.clone();
                 self.lower_general_iteration(
                     iter,
@@ -508,7 +492,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     span,
                     out,
                     move |builder, loop_scope, body_stmts| {
-                        builder.bind_for_pattern(pattern, &bind_ty, item_local, loop_scope, &reads, body_stmts);
+                        builder.bind_for_pattern(pattern, &bind_ty, item_local, loop_scope, body_stmts);
                         builder.lower_comprehension_clauses(tail, terminal, loop_scope, span, body_stmts);
                         builder.insert_scope_drops(body_stmts, loop_scope);
                     },
@@ -571,10 +555,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             ComprehensionTerminal::DictInsert { dict_local, key, value } => {
                 let key_operand = self.lower_expr_to_operand(key, scope, out);
                 let key_operand = self.retain_evaluated_value_read(key, key_operand, scope, out);
-                let pending_start = self.pending_argument_reads.len();
-                self.retain_pending_operand_read(&key_operand);
                 let value_operand = self.lower_expr_to_operand(value, scope, out);
-                self.pending_argument_reads.truncate(pending_start);
                 let span = hir_span(value.span);
                 out.push(bir::Statement {
                     kind: bir::StatementKind::Call {
@@ -631,20 +612,6 @@ pub(super) enum ComprehensionTerminal<'a> {
     },
     /// Suspend the surrounding generator body with `element` for one accepted binding combination.
     GeneratorYield { element: &'a ast::Spanned<ast::Expr> },
-}
-impl ComprehensionTerminal<'_> {
-    /// Count `name` occurrences in this terminal's own expression(s), for seeding a comprehension `for`-clause
-    /// binding's last-use countdown (see [`BodyBuilder::declare_new_local_with_reads`]'s doc for why comprehension
-    /// bindings cannot reuse the statement-suffix-based [`count_reads_in_stmts`]).
-    fn count_reads(&self, name: &str) -> usize {
-        match self {
-            Self::ListPush { element, .. } => count_reads_in_expr(name, &element.node),
-            Self::DictInsert { key, value, .. } => {
-                count_reads_in_expr(name, &key.node) + count_reads_in_expr(name, &value.node)
-            }
-            Self::GeneratorYield { element } => count_reads_in_expr(name, &element.node),
-        }
-    }
 }
 /// Build the single mirrored `(pattern, iter, filter)` clause list a list/dict comprehension carries, as an owned
 /// `Vec<ast::ComprehensionClause>` so [`BodyBuilder::lower_comprehension_clauses`] can share its

@@ -32,6 +32,8 @@ This page specifies the patterns of `match`, `if let`, and `while let`: each pat
 ## Binding and tuple patterns
 
 - A binding pattern `name` binds its name to the matched value as an immutable binding: the name is not assigned to.
+- A match on a stored field or list element lends payloads to arms that only read them and copies the selected payload when an arm needs its own value, keeping a copy of the evaluated list element if a guard changes its storage.
+- When this match has both a moving arm and a reading arm, selection borrows the subject, and the selected arm moves an independent copy of the payload or borrows the payload according to its use.
 - A writable binding pattern `mut name` binds a name that is assigned to, changed in place, and passed where a mutable value is required. `mut` is followed by a plain name.
 - A writable binding whose subject is a value of its own (a call result, a literal, a constructed value) owns the matched value.
 - A writable binding whose subject is a place (a binding, or a field or list element of one) borrows the matched part of that place writably: an in-place change, an assignment and a compound assignment through the name change the place. The place permits mutation: a `mut` binding or parameter, `self` in a `mut self` method, or a field or list element of one.

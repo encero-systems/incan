@@ -761,13 +761,13 @@ pub def begin_compared(view: Snapshot) -> Transaction:
 
 pub def put(transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> Transaction:
     """`transaction` with a value written under `key`, valid only while `expect` holds at commit."""
-    mut next = transaction
+    mut next, _ = transaction, 0
     stage_put(next, key, value, expect)
     return next
 
 pub def delete(transaction: Transaction, key: str) -> Transaction:
     """`transaction` with a tombstone written under `key`."""
-    mut next = transaction
+    mut next, _ = transaction, 0
     stage_delete(next, key)
     return next
 

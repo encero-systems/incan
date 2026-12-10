@@ -5,6 +5,7 @@ use super::{
     borrowed, readonly, retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
 };
 use crate::body_ir::SemanticSourceTargetKind;
+use crate::body_ir::match_::visit_pattern_bindings;
 use incan_semantics_core::SymbolOrigin;
 
 /// A match borrows its scrutinee only when every binding also copies or borrows its selected payload. Move, clone,
@@ -57,48 +58,29 @@ pub(super) fn match_bindings_are_read_only(arms: &[bir::MatchArm], context: &Rea
 
 /// Whether one arm's guard, body and result only read `context.local`.
 fn arm_only_reads(arm: &bir::MatchArm, context: &ReadContext<'_>) -> bool {
-    let local = context.local;
     readonly(&arm.guard_stmts, context)
         && readonly(&arm.body_stmts, context)
         && arm
             .guard
             .as_ref()
-            .is_none_or(|guard| !uses(guard, local) || borrowed(guard, local) || scalar_projection(guard, local))
-        && (!uses(&arm.result, local) || scalar_projection(&arm.result, local))
+            .is_none_or(|guard| !uses(guard, context) || borrowed(guard, context) || scalar_projection(guard, context))
+        && (!uses(&arm.result, context) || scalar_projection(&arm.result, context))
 }
 
 /// Collect the locals whose pattern facts borrow payloads from the scrutinee. Copy bindings own independent scalar
 /// values and need no follow-up ownership proof.
 pub(super) fn borrowed_pattern_bindings(pattern: &bir::Pattern, bindings: &mut Vec<bir::LocalId>) {
-    match pattern {
-        bir::Pattern::Var(binding) if binding.fact == bir::OwnershipFact::Borrow => bindings.push(binding.local),
-        bir::Pattern::Tuple(fields) | bir::Pattern::Or(fields) => {
-            for field in fields {
-                borrowed_pattern_bindings(field, bindings);
-            }
+    visit_pattern_bindings(pattern, &mut |binding| {
+        if binding.fact == bir::OwnershipFact::Borrow {
+            bindings.push(binding.local);
         }
-        bir::Pattern::Struct { fields, .. } | bir::Pattern::Nominal { fields, .. } => {
-            for (_, field) in fields {
-                borrowed_pattern_bindings(field, bindings);
-            }
-        }
-        bir::Pattern::Result { fields, .. }
-        | bir::Pattern::Enum { fields, .. }
-        | bir::Pattern::UnionMember { fields, .. } => {
-            for field in fields {
-                borrowed_pattern_bindings(field, bindings);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 /// Bind a payload by reference when its arm only reads it (#1607), instead of copying it into an owned binding that
-/// the arm then drops. A binding qualifies when it takes a copy of a whole payload of an enum, `Option` or `Result`
-/// pattern at the arm's top, its type is text, a list or a model or enum, and its arm only reads it. The scrutinee must
-/// be a local or fields of one that the arm also only reads, so the payload stays in place until the arm ends. The
-/// binding's local becomes a reference to the payload's type and its fact a borrow; a call into a shared parameter then
-/// lends that reference. This runs on final signatures, so no callable's input changes.
+/// the arm then drops. A copied payload qualifies when its arm reads it and its enclosing place without changing
+/// either. Nested fields use the same test. The binding's local becomes a reference and its fact a borrow, after
+/// callable signatures have settled.
 pub(super) fn retain_borrowed_payload_bindings(
     body: &mut bir::Body,
     signatures: &Signatures,
@@ -106,15 +88,13 @@ pub(super) fn retain_borrowed_payload_bindings(
     candidates: &HashSet<Candidate>,
 ) {
     // An open payload type has no settled shared form, and a loan must not be held across a suspension.
-    if !body.type_parameters.is_empty()
-        || !body.nominal_instantiation.is_empty()
-        || body.trait_default_instantiation.is_some()
-        || body.is_async
-        || body.is_generator()
-    {
-        return;
-    }
+    let lend_payloads = body.type_parameters.is_empty()
+        && body.nominal_instantiation.is_empty()
+        && body.trait_default_instantiation.is_none()
+        && !body.is_async
+        && !body.is_generator();
     let mut lent = Vec::new();
+    let mut snapshots = HashSet::new();
     walk(&body.block.stmts, &mut |statement| {
         let bir::StatementKind::Assign {
             rvalue: bir::Rvalue::Match { scrutinee, arms },
@@ -123,7 +103,7 @@ pub(super) fn retain_borrowed_payload_bindings(
         else {
             return;
         };
-        let Some(root) = field_scrutinee_root(scrutinee) else {
+        let Some(root) = scrutinee_root(scrutinee) else {
             return;
         };
         let context = |local| ReadContext {
@@ -135,68 +115,133 @@ pub(super) fn retain_borrowed_payload_bindings(
             cursor: false,
             derived: false,
         };
+        if guard_changes_element(scrutinee, arms, &context(root)) {
+            snapshots.insert(statement.span);
+        }
+        if !lend_payloads {
+            return;
+        }
         for arm in arms {
+            if !pattern_selects_shared_carrier(&arm.pattern) || !arm_only_reads(arm, &context(root)) {
+                continue;
+            }
             let bindings = copied_payload_bindings(&arm.pattern, &body.locals, &body.named_type_identities);
-            if !bindings.is_empty() && arm_only_reads(arm, &context(root)) {
-                lent.extend(bindings.into_iter().filter(|&local| {
-                    arm_only_reads(arm, &context(local)) && !arm_formats_reference(arm, local, &body.locals)
-                }));
+            for local in bindings {
+                if !lent.contains(&local)
+                    && arm_only_reads(arm, &context(local))
+                    && !arm_formats_reference(arm, local, &body.locals)
+                {
+                    lent.push(local);
+                }
             }
         }
     });
-    if lent.is_empty() {
+    if lent.is_empty() && snapshots.is_empty() {
         return;
     }
     lend_locals(body, &lent, signatures, field_types, candidates);
+    let lent_set = lent.into_iter().collect();
     walk_mut(&mut body.block.stmts, &mut |statement| {
         if let bir::StatementKind::Assign {
-            rvalue: bir::Rvalue::Match { arms, .. },
+            rvalue: bir::Rvalue::Match { scrutinee, arms },
             ..
         } = &mut statement.kind
         {
+            if snapshots.contains(&statement.span)
+                && let bir::Operand::Place(read) = scrutinee
+            {
+                read.fact = bir::OwnershipFact::Clone;
+            }
             for arm in arms {
-                lend_payload_bindings(&mut arm.pattern, &lent);
+                lend_payload_bindings(&mut arm.pattern, &lent_set);
             }
         }
     });
 }
 
-/// The local a scrutinee reads, when it is a local or fields of one; an index, a slice or a global keeps the copy.
-fn field_scrutinee_root(scrutinee: &bir::Operand) -> Option<bir::LocalId> {
+/// A guard that changes an indexed subject's storage must leave the evaluated element available to later arms.
+/// Check the guard's operations against the same source paths that determine whether its bindings can borrow.
+fn guard_changes_element(scrutinee: &bir::Operand, arms: &[bir::MatchArm], context: &ReadContext<'_>) -> bool {
+    let bir::Operand::Place(read) = scrutinee else {
+        return false;
+    };
+    if !read
+        .place
+        .projection
+        .iter()
+        .any(|step| matches!(step, bir::PlaceElem::Index(_)))
+    {
+        return false;
+    }
+    let overlaps = |place: &bir::Place| context.field_types.places.overlaps(&read.place, place, context.locals);
+    let mut changes = false;
+    for arm in arms {
+        walk(&arm.guard_stmts, &mut |statement| {
+            statement.kind.visit_storage_accesses(|access| match access {
+                bir::StorageAccess::Operand(bir::Operand::Place(value), bir::OperandAccess::Write) => {
+                    changes |= overlaps(&value.place);
+                }
+                bir::StorageAccess::Operand(bir::Operand::Place(value), bir::OperandAccess::Move) => {
+                    changes |= overlaps(&value.place) && guard_transfers(&statement.kind, value, context);
+                }
+                bir::StorageAccess::Destination(place) => {
+                    changes |=
+                        !context.field_types.places.writes_alias_binding(place, context.locals) && overlaps(place);
+                }
+                _ => {}
+            });
+        });
+    }
+    changes
+}
+
+/// A provisional move into a shared argument slot observes its owner. Other checked moves take the storage.
+fn guard_transfers(kind: &bir::StatementKind, moved: &bir::PlaceOperand, context: &ReadContext<'_>) -> bool {
+    let bir::StatementKind::Call { callee, args, .. } = kind else {
+        return true;
+    };
+    args.iter().enumerate().any(|(index, argument)| {
+        matches!(argument.as_one(), Some(bir::Operand::Place(read)) if std::ptr::eq(read, moved))
+            && !super::call_parameter(callee, index, context.signatures, context.candidates)
+                .is_some_and(|parameter| parameter.access(context.candidates).is_shared())
+    })
+}
+
+/// The local a scrutinee reads through checked storage projections. A slice constructs a separate value.
+fn scrutinee_root(scrutinee: &bir::Operand) -> Option<bir::LocalId> {
     let bir::Operand::Place(read) = scrutinee else {
         return None;
     };
     read.place
         .projection
         .iter()
-        .all(|step| matches!(step, bir::PlaceElem::Field { .. }))
+        .all(|step| {
+            matches!(
+                step,
+                bir::PlaceElem::Field { .. } | bir::PlaceElem::Index(_) | bir::PlaceElem::Deref
+            )
+        })
         .then(|| read.place.local_id())
         .flatten()
 }
 
-/// The bindings of a top-level enum, `Option` or `Result` pattern that copy a whole lendable payload.
+/// Collect the bindings that take a copy of a payload with a shared lowering form.
 fn copied_payload_bindings(
     pattern: &bir::Pattern,
     locals: &[bir::LocalDecl],
     identities: &bir::SharedIdentities,
 ) -> Vec<bir::LocalId> {
-    let (bir::Pattern::Enum { fields, .. } | bir::Pattern::Result { fields, .. }) = pattern else {
-        return Vec::new();
-    };
-    fields
-        .iter()
-        .filter_map(|field| match field {
-            bir::Pattern::Var(binding)
-                if matches!(binding.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow)
-                    && locals
-                        .get(binding.local.index())
-                        .is_some_and(|local| lendable_payload(&local.ty, identities)) =>
-            {
-                Some(binding.local)
-            }
-            _ => None,
-        })
-        .collect()
+    let mut bindings = Vec::new();
+    visit_pattern_bindings(pattern, &mut |binding| {
+        if matches!(binding.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow)
+            && locals
+                .get(binding.local.index())
+                .is_some_and(|local| lendable_payload(&local.ty, identities))
+        {
+            bindings.push(binding.local);
+        }
+    });
+    bindings
 }
 
 /// Text, a list, or a model or enum: a payload lowering lends in place. A native item keeps its checked payload
@@ -220,18 +265,28 @@ pub(super) fn lendable_value(ty: &IncanType, identities: &bir::SharedIdentities)
     }
 }
 
-/// Rewrite the lent bindings of one arm's top-level payload pattern as borrows of their payload.
-fn lend_payload_bindings(pattern: &mut bir::Pattern, lent: &[bir::LocalId]) {
-    let (bir::Pattern::Enum { fields, .. } | bir::Pattern::Result { fields, .. }) = pattern else {
-        return;
-    };
-    for field in fields {
-        if let bir::Pattern::Var(binding) = field
-            && lent.contains(&binding.local)
-        {
+/// Rewrite each proved arm-local binding as a borrow of its checked payload.
+pub(in crate::body_ir) fn lend_payload_bindings(pattern: &mut bir::Pattern, lent: &HashSet<bir::LocalId>) {
+    match pattern {
+        bir::Pattern::Var(binding) if lent.contains(&binding.local) => {
             binding.fact = bir::OwnershipFact::Borrow;
             binding.last_use = false;
         }
+        bir::Pattern::Tuple(fields)
+        | bir::Pattern::Or(fields)
+        | bir::Pattern::Enum { fields, .. }
+        | bir::Pattern::Result { fields, .. }
+        | bir::Pattern::UnionMember { fields, .. } => {
+            for field in fields {
+                lend_payload_bindings(field, lent);
+            }
+        }
+        bir::Pattern::Struct { fields, .. } | bir::Pattern::Nominal { fields, .. } => {
+            for (_, field) in fields {
+                lend_payload_bindings(field, lent);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -272,7 +327,7 @@ pub(super) fn formats_reference(statements: &[bir::Statement], local: bir::Local
         } = &statement.kind
         {
             found |= parts.iter().any(|part| {
-                matches!(part, bir::FormatPart::Expr { operand, style } if uses(operand, local)
+                matches!(part, bir::FormatPart::Expr { operand, style } if matches!(operand.as_ref(), bir::Operand::Place(read) if read.place.root == bir::PlaceRoot::Local(local))
                     && !(text && *style == bir::FormatStyle::Display
                         && matches!(operand.as_ref(), bir::Operand::Place(read) if read.place.projection.is_empty())))
             });

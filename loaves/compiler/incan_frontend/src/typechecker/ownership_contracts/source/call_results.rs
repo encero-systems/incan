@@ -104,6 +104,24 @@ pub(in crate::typechecker::ownership_contracts) fn stored_tuple_field(
     (facts.expr_type(expression.span) == elements.get(slot)).then_some(slot)
 }
 
+/// Build the same checked field projections for source flow, call overlap, and executable input validation.
+///
+/// A field read through a native extractor's forwarding slot names that slot before the field, the physical path
+/// Body IR lowers, so a place loan of `query.q` authenticates as `query.0.q` and overlaps `query.value`.
+pub(in crate::typechecker::ownership_contracts) fn stored_field_projections(
+    facts: &TypeCheckInfo,
+    expression: &Spanned<Expr>,
+) -> Option<Vec<flow::Projection>> {
+    if let Some(tuple_slot) = stored_tuple_field(facts, expression) {
+        return Some(vec![flow::Projection::TupleSlot(tuple_slot)]);
+    }
+    let field = stored_projection_identity(facts, expression)?;
+    let Some(path) = facts.rust.field_projection_paths.get(&expression.span) else {
+        return Some(vec![flow::Projection::Field(field.clone())]);
+    };
+    (path.last() == Some(field)).then(|| path.iter().cloned().map(flow::Projection::Field).collect())
+}
+
 /// Authenticate a direct method result before its checked newtype `.0` slot is treated as a fresh value. Ordinary
 /// zero-parameter methods preserve the existing independent-source policy. The one parameterized exception is the
 /// exact canonical standard-library `Path.joinpath` surface already admitted by source-call construction.

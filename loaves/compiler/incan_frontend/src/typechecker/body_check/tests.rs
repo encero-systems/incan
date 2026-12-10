@@ -150,10 +150,11 @@ fn selected_declaration_is_republished_with_a_fresh_local_body() -> Result<(), B
     Ok(())
 }
 
-/// A private settlement writer receives the same migration warning as the original full check.
+/// A private settlement writer receives the same place-loan conflict as the original full check.
 #[test]
 fn scoped_settlement_keeps_local_diagnostic_values() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "def first(rows: list[str]) -> str:\n    mut value = rows[0]\n    return value\n";
+    let source =
+        "def first() -> str:\n    mut rows = [\"old\"]\n    value = rows[0]\n    rows[0] = \"new\"\n    return value\n";
     let declaration = super::records::fixture_record(source, "first", true)?;
     let mut local = super::records::produce_local_record(source, "first", declaration, Vec::new())?;
     local
@@ -162,12 +163,12 @@ fn scoped_settlement_keeps_local_diagnostic_values() -> Result<(), Box<dyn std::
         .insert(3, "local".into());
     let scoped = super::records::produce_final_record(source, "first", local, Vec::new())?;
     let cold = super::records::fixture_record(source, "first", false)?;
-    let warnings: Vec<_> = cold
+    let diagnostics: Vec<_> = cold
         .iter()
         .filter(|row| row.first().is_some_and(|tag| tag == "diagnostic"))
         .collect();
-    assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].iter().any(|value| value == "INCAN-T0125"));
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].iter().any(|value| value == "INCAN-T0126"));
     assert_eq!(scoped, cold);
     Ok(())
 }

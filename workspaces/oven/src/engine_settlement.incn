@@ -10,12 +10,12 @@ from pub::incan_platform.ipc import Connection
 from pub::incan_platform.store import SnapshotAdmission
 from pub::incan_platform.trace import Operation, flush as flush_trace
 from bakery import forget_verified, verification_entries
-from core_process import Process, executable
+from core_process import Process, executable, set_environment
 from compiler_graph_records import ReceiptProjectionCache
 from engine_actions import ExecutionLease, Pending, Ready, finish_request
 from engine_channel import Channel, Envelope
-from engine_endpoint import HANDSHAKE_SECONDS, transport
-from engine_environment import receive_environment
+from engine_endpoint import HANDSHAKE_SECONDS, engine_environment, transport
+from engine_environment import decode_entries, receive_environment
 from engine_epochs import CapturedRequest, observe_submit, required_capture
 from engine_faults import FaultBoundary, fault_at
 from engine_messages import Event, Message, Submit
@@ -24,7 +24,8 @@ from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
 from observation import trace
-from request_environment import begin_environment, end_environment
+from request_environment import begin_environment, begin_request, end_environment
+from request_directory import serve_from, served
 from store_path_conversion import store_path
 
 # Where each operand of the settlement role sits after its role flag, as `SettlementProgram.start` passes them.
@@ -50,8 +51,9 @@ pub model SettlementProgram:
     pub def start(self, store: Path, producer: str, records: str) -> Result[tuple[Process, Channel], Refusal]:
         """Start a private child and retain its socket and process handles."""
         here, peer = UnixStream.pair().map_err((error) => transport(str(error)))?
-        child = Command
-            .new(self.binary)
+        mut command = Command.new(self.binary)
+        set_environment(command, engine_environment(store).map_err(transport)?)
+        child = command
             .args(["--internal-engine-settlement", store.0, producer, records, self.generation])
             .stdin(Stdio.from(OwnedFd.from(peer)))
             .stdout(Stdio.null())
@@ -131,7 +133,10 @@ pub class Settlement:
 
     def settle(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
         """Select the caller's transient environment through capture and compilation."""
+        begin_request(decode_entries(submit.runtime_environment)?, submit.temp_root, submit.issuing_oven)
+        serve_from(submit.directory)
         settled = self.settle_with_environment(request, submit)
+        served()
         end_environment()
         return settled
 

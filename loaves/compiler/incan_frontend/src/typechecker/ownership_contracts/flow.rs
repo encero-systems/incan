@@ -8,8 +8,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
 
+mod closure_captures;
+mod dominance;
 mod mutation;
 mod operations;
+pub(in crate::typechecker) use closure_captures::ClosureCaptures;
+use closure_captures::validate_closures;
+use dominance::Dominance;
 pub(in crate::typechecker) use mutation::{MutationBody, MutationEffects, MutationForward, analyze_mutation};
 pub(in crate::typechecker) use operations::{OperandDependency, OperationInputs};
 
@@ -64,15 +69,10 @@ impl Place {
     /// Conservatively overlap dynamic elements while distinguishing disjoint static fields and tuple slots.
     pub(super) fn overlaps(&self, other: &Self) -> bool {
         self.root == other.root
-            && self
-                .projection
-                .iter()
-                .zip(&other.projection)
-                .all(|(left, right)| match (left, right) {
-                    (Projection::Field(a), Projection::Field(b)) => a == b,
-                    (Projection::TupleSlot(a), Projection::TupleSlot(b)) => a == b,
-                    _ => true,
-                })
+            && super::lending::projections_overlap(
+                self.projection.iter().map(Projection::overlap_key),
+                other.projection.iter().map(Projection::overlap_key),
+            )
     }
 }
 
@@ -397,9 +397,11 @@ pub(in crate::typechecker) struct Graph {
     pub dictionary_lookups: BTreeMap<HirSourceSpan, DictionaryLookup>,
     /// Explicit local declarations retain their selected loan independently of display spelling.
     pub local_loans: BTreeMap<CanonicalSymbolId, LoanId>,
+    /// Place aliases in an ordinary callable validate source events without requiring an explicit call ABI.
+    pub(crate) ordinary_place_aliases: bool,
+    /// Noncopyable source accesses whose actual transfer depends on a settled callable or pattern.
+    pub(in crate::typechecker) pending_alias_accesses: Vec<super::place_bindings::PendingAccess>,
     /// Source-only RFC 129 declarations on this CFG. Executable flow and stored input records use the current
-    /// accesses; migration diagnostics validate the prospective loans while the checked body is active.
-    pub(in crate::typechecker) place_bindings: Vec<super::place_bindings::Binding>,
     /// Checked read-only slots and disjoint tuple projections used by source-only place loans.
     pub(in crate::typechecker) place_binding_read_only_indices: BTreeMap<HirSourceSpan, ReadOnlyIndex>,
     /// Current executable transfers into aggregate storage that the source contract observes as shared reads.
@@ -418,7 +420,7 @@ pub(in crate::typechecker) struct Graph {
     pub invocations: BTreeMap<HirSourceSpan, Invocation>,
     /// Observer and operator dependencies retain their evaluated operand and exact consumption event.
     pub operations: BTreeMap<HirSourceSpan, OperationInputs>,
-    /// Closures bound to a local, by closure expression, with the captures they read or borrow when built.
+    /// What a closure reads or borrows when built, by closure expression.
     pub closures: BTreeMap<HirSourceSpan, ClosureCaptures>,
     /// Caller-visible parameter changes and forwarding calls from this callable. These are ordinary source-graph
     /// facts; the module flow phase closes their interprocedural edges after every callable graph is available.
@@ -428,13 +430,11 @@ pub(in crate::typechecker) struct Graph {
 }
 
 impl Graph {
-    /// An immutable slot cannot lend replacement access even if the whole owner can be reassigned.
+    /// Bracket reads of tuples and frozen collections cannot lend replacement access. Checked dot projections of
+    /// tuple fields are structural places and inherit the access of their owner.
     fn read_only_binding_slot(&self, place: &Place) -> bool {
-        match place.projection.last() {
-            Some(Projection::TupleSlot(_)) => true,
-            Some(Projection::Element(span)) => self.place_binding_read_only_indices.contains_key(span),
-            _ => false,
-        }
+        matches!(place.projection.last(), Some(Projection::Element(span))
+            if self.place_binding_read_only_indices.contains_key(span))
     }
 
     /// Loans stored by a checked local, independent of temporary borrows of its outer storage.
@@ -483,7 +483,8 @@ impl Graph {
             taking_moves: BTreeMap::new(),
             dictionary_lookups: BTreeMap::new(),
             local_loans: BTreeMap::new(),
-            place_bindings: Vec::new(),
+            ordinary_place_aliases: false,
+            pending_alias_accesses: Vec::new(),
             place_binding_read_only_indices: BTreeMap::new(),
             prospective_store_reads: BTreeSet::new(),
             pattern_reads: BTreeMap::new(),
@@ -503,107 +504,6 @@ impl Graph {
             entry: 0,
         }
     }
-}
-
-/// A closure bound to a local. It reads each captured Copy value when it is built and retains a loan for every
-/// other capture, reborrowing a captured alias through its existing loan. Every call of the local uses all of
-/// those retained loans.
-#[derive(Debug, Clone)]
-pub(in crate::typechecker) struct ClosureCaptures {
-    pub local: CanonicalSymbolId,
-    /// The captured declarations, in the checker's capture order.
-    pub captures: Vec<CanonicalSymbolId>,
-    /// The declaration and loan for each borrowed capture.
-    pub loans: Vec<(CanonicalSymbolId, LoanId)>,
-    /// The declaration and read event for each captured Copy value.
-    pub reads: Vec<(CanonicalSymbolId, usize)>,
-}
-
-/// Each capture is either a retained loan or one read at the closure itself. The retained links are
-/// validated here; they are never recovered from spans.
-fn validate_closures(graph: &Graph) -> Result<(), InvalidGraph> {
-    for (span, closure) in &graph.closures {
-        if closure.local.kind != incan_semantics_core::SemanticSourceTargetKind::Local {
-            return Err(InvalidGraph("closure is not bound to a local"));
-        }
-        let mut covered = BTreeSet::new();
-        for (capture, id) in &closure.loans {
-            let loan = graph.loans.get(id.0).ok_or(InvalidGraph("closure loan is unknown"))?;
-            let Root::Binding(root) = &loan.source.root else {
-                return Err(InvalidGraph("closure loan borrows a bounded temporary"));
-            };
-            // A captured alias is reborrowed through its own loan; a direct capture is borrowed whole.
-            let source_matches = match loan.parent {
-                Some(parent) => {
-                    graph.local_loans.get(capture) == Some(&parent)
-                        || graph
-                            .dependent_locals
-                            .get(capture)
-                            .is_some_and(|dependencies| dependencies.contains(&parent))
-                }
-                None => loan.source.projection.is_empty() && capture == root,
-            };
-            if !closure.captures.contains(capture) || !source_matches {
-                return Err(InvalidGraph("closure loan borrows no captured place"));
-            }
-            let valid_access = match loan.kind {
-                LoanKind::Shared => !loan.writable,
-                LoanKind::Exclusive => {
-                    loan.writable
-                        && loan.parent.is_some_and(|parent| {
-                            graph.local_loans.get(capture) == Some(&parent)
-                                && graph.loans.get(parent.0).is_some_and(|parent| {
-                                    parent.kind == LoanKind::Exclusive
-                                        && parent.writable
-                                        && parent.source == loan.source
-                                })
-                        })
-                }
-            };
-            if loan.span != *span || !valid_access {
-                return Err(InvalidGraph("closure loan differs from its captured borrow"));
-            }
-            covered.insert(capture.clone());
-        }
-        if graph.local_loans.contains_key(&closure.local) {
-            return Err(InvalidGraph("closure local holds a loan its closure does not record"));
-        }
-        for (capture, index) in &closure.reads {
-            let node = graph
-                .nodes
-                .get(*index)
-                .ok_or(InvalidGraph("closure capture read is outside callable"))?;
-            let Event::Access {
-                place,
-                access: Access::Read,
-                through,
-            } = &node.event
-            else {
-                return Err(InvalidGraph("closure capture is not a read"));
-            };
-            let Root::Binding(source) = &place.root else {
-                return Err(InvalidGraph("closure capture reads a bounded temporary"));
-            };
-            let source_matches = match through {
-                Some(parent) => {
-                    graph.local_loans.get(capture) == Some(parent)
-                        && graph.loans.get(parent.0).is_some_and(|loan| loan.source == *place)
-                }
-                None => place.projection.is_empty() && capture == source,
-            };
-            if node.span != *span
-                || !source_matches
-                || !closure.captures.contains(capture)
-                || !covered.insert(capture.clone())
-            {
-                return Err(InvalidGraph("closure capture read differs from its capture"));
-            }
-        }
-        if covered.len() != closure.captures.len() {
-            return Err(InvalidGraph("closure capture has neither a read nor a loan"));
-        }
-    }
-    Ok(())
 }
 
 /// Source conflict category, independent of human diagnostic wording or native compiler diagnostics.
@@ -628,23 +528,72 @@ pub(in crate::typechecker) struct Analysis {
     pub live_before: Vec<BTreeSet<LoanId>>,
     pub live_after: Vec<BTreeSet<LoanId>>,
     pub conflicts: Vec<Conflict>,
+    /// Read-only environments that copy their source once at creation.
+    pub snapshot_captures: BTreeSet<LoanId>,
+    /// Transfer nodes that consume a read-only local alias at its last use and so move the alias's source.
+    pub handed_over: BTreeSet<usize>,
 }
 
 /// Refuse a malformed checker graph instead of treating missing identities or edges as safe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::typechecker) struct InvalidGraph(pub &'static str);
 
+impl Graph {
+    /// A cloneable argument at a store leaves its source observable as a read in an ordinary callable.
+    pub(super) fn retain_observable_store_accesses(&mut self) {
+        for &index in &self.prospective_store_reads {
+            if let Event::Access { access, .. } = &mut self.nodes[index].event {
+                *access = Access::Read;
+            }
+        }
+    }
+
+    /// Isolate the place declaration's obligations from unrelated ordinary accesses checked by native planning.
+    /// Both sides of an overlap can involve an alias, including operations through a derived loan.
+    pub(super) fn concerns_local_alias(&self, conflict: &Conflict, aliases: &BTreeSet<LoanId>) -> bool {
+        let derived = |loan: LoanId| {
+            std::iter::successors(Some(loan), |id| self.loans[id.0].parent).any(|id| aliases.contains(&id))
+        };
+        let through_alias = |node: usize| match self.nodes[node].event {
+            Event::Borrow(loan) => derived(loan),
+            Event::Access { through, .. } => through.is_some_and(derived),
+            Event::Nothing => false,
+        };
+        through_alias(conflict.node)
+            || match conflict.kind {
+                ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) => derived(loan),
+                ConflictKind::Moved(origin) => through_alias(origin),
+                ConflictKind::Permission => false,
+            }
+    }
+}
+
 /// Analyze resolved edges with backward loan liveness and forward may-move facts. These monotone finite sets
 /// converge over loop back-edges without a timeout or a textual last-use approximation.
 pub(in crate::typechecker) fn analyze(graph: &Graph) -> Result<Analysis, InvalidGraph> {
+    if graph.ordinary_place_aliases {
+        validate_local_destinations(graph)?;
+        if graph
+            .closures
+            .values()
+            .any(|capture| !capture.snapshot_candidates.is_empty())
+        {
+            validate_closures(graph)?;
+        }
+        return analyze_alias_accesses(graph, &BTreeSet::new());
+    }
     let validated = validate(graph)?;
     analyze_validated(graph, &validated, graph.loans.len(), &BTreeSet::new())
 }
 
-/// Analyze the same CFG with prospective place accesses. Executable invocation and storage metadata describe the
-/// current accesses, so only the ownership events and their structural invariants apply to this projection.
-pub(super) fn analyze_place_bindings(graph: &Graph, first_place_binding: usize) -> Result<Analysis, InvalidGraph> {
-    analyze_settled_place_bindings(graph, first_place_binding, &BTreeSet::new())
+/// Apply optional settled transfers to the same ordinary source graph used to prove each alias.
+pub(super) fn analyze_alias_accesses(graph: &Graph, moves: &BTreeSet<usize>) -> Result<Analysis, InvalidGraph> {
+    let mut analysis = analyze_settled_place_bindings(graph, 0, moves)?;
+    let aliases = graph.local_loans.values().copied().collect();
+    analysis
+        .conflicts
+        .retain(|conflict| graph.concerns_local_alias(conflict, &aliases));
+    Ok(analysis)
 }
 
 /// Analyze the projected places with the moves established by the selected callable frames. The retained graph
@@ -676,29 +625,38 @@ fn analyze_validated(
     first_place_binding: usize,
     moves: &BTreeSet<usize>,
 ) -> Result<Analysis, InvalidGraph> {
-    let (live_before, live_after) = liveness(graph, validated);
+    let (mut live_before, mut live_after) = liveness(graph, validated);
     let states = incoming_states(graph, &live_before, &live_after, moves);
-    let dominators = dominators(graph, &validated.reachable, &validated.origins);
+    let dominance = Dominance::build(graph);
     let mut conflicts = BTreeSet::new();
+    let mut handed_over = BTreeSet::new();
     for (node, incoming) in states.iter().enumerate() {
         let Some(incoming) = incoming else { continue };
         let mut state = incoming.clone();
         state.loans.retain(|loan| live_before[node].contains(loan));
+        if handed_over_at(graph, validated, node, &live_after[node], moves.contains(&node)) {
+            handed_over.insert(node);
+        }
         check_event(
             graph,
             validated,
             node,
             &state,
-            &dominators[node],
+            &live_after[node],
+            &dominance,
             first_place_binding,
             moves.contains(&node),
             &mut conflicts,
         )?;
     }
+    let snapshot_captures =
+        closure_captures::settle_snapshots(graph, &mut conflicts, &mut live_before, &mut live_after);
     Ok(Analysis {
         live_before,
         live_after,
         conflicts: conflicts.into_iter().collect(),
+        snapshot_captures,
+        handed_over,
     })
 }
 
@@ -717,6 +675,12 @@ fn validate(graph: &Graph) -> Result<Validated, InvalidGraph> {
     validate_value_uses(graph)?;
     operations::validate_operations(graph)?;
     validate_closures(graph)?;
+    validate_local_destinations(graph)?;
+    validate_events(graph)
+}
+
+/// Validate alias and stored dependency destinations independently of the callable ABI.
+fn validate_local_destinations(graph: &Graph) -> Result<(), InvalidGraph> {
     let mut destinations = BTreeSet::new();
     for (local, loan) in &graph.local_loans {
         if local.kind != incan_semantics_core::SemanticSourceTargetKind::Local {
@@ -753,7 +717,7 @@ fn validate(graph: &Graph) -> Result<Validated, InvalidGraph> {
     if graph.dependent_values.len() > graph.dependent_locals.len() {
         return Err(InvalidGraph("dependent aggregate has no local destination"));
     }
-    validate_events(graph)
+    Ok(())
 }
 
 /// Validate the event and provenance invariants shared by both access views of the graph.
@@ -1049,12 +1013,22 @@ struct State {
 }
 
 impl State {
-    /// Join predecessor facts without dropping the origin of a conflict from another branch or iteration.
-    fn join(&mut self, other: &Self) {
+    /// Join predecessor facts and report new facts without copying the destination's accumulated state.
+    fn join(&mut self, other: &Self) -> bool {
+        let previous_loans = self.loans.len();
         self.loans.extend(&other.loans);
+        let mut changed = self.loans.len() != previous_loans;
         for (place, origins) in &other.moved {
-            self.moved.entry(place.clone()).or_default().extend(origins);
+            if let Some(existing) = self.moved.get_mut(place) {
+                let previous = existing.len();
+                existing.extend(origins);
+                changed |= existing.len() != previous;
+            } else {
+                self.moved.insert(place.clone(), origins.clone());
+                changed = true;
+            }
         }
+        changed
     }
 }
 
@@ -1069,7 +1043,10 @@ fn incoming_states(
     let mut incoming = vec![None; graph.nodes.len()];
     incoming[graph.entry] = Some(State::default());
     let mut pending = VecDeque::from([graph.entry]);
+    let mut queued = vec![false; graph.nodes.len()];
+    queued[graph.entry] = true;
     while let Some(node) = pending.pop_front() {
+        queued[node] = false;
         let Some(mut output) = incoming[node].clone() else {
             continue;
         };
@@ -1092,52 +1069,16 @@ fn incoming_states(
         }
         output.loans.retain(|loan| after[node].contains(loan));
         for successor in &graph.nodes[node].successors {
-            let previous = incoming[*successor].clone();
-            incoming[*successor].get_or_insert_with(State::default).join(&output);
-            if incoming[*successor] != previous {
+            let slot = &mut incoming[*successor];
+            let newly_reachable = slot.is_none();
+            let changed = slot.get_or_insert_with(State::default).join(&output);
+            if (newly_reachable || changed) && !queued[*successor] {
+                queued[*successor] = true;
                 pending.push_back(*successor);
             }
         }
     }
     incoming
-}
-
-/// A loan creation must dominate its use. May-created facts alone would incorrectly admit a use reached through
-/// a branch on which no borrow occurred; such a source requires an initialized, representable dependency. Only
-/// creation nodes enter the domain, so a large straight-line function does not allocate a full node-by-node matrix.
-fn dominators(graph: &Graph, reachable: &BTreeSet<usize>, origins: &[usize]) -> Vec<BTreeSet<usize>> {
-    let mut predecessors = vec![Vec::new(); graph.nodes.len()];
-    for node in reachable {
-        for successor in &graph.nodes[*node].successors {
-            predecessors[*successor].push(*node);
-        }
-    }
-    let domain: BTreeSet<_> = origins
-        .iter()
-        .copied()
-        .filter(|origin| reachable.contains(origin))
-        .collect();
-    let mut result = vec![domain.clone(); graph.nodes.len()];
-    result[graph.entry] = domain.intersection(&BTreeSet::from([graph.entry])).copied().collect();
-    loop {
-        let mut changed = false;
-        for node in reachable.iter().copied().filter(|node| *node != graph.entry) {
-            let mut inherited = domain.clone();
-            for predecessor in &predecessors[node] {
-                inherited.retain(|candidate| result[*predecessor].contains(candidate));
-            }
-            if domain.contains(&node) {
-                inherited.insert(node);
-            }
-            if inherited != result[node] {
-                result[node] = inherited;
-                changed = true;
-            }
-        }
-        if !changed {
-            return result;
-        }
-    }
 }
 
 /// Resolve the permission of an access path; a loan never permits ownership transfer of its referent.
@@ -1157,6 +1098,44 @@ fn permission(graph: &Graph, place: &Place, through: Option<LoanId>) -> Result<P
         .ok_or(InvalidGraph("unknown place root"))
 }
 
+/// Whether a transfer through `loan` hands the alias's source over instead of moving out of a borrow. An ordinary
+/// read-only local alias borrows its place (RFC 129); consuming it at its last use, with no alias it derives from
+/// used later either, ends that borrow at the transfer, so the transfer moves the source under the source's own
+/// permission. Later uses of the source then meet the move. A writable alias or an explicitly borrowed local keeps
+/// its borrow and never transfers its source.
+fn hands_over(graph: &Graph, validated: &Validated, live_after: &BTreeSet<LoanId>, loan: LoanId) -> bool {
+    graph.ordinary_place_aliases
+        && std::iter::once(loan)
+            .chain(validated.parents[loan.0].iter().copied())
+            .all(|id| {
+                let alias = &graph.loans[id.0];
+                alias.kind == LoanKind::Shared
+                    && !alias.writable
+                    && !live_after.contains(&id)
+                    && graph.local_loans.values().any(|local| *local == id)
+            })
+}
+
+/// Whether the access at `node` is a transfer through a local alias that hands the alias's source over. The checker
+/// grants it under the source's own permission, and native lowering moves the source at the same node.
+fn handed_over_at(
+    graph: &Graph,
+    validated: &Validated,
+    node: usize,
+    live_after: &BTreeSet<LoanId>,
+    moved_at_call: bool,
+) -> bool {
+    let Event::Access {
+        access,
+        through: Some(loan),
+        ..
+    } = &graph.nodes[node].event
+    else {
+        return false;
+    };
+    (moved_at_call || *access == Access::Move) && hands_over(graph, validated, live_after, *loan)
+}
+
 /// Validate a reachable operation against its incoming dataflow state. Related origins are retained as loan or
 /// move identities, allowing the source diagnostic layer to attach the declaration and dependent-use anchors.
 fn check_event(
@@ -1164,7 +1143,8 @@ fn check_event(
     validated: &Validated,
     node: usize,
     state: &State,
-    dominators: &BTreeSet<usize>,
+    live_after: &BTreeSet<LoanId>,
+    dominance: &Dominance,
     first_place_binding: usize,
     moved_at_call: bool,
     conflicts: &mut BTreeSet<Conflict>,
@@ -1191,7 +1171,12 @@ fn check_event(
         }
         Event::Access { place, access, through } => {
             let access = if moved_at_call { Access::Move } else { *access };
-            let permission = permission(graph, place, *through)?;
+            let grant = if handed_over_at(graph, validated, node, live_after, moved_at_call) {
+                None
+            } else {
+                *through
+            };
+            let permission = permission(graph, place, grant)?;
             let allowed = match access {
                 Access::Read => true,
                 Access::Write | Access::Replace => permission.writable,
@@ -1213,7 +1198,7 @@ fn check_event(
         path.insert(loan);
         path.extend(&validated.parents[loan.0]);
         for dependency in &path {
-            if !dominators.contains(&validated.origins[dependency.0]) {
+            if !dominance.contains(validated.origins[dependency.0], node) {
                 conflicts.insert(Conflict {
                     node,
                     kind: ConflictKind::UnavailableLoan(*dependency),

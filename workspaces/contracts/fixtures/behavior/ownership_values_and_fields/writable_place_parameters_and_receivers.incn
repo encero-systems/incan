@@ -1,0 +1,34 @@
+# behavior: a writable place reborrow keeps its target and writes through to a caller-visible parameter or mut receiver (RFC 129, #3531).
+# expect-stdout:
+#   12
+#   20
+#   [2, 3]
+
+model Counter:
+    value: int
+
+    def update(mut self, next: int) -> None:
+        """Replace the receiver's value through its local alias."""
+        mut receiver = self
+        receiver.value = next
+
+
+def replace(mut items: list[int]) -> None:
+    """Replace the caller's list through a local alias."""
+    mut alias = items
+    alias = [2, 3]
+
+
+def main() -> None:
+    """Observe the original storage after each alias's last use."""
+    mut counter = Counter(value=1)
+    mut first = counter.value
+    mut second: int = first
+    second += 10
+    first += 1
+    println(counter.value)
+    counter.update(20)
+    println(counter.value)
+    mut values = [1]
+    replace(values)
+    println(values)

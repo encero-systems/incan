@@ -12,21 +12,22 @@ pub(in crate::typechecker) mod appended_values;
 mod builtins;
 mod call_overlap;
 mod callable_inputs;
-pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps};
+pub(crate) use call_overlap::{CallInputOverlap, CallInputOverlaps, OverlapRepair, settled_call_access};
 pub use callable_inputs::CallableInputCheck;
 mod checked;
+mod closure_bodies;
 mod copy;
 pub(super) mod defaults;
 mod dictionary;
 pub(super) mod flow;
 mod iteration;
+pub(super) mod lending;
 mod local_sources;
 pub(in crate::typechecker) mod loop_items;
 pub(in crate::typechecker) mod mutation;
 pub(super) mod native;
 mod native_lifetimes;
 pub(super) mod place_bindings;
-pub use place_bindings::PendingPlaceChecks;
 pub(super) mod projection;
 mod report;
 mod source;
@@ -39,9 +40,24 @@ pub(crate) use builtins::carried_view_binding;
 pub(super) use source::{CallableSource, Unavailable};
 
 use super::{TypeCheckInfo, TypeChecker};
-use crate::ast::{AssignmentStmt, BindingKind, Expr, Span, Spanned, Statement, Type};
+use crate::ast::{AssertKind, Expr, Pattern, PatternArg, Span, Spanned, Statement, Type};
 use crate::diagnostics::CompileError;
 use crate::symbols::ResolvedType;
+
+/// Return an assertion's one observed operand when success introduces no stored binding.
+fn assertion_observation(kind: &AssertKind) -> Option<&Spanned<Expr>> {
+    match kind {
+        AssertKind::Condition(condition) => Some(condition),
+        AssertKind::IsPattern { value, pattern } => match &pattern.node {
+            Pattern::Constructor(_, arguments)
+                if arguments.iter().all(|argument| {
+                    matches!(argument, PatternArg::Positional(pattern) if matches!(pattern.node, Pattern::Wildcard))
+                }) => Some(value),
+            _ => None,
+        },
+        AssertKind::Raises { .. } => None,
+    }
+}
 
 /// One body-owned source analysis. Unsupported projection and malformed internal facts remain distinct from a
 /// completed analysis with user-program conflicts; none of these variants alone enables executable lowering.
@@ -66,6 +82,54 @@ pub(super) struct LocalMode {
     pub value_type: ResolvedType,
     pub writable: bool,
     pub annotation: Span,
+}
+
+impl LocalMode {
+    /// Whether `binding` is the checked type of this mode's local: its value type, or for a borrow annotated
+    /// `Borrowed[T]` or `BorrowedMut[T]`, the declared reference to that value in the same mode (RFC 164).
+    pub(super) fn declares(&self, binding: Option<&ResolvedType>) -> bool {
+        binding == Some(&self.value_type)
+            || match (self.mode, binding) {
+                (OwnershipMode::Borrowed, Some(ResolvedType::Ref(referent)))
+                | (OwnershipMode::BorrowedMut, Some(ResolvedType::RefMut(referent))) => **referent == self.value_type,
+                _ => false,
+            }
+    }
+}
+
+impl TypeCheckInfo {
+    /// Resolve a checked record field to its declaration or a native variant payload to its exact storage slot.
+    fn pattern_field_projection(&self, constructor: Span, field: &Spanned<String>) -> Option<flow::Projection> {
+        if let Some(identity) = self.resolved_identity(field.span) {
+            return Some(flow::Projection::Field(identity.clone()));
+        }
+        let (_, names) = self.checked_rust_variant_payload(self.resolved_identity(constructor)?)?;
+        let slot = names.iter().position(|name| name == &field.node)?;
+        Some(flow::Projection::TupleSlot(slot))
+    }
+
+    /// An implicit place mode is anchored at its binding. An authored ownership contract keeps its annotation span.
+    fn place_mode_span(&self, owner: &CanonicalSymbolId) -> Option<Span> {
+        self.protocols.explicit_local_modes.iter().find_map(|(local, mode)| {
+            (&mode.owner == owner && mode.annotation == local.declaration_span).then_some(mode.annotation)
+        })
+    }
+
+    /// Ordinary place aliases use the checked graph without giving the whole callable an explicit input ABI.
+    pub(crate) fn ordinary_place_body(&self, owner: &CanonicalSymbolId) -> bool {
+        self.place_mode_span(owner).is_some()
+            && !self.declarations.ownership_contracts.contains_key(owner)
+            && !self
+                .protocols
+                .explicit_local_modes
+                .iter()
+                .any(|(local, mode)| &mode.owner == owner && mode.annotation != local.declaration_span)
+            && !self
+                .protocols
+                .explicit_input_calls
+                .values()
+                .any(|call| call.owner.as_ref() == Some(owner) && call.kind == InputCallKind::Explicit)
+    }
 }
 
 /// An indexed local must have the permission to take its loan even in a body checked with ordinary native ownership.
@@ -105,6 +169,11 @@ pub(super) struct InputCall {
 }
 
 impl InputCall {
+    /// Direct calls without a receiver evaluate fixed arguments in declaration order.
+    fn evaluates_in_declaration_order(&self) -> bool {
+        self.receiver.is_none() && self.kind != InputCallKind::Indirect
+    }
+
     /// A fixed, immutable text slot of the selected callback can receive a whole local by value. The checked
     /// indirect record already holds the authored header even when ordinary ABI lowering needs no header snapshot.
     fn indirect_text_slot(&self, slot: usize) -> bool {
@@ -267,12 +336,7 @@ impl TypeChecker {
 
     /// Capture explicit input flow while the checked lexical frame and body-owned expression facts are active.
     /// Statement output owns the result; it is never rediscovered by lowering or published as a valid empty graph.
-    pub(super) fn record_explicit_input_flow(
-        &mut self,
-        callable: CallableSource<'_>,
-        span: Span,
-        warnings: &mut Vec<CompileError>,
-    ) {
+    pub(super) fn record_explicit_input_flow(&mut self, callable: CallableSource<'_>, span: Span) {
         let Some(identity) = self.current_body_identity().cloned() else {
             return;
         };
@@ -292,7 +356,18 @@ impl TypeChecker {
                 .explicit_local_modes
                 .values()
                 .any(|mode| mode.owner == identity);
+        let checked_environment = body.is_some_and(|body| {
+            self.type_info.protocols.explicit_input_flow.keys().any(|nested| {
+                nested.declaration_span.start >= body.start
+                    && nested.declaration_span.end <= body.end
+                    && crate::closure_body::is_closure(nested)
+                    && self
+                        .closure_captures(nested.declaration_span)
+                        .is_some_and(|captures| captures.iter().any(|capture| !self.input_copy_value(&capture.ty)))
+            })
+        });
         let requires_explicit_flow = requires_declared_flow
+            || checked_environment
             || self.type_info.protocols.explicit_input_calls.values().any(|call| {
                 call.owner.as_ref() == Some(&identity)
                     && ((call.kind == InputCallKind::Explicit
@@ -309,16 +384,14 @@ impl TypeChecker {
         let may_take_loop_items = self.loop_item_bodies.remove(&identity);
         let may_conflict_through_borrows = self.native_borrow_bodies.remove(&identity);
         let retains_lazy_result = may_retain_lazy_result && body_retains_lazy_result(callable.body(), &self.type_info);
-        // These are the existing executable and conflict profiles. A body with only place declarations supplies
-        // prospective loans and produces no executable ownership inputs.
         let needs_input_flow = requires_explicit_flow
             || may_replace_borrowed_iteration
             || may_classify_dictionary_lookup
             || may_take_loop_items
             || retains_lazy_result
             || may_conflict_through_borrows;
-        let place_bindings = place_bindings::candidates(warnings);
-        if !needs_input_flow && place_bindings.is_empty() {
+        let ordinary_places = self.type_info.ordinary_place_body(&identity);
+        if !needs_input_flow {
             self.drop_ordinary_input_calls(&identity);
             return;
         }
@@ -330,44 +403,35 @@ impl TypeChecker {
             && !may_classify_dictionary_lookup
             && !may_take_loop_items
             && !retains_lazy_result;
-        if needs_input_flow {
-            self.retain_input_copy_values(&identity, span);
-        }
+        self.retain_input_copy_values(&identity, span);
         if body.is_some() {
             native::retain_native_input_calls(&mut self.type_info.protocols, &self.type_info.rust, &identity, body);
         }
         self.native_borrow_pass = borrow_conflicts_only;
-        let (mut graph, mut reports) = source::build_reporting_views(
+        let (graph, reports) = source::build_reporting_views(
             self,
             callable,
             span,
             &identity,
-            may_replace_borrowed_iteration || may_take_loop_items,
-            Some((&place_bindings, !needs_input_flow)),
+            (may_replace_borrowed_iteration || may_take_loop_items) && !requires_explicit_flow,
+            ordinary_places,
         );
         self.native_borrow_pass = false;
-        if !needs_input_flow {
-            let pending = place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
-            self.retain_pending_place_checks(span, pending);
-            self.drop_ordinary_input_calls(&identity);
-            return;
-        }
-        let prospective_only = reports.executable_stop.is_some();
-        if let Some((stop, view_error_count)) = reports.executable_stop {
-            let pending = place_bindings::settle(warnings, span, graph, &reports.view_errors, &self.type_info);
-            self.retain_pending_place_checks(span, pending);
-            graph = Err(stop);
-            reports.view_errors.truncate(view_error_count);
-        }
-        self.remove_prospective_call_headers(&identity);
         let view_refused = !reports.view_errors.is_empty();
         self.errors.extend(reports.view_errors);
-        let mut output = self.settled_input_flow(graph, view_refused, borrow_conflicts_only, span);
-        if !place_bindings.is_empty() && !prospective_only {
-            place_bindings::settle_input(warnings, span, &mut output, &self.type_info);
+        let output = self.settled_input_flow(
+            graph,
+            &reports.call_alias_overlaps,
+            view_refused,
+            borrow_conflicts_only,
+            span,
+        );
+        for (site, pairs) in reports.call_alias_overlaps {
+            self.retain_overlap_pairs(site, pairs);
         }
+        self.remove_prospective_call_headers(&identity);
         // A conflict-only profile does not make an otherwise ordinary body require executable admission.
-        if ((may_replace_borrowed_iteration || may_take_loop_items || borrow_conflicts_only) && !requires_declared_flow)
+        if ((may_replace_borrowed_iteration || may_take_loop_items || borrow_conflicts_only) && !requires_explicit_flow)
             || (may_classify_dictionary_lookup
                 && !requires_explicit_flow
                 && !may_replace_borrowed_iteration
@@ -388,12 +452,7 @@ impl TypeChecker {
         output: InputFlow,
         view_refused: bool,
     ) {
-        let has_source_conflicts =
-            matches!(&output, InputFlow::Checked { analysis, .. } if !analysis.conflicts.is_empty());
-        self.type_info
-            .protocols
-            .explicit_input_flow
-            .insert(identity.clone(), output);
+        let has_source_conflicts = self.retain_local_input_flow(&identity, output);
         // A validated conflict already produced its operation-owned diagnostic. The executable-body gate must still
         // reject that graph if lowering asks for it, but repeating the rejection here exposes an internal proof
         // consequence as a second source error.
@@ -416,6 +475,34 @@ impl TypeChecker {
             return;
         }
         self.report_unproved_contract(callable, &identity, span, view_refused);
+    }
+
+    /// Keep a body proof for alias lowering. An unavailable place loan needs a source diagnostic before lowering.
+    fn retain_local_input_flow(&mut self, identity: &CanonicalSymbolId, output: InputFlow) -> bool {
+        let mut refused = matches!(&output, InputFlow::Checked { analysis, .. } if !analysis.conflicts.is_empty());
+        if let Some(declaration) = self.type_info.place_mode_span(identity) {
+            let failure = match &output {
+                InputFlow::Unavailable(stop) => Some((stop.reason.as_str(), Some(stop.span))),
+                InputFlow::Invalid { fault, .. } => Some((fault.0, None)),
+                InputFlow::Checked { .. } => None,
+            };
+            if let Some((reason, stop)) = failure {
+                let mut error =
+                    CompileError::type_error(format!("Cannot establish this local borrow: {reason}"), declaration)
+                        .with_stable_code("INCAN-T0126")
+                        .with_hint("Use an explicit .clone() when the local should own an independent value");
+                if let Some(stop) = stop {
+                    error = error.with_related_span(stop, "ownership analysis stops at this operation");
+                }
+                self.errors.push(error);
+                refused = true;
+            }
+        }
+        self.type_info
+            .protocols
+            .explicit_input_flow
+            .insert(identity.clone(), output);
+        refused
     }
 
     /// Drop non-explicit call facts for a body without an executable proof, including native signature projections.
@@ -447,6 +534,7 @@ impl TypeChecker {
     fn settled_input_flow(
         &mut self,
         graph: Result<flow::Graph, Unavailable>,
+        call_alias_overlaps: &[(Span, Vec<CallInputOverlap>)],
         view_refused: bool,
         borrow_conflicts_only: bool,
         span: Span,
@@ -459,21 +547,33 @@ impl TypeChecker {
             }),
             Ok(mut graph) => {
                 self.errors.extend(loop_items::settle(&mut graph, &mut self.type_info));
+                graph.ordinary_place_aliases = self.type_info.ordinary_place_body(&graph.owner);
+                if graph.ordinary_place_aliases {
+                    graph.retain_observable_store_accesses();
+                }
                 match flow::analyze(&graph) {
                     Ok(analysis) => {
+                        if graph.ordinary_place_aliases && analysis.conflicts.is_empty() {
+                            graph.pending_alias_accesses =
+                                place_bindings::required_alias_accesses(&graph, &analysis, &self.type_info);
+                        }
                         for lookup in dictionary::read_only_lookups(&graph, &analysis) {
                             self.type_info.record_read_only_dict_lookup(lookup);
                         }
-                        if borrow_conflicts_only {
+                        let errors = if borrow_conflicts_only {
                             let mut loans = analysis.clone();
                             loans
                                 .conflicts
                                 .retain(|conflict| native_borrow_conflict(&graph, conflict));
-                            self.errors.extend(report::conflicts(&graph, &loans, &self.type_info));
+                            report::conflicts(&graph, &loans, &self.type_info)
                         } else {
-                            self.errors
-                                .extend(report::conflicts(&graph, &analysis, &self.type_info));
-                        }
+                            report::conflicts(&graph, &analysis, &self.type_info)
+                        };
+                        self.errors.extend(call_overlap::describe_proven_alias_conflicts(
+                            &self.type_info,
+                            call_alias_overlaps,
+                            errors,
+                        ));
                         InputFlow::Checked { graph, analysis }
                     }
                     Err(fault) => InputFlow::Invalid { graph, fault },

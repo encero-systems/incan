@@ -1,9 +1,9 @@
-//! Places, globals, reads, terminal paths, ownership facts, scope drops, and temporaries.
+//! Places, globals, ownership read candidates, scope drops, and temporaries.
 
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, CollectionTypeId, DeriveId, HirSourceSpan,
-    IncanPrimitiveType, IncanType, SemanticSourceTargetKind, TerminalPath, ast, bir, carrier_projection,
-    count_reads_in_stmts, derives, hir_span, parameter_types,
+    IncanPrimitiveType, IncanType, SemanticSourceTargetKind, ast, bir, carrier_projection, derives, hir_span,
+    parameter_types,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -166,29 +166,25 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     // ---- Ownership facts ----
 
-    /// Read a checked source place, consuming its root's textual occurrence exactly once even for nested projections.
-    ///
-    /// Place construction does not read the base separately. Generated pattern/range projections instead use
-    /// [`Self::ownership_fact_for_place`] directly: several generated reads may implement one source occurrence,
-    /// so they must not consume the source countdown. Canonical local identity selects the owner, not field spelling.
-    /// A field that may leave its owner ([`Self::field_may_leave_owner`]) is recorded for the liveness pass when its
-    /// read copies an enum value: that pass alone decides whether the read is the owner's last and transfers the
-    /// field there. A model field's read borrows, and what its consumer builds from that depends on the transfer, so
-    /// it is still taken out here, at the owner's last textual read.
-    pub(super) fn source_place_operand(&mut self, place: bir::Place, ty: &IncanType) -> bir::Operand {
-        if !place.projection.is_empty() {
-            let remaining = self.consume_place_read(&place);
-            if self.field_may_leave_owner(&place, ty) {
-                if self.is_checked_enum_value(ty) {
-                    self.record_field_transfer_candidate(&place);
-                } else if remaining == Some(0)
-                    && let Some(local) = place.local_id()
-                    && !self.pending_argument_reads.contains(&local)
-                    && !self.loop_reuses_local(local)
-                {
-                    return bir::Operand::place(place, bir::OwnershipFact::Move, true);
-                }
-            }
+    /// Read a checked source place and retain which selected field may leave its owning model at last use.
+    pub(super) fn source_place_operand(
+        &mut self,
+        place: bir::Place,
+        ty: &IncanType,
+        span: HirSourceSpan,
+    ) -> bir::Operand {
+        if place.projection.is_empty()
+            && self
+                .input_body
+                .as_ref()
+                .is_ok_and(|proof| proof.as_ref().is_some_and(|body| body.preserves_aliased_place(span)))
+            && !matches!(ty, IncanType::Ref(_))
+            && !self.reads_as_copy(ty)
+        {
+            return bir::Operand::place(place, bir::OwnershipFact::Clone, false);
+        }
+        if self.field_may_leave_owner(&place, ty) {
+            self.record_field_transfer_candidate(&place);
         }
         let (fact, last_use) = self.ownership_fact_for_place(&place, ty);
         bir::Operand::place(place, fact, last_use)
@@ -214,7 +210,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// The owner keeps its scope-exit drop, which rustc elaborates to the fields this read leaves behind (DD-0018).
     /// Text, tuples and collections keep their copy, because lowering refuses those partial moves. Whether the read is
     /// the owner's last is the caller's question.
-    fn field_may_leave_owner(&self, place: &bir::Place, ty: &IncanType) -> bool {
+    pub(super) fn field_may_leave_owner(&self, place: &bir::Place, ty: &IncanType) -> bool {
         let [
             bir::PlaceElem::Field {
                 canonical: Some(_),
@@ -268,190 +264,26 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .is_some_and(|declaration| derives_copy(&declaration.derives))
     }
 
-    /// Consume one seeded read through its canonical owner, returning the remaining source occurrences.
-    /// Source projections and shared comparisons count once; generated projections must not consume this budget.
-    pub(super) fn consume_place_read(&mut self, place: &bir::Place) -> Option<usize> {
-        let local = place.local_id()?;
-        for path in &mut self.terminal_paths {
-            if let Some(reads) = path.reads.get_mut(&local) {
-                *reads = reads.saturating_sub(1);
-            }
+    /// Classify a place read before the body is available. Non-Copy whole owners supply copy candidates for liveness.
+    /// Projections retain their checked borrow or clone representation, and unresolved locals remain unknown.
+    pub(super) fn ownership_fact_for_place(&self, place: &bir::Place, ty: &IncanType) -> (bir::OwnershipFact, bool) {
+        use bir::OwnershipFact::{Borrow, Clone, Copy, Unknown};
+        if matches!(ty, IncanType::Ref(_)) || self.reads_as_copy(ty) {
+            return (Copy, false);
         }
-        let remaining = self.remaining_reads.get_mut(&local)?;
-        remaining.remaining = remaining.remaining.saturating_sub(1);
-        remaining.projected |= !place.projection.is_empty();
-        Some(remaining.remaining)
-    }
-
-    /// Enter a block that ends by returning, counting the reads it holds of each non-Copy owner declared before it.
-    /// The count is textual over the block, as the ordinary countdown is over a suffix, so it is never too low.
-    pub(crate) fn enter_terminal_path(&mut self, stmts: &[ast::Spanned<ast::Statement>], scope: bir::ScopeId) {
-        let owners = self
-            .remaining_reads
-            .iter()
-            .filter(|(_, countdown)| countdown.remaining > 0)
-            .map(|(local, _)| *local)
-            .filter(|local| self.local_is_outside_scope(*local, scope))
-            .collect::<Vec<_>>();
-        let reads = owners
-            .into_iter()
-            .filter_map(|local| {
-                let declaration = self.locals.get(local.index())?;
-                if declaration.ty.abi_v0_facts().ownership.is_trivially_copy() {
-                    return None;
-                }
-                Some((local, count_reads_in_stmts(declaration.name.as_deref()?, stmts)))
-            })
-            .collect();
-        self.terminal_paths.push(TerminalPath {
-            scope,
-            conditionals: self.conditional_scopes.len(),
-            loops: self.loop_scopes.len(),
-            reads,
-        });
-    }
-
-    /// Whether the read just consumed was `local`'s last on the innermost block that ends by returning, read at that
-    /// block's own depth, so no statement on this path reads it again.
-    pub(super) fn last_read_on_terminal_path(&self, local: bir::LocalId) -> bool {
-        self.terminal_paths.last().is_some_and(|path| {
-            path.reads.get(&local) == Some(&0)
-                && self.loop_scopes.len() <= path.loops
-                && path.conditionals == self.conditional_scopes.len()
-                && self.local_is_outside_scope(local, path.scope)
-        })
-    }
-
-    /// Select the Duckborrower fact and last-use marker for reading `place`.
-    ///
-    /// Explicit shared-reference values copy their pointer, including projected references; exclusive references
-    /// remain transfers or reborrows. This differs from a borrowed ABI slot whose logical source type is an owner.
-    /// Projected reads (`.field`, `[index]`) never move here, so a non-Copy projected read borrows rather than risking
-    /// an unsound move out of a place the surrounding code still owns; [`Self::source_place_operand`] and the liveness
-    /// pass take one field out, at the last read of an owner.
-    /// A checked source enum field instead records an explicit clone when read as a value; reference consumers retain
-    /// their ordinary borrow adjustment. A bare read of a [`bir::LocalOrigin::Receiver`] local (`self`/`mut self`)
-    /// never moves either, for a stronger reason than the projected case: a receiver is always a Rust-level
-    /// reference in the native frame, so moving a non-Copy value out of it is invalid. Producing an owned value
-    /// therefore clones the referent. A bare read of caller-owned parameter storage, identified by
-    /// [`Self::is_borrowed_parameter`], never moves for the same reason: a collection parameter is a shared
-    /// binding, or a mutable borrow when declared `mut` (RFC 129). An owned value read from it clones; passing it
-    /// on to a `mut` parameter instead retains a reborrow fact. Every other bare local read decrements its
-    /// remaining-reads countdown; reaching zero selects `Move` (and records the local as moved for
-    /// [`Self::insert_scope_drops`]), otherwise `Clone`. A pending earlier call argument keeps its owner alive
-    /// across later nested argument evaluation, so even its final textual read clones until the outer call consumes
-    /// that operand. An owner declared outside the active loop also clones at its last textual read, unless the read
-    /// consumes the value replaced by its enclosing assignment. Loop-local owners can transfer at their last use. A
-    /// compiler temporary normally has no countdown because its flattened expression consumes it once; a
-    /// whole-place read therefore transfers it with the same fact as [`Self::temp_operand`]. A synthetic temporary
-    /// explicitly seeded for several reads, such as a chained assignment value, follows that countdown instead. Any
-    /// other local with no tracked countdown (an [`bir::LocalOrigin::External`] reference) gets the explicit
-    /// [`bir::OwnershipFact::Unknown`]. Source projections consume their counted occurrence through
-    /// [`Self::source_place_operand`]; synthetic projections do not. A newly eligible final read in a conditional body
-    /// retains an enclosing owner for the other paths' scope-exit drops. Bare-only native transfers retain their
-    /// existing contract, including owners without Clone. After the join, a final whole-owner read may transfer
-    /// normally. An owner's last read in a block that ends by returning transfers it on that path alone, since no
-    /// later statement is on that path (see [`TerminalPath`]). This remains conservative across shadowed names and
-    /// unvisited source-read forms.
-    pub(super) fn ownership_fact_for_place(
-        &mut self,
-        place: &bir::Place,
-        ty: &IncanType,
-    ) -> (bir::OwnershipFact, bool) {
-        let is_copy = matches!(ty, IncanType::Ref(_)) || self.reads_as_copy(ty);
-        if !place.projection.is_empty() {
-            let fact = if is_copy {
-                bir::OwnershipFact::Copy
-            } else if self.is_checked_enum_value(ty) {
-                bir::OwnershipFact::Clone
-            } else {
-                bir::OwnershipFact::Borrow
-            };
-            return (fact, false);
-        }
-        let Some(local) = place.local_id() else {
-            return (
-                if is_copy {
-                    bir::OwnershipFact::Copy
-                } else {
-                    bir::OwnershipFact::Clone
-                },
-                false,
-            );
-        };
-        if self.is_receiver_local(local) || self.is_borrowed_parameter(local) {
-            let fact = if is_copy {
-                bir::OwnershipFact::Copy
-            } else {
-                bir::OwnershipFact::Clone
-            };
-            return (fact, false);
-        }
-        if is_copy {
-            let _ = self.consume_place_read(place);
-            return (bir::OwnershipFact::Copy, false);
-        }
-        if self
-            .locals
-            .get(local.index())
-            .is_some_and(|declaration| declaration.origin == bir::LocalOrigin::Temporary)
-            && !self.remaining_reads.contains_key(&local)
+        let fact = if place
+            .local_id()
+            .and_then(|local| self.locals.get(local.index()))
+            .is_some_and(|local| local.origin == bir::LocalOrigin::External)
         {
-            return (bir::OwnershipFact::Move, true);
-        }
-        let reused_by_loop = self.loop_reuses_local(local);
-        let shortened_by_projection = self.remaining_reads.get(&local).is_some_and(|reads| reads.projected);
-        let conditional_owner = shortened_by_projection
-            && self
-                .conditional_scopes
-                .last()
-                .is_some_and(|scope| self.local_is_outside_scope(local, *scope));
-        let Some(remaining) = self.consume_place_read(place) else {
-            return (bir::OwnershipFact::Unknown, false);
-        };
-        if remaining == 0 && !self.pending_argument_reads.contains(&local) && !reused_by_loop && !conditional_owner {
-            self.moved_out.insert(local);
-            (bir::OwnershipFact::Move, true)
-        } else if !self.pending_argument_reads.contains(&local) && self.last_read_on_terminal_path(local) {
-            // The block returns after this read, so the owner transfers on this path alone. Other paths still own
-            // it, and its scope-exit drop stays for them.
-            (bir::OwnershipFact::Move, true)
+            Unknown
+        } else if place.projection.is_empty() || self.is_checked_enum_value(ty) {
+            Clone
         } else {
-            (bir::OwnershipFact::Clone, false)
-        }
-    }
-
-    /// Identify storage declared outside the innermost loop, whose textual final read can execute repeatedly.
-    /// Descendants of the loop scope are initialized per iteration and retain ordinary last-use transfers.
-    pub(super) fn loop_reuses_local(&self, local: bir::LocalId) -> bool {
-        if self.replacing_local == Some((local, self.loop_scopes.len())) {
-            return false;
-        }
-        let Some(loop_scope) = self.loop_scopes.last() else {
-            return false;
+            Borrow
         };
-        self.local_is_outside_scope(local, *loop_scope)
+        (fact, false)
     }
-
-    /// Identify storage that predates a control-flow body; only descendants are initialized on that body's path.
-    pub(super) fn local_is_outside_scope(&self, local: bir::LocalId, boundary: bir::ScopeId) -> bool {
-        let Some(declaration) = self.locals.get(local.index()) else {
-            return false;
-        };
-        let mut scope = Some(declaration.scope);
-        while let Some(current) = scope {
-            if current == boundary {
-                return false;
-            }
-            scope = self
-                .scopes
-                .iter()
-                .find(|entry| entry.id == current)
-                .and_then(|entry| entry.parent);
-        }
-        true
-    }
-
     /// Whether `local` is a method's `self`/`mut self` receiver, per its recorded [`bir::LocalOrigin`].
     pub(super) fn is_receiver_local(&self, local: bir::LocalId) -> bool {
         self.locals

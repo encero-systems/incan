@@ -1,15 +1,17 @@
 //! Checked input protocol adapters. Every serialized fact is restored from fields, with current handles used only for
 //! rebinding.
 
+use super::input_flow::CaptureLayout;
 use super::input_flow::{self, Reader};
 use super::types::{parameter_fields, read_parameters, read_type, type_fields};
 use super::{BodyLocal, Fields, NodeBindingError, Positions, Span, span_of};
 use crate::ast::Receiver;
 use crate::ownership_metadata::SourceSlot;
-use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, PendingPlaceChecks, PendingSlot};
-use crate::typechecker::ownership_contracts::{CallInputOverlap, CallInputOverlaps};
+use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, PendingSlot};
+use crate::typechecker::ownership_contracts::{CallInputOverlap, CallInputOverlaps, OverlapRepair};
 use crate::typechecker::ownership_contracts::{InputCall, InputCallKind, InputFlow, LocalMode, Unavailable, flow};
 use incan_lang::lang::types::ownership;
+use incan_semantics_core::CanonicalSymbolId;
 use std::collections::HashMap;
 
 #[cfg(test)]
@@ -106,43 +108,91 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fie
         fields.push(project_call_input_overlaps(positions, *span, overlaps)?);
     }
     for (owner, flow) in &local.protocols.explicit_input_flow {
-        let mut row = vec![
-            "input-flow".into(),
-            positions.nodes.anchor(span_of(owner))?.path,
-            "graph".into(),
-            "5".into(),
-        ];
-        match flow {
-            InputFlow::Checked { graph, analysis } => {
-                if &graph.owner != owner || flow::analyze(graph).as_ref() != Ok(analysis) {
-                    return Err(NodeBindingError::InvalidField(
-                        "ownership graph analysis mismatch".into(),
-                    ));
-                }
-                row.push("checked".into());
-                input_flow::project(positions, graph, false, &mut row)?;
+        fields.push(project_input_flow(positions, owner, flow)?);
+    }
+    Ok(())
+}
+
+/// Encode one callable's checked flow with its existing base layout and any inline capture destinations.
+fn project_input_flow(
+    positions: &Positions,
+    owner: &CanonicalSymbolId,
+    flow: &InputFlow,
+) -> Result<Vec<String>, NodeBindingError> {
+    let ordinary = matches!(flow, InputFlow::Checked { graph, .. } | InputFlow::Invalid { graph, .. }
+        if graph.ordinary_place_aliases);
+    let capture_layout = match flow {
+        InputFlow::Checked { graph, .. } | InputFlow::Invalid { graph, .. } => CaptureLayout::for_graph(graph),
+        InputFlow::Unavailable(_) => CaptureLayout::Local,
+    };
+    let mut row = vec![
+        "input-flow".into(),
+        positions.nodes.anchor(span_of(owner))?.path,
+        "graph".into(),
+    ];
+    project_flow_schema(&mut row, if ordinary { "10" } else { "5" }, capture_layout);
+    match flow {
+        InputFlow::Checked { graph, analysis } => {
+            if &graph.owner != owner || flow::analyze(graph).as_ref() != Ok(analysis) {
+                return Err(NodeBindingError::InvalidField(
+                    "ownership graph analysis mismatch".into(),
+                ));
             }
-            InputFlow::Unavailable(reason) => row.extend([
-                "unavailable".into(),
-                positions.identity(owner)?,
-                positions.nodes.anchor(reason.span)?.path,
-                reason.reason.clone(),
-            ]),
-            InputFlow::Invalid { graph, fault } => {
-                if &graph.owner != owner || flow::analyze(graph).as_ref().err() != Some(fault) {
-                    return Err(NodeBindingError::InvalidField(
-                        "ownership graph refusal mismatch".into(),
-                    ));
-                }
-                row.push("invalid".into());
-                input_flow::project(positions, graph, false, &mut row)?;
-                row.push(fault.0.into());
+            row.push("checked".into());
+            input_flow::project(positions, graph, ordinary, capture_layout, &mut row)?;
+            if ordinary {
+                project_place_accesses(positions, &graph.pending_alias_accesses, &mut row)?;
+                project_read_only_indices(positions, graph, &mut row)?;
             }
         }
-        fields.push(row);
+        InputFlow::Unavailable(reason) => row.extend([
+            "unavailable".into(),
+            positions.identity(owner)?,
+            positions.nodes.anchor(reason.span)?.path,
+            reason.reason.clone(),
+        ]),
+        InputFlow::Invalid { graph, fault } => {
+            if &graph.owner != owner || flow::analyze(graph).as_ref().err() != Some(fault) {
+                return Err(NodeBindingError::InvalidField(
+                    "ownership graph refusal mismatch".into(),
+                ));
+            }
+            row.push("invalid".into());
+            input_flow::project(positions, graph, ordinary, capture_layout, &mut row)?;
+            if ordinary {
+                project_place_accesses(positions, &graph.pending_alias_accesses, &mut row)?;
+                project_read_only_indices(positions, graph, &mut row)?;
+            }
+            row.push(fault.0.into());
+        }
     }
-    for pending in local.protocols.pending_place_checks.values() {
-        fields.push(project_pending_place_checks(positions, pending)?);
+    Ok(row)
+}
+
+/// Extend the base graph layout only if the graph carries inline or snapshot-capable captures.
+fn project_flow_schema(row: &mut Vec<String>, base: &str, captures: CaptureLayout) {
+    match captures {
+        CaptureLayout::Local => {}
+        CaptureLayout::Inline => row.push("11".into()),
+        CaptureLayout::Snapshots => row.push("12".into()),
+    }
+    row.push(base.into());
+}
+
+/// Persist only the exact unresolved slots for a checked place graph already in the same record.
+fn project_place_accesses(
+    positions: &Positions,
+    accesses: &[PendingAccess],
+    row: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
+    row.push(accesses.len().to_string());
+    for access in accesses {
+        row.push(positions.identity(&access.target)?);
+        match access.slot {
+            PendingSlot::Parameter(slot) => row.extend(["parameter".into(), slot.to_string()]),
+            PendingSlot::Pattern(span) => row.extend(["pattern".into(), positions.nodes.anchor(span)?.path]),
+        }
+        row.push(access.event.to_string());
     }
     Ok(())
 }
@@ -157,7 +207,17 @@ fn project_call_input_overlaps(
         "input-call".into(),
         positions.nodes.anchor(span)?.path,
         "overlap".into(),
-        "1".into(),
+        if overlaps.pairs.iter().any(|pair| {
+            matches!(
+                pair.repair,
+                OverlapRepair::Alias(_) | OverlapRepair::Exclusive | OverlapRepair::CopyOwner
+            )
+        }) {
+            "2"
+        } else {
+            "1"
+        }
+        .into(),
         positions.identity(&overlaps.target)?,
         overlaps.pairs.len().to_string(),
     ];
@@ -168,86 +228,87 @@ fn project_call_input_overlaps(
             positions.nodes.anchor(pair.projected_span)?.path,
             positions.nodes.anchor(pair.owner_span)?.path,
         ]);
-        if let Some(ty) = &pair.uncloneable {
-            row.extend(["some".into(), ty.clone()]);
-        } else {
-            row.push("none".into());
+        match &pair.repair {
+            OverlapRepair::Alias(alias) => row.extend(["alias".into(), positions.identity(alias)?]),
+            OverlapRepair::Uncloneable(ty) => row.extend(["some".into(), ty.clone()]),
+            OverlapRepair::Exclusive => row.push("exclusive".into()),
+            OverlapRepair::Copy => row.push("none".into()),
+            OverlapRepair::CopyOwner => row.push("copy-owner".into()),
         }
     }
     Ok(row)
 }
 
-/// Store the prospective graph independently of the executable input graph, with its exact unresolved slots.
-fn project_pending_place_checks(
+/// Preserve checked immutable projections so a restored loan cannot gain write-through permission.
+fn project_read_only_indices(
     positions: &Positions,
-    pending: &PendingPlaceChecks,
-) -> Result<Vec<String>, NodeBindingError> {
-    let patterns = pending
-        .accesses
-        .iter()
-        .any(|access| matches!(access.slot, PendingSlot::Pattern(_)));
-    let mut row = vec![
-        "input-flow".into(),
-        positions.nodes.anchor(pending.owner)?.path,
-        "graph".into(),
-        if patterns { "8".into() } else { "7".into() },
-        "prospective".into(),
-    ];
-    input_flow::project(positions, &pending.graph, true, &mut row)?;
-    row.push(pending.first.to_string());
-    row.push(pending.accesses.len().to_string());
-    for access in &pending.accesses {
-        row.push(positions.identity(&access.target)?);
-        match access.slot {
-            PendingSlot::Parameter(slot) => {
-                if patterns {
-                    row.push("parameter".into());
-                }
-                row.push(slot.to_string());
-            }
-            PendingSlot::Pattern(span) => row.extend(["pattern".into(), input_flow::anchor(positions, span)?]),
-        }
-        row.push(access.event.to_string());
-    }
-    row.push(pending.warning_spans.len().to_string());
-    for &span in &pending.warning_spans {
-        row.push(positions.nodes.anchor(span)?.path);
-    }
-    let indices = &pending.graph.place_binding_read_only_indices;
+    graph: &flow::Graph,
+    row: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
+    let indices = &graph.place_binding_read_only_indices;
     row.push(indices.len().to_string());
     for (&span, access) in indices {
         row.push(input_flow::anchor(positions, span)?);
         match access {
             flow::ReadOnlyIndex::FrozenElement => row.push("frozen".into()),
-            flow::ReadOnlyIndex::TupleSlot(ordinal) if *ordinal < 100_000 => {
-                row.extend(["tuple-slot".into(), ordinal.to_string()]);
+            flow::ReadOnlyIndex::TupleSlot(index) if *index < 100_000 => {
+                row.extend(["tuple-slot".into(), index.to_string()]);
             }
             flow::ReadOnlyIndex::TupleSlot(_) => return Err(NodeBindingError::MissingNode),
         }
     }
-    Ok(row)
+    Ok(())
+}
+
+/// Rebind each immutable projection to its exact checked index occurrence in this body.
+fn restore_read_only_indices(reader: &mut Reader<'_>, graph: &mut flow::Graph) -> Result<(), NodeBindingError> {
+    for _ in 0..reader.count()? {
+        let span = reader.semantic_span()?;
+        let access = match reader.token()? {
+            "frozen" => flow::ReadOnlyIndex::FrozenElement,
+            "tuple-slot" => flow::ReadOnlyIndex::TupleSlot(reader.tuple_ordinal()?),
+            _ => return Err(NodeBindingError::MissingNode),
+        };
+        if graph.place_binding_read_only_indices.insert(span, access).is_some() {
+            return Err(NodeBindingError::MissingNode);
+        }
+    }
+    Ok(())
 }
 
 /// Decode one complete ownership protocol row. Neither missing owners nor duplicate rows can introduce authority.
 pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[String]) -> Result<(), NodeBindingError> {
     let anchor = positions.span(&row[1])?;
-    let schema = match row.get(3).map(String::as_str) {
+    let mut reader = Reader::new(positions, &row[4..]);
+    let version = row.get(3).map(String::as_str);
+    let capture_layout = match (row[0].as_str(), row[2].as_str(), version) {
+        ("input-flow", "graph", Some("11")) => CaptureLayout::Inline,
+        ("input-flow", "graph", Some("12")) => CaptureLayout::Snapshots,
+        _ => CaptureLayout::Local,
+    };
+    let base = if capture_layout != CaptureLayout::Local {
+        Some(reader.token()?)
+    } else {
+        version
+    };
+    let schema = match base {
         Some("1") => 1,
         Some("2") => 2,
         Some("5") => 5,
         Some("6") => 6,
         Some("7") => 7,
-        Some("8") if row[0] == "input-flow" && row[2] == "graph" => 8,
+        Some("9") if row[0] == "input-flow" && row[2] == "graph" => 9,
+        Some("10") if row[0] == "input-flow" && row[2] == "graph" => 10,
         _ => return Err(NodeBindingError::Unsupported("input record schema")),
     };
-    let mut reader = Reader::new(positions, &row[4..]);
     match (row[0].as_str(), row[2].as_str()) {
         ("input-copy", "types") => restore_input_copy(&mut reader, local, anchor, schema)?,
         ("input-call", "contract") => restore_input_call(&mut reader, local, anchor, schema)?,
-        ("input-call", "overlap") if schema == 1 => restore_call_input_overlaps(&mut reader, local, anchor)?,
+        ("input-call", "overlap") if matches!(schema, 1 | 2) => {
+            restore_call_input_overlaps(&mut reader, local, anchor, schema)?;
+        }
         ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
-        ("input-flow", "graph") if schema >= 7 => restore_pending_place_checks(&mut reader, local, anchor, schema)?,
-        ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema)?,
+        ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema, capture_layout)?,
         _ => return Err(NodeBindingError::MissingNode),
     }
     reader.finish()
@@ -258,6 +319,7 @@ fn restore_call_input_overlaps(
     reader: &mut Reader<'_>,
     local: &mut BodyLocal,
     anchor: Span,
+    schema: usize,
 ) -> Result<(), NodeBindingError> {
     let target = reader.identity()?;
     let mut pairs = Vec::new();
@@ -273,9 +335,12 @@ fn restore_call_input_overlaps(
         {
             return Err(NodeBindingError::MissingNode);
         }
-        let uncloneable = match reader.token()? {
-            "some" => Some(reader.token()?.to_owned()),
-            "none" => None,
+        let repair = match reader.token()? {
+            "some" => OverlapRepair::Uncloneable(reader.token()?.to_owned()),
+            "none" => OverlapRepair::Copy,
+            "alias" if schema == 2 => OverlapRepair::Alias(reader.identity()?),
+            "exclusive" if schema == 2 => OverlapRepair::Exclusive,
+            "copy-owner" if schema == 2 => OverlapRepair::CopyOwner,
             _ => return Err(NodeBindingError::MissingNode),
         };
         pairs.push(CallInputOverlap {
@@ -283,7 +348,7 @@ fn restore_call_input_overlaps(
             owner_slot,
             projected_span,
             owner_span,
-            uncloneable,
+            repair,
         });
     }
     if pairs.is_empty()
@@ -294,102 +359,6 @@ fn restore_call_input_overlaps(
             .is_some()
     {
         return Err(NodeBindingError::MissingNode);
-    }
-    Ok(())
-}
-
-/// Rebind advisory events and frame slots to this revision. The executable proof never reads this record.
-fn restore_pending_place_checks(
-    reader: &mut Reader<'_>,
-    local: &mut BodyLocal,
-    owner: Span,
-    schema: usize,
-) -> Result<(), NodeBindingError> {
-    if reader.token()? != "prospective" {
-        return Err(NodeBindingError::MissingNode);
-    }
-    let mut graph = reader.graph(schema)?;
-    let first = reader.number()?;
-    if span_of(&graph.owner) != owner || first >= graph.loans.len() {
-        return Err(NodeBindingError::WrongOwner);
-    }
-    let mut accesses = Vec::new();
-    for _ in 0..reader.count()? {
-        let target = reader.identity()?;
-        let slot = if schema == 7 {
-            PendingSlot::Parameter(reader.number()?)
-        } else {
-            match reader.token()? {
-                "parameter" => PendingSlot::Parameter(reader.number()?),
-                "pattern" => PendingSlot::Pattern(reader.semantic_span()?),
-                _ => return Err(NodeBindingError::MissingNode),
-            }
-        };
-        let event = reader.number()?;
-        let selected = match slot {
-            PendingSlot::Parameter(slot) => graph.invocations.values().any(|invocation| {
-                invocation.callee == target
-                    && invocation.arguments.iter().any(|argument| {
-                        argument.slot + usize::from(invocation.receiver_evaluation.is_some()) == slot
-                            && argument.evaluation.source_node == Some(event)
-                            && argument.access == incan_semantics_core::IncanInputAccess::Inferred
-                    })
-            }),
-            PendingSlot::Pattern(binding) => {
-                target == graph.owner
-                    && graph.nodes.get(event).is_some_and(|node| node.span == binding)
-                    && graph.permissions.keys().any(|root| {
-                        matches!(root,
-                    flow::Root::Binding(local) if local.kind == incan_semantics_core::SemanticSourceTargetKind::Local
-                        && local.declaration_span == binding)
-                    })
-                    && graph.pattern_reads.insert(event, binding).is_none()
-            }
-        };
-        if !selected {
-            return Err(NodeBindingError::MissingNode);
-        }
-        accesses.push(PendingAccess { target, slot, event });
-    }
-    let mut warning_spans = std::collections::BTreeSet::new();
-    for _ in 0..reader.count()? {
-        let span = reader.positions.span(reader.token()?)?;
-        if !warning_spans.insert(span) {
-            return Err(NodeBindingError::MissingNode);
-        }
-    }
-    for _ in 0..reader.count()? {
-        let span = reader.semantic_span()?;
-        let access = match reader.token()? {
-            "frozen" => flow::ReadOnlyIndex::FrozenElement,
-            "tuple-slot" => flow::ReadOnlyIndex::TupleSlot(reader.tuple_ordinal()?),
-            _ => return Err(NodeBindingError::MissingNode),
-        };
-        if graph.place_binding_read_only_indices.insert(span, access).is_some() {
-            return Err(NodeBindingError::MissingNode);
-        }
-    }
-    let moves = accesses.iter().map(|access| access.event).collect();
-    if accesses.is_empty()
-        || warning_spans.is_empty()
-        || flow::analyze_settled_place_bindings(&graph, first, &moves).is_err()
-    {
-        return Err(NodeBindingError::MissingNode);
-    }
-    let pending = PendingPlaceChecks {
-        owner,
-        graph,
-        first,
-        accesses,
-        warning_spans,
-    };
-    if local
-        .protocols
-        .pending_place_checks
-        .insert(owner, std::sync::Arc::new(pending))
-        .is_some()
-    {
-        return Err(NodeBindingError::WrongOwner);
     }
     Ok(())
 }
@@ -545,12 +514,13 @@ fn restore_input_flow(
     local: &mut BodyLocal,
     anchor: Span,
     schema: usize,
+    capture_layout: CaptureLayout,
 ) -> Result<(), NodeBindingError> {
-    if !matches!(schema, 5 | 6) {
+    if !matches!(schema, 5 | 6 | 9 | 10) {
         return Err(NodeBindingError::Unsupported("input-flow record schema"));
     }
     let (owner, flow) = match reader.token()? {
-        "unavailable" => {
+        "unavailable" if capture_layout == CaptureLayout::Local => {
             let owner = reader.identity()?;
             let span = reader.span()?;
             let reason = reader.token()?.to_owned();
@@ -561,7 +531,13 @@ fn restore_input_flow(
         }
         state @ ("checked" | "invalid") => {
             let checked = state == "checked";
-            let graph = reader.graph(schema)?;
+            let mut graph = reader.graph(schema, capture_layout)?;
+            if schema >= 9 {
+                restore_place_accesses(reader, &mut graph)?;
+            }
+            if schema >= 10 {
+                restore_read_only_indices(reader, &mut graph)?;
+            }
             let owner = graph.owner.clone();
             let analysis = flow::analyze(&graph);
             let flow = if checked {
@@ -582,6 +558,47 @@ fn restore_input_flow(
     };
     if span_of(&owner) != anchor || local.protocols.explicit_input_flow.insert(owner, flow).is_some() {
         return Err(NodeBindingError::WrongOwner);
+    }
+    Ok(())
+}
+
+/// Rebind unresolved slots to actual selected calls and checked pattern reads in the restored place graph.
+fn restore_place_accesses(reader: &mut Reader<'_>, graph: &mut flow::Graph) -> Result<(), NodeBindingError> {
+    for _ in 0..reader.count()? {
+        let target = reader.identity()?;
+        let slot = match reader.token()? {
+            "parameter" => PendingSlot::Parameter(reader.number()?),
+            "pattern" => PendingSlot::Pattern(reader.semantic_span()?),
+            _ => return Err(NodeBindingError::MissingNode),
+        };
+        let event = reader.number()?;
+        let Some(node) = graph.nodes.get(event) else {
+            return Err(NodeBindingError::MissingNode);
+        };
+        if !matches!(
+            node.event,
+            flow::Event::Access {
+                access: flow::Access::Read,
+                ..
+            }
+        ) {
+            return Err(NodeBindingError::MissingNode);
+        }
+        let selected = match slot {
+            PendingSlot::Parameter(slot) => graph.invocations.values().any(|invocation| {
+                invocation.callee == target
+                    && invocation.arguments.iter().any(|argument| {
+                        argument.slot + usize::from(invocation.receiver_evaluation.is_some()) == slot
+                            && argument.evaluation.source_node == Some(event)
+                            && argument.access == incan_semantics_core::IncanInputAccess::Inferred
+                    })
+            }),
+            PendingSlot::Pattern(binding) => target == graph.owner && node.span == binding,
+        };
+        if !selected {
+            return Err(NodeBindingError::MissingNode);
+        }
+        graph.pending_alias_accesses.push(PendingAccess { target, slot, event });
     }
     Ok(())
 }

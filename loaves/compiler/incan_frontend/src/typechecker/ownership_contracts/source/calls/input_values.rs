@@ -5,6 +5,23 @@ use super::{Builder, Expr, Path, Permission, Place, Root, Span, Spanned, Unavail
 use crate::symbols::ResolvedType;
 
 impl Builder<'_> {
+    /// Evaluate fresh storage for an inferred callable slot. The slot may borrow or take ownership of the
+    /// temporary, which represents neither a caller-owned place nor a value carrying a retained loan.
+    pub(in crate::typechecker::ownership_contracts::source) fn evaluate_independent_callable_argument(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let value = self.evaluate_input_value(expression, incoming, true)?;
+        if !value.loans.is_empty() {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "an inferred callable input cannot take a value retaining a loan".into(),
+            });
+        }
+        Ok(value)
+    }
+
     /// Evaluate a prospective value input once. Only checked result relations may carry loans out of evaluation.
     pub(in crate::typechecker::ownership_contracts::source) fn evaluate_input_value(
         &mut self,
@@ -95,7 +112,11 @@ impl Builder<'_> {
                 .map(|result| (result, None));
         }
         if let Some(closure) = self.closure_local(expression) {
-            let loans = self.closures[&closure].iter().filter_map(|path| path.through).collect();
+            let loans = self.closures[&closure]
+                .borrowed
+                .iter()
+                .filter_map(|path| path.through)
+                .collect();
             return Ok(value(self.expression(expression, incoming, false)?, loans));
         }
         if !self.graph.dependent_locals.is_empty()

@@ -2,7 +2,6 @@
 
 use super::args::fixed_elements;
 use super::primitives::{RANGE_UNIT_STEP, range_value_element_type};
-use super::reads::count_reads_in_stmts;
 use super::refusals::{match_pattern_is_supported, tuple_element_types, unsupported_for_pattern};
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType, ast, bir,
@@ -54,8 +53,7 @@ enum ZipLoopSource {
 /// Read a counting loop's index local, or the local a header's end bound was snapshotted into.
 ///
 /// Both are compiler-owned scalar temporaries the loop re-reads several times per iteration, so their reads are always
-/// plain [`bir::OwnershipFact::Copy`] and never a last use. Going through [`BodyBuilder::ownership_fact_for_place`]
-/// would consult a read countdown that was never seeded for a temporary.
+/// plain [`bir::OwnershipFact::Copy`].
 fn index_read(idx_local: bir::LocalId) -> bir::Operand {
     bir::Operand::place(bir::Place::from_local(idx_local), bir::OwnershipFact::Copy, false)
 }

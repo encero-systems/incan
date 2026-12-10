@@ -12,6 +12,7 @@ use incan_semantics_core::body_ir::{
 
 use crate::builtins::list_call;
 use crate::callable_values::{callable_object, owned_callable_value};
+use crate::carrier_operands::copied_native_scalar_referent;
 use crate::checked_values::{partial_flags, scalar_place, target_read};
 use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
@@ -420,6 +421,12 @@ fn lift_closure(
     let count = plan_index(arguments.len());
     let lifted_parameters = argument_parameters(&arguments, span);
     let mut lifted = lifted_frame(builder, name, &arguments, result.clone(), span);
+    if let Some(owner) = &builder.callable_identity
+        && let Some(index) = builder.program.body_indices.unique(owner)
+        && module.bodies[index].has_checked_nested_callables()
+    {
+        lifted.callable_identity = Some(owner.clone());
+    }
     lifted.consuming_closure_frame = closure.consumes_environment;
     for (index, captured_local) in closure.capture_locals.iter().enumerate().take(captures.len()) {
         let destination = i64::from(captured_local.0) + 1 + count;
@@ -584,6 +591,13 @@ pub fn lifted_frame(
         .filter(|(local, _)| *local > offset)
         .map(|(local, scope)| (local - offset + count, *scope))
         .collect();
+    // A slot the body holds as a reference, a declared borrow's capture say, reads as that reference here too.
+    let reference_values = builder
+        .reference_values
+        .iter()
+        .filter(|local| **local > offset)
+        .map(|local| local - offset + count)
+        .collect();
     let mut lifted = Builder {
         program: builder.program.clone(),
         locals,
@@ -642,7 +656,7 @@ pub fn lifted_frame(
         initializing_decorator: builder.initializing_decorator.clone(),
         cached_decorator: builder.cached_decorator,
         callable_name_dynamic_profile: builder.callable_name_dynamic_profile,
-        reference_values: Vec::new(),
+        reference_values,
         returned_view: IncanInputAccess::Inferred,
         carries_view: false,
         invocation_storage: Vec::new(),
@@ -1023,7 +1037,15 @@ pub fn bind_closure_input(
     span: &SourceSpan,
 ) -> Result<(), String> {
     if storage != ty {
-        return Err("invalid Body IR closure argument type".into());
+        // A settled shared input lends a scalar, as `find` lends the item it returns after its predicate; the body
+        // reads its own copy, as a named function's adapter copies it.
+        let lent = read_place(plan_place(argument, span), false, span);
+        let Some(value) = copied_native_scalar_referent(&lent, ty, storage, span)? else {
+            return Err("invalid Body IR closure argument type".into());
+        };
+        lifted.locals[table_position(destination)].ty = storage.clone();
+        lifted.emit(plan_assign(plan_place(destination, span), RvalueKind::Use(value), span));
+        return Ok(());
     }
     lifted.locals[table_position(destination)].ty = storage.clone();
     // Text and an owned collection, model, enum or carrier input move into the local the body reads, which then owns

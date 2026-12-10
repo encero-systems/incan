@@ -3,25 +3,23 @@
 //! A whole-owner read that copies its owner transfers it instead when no statement on any path after the read reads
 //! that owner again. The analysis walks the structured statements backward, joins the paths of an `If`, a `Match` and
 //! a race, and iterates a `Loop` to a fixed point, so a value read once on each branch transfers where the textual
-//! countdown copied it. A whole read inside a loop keeps its copy: lowering requires every owner a loop enters with to
-//! hold its value whenever the loop repeats or exits. It only ever turns a copy into a transfer: every fact the
-//! builder already selected stays as it is.
+//! countdown copied it. A loop's back edge and exits keep the values those paths need. The pass only turns
+//! candidates into transfers and leaves checked borrows and explicit transfers intact.
 //!
-//! The pass is the one source of last-use facts for an enum field read out of a local model. The builder records
+//! The pass is the one source of last-use facts for fields read out of a local model. The builder records
 //! which owner and field may part ([`BodyBuilder::source_place_operand`]) and always copies; the copy becomes a
 //! transfer here when nothing reads the owner afterward. Inside a loop the owner must be declared in that loop, so
 //! each round reads a value of its own.
 
-use super::{BodyBuilder, CanonicalSymbolId, HashSet, IncanType, TypeCheckInfo, bir, shared_reads};
+use super::{BodyBuilder, CanonicalSymbolId, HashMap, HashSet, IncanType, TypeCheckInfo, bir, shared_reads};
 
 /// Locals some statement on some later path still reads.
 type Live = HashSet<bir::LocalId>;
 
-/// Live sets a `Break` and a `Continue` of one enclosing loop continue with, and the scope of the loop's body.
+/// Live sets a `Break` and a `Continue` of one enclosing loop continue with.
 struct LoopExits {
     after: Live,
     head: Live,
-    scope: bir::ScopeId,
 }
 
 /// One frame's analysis state: the function body itself, or one closure or generator body inside it.
@@ -30,9 +28,14 @@ struct Liveness<'a> {
     owners: &'a HashSet<bir::LocalId>,
     /// Owner and field of the copied field reads that may transfer.
     fields: &'a HashSet<(bir::LocalId, CanonicalSymbolId)>,
-    /// The body's locals and scopes, which place an owner inside or outside a loop.
-    locals: &'a [bir::LocalDecl],
-    scopes: &'a [bir::ScopeInfo],
+    /// Unguarded carrier payloads that may transfer at the carrier's last use on the successful arm.
+    patterns: &'a HashSet<bir::LocalId>,
+    /// Explicit derived Clone calls that may become moves when their owners are dead.
+    unobservable_clones: &'a HashSet<super::HirSourceSpan>,
+    /// List payloads an owned cursor can take its final selection from without observing their contents again.
+    cursor_payloads: &'a HashSet<bir::LocalId>,
+    /// Evaluated indexed aliases retain their physical roots while their reference locals are in use.
+    indexed_alias_sources: &'a HashMap<bir::LocalId, bir::Place>,
     /// Checked call inputs that may supply an independent value if a later phase settles an owning slot.
     facts: &'a TypeCheckInfo,
     /// Enclosing loops of the statement being visited, innermost last.
@@ -49,7 +52,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// An owner is a non-Copy value this frame holds by value in a source binding, an owned parameter or a temporary:
     /// never a receiver, caller-owned parameter storage, a capture or an unresolved reference. Its scope-exit drop
     /// stays, and rustc elaborates it to the paths that still own the value (DD-0018).
-    pub(in crate::body_ir) fn transfer_at_last_reads(&self, statements: &mut [bir::Statement]) {
+    pub(in crate::body_ir) fn transfer_at_last_reads(&mut self, statements: &mut [bir::Statement]) {
+        let cursor_payloads = self.settle_derived_cursors(statements);
         let owners = self
             .locals
             .iter()
@@ -69,8 +73,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let mut liveness = Liveness {
             owners: &owners,
             fields: &self.field_transfer_candidates,
-            locals: &self.locals,
-            scopes: &self.scopes,
+            patterns: &self.pattern_transfer_candidates,
+            unobservable_clones: &self.unobservable_clone_calls,
+            cursor_payloads: &cursor_payloads,
+            indexed_alias_sources: &self.indexed_alias_sources,
             facts: self.type_info,
             loops: Vec::new(),
             exit: Live::new(),
@@ -111,9 +117,14 @@ impl Liveness<'_> {
                     *live = exits.head.clone();
                 }
             }
+            bir::StatementKind::Assert {
+                kind: bir::AssertionKind::Pattern { pattern, .. },
+                ..
+            } => bind_pattern(pattern, live),
             _ => {}
         }
         self.write(&statement.kind, live);
+        self.replace_last_clone(statement, live);
         self.nested(&mut statement.kind, live);
         self.reads(statement, live);
     }
@@ -134,14 +145,13 @@ impl Liveness<'_> {
             return;
         };
         let Some(local) = place.local_id() else {
-            read_projection(place, live);
+            self.read_projection(place, live);
             return;
         };
         if place.projection.is_empty() {
             live.remove(&local);
         } else {
-            live.insert(local);
-            read_projection(place, live);
+            self.read_place(place, live);
         }
     }
 
@@ -171,7 +181,7 @@ impl Liveness<'_> {
                 }
             }
             bir::StatementKind::Assign { rvalue, .. } => match rvalue {
-                bir::Rvalue::Match { arms, .. } => self.arms(arms, live),
+                bir::Rvalue::Match { scrutinee, arms } => self.arms(scrutinee, arms, live),
                 bir::Rvalue::Closure { body, .. } => {
                     let exit = body.capture_locals.iter().copied().collect();
                     let mut frame = self.frame(exit);
@@ -192,12 +202,19 @@ impl Liveness<'_> {
     }
 
     /// The independent frame of a closure or generator body, whose captures outlive each run of it.
-    fn frame(&self, exit: Live) -> Liveness<'_> {
+    fn frame(&self, mut exit: Live) -> Liveness<'_> {
+        let captured_alias_roots = exit
+            .iter()
+            .filter_map(|local| self.alias_root(*local))
+            .collect::<Vec<_>>();
+        exit.extend(captured_alias_roots);
         Liveness {
             owners: self.owners,
             fields: self.fields,
-            locals: self.locals,
-            scopes: self.scopes,
+            patterns: self.patterns,
+            unobservable_clones: self.unobservable_clones,
+            cursor_payloads: self.cursor_payloads,
+            indexed_alias_sources: self.indexed_alias_sources,
             facts: self.facts,
             loops: Vec::new(),
             exit,
@@ -205,16 +222,53 @@ impl Liveness<'_> {
         }
     }
 
+    /// Replace a proven effect-free Clone with a transfer only on paths that have finished using the original.
+    /// The fixed-point rounds see the same owner read before and after the rewrite.
+    fn replace_last_clone(&self, statement: &mut bir::Statement, live: &Live) {
+        if !self.apply || !self.unobservable_clones.contains(&statement.span) {
+            return;
+        }
+        let bir::StatementKind::Call {
+            args,
+            destination: Some(destination),
+            ..
+        } = &statement.kind
+        else {
+            return;
+        };
+        let [bir::ArgumentElement::One(bir::Operand::Place(read))] = args.as_slice() else {
+            return;
+        };
+        let Some(owner) = read.place.local_id() else {
+            return;
+        };
+        if !live.contains(&owner) && self.transfers_owner(owner, &read.place) {
+            statement.kind = bir::StatementKind::Assign {
+                place: destination.clone(),
+                rvalue: bir::Rvalue::Use(bir::Operand::place(read.place.clone(), bir::OwnershipFact::Move, true)),
+            };
+        }
+    }
+
     /// Join a match's arms. A pattern or guard that fails continues with the next arm, so an arm's guard statements
     /// also keep every owner a later arm reads. An arm's pattern gives its bindings their values, so no binding is
     /// read before its arm.
-    fn arms(&mut self, arms: &mut [bir::MatchArm], live: &mut Live) {
+    fn arms(&mut self, scrutinee: &bir::Operand, arms: &mut [bir::MatchArm], live: &mut Live) {
         let after = std::mem::take(live);
         let mut following = Live::new();
+        let carrier = match scrutinee {
+            bir::Operand::Place(read) if read.place.projection.is_empty() => {
+                read.place.local_id().filter(|local| self.owners.contains(local))
+            }
+            _ => None,
+        };
         for arm in arms.iter_mut().rev() {
             let mut selected = after.clone();
             self.read(&mut arm.result, &mut selected, &Live::new());
             self.block(&mut arm.body_stmts, &mut selected);
+            if self.apply && carrier.is_some_and(|local| !selected.contains(&local)) && arm.guard.is_none() {
+                self.transfer_pattern_payload(&mut arm.pattern);
+            }
             selected.extend(following.iter().copied());
             if let Some(guard) = &mut arm.guard {
                 self.read(guard, &mut selected, &Live::new());
@@ -223,6 +277,20 @@ impl Liveness<'_> {
             bind_pattern(&arm.pattern, &mut selected);
             live.extend(selected.iter().copied());
             following = selected;
+        }
+    }
+
+    /// Transfer the single payload whose checked binding supplied a candidate before lowering the arm body.
+    fn transfer_pattern_payload(&self, pattern: &mut bir::Pattern) {
+        let fields = match pattern {
+            bir::Pattern::Result { fields, .. } | bir::Pattern::Enum { fields, .. } => fields,
+            _ => return,
+        };
+        if let [bir::Pattern::Var(binding)] = fields.as_mut_slice()
+            && self.patterns.contains(&binding.local)
+        {
+            binding.fact = bir::OwnershipFact::Move;
+            binding.last_use = true;
         }
     }
 
@@ -250,7 +318,6 @@ impl Liveness<'_> {
         self.loops.push(LoopExits {
             after: after.clone(),
             head: head.clone(),
-            scope: body.scope,
         });
         let mut live = head.clone();
         self.block(&mut body.stmts, &mut live);
@@ -275,20 +342,14 @@ impl Liveness<'_> {
                             && overlaps
                                 .pairs
                                 .iter()
-                                .any(|pair| pair.owner_slot == slot && pair.uncloneable.is_none())
+                                .any(|pair| pair.owner_slot == slot && pair.allows_copy())
                     })
                 })
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        let callable = match kind {
-            bir::StatementKind::Call {
-                callee: bir::Callee::Function(bir::CallableTarget::Local(target)),
-                ..
-            } => Some(target.operand.place.clone()),
-            _ => None,
-        };
+        let callable = local_callable_operand(kind).and_then(|read| read.place.local_id());
         let iterates = matches!(kind, bir::StatementKind::IterNext { .. });
         let mut operands = Vec::new();
         own_operands(kind, &mut operands);
@@ -303,10 +364,15 @@ impl Liveness<'_> {
                 _ => None,
             })
             .collect::<Live>();
-        lent.extend(callable.as_ref().and_then(bir::Place::local_id));
+        lent.extend(callable);
+        let lent_alias_roots = lent
+            .iter()
+            .filter_map(|local| self.alias_root(*local))
+            .collect::<Vec<_>>();
+        lent.extend(lent_alias_roots);
         for (index, operand) in operands.into_iter().enumerate().rev() {
             if iterates {
-                read_operand(operand, live);
+                self.read_operand(operand, live);
             } else {
                 if self.apply
                     && taking_slots.contains(&index)
@@ -324,37 +390,89 @@ impl Liveness<'_> {
                 self.read(operand, live, &lent);
             }
         }
-        if let Some(place) = &callable {
-            read_place(place, live);
+        if let Some(read) = local_callable_operand(kind) {
+            self.read_place_operand(read, live, &Live::new());
         }
     }
 
-    /// Visit one operand: transfer its owner when nothing later reads it and no loop encloses the read, or the field
-    /// it reads out of an owner nothing later reads, then keep the owner live before it.
+    /// Transfer a copy candidate when the owner is dead on all later paths, then keep the owner live before the read.
     fn read(&mut self, operand: &mut bir::Operand, live: &mut Live, lent: &Live) {
         let bir::Operand::Place(read) = operand else {
             return;
         };
+        self.read_place_operand(read, live, lent);
+    }
+
+    /// Settle the ownership fact of a plain place read or the stored target of a local callable. Lowering uses the
+    /// callable's last use to release its captures after invocation, or to consume a once-callable environment.
+    fn read_place_operand(&mut self, read: &mut bir::PlaceOperand, live: &mut Live, lent: &Live) {
         if let Some(local) = read.place.local_id()
             && read.fact == bir::OwnershipFact::Clone
             && !live.contains(&local)
             && !lent.contains(&local)
             && self.apply
-            && (self.transfers_owner(local, &read.place) || self.transfers_field(local, &read.place))
+            && (self.transfers_owner(local, &read.place)
+                || self.transfers_field(local, &read.place)
+                || self.transfers_cursor_child(local, &read.place))
         {
             read.fact = bir::OwnershipFact::Move;
             read.last_use = true;
         }
-        read_place(&read.place, live);
+        self.read_place(&read.place, live);
     }
 
-    /// Whether a copied read of `place` is a whole read of an owner outside every loop.
+    /// Keep a retained indexed alias's owner live without evaluating its original index again.
+    fn alias_root(&self, local: bir::LocalId) -> Option<bir::LocalId> {
+        self.indexed_alias_sources.get(&local).and_then(bir::Place::local_id)
+    }
+
+    /// Keep an operand's root and the operands of its projection live.
+    fn read_operand(&self, operand: &bir::Operand, live: &mut Live) {
+        if let bir::Operand::Place(read) = operand {
+            self.read_place(&read.place, live);
+        }
+    }
+
+    /// Keep both the reference local and the original owner when reading through a retained alias.
+    fn read_place(&self, place: &bir::Place, live: &mut Live) {
+        if let Some(local) = place.local_id() {
+            live.insert(local);
+            live.extend(self.alias_root(local));
+        }
+        self.read_projection(place, live);
+    }
+
+    /// Keep live the operands a projection evaluates. Fields, members, payloads and dereferences add no operands.
+    fn read_projection(&self, place: &bir::Place, live: &mut Live) {
+        for element in &place.projection {
+            match element {
+                bir::PlaceElem::Index(index) => self.read_operand(index, live),
+                bir::PlaceElem::Slice { start, end, step } => {
+                    for bound in [start, end, step].into_iter().flatten() {
+                        self.read_operand(bound, live);
+                    }
+                }
+                bir::PlaceElem::Field { .. }
+                | bir::PlaceElem::UnionMember { .. }
+                | bir::PlaceElem::OptionPayload { .. }
+                | bir::PlaceElem::Deref => {}
+            }
+        }
+    }
+
+    /// Whether this whole read names an owner that can transfer.
     fn transfers_owner(&self, local: bir::LocalId, place: &bir::Place) -> bool {
-        place.projection.is_empty() && self.owners.contains(&local) && self.loops.is_empty()
+        place.projection.is_empty() && self.owners.contains(&local)
     }
 
-    /// Whether a copied read of `place` is a recorded field read whose owner each round of the innermost loop
-    /// declares anew, or that no loop encloses.
+    /// An unobservable cursor payload can lose its final selected child when no following access observes the list.
+    fn transfers_cursor_child(&self, local: bir::LocalId, place: &bir::Place) -> bool {
+        self.cursor_payloads.contains(&local)
+            && self.owners.contains(&local)
+            && matches!(place.projection.as_slice(), [bir::PlaceElem::Index(_)])
+    }
+
+    /// Whether this copy candidate reads one field that can leave its owner.
     fn transfers_field(&self, local: bir::LocalId, place: &bir::Place) -> bool {
         let [
             bir::PlaceElem::Field {
@@ -367,26 +485,17 @@ impl Liveness<'_> {
             return false;
         };
         self.fields.contains(&(local, field.clone()))
-            && self
-                .loops
-                .last()
-                .is_none_or(|innermost| self.declared_inside(local, innermost.scope))
     }
+}
 
-    /// Whether `local` is declared in `scope` or in a scope nested inside it.
-    fn declared_inside(&self, local: bir::LocalId, scope: bir::ScopeId) -> bool {
-        let mut current = self.locals.get(local.index()).map(|declaration| declaration.scope);
-        while let Some(visited) = current {
-            if visited == scope {
-                return true;
-            }
-            current = self
-                .scopes
-                .iter()
-                .find(|entry| entry.id == visited)
-                .and_then(|entry| entry.parent);
-        }
-        false
+/// A local callable is a place operand stored on the call target, separate from the call's arguments.
+fn local_callable_operand(kind: &mut bir::StatementKind) -> Option<&mut bir::PlaceOperand> {
+    match kind {
+        bir::StatementKind::Call {
+            callee: bir::Callee::Function(bir::CallableTarget::Local(target)),
+            ..
+        } => Some(&mut target.operand),
+        _ => None,
     }
 }
 
@@ -411,40 +520,6 @@ fn bind_pattern(pattern: &bir::Pattern, live: &mut Live) {
             }
         }
         bir::Pattern::Wildcard | bir::Pattern::Literal(_) | bir::Pattern::FieldlessEnumVariant(_) => {}
-    }
-}
-
-/// Keep an operand's root and the operands of its projection live.
-fn read_operand(operand: &bir::Operand, live: &mut Live) {
-    if let bir::Operand::Place(read) = operand {
-        read_place(&read.place, live);
-    }
-}
-
-/// Keep a place's root local and the operands of its projection live.
-fn read_place(place: &bir::Place, live: &mut Live) {
-    if let Some(local) = place.local_id() {
-        live.insert(local);
-    }
-    read_projection(place, live);
-}
-
-/// Keep live the operands a projection evaluates: index operands and slice bounds. Fields, members, payloads and
-/// dereferences read nothing.
-fn read_projection(place: &bir::Place, live: &mut Live) {
-    for element in &place.projection {
-        match element {
-            bir::PlaceElem::Index(index) => read_operand(index, live),
-            bir::PlaceElem::Slice { start, end, step } => {
-                for bound in [start, end, step].into_iter().flatten() {
-                    read_operand(bound, live);
-                }
-            }
-            bir::PlaceElem::Field { .. }
-            | bir::PlaceElem::UnionMember { .. }
-            | bir::PlaceElem::OptionPayload { .. }
-            | bir::PlaceElem::Deref => {}
-        }
     }
 }
 

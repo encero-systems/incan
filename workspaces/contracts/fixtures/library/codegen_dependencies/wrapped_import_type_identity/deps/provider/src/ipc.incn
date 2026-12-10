@@ -1,0 +1,19 @@
+"""Give both consumer spellings the same nominal class and enum."""
+
+
+pub enum AcceptError:
+    Closed
+    Failed(str)
+
+
+pub class Listener:
+    pub value: int
+
+    pub def poll(self) -> Result[int, AcceptError]:
+        """A fixture listener starts closed."""
+        return Err(AcceptError.Closed)
+
+
+pub def listen() -> Listener:
+    """Return a listener through its compiled package signature."""
+    return Listener(value=42)

@@ -1,0 +1,12 @@
+# behavior: A read-only alias does not permit mutation through a nested field
+# expect-diagnostic: INCAN-T0126
+
+model Shelf:
+    labels: list[str]
+
+
+def main() -> None:
+    """Try to mutate a list through a shared alias of its owner."""
+    mut shelf = Shelf(labels=["ink"])
+    let shared = shelf
+    shared.labels.append("plum")

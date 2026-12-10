@@ -11,11 +11,11 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
 from pub::incan_platform.ipc import session_id
 from bakery import bakery
-from core_process import executable
+from core_process import executable, service_inputs
 from compiler_worker import collect_console, relay_console
 from engine_channel import Channel, SendOutcome
 from engine_endpoint import connect, connect_with, engine_gone, owner_uid
-from engine_environment import EnvironmentReply
+from engine_environment import EnvironmentReply, encode_entries
 from engine_epochs import probe_submit
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Release, Submit
 from engine_lowering_evidence import ProofSelection
@@ -40,6 +40,7 @@ from home_paths import installation_catalog
 from home_journal import RESUBMISSION_JOURNAL, HomeJournal, home_journal
 from home_views import selected_home_view
 from request_directory import working_directory
+from request_environment import caller_temp, oven_environment
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from files import parse_json
@@ -112,6 +113,9 @@ pub def submit_check(
         options="json",
         observation_policy=policy,
         directory=working_directory().unwrap_or(""),
+        runtime_environment=encode_entries(oven_environment()),
+        temp_root=caller_temp()?,
+        issuing_oven=executable()?,
     )
     send(channel, request, Message.Submit(submit))?
     console_capture["capturing"] = "yes"
@@ -252,6 +256,7 @@ def execute_in(
     first = connect(store, identity).map_err(detail)?
     record_work(Operation.EngineConnect, source.0, connecting)
     submitted = begin_work()
+    issuing = executable()?
     submit = Submit(
         command=command,
         view=view,
@@ -261,10 +266,13 @@ def execute_in(
         observation_policy=policy,
         directory=working_directory().unwrap_or(""),
         unit_options=unit_options,
+        runtime_environment=encode_entries(oven_environment()),
+        temp_root=caller_temp()?,
+        issuing_oven=issuing,
     )
     # 2. Execution is impossible before a real captured epoch and a successful selected native result.
     mut delivery = RequestDelivery(
-        store=store, identity=identity, executable=executable()?, journal=home_journal(RESUBMISSION_JOURNAL)?,
+        store=store, identity=identity, executable=issuing, journal=home_journal(RESUBMISSION_JOURNAL)?,
     )
     answered = delivery.answered(submit, first)?
     record_work(Operation.EngineRequest, source.0, submitted)
@@ -422,15 +430,25 @@ def identity_for(store: Path, compiler: CompilerSelection) -> Result[Identity, s
     """
     binary = executable()?
     generation = service_generation(binary)?
+    launch = fingerprint([home()?.0, binary] + resident_settings(service_inputs()?))?
     return Ok(
         Identity(
             store_id=physical_store_identity(store)?,
-            profile=f"incan.engine.unit-records/1/{compiler.placement}",
+            profile=f"incan.engine.unit-records/1/{compiler.placement}/{launch}",
             service_generation=generation,
             compiler_generation=compiler.compiler,
             uid=owner_uid(store).map_err(detail)?,
         ),
     )
+
+
+pub def resident_settings(settings: dict[str, str]) -> list[str]:
+    """
+    The launch settings that select a resident engine, in name order. A request's trace label names that request
+    only, so requests with different labels share the engine their other settings select. An engine still starts with
+    its first request's label.
+    """
+    return [f"{name}={settings[name]}" for name in sorted(settings.keys()) if name != "INCAN_ENGINE_REQUEST"]
 
 
 def physical_store_identity(store: Path) -> Result[str, str]:

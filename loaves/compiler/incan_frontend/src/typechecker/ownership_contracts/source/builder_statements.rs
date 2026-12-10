@@ -9,8 +9,8 @@ use super::{
 };
 
 impl Builder<'_> {
-    /// Bind an explicit local loan to its exact source, or transfer an owned value. Unannotated declarations keep
-    /// their existing behavior; reassignment through an already borrowed local writes through without retargeting.
+    /// Bind a checked local loan to its exact source or transfer an owned value. Reassignment through a borrowed
+    /// local writes through without retargeting it.
     pub(super) fn assignment(
         &mut self,
         assignment: &AssignmentStmt,
@@ -107,16 +107,6 @@ impl Builder<'_> {
         };
         if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned) {
             self.retain_owned_initializer(assignment, &root, source.as_ref(), &incoming)?;
-        }
-        if self.place_binding_candidates.contains(&assignment.value.span) {
-            let binding = super::super::place_bindings::Binding::new(
-                &self.graph,
-                assignment,
-                root.clone(),
-                source.as_ref().map(|path| (&path.place, path.through)),
-                &incoming,
-            );
-            self.graph.place_bindings.push(binding);
         }
         if root.declaration_span == assignment.name_span
             && let Some(place) = &source
@@ -236,7 +226,7 @@ impl Builder<'_> {
                 reason: "returned-reference local dependency".into(),
             });
         }
-        if self.checker.type_info.assignment_binding_type(span) != Some(&mode.value_type) {
+        if !mode.declares(self.checker.type_info.assignment_binding_type(span)) {
             return Err(Unavailable {
                 span: mode.annotation,
                 reason: "local mode and checked value type disagree".into(),
@@ -584,8 +574,8 @@ impl Builder<'_> {
     }
 
     /// Evaluate a stored field destination before its replacement value. Only canonical stored fields participate;
-    /// computed setters remain unavailable. A builtin scalar or text compound update already contains its checked
-    /// read/operator expression. A static stored projection can reuse it without repeating an effectful destination.
+    /// computed setters remain unavailable. A builtin scalar, text or list update contains its checked read/operator
+    /// expression. A static stored projection can reuse it without repeating an effectful destination.
     pub(super) fn field_assignment(
         &mut self,
         assignment: &FieldAssignmentStmt,
@@ -613,7 +603,8 @@ impl Builder<'_> {
             let text = operation == crate::ast::CompoundOp::Add
                 && target == Some(&ResolvedType::Str)
                 && info.resolved_operator_call(assignment.value.span).is_none();
-            if (!scalar && !text)
+            let list = self.builtin_list_concat_argument(&assignment.value);
+            if (!scalar && !text && !list)
                 || path
                     .place
                     .projection
@@ -622,7 +613,7 @@ impl Builder<'_> {
             {
                 return Err(Unavailable {
                     span: assignment.target_span,
-                    reason: "compound field destination needs checked scalar single-evaluation facts".into(),
+                    reason: "compound field destination needs checked builtin single-evaluation facts".into(),
                 });
             }
         }
@@ -774,6 +765,7 @@ impl Builder<'_> {
             Some(result) => result.incoming.clone(),
             None => self.expression(iter, incoming, takes_items)?,
         };
+        let direct_read = evaluated.first().copied().filter(|_| evaluated.len() == 1);
         let iteration = match iterable {
             Some(path) => {
                 let place = path.place.clone();
@@ -841,6 +833,7 @@ impl Builder<'_> {
             }
             let transfer = iteration.map(|(loan, _)| super::super::loop_items::TransferNodes {
                 loan,
+                read: direct_read,
                 transfer,
                 poll: poll[0],
             });
@@ -1019,7 +1012,7 @@ impl Builder<'_> {
         }
     }
 
-    /// Evaluate a checked boolean assertion. Its text message is read only on the terminating failure path, so the
+    /// Evaluate a checked assertion with no payload bindings. The text message is read only on the failure path, so the
     /// message's transfers never reach the statements that follow.
     fn assert_statement(
         &mut self,
@@ -1027,13 +1020,15 @@ impl Builder<'_> {
         assertion: &crate::ast::AssertStmt,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        let crate::ast::AssertKind::Condition(condition) = &assertion.kind else {
+        let Some(condition) = super::super::assertion_observation(&assertion.kind) else {
             return Err(Unavailable {
                 span,
                 reason: "pattern assertion needs checked binding access".into(),
             });
         };
-        if self.checker.type_info.expr_type(condition.span) != Some(&ResolvedType::Bool) {
+        if matches!(assertion.kind, crate::ast::AssertKind::Condition(_))
+            && self.checker.type_info.expr_type(condition.span) != Some(&ResolvedType::Bool)
+        {
             return Err(Unavailable {
                 span: condition.span,
                 reason: "assertion truthiness needs checked callable access".into(),
@@ -1097,7 +1092,7 @@ impl Builder<'_> {
             (Some(value), None, None) => {
                 if matches!(value.node, Expr::Closure(..)) {
                     if !self.prospective {
-                        self.project_after_executable_stop(Unavailable {
+                        self.require_source_profile(Unavailable {
                             span: value.span,
                             reason: "a closure needs a local binding before it is called".into(),
                         })?;

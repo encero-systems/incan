@@ -90,8 +90,9 @@ mod nominal_scope;
 mod nominal_type_param_bounds;
 mod open_native_owners;
 mod ownership_contracts;
-pub(crate) use ownership_contracts::CallInputOverlaps;
-pub use ownership_contracts::{CallableInputCheck, PendingPlaceChecks};
+pub use ownership_contracts::CallableInputCheck;
+pub(crate) use ownership_contracts::lending::LendingPlaces;
+pub(crate) use ownership_contracts::{CallInputOverlaps, OverlapRepair, settled_call_access};
 mod program_check;
 mod rust_metadata;
 mod rust_record_reads;
@@ -542,6 +543,8 @@ struct CheckingNominalScope {
 /// Collect and check a program while retaining accepted semantic facts for Body IR and analysis consumers.
 #[derive(Default)]
 pub struct TypeChecker {
+    /// The invocation being checked while a closure's deferred expression has its own declaration.
+    deferred_callable: Option<CanonicalSymbolId>,
     /// The active source package's declared persistent-record namespace; compiler ownership remains separate.
     record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
     /// The project library this unit links, when it is a unit of that library's own package (DD-0007).
@@ -613,8 +616,6 @@ pub struct TypeChecker {
     native_local_borrows: std::collections::BTreeMap<CanonicalSymbolId, ownership_contracts::LocalMode>,
     /// Whether the ownership pass being built reports loan conflicts only; only then are native local borrows loans.
     native_borrow_pass: bool,
-    /// Pending RFC 129 diagnostics of the active body. A nested body owns a separate writer.
-    place_binding_warnings: Option<Vec<CompileError>>,
     /// While a native borrowed result's body is checked, what its returns must be reached from.
     native_result_reach: Option<borrowed_results::NativeResultReach>,
     /// Written annotations the checking pass has examined for a Rust reference spelling, by their root span.
@@ -658,6 +659,8 @@ pub struct TypeChecker {
     current_immutable_self_method: Option<String>,
     /// Iterator bindings consumed by terminal RFC 088 methods in the current local checking flow.
     pub consumed_iterator_bindings: HashMap<String, Span>,
+    /// Checked source adapter calls which supplied immutable iterator locals during this program's check.
+    source_iterator_initializers: HashMap<Span, Span>,
     /// `dict.get(key)` calls whose value type cannot be copied, with that type's name; refused at the end of checking
     /// unless the lookup turned out to be only read (see `check_expr/dict_lookups.rs`).
     pending_uncopyable_dict_lookups: Vec<(usize, Span, String)>,
@@ -1241,7 +1244,7 @@ mod appended_value_tests;
 #[cfg(test)]
 mod diagnostic_test_support;
 #[cfg(test)]
-mod diagnostic_types_tests;
+pub(crate) mod diagnostic_types_tests;
 #[cfg(test)]
 mod nominal_scope_tests;
 #[cfg(test)]

@@ -445,7 +445,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 Ok(path)
             };
             let first = offer("resident_kappa", &encode_plan_module(&page("resident_kappa", 1))?)?;
-            let second = offer("resident_lambda", &encode_plan_module(&page("resident_lambda", 2))?)?;
+            let second = offer("resident_closure", &encode_plan_module(&page("resident_closure", 2))?)?;
             let reads = || staged_page_reads(&first) + staged_page_reads(&second);
             for path in [&first, &second] {
                 admitted_plan_page(path)?;
@@ -456,7 +456,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             }
             assert_eq!(reads(), 2, "a page the worker holds was read again");
             // One page changes: the next request reads and hashes that page alone.
-            let changed = offer("resident_lambda", &encode_plan_module(&page("resident_lambda", 3))?)?;
+            let changed = offer("resident_closure", &encode_plan_module(&page("resident_closure", 3))?)?;
             assert_eq!(changed, second);
             assert_eq!(admitted_plan_page(&first)?.functions[0].event, vec![1]);
             assert_eq!(admitted_plan_page(&second)?.functions[0].event, vec![3]);

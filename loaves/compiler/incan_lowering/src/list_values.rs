@@ -29,13 +29,11 @@ use crate::frame::{
 };
 use crate::frozen_plan::frozen_observation_type;
 use crate::generators::generator_collect;
-use crate::hashed_collections::{
-    cloned_collection, collection_place_value, collection_value, dictionary_index_read, read_dictionary_element,
-};
+use crate::hashed_collections::{cloned_collection, collection_place_value, collection_value, read_dictionary_element};
 use crate::list_iteration::{
     frozen_dictionary_element, frozen_list_snapshot, frozen_list_snapshot_type, list_root_place, own_frozen_read,
 };
-use crate::list_methods::materialized_receiver;
+use crate::list_methods::{materialized_receiver, take_ended_list_item};
 use crate::lists::{is_owned_list, list_element, list_shape, require_list_shape};
 use crate::model_lists::model_list_read;
 use crate::models::field_steps;
@@ -202,6 +200,16 @@ pub fn value_operand(builder: &mut Builder, value: &SourceOperand, span: &Source
     if let Some(global) = read.place.global() {
         return read_static(builder, &read.place, global, read.fact, span);
     }
+    if read.fact == OwnershipFact::Move
+        && read.last_use
+        && matches!(read.place.projection.as_slice(), [PlaceElem::Index(_)])
+    {
+        let storage = list_base_place(builder, &read.place, span)?;
+        if builder.owned.contains(&storage.local) && is_owned_list(&place_type(&builder.locals, &storage)) {
+            let index = list_index_operand(builder, &read.place, 0, span)?;
+            return take_ended_list_item(builder, storage, index, span);
+        }
+    }
     if let Some(item) = element_read(builder, &read.place, span)? {
         return Ok(item);
     }
@@ -270,8 +278,13 @@ pub fn value_operand(builder: &mut Builder, value: &SourceOperand, span: &Source
     scalar_operand(builder, value, span)
 }
 
-/// Copy the selected value without changing its source storage; list field reads borrow intermediate elements.
+/// Copy the selected element without changing its source storage. A whole reference dereference is handled by
+/// the caller's ordinary value path. Sequence operations on a text reference start at its referent, and field reads
+/// through an index borrow their intermediate elements.
 pub fn element_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSpan) -> Result<Option<Operand>, String> {
+    if matches!(source.projection.as_slice(), [PlaceElem::Deref]) {
+        return Ok(None);
+    }
     if let Some(local) = source.local_id() {
         if let Some(PlaceElem::Field { .. }) = source.projection.last()
             && let Some(field) = shared_element_place(builder, source, span)?
@@ -287,10 +300,10 @@ pub fn element_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
                 return Ok(Some(projected_element_read(builder, source, root, 0, span)?));
             }
             PlanType::StringRef | PlanType::StringMutRef if projected => {
-                let text = Place {
-                    local: root.local,
-                    projection: Projection::Deref(PlanType::String),
-                    span: span.clone(),
+                let text = if matches!(source.projection.first(), Some(PlaceElem::Deref)) {
+                    root
+                } else {
+                    dereferenced_place(&root, PlanType::String, span)?
                 };
                 return Ok(Some(projected_element_read(builder, source, text, 0, span)?));
             }
@@ -306,10 +319,6 @@ pub fn element_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
     if !is_element_place(builder, source)? {
         return Ok(None);
     }
-    let base = list_base_place(builder, source, span)?;
-    if is_collection(&builder.locals[table_position(base.local)].ty) {
-        return Ok(Some(dictionary_index_read(builder, source, span)?));
-    }
     Ok(Some(indexed_read(builder, source, span)?))
 }
 
@@ -324,8 +333,8 @@ pub fn indexed_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
 
 /// Copy the value the indexes, slices and element fields after `start` steps select out of `container`.
 ///
-/// Each index clones its element, or the value its key selects in a dictionary, and each slice copies a new sequence,
-/// so the container stays whole; a field of a copied element is read from that copy.
+/// A checked dereference reaches the original referent. Each index clones its element or the value its key selects,
+/// and each slice copies a new sequence. The container stays whole, and fields of a copied element use that copy.
 pub fn projected_element_read(
     builder: &mut Builder,
     source: &SourcePlace,
@@ -335,9 +344,14 @@ pub fn projected_element_read(
 ) -> Result<Operand, String> {
     let mut place = container;
     for slot in start..source.projection.len() {
+        let projection = &source.projection[slot];
+        if matches!(projection, PlaceElem::Deref) {
+            let (referent, _) = reference_contract(&place_type(&builder.locals, &place))?;
+            place = dereferenced_place(&place, referent, span)?;
+            continue;
+        }
         // A preceding list index or field can expose frozen storage just as the root can.
         place = sequence_read_storage(builder, place, span)?;
-        let projection = &source.projection[slot];
         place = match projection {
             PlaceElem::Slice { .. } => read_sequence_slice(builder, place, projection, span)?,
             PlaceElem::Field { .. } | PlaceElem::OptionPayload { .. } | PlaceElem::UnionMember { .. } => {

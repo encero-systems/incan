@@ -60,7 +60,7 @@ from unit_publication import (
 )
 from compiler_facts import FactAdmission, admit_fact, retire_facts, verified_fact, relocate_fact
 from apple_sdk import selected_sdk
-from std.environ import get_or
+from request_environment import get_or
 from jec import begin, record
 from installation_codec import Installation
 from installation_capability import DriverCapabilityIntake, DriverCapabilityProof
@@ -475,7 +475,6 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             editor_document=optional_flag(document, "editor_document")?,
             unit_descriptor_schema=optional_text(document, "unit_descriptor_schema")?,
             console="",
-            worker_generation="",
             native_closures=NativeClosureInput(),
             registry_lock=optional_path(document, "registry_lock", directory)?,
             c_compiler=optional_path(document, "c_compiler", directory)?,

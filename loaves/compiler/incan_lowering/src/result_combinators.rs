@@ -83,32 +83,30 @@ pub fn lower_result_combinator(
     if input.carrier != Carrier::Result {
         return Err("unsupported Body IR Result combinator on another carrier".into());
     }
-    let callback = callback_place(builder, &arguments[1], span)?;
-    if combinator.effect == Effect::Observe {
-        let ty = place_type(&builder.locals, &source);
-        let output = match destination {
-            Some(place) => scalar_place(builder, place, span)?,
-            None => temporary(builder, ty, span),
-        };
-        let selection = Selection {
-            input: &input,
-            source,
-            callback,
-            output,
-        };
-        return observe(module, builder, combinator.slot, selection, span);
-    }
-    let Some(place) = destination else {
-        return Err("unsupported Body IR discarded Result combinator result".into());
+    let (callback, release) = callback_place(builder, &arguments[1], span)?;
+    let output = match destination {
+        Some(place) => scalar_place(builder, place, span)?,
+        None if combinator.effect == Effect::Observe => {
+            let ty = place_type(&builder.locals, &source);
+            temporary(builder, ty, span)
+        }
+        None => return Err("unsupported Body IR discarded Result combinator result".into()),
     };
-    let output = scalar_place(builder, place, span)?;
     let selection = Selection {
         input: &input,
         source,
         callback,
         output,
     };
-    transform(module, builder, combinator, selection, span)
+    if combinator.effect == Effect::Observe {
+        observe(module, builder, combinator.slot, selection, span)?;
+    } else {
+        transform(module, builder, combinator, selection, span)?;
+    }
+    if let Some(local) = release {
+        drop_owned(builder, local, span);
+    }
+    Ok(())
 }
 
 /// The receiver's carrier layout, its owned temporary, the callback and the result's destination.
@@ -147,14 +145,24 @@ fn owned_receiver(builder: &mut Builder, argument: &ArgumentElement, span: &Sour
     Ok(source)
 }
 
-/// The local holding the callback; a callback is only ever borrowed or copied, never consumed.
-fn callback_place(builder: &mut Builder, argument: &ArgumentElement, span: &SourceSpan) -> Result<Place, String> {
+/// Locate the callback and identify a local borrowing environment whose checked last use releases only storage.
+fn callback_place(
+    builder: &mut Builder,
+    argument: &ArgumentElement,
+    span: &SourceSpan,
+) -> Result<(Place, Option<i64>), String> {
     match argument.as_one() {
         Some(SourceOperand::Place(read)) => {
             if read.fact == OwnershipFact::Unknown || read.fact == OwnershipFact::MutBorrow {
                 return Err("unsupported Body IR Result combinator callback ownership".into());
             }
-            scalar_place(builder, &read.place, span)
+            let place = scalar_place(builder, &read.place, span)?;
+            let local = place.local;
+            let release = read.last_use
+                && place.projection == Projection::Whole
+                && local > builder.parameter_count
+                && builder.closure_releases_only_storage(local);
+            Ok((place, release.then_some(local)))
         }
         Some(_) => Err("unsupported Body IR Result combinator nonplace callback".into()),
         None => Err("unsupported Body IR Result combinator spread callback".into()),

@@ -16,7 +16,7 @@ again. Frozen inputs retain the identity of their admitted generation.
 (`engine_capture`) alike.
 """
 
-from rust::std::env import temp_dir
+from request_environment import temporary_root
 from rust::std::env::consts import OS
 from rust::std::rc import Rc
 from rust::std::sync import Arc
@@ -222,7 +222,8 @@ pub model ObservationClock:
         volume = input.filesystem()
         if volume not in self.times and not self.configured_sampled:
             self.configured_sampled = true
-            self.keep(sample(Path(str(temp_dir().display()))))
+            if let Ok(directory) = temporary_root():
+                self.keep(sample(Path(directory)))
         if volume not in self.times and not self.home_sampled:
             self.home_sampled = true
             if let Ok(root) = home():
@@ -593,14 +594,14 @@ pub model Ledger:
         mut files: list[Value] = []
         for path in sorted([key for key in self.files.keys()]):
             if Path(path).is_file():
-                file = self.files[path]
+                file = self.files[path].clone()
                 raw = encoding_result(unhexlify(file.digest))?
                 code = encoding_result(unhexlify(file.code))?
                 files.append(Value.Tuple([Value.Text(path), Value.Text(file.stamp), Value.Binary(raw), Value.Binary(code)]))
         mut directories: list[Value] = []
         for path in sorted([key for key in self.directories.keys()]):
             if Path(path).is_dir():
-                directory = self.directories[path]
+                directory = self.directories[path].clone()
                 directories.append(Value.Tuple([Value.Text(path), Value.Text(directory.stamp),
                     Value.List([Value.Text(name) for name in directory.files]), Value.List([Value.Text(name) for name in directory.directories])]))
         return encode_graph_row(OBSERVATION_LEDGER, ledger_description(), [

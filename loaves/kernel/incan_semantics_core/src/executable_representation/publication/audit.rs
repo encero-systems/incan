@@ -7,7 +7,7 @@ use super::{
     PublicationAudit, Rvalue, Statement, StatementKind, SymbolOrigin, TryErrorRouting, binder_belongs_to,
     declaration_id, generated_value_enum_member_owner, generic_metadata_belongs_to, is_well_formed_source_binding,
 };
-use crate::{SemanticSourceTargetKind, SymbolNamespace};
+use crate::{CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, body_ir::ConstructorTarget};
 
 impl<'a> PublicationAudit<'a> {
     /// Preserve a checked fragment-local reflection binder without admitting it as a callable package dependency.
@@ -498,9 +498,7 @@ impl<'a> PublicationAudit<'a> {
             }
             Rvalue::Aggregate(kind, arguments) => {
                 if let AggregateKind::Constructor(target) = kind {
-                    let identity = target.canonical.as_mut().ok_or(CoverageReason::UnresolvedReference)?;
-                    self.identity(identity, true)?;
-                    target.direct_declaration_id = Some(declaration_id(identity)?);
+                    self.constructor_target(target)?;
                 }
                 if let AggregateKind::EnumVariant(target) = kind {
                     let owner = target
@@ -589,6 +587,22 @@ impl<'a> PublicationAudit<'a> {
                     self.operand(&mut arm.result)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Rebase an Incan constructor's declaration address or authenticate its existing native layout address.
+    fn constructor_target(&mut self, target: &mut ConstructorTarget) -> Result<(), CoverageReason> {
+        let identity = target.canonical.as_mut().ok_or(CoverageReason::UnresolvedReference)?;
+        self.identity(identity, true)?;
+        if matches!(identity.origin, SymbolOrigin::RustCrate(_)) {
+            let module = crate::body_ir::native_nominal_module(identity).ok_or(CoverageReason::UnresolvedReference)?;
+            let address = CompilerNodeId::declaration_at(&module, identity.declaration_span);
+            if target.direct_declaration_id.as_ref() != Some(&address) || target.canonical_field_layout.is_none() {
+                return Err(CoverageReason::UnresolvedReference);
+            }
+        } else {
+            target.direct_declaration_id = Some(declaration_id(identity)?);
         }
         Ok(())
     }

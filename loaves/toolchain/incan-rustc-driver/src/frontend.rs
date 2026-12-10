@@ -127,7 +127,7 @@ enum SourceFailure {
 
 /// Bind a genuine missing-entrypoint outcome to the exact input, keeping both program streams free of report bytes.
 fn report_missing_entrypoint(source: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(path) = std::env::var_os(SEMANTIC_REPORT) else {
+    let Some(path) = incan_driver::invocation_inputs::setting(SEMANTIC_REPORT) else {
         return Ok(());
     };
     let source = std::fs::read_to_string(source)?;
@@ -142,7 +142,7 @@ fn report_missing_entrypoint(source: &Path) -> Result<(), Box<dyn std::error::Er
 
 /// Write refusals to the file [`REFUSAL_REPORT`] names, one per line; without the variable this does nothing.
 fn write_refusal_report(refusals: &[String]) -> Result<(), std::io::Error> {
-    let Some(path) = std::env::var_os(REFUSAL_REPORT) else {
+    let Some(path) = incan_driver::invocation_inputs::setting(REFUSAL_REPORT) else {
         return Ok(());
     };
     let mut text = String::new();
@@ -1001,10 +1001,12 @@ fn census_complete(
     kind: UnitKind,
     overflow_checks: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    if std::env::var_os(REFUSAL_REPORT).is_none() {
+    if incan_driver::invocation_inputs::setting(REFUSAL_REPORT).is_none() {
         return Ok(false);
     }
-    let selection = std::env::var("INCAN_DIRECT_CENSUS_BODY").unwrap_or_default();
+    let selection = incan_driver::invocation_inputs::setting("INCAN_DIRECT_CENSUS_BODY")
+        .and_then(|value| value.into_string().ok())
+        .unwrap_or_default();
     let kind_name = kind.as_str().to_owned();
     let selected = !selection.is_empty();
     let refusals = loop {
@@ -1037,7 +1039,7 @@ fn census_complete(
         }
     };
     // Progress belongs to the settled attempt; dependency discovery never publishes a partial census report.
-    if std::env::var_os("INCAN_DIRECT_CENSUS_PROGRESS").is_some() {
+    if incan_driver::invocation_inputs::setting("INCAN_DIRECT_CENSUS_PROGRESS").is_some() {
         match program_refusals(
             &program.modules,
             &SourceInputs {

@@ -1,12 +1,14 @@
 //! Authenticate the source body's ownership proof before any native projection consumes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use incan_lang::lang::magic_methods::{self, ComparisonDunderId};
 use incan_lang::lang::stdlib;
 use incan_lang::lang::traits::TraitId;
 use incan_lang::lang::types::ownership::OwnershipMode;
-use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{
+    CanonicalSymbolId, HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin,
+};
 
 use super::{InputCall, InputCallKind, InputFlow, flow};
 use crate::typechecker::TypeCheckInfo;
@@ -25,12 +27,28 @@ pub(crate) struct CheckedInputBody<'a> {
     owner: CanonicalSymbolId,
     pub(super) facts: &'a TypeCheckInfo,
     pub(super) graph: &'a flow::Graph,
+    snapshot_captures: &'a BTreeSet<flow::LoanId>,
+    /// Reads whose owner remains visible through a local alias after the read.
+    aliased_reads: BTreeSet<HirSourceSpan>,
+    /// Uses that consume a read-only local alias at its last use and so move the alias's source.
+    handed_over: BTreeSet<HirSourceSpan>,
 }
 
 impl CheckedInputBody<'_> {
     /// Retain the source proof's exact owner for the frame profile it publishes.
     pub(crate) fn canonical_owner(&self) -> &CanonicalSymbolId {
         &self.owner
+    }
+
+    /// Whether a checked source read must leave its storage available to a later use of a local alias.
+    pub(crate) fn preserves_aliased_place(&self, span: HirSourceSpan) -> bool {
+        self.aliased_reads.contains(&span)
+    }
+
+    /// Whether the use written at `span` consumes a read-only local alias at its last use, which moves the alias's
+    /// source under the source's own permission (RFC 129).
+    pub(crate) fn hands_over_source(&self, span: HirSourceSpan) -> bool {
+        self.handed_over.contains(&span)
     }
 
     /// Authenticate one inline capture-free callback against the exact selected outer call and classified receiver.
@@ -90,6 +108,33 @@ impl CheckedInputBody<'_> {
             .filter(|mode| mode.owner == self.owner)
             .map(|mode| mode.mode)
     }
+}
+
+/// Project the validated local loans onto the reads that must preserve their storage. Body IR can then select
+/// copies before recording a move, even when later source uses spell an alias rather than the physical owner.
+fn aliased_reads(graph: &flow::Graph, analysis: &flow::Analysis) -> BTreeSet<HirSourceSpan> {
+    let locals = graph.local_loans.values().copied().collect::<BTreeSet<_>>();
+    if locals.is_empty() {
+        return BTreeSet::new();
+    }
+    graph
+        .nodes
+        .iter()
+        .zip(&analysis.live_after)
+        .filter_map(|(node, live)| {
+            let flow::Event::Access {
+                place,
+                access: flow::Access::Read,
+                ..
+            } = &node.event
+            else {
+                return None;
+            };
+            live.iter()
+                .any(|loan| locals.contains(loan) && graph.loans[loan.0].source.overlaps(place))
+                .then_some(node.span)
+        })
+        .collect()
 }
 
 /// Resolve one spelling against the exact nominal scope selected by the caller's checking phase.
@@ -608,7 +653,19 @@ impl TypeCheckInfo {
             .get(&owner.declaration_span)
             .into_iter()
             .chain(self.declarations.method_bindings_by_span.get(&owner.declaration_span))
-            .any(|binding| binding.identity.as_ref() == Some(owner));
+            .chain(
+                self.declarations
+                    .body_ir_property_bindings
+                    .get(&owner.declaration_span)
+                    .map(|property| &property.callable),
+            )
+            .any(|binding| binding.identity.as_ref() == Some(owner))
+            || (crate::closure_body::is_closure(owner)
+                && self
+                    .declarations
+                    .nested_declaration_identities
+                    .get(&owner.declaration_span)
+                    == Some(owner));
         if !declaration {
             return Err("explicit input proof has no matching callable declaration");
         }
@@ -620,11 +677,16 @@ impl TypeCheckInfo {
         if &graph.owner != owner {
             return Err("explicit input graph belongs to another callable");
         }
-        let recomputed = flow::analyze(graph).map_err(|_| "explicit input body has an invalid source graph")?;
+        if graph.ordinary_place_aliases != self.ordinary_place_body(owner) {
+            return Err("input body profile differs from its checked declaration");
+        }
+        let recomputed = flow::analyze(graph).map_err(|_| "input body has an invalid source graph")?;
         if &recomputed != analysis || !analysis.conflicts.is_empty() {
             return Err("explicit input body has conflicting or stale source flow evidence");
         }
-        self.validate_input_invocations(owner, graph)?;
+        if !self.ordinary_place_body(owner) {
+            self.validate_input_invocations(owner, graph)?;
+        }
 
         // Current-source classifications are exact owner/type facts. Records restore this map empty and cannot
         // manufacture the authority; a fresh source check supplies it again when one of the new routes is needed.
@@ -641,6 +703,13 @@ impl TypeCheckInfo {
             owner: owner.clone(),
             facts: self,
             graph,
+            snapshot_captures: &analysis.snapshot_captures,
+            aliased_reads: aliased_reads(graph, analysis),
+            handed_over: analysis
+                .handed_over
+                .iter()
+                .map(|&node| graph.nodes[node].span)
+                .collect(),
         }))
     }
 
@@ -692,8 +761,15 @@ impl TypeCheckInfo {
                     // where its callee calls it and keeps it no longer.
                     let closure = matches!(parameter.ty, crate::symbols::ResolvedType::Function(..))
                         && argument.is_some_and(|argument| closure_argument(graph, argument));
+                    let independent = argument.is_some_and(|argument| {
+                        argument.access == IncanInputAccess::Inferred
+                            && argument.source.is_none()
+                            && argument.loan.is_none()
+                            && argument.dependencies.is_empty()
+                    });
                     if parameter.is_mut
                         || !(closure
+                            || independent
                             || self.checked_function_input(&parameter.ty).is_some()
                             || self.checked_input_copy_value(owner, &parameter.ty)?
                             || (call.indirect_text_slot(slot)
@@ -810,7 +886,7 @@ impl TypeCheckInfo {
         {
             if local.kind != SemanticSourceTargetKind::Local
                 || self.resolved_write_identity(local.declaration_span, &local.declaration_name) != Some(local)
-                || self.resolved_write_type(local.declaration_span, &local.declaration_name) != Some(&mode.value_type)
+                || !mode.declares(self.resolved_write_type(local.declaration_span, &local.declaration_name))
             {
                 return Err("local ownership annotation has no matching checked value declaration");
             }
@@ -944,5 +1020,5 @@ pub(super) fn closure_argument(graph: &flow::Graph, argument: &flow::InvocationA
         && graph
             .closures
             .values()
-            .any(|closure| matches!(&place.root, flow::Root::Binding(local) if *local == closure.local))
+            .any(|closure| matches!(&place.root, flow::Root::Binding(local) if closure.local.as_ref() == Some(local)))
 }

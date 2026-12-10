@@ -178,7 +178,14 @@ impl<'a> Reader<'a> {
         Ok(())
     }
     /// Read the complete ownership graph, preserving version-specific validation.
-    fn graph(&mut self, strict: bool, receivers: bool, results: bool, observers: bool) -> Checked<()> {
+    fn graph(
+        &mut self,
+        strict: bool,
+        receivers: bool,
+        results: bool,
+        observers: bool,
+        capture_snapshots: bool,
+    ) -> Checked<()> {
         self.strict = strict;
         self.handle()?;
         self.node()?;
@@ -233,6 +240,9 @@ impl<'a> Reader<'a> {
         })?;
         self.map(Self::handle, |r| r.invocation(loans, receivers, results, observers))?;
         self.map(Self::handle, |r| {
+            if capture_snapshots {
+                return r.snapshot_closure(loans);
+            }
             r.handle()?;
             for _ in 0..r.count()? {
                 r.handle()?;
@@ -261,6 +271,28 @@ impl<'a> Reader<'a> {
                 self.index(nodes)?;
             }
             self.handle()?;
+        }
+        Ok(())
+    }
+
+    /// A closure's optional destination, canonical captures and the loans that liveness can replace with copies.
+    fn snapshot_closure(&mut self, loans: usize) -> Checked<()> {
+        if self.present()? {
+            self.handle()?;
+        }
+        for _ in 0..self.count()? {
+            self.handle()?;
+        }
+        for _ in 0..self.count()? {
+            self.handle()?;
+            self.index(loans)?;
+        }
+        for _ in 0..self.count()? {
+            self.handle()?;
+            self.node()?;
+        }
+        for _ in 0..self.count()? {
+            self.index(loans)?;
         }
         Ok(())
     }
@@ -308,17 +340,23 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
         max_node: 0,
         tuple_slots: false,
     };
-    let version = r.tag(&["1", "2", "5", "6", "7", "8"])?;
+    let version = r.tag(&["1", "2", "5", "6", "7", "8", "9", "12"])?;
     let family = (field.family.as_str(), field.selector.as_str());
     let input_flow = family == ("input-flow", "graph");
     let input_copy = family == ("input-copy", "types");
-    if (input_copy && version != "2") || (input_flow && !matches!(version, "5" | "6" | "7" | "8")) {
+    if (input_copy && version != "2") || (input_flow && !matches!(version, "5" | "6" | "7" | "8" | "9" | "12")) {
         return Err(Malformed);
     }
     if !input_copy && !input_flow && version != "1" {
         return Err(Malformed);
     }
-    r.tuple_slots = matches!(version, "6" | "7" | "8");
+    let capture_snapshots = version == "12";
+    let version = if capture_snapshots {
+        r.tag(&["5", "10"])?
+    } else {
+        version
+    };
+    r.tuple_slots = matches!(version, "6" | "7" | "8" | "9" | "10");
     match family {
         ("input-copy", "types") => {
             r.handle()?;
@@ -355,7 +393,7 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
         }
         ("input-flow", "graph") if matches!(version, "7" | "8") => {
             r.tag(&["prospective"])?;
-            r.graph(false, true, true, true)?;
+            r.graph(false, true, true, true, false)?;
             r.node()?;
             for _ in 0..r.count()? {
                 r.handle()?;
@@ -377,13 +415,34 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             }
         }
         ("input-flow", "graph") => match r.tag(&["checked", "invalid", "unavailable"])? {
-            "unavailable" => {
+            "unavailable" if !capture_snapshots => {
                 r.handle()?;
                 r.handle()?;
                 r.handle()?;
             }
+            "unavailable" => return Err(Malformed),
             state => {
-                r.graph(state == "checked", true, true, true)?;
+                let ordinary = matches!(version, "9" | "10");
+                r.graph(state == "checked" && !ordinary, true, true, true, capture_snapshots)?;
+                if ordinary {
+                    for _ in 0..r.count()? {
+                        r.handle()?;
+                        if r.tag(&["parameter", "pattern"])? == "pattern" {
+                            r.handle()?;
+                        } else {
+                            r.node()?;
+                        }
+                        r.node()?;
+                    }
+                }
+                if version == "10" {
+                    for _ in 0..r.count()? {
+                        r.handle()?;
+                        if r.tag(&["frozen", "tuple-slot"])? == "tuple-slot" {
+                            r.number()?;
+                        }
+                    }
+                }
                 if state == "invalid" {
                     r.handle()?;
                 }

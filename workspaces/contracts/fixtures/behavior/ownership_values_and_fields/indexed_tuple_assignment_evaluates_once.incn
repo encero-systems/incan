@@ -1,0 +1,57 @@
+# behavior: Tuple unpacking evaluates each list index or dictionary key once before writing new and existing targets (#4135)
+# expect-stdout:
+#   indexed once
+
+def index_once(mut reads: list[int]) -> int:
+    """Record the evaluation of the collection index."""
+    reads.append(1)
+    return 0
+
+
+def key_once(mut reads: list[int]) -> str:
+    """Record the evaluation of the dictionary key."""
+    reads.append(1)
+    return "one"
+
+
+def observe_indexed_tuples(writable: bool, tag: Option[int]) -> None:
+    """Read mixed fields across a branch, a loop and a match, leaving one field unused."""
+    mut reads: list[int] = []
+    rows: list[tuple[int, str, int, str, str]] = [(7, "branch", 2, "match", "unused")]
+    mut first, branch, limit, matched, unused = rows[index_once(reads)]
+    assert reads == [1]
+    assert first == 7
+    if writable:
+        assert branch == "branch"
+        branch = "local"
+    for i in range(limit):
+        assert first > i
+    match tag:
+        Some(_) => assert matched == "match"
+        None => pass
+    assert rows[0][1] == "branch"
+    entries: dict[str, tuple[str, int, str]] = {"one": ("stored", 2, "loop")}
+    let text, count, repeated = entries[key_once(reads)]
+    assert reads == [1, 1]
+    assert text == "stored"
+    for _ in range(count):
+        assert repeated == "loop"
+    assert entries["one"][0] == "stored"
+
+
+def assign_existing() -> None:
+    """Assign into a list element and existing name from one dictionary lookup."""
+    mut reads: list[int] = []
+    mut labels = ["old"]
+    mut total = 1
+    entries: dict[str, tuple[str, int]] = {"one": ("stored", 2)}
+    labels[0], total = entries[key_once(reads)]
+    assert reads == [1]
+    assert labels[0] == "stored" and total == 2
+
+def main() -> None:
+    """Verify both branches and the existing targets."""
+    observe_indexed_tuples(true, Some(1))
+    observe_indexed_tuples(false, None)
+    assign_existing()
+    println("indexed once")

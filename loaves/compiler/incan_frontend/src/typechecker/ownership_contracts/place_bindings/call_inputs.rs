@@ -1,12 +1,14 @@
-//! Source accesses whose ownership can change the prospective diagnostics of a place binding.
+//! Callable and pattern access facts that can affect a checked place loan.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use incan_semantics_core::body_ir::{Body, OwnershipFact};
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SymbolOrigin};
 
-use super::{Access, Analysis, CompileError, Event, Graph, Place, Span, TypeCheckInfo, Unavailable};
-use crate::typechecker::ownership_contracts::{InputCallKind, flow};
+use super::super::flow::{Access, Analysis, Event, Graph, Place};
+use super::{Span, TypeCheckInfo};
+use crate::diagnostics::CompileError;
+use crate::typechecker::ownership_contracts::{InputCallKind, InputFlow, flow, report};
 
 /// The settled frame fact that can change the access at a source event.
 #[derive(Debug, Clone, Copy)]
@@ -25,109 +27,124 @@ pub(in crate::typechecker) struct PendingAccess {
     pub(in crate::typechecker) event: usize,
 }
 
-/// One body's prospective graph and unpublished warnings, retained until the normal Body IR settlement.
-#[derive(Debug, Clone)]
-pub struct PendingPlaceChecks {
-    pub(in crate::typechecker) owner: Span,
-    pub(in crate::typechecker) graph: Graph,
-    pub(in crate::typechecker) first: usize,
-    pub(in crate::typechecker) accesses: Vec<PendingAccess>,
-    pub(in crate::typechecker) warning_spans: BTreeSet<Span>,
-}
-
-impl PendingPlaceChecks {
-    /// Retain the completed source graph and each exact slot whose access can change a diagnostic.
-    pub(super) fn new(
-        owner: Span,
-        graph: Graph,
-        first: usize,
-        accesses: Vec<PendingAccess>,
-        warning_spans: BTreeSet<Span>,
-    ) -> Self {
-        Self {
-            owner,
-            graph,
-            first,
-            accesses,
-            warning_spans,
+/// Read each selected parameter or pattern's actual access from its one settled representation.
+fn settled_moves<'a, 'checks>(
+    owner: &CanonicalSymbolId,
+    accesses: &'checks [PendingAccess],
+    frame: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+) -> Result<BTreeSet<usize>, &'checks PendingAccess> {
+    let pattern_slots = accesses
+        .iter()
+        .filter_map(|pending| match pending.slot {
+            PendingSlot::Pattern(span) => Some(span),
+            PendingSlot::Parameter(_) => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let patterns = if pattern_slots.is_empty() {
+        BTreeMap::new()
+    } else {
+        frame(owner).map_or_else(BTreeMap::new, |body| {
+            crate::body_ir::settled_pattern_accesses(body, &pattern_slots)
+        })
+    };
+    let mut moves = BTreeSet::new();
+    for access in accesses {
+        let takes = match access.slot {
+            PendingSlot::Parameter(slot) => match frame(&access.target)
+                .and_then(|body| body.params.get(slot))
+                .map(|parameter| parameter.input_access)
+            {
+                Some(IncanInputAccess::Shared | IncanInputAccess::InferredShared) => false,
+                Some(IncanInputAccess::Owned | IncanInputAccess::Inferred) => true,
+                _ => return Err(access),
+            },
+            PendingSlot::Pattern(span) => match patterns.get(&span).copied().flatten() {
+                Some(OwnershipFact::Move) => true,
+                Some(OwnershipFact::Unknown) | None => return Err(access),
+                Some(_) => false,
+            },
+        };
+        if takes {
+            moves.insert(access.event);
         }
     }
+    Ok(moves)
+}
 
-    /// The authored or published callable declarations whose settled frames are needed by this body.
-    pub fn targets(&self) -> impl Iterator<Item = &CanonicalSymbolId> {
-        self.accesses.iter().map(|access| &access.target)
+impl TypeCheckInfo {
+    /// Only call owners needed to settle a place alias's access are required on a check-only request.
+    pub fn required_place_alias_targets(&self) -> impl Iterator<Item = &CanonicalSymbolId> {
+        self.checked_alias_graphs()
+            .flat_map(|graph| graph.pending_alias_accesses.iter().map(|access| &access.target))
     }
 
-    /// Identify this body's staged migration warnings inside its module's normal diagnostics.
-    pub fn claims(&self, warning: &CompileError) -> bool {
-        warning.stable_code() == Some(super::CODE) && self.warning_spans.contains(&warning.span)
-    }
-
-    /// Finish the prospective graph from the selected Body IR frames. Missing frames leave an explicit graph stop.
-    pub fn warnings<'a>(
+    /// Refuse a transfer that invalidates a local alias or whose selected frame is unavailable.
+    pub fn place_alias_refusals<'a>(
         &self,
-        facts: &TypeCheckInfo,
-        mut warnings: Vec<CompileError>,
         frame: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
     ) -> Vec<CompileError> {
-        let pattern_slots: BTreeSet<_> = self
-            .accesses
-            .iter()
-            .filter_map(|pending| match pending.slot {
-                PendingSlot::Pattern(span) => Some(span),
-                PendingSlot::Parameter(_) => None,
+        let mut errors = Vec::new();
+        for graph in self.checked_alias_graphs() {
+            let moves = match settled_moves(&graph.owner, &graph.pending_alias_accesses, &frame) {
+                Ok(moves) => moves,
+                Err(access) => {
+                    errors.push(
+                        CompileError::type_error(
+                            format!(
+                                "Cannot establish this local borrow: selected access for '{}' is unavailable",
+                                access.target.declaration_name
+                            ),
+                            graph.nodes[access.event].span,
+                        )
+                        .with_stable_code("INCAN-T0126"),
+                    );
+                    continue;
+                }
+            };
+            if moves.is_empty() {
+                continue;
+            }
+            match flow::analyze_alias_accesses(graph, &moves) {
+                Ok(analysis) => errors.extend(report::conflicts(graph, &analysis, self)),
+                Err(fault) => errors.push(
+                    CompileError::type_error(
+                        format!("Cannot establish this local borrow: {}", fault.0),
+                        graph.owner.declaration_span,
+                    )
+                    .with_stable_code("INCAN-T0126"),
+                ),
+            }
+        }
+        errors
+    }
+
+    /// Reuse the checked graph kept by the owning body without retaining a second copy for diagnostics.
+    fn checked_alias_graphs(&self) -> impl Iterator<Item = &Graph> {
+        self.protocols
+            .explicit_input_flow
+            .values()
+            .filter_map(|output| match output {
+                InputFlow::Checked { graph, .. } if !graph.pending_alias_accesses.is_empty() => Some(graph),
+                _ => None,
             })
-            .collect();
-        let patterns = if pattern_slots.is_empty() {
-            BTreeMap::new()
-        } else {
-            frame(&self.graph.owner).map_or_else(BTreeMap::new, |body| {
-                crate::body_ir::settled_pattern_accesses(body, &pattern_slots)
-            })
-        };
-        let moves = self
-            .accesses
-            .iter()
-            .filter_map(|access| {
-                let taken = match access.slot {
-                    PendingSlot::Parameter(slot) => match frame(&access.target)?.params.get(slot)?.input_access {
-                        IncanInputAccess::Shared | IncanInputAccess::InferredShared => false,
-                        IncanInputAccess::Owned | IncanInputAccess::Inferred => true,
-                        IncanInputAccess::Exclusive => return None,
-                    },
-                    PendingSlot::Pattern(span) => match patterns.get(&span).copied().flatten()? {
-                        OwnershipFact::Move => true,
-                        OwnershipFact::Unknown => return None,
-                        _ => false,
-                    },
-                };
-                Some((access.event, taken))
-            })
-            .collect::<Vec<_>>();
-        let findings = if moves.len() == self.accesses.len() {
-            let moved = moves
-                .into_iter()
-                .filter_map(|(event, taken)| taken.then_some(event))
-                .collect();
-            flow::analyze_settled_place_bindings(&self.graph, self.first, &moved)
-                .map(|analysis| super::migration_findings(&self.graph, &analysis, self.first, facts, &moved))
-                .map_err(|fault| Unavailable {
-                    span: self.owner,
-                    reason: fault.0.into(),
-                })
-        } else {
-            Err(Unavailable {
-                span: self.owner,
-                reason: "source access needs its settled Body IR fact".into(),
-            })
-        };
-        super::publish(&mut warnings, self.owner, findings);
-        warnings
     }
 }
 
-/// A noncopyable source needs settlement only if a live loan or a later use can observe its transfer.
-pub(super) fn required(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInfo) -> Vec<PendingAccess> {
+/// Keep only deferred accesses which overlap a place declared as an actual local loan.
+pub(in crate::typechecker::ownership_contracts) fn required_alias_accesses(
+    graph: &Graph,
+    analysis: &Analysis,
+    facts: &TypeCheckInfo,
+) -> Vec<PendingAccess> {
+    if graph.local_loans.is_empty() {
+        return Vec::new();
+    }
+    let overlaps_alias = |source: &Place| {
+        graph
+            .local_loans
+            .values()
+            .any(|loan| graph.loans[loan.0].source.overlaps(source))
+    };
     let mut accesses = Vec::new();
     for (&span, invocation) in &graph.invocations {
         let Some(call) = facts.protocols.explicit_input_calls.get(&span) else {
@@ -153,10 +170,16 @@ pub(super) fn required(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInfo
             let Some(event) = argument.evaluation.source_node else {
                 continue;
             };
-            let Event::Access { place, .. } = &graph.nodes[event].event else {
+            let Event::Access {
+                place,
+                through,
+                access: Access::Read,
+            } = &graph.nodes[event].event
+            else {
                 continue;
             };
-            if can_observe_transfer(graph, analysis, completion, place) {
+            if overlaps_alias(place) && (through.is_some() || can_observe_transfer(graph, analysis, completion, place))
+            {
                 accesses.push(PendingAccess {
                     target: call.callee.clone(),
                     slot: PendingSlot::Parameter(argument.slot + usize::from(call.receiver.is_some())),
@@ -169,7 +192,7 @@ pub(super) fn required(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInfo
         let Event::Access { place, .. } = &graph.nodes[event].event else {
             continue;
         };
-        if can_observe_transfer(graph, analysis, event, place) {
+        if overlaps_alias(place) && can_observe_transfer(graph, analysis, event, place) {
             accesses.push(PendingAccess {
                 target: graph.owner.clone(),
                 slot: PendingSlot::Pattern(span),

@@ -21,7 +21,7 @@ pub(super) fn derived_temporaries_are_read_only(statements: &[bir::Statement], c
         let Some(source_type) = operand_type(source, context.locals, context.field_types) else {
             return;
         };
-        if uses(source, context.local)
+        if uses(source, context)
             && borrowed_temporary(source, place, &source_type, context.locals)
             && let Some(local) = place.local_id()
         {
@@ -144,10 +144,9 @@ pub(super) fn temporary_is_read_only(
 /// Admit a statement that reads the temporary only as the key of dictionary entry reads. A store's key, a slice bound
 /// and every other operand position stay with the ordinary proof.
 fn keyed_lookup(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
-    let local = context.local;
-    let unrelated = |value: &bir::Operand| !uses(value, local) && !projection_uses(value, local);
+    let unrelated = |value: &bir::Operand| !uses(value, context) && !projection_uses(value, context);
     let observed = |value: &bir::Operand| unrelated(value) || lookup_read(value, context);
-    let kept = |place: &bir::Place| place.local_id() != Some(local) && !place_uses(place, local);
+    let kept = |place: &bir::Place| !context.reaches(place) && !place_uses(place, context);
     match &statement.kind {
         bir::StatementKind::Return { value: Some(value) } | bir::StatementKind::Expr { value } => {
             lookup_read(value, context)
@@ -173,7 +172,7 @@ fn keyed_lookup(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
                     .any(|argument| argument.as_one().is_some_and(|value| lookup_read(value, context)))
                 && args.iter().all(|argument| match argument {
                     bir::ArgumentElement::One(value) => observed(value),
-                    _ => !argument_uses(argument, local),
+                    _ => !argument_uses(argument, context),
                 })
         }
         _ => false,
@@ -182,20 +181,19 @@ fn keyed_lookup(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
 
 /// A read rooted elsewhere whose every projection naming the temporary indexes a dictionary by the whole temporary.
 fn lookup_read(value: &bir::Operand, context: &ReadContext<'_>) -> bool {
-    let local = context.local;
     let bir::Operand::Place(read) = value else {
         return false;
     };
-    let unrelated = |value: &bir::Operand| !uses(value, local) && !projection_uses(value, local);
-    read.place.local_id() != Some(local)
-        && place_uses(&read.place, local)
+    let unrelated = |value: &bir::Operand| !uses(value, context) && !projection_uses(value, context);
+    !context.reaches(&read.place)
+        && place_uses(&read.place, context)
         && read
             .place
             .projection
             .iter()
             .enumerate()
             .all(|(depth, step)| match step {
-                bir::PlaceElem::Index(index) if uses(index, local) => {
+                bir::PlaceElem::Index(index) if uses(index, context) => {
                     matches!(index.as_ref(), bir::Operand::Place(key) if key.place.projection.is_empty())
                         && dictionary_prefix(&read.place, depth, context)
                 }
@@ -247,24 +245,24 @@ fn derived_temporary_is_read_only(
         bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Use(source),
-        } if place.local_id() == Some(temporary) && uses(source, context.local) => {}
+        } if place.local_id() == Some(temporary) && uses(source, context) => {}
         bir::StatementKind::Assign { place, .. } if place.local_id() == Some(temporary) => accepted = false,
         bir::StatementKind::IterNext {
             destination,
             iterator: source,
             ..
-        } if uses(source, temporary) => {
+        } if uses(source, &temporary_context) => {
             accepted &= iteration_item_is_read_only(statements, destination.local_id(), context);
         }
         bir::StatementKind::Drop { local } if *local == temporary => {}
         bir::StatementKind::Call { callee, args, .. }
-            if provisional_move && args.iter().any(|argument| argument_uses(argument, temporary)) =>
+            if provisional_move && args.iter().any(|argument| argument_uses(argument, &temporary_context)) =>
         {
             accepted &= read_only_callee(callee)
                 && args
                     .iter()
                     .filter_map(bir::ArgumentElement::as_one)
-                    .all(|value| !uses(value, temporary) || !through_payload(value));
+                    .all(|value| !uses(value, &temporary_context) || !through_payload(value));
         }
         _ => accepted &= shared_statement(statement, &temporary_context),
     });

@@ -30,9 +30,9 @@ def show_package_imports() -> None:
     println(widgets.make_widget(DEFAULT_NAME).name)
     println(w.make_widget(DEFAULT_NAME).name)
     SHARED_ITEMS.append(1)
+    SHARED_ITEMS.append(2)
     let live = SHARED_ITEMS
-    live.append(2)
-    println(len(SHARED_ITEMS))
+    println(len(live))
 
 
 def show_static_results() -> None:
