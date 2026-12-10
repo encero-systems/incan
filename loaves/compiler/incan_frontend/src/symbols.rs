@@ -32,6 +32,7 @@ mod definitions;
 mod lookup;
 mod resolved_types;
 mod symbol_kinds;
+pub(crate) use symbol_kinds::render_callable_parameters;
 mod table_setup;
 mod type_infos;
 mod type_resolution;

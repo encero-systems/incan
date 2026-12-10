@@ -7,6 +7,7 @@ use super::{
 };
 use crate::diagnostics::protocol_count;
 use incan_lang::lang::types::ownership::OwnershipMode;
+use incan_syntax::editor_document::CallableSurface;
 
 /// Format a function signature for display using source-backed default expressions.
 pub(super) fn format_function_signature(func: &incan_syntax::ast::FunctionDecl, source: &str) -> String {
@@ -95,6 +96,31 @@ pub(super) fn source_snippet(source: &str, span: Span) -> Option<&str> {
 /// Build LSP signature help for a parsed local function call at the cursor offset.
 pub(super) fn local_signature_help_at_offset(ast: &Program, source: &str, offset: usize) -> Option<SignatureHelp> {
     let signature = local_call_signature_at_offset(ast, source, offset)?;
+    Some(protocol_signature_help(signature))
+}
+
+/// Read the innermost rich invocation whose arguments contain the cursor, using the checked parameter labels.
+pub(super) fn checked_signature_help_at_offset(
+    sites: &[CallableSurface],
+    source: &str,
+    offset: usize,
+) -> Option<SignatureHelp> {
+    let (site, arguments) = sites
+        .iter()
+        .filter_map(|site| site.arguments.map(|arguments| (site, arguments)))
+        .filter(|(_, span)| span.start <= offset && offset <= span.end)
+        .min_by_key(|(_, span)| span.end.saturating_sub(span.start))?;
+    let active_parameter =
+        active_parameter_index(source, arguments.start.checked_sub(1)?, offset, site.parameters.len());
+    Some(protocol_signature_help(LocalCallSignature {
+        label: site.label.clone(),
+        parameters: site.parameters.clone(),
+        active_parameter,
+    }))
+}
+
+/// Convert an authored or checked display into the protocol's single selected signature.
+fn protocol_signature_help(signature: LocalCallSignature) -> SignatureHelp {
     let parameters = signature
         .parameters
         .into_iter()
@@ -103,7 +129,7 @@ pub(super) fn local_signature_help_at_offset(ast: &Program, source: &str, offset
             documentation: None,
         })
         .collect();
-    Some(SignatureHelp {
+    SignatureHelp {
         signatures: vec![SignatureInformation {
             label: signature.label,
             documentation: None,
@@ -112,7 +138,7 @@ pub(super) fn local_signature_help_at_offset(ast: &Program, source: &str, offset
         }],
         active_signature: Some(0),
         active_parameter: signature.active_parameter,
-    })
+    }
 }
 
 /// Return the local function signature associated with the innermost call containing an offset.

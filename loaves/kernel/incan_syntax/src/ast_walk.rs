@@ -42,6 +42,17 @@ where
         .any(|decl| declaration_has_expr(decl, &mut visit))
 }
 
+/// Visit expressions with their exact source spans, using the same scope and ordering as the program walk.
+pub fn any_spanned_expr_in_program<F>(program: &Program, mut pred: F) -> bool
+where
+    F: FnMut(&Expr, Span) -> bool,
+{
+    program
+        .declarations
+        .iter()
+        .any(|decl| declaration_has_expr(decl, &mut |expr, span| span.is_some_and(|span| pred(expr, span))))
+}
+
 /// Visit one already parsed declaration with the same expression coverage and ordering as a program walk. Signature
 /// influence producers use this boundary to retain one source contribution without cloning or reparsing its owner.
 pub fn any_expr_in_declaration<F>(declaration: &Spanned<Declaration>, mut pred: F) -> bool

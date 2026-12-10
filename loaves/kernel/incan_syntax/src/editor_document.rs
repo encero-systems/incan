@@ -116,6 +116,20 @@ pub struct RustCall {
     pub has_receiver: bool,
 }
 
+/// The editor display of one checked callable occurrence and, for an invocation, its argument list.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CallableSurface {
+    /// The callee or value token receiving hover.
+    pub token: HirSourceSpan,
+    /// The invocation from the opening through the closing argument parenthesis, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<HirSourceSpan>,
+    /// Caller-facing signature, including parameter names, separators, and omission.
+    pub label: String,
+    /// Parameter labels in declaration order, without the separator markers.
+    pub parameters: Vec<String>,
+}
+
 /// Which checked fact a preview renders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,6 +207,9 @@ pub struct EditorDocument {
     pub rust_symbols: Vec<RustSymbol>,
     /// Every checked Rust call, in span order.
     pub rust_calls: Vec<RustCall>,
+    /// Checked rich callable signatures at their display sites. Older documents leave the list empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callable_surfaces: Vec<CallableSurface>,
     /// The rendered previews, in span order; empty for an authored document.
     pub previews: Vec<Preview>,
 }
@@ -203,6 +220,7 @@ impl EditorDocument {
     pub fn into_authored(mut self) -> Self {
         self.state = DocumentState::Authored;
         self.previews.clear();
+        self.callable_surfaces.clear();
         self
     }
 }

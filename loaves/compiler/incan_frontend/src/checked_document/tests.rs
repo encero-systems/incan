@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use incan_syntax::editor_document::{DocumentState, EditorDocument, Occurrence, PreviewKind};
 
 use super::editor_document;
-use crate::diagnostics::SourcePositionIndex;
+use crate::diagnostics::{CompileError, SourcePositionIndex};
 use crate::parsed_module::ParsedModule;
 use crate::typechecker::TypeChecker;
 use crate::{lexer, parser};
@@ -16,7 +16,7 @@ const SOURCE: &str = "def private_helper() -> int:\n    return 1\n\npub def tota
                       private_helper()\n    count = count + 1\n    return count\n";
 
 /// Check `source` as the module `main`: its document, and whether the check passed.
-fn document_of(source: &str) -> Result<(EditorDocument, bool), String> {
+fn document_of(source: &str) -> Result<(EditorDocument, Result<(), Vec<CompileError>>), String> {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let ast = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let module = ParsedModule {
@@ -30,8 +30,8 @@ fn document_of(source: &str) -> Result<(EditorDocument, bool), String> {
     };
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
-    let passed = checker.check_test_program(&module.ast).is_ok();
-    Ok((editor_document(&module, &checker), passed))
+    let result = checker.check_test_program(&module.ast);
+    Ok((editor_document(&module, &checker), result))
 }
 
 /// The occurrences exactly on the `nth` appearance of `token` in `source`.
@@ -50,8 +50,8 @@ fn on<'a>(document: &'a EditorDocument, source: &str, token: &str, nth: usize) -
 /// priority the editor's lookup order gives them, and only the private function's name is flagged.
 #[test]
 fn occurrences_keep_the_editor_lookup_order() -> Result<(), String> {
-    let (document, passed) = document_of(SOURCE)?;
-    assert!(passed);
+    let (document, result) = document_of(SOURCE)?;
+    result.map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(document.state, DocumentState::Checked);
     let declared = on(&document, SOURCE, "private_helper", 0);
     let helper = declared
@@ -90,12 +90,38 @@ fn occurrences_keep_the_editor_lookup_order() -> Result<(), String> {
     Ok(())
 }
 
+/// Check that a rich invocation and a function item read publish the parameters the checker accepted.
+#[test]
+fn rich_callable_editor_surfaces_preserve_the_checked_signature() -> Result<(), String> {
+    let source = r#"def render(text: str, /, *, limit: int = 2) -> str:
+    return text
+
+def run() -> str:
+    held = render
+    first = render("hello", limit=3)
+    return held(first)
+"#;
+    let (document, result) = document_of(source)?;
+    result.map_err(|errors| format!("{errors:?}"))?;
+    let expected = "(text: str, /, *, limit: int = ...) -> str";
+    let call = document
+        .callable_surfaces
+        .iter()
+        .find(|site| site.arguments.is_some() && site.label.starts_with("render("))
+        .ok_or("missing checked render invocation")?;
+    assert_eq!(call.label, format!("render{expected}"));
+    assert_eq!(call.parameters, ["text: str", "limit: int = ..."]);
+    assert!(document.callable_surfaces.iter().any(|site| site.label == expected));
+    assert!(document.into_authored().callable_surfaces.is_empty());
+    Ok(())
+}
+
 /// A module whose check failed keeps the failing checker's occurrences and withholds every checked preview.
 #[test]
 fn an_authored_document_keeps_facts_and_withholds_previews() -> Result<(), String> {
     let source = "pub def overlay_wrong_type() -> int:\n    return \"wrong\"\n";
-    let (document, passed) = document_of(source)?;
-    assert!(!passed);
+    let (document, result) = document_of(source)?;
+    assert!(result.is_err());
     let authored = document.into_authored();
     assert_eq!(authored.state, DocumentState::Authored);
     assert!(authored.previews.is_empty());

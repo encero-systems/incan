@@ -86,7 +86,7 @@ use hovers_and_symbols::{
     source_markdown_hover, source_surface_hover,
 };
 use incan_syntax::editor_document::{
-    EditorDocument, Occurrence, ParseContext, Preview, PreviewKind, RustBinding, RustCall, RustSymbol,
+    CallableSurface, EditorDocument, Occurrence, ParseContext, Preview, PreviewKind, RustBinding, RustCall, RustSymbol,
 };
 use incan_syntax::editor_loaves::{EditorLoaves, MemberKind};
 use scoped_symbol_contexts::active_scoped_symbol_completions;
@@ -156,6 +156,8 @@ struct CheckedIdentitySnapshot {
     occurrences: Vec<Occurrence>,
     /// Every checked Rust call, in span order.
     rust_calls: Vec<RustCall>,
+    /// Checked callable displays for this document's source and invocation ranges.
+    callable_surfaces: Vec<CallableSurface>,
     /// The file each identity origin names, read only when a definition is asked for.
     declaration_sources: BTreeMap<SymbolOrigin, PathBuf>,
     /// The document's logical module path, which its own declarations name as their origin.

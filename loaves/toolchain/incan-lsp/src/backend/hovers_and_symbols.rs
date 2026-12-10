@@ -213,12 +213,35 @@ pub(super) fn resolved_value_hover(
             Some(*span),
         )));
     }
+    let callable = doc
+        .checked_identities
+        .callable_surfaces
+        .iter()
+        .filter(|site| site.token.start <= offset && offset < site.token.end)
+        .min_by_key(|site| {
+            (
+                site.token.end.saturating_sub(site.token.start),
+                site.arguments.is_some(),
+            )
+        });
     if let Some(preview) = preview_at(&doc.previews, PreviewKind::StoredCallable, offset) {
+        let markdown = callable.map_or_else(
+            || preview.markdown.clone(),
+            |site| format!("```incan\n{}\n```\n\n{}", site.label, preview.markdown),
+        );
         return Some(ResolvedValueHover::Ready(source_markdown_hover(
             &doc.source,
-            preview.markdown.clone(),
+            markdown,
             Some(preview.span),
         )));
+    }
+    if let Some(site) = callable {
+        let hover = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset)
+            .map(|occurrence| checked_identity_hover(&doc.source, &occurrence, Some(&site.label)))
+            .unwrap_or_else(|| {
+                source_markdown_hover(&doc.source, format!("```incan\n{}\n```", site.label), Some(site.token))
+            });
+        return Some(ResolvedValueHover::Ready(hover));
     }
     if let Some(occurrence) = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset) {
         return Some(if occurrence.private_function {

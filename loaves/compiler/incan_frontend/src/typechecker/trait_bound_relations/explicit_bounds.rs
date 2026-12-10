@@ -44,8 +44,6 @@ impl TypeChecker {
 
     /// Render the caller-visible names and omission contract for a checked callable bound mismatch.
     pub(in crate::typechecker) fn diagnostic_callable_argument(&self, ty: &ResolvedType, show_shape: bool) -> String {
-        use crate::ast::ParamKind;
-
         let signature = ty.stored_callable_signature().unwrap_or(ty);
         let ResolvedType::Function(parameters, result) = signature else {
             return self.diagnostic_type(ty);
@@ -53,27 +51,7 @@ impl TypeChecker {
         if !show_shape {
             return self.diagnostic_type(ty);
         }
-        let positional_end = parameters
-            .iter()
-            .rposition(|slot| slot.kind == ParamKind::PositionalOnly);
-        let mut previous = None;
-        let mut entries = Vec::with_capacity(parameters.len());
-        for (index, slot) in parameters.iter().enumerate() {
-            if slot.kind.starts_bare_keyword_group(previous) {
-                entries.push("*".to_owned());
-            }
-            let prefix = slot.kind.rest_prefix();
-            let mutable = if slot.is_mut { "mut " } else { "" };
-            let name = slot.name().map_or_else(String::new, |name| format!("{name}: "));
-            let ty = self.diagnostic_type(&slot.ty);
-            let default = if slot.has_default { " = ..." } else { "" };
-            entries.push(format!("{mutable}{prefix}{name}{ty}{default}"));
-            if positional_end == Some(index) {
-                entries.push("/".to_owned());
-            }
-            previous = Some(slot.kind);
-        }
-        let argument_list = entries.join(", ");
+        let (argument_list, _) = crate::symbols::render_callable_parameters(parameters, |ty| self.diagnostic_type(ty));
         let result = self.diagnostic_type(result);
         let surface = format!("({argument_list}) -> {result}");
         if ty.stored_callable_signature().is_some() {

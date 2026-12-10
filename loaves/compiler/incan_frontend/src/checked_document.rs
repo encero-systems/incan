@@ -3,6 +3,7 @@
 //! editor shows these rather than checking the document itself.
 
 pub mod api_markdown;
+mod callable_surfaces;
 pub mod editor_loaves;
 pub mod occurrences;
 pub mod previews;
@@ -46,6 +47,7 @@ pub fn editor_document(module: &ParsedModule, checker: &TypeChecker) -> EditorDo
         rusttypes,
         rust_symbols: rust_symbols(checker),
         rust_calls: rust_calls(type_info),
+        callable_surfaces: callable_surfaces::checked_callable_surfaces(module, type_info),
         previews: checked_previews(module, checker),
     }
 }
