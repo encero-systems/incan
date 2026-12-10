@@ -408,10 +408,10 @@ pub fn native_opaque_nominal(identity: &CanonicalSymbolId, arity: usize) -> Opti
 }
 
 /// The opaque nominals required by storage and checked external signatures (DD-0006), including their native type
-/// arguments. Each item retains its checked argument count; a callee's item path alone requires no value layout.
-/// An item held with two different argument counts has no single layout and is left out; its uses refuse.
+/// arguments. Each item retains the largest argument count its checked uses supply as the opaque template's arity.
+/// Individual applications still hold their own arguments, including any omitted declaration defaults.
 pub fn held_rust_items(modules: &[BodyIrModule]) -> Vec<NominalDeclaration> {
-    let mut arities = std::collections::BTreeMap::<String, Option<usize>>::new();
+    let mut arities = std::collections::BTreeMap::<String, usize>::new();
     let mut record = |ty: &IncanType| record_held_rust_items(ty, &mut arities);
     for module in modules {
         for callable in &module.loaf_callables {
@@ -442,7 +442,7 @@ pub fn held_rust_items(modules: &[BodyIrModule]) -> Vec<NominalDeclaration> {
     }
     arities
         .into_iter()
-        .filter_map(|(path, arity)| native_opaque_nominal(&rust_item_identity(&path)?, arity?))
+        .filter_map(|(path, arity)| native_opaque_nominal(&rust_item_identity(&path)?, arity))
         .collect()
 }
 
@@ -466,7 +466,7 @@ pub fn constructed_rust_field_items(
             }
         }
     }
-    let mut arities = std::collections::BTreeMap::<String, Option<usize>>::new();
+    let mut arities = std::collections::BTreeMap::<String, usize>::new();
     for layout in layouts {
         if native_opaque_name(&layout.canonical).is_some_and(|path| constructed.contains(&path)) {
             for ty in &layout.field_types {
@@ -476,7 +476,7 @@ pub fn constructed_rust_field_items(
     }
     arities
         .into_iter()
-        .filter_map(|(path, arity)| native_opaque_nominal(&rust_item_identity(&path)?, arity?))
+        .filter_map(|(path, arity)| native_opaque_nominal(&rust_item_identity(&path)?, arity))
         .filter(|item| !held.iter().any(|known| known.canonical == item.canonical))
         .collect()
 }
@@ -532,7 +532,7 @@ pub(super) fn record_held_rust_frame(body: &Body, record: &mut impl FnMut(&Incan
 }
 
 /// Record the Rust items `ty` names anywhere inside it: a type a Rust value carries is named by its item's path.
-pub fn record_held_rust_items(ty: &IncanType, arities: &mut std::collections::BTreeMap<String, Option<usize>>) {
+pub fn record_held_rust_items(ty: &IncanType, arities: &mut std::collections::BTreeMap<String, usize>) {
     match ty {
         IncanType::Named(name) => note_held_rust_item(name, 0, arities),
         IncanType::Generic { base, args } => {
@@ -556,23 +556,15 @@ pub fn record_held_rust_items(ty: &IncanType, arities: &mut std::collections::BT
     }
 }
 
-/// Note one Rust item a type names with its written argument count; a second, different count unsets it.
-pub(super) fn note_held_rust_item(
-    path: &str,
-    arity: usize,
-    arities: &mut std::collections::BTreeMap<String, Option<usize>>,
-) {
+/// Note the largest argument count this Rust owner must admit across its held applications.
+pub(super) fn note_held_rust_item(path: &str, arity: usize, arities: &mut std::collections::BTreeMap<String, usize>) {
     if rust_item_identity(path).is_none() {
         return;
     }
     arities
         .entry(path.to_owned())
-        .and_modify(|known| {
-            if *known != Some(arity) {
-                *known = None;
-            }
-        })
-        .or_insert(Some(arity));
+        .and_modify(|known| *known = (*known).max(arity))
+        .or_insert(arity);
 }
 
 /// The canonical identity of a metadata-selected Rust item (`std::sync::Arc`). Native slice methods use the internal

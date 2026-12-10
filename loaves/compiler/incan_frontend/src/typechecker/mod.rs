@@ -123,6 +123,8 @@ pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_
 mod undetermined_type_params;
 mod union_member_identity;
 mod untyped_expressions;
+mod vocabulary_helpers;
+pub use vocabulary_helpers::VocabularyPackage;
 mod web_routes;
 
 pub use const_eval::ConstValue;
@@ -544,6 +546,8 @@ struct CheckingNominalScope {
 /// Collect and check a program while retaining accepted semantic facts for Body IR and analysis consumers.
 #[derive(Default)]
 pub struct TypeChecker {
+    /// Authored modules belonging to the vocabulary producer's public package.
+    vocabulary_package: Option<Arc<vocabulary_helpers::VocabularyPackage>>,
     /// The invocation being checked while a closure's deferred expression has its own declaration.
     deferred_callable: Option<CanonicalSymbolId>,
     /// The active source package's declared persistent-record namespace; compiler ownership remains separate.

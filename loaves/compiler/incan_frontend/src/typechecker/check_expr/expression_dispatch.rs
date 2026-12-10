@@ -18,6 +18,15 @@ impl TypeChecker {
     /// resolved its callee, its arguments for `mut` parameters whose changes reach the caller are recorded for the
     /// module-level `INCAN-T0117` decision.
     pub fn check_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
+        if self
+            .type_info
+            .expressions
+            .vocabulary_helper_tokens
+            .contains_key(&expr.span)
+        {
+            self.record_expr_type(expr.span, ResolvedType::Bytes);
+            return ResolvedType::Bytes;
+        }
         self.refuse_mut_params_held_in(expr);
         let namespace_positions = self.enter_namespace_positions(expr);
         let ty = match &expr.node {

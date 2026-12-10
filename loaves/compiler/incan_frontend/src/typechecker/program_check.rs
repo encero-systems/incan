@@ -470,13 +470,20 @@ impl TypeChecker {
         if scope.is_none_or(|scope| scope == self.symbols.next_scope_index()) {
             return self.type_info.reused_callable_bodies.contains_key(&span);
         }
+        self.discard_callable_body(span);
+        false
+    }
+
+    /// Drop a refused scalar replay before checking the current body under the validated declaration.
+    pub(in crate::typechecker) fn discard_callable_body(&mut self, span: Span) {
+        self.callable_final_record_reuse.remove(&span);
+        self.selected_local_records.remove(&span);
         self.type_info.reused_callable_scopes.remove(&span);
         if let Some(body) = self.type_info.reused_callable_bodies.remove(&span) {
             self.type_info
                 .reused_callable_contexts
                 .retain(|(_, owner, _)| Some(owner) != body.canonical.as_ref());
         }
-        false
     }
 
     /// Retain layout and trait facts after body checking without publishing a nominal snapshot yet. Native module

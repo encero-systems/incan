@@ -379,7 +379,7 @@ def prepare_local(
             record_work(Operation.EngineLease, view, pinning)
             restoring = begin_work()
             # A unit whose shared carrier is gone is linked again by the engine.
-            if not restore_program(store, unit, for_execution=command == "run")?:
+            if not restore_program(store, unit, for_execution=command == "run", entry=source.0)?:
                 return Ok(LocalExecution.Miss)
             record_work(Operation.EngineUnit, unit.identity, restoring)
             record_work(Operation.EngineSelect, view, selecting)

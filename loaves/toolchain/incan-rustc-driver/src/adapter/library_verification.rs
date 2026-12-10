@@ -269,9 +269,14 @@ pub(super) fn verify_library_enum(tcx: TyCtxt<'_>, value: &crate::plan::EnumDecl
         if variant.name.as_str() != planned.name || variant.fields.len() != planned.fields.len() {
             return Err(invalid("unsupported stdlib enum variant differs from metadata"));
         }
-        for (field, ty) in variant.fields.iter().zip(&planned.fields) {
-            if field.ty(tcx, arguments).skip_normalization() != crate::types::native_type(tcx, ty)? {
-                return Err(invalid("unsupported stdlib enum payload differs from metadata"));
+        for (slot, (field, ty)) in variant.fields.iter().zip(&planned.fields).enumerate() {
+            let native = field.ty(tcx, arguments).skip_normalization();
+            let retained = crate::types::native_type(tcx, ty)?;
+            if native != retained {
+                return Err(invalid(&format!(
+                    "unsupported stdlib enum payload differs from metadata at {} slot {slot}: native {native}, retained {retained}",
+                    variant.name
+                )));
             }
         }
     }

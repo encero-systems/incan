@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use incan_lang::lang::conventions::{ENTRYPOINT_NAME, RESERVED_COMPILER_NAME_PREFIX};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_lang::lang::stdlib;
 
@@ -19,7 +20,7 @@ use incan_frontend::ast::{Declaration, ImportKind, ImportPath, Program};
 use incan_frontend::module::{
     MissingSourceModule, SourceModuleImportResolution, SourceModuleRef, canonicalize_source_module_segments,
     logical_module_segments_from_file, logical_source_import_candidates, resolve_program_source_imports,
-    resolve_source_module_import_from_source_file, resolve_source_module_path, self_import_diagnostic_message,
+    resolve_source_module_import_from_source_file, resolve_standard_source_module, self_import_diagnostic_message,
 };
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::{diagnostics, typechecker};
@@ -37,24 +38,31 @@ pub fn collect_modules_detailed_with_session(
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_driver::collect_modules", input = %path.display())
             .entered();
-    let path_segments = entry_module_segments(&session.source_root, &path);
+    let path_segments = entry_module_segments(session, &path);
     collect_modules_detailed_with_session_at_path(path, session, path_segments)
 }
 
 /// The logical module identity of a command's entry file.
 ///
-/// An entry under the source root is the module its path names there. A test or alternate entry must not claim
-/// `main` and collide with an imported `main.incn`: an entry outside the source root, such as a test module under
-/// `tests/`, is named relative to its own directory, as the sibling modules it imports are, so a test that imports
-/// the project's `main` module (`from main import greeting`) stays a module of its own. An entry whose name is only
-/// a directory entrypoint (`mod.incn`, `__init__.incn`) outside the source root is `main`.
-pub fn entry_module_segments(source_root: &Path, path: &Path) -> Vec<String> {
-    logical_module_segments_from_file(source_root, path).unwrap_or_else(|| {
-        path.parent()
-            .and_then(|directory| logical_module_segments_from_file(directory, path))
-            .filter(|segments| !segments.is_empty())
-            .unwrap_or_else(|| vec!["main".to_string()])
-    })
+/// The entry and its neighbors outside the source root have their own internal namespace. Use the same
+/// project-relative directories for both so sibling imports retain their scope, and keep `crate` paths in the source
+/// root's namespace even when the entry and the imported module have the same filename.
+pub fn entry_module_segments(session: &CompilationSession, path: &Path) -> Vec<String> {
+    logical_module_segments_from_file(&session.source_root, path)
+        .unwrap_or_else(|| alternate_module_segments(session, path, &[ENTRYPOINT_NAME.to_string()]))
+}
+
+/// Name a file with no source-root module path, retaining its directory within the project where available.
+fn alternate_module_segments(session: &CompilationSession, path: &Path, fallback: &[String]) -> Vec<String> {
+    let segments = logical_module_segments_from_file(&session.unit().project_root, path)
+        .or_else(|| {
+            path.parent()
+                .and_then(|directory| logical_module_segments_from_file(directory, path))
+        })
+        .filter(|segments| !segments.is_empty());
+    let mut qualified = vec![RESERVED_COMPILER_NAME_PREFIX.to_string()];
+    qualified.extend_from_slice(segments.as_deref().unwrap_or(fallback));
+    qualified
 }
 
 /// Collect one source graph while preserving the caller-proven logical identity of its entry module.
@@ -123,7 +131,7 @@ pub fn collect_source_graph_reads(
     path: PathBuf,
     session: &CompilationSession,
 ) -> (SourceGraphReads, Result<Vec<ParsedModule>, CliDiagnosticFailure>) {
-    let path_segments = entry_module_segments(&session.source_root, &path);
+    let path_segments = entry_module_segments(session, &path);
     let module_name = path_segments.join("_");
     let mut reads = SourceGraphReads::default();
     let collected = collect_modules_detailed_from_seeds(
@@ -143,7 +151,7 @@ pub fn source_file_surface(
     path: PathBuf,
     session: &CompilationSession,
 ) -> Result<(SourceFileSurface, ParsedModule), CliDiagnosticFailure> {
-    let path_segments = entry_module_segments(&session.source_root, &path);
+    let path_segments = entry_module_segments(session, &path);
     let module_name = path_segments.join("_");
     let file_path = path.to_string_lossy().to_string();
     let base_dir = path.parent().unwrap_or(Path::new("."));
@@ -390,8 +398,14 @@ fn collect_file(
     let mut missing_modules = Vec::new();
     let import_reads =
         tracing::trace_span!(target: "incan::invocation", "incan_driver::collect_file_imports").entered();
-    for resolved in resolve_program_source_imports(&ast, current_base, Some(&session.source_root)) {
+    let import_root = source_import_root(session, file_path_obj);
+    for mut resolved in resolve_program_source_imports(&ast, current_base, Some(import_root)) {
         let span = resolved.span;
+        if let SourceModuleImportResolution::Stdlib { module_path } = &resolved.resolution
+            && let Some(module_ref) = own_standard_module(session, module_path, &mut resolved.probed)
+        {
+            resolved.resolution = SourceModuleImportResolution::Local(module_ref);
+        }
         for absent in resolved.probed {
             if !reads.absent.contains(&absent) {
                 reads.absent.push(absent.clone());
@@ -399,12 +413,6 @@ fn collect_file(
             surface.absent.push(absent);
         }
         let module_ref = match resolved.resolution {
-            SourceModuleImportResolution::Stdlib { module_path } => {
-                let Some(module_ref) = own_standard_module(session, &module_path) else {
-                    continue;
-                };
-                module_ref
-            }
             SourceModuleImportResolution::Local(module_ref) => module_ref,
             SourceModuleImportResolution::SelfImport {
                 module_ref,
@@ -429,10 +437,14 @@ fn collect_file(
                 missing_modules.push(diagnostics::errors::source_module_outside_root(&spelling, span));
                 continue;
             }
-            SourceModuleImportResolution::External => continue,
+            SourceModuleImportResolution::Stdlib { .. } | SourceModuleImportResolution::External => continue,
         };
         let dep_path_str = module_ref.file_path.to_string_lossy().to_string();
-        let dep_segments = canonicalize_source_module_segments(&module_ref.path_segments);
+        let dep_segments = if module_ref.in_source_root {
+            canonicalize_source_module_segments(&module_ref.path_segments)
+        } else {
+            alternate_module_segments(session, &module_ref.file_path, &module_ref.path_segments)
+        };
         let dep_name = dep_segments.join("_");
         surface.modules.push(module_ref.file_path.clone());
         seeds.push((dep_path_str, dep_name, dep_segments));
@@ -462,6 +474,22 @@ fn collect_file(
         seeds,
         surface,
     })
+}
+
+/// Generated vocabulary adapters can import an entry outside the authored source root.
+/// The entry and its imports still use the same source root as the rest of the Loaf.
+fn source_import_root<'a>(session: &'a CompilationSession, source: &Path) -> &'a Path {
+    let unit = session.unit();
+    if unit.vocabulary
+        && source == unit.source
+        && unit
+            .vocab_entry
+            .as_ref()
+            .is_some_and(|entry| !unit.project_root.join(entry).starts_with(&session.source_root))
+    {
+        return &unit.project_root;
+    }
+    &session.source_root
 }
 
 /// Respell each project-local import of a module the project's shared library provides as an import of that
@@ -524,13 +552,17 @@ fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: 
 
 /// The physical source module a standard package's own `std.<root>.…` import names, when the session is that
 /// package and the root is one of its own.
-fn own_standard_module(session: &CompilationSession, module_path: &[String]) -> Option<SourceModuleRef> {
+fn own_standard_module(
+    session: &CompilationSession,
+    module_path: &[String],
+    probes: &mut Vec<PathBuf>,
+) -> Option<SourceModuleRef> {
     let policy = session.own_standard_package()?;
     let root = module_path.get(1)?;
     if !policy.namespace_roots.contains(&root.as_str()) {
         return None;
     }
-    resolve_source_module_path(&session.source_root, &module_path[1..])
+    resolve_standard_source_module(&session.source_root, &module_path[1..], probes)
 }
 
 /// Refuse an import of a source module that no file defines, naming each file that would define it relative to the

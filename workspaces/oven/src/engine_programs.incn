@@ -240,7 +240,12 @@ pub def obtain(
             Some(unit) =>
                 standalone = manifest_free_capture(captured)
                 current = not standalone and selected_program_handle(selected)? == Some(handle)
-                if (standalone or current) and restore_program(store, unit, console, prepared is None, for_execution)?:
+                entry = match captured:
+                    Some(epoch) if len(epoch.roots) == 1 => epoch.roots[0]
+                    _ => ""
+                if (standalone or current) and restore_program(
+                    store, unit, console, prepared is None, for_execution, entry,
+                )?:
                     mut restored: Option[RestoredProgramSelection] = None
                     if current:
                         restored = Some(RestoredProgramSelection(snapshot=selected, handle=handle, unit=unit))
@@ -268,7 +273,7 @@ pub def obtain(
             # A miss in the held request view cannot be replaced by another variant of that same Unit.
             if (
                 len(epoch.declarations) == 0 and view_retry is None
-                and restore_program(store, unit, console, for_execution=for_execution)?
+                and restore_program(store, unit, console, for_execution=for_execution, entry=epoch.roots[0])?
             ):
                 register_indexed_program(store, epoch, unit)?
                 return Ok(ProgramOutcome(code=0, unit=Some(unit), console=console, epoch_reads=epoch_reads))

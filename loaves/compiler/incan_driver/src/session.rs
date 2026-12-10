@@ -337,11 +337,18 @@ impl CompilationSession {
     /// Admit the selected toolchain's frozen record sets into the same index used for request-selected Rust facts.
     pub fn with_rust_facts(mut self, setup: &RustFactsSetup) -> CliResult<Self> {
         for cache in &setup.caches {
-            let decoded =
-                LoafIndex::read_rust_abi_cache(cache).map_err(|error| CliError::failure(error.to_string()))?;
-            Arc::make_mut(&mut self.loaves).add_rust_abi_cache(decoded);
+            Arc::make_mut(&mut self.loaves)
+                .admit_rust_abi_cache(cache)
+                .map_err(|error| CliError::failure(error.to_string()))?;
         }
-        Arc::make_mut(&mut self.loaves).declare_rust_crates(self.unit.rust_crates.iter().cloned());
+        let loaves = Arc::make_mut(&mut self.loaves);
+        loaves.declare_rust_crates(self.unit.rust_crates.iter().cloned());
+        loaves.bind_rust_crates(
+            self.unit
+                .externs
+                .iter()
+                .map(|native| (native.name.as_str(), native.path.as_path())),
+        );
         Ok(self)
     }
 

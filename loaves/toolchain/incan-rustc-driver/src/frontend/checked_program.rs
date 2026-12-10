@@ -189,17 +189,14 @@ pub(super) fn runtime_declarations(
 
 /// Collect a test unit's modules again with each checked file read from `sources`: the test file with its conftests
 /// and its generated case entries (`crate::test_cases`), and in a batch the other modules and hosting conftests. The
-/// test module keeps its logical identity, as ordinary collection gives it; outside the source root, a batch's entry
-/// module is spelled from the batch's frame, as the modules it imports are (`crate::test_batch`).
+/// test module keeps the logical identity ordinary source collection gives it. Generated paths in a batch are
+/// relative to the file, so they resolve in the same project-relative namespace as authored imports.
 pub(crate) fn collect_test_entries(
     path: &Path,
     sources: Vec<(PathBuf, String)>,
-    frame: Option<&Path>,
     session: &CompilationSession,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
-    let segments = incan_frontend::module::logical_module_segments_from_file(&session.source_root, path)
-        .or_else(|| frame.and_then(|frame| incan_frontend::module::logical_module_segments_from_file(frame, path)))
-        .unwrap_or_else(|| vec!["main".to_string()]);
+    let segments = incan_driver::modules::entry_module_segments(session, path);
     let overlay: std::collections::HashMap<PathBuf, String> = sources.into_iter().collect();
     incan_driver::modules::collect_document_modules(path.to_path_buf(), session, segments, &overlay)
 }

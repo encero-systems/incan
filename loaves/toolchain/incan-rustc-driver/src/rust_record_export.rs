@@ -1,5 +1,6 @@
 //! Prepare the bounded native declaration set for a compiler graph activation.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,11 +12,12 @@ use incan_driver::session::{CompilationSession, RustFactsSetup};
 use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::loaf_index::LoafIndex;
-use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts, rust_signature_row};
+use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
+use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc};
 use internal_models_native::library_declaration_rows::{LibraryDeclarationRow, encode_library_declaration};
 use serde::Serialize;
 
-use crate::rust_facts::RustcFacts;
+use crate::rust_facts::{RustcFacts, TypeRouteDemand};
 
 /// One selected slot and its signature-side record, with the provenance of the winning lookup.
 #[derive(Serialize)]
@@ -48,11 +50,21 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         })
         .map_err(|error| error.message)?;
     let paths = rust_paths(&unit, &session)?;
-    let uncovered = session.uncovered_rust_paths(&paths).map_err(|error| error.message)?;
-    let mut inventory = paths;
-    inventory.extend(uncovered.iter().cloned());
-    inventory.extend(session.loaves().published_rust_record_paths()?);
-    let native = if uncovered.is_empty() {
+    let mut uncovered = session.uncovered_rust_paths(&paths).map_err(|error| error.message)?;
+    uncovered.extend(uncovered_signature_paths(
+        session.loaves(),
+        &paths,
+        &dependencies.externs,
+    ));
+    let routes = type_route_demand(
+        session.loaves(),
+        &paths,
+        &uncovered,
+        &unit.rust_crates,
+        &dependencies.externs,
+    );
+    session.loaves().validate_demands()?;
+    let native = if uncovered.is_empty() && routes.missing.is_empty() && routes.types.is_empty() {
         NativeFacts::new()
     } else {
         let reader = RustcFacts {
@@ -61,8 +73,11 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             externs: dependencies.externs,
             search: dependencies.directories,
         };
-        reader.extract_paths(&uncovered)?
+        reader.extract_paths(&uncovered, &paths, routes)?
     };
+    let mut inventory = paths;
+    inventory.extend(uncovered.iter().cloned());
+    inventory.extend(session.loaves().published_rust_record_paths()?);
     inventory.extend(native.items.keys().filter(|path| !path.starts_with('\0')).cloned());
     let directory = Path::new(output);
     let payload = directory.join("facts.rustabi");
@@ -71,6 +86,128 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     Arc::make_mut(&mut index).add_rust_fact_cache(&uncovered, LoafIndex::read_rust_abi_cache(&payload)?);
     write_slots(&index, &inventory, directory)?;
     Ok(())
+}
+
+/// Collect selector demand without changing the source-visible import scope. Only an unbound nominal or
+/// the first facts of a declared crate can require public names from another bound crate.
+fn type_route_demand<'a>(
+    index: &'a LoafIndex,
+    paths: &BTreeSet<String>,
+    uncovered: &BTreeSet<String>,
+    declared: &BTreeSet<String>,
+    externs: &[(String, PathBuf)],
+) -> TypeRouteDemand<'a> {
+    let types = RefCell::new(BTreeSet::new());
+    for path in paths {
+        index.observe_rust_type_names(path, |definition, id| {
+            types.borrow_mut().insert((definition.to_owned(), id));
+        });
+    }
+    let mut types = types.into_inner();
+    let native_roots = uncovered.iter().filter_map(|path| {
+        let (root, _) = path.split_once("::")?;
+        (!matches!(root, "std" | "core" | "alloc")).then_some(root)
+    });
+    let mut native_roots = native_roots.peekable();
+    if types.is_empty() && native_roots.peek().is_none() {
+        return TypeRouteDemand {
+            index,
+            types,
+            missing: BTreeSet::new(),
+        };
+    }
+
+    let known = index.rust_public_roots().collect::<std::collections::BTreeMap<_, _>>();
+    types.retain(|(definition, id)| {
+        !definition.split_once("::").is_some_and(|(root, _)| {
+            known
+                .get(root)
+                .is_some_and(|known| known.crate_id == id.crate_id && known.paths.contains_key(id))
+        })
+    });
+    let lacks_names = native_roots.any(|root| !known.contains_key(root));
+    let missing = if types.is_empty() && !lacks_names {
+        BTreeSet::new()
+    } else {
+        externs
+            .iter()
+            .map(|(root, _)| root)
+            .filter(|root| declared.contains(root.as_str()) && !known.contains_key(root.as_str()))
+            .cloned()
+            .collect()
+    };
+    types.retain(|(path, id)| {
+        !missing.is_empty()
+            || index
+                .select_rust_type(path, *id)
+                .is_some_and(|path| index.rust_abi_item(&path).is_none())
+    });
+    TypeRouteDemand { index, types, missing }
+}
+
+/// Follow callable surfaces already admitted from a linked library. The checker may need a foreign receiver's
+/// methods without any authored import of its type. Only those missing paths enter the bounded rustc session.
+fn uncovered_signature_paths(
+    index: &LoafIndex,
+    authored: &BTreeSet<String>,
+    externs: &[(String, PathBuf)],
+) -> BTreeSet<String> {
+    let roots = externs.iter().map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();
+    let mut paths = BTreeSet::new();
+    for path in authored {
+        let Some((root, _)) = path.split_once("::") else {
+            continue;
+        };
+        if !index.has_linked_rust_abi(root) {
+            continue;
+        }
+        let Some(metadata) = index.rust_abi_item(path) else {
+            continue;
+        };
+        match &metadata.kind {
+            RustItemKind::Function(function) => signature_paths(function, &roots, &mut paths),
+            RustItemKind::Type(info) => {
+                for method in &info.methods {
+                    signature_paths(&method.signature, &roots, &mut paths);
+                }
+                if let Some(target) = &info.alias_target {
+                    type_paths(target, &roots, &mut paths);
+                }
+            }
+            RustItemKind::Trait(info) => {
+                for item in &info.items {
+                    if let RustTraitAssoc::Function { signature, .. } = item {
+                        signature_paths(signature, &roots, &mut paths);
+                    }
+                }
+            }
+            RustItemKind::Constant { type_display } => type_paths(type_display, &roots, &mut paths),
+            _ => {}
+        }
+    }
+    paths.retain(|path| index.rust_abi_item(path).is_none());
+    paths
+}
+
+/// Name the linked native types in a callable's checked argument and result displays.
+fn signature_paths(signature: &RustFunctionSig, roots: &BTreeSet<&str>, paths: &mut BTreeSet<String>) {
+    for parameter in &signature.params {
+        type_paths(&parameter.type_display, roots, paths);
+    }
+    type_paths(&signature.return_type, roots, paths);
+}
+
+/// Collect crate-qualified names from a checked display. Rustc resolves these candidates against the exact
+/// native bindings, including rejecting paths that do not name a source-visible item.
+fn type_paths(display: &str, roots: &BTreeSet<&str>, paths: &mut BTreeSet<String>) {
+    for token in display.split(|ch: char| !(ch == ':' || ch == '_' || ch.is_alphanumeric())) {
+        let path = token.trim_matches(':');
+        if let Some((root, _)) = path.split_once("::")
+            && roots.contains(root)
+        {
+            paths.insert(path.to_owned());
+        }
+    }
 }
 
 /// Read the import demand of the exact source collection the checker uses, including test overlays.
@@ -86,13 +223,8 @@ fn rust_paths(unit: &UnitDescription, session: &CompilationSession) -> Result<BT
         let entry = unit.source.canonicalize().map_err(|error| error.to_string())?;
         let collected = crate::test_unit::collect(unit, session)?;
         if collected.sources.iter().any(|(path, _)| path == &entry) {
-            let generated = crate::frontend::checked_program::collect_test_entries(
-                &entry,
-                collected.sources,
-                collected.frame.as_deref(),
-                session,
-            )
-            .map_err(|error| error.render_human())?;
+            let generated = crate::frontend::checked_program::collect_test_entries(&entry, collected.sources, session)
+                .map_err(|error| error.render_human())?;
             paths.extend(incan_driver::session::imported_rust_paths(&generated));
         }
     }
@@ -123,12 +255,12 @@ fn write_slots(
         if matches!(path.split("::").next(), Some("std" | "core" | "alloc")) {
             continue;
         }
-        let item = index.rust_abi_item(path);
-        let declaration = index.rust_abi_origin(path);
-        let selected = declaration.as_deref();
+        let lookup = index.rust_abi_record(path);
+        let item = lookup.as_ref().map(|lookup| &lookup.item);
+        let selected = lookup.as_ref().and_then(|lookup| lookup.declaration.as_ref());
         let slot = SelectedSlot {
             path,
-            item: item.as_deref(),
+            item,
             kind: selected.map(|record| record.definition.kind.name()),
             identity: selected.map(|record| record.definition.identity.as_str()),
             alias: selected
@@ -136,14 +268,15 @@ fn write_slots(
                 .map(|key| key.identity.as_str()),
             defining_library: selected.map(|record| record.defining_library.as_str()),
             exporting_library: selected.and_then(|record| record.exporting_library.as_deref()),
-            declaration_record: match (item.as_deref(), selected) {
-                (Some(item), Some(record))
+            declaration_record: match (lookup.as_ref(), selected) {
+                (Some(lookup), Some(record))
                     if incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none() =>
                 {
-                    Some(hex::encode(encode_library_declaration(
-                        &record.definition,
-                        rust_signature_row(record, item)?,
-                    )?))
+                    lookup
+                        .signature_row()?
+                        .map(|row| encode_library_declaration(&record.definition, row))
+                        .transpose()?
+                        .map(hex::encode)
                 }
                 _ => None,
             },

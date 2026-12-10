@@ -585,7 +585,8 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
     })
     .map_err(|error| error.message)?;
     if graph_body_output::uses_method_dispatch(&fields) {
-        let mut rows = graph_body_output::method_lookup_rows(&fields)
+        let exact_project_modules = graph_body_output::requests_exact_project_modules(path);
+        let mut rows = graph_body_output::method_lookup_rows(&fields, exact_project_modules)
             .filter(|rows| !rows.is_empty())
             .ok_or("ranked reader has no complete method lookup evidence")?;
         rows.sort_unstable();
@@ -593,7 +594,8 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
         let encoded = internal_models::encode_method_lookups(&rows)?;
         std::fs::write(output.join(internal_models_native::LOOKUP_FILE), encoded)?;
     }
-    let records = graph_body_output::encoded_body_value(&owner.facet, &fields).map_err(|refusal| refusal.reason)?;
+    let records =
+        graph_body_output::encoded_body_value(&owner.facet, &fields, false).map_err(|refusal| refusal.reason)?;
     std::fs::write(output.join("declaration.crumb"), &records.declaration)?;
     std::fs::write(output.join("local.crumb"), &records.local)?;
     std::fs::write(output.join("final.crumb"), &records.final_value)?;

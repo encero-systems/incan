@@ -1,0 +1,3 @@
+pub def message() -> str:
+    """Return the message owned by this alternate source tree."""
+    return "alternate entry"

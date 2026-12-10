@@ -43,6 +43,20 @@ pub(super) fn checked_attempt(
     let library = unit.kind == UnitKind::Library;
     let package_identity = unit.package.as_str();
     let observes_graph = request.graph_body_output.is_some();
+    let mut analyzed = analyzed_attempt(request, graph_body_records, library && request.collect_codegraph)?;
+    let body_ir_inputs_invocation = tracing::trace_span!(
+        target: "incan::invocation",
+        "incan_rustc_driver::prepare_body_ir_inputs"
+    )
+    .entered();
+    let manifest = analyzed.library_manifest(unit)?;
+    let mut requested = required_loaf_identities(&analyzed.modules, &analyzed.analysis, package_identity)?;
+    let checked_local = checked_local_identities(manifest.as_ref());
+    let (runtime_callable_bindings, runtime_binding_scopes) =
+        runtime_declarations(&analyzed.session, manifest.as_ref())?;
+    let resolved = analyzed.resolve_dependencies(request, &mut requested, &checked_local)?;
+    drop(body_ir_inputs_invocation);
+
     let AnalyzedAttempt {
         session,
         modules,
@@ -50,52 +64,7 @@ pub(super) fn checked_attempt(
         mut observers,
         mut analysis,
         entry,
-    } = analyzed_attempt(request, graph_body_records, library && request.collect_codegraph)?;
-    let body_ir_inputs_invocation = tracing::trace_span!(
-        target: "incan::invocation",
-        "incan_rustc_driver::prepare_body_ir_inputs"
-    )
-    .entered();
-    let manifest = match observers.publication.take() {
-        Some(publication) => Some(
-            publication
-                .library_manifest(
-                    &modules,
-                    &modules[entry],
-                    unit,
-                    &analysis,
-                    &session.contract_model_bundles,
-                )
-                .map_err(|error| error.to_string())?,
-        ),
-        None => None,
-    };
-    let mut requested = required_loaf_identities(&modules, &analysis, package_identity)?;
-    let checked_local = checked_local_identities(manifest.as_ref());
-    let (runtime_callable_bindings, runtime_binding_scopes) = runtime_declarations(&session, manifest.as_ref())?;
-    let inheritance = analysis
-        .receiver_selection(&modules, package_identity)
-        .map_err(|failure| request.receipt.diagnostic(failure))?;
-    requested.extend(inheritance.parents().iter().cloned());
-    let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
-        session.loaves(),
-        &requested,
-        inheritance.parents(),
-        &checked_local,
-        &Default::default(),
-    )
-    .map_err(incan_driver::body_ir::BodyIrError::LoafDeclaration)
-    .map_err(|error| super::executable_diagnostics::checked_requirement(error, &modules, &analysis, &[], entry))?;
-    analysis
-        .validate_receiver_inheritance(
-            &inheritance,
-            &modules,
-            &resolved.modules,
-            library.then_some(package_identity),
-        )
-        .map_err(|failure| request.receipt.diagnostic(failure))?;
-    drop(body_ir_inputs_invocation);
-
+    } = analyzed;
     let mut program = ProgramBodies::reaching(resolved, unit, entry);
     let restored = restored_modules(unit, &modules, &analysis);
     let rebound = lower_authored_modules(
@@ -208,6 +177,62 @@ struct AnalyzedAttempt {
     analysis: CompilationAnalysis,
     /// The index of the entry source among `modules`.
     entry: usize,
+}
+
+impl AnalyzedAttempt {
+    /// Consume the publication observer to produce the checked library's manifest.
+    fn library_manifest(&mut self, unit: &UnitDescription) -> Result<Option<LibraryManifest>, String> {
+        self.observers
+            .publication
+            .take()
+            .map(|publication| {
+                publication
+                    .library_manifest(
+                        &self.modules,
+                        &self.modules[self.entry],
+                        unit,
+                        &self.analysis,
+                        &self.session.contract_model_bundles,
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()
+    }
+
+    /// Admit reached Loaf declarations and validate the checked receiver edges before any Body IR is lowered.
+    fn resolve_dependencies(
+        &mut self,
+        request: &AttemptRequest<'_>,
+        requested: &mut BTreeSet<CanonicalSymbolId>,
+        checked_local: &BTreeSet<CanonicalSymbolId>,
+    ) -> Result<incan_frontend::executable_resolution::ResolvedExecutableModules, String> {
+        let package_identity = request.unit.package.as_str();
+        let inheritance = self
+            .analysis
+            .receiver_selection(&self.modules, package_identity)
+            .map_err(|failure| request.receipt.diagnostic(failure))?;
+        requested.extend(inheritance.parents().iter().cloned());
+        let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
+            self.session.loaves(),
+            requested,
+            inheritance.parents(),
+            checked_local,
+            &Default::default(),
+        )
+        .map_err(incan_driver::body_ir::BodyIrError::LoafDeclaration)
+        .map_err(|error| {
+            super::executable_diagnostics::checked_requirement(error, &self.modules, &self.analysis, &[], self.entry)
+        })?;
+        self.analysis
+            .validate_receiver_inheritance(
+                &inheritance,
+                &self.modules,
+                &resolved.modules,
+                (request.unit.kind == UnitKind::Library).then_some(package_identity),
+            )
+            .map_err(|failure| request.receipt.diagnostic(failure))?;
+        Ok(resolved)
+    }
 }
 
 /// Collect the attempt's modules, analyze them with every observer watching, and validate their declarations.
@@ -364,8 +389,8 @@ fn collect_attempt_modules(
     // their spans from the same text; so is every module and hosting conftest of a test batch.
     crate::spans::retain_checked_sources(&collected.sources)?;
     if collected.sources.iter().any(|(file, _)| *file == path) {
-        modules = collect_test_entries(&path, collected.sources, collected.frame.as_deref(), &session)
-            .map_err(|failure| receipt.diagnostic(failure))?;
+        modules =
+            collect_test_entries(&path, collected.sources, &session).map_err(|failure| receipt.diagnostic(failure))?;
         session
             .resolve_rust_facts(&modules)
             .map_err(|error| error.to_string())?;

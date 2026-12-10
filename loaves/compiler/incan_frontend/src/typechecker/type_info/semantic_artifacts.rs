@@ -126,6 +126,8 @@ pub(crate) struct BodyIrEmptyListRequirement {
 /// Expression-local resolution facts keyed by source spans.
 #[derive(Debug, Default, Clone)]
 pub struct ExpressionArtifacts {
+    /// Opaque wire values for checked helper arguments, lowered as ordinary byte literals.
+    pub(crate) vocabulary_helper_tokens: HashMap<Span, Vec<u8>>,
     /// Unbounded source call binders awaiting constraints from their exact lexical result values.
     pub(crate) body_ir_open_calls: Vec<BodyIrOpenCall>,
     /// Symbolic results tied to one source call's binder scope, including tuple elements and method results.

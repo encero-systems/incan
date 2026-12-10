@@ -1,0 +1,10 @@
+from crate.report_again import from_source_root
+
+def message() -> str:
+    """Identify this alternate entry's own declaration."""
+    return "alternate entry"
+
+def main() -> None:
+    """Call the entry's own function and the source-root function."""
+    println(message())
+    println(from_source_root())

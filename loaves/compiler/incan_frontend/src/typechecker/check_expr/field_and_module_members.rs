@@ -1,8 +1,8 @@
 //! F-string parts, field visibility, and imported module function and constant members.
 
 use super::{
-    CompileError, Expr, FStringFormat, FStringPart, FieldInfo, FunctionInfo, HashMap, ImportPath, ResolvedType, Span,
-    Spanned, SymbolKind, TypeChecker, VariableInfo, errors,
+    CompileError, Expr, FStringFormat, FStringPart, FieldInfo, FunctionInfo, HashMap, ResolvedType, Span, Spanned,
+    SymbolKind, TypeChecker, VariableInfo, errors,
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
@@ -108,17 +108,14 @@ impl TypeChecker {
         let (head, tail) = segments.split_first()?;
         let mut module_path = self.module_namespace_path(head)?;
         for child in tail {
-            let mut candidate = module_path.clone();
-            candidate.push(child.clone());
-            if let Some(resolved) = self.resolved_source_module_path(&ImportPath::simple(candidate.clone())) {
-                module_path = resolved;
-            } else if self.loaf_module(&candidate).is_some_and(|(library, public_path)| {
-                self.loaves
-                    .manifest(&library)
-                    .is_some_and(|manifest| Self::manifest_public_module_exists(manifest, &public_path))
-            }) {
-                module_path = candidate;
-            } else {
+            module_path.push(child.clone());
+            if !self.bound_source_submodule(&module_path)
+                && !self.loaf_module(&module_path).is_some_and(|(library, public_path)| {
+                    self.loaves
+                        .manifest(&library)
+                        .is_some_and(|manifest| Self::manifest_public_module_exists(manifest, &public_path))
+                })
+            {
                 return None;
             }
         }

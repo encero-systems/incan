@@ -2,6 +2,7 @@
 callee contract, and a rechecked namespace reads the imports whose bodies were retained."""
 
 from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
+from compiler_body_rows import PROJECT_SOURCE_MODULES_FILE, PROJECT_SOURCE_MODULES_MARKER
 from compiler_graph_record_fixtures import required
 from store_selection_records import read_binding
 from pub::incan_platform.store import (
@@ -183,8 +184,10 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     final = empty_checker_record(identity, CheckedFamily.Final)?
     helper_symbol = "function:helper::value"
     helper_signature = helper_symbol + "|incan.source-signature/2:sha256:2d80b426dc13f3912758ac2c52ad2a1235531fa8b4afe5446164ac2275fee1ea"
-    output = scratch.path().joinpath("compiled-body-output")
+    output = scratch.path().joinpath("compiled-body-output" + PROJECT_SOURCE_MODULES_MARKER)
     publish_test_body_pair(output, identity, fallback_identity, declaration, local, final, helper_symbol, helper_signature)?
+    bindings = "{\"helper\":\"src/helper.incn\",\"lib\":\"src/main.incn\"}"
+    io_result(output.joinpath(PROJECT_SOURCE_MODULES_FILE).write_text(bindings, "utf-8", "strict", None))?
     empty = store_result(store_snapshot(memory_root()))?
     provider = publish_source_projection(empty, project_source("provider", "lib", provider_source)?)?
     before = provider.snapshot
@@ -348,6 +351,7 @@ def check_dependency_refusals(
                 ],
             ),
         ],
+        {},
     )
     assert len(listed) == 2, str(listed)
     assert listed[0].contains("reference_subject=expr:engine_programs#120..131"), listed[0]
@@ -645,8 +649,10 @@ pub def test_overloads_of_one_spelling_share_one_declaration_slot() -> Result[No
             CompiledBodyDependencyRead(package=None, module="helper", name="cast", identity=second, reference_subject="expr:main#70..79"),
         ],
     )
-    output = scratch.path().joinpath("compiled-body-output")
+    output = scratch.path().joinpath("compiled-body-output" + PROJECT_SOURCE_MODULES_MARKER)
     publish_compiled_output(output, CompiledBodyOutputs(values=[value], fallbacks=[]))?
+    bindings = "{\"helper\":\"helper.incn\"}"
+    io_result(output.joinpath(PROJECT_SOURCE_MODULES_FILE).write_text(bindings, "utf-8", "strict", None))?
     empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output)?
     assert published.bodies == 1
