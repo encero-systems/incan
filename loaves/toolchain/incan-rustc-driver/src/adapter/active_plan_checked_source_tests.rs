@@ -1,8 +1,8 @@
 //! Exercise a checked spool through the stock MIR boundary in the driver's native query harness.
 
 use super::super::{COMPILATION, Callbacks, active_plan, compilation_arguments, external_verification};
-use super::{NativeBodySource, NativeQueryOwner, PlanReader};
-use crate::native_declarations::{CallableHeader, DeclarationIndexes, NativeBodyDeclarations, NativeUnitDeclarations};
+use super::{NativeBodySource, PlanReader};
+use crate::native_declarations::{CallableHeader, NativeBodyDeclarations, NativeUnitDeclarations};
 use crate::native_requirements::NativeRequirements;
 use incan_driver::unit::UnitKind;
 use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
@@ -13,23 +13,29 @@ use incan_frontend::typechecker::executable_frames::{
 };
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
-    ClosureConstructor, NamespaceBodyDemand, PlanAdmissions, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs,
-    UnitBodySpool, UnitPlanning, namespace_nominal_frames, unit_plan,
+    CheckedExecutableIdentity, ClosureConstructor, NamespaceBodyDemand, NamespaceExecutableSource, PlanAdmissions,
+    PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, SpooledExecutables, UnitBodySpool, UnitPlanning,
+    namespace_nominal_frames, unit_plan,
 };
 use incan_mir_plan_native::{
     FunctionSlot, Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type, source_span,
 };
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
 use rustc_hir::def::DefKind;
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+
+#[path = "active_plan_checked_edits_tests.rs"]
+mod edits;
 
 const OWNERS: [&str; 3] = ["zeta", "__incan_async_body_alpha", "alpha"];
 const SOURCE: &str = "enum Shade:\n    Low\n\ndef zeta() -> int:\n    return 17\n\nasync def alpha() -> Option[int]:\n    return Some(23)\n";
@@ -44,9 +50,45 @@ struct CheckedFixtureReceipt {
     executables: UnitBodySpool,
 }
 
+type CheckedScope = Weak<BTreeMap<String, CanonicalSymbolId>>;
+
+/// Observe only allocations the real checked reader materializes. Weak references leave ownership with the reader.
+#[derive(Debug)]
+struct ObservedSpool {
+    source: Arc<SpooledExecutables<File>>,
+    scopes: Mutex<BTreeMap<CompilerNodeId, CheckedScope>>,
+}
+
+impl NamespaceExecutableSource for ObservedSpool {
+    /// Lend the same authenticated input as the underlying selected archive.
+    fn identity<'a>(&'a self, body: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        self.source.identity(body)
+    }
+
+    /// Register the actual checked scope of the demanded frame while its executable is still owned.
+    fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
+        let body = self.source.demand(frame, demand)?;
+        let observed = self
+            .scopes
+            .lock()
+            .map_err(|why| why.to_string())?
+            .insert(body.direct_call_id.clone(), Arc::downgrade(&body.named_type_identities));
+        if observed.is_some() {
+            return Err("fixture opened a checked owner twice".into());
+        }
+        Ok(body)
+    }
+
+    /// Lend the original checked declaration's separate default.
+    fn source_default<'a>(&'a self, body: &'a Body, slot: usize) -> Result<Cow<'a, DefaultComputation>, String> {
+        self.source.source_default(body, slot)
+    }
+}
+
 /// One fixture activation with only checked bodies pending when rustc enters the provider.
 struct CheckedFrames {
     pending: Mutex<PreparedOrdinaryFrames>,
+    spool: Arc<ObservedSpool>,
     source_enums: i64,
     local_types: Vec<Option<Vec<PlanType>>>,
     requested: Mutex<Vec<usize>>,
@@ -153,9 +195,16 @@ fn prepare_frames(
         decode_nominal_frames(&receipt.nominal)?,
         "test".into(),
     )?;
-    receipt
+    let mut admitted = layouts.clone();
+    let source = receipt
         .executables
-        .install(&mut layouts, File::open(directory.join("checked.incnbody"))?)?;
+        .install(&mut admitted, File::open(directory.join("checked.incnbody"))?)?;
+    drop(admitted);
+    let spool = Arc::new(ObservedSpool {
+        source,
+        scopes: Mutex::default(),
+    });
+    layouts.select_executable("lease".into(), spool.clone())?;
     let file = directory.join("lease.incn");
     let source = std::fs::read_to_string(&file)?;
     let file = file.to_str().ok_or("invalid checked fixture path")?;
@@ -196,6 +245,7 @@ fn prepare_frames(
         postcard::from_bytes(&encoded)?,
         Arc::new(CheckedFrames {
             pending: Mutex::new(pending),
+            spool,
             source_enums: tables.source_enums,
             local_types,
             requested: Mutex::new(Vec::new()),
@@ -253,6 +303,14 @@ impl RustcCallbacks for CheckedQueries {
                 owner
             };
             tcx.mir_built(body);
+            let scopes = self
+                .checked
+                .spool
+                .scopes
+                .lock()
+                .unwrap_or_else(|why| tcx.dcx().fatal(why.to_string()));
+            assert_eq!(scopes.len(), requested + 1);
+            assert!(scopes.values().all(|scope| scope.upgrade().is_none()));
         }
         let boxed = reader
             .item(tcx, OWNERS[2])
@@ -269,6 +327,44 @@ impl RustcCallbacks for CheckedQueries {
     }
 }
 
+/// Prepare the native session's declarations and tracked inputs from a sealed checked fixture.
+fn checked_fixture_callbacks(directory: &Path) -> Result<(Callbacks, Arc<CheckedFrames>), Box<dyn std::error::Error>> {
+    let (plan, declarations, checked) = prepare_frames(directory, "library")?;
+    let mut requirements = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&plan),
+        declarations
+            .iter()
+            .zip(&checked.local_types)
+            .map(|(header, locals)| NativeBodyDeclarations::from_header(header, locals.as_deref())),
+    );
+    let mut reader = PlanReader::for_checked_unit(
+        plan,
+        declarations,
+        checked.clone(),
+        std::mem::take(&mut requirements.injected_bodies),
+        UnitKind::Library,
+    )?;
+    reader.issue_query_inputs()?;
+    let callbacks = Callbacks {
+        features: Vec::new(),
+        library_facades: Vec::new(),
+        search: Vec::new(),
+        shared: Vec::new(),
+        development: false,
+        loaded: Vec::new(),
+        timing: crate::native_timing::Timing::requested(),
+        rustc_started: std::time::Instant::now(),
+        codegen_started: None,
+        completed_objects: None,
+        partition: false,
+        reader: Some(Arc::new(reader)),
+        requirements,
+        plan_report: None,
+        external_verification: external_verification::VerifiedExternals::empty(),
+    };
+    Ok((callbacks, checked))
+}
+
 /// Compile the checked receipt using the actual rustc query provider and return the product for comparison.
 fn checked_fixture_archive(
     directory: &Path,
@@ -278,47 +374,12 @@ fn checked_fixture_archive(
     let _compilation = COMPILATION.lock().map_err(|why| why.to_string())?;
     let identity = crate::identity::verify_loaded_test_sysroot()?;
     let args = compilation_arguments("checked_queries", output, &identity, UnitKind::Library, false, &[]);
-    let (plan, declarations, checked) = prepare_frames(directory, "library")?;
+    let (native, checked) = checked_fixture_callbacks(directory)?;
     assert_eq!(checked.source_enums, 1, "fixture has no declared enum prefix");
-    assert!(declarations.iter().map(|header| header.name.as_str()).eq(OWNERS));
-    let indexes = DeclarationIndexes::for_names(
-        declarations.iter().map(|declaration| declaration.name.as_str()),
-        &plan.externals,
-    );
-    let requirements = NativeRequirements::from_declarations(
-        NativeUnitDeclarations::from(&plan),
-        declarations
-            .iter()
-            .zip(&checked.local_types)
-            .map(|(header, locals)| NativeBodyDeclarations::from_header(header, locals.as_deref())),
-    );
-    let mut reader = PlanReader::for_unit(plan, indexes, Default::default(), None, Vec::new(), false)?;
-    reader.query_owners = declarations.iter().map(NativeQueryOwner::from).collect();
-    reader.headers = Some(declarations.into());
-    reader.executable = checked.clone();
-    reader.admit_body_validation(true)?;
-    reader.issue_query_inputs()?;
-    let mut callbacks = CheckedQueries {
-        native: Callbacks {
-            features: Vec::new(),
-            library_facades: Vec::new(),
-            search: Vec::new(),
-            shared: Vec::new(),
-            development: false,
-            loaded: Vec::new(),
-            timing: crate::native_timing::Timing::requested(),
-            rustc_started: std::time::Instant::now(),
-            codegen_started: None,
-            completed_objects: None,
-            partition: false,
-            reader: Some(Arc::new(reader)),
-            requirements,
-            plan_report: None,
-            external_verification: external_verification::VerifiedExternals::empty(),
-        },
-        checked,
-        order,
-    };
+    let pending = checked.pending.lock().map_err(|why| why.to_string())?;
+    assert!(pending.owners().eq(OWNERS));
+    drop(pending);
+    let mut callbacks = CheckedQueries { native, checked, order };
     rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks))
         .map_err(|_| "native checked body demand test failed")?;
     Ok(std::fs::read(output)?)

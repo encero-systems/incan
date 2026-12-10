@@ -154,16 +154,21 @@ impl NativeBodySource for PositionedBodySource {
     }
 }
 
+/// The callable declarations available to one session and any typed validation they authorize.
+enum ReaderDeclarations {
+    Positioned(Option<Arc<Vec<FunctionSlot>>>),
+    Checked {
+        headers: Arc<[CallableHeader]>,
+        library: bool,
+        validation: Arc<BodyValidation>,
+    },
+}
+
 /// A record-backed plan reader. Missing record input keeps ordinary compilation available but makes the unit
 /// ineligible for native incremental reuse.
 pub(crate) struct PlanReader {
     plan: Arc<Plan>,
-    /// Positioned products borrowed by declaration and verification readers until the session is expanded.
-    preflight: Option<Arc<Vec<FunctionSlot>>>,
-    /// Source-owned callable headers available before executable claims.
-    headers: Option<Arc<[CallableHeader]>>,
-    /// Validated declaration generation for a source-owned executable that has yet to be lowered.
-    checked_validation: Option<(bool, Arc<BodyValidation>)>,
+    declarations: ReaderDeclarations,
     /// External positions whose original checked type arguments were empty before native inference.
     inferred_externals: Option<Arc<[usize]>>,
     indexes: Arc<DeclarationIndexes>,
@@ -200,9 +205,7 @@ impl PlanReader {
             .unzip();
         let mut reader = Self {
             plan: Arc::new(plan),
-            preflight: Some(Arc::new(functions)),
-            headers: None,
-            checked_validation: None,
+            declarations: ReaderDeclarations::Positioned(Some(Arc::new(functions))),
             inferred_externals: None,
             indexes: Arc::new(indexes),
             injected_bodies: Arc::new(injected_bodies),
@@ -249,6 +252,45 @@ impl PlanReader {
         Ok(reader)
     }
 
+    /// Admit a native session from checked callable headers and a body source, with no executable product roster.
+    pub(super) fn for_checked_unit(
+        plan: Plan,
+        headers: Vec<CallableHeader>,
+        executable: Arc<dyn NativeBodySource>,
+        injected_bodies: BTreeMap<String, InjectedBody>,
+        kind: crate::adapter::UnitKind,
+    ) -> Result<Self, DriverError> {
+        if !plan.functions.is_empty() {
+            return Err(DriverError::Invocation(
+                "a checked native declaration table contains executable products".into(),
+            ));
+        }
+        let indexes = DeclarationIndexes::for_names(headers.iter().map(|header| header.name.as_str()), &plan.externals);
+        let library = kind != crate::adapter::UnitKind::Program;
+        let declarations = DeclarationInputs::from_parts(&plan, CallableDeclarations::Headers(&headers), &indexes);
+        let validation = BodyValidation::prepare(&declarations, library)?;
+        let query_owners = headers.iter().map(NativeQueryOwner::from).collect();
+        let alias_inputs = Self::layout_inputs(&plan).map_err(DriverError::Invocation)?;
+        Ok(Self {
+            plan: Arc::new(plan),
+            declarations: ReaderDeclarations::Checked {
+                headers: headers.into(),
+                library,
+                validation: Arc::new(validation),
+            },
+            inferred_externals: None,
+            indexes: Arc::new(indexes),
+            injected_bodies: Arc::new(injected_bodies),
+            query_owners,
+            executable,
+            function_inputs: Arc::default(),
+            alias_inputs: Arc::new(alias_inputs),
+            named_items: OnceLock::new(),
+            partition: kind == crate::adapter::UnitKind::Program,
+            query_inputs: Arc::default(),
+        })
+    }
+
     /// Issue independent HIR input owners for a request with an incremental session.
     pub(super) fn issue_query_inputs(&mut self) -> Result<(), String> {
         self.query_inputs = Arc::new(QueryInputs::issued(self)?);
@@ -257,12 +299,12 @@ impl PlanReader {
 
     /// Whether every active function's authenticated record input was read, so native incremental reuse is sound.
     pub(super) fn has_record_inputs(&self) -> bool {
-        !self.function_inputs.is_empty() || self.headers.is_some()
+        !self.function_inputs.is_empty() || matches!(self.declarations, ReaderDeclarations::Checked { .. })
     }
 
     /// Resolve the leased checked input of an independently declared owner, without opening its body.
     pub(super) fn checked_body_input(&self, position: usize, owner: &str) -> Result<Option<String>, String> {
-        if self.headers.is_none() {
+        if !matches!(self.declarations, ReaderDeclarations::Checked { .. }) {
             return Ok(None);
         }
         let input = self
@@ -272,25 +314,21 @@ impl PlanReader {
         Ok(Some(input.trim_start_matches("sha256:").to_owned()))
     }
 
-    /// Admit the declaration context used by executable products lowered at query demand.
-    pub(super) fn admit_body_validation(&mut self, library: bool) -> Result<(), super::PlanError> {
-        let validation = BodyValidation::prepare(&self.declarations_for(self), library)?;
-        self.checked_validation = Some((library, Arc::new(validation)));
-        Ok(())
-    }
-
     /// Validate refined declaration values at the same indexed positions as the input unit.
     pub(super) fn declarations_for<'a>(&'a self, refined: &'a Plan) -> DeclarationInputs<'a> {
-        let functions = self.headers.as_deref().map_or_else(
-            || CallableDeclarations::Positioned(self.preflight_products()),
-            CallableDeclarations::Headers,
-        );
+        let functions = match &self.declarations {
+            ReaderDeclarations::Checked { headers, .. } => CallableDeclarations::Headers(headers),
+            ReaderDeclarations::Positioned(_) => CallableDeclarations::Positioned(self.preflight_products()),
+        };
         DeclarationInputs::from_parts(refined, functions, &self.indexes)
     }
 
     /// Lend the preflight product roster until AST injection, metadata verification and reporting finish.
     pub(super) fn preflight_products(&self) -> &[FunctionSlot] {
-        self.preflight.as_deref().map_or(&[], Vec::as_slice)
+        match &self.declarations {
+            ReaderDeclarations::Positioned(products) => products.as_deref().map_or(&[], Vec::as_slice),
+            ReaderDeclarations::Checked { .. } => &[],
+        }
     }
 
     /// Keep authenticated definition inputs when native metadata refines only invocation-local plan facts.
@@ -299,19 +337,20 @@ impl PlanReader {
         plan: Arc<Plan>,
         inferred_externals: Option<Vec<usize>>,
     ) -> Result<Self, super::PlanError> {
-        let validation = self
-            .checked_validation
-            .as_ref()
-            .map(|(library, _)| {
+        let declarations = match &self.declarations {
+            ReaderDeclarations::Positioned(products) => ReaderDeclarations::Positioned(products.clone()),
+            ReaderDeclarations::Checked { headers, library, .. } => {
                 let declarations = self.declarations_for(&plan);
-                BodyValidation::prepare(&declarations, *library).map(|validation| (*library, Arc::new(validation)))
-            })
-            .transpose()?;
+                ReaderDeclarations::Checked {
+                    headers: Arc::clone(headers),
+                    library: *library,
+                    validation: Arc::new(BodyValidation::prepare(&declarations, *library)?),
+                }
+            }
+        };
         Ok(Self {
             plan,
-            preflight: self.preflight.clone(),
-            headers: self.headers.clone(),
-            checked_validation: validation,
+            declarations,
             inferred_externals: inferred_externals
                 .map(Arc::from)
                 .or_else(|| self.inferred_externals.clone()),
@@ -538,7 +577,10 @@ impl PlanReader {
 
     /// End the preflight reader's lease after validation, metadata refinement and reporting have finished.
     pub(super) fn release_preflight_bodies(&mut self) -> Result<(), DriverError> {
-        let products = self.preflight.take().ok_or(DriverError::State)?;
+        let ReaderDeclarations::Positioned(preflight) = &mut self.declarations else {
+            return Ok(());
+        };
+        let products = preflight.take().ok_or(DriverError::State)?;
         let products = Arc::try_unwrap(products)
             .map_err(|_| DriverError::Invocation("native preflight products still have a declaration reader".into()))?;
         drop(products);
@@ -556,22 +598,21 @@ impl PlanReader {
             reason,
         };
         let body = self.executable.claim(position).map_err(invalid)?;
-        if body.name != owner.name
-            || self
-                .headers
-                .as_deref()
-                .is_some_and(|headers| !headers.get(position).is_some_and(|header| header.matches(&body)))
-        {
+        if body.name != owner.name {
             return Err(invalid(
                 "native executable disagrees with its selected declaration".into(),
             ));
         }
-        if let Some((_, validation)) = &self.checked_validation {
+        if let ReaderDeclarations::Checked {
+            headers, validation, ..
+        } = &self.declarations
+        {
+            if !headers.get(position).is_some_and(|header| header.matches(&body)) {
+                return Err(invalid(
+                    "native executable disagrees with its selected declaration".into(),
+                ));
+            }
             validation.verify(&self.declarations_for(self), &body)?;
-        } else if self.headers.is_some() {
-            return Err(invalid(
-                "native executable has no validated declaration generation".into(),
-            ));
         }
         Ok(body)
     }
