@@ -22,16 +22,19 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
         NominalFrameVersion::Storage
     };
     let rows = frames.iter().map(|frame| {
-        Cell::Tuple(vec![
+        Ok::<_, String>(Cell::Tuple(vec![
             frame.owner.project(),
             Cell::Text(encode_incan_symbol_identity(&frame.canonical)),
             frame.local_count.project(),
             Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
-            project_demands(&frame.demands, version),
-        ])
+            project_demands(&frame.demands, version)?,
+        ]))
     });
     encode_nominal_frame_atoms(
-        &to_atom(Cell::Record(vec![(FRAMES, Cell::List(rows.collect()))])),
+        &to_atom(Cell::Record(vec![(
+            FRAMES,
+            Cell::List(rows.collect::<Result<_, _>>()?),
+        )])),
         version,
     )
 }
@@ -126,7 +129,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
 }
 
 /// Keep frame demands in source traversal order while preserving typed carrier inputs.
-fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> Cell {
+fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> Result<Cell, String> {
     let mut fields = vec![
         demands.generator.project(),
         <(usize, usize)>::project_list(&demands.receiver_aliases),
@@ -146,20 +149,28 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
     }
     if version.has_field_tables() {
         fields.push(Cell::List(
-            demands.field_tables.iter().map(project_field_table).collect(),
+            demands
+                .field_tables
+                .iter()
+                .map(project_field_table)
+                .collect::<Result<_, _>>()?,
         ));
     }
-    Cell::Tuple(fields)
+    Ok(Cell::Tuple(fields))
 }
 
-/// Store the selected generated method and its owning checked type before native layout placement.
-fn project_field_table((target, start): &(TypeMetadataTarget, usize)) -> Cell {
-    Cell::Tuple(vec![
+/// Store the selected field-table target. The wire row implies the operation, so other metadata operations
+/// cannot be published through it.
+fn project_field_table((target, start): &(TypeMetadataTarget, usize)) -> Result<Cell, String> {
+    if target.operation != TypeMetadataOperation::Fields {
+        return Err("namespace field-table declaration requires the checked fields operation".into());
+    }
+    Ok(Cell::Tuple(vec![
         encode_incan_symbol_identity(&target.member).project(),
         encode_incan_symbol_identity(&target.owner).project(),
         target.receiver_type.project(),
         start.project(),
-    ])
+    ]))
 }
 
 /// Restore the checked field-table operation, retaining both sides of its source identity.
@@ -486,7 +497,15 @@ mod tests {
         ));
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x06"));
-        assert_eq!(decode_nominal_frames(&encoded)?, vec![frame]);
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
+        assert_eq!(
+            encode_nominal_frames(&[frame]).err().as_deref(),
+            Some("namespace field-table declaration requires the checked fields operation")
+        );
         Ok(())
     }
 }
