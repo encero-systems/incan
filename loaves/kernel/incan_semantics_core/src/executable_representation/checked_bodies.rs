@@ -1,7 +1,11 @@
 //! Wire addresses for checked callables behind the independently readable declaration surface.
 
+use std::io::Write;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::wire_digest::WireDigest;
 
 use super::crumb_projection::{self, Kind};
 use super::{BTreeMap, Body, CanonicalSymbolId, ExecutableRepresentationError, malformed, surface_build::owned_by};
@@ -37,12 +41,97 @@ impl PublishedBodyRange {
     }
 }
 
+/// One verified immutable archive of original checked bodies. Frame addresses are owned by the catalog.
+pub struct CheckedBodySpool<Bytes> {
+    backing: Bytes,
+    ranges: BTreeMap<CanonicalSymbolId, (PublishedBodyRange, bool)>,
+}
+
+impl<Bytes: AsRef<[u8]>> CheckedBodySpool<Bytes> {
+    /// Authenticate the exact bytes with the independent request digest and validate the Crumb catalog's ranges.
+    pub fn open(backing: Bytes, digest: [u8; 32]) -> Result<Self, ExecutableRepresentationError> {
+        let contents = backing.as_ref();
+        if <[u8; 32]>::from(Sha256::digest(contents)) != digest {
+            return Err(malformed("checked body spool differs from its request digest"));
+        }
+        let (prefix, footer) = contents
+            .split_last_chunk::<8>()
+            .ok_or_else(|| malformed("checked body spool has no catalog footer"))?;
+        let length = usize::try_from(u64::from_le_bytes(*footer)).map_err(|why| malformed(why.to_string()))?;
+        let start = prefix
+            .len()
+            .checked_sub(length)
+            .ok_or_else(|| malformed("checked body spool catalog is outside the archive"))?;
+        let (frames, catalog) = prefix.split_at(start);
+        let ranges: BTreeMap<CanonicalSymbolId, (PublishedBodyRange, bool)> =
+            crumb_projection::read(Kind::BodyCatalog, catalog)?;
+        let mut end = 0u64;
+        for (range, projected) in ranges.values() {
+            if *projected || range.offset != end || range.length == 0 {
+                return Err(malformed("checked body spool has a noncanonical frame range"));
+            }
+            end = end
+                .checked_add(range.length)
+                .ok_or_else(|| malformed("checked body spool frame length exceeds its wire address"))?;
+        }
+        if ranges.is_empty() || end != wire_length(frames.len())? {
+            return Err(malformed("checked body spool catalog does not cover its frames"));
+        }
+        Ok(Self { backing, ranges })
+    }
+
+    /// Restore the selected original body by its checked owner. Declaration-only invocation fields stay with its
+    /// roster.
+    pub fn body(&self, identity: &CanonicalSymbolId) -> Result<Option<Body>, ExecutableRepresentationError> {
+        let Some((range, _)) = self.ranges.get(identity) else {
+            return Ok(None);
+        };
+        let start = usize::try_from(range.offset).map_err(|why| malformed(why.to_string()))?;
+        let length = usize::try_from(range.length).map_err(|why| malformed(why.to_string()))?;
+        let bytes = &self.backing.as_ref()[start..start + length];
+        let body: Body = crumb_projection::read(Kind::CheckedBody, bytes)?;
+        if body.canonical.as_ref() != Some(identity) {
+            return Err(malformed("checked body spool frame differs from its selected owner"));
+        }
+        Ok(Some(body))
+    }
+}
+
+/// Write only the checked bodies the caller selected without a published address.
+/// The existing implementation archive format supplies one body record at a time and the same catalog footer.
+/// An empty selection makes no writes and returns no digest.
+pub fn write_checked_body_spool<'a>(
+    output: impl Write,
+    bodies: impl IntoIterator<Item = &'a Body>,
+) -> Result<Option<[u8; 32]>, ExecutableRepresentationError> {
+    let mut selected = BTreeMap::new();
+    for body in bodies {
+        let identity = body
+            .canonical
+            .as_ref()
+            .ok_or_else(|| malformed("checked body spool frame has no owner"))?;
+        if selected.insert(identity, body).is_some() {
+            return Err(malformed("checked body spool repeats a canonical owner"));
+        }
+    }
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let mut archive = BodyArchive::new(WireDigest::new(output));
+    let mut catalog = BTreeMap::new();
+    for (identity, body) in selected {
+        catalog.insert(identity, (archive.append_body(body)?, false));
+    }
+    let output = archive.finish(catalog)?;
+    Ok(Some(output.finish().1))
+}
+
 /// One deterministic inventory of the defining compilation's checked callable bodies. A callable that the
 /// compiler can instantiate has an audited projection. Other entries carry the producer's checked frame as written.
 pub(super) struct CheckedBodies<'a> {
     bodies: BTreeMap<&'a CanonicalSymbolId, &'a Body>,
     projected: BTreeMap<CanonicalSymbolId, PublishedBodyRange>,
-    payload: Vec<u8>,
+    archive: BodyArchive<Vec<u8>>,
 }
 
 impl<'a> CheckedBodies<'a> {
@@ -61,7 +150,7 @@ impl<'a> CheckedBodies<'a> {
         Ok(Self {
             bodies,
             projected: BTreeMap::new(),
-            payload: Vec::new(),
+            archive: BodyArchive::new(Vec::new()),
         })
     }
 
@@ -74,7 +163,7 @@ impl<'a> CheckedBodies<'a> {
         if let Some(range) = self.projected.get(identity) {
             return Ok(*range);
         }
-        let range = self.append(&encode()?)?;
+        let range = self.archive.append(&encode()?)?;
         self.projected.insert(identity.clone(), range);
         Ok(range)
     }
@@ -90,26 +179,65 @@ impl<'a> CheckedBodies<'a> {
         for (identity, body) in bodies {
             let (range, projected) = match self.projected.remove(identity) {
                 Some(range) => (range, true),
-                None => (self.append(&crumb_projection::write(Kind::CheckedBody, body)?)?, false),
+                None => (self.archive.append_body(body)?, false),
             };
             catalog.insert(identity, (range, projected));
         }
-        let catalog = crumb_projection::write(Kind::BodyCatalog, &catalog)?;
-        self.payload.extend(&catalog);
-        self.payload.extend(wire_length(catalog.len())?.to_le_bytes());
-        Ok(self.payload)
+        self.archive.finish(catalog)
+    }
+}
+
+/// The current checked implementation archive's ordered frames and Crumb footer.
+struct BodyArchive<W> {
+    writer: W,
+    offset: u64,
+}
+
+impl<W: Write> BodyArchive<W> {
+    /// Write to a Loaf's publication value or a spool's file in the same format.
+    fn new(writer: W) -> Self {
+        Self { writer, offset: 0 }
+    }
+
+    /// Encode a single authored frame without retaining any of the archive's other rows.
+    fn append_body(&mut self, body: &Body) -> Result<PublishedBodyRange, ExecutableRepresentationError> {
+        self.append(&crumb_projection::write(Kind::CheckedBody, body)?)
     }
 
     /// Append one checked record and bind its address to its exact encoding.
     fn append(&mut self, bytes: &[u8]) -> Result<PublishedBodyRange, ExecutableRepresentationError> {
+        let length = wire_length(bytes.len())?;
         let range = PublishedBodyRange {
-            offset: wire_length(self.payload.len())?,
-            length: wire_length(bytes.len())?,
+            offset: self.offset,
+            length,
             digest: Sha256::digest(bytes).into(),
         };
-        self.payload.extend(bytes);
+        self.offset = self
+            .offset
+            .checked_add(length)
+            .ok_or_else(|| malformed("checked body archive length exceeds its wire address"))?;
+        self.writer.write_all(bytes).map_err(archive_io)?;
         Ok(range)
     }
+
+    /// Publish the same trailing catalog used by a Loaf and flush its completed archive.
+    fn finish(
+        mut self,
+        catalog: BTreeMap<&CanonicalSymbolId, (PublishedBodyRange, bool)>,
+    ) -> Result<W, ExecutableRepresentationError> {
+        let catalog = crumb_projection::write(Kind::BodyCatalog, &catalog)?;
+        self.writer.write_all(&catalog).map_err(archive_io)?;
+        self.writer
+            .write_all(&wire_length(catalog.len())?.to_le_bytes())
+            .map_err(archive_io)?;
+        self.writer.flush().map_err(archive_io)?;
+        Ok(self.writer)
+    }
+}
+
+/// Surface destination errors at the executable representation boundary.
+fn archive_io(error: std::io::Error) -> ExecutableRepresentationError {
+    malformed(format!("cannot write checked body archive: {error}"))
 }
 
 /// Use the same portable length type on producers of every host pointer width.

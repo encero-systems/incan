@@ -239,6 +239,9 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
 /// An implementation catalog includes private and ordinary compiled callables with their actual frames.
 #[test]
 fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
+    use super::super::{CheckedBodySpool, write_checked_body_spool};
+    use sha2::{Digest, Sha256};
+
     let mut compiled = body("compiled", 1);
     compiled.type_parameters.clear();
     let private = body("private", 2);
@@ -266,9 +269,38 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
         assert!(!projected);
         let start = usize::try_from(range.offset)?;
         let end = start + usize::try_from(range.length)?;
+        assert_eq!(range.digest, <[u8; 32]>::from(Sha256::digest(&contents[start..end])));
         let actual: Body = crumb_projection::read(Kind::CheckedBody, &contents[start..end])?;
         assert_eq!(&actual, expected);
     }
+    let mut same = Vec::new();
+    assert!(write_checked_body_spool(&mut same, module.bodies.iter().rev())?.is_some());
+    assert_eq!(
+        &same, contents,
+        "spool and checked implementation archives must encode the same rows"
+    );
+
+    let installed = &module.bodies[0];
+    let selected = &module.bodies[1];
+    let mut spool = Vec::new();
+    let digest = write_checked_body_spool(&mut spool, [selected])?.ok_or("missing checked body spool digest")?;
+    assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&spool)));
+    let index = CheckedBodySpool::open(&spool, digest)?;
+    let owner = selected
+        .canonical
+        .as_ref()
+        .ok_or("selected body has no checked identity")?;
+    assert_eq!(index.body(owner)?.as_ref(), Some(selected));
+    let published = installed
+        .canonical
+        .as_ref()
+        .ok_or("published body has no checked identity")?;
+    assert!(index.body(published)?.is_none());
+    spool[0] ^= 0x80;
+    assert!(CheckedBodySpool::open(&spool, digest).is_err());
+    let mut empty = Vec::new();
+    assert!(write_checked_body_spool(&mut empty, [])?.is_none());
+    assert!(empty.is_empty());
     Ok(())
 }
 
