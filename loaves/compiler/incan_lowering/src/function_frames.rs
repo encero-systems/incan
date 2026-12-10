@@ -1,5 +1,7 @@
 //! Lower one function: its body builder, frame parameters, locals, scopes, and entrypoint effects.
 
+use std::borrow::Cow;
+
 use incan_mir_plan_native::{
     Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute, Parameter, PlanType,
     RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
@@ -130,55 +132,91 @@ pub fn lower_function(
     )
 }
 
-/// Prepare the ABI from the selected namespace's declaration and generator fact before opening its executable.
-/// Keep executable admission ahead of surfacing any declaration refusal, as on the already materialized route.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn lower_selected_ordinary_frame<T>(
-    module: &BodyIrModule,
-    program: &ProgramContext,
-    body: &Body,
-    unions: &[IncanType],
-    source: &str,
-    file: &str,
-    intrinsics: &mut Vec<EnumDeclaration>,
-    demand: NamespaceBodyDemand,
-    prepare_wrappers: impl FnOnce(AsyncEvaluator<'_>, &[EnumDeclaration]) -> T,
-) -> Result<(LoweredFrame, Option<T>), crate::method_refusals::FrameRefusal> {
-    let declaration = prepare_selected_frame_declaration(
-        module,
-        program,
-        body,
-        unions,
-        source,
-        file,
-        intrinsics,
-        &[],
-        DecoratorFrame::Normal,
-    );
-    let wrappers = declaration
-        .as_ref()
-        .ok()
-        .and_then(FrameDeclaration::async_evaluator)
-        .map(|evaluator| prepare_wrappers(evaluator, intrinsics));
-    let executable = program.recorded.executable(body, demand)?;
-    let lowered = lower_frame_body(
-        module,
-        program,
-        &executable,
-        unions,
-        source,
-        file,
-        intrinsics,
-        &[],
-        declaration?,
-    )?;
-    Ok((lowered, wrappers))
+/// Checked scope and placement of one ordinary frame or closed instance.
+pub(crate) struct FrameSelection<'a> {
+    pub(crate) module: &'a BodyIrModule,
+    pub(crate) program: &'a ProgramContext,
+    pub(crate) body: &'a Body,
+    pub(crate) unions: &'a [IncanType],
+    pub(crate) source: &'a str,
+    pub(crate) file: &'a str,
+    pub(crate) type_arguments: &'a [IncanType],
+    pub(crate) role: DecoratorFrame,
+}
+
+/// One selected owner after ABI preparation, with its executable still unopened.
+pub(crate) struct PreparedFrame<'a> {
+    frame: FrameSelection<'a>,
+    intrinsics: &'a [EnumDeclaration],
+    declaration: Result<FrameDeclaration, crate::method_refusals::FrameRefusal>,
+}
+
+/// The selected checked payload, lent by the current unit or restored by its record reader.
+pub(crate) struct OpenFrame<'a> {
+    prepared: PreparedFrame<'a>,
+    executable: Cow<'a, Body>,
+}
+
+impl<'a> FrameSelection<'a> {
+    /// Prepare the declaration from the checked roster and leave the body lease untouched.
+    pub(crate) fn prepare(self, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
+        let declaration = prepare_selected_frame_declaration(
+            self.module,
+            self.program,
+            self.body,
+            self.unions,
+            self.source,
+            self.file,
+            intrinsics,
+            self.type_arguments,
+            self.role,
+        );
+        PreparedFrame {
+            frame: self,
+            intrinsics,
+            declaration,
+        }
+    }
+}
+
+impl<'a> PreparedFrame<'a> {
+    /// Lend the declared evaluator ABI so entry and export wrappers can be issued before body demand.
+    pub(crate) fn async_evaluator(&self) -> Option<AsyncEvaluator<'_>> {
+        self.declaration.as_ref().ok()?.async_evaluator()
+    }
+
+    /// Open exactly the selected checked frame. Admission keeps its existing priority over an ABI refusal.
+    pub(crate) fn open(self, demand: NamespaceBodyDemand) -> Result<OpenFrame<'a>, String> {
+        let executable = self.frame.program.recorded.executable(self.frame.body, demand)?;
+        Ok(OpenFrame {
+            prepared: self,
+            executable,
+        })
+    }
+}
+
+impl OpenFrame<'_> {
+    /// Consume the selected executable and its prepared ABI. Restored Body IR is released when lowering returns.
+    pub(crate) fn lower(self) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
+        let frame = self.prepared.frame;
+        lower_frame_body(
+            frame.module,
+            frame.program,
+            &self.executable,
+            frame.unions,
+            frame.source,
+            frame.file,
+            self.prepared.intrinsics,
+            frame.type_arguments,
+            self.prepared.declaration?,
+        )
+    }
 }
 
 /// Prepare the ABI for a selected ordinary or closed frame without opening the checked statements.
 /// The selected planning record authenticates generator ownership for a namespace restored as declarations.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_selected_frame_declaration(
+fn prepare_selected_frame_declaration(
     module: &BodyIrModule,
     program: &ProgramContext,
     body: &Body,

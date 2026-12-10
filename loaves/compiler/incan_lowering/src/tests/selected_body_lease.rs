@@ -1,0 +1,109 @@
+//! Preparation and execution use the same checked owner, with one active executable lease.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, Weak};
+
+use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
+use incan_semantics_core::{
+    CanonicalSymbolId, CompilerNodeId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
+};
+
+use super::bodies::empty_body;
+use crate::decorator_caches::DecoratorFrame;
+use crate::function_frames::FrameSelection;
+use crate::program_context::synthetic_program_context;
+use crate::{NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames};
+
+type ScopeWitness = Weak<BTreeMap<String, CanonicalSymbolId>>;
+
+/// Record each demand and observe its restored storage without keeping the body alive.
+#[derive(Debug, Default)]
+struct CheckedReader(Mutex<BTreeMap<CompilerNodeId, ScopeWitness>>);
+
+impl NamespaceExecutableSource for CheckedReader {
+    /// Create a freshly restored allocation for the requested declaration and reject a second demand for it.
+    fn demand(&self, frame: &Body, _demand: NamespaceBodyDemand) -> Result<Body, String> {
+        let mut executable = frame.clone();
+        executable.named_type_identities = Arc::default();
+        let mut reads = self.0.lock().map_err(|error| error.to_string())?;
+        if reads
+            .insert(
+                frame.direct_call_id.clone(),
+                Arc::downgrade(&executable.named_type_identities),
+            )
+            .is_some()
+        {
+            return Err("the checked test frame was opened twice".into());
+        }
+        Ok(executable)
+    }
+
+    /// Neither checked frame needs an omitted parameter computation.
+    fn source_default<'a>(&'a self, _frame: &'a Body, _slot: usize) -> Result<Cow<'a, DefaultComputation>, String> {
+        Err("the checked test frame has no source default".into())
+    }
+}
+
+/// Set distinct direct-call and canonical addresses for a declaration of the same selected module.
+fn declaration(name: &str, start: usize) -> Body {
+    let mut body = empty_body(name);
+    let end = start + 10;
+    body.direct_call_id = CompilerNodeId::declaration_span("app", start, end);
+    body.span = HirSourceSpan::new(start, end);
+    body.canonical = Some(CanonicalSymbolId {
+        namespace: SymbolNamespace::OrdinaryLexical,
+        origin: SymbolOrigin::Module(vec!["app".into()]),
+        declaration_name: name.into(),
+        kind: SemanticSourceTargetKind::Function,
+        scope_discriminant: None,
+        declaration_span: body.span.clone(),
+    });
+    body
+}
+
+/// Close prepared frames in reverse order and observe each executable only during its own lowering.
+#[test]
+fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), String> {
+    let mut module = BodyIrModule::declarations_only("app".into());
+    module.bodies = vec![declaration("first", 0), declaration("second", 11)];
+    let reader = Arc::new(CheckedReader::default());
+    let mut recorded = RecordedLayouts::default();
+    recorded.record_plan_frames("app", Vec::new(), namespace_nominal_frames(&module), "test".into())?;
+    recorded.select_executable("app".into(), reader.clone())?;
+    let mut program = synthetic_program_context(&module, Arc::default());
+    program.recorded = Arc::new(recorded);
+    let prepare = |body| {
+        FrameSelection {
+            module: &module,
+            program: &program,
+            body,
+            unions: &[],
+            source: "def first(): pass\ndef second(): pass\n",
+            file: "app.incn",
+            type_arguments: &[],
+            role: DecoratorFrame::Normal,
+        }
+        .prepare(&[])
+    };
+    let first = prepare(&module.bodies[0]);
+    let second = prepare(&module.bodies[1]);
+    assert!(reader.0.lock().map_err(|error| error.to_string())?.is_empty());
+
+    for (prepared, expected, length) in [(second, &module.bodies[1], 1), (first, &module.bodies[0], 2)] {
+        let opened = prepared.open(NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" })?;
+        let witness = {
+            let reads = reader.0.lock().map_err(|error| error.to_string())?;
+            assert_eq!(reads.len(), length);
+            reads
+                .get(&expected.direct_call_id)
+                .ok_or("the selected owner did not open its body")?
+                .clone()
+        };
+        assert!(witness.upgrade().is_some(), "open frame lost its checked storage");
+        let (function, ..) = opened.lower().map_err(String::from)?;
+        assert_eq!(function.name, expected.name);
+        assert!(witness.upgrade().is_none(), "lowering retained its checked input");
+    }
+    Ok(())
+}

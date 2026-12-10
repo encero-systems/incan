@@ -15,7 +15,7 @@ use crate::classes::body_module_identity;
 use crate::decls::{library_enum_item, library_item};
 use crate::decorator_caches::{CachedBinding, cached_binding_frames, frame_signature};
 use crate::decorator_caches::{DecoratorFrame, validate_binding_policy};
-use crate::function_frames::{lower_frame_body, lower_function, prepare_selected_frame_declaration};
+use crate::function_frames::{FrameSelection, lower_function};
 use crate::generators::append_generator_constructor;
 use crate::instance_products::{
     InstanceProducts, InstanceSource, instance_key, retain_instance_product, reused_instance,
@@ -270,50 +270,33 @@ fn lower_instance_frame(
             return Ok(product.requests);
         }
     }
-    // Keep an invalid selected executable ahead of a frame ABI refusal, as on the ordinary route.
-    let declaration = prepare_selected_frame_declaration(
-        context,
+    let executable = FrameSelection {
+        module: context,
         program,
-        frame.body,
+        body: frame.body,
         unions,
-        frame.source,
-        frame.file,
-        intrinsics,
-        frame.storage_arguments,
-        frame.role,
-    );
-    let executable = program
-        .recorded
-        .executable(frame.body, NamespaceBodyDemand::GenericInstance)?;
-    let (function, runtime, pending, synthesized) = declaration
-        .and_then(|declaration| {
-            lower_frame_body(
-                context,
+        source: frame.source,
+        file: frame.file,
+        type_arguments: frame.storage_arguments,
+        role: frame.role,
+    }
+    .prepare(intrinsics)
+    .open(NamespaceBodyDemand::GenericInstance)?;
+    let (function, runtime, pending, synthesized) = executable.lower().map_err(|refusal| {
+        if frame.source.is_empty()
+            && let Some(identity) = &frame.body.canonical
+            && let Some(diagnostic) = crate::method_refusals::instance_refusal(
                 program,
-                &executable,
-                unions,
-                frame.source,
-                frame.file,
-                intrinsics,
-                frame.storage_arguments,
-                declaration,
+                identity,
+                &crate::classes::function_name(context, frame.body),
+                &inventories.functions,
+                &refusal,
             )
-        })
-        .map_err(|refusal| {
-            if frame.source.is_empty()
-                && let Some(identity) = &frame.body.canonical
-                && let Some(diagnostic) = crate::method_refusals::instance_refusal(
-                    program,
-                    identity,
-                    &crate::classes::function_name(context, frame.body),
-                    &inventories.functions,
-                    &refusal,
-                )
-            {
-                return crate::LoweringError::Loaf(Box::new(diagnostic));
-            }
-            refusal.in_frame(&frame.body.name, frame.file)
-        })?;
+        {
+            return crate::LoweringError::Loaf(Box::new(diagnostic));
+        }
+        refusal.in_frame(&frame.body.name, frame.file)
+    })?;
     let mut retained_function = function;
     if !frame.lifetimes.is_empty() {
         retained_function.signature_lifetimes.clone_from(&frame.lifetimes);

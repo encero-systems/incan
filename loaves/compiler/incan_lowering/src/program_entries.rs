@@ -25,7 +25,7 @@ use crate::frame_instances::{
     ExternalIndex, FunctionNames, append_synthesized, external_index, frame_name_collision, function_names,
     merge_externals, merge_indexed, named_functions,
 };
-use crate::function_frames::{LoweredFrame, lower_selected_ordinary_frame};
+use crate::function_frames::{FrameSelection, LoweredFrame};
 use crate::generators::append_generator_constructor;
 use crate::instance_products::{encode_requests, restore_requests};
 use crate::lowering::Inventories;
@@ -647,17 +647,21 @@ fn lower_fresh_ordinary_frame(
         &owner.identity,
         &format!("body:{}", body.name),
     );
-    let (lowered, prepared) = lower_selected_ordinary_frame(
-        context,
+    let prepared = FrameSelection {
+        module: context,
         program,
         body,
         unions,
-        frame.source,
-        frame.file,
-        intrinsics,
-        demand,
-        |evaluator, intrinsics| wrappers.prepare(evaluator, intrinsics),
-    )?;
+        source: frame.source,
+        file: frame.file,
+        type_arguments: &[],
+        role: crate::decorator_caches::DecoratorFrame::Normal,
+    }
+    .prepare(intrinsics);
+    let wrapper_declarations = prepared
+        .async_evaluator()
+        .map(|evaluator| wrappers.prepare(evaluator, intrinsics));
+    let lowered = prepared.open(demand)?.lower()?;
     finish_producer(attempt, "produced");
     record_lowered_ordinary(
         body,
@@ -670,7 +674,7 @@ fn lower_fresh_ordinary_frame(
         effects,
     )?;
     let (function, runtime, pending, synthesized) = lowered;
-    Ok((function.into(), runtime, pending, synthesized, prepared))
+    Ok((function.into(), runtime, pending, synthesized, wrapper_declarations))
 }
 
 /// Retain the keyed product of a fresh ordinary frame and report its disposition.

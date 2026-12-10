@@ -29,5 +29,6 @@ mod record_plan_outputs;
 mod record_positions;
 mod rust_runtime_calls;
 mod scalar_reads;
+mod selected_body_lease;
 mod static_field_reads;
 pub(crate) mod test_rows;
