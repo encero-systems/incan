@@ -230,8 +230,8 @@ pub def spawn_unmasked(mut command: BorrowedMut[Command]) -> Result[Child, Error
 
 pub def capture_contained(
     mut command: BorrowedMut[Command], read: list[str], directories: list[str], write: list[str], execute: list[str],
-) -> Result[tuple[u32, Output], Error]:
-    """Collect a child after installing the coordinator's filesystem grant and isolating its IPC channels."""
+) -> Result[tuple[u32, Output, list[str]], Error]:
+    """Collect a contained child and the denied paths the OS can attribute to its own execution domain."""
     return contained_compiler(command, read, directories, write, execute)
 
 

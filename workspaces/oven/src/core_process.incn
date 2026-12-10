@@ -32,6 +32,7 @@ pub model CompilerContainment:
     pub pid: int
     pub mechanism: str
     pub grant: CompilerGrant
+    pub denied_reads: list[str]
 
 
 pub model CompilerOutput:
@@ -59,7 +60,7 @@ pub def capture_compiler(
     mechanism and the retained child's PID with its result.
     """
     if let Some(selected) = grant:
-        pid, output = capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)?
+        pid, output, denied = capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)?
         mut mechanism = "Landlock/seccomp"
         if OS == "macos":
             mechanism = "sandbox-exec"
@@ -67,7 +68,7 @@ pub def capture_compiler(
             terminal=terminal_from_status(output.status),
             stdout=output.stdout,
             stderr=output.stderr,
-            containment=Some(CompilerContainment(pid=int(pid), mechanism=mechanism, grant=selected)),
+            containment=Some(CompilerContainment(pid=int(pid), mechanism=mechanism, grant=selected, denied_reads=denied)),
         ))
     output = command.output()?
     return Ok(

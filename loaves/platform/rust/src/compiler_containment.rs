@@ -17,7 +17,7 @@ pub fn contained_compiler(
     directories: Vec<String>,
     write: Vec<String>,
     execute: Vec<String>,
-) -> io::Result<(u32, Output)> {
+) -> io::Result<(u32, Output, Vec<String>)> {
     let grant = Grant {
         read: canonical_paths(read)?,
         directories: canonical_paths(directories)?,
@@ -30,7 +30,8 @@ pub fn contained_compiler(
     }
     #[cfg(target_os = "macos")]
     {
-        macos::run(command, &grant)
+        let (pid, output) = macos::run(command, &grant)?;
+        Ok((pid, output, Vec::new()))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

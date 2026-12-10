@@ -10,6 +10,10 @@ use std::process::{Command, Output};
 
 use super::{Grant, capture};
 
+mod audit;
+
+use audit::Audit;
+
 const EXECUTE: u64 = 1 << 0;
 const READ_FILE: u64 = 1 << 2;
 const READ_DIR: u64 = 1 << 3;
@@ -27,19 +31,28 @@ struct PathBeneath {
 }
 
 /// Attach one prepared ruleset and one seccomp filter to the child before executing rustc.
-pub(super) fn run(command: &mut Command, grant: &Grant) -> io::Result<(u32, Output)> {
-    let rules = ruleset(grant).map_err(|error| io::Error::new(error.kind(), format!("Landlock: {error}")))?;
+pub(super) fn run(command: &mut Command, grant: &Grant) -> io::Result<(u32, Output, Vec<String>)> {
+    let (rules, abi) = ruleset(grant).map_err(|error| io::Error::new(error.kind(), format!("Landlock: {error}")))?;
+    let audit = (abi >= 7).then(Audit::listen).and_then(Result::ok);
+    // LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON enables denial records after exec on ABI 7 and later.
+    let flags = if audit.is_some() { 1u32 << 1 } else { 0 };
     let filter = filter()?;
     // SAFETY: owned rules and instructions were prepared in the parent and outlive the child callback. The
     // callback uses raw syscalls with live arguments and returns a raw OS error through Rust's spawn pipe.
     unsafe {
-        command.pre_exec(move || restrict(&rules, &filter));
+        command.pre_exec(move || restrict(&rules, &filter, flags));
     }
-    capture(command).map_err(|error| io::Error::new(error.kind(), format!("Landlock/seccomp compiler start: {error}")))
+    let (pid, output) = capture(command)
+        .map_err(|error| io::Error::new(error.kind(), format!("Landlock/seccomp compiler start: {error}")))?;
+    let denied = match audit {
+        Some(audit) if !output.status.success() => audit.denied_reads(pid),
+        _ => Vec::new(),
+    };
+    Ok((pid, output, denied))
 }
 
 /// Require a kernel with the file operations needed by the complete write boundary.
-fn ruleset(grant: &Grant) -> io::Result<OwnedFd> {
+fn ruleset(grant: &Grant) -> io::Result<(OwnedFd, libc::c_long)> {
     // SAFETY: the query takes no user memory. Creating the ruleset reads just the initial u64 ABI field.
     let abi = checked(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1u32) })?;
     if abi < 3 {
@@ -70,7 +83,7 @@ fn ruleset(grant: &Grant) -> io::Result<OwnedFd> {
     for path in &grant.execute {
         add_path(&fd, path, READ_FILE | EXECUTE)?;
     }
-    Ok(fd)
+    Ok((fd, abi))
 }
 
 static FILE_RIGHTS_VALUE: u64 = FILE_RIGHTS;
@@ -99,7 +112,7 @@ fn add_path(rules: &OwnedFd, path: &Path, access: u64) -> io::Result<()> {
 }
 
 /// Remove authority from extra inherited descriptors, then install the irreversible filesystem and syscall rules.
-fn restrict(rules: &OwnedFd, filter: &[libc::sock_filter]) -> io::Result<()> {
+fn restrict(rules: &OwnedFd, filter: &[libc::sock_filter], landlock_flags: u32) -> io::Result<()> {
     let program = libc::sock_fprog {
         len: filter
             .len()
@@ -123,7 +136,11 @@ fn restrict(rules: &OwnedFd, filter: &[libc::sock_filter]) -> io::Result<()> {
             0usize,
             0usize,
         ))?;
-        checked(libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0u32))?;
+        checked(libc::syscall(
+            libc::SYS_landlock_restrict_self,
+            rules.as_raw_fd(),
+            landlock_flags,
+        ))?;
         checked(libc::syscall(libc::SYS_seccomp, 1u32, 0u32, &raw const program))?;
     }
     Ok(())
