@@ -16,7 +16,7 @@ use incan_semantics_core::{CompilerNodeId, IncanType};
 use super::{GeneratedRoot, LibraryDeclarationInputs, LibraryDeclarations, PreparedLowering, prepared_lowering};
 use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
 use crate::checked_values::SourcePositions;
-use crate::computed_statics::{ModuleInitializer, module_initialization_externals, module_static_key, static_owner};
+use crate::computed_statics::{ModuleInitializer, module_initialization_externals, static_owner};
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::DecoratorFrame;
 use crate::entry_frames::{AsyncRunner, IntegerEntry};
@@ -549,7 +549,10 @@ impl PreparedOrdinaryFrames {
             )
             .map_err(String::from)?;
             selected.declare_inputs(&self.intrinsics, address.role(), &mut declaration)?;
-            let key = module_static_key(&self.program.statics, &owner);
+            let forced = self.program.initializers.computed_cells(&owner);
+            let key = *forced
+                .first()
+                .ok_or("invalid Body IR computed static without its module declaration")?;
             let cell = declare_computed_cell(
                 &self.context,
                 &self.program,
@@ -563,7 +566,7 @@ impl PreparedOrdinaryFrames {
                 return Err("invalid Body IR computed static initializer carrier".into());
             }
             if keys.insert(key) {
-                let initializer = ModuleInitializer::checked(&self.program.statics, key, &cell.span);
+                let initializer = ModuleInitializer::checked(&owner, key, forced, &cell.span);
                 merge_externals(externals, module_initialization_externals(&cell.span))?;
                 PendingFrame {
                     name: Arc::from(initializer.signature().name),

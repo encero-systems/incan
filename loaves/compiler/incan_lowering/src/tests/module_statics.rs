@@ -13,7 +13,8 @@ use incan_semantics_core::{
 };
 
 use super::bodies::empty_body;
-use crate::computed_statics::{ModuleInitializer, initialize_module_statics, module_static_key, static_owner};
+use crate::computed_statics::{ModuleInitializer, initialize_module_statics, static_owner};
+use crate::module_initializers::ModuleInitializers;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_records::unit_product_nominals;
 use crate::program_context::synthetic_program_context;
@@ -87,7 +88,7 @@ fn planned_calls(function: &Function) -> Vec<String> {
 }
 
 #[test]
-fn a_static_added_to_another_module_keeps_a_module_s_initializer_and_its_saved_frames() {
+fn a_static_added_to_another_module_keeps_a_module_s_initializer_and_its_saved_frames() -> Result<(), String> {
     let before = vec![computed("alpha", "first", 0), computed("beta", "only", 100)];
     let after = vec![
         computed("alpha", "first", 0),
@@ -104,17 +105,20 @@ fn a_static_added_to_another_module_keeps_a_module_s_initializer_and_its_saved_f
         "a static added to another module changed this frame"
     );
     // Its entry call names the initializer the current plan defines for its module.
-    let initializer = ModuleInitializer::checked(&after, module_static_key(&after, &beta), &span()).lower();
-    assert_eq!(planned_calls(&saved), [initializer.name.clone()]);
-    assert_eq!(
-        initializer.name,
-        ModuleInitializer::checked(&before, module_static_key(&before, &beta), &span())
-            .signature()
-            .name
-    );
+    let before_index = ModuleInitializers::checked(&before);
+    let after_index = ModuleInitializers::checked(&after);
+    let initializer = |index: &ModuleInitializers, owner: &str| {
+        let cells = index.computed_cells(owner);
+        let key = *cells.first().ok_or("missing checked fixture module storage")?;
+        Ok::<_, String>(ModuleInitializer::checked(owner, key, cells, &span()))
+    };
+    let second = initializer(&after_index, &beta)?.lower();
+    assert_eq!(planned_calls(&saved), [second.name.clone()]);
+    assert_eq!(second.name, initializer(&before_index, &beta)?.signature().name);
     // Each module keeps its own initializer.
-    let first = ModuleInitializer::checked(&after, module_static_key(&after, &alpha), &span()).lower();
-    assert_ne!(first.name, initializer.name);
+    let first = initializer(&after_index, &alpha)?.lower();
+    assert_ne!(first.name, second.name);
+    Ok(())
 }
 
 /// A storage consumer sees the same checked cell from a live module and from its declaration projection.

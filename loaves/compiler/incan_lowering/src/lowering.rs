@@ -276,6 +276,9 @@ pub fn program_context(
         member_owners: Arc::default(),
         display_functions: Arc::new(display),
         statics: static_storage_declarations(module),
+        initializers: Arc::new(crate::module_initializers::ModuleInitializers::checked(
+            &module.static_declarations,
+        )),
         comparison_functions: Arc::new(comparisons),
         enum_equality_bridges: Arc::default(),
         union_types: union_index(unions),

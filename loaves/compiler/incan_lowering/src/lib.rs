@@ -110,6 +110,7 @@ mod model_construction;
 mod model_lists;
 mod model_values;
 mod models;
+mod module_initializers;
 mod mutable_parameters;
 mod namespace_executable;
 mod native_arguments;

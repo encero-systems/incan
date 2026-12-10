@@ -22,8 +22,8 @@ use crate::collections::{
 };
 use crate::computed_statics::{
     ModuleInitializer, guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static,
-    linked_static, linked_static_item, module_initialization_externals, module_static_key, static_initializer_name,
-    static_owner, unit_operand,
+    linked_static, linked_static_item, module_initialization_externals, static_initializer_name, static_owner,
+    unit_operand,
 };
 use crate::decls::{static_accessors, static_slot};
 use crate::decorator_caches::DecoratorFrame;
@@ -195,9 +195,12 @@ fn computed_static_cell(
         DecoratorFrame::Normal,
         lowered.body.is_generator(),
     )?;
-    let key = module_static_key(&program.statics, &owner);
+    let forced = program.initializers.computed_cells(&owner);
+    let key = *forced
+        .first()
+        .ok_or("invalid Body IR computed static without its module declaration")?;
     let module_initialization =
-        (!keys.contains(&key)).then(|| ModuleInitializer::checked(&program.statics, key, frame.span()));
+        (!keys.contains(&key)).then(|| ModuleInitializer::checked(&owner, key, forced, frame.span()));
     let cell = declare_computed_cell(module, program, unions, intrinsics, lowered.slot, key, frame.span());
     let executable = program
         .recorded

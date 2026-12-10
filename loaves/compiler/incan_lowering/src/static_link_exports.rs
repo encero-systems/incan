@@ -14,7 +14,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
 use crate::collections::{collection_declaration, collection_reference, is_owned_collection};
-use crate::computed_statics::{module_initialization_call, module_initializer_name, static_owner};
+use crate::computed_statics::{module_initializer_name, static_owner};
 use crate::decls::static_accessors;
 use crate::frame::literal;
 use crate::frame_instances::merge_externals;
@@ -183,7 +183,7 @@ impl ScalarAccessor {
         let store = !self.parameters.is_empty();
         let mut externals = Vec::new();
         if store {
-            if let Some(initializer) = module_initialization_call(&program.statics, &static_owner(storage)) {
+            if let Some(initializer) = program.initializers.entry(&static_owner(storage)) {
                 externals.extend(initializer.external(&self.span));
             }
         } else {
@@ -230,7 +230,7 @@ impl ScalarAccessor {
         let module = if reads_value {
             None
         } else {
-            module_initialization_call(&program.statics, &owner)
+            program.initializers.entry(&owner).map(std::sync::Arc::as_ref)
         };
         incan_semantics_core::semantic_digest::semantic_digest(&(
             "incan.checked-scalar-static-accessor/1",

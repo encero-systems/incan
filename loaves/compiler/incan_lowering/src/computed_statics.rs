@@ -16,7 +16,7 @@ use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, canonical_mod
 
 use crate::decorator_caches::DecoratorDeclaration;
 use crate::frame::{Builder, external_call, literal, temporary, terminate_call};
-use crate::plan_indices::{plan_index, table_position};
+use crate::plan_indices::plan_index;
 
 const BEGIN_MODULE_INITIALIZATION: &str = "incan_native_runtime::begin_unit_module_initialization";
 const END_MODULE_INITIALIZATION: &str = "incan_native_runtime::end_unit_module_initialization";
@@ -75,16 +75,6 @@ pub(crate) fn guarded_static_call(
 /// The declaring module of a static, read from its canonical identity.
 pub fn static_owner(declaration: &StaticDeclaration) -> String {
     canonical_module_identity(&declaration.canonical).unwrap_or_default()
-}
-
-/// The first computed static slot module `owner` declares, which keys its initialization, or -1 for none.
-pub fn module_static_key(statics: &[StaticDeclaration], owner: &str) -> i64 {
-    for (slot, declaration) in statics.iter().enumerate() {
-        if matches!(declaration.initial, StaticInitializer::Computed(_)) && static_owner(declaration) == owner {
-            return plan_index(slot);
-        }
-    }
-    -1
 }
 
 /// Name the planned function initializing the statics of module `owner` by the module's stable identity, as other
@@ -175,40 +165,20 @@ impl ModuleInitializationCall {
     }
 
     /// Invoke the already selected initializer once at this entry or guarded storage operation.
-    pub(crate) fn emit(self, builder: &mut Builder, span: &SourceSpan) {
+    pub(crate) fn emit(&self, builder: &mut Builder, span: &SourceSpan) {
         let output = temporary(builder, PlanType::Unit, span);
         match self {
-            Self::Local(name) => terminate_call(builder, CalleeKind::Planned(name), Vec::new(), output, span),
+            Self::Local(name) => terminate_call(builder, CalleeKind::Planned(name.clone()), Vec::new(), output, span),
             Self::Linked(path) => {
-                external_call(builder, &path, Vec::new(), PlanType::Unit, Vec::new(), output, span);
+                external_call(builder, path, Vec::new(), PlanType::Unit, Vec::new(), output, span);
             }
         }
     }
 }
 
-/// Select the first declaration in this module that authorizes entry to its initializer.
-pub(crate) fn module_initialization_call(
-    statics: &[StaticDeclaration],
-    owner: &str,
-) -> Option<ModuleInitializationCall> {
-    statics.iter().find_map(|declaration| {
-        if !is_computed_static(declaration) || static_owner(declaration) != owner {
-            return None;
-        }
-        match &declaration.initial {
-            StaticInitializer::Computed(_) => Some(ModuleInitializationCall::Local(module_initializer_name(owner))),
-            StaticInitializer::Linked(accessors) => {
-                let path = accessors.initialize_module.as_deref()?;
-                linked_static_item(declaration, path).map(ModuleInitializationCall::Linked)
-            }
-            _ => None,
-        }
-    })
-}
-
 /// Enter the declaring module's initialization before accessing its guarded statics.
 pub fn initialize_module_statics(builder: &mut Builder, owner: &str, span: &SourceSpan) {
-    if let Some(initializer) = module_initialization_call(&builder.program.statics, owner) {
+    if let Some(initializer) = builder.program.initializers.entry(owner).cloned() {
         initializer.emit(builder, span);
     }
 }
@@ -308,21 +278,12 @@ pub(crate) struct ModuleInitializer {
 }
 
 impl ModuleInitializer {
-    /// Select guarded cells in declaration order from the admitted module's storage slots.
-    pub(crate) fn checked(statics: &[StaticDeclaration], key: i64, span: &SourceSpan) -> Self {
-        let owner = static_owner(&statics[table_position(key)]);
-        let forced: Vec<i64> = statics
-            .iter()
-            .enumerate()
-            .filter(|(_, declaration)| {
-                matches!(declaration.initial, StaticInitializer::Computed(_)) && static_owner(declaration) == owner
-            })
-            .map(|(slot, _)| plan_index(slot))
-            .collect();
+    /// Claim the already selected guarded cells in the module's checked declaration order.
+    pub(crate) fn checked(owner: &str, key: i64, forced: &[i64], span: &SourceSpan) -> Self {
         Self {
-            name: module_initializer_name(&owner),
+            name: module_initializer_name(owner),
             key,
-            forced,
+            forced: forced.to_vec(),
             span: span.clone(),
         }
     }

@@ -23,7 +23,7 @@ use crate::closures::{
     function_pointer_storage, local_representation, parameter_representation, return_representation,
     validate_callable_representation,
 };
-use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization, module_initialization_call};
+use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization};
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
 use crate::entry_frames::IntegerEntry;
 use crate::explicit_arguments::direct_view_access;
@@ -60,7 +60,7 @@ pub type LoweredFrame = (Function, Vec<ExternalFunction>, Vec<Instance>, Vec<Fun
 pub(crate) struct FrameDeclaration {
     line_starts: Arc<[i64]>,
     module_identity: Result<String, String>,
-    module_initializer: Option<ModuleInitializationCall>,
+    module_initializer: Option<Arc<ModuleInitializationCall>>,
     parameters: Vec<Parameter>,
     return_type: PlanType,
     producer: Result<Option<ProducerDeclaration>, String>,
@@ -526,7 +526,8 @@ pub(crate) fn prepare_frame_declaration(
         module_identity
             .as_ref()
             .ok()
-            .and_then(|owner| module_initialization_call(&program.statics, owner))
+            .and_then(|owner| program.initializers.entry(owner))
+            .cloned()
     } else {
         None
     };
@@ -926,7 +927,7 @@ fn initialize_body_frame(
     builder: &mut Builder,
     parameters: &[Parameter],
     producer: Option<&ProducerDeclaration>,
-    (module_initializer, program_entry): (Option<ModuleInitializationCall>, bool),
+    (module_initializer, program_entry): (Option<Arc<ModuleInitializationCall>>, bool),
     span: &SourceSpan,
 ) -> Result<(), String> {
     builder.new_block(span);

@@ -12,6 +12,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::body_index::{BodyIndex, empty_body_index};
 use crate::decorator_caches::DecoratorDeclaration;
+use crate::module_initializers::ModuleInitializers;
 use crate::native_type_identity::{ConstructorIndex, extend_constructor_index};
 use crate::nominal_records::{DescribedNominals, RecordedLayouts};
 use crate::runtime_calls::RuntimeDeclarations;
@@ -38,6 +39,8 @@ pub struct ProgramContext {
     pub display_functions: Arc<Vec<DisplayFunction>>,
     /// Ordered storage declarations. A computed initializer's executable stays with its checked module.
     pub statics: Arc<Vec<StaticDeclaration>>,
+    /// Module initialization authority from the same checked storage generation.
+    pub(crate) initializers: Arc<ModuleInitializers>,
     pub comparison_functions: Arc<Vec<Vec<String>>>,
     /// Source enum positions whose native Plan layout retained a checked equality bridge.
     pub enum_equality_bridges: Arc<BTreeSet<i64>>,
@@ -94,6 +97,7 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
         member_owners: Arc::default(),
         display_functions: Arc::new(Vec::new()),
         statics: static_storage_declarations(module),
+        initializers: Arc::new(ModuleInitializers::checked(&module.static_declarations)),
         comparison_functions: Arc::new(Vec::new()),
         enum_equality_bridges: Arc::default(),
         union_types: Arc::new(BTreeSet::new()),
@@ -151,11 +155,11 @@ pub fn extend_program_context(
         .iter()
         .map(|binding| DecoratorDeclaration::checked(binding, &program.recorded))
         .collect::<Result<Vec<_>, _>>()?;
-    Arc::make_mut(&mut program.statics).extend(
-        module.static_declarations[statics..]
-            .iter()
-            .map(static_storage_declaration),
-    );
+    let added_statics = &module.static_declarations[statics..];
+    if !added_statics.is_empty() {
+        Arc::make_mut(&mut program.initializers).append(statics, added_statics);
+        Arc::make_mut(&mut program.statics).extend(added_statics.iter().map(static_storage_declaration));
+    }
     let nominals = program.nominals.len();
     Arc::make_mut(&mut program.nominals).extend(module.nominal_declarations[nominals..].iter().cloned());
     let enums = program.enums.len();
