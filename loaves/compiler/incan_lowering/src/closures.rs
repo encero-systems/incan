@@ -284,7 +284,7 @@ pub fn return_representation(body: &Body, ty: PlanType) -> Result<PlanType, Stri
     Ok(ty)
 }
 
-/// Validate a closure's retained input and result storage, including shared native model references.
+/// Validate a closure's retained input and result storage, including reusable callable views.
 ///
 /// 1. Validate scalar/text inputs, owned nominals, shared model and collection views, and exclusive `mut` borrows.
 /// 2. Validate the result's scalar or owned transfer carrier.
@@ -309,7 +309,8 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
                 | PlanType::Model(..)
                 | PlanType::ModelMutRef(..)
                 | PlanType::ModelRef(..)
-                | PlanType::EnumMutRef(..) => {}
+                | PlanType::EnumMutRef(..)
+                | PlanType::Closure(_) => {}
                 _ => {
                     return Err(
                         "unsupported Body IR closure input outside scalars, text, models, collection views and borrows"
@@ -324,6 +325,7 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
         && !is_owned_collection(result)
         && !is_generator_type(result)
         && !owned_nominal_result(result)
+        && !matches!(result, PlanType::Closure(_))
     {
         return Err(
             "unsupported Body IR closure result outside scalars, owned text, collections and retained nominal values"

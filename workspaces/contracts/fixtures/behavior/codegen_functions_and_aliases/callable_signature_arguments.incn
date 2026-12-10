@@ -6,6 +6,9 @@
 #   t
 #   he21
 #   hel
+#   8
+#   6
+#   6
 
 def render(text: str, limit: int = 80) -> str:
     return text[:limit]
@@ -44,6 +47,30 @@ model View:
         return value[:limit]
 
 
+type Transform = Callable[(int) -> int]
+
+
+def keep(transform: Transform) -> Transform:
+    return transform
+
+
+def twice(value: int) -> int:
+    return value * 2
+
+
+def scale(value: int, factor: int = 2) -> int:
+    return value * factor
+
+
+model Scaler with Callable[(value: int) -> int]:
+    def __call__(self, value: int, factor: int = 2) -> int:
+        return scale(value, factor)
+
+
+def use_scale[F with Callable[(value: int) -> int]](callback: F) -> int:
+    return callback(value=3)
+
+
 def main() -> None:
     println(render_keyword(render))
     println(call_variadic(count))
@@ -52,3 +79,9 @@ def main() -> None:
     println(stored.render("two", limit=1))
     println(format_many("hello", 1, 2, letter="a"))
     println(View().render("hello", limit=3))
+    select: Callable[(Transform) -> Transform] = keep
+    held = select(twice)
+    println(held(4))
+    held_scale = scale
+    println(held_scale(3))
+    println(use_scale(Scaler()))

@@ -243,7 +243,8 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
 /// Callable objects accept scalars of any numeric carrier, text, owned models and enums, shared model and collection
 /// views and the exclusive borrows a `mut` parameter receives as inputs; their result is a scalar, owned text, an owned
 /// list, set or dictionary, an owned model, newtype or enum, or an owned generator, which a generator expression's
-/// capturing step returns. Tuple inputs use the same recursively validated by-value layout as source function
+/// capturing step returns. Nested reusable callable inputs and results use the same validated object contract.
+/// Tuple inputs use the same recursively validated by-value layout as source function
 /// parameters, including captured generator steps over enumerate and zip items. Collection results retain their full
 /// layout and transfer ownership to the caller; borrowed collection results remain outside this signature contract.
 /// Owned model inputs and variadic packs move through the same validated storage as ordinary by-value parameters.
@@ -253,6 +254,7 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         return false;
     };
     (callable_object_value(result)
+        || matches!(result, Scalar::Closure(signature) if callable_object_signature(signature))
         || matches!(
             result,
             Scalar::List(_, _)
@@ -264,6 +266,7 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         ))
         && inputs.iter().all(|ty| {
             callable_object_value(ty)
+                || matches!(ty, Scalar::Closure(signature) if callable_object_signature(signature))
                 || (matches!(ty, Scalar::Tuple(_)) && source_signature_type(ty))
                 || (shared_reference(ty) && external_signature_type(ty))
                 || matches!(

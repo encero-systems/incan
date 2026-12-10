@@ -829,7 +829,10 @@ impl TypeChecker {
             }
             MethodDecoratorReceiverRole::Factory => match (
                 self.written_callable_component(&function.return_type.node),
-                &binding.return_type,
+                binding
+                    .return_type
+                    .stored_callable_signature()
+                    .unwrap_or(&binding.return_type),
             ) {
                 (Type::Function(params, ret), ResolvedType::Function(resolved_params, resolved_ret)) => {
                     let mut positions = vec![(&ret.node, &**resolved_ret)];

@@ -55,7 +55,7 @@ pub(super) fn planned_type(ty: IncanType, type_info: &TypeCheckInfo) -> IncanTyp
         let replacements = match slot.role {
             MethodDecoratorReceiverRole::Decorator => vec![accepted, Some(result)],
             MethodDecoratorReceiverRole::Factory => {
-                if let IncanType::Function { params, return_type } = &result {
+                if let IncanType::Function { params, return_type } = result.callable_view_signature() {
                     vec![params.first().map(|param| param.ty.clone()), Some(*return_type.clone())]
                 } else {
                     Vec::new()
@@ -74,28 +74,37 @@ pub(super) fn planned_type(ty: IncanType, type_info: &TypeCheckInfo) -> IncanTyp
     apply_shared_shapes(ty, &shapes)
 }
 
-/// Rewrite a planned callable shape once, including the callable shapes nested in factory results.
-fn apply_shared_shapes(mut ty: IncanType, shapes: &[IncanType]) -> IncanType {
-    if shapes.contains(&ty) {
-        return shared_callable_receiver(ty);
-    }
-    if let IncanType::Function { params, return_type } = &mut ty {
-        for parameter in params {
-            parameter.ty = apply_shared_shapes(parameter.ty.clone(), shapes);
+/// Project the receiver-passing contract inside a checked legacy decorator chain. The chain may only return a
+/// declared replacement or the original callable, so those positions keep function-item storage. Other callable
+/// positions keep their checked storage and the source-level `Callable` annotation remains authoritative.
+fn apply_shared_shapes(ty: IncanType, shapes: &[IncanType]) -> IncanType {
+    let signature = ty.callable_view_signature();
+    let IncanType::Function { params, return_type } = signature else {
+        return ty;
+    };
+    if shapes.iter().any(|shape| shape.callable_view_signature() == signature) {
+        let mut params = params.clone();
+        if let Some(receiver) = params.first_mut() {
+            receiver.ty = IncanType::Ref(Box::new(receiver.ty.clone()));
         }
-        **return_type = apply_shared_shapes(*return_type.clone(), shapes);
+        return IncanType::Function {
+            params,
+            return_type: return_type.clone(),
+        };
     }
-    ty
-}
-
-/// Replace the first input of a proven shared callable shape with its passing reference.
-fn shared_callable_receiver(mut shape: IncanType) -> IncanType {
-    if let IncanType::Function { params, .. } = &mut shape
-        && let Some(receiver) = params.first_mut()
-    {
-        receiver.ty = IncanType::Ref(Box::new(receiver.ty.clone()));
+    let new_result = apply_shared_shapes((**return_type).clone(), shapes);
+    let mut new_params = params.clone();
+    for parameter in &mut new_params {
+        parameter.ty = apply_shared_shapes(parameter.ty.clone(), shapes);
     }
-    shape
+    if new_params == *params && new_result == **return_type {
+        ty
+    } else {
+        IncanType::Function {
+            params: new_params,
+            return_type: Box::new(new_result),
+        }
+    }
 }
 
 /// Admit checked source callables with an initializer template per generic instantiation, including signatures using
@@ -437,7 +446,8 @@ fn lower_application(
         builder.type_overrides.insert(decorator.span, builder.checked_type(&ty));
     }
     let callable = builder.lower_expr_to_operand(&path, scope, statements);
-    let IncanType::Function { return_type, .. } = builder.resolve_ty(decorator.span) else {
+    let callable_type = builder.resolve_ty(decorator.span);
+    let IncanType::Function { return_type, .. } = callable_type.callable_view_signature() else {
         builder.push_unsupported_stmt(
             "decorator callable signature".to_string(),
             hir_span(decorator.span),

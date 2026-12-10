@@ -311,7 +311,8 @@ impl TypeChecker {
             .type_info
             .resolved_identity(decorator.span)
             .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Method);
-        if !matches!(result, ResolvedType::Function(_, _)) || (!receiver_is_module && !receiver_is_selected_static) {
+        let signature = result.stored_callable_signature().unwrap_or(&result);
+        if !matches!(signature, ResolvedType::Function(_, _)) || (!receiver_is_module && !receiver_is_selected_static) {
             self.type_info
                 .declarations
                 .body_ir_decorator_static_receivers
@@ -392,7 +393,8 @@ impl TypeChecker {
                 .type_info
                 .source_target(key)
                 .is_some_and(|target| target.kind == "function");
-        if !matches!(result, ResolvedType::Function(_, _)) || !selected_callable {
+        let signature = result.stored_callable_signature().unwrap_or(result);
+        if !matches!(signature, ResolvedType::Function(_, _)) || !selected_callable {
             return;
         }
         let arguments = partial_arguments
@@ -429,7 +431,8 @@ impl TypeChecker {
             .declarations
             .generic_identity_decorator_applications
             .remove(&span);
-        let ResolvedType::Function(params, ret) = callable_ty else {
+        let signature = callable_ty.stored_callable_signature().unwrap_or(&callable_ty);
+        let ResolvedType::Function(params, ret) = signature else {
             if !matches!(callable_ty, ResolvedType::Unknown) {
                 self.errors.push(if display.contains('(') {
                     errors::decorator_factory_not_callable(display, span)
@@ -445,7 +448,7 @@ impl TypeChecker {
         let arg_types = vec![binding_ty];
         let mut type_bindings = HashMap::new();
         let error_count = self.errors.len();
-        self.validate_callable_arg_bindings(display, &params, &args, &arg_types, &mut type_bindings, span);
+        self.validate_callable_arg_bindings(display, params, &args, &arg_types, &mut type_bindings, span);
         if self.errors.len() != error_count {
             return ResolvedType::Unknown;
         }
@@ -462,27 +465,28 @@ impl TypeChecker {
         self.decorator_callable_type_params.clear();
         if let [param] = params.as_slice()
             && matches!(param.ty, ResolvedType::TypeVar(_))
-            && param.ty == *ret
+            && param.ty == **ret
         {
             self.type_info
                 .declarations
                 .generic_identity_decorator_applications
                 .insert(span);
         }
-        let result_ty = substitute_resolved_type(&ret, &type_bindings);
-        if !matches!(result_ty, ResolvedType::Function(_, _) | ResolvedType::Unknown) {
+        let result_ty = substitute_resolved_type(ret, &type_bindings);
+        let result_signature = result_ty.stored_callable_signature().unwrap_or(&result_ty);
+        if !matches!(result_signature, ResolvedType::Function(_, _) | ResolvedType::Unknown) {
             self.errors.push(errors::decorator_result_not_callable(display, span));
             return ResolvedType::Unknown;
         }
         self.type_info.declarations.body_ir_decorator_applications.insert(
             key,
             BodyIrDecoratorApplication {
-                callable_type: ResolvedType::Function(params, ret),
+                callable_type: callable_ty,
                 type_bindings,
                 factory_type_args,
             },
         );
-        result_ty
+        result_signature.clone()
     }
 
     /// Convert decorator arguments into ordinary call arguments for user-defined decorator factory checking.

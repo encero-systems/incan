@@ -642,6 +642,7 @@ pub fn lifted_frame(
         borrowed_items: Vec::new(),
         in_place_items: Vec::new(),
         partial_callables: Vec::new(),
+        item_defaults: std::collections::BTreeMap::new(),
         scalar_closures: Vec::new(),
         unproven_closures: Vec::new(),
         closure_drop: Vec::new(),

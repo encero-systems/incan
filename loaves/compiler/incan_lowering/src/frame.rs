@@ -60,6 +60,8 @@ pub struct Builder {
     pub borrowed_items: Vec<i64>,
     pub in_place_items: Vec<i64>,
     pub partial_callables: Vec<(i64, Vec<bool>)>,
+    /// Exact declaration that owns defaults for each named item minted in this frame.
+    pub(crate) item_defaults: std::collections::BTreeMap<String, crate::function_items::ItemDefaultSource>,
     pub scalar_closures: Vec<i64>,
     pub unproven_closures: Vec<i64>,
     /// Whether each locally constructed or moved closure slot holds only storage-releasing environments.

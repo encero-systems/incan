@@ -76,6 +76,18 @@ where
             is_callable_alias_annotation,
         )
     };
+    let value_slot = |annotation: &Type, resolved: ResolvedType, mutable: bool| {
+        if is_callable_view_annotation(annotation, is_callable_annotation) || is_callable_alias_annotation(annotation) {
+            let carrier = if mutable {
+                incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+            } else {
+                incan_semantics_core::OWNED_CALLABLE_STORAGE
+            };
+            ResolvedType::Generic(carrier.to_owned(), vec![resolved])
+        } else {
+            resolved
+        }
+    };
     match ty {
         Type::Qualified(segments) => resolve_qualified_rust_type_path(segments, symbols),
         Type::Dotted(segments) => resolve_qualified_type(segments).unwrap_or(ResolvedType::Unknown),
@@ -150,16 +162,18 @@ where
                 .map(|param| match &param.node {
                     Type::SignatureParameter(parameter) => CallableParam::named_with_default(
                         parameter.name.clone(),
-                        resolve(&parameter.ty.node),
+                        value_slot(&parameter.ty.node, resolve(&parameter.ty.node), parameter.is_mut),
                         parameter.kind,
                         parameter.omittable,
                     )
                     .with_mut(parameter.is_mut),
-                    Type::MutParam(inner) => CallableParam::positional(resolve(&inner.node)).with_mut(true),
-                    other => CallableParam::positional(resolve(other)),
+                    Type::MutParam(inner) => {
+                        CallableParam::positional(value_slot(&inner.node, resolve(&inner.node), true)).with_mut(true)
+                    }
+                    other => CallableParam::positional(value_slot(other, resolve(other), false)),
                 })
                 .collect();
-            let resolved_ret = resolve(&ret.node);
+            let resolved_ret = value_slot(&ret.node, resolve(&ret.node), false);
             ResolvedType::Function(resolved_params, Box::new(resolved_ret))
         }
         Type::AsyncFunction(_) => ResolvedType::Unknown,

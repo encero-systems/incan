@@ -9,7 +9,7 @@ use incan_semantics_core::body_ir::{
     OwnershipFact, Place as SourcePlace, PlaceOperand,
 };
 
-use crate::call_arguments::{SlotPolicy, ordered_slot_operands};
+use crate::call_arguments::{SlotPolicy, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::lower_callable_result;
 use crate::checked_values::{partial_flags, place_read, scalar_place};
 use crate::closure_lifting::synthesize;
@@ -22,6 +22,7 @@ use crate::frame::{
     Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, retain_invocation_loan,
     temporary, terminate_call, track_rvalue_moves, value_type,
 };
+use crate::function_items::item_default_arguments;
 use crate::list_methods::call_destination;
 use crate::list_values::value_operand;
 use crate::method_calls::{is_std_primitives_method, nominal_owner};
@@ -50,6 +51,7 @@ pub fn lower_callable_value(
         return call_retained_adopter(module, builder, target, owner, arguments, destination, span);
     }
     call_callable_place(
+        module,
         builder,
         &target.operand,
         &target.binding,
@@ -121,6 +123,7 @@ fn call_retained_adopter(
 /// instance holding a function item, pointer or closure calls that value with the remaining arguments. Any other
 /// receiver, a nominal callable object included, keeps its ordinary method dispatch.
 pub fn lower_callable_bound_call(
+    module: &BodyIrModule,
     builder: &mut Builder,
     target: &MethodTarget,
     arguments: &[ArgumentElement],
@@ -137,7 +140,7 @@ pub fn lower_callable_bound_call(
     if callable_signature(&place_type(&builder.locals, &held)).is_err() {
         return Ok(false);
     }
-    call_callable_place(builder, read, &target.binding, arguments, 1, destination, span)?;
+    call_callable_place(module, builder, read, &target.binding, arguments, 1, destination, span)?;
     Ok(true)
 }
 
@@ -169,7 +172,9 @@ pub fn consumed_nominal_callable(
 /// Call the function item, pointer or closure a local holds, binding the arguments from position `first` on.
 ///
 /// A direct call passes every argument; a call through a callable bound's method passes the receiver first.
-pub fn call_callable_place(
+#[allow(clippy::too_many_arguments)]
+fn call_callable_place(
+    module: &BodyIrModule,
     builder: &mut Builder,
     held: &PlaceOperand,
     binding: &ArgumentBinding,
@@ -199,11 +204,17 @@ pub fn call_callable_place(
         }
         None => {
             let parameters = &signature[..signature.len() - 1];
-            let policy = SlotPolicy {
-                offset: first,
-                ..SlotPolicy::default()
-            };
-            ordered_slot_operands(builder, binding, arguments, parameters, span, &policy)?
+            if has_defaulted_slots(binding)
+                && let PlanType::FunctionItem(item, _) = place_type(&builder.locals, &callable)
+            {
+                item_default_arguments(module, builder, &item, binding, &arguments[first..], parameters, span)?
+            } else {
+                let policy = SlotPolicy {
+                    offset: first,
+                    ..SlotPolicy::default()
+                };
+                ordered_slot_operands(builder, binding, arguments, parameters, span, &policy)?
+            }
         }
     };
     let output = match destination {

@@ -21,8 +21,31 @@ def positional_text(text: str, /, limit: int = 4) -> str:
     return text[:limit]
 
 
+def no_keyword_rest(*values: int) -> int:
+    return len(values)
+
+
+def accept_rest[F with Callable[(*values: int, **options: str) -> int]](callback: F) -> None:
+    pass
+
+
+model Holder:
+    render: Callable[(text: str, limit: int = ...) -> str]
+
+
+model RestHolder:
+    count: Callable[(*values: int, **options: str) -> int]
+
+
 def check() -> None:
     accept(wrong_keyword)
     accept(requires_limit)
     accept(requires_extra)
     accept(positional_text)
+    accept_rest(no_keyword_rest)
+    Holder(render=wrong_keyword)
+    Holder(render=requires_limit)
+    Holder(render=requires_extra)
+    Holder(render=positional_text)
+    RestHolder(count=no_keyword_rest)
+    held: Callable[(text: str, limit: int = ...) -> str] = wrong_keyword

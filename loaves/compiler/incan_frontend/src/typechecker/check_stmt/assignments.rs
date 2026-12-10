@@ -54,7 +54,8 @@ impl TypeChecker {
     /// Validate assignment statements, including declarations, reassignments, and local annotation compatibility.
     ///
     /// This is the frontend boundary for rejecting unsupported local type annotations before lowering. In particular,
-    /// trait-typed locals must not proceed to codegen because Rust has no valid bare trait type for `let` annotations.
+    /// trait-typed locals must not proceed to codegen without an admitted representation. A `Callable` annotation
+    /// keeps its declared invocation contract and uses the same checked value carrier as other callable boundaries.
     pub(super) fn check_assignment_binding(&mut self, assign: &AssignmentStmt, span: Span) {
         let target_span = assign.name_span;
         let new_local = Self::binding_introduces_name(assign.binding)
@@ -77,7 +78,8 @@ impl TypeChecker {
             self.refuse_rust_borrow_spellings(ty_ann);
             let annotation = self.canonical_borrow_annotation(ty_ann, explicit_borrows);
             let resolved = self.resolve_type_checked_for_input(annotation.as_ref().unwrap_or(ty_ann), defer_local);
-            self.canonical_borrow_type(resolved, explicit_borrows)
+            let resolved = self.canonical_borrow_type(resolved, explicit_borrows);
+            self.callable_value_annotation(resolved, &ty_ann.node, assign.binding == BindingKind::Mutable)
         });
         let explicit_mode = assign
             .ty
@@ -506,8 +508,8 @@ impl TypeChecker {
         }
     }
 
-    /// Settle a new local's declared or inferred carrier after its value has checked. Unsupported trait annotations
-    /// still report their source error while retaining the value type; inferred constructor sides keep their facts.
+    /// Settle a new local's declared or inferred carrier after its value has checked. Explicit callable views
+    /// check the supplied signature and receiver. Inferred constructor sides keep their facts.
     pub(super) fn new_assignment_binding_type(
         &mut self,
         assign: &AssignmentStmt,
@@ -551,7 +553,11 @@ impl TypeChecker {
             }
             // A closure bound directly in this frame keeps its concrete invocation and capture facts.
             let local_callable = self.concrete_local_callable_signature(&assign.value, &value_ty, &ann_ty);
+            let stored_callable = local_callable.is_none()
+                && ann_ty.stored_callable_signature().is_some()
+                && self.check_stored_callable(&assign.value, &value_ty, &ann_ty, &assign.name);
             if !borrows
+                && !stored_callable
                 && local_callable.is_none()
                 && !self.types_compatible(&value_ty, &ann_ty)
                 && !self.record_validated_newtype_coercion_if_possible(&value_ty, &ann_ty, assign.value.span)
