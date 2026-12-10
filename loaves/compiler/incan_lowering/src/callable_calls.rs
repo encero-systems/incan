@@ -104,6 +104,14 @@ pub fn lower_named_target(
     span: &SourceSpan,
 ) -> Result<(), String> {
     if crate::stored_members::lower_stored_shape(module, builder, target, arguments, destination, span)?
+        || crate::stored_reconstruction::lower_stored_reconstruction(
+            module,
+            builder,
+            target,
+            arguments,
+            destination,
+            span,
+        )?
         || lower_static_field_metadata(builder, target, arguments, destination, span)?
     {
         return Ok(());

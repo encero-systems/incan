@@ -177,6 +177,7 @@ mod static_projections;
 mod static_storage;
 mod stored_dispatch;
 mod stored_members;
+mod stored_reconstruction;
 mod stored_shapes;
 mod stored_types;
 mod stored_walking;

@@ -81,6 +81,7 @@ pub class TextSource with Source[str]:
     pub reads: int = 0
     pub failures: list[str] = []
     pub validation_failure: Option[ValidationError] = None
+    pub restore_fields: bool = false
 
     def str(mut self) -> Result[str, str]:
         """Read the test's string and retain a caller-selected failure exactly once."""
@@ -154,7 +155,9 @@ pub class TextSource with Source[str]:
         return Ok(None)
 
     def field[V with Reconstruct](mut self, info: FieldInfo) -> Result[Option[V], str]:
-        """The input contains no model fields; absence is distinct from a failed scalar read."""
+        """Decode a present field by its full declared type, or report its absence."""
+        if self.restore_fields:
+            return Ok(Some(V.__reconstruct__(self)?))
         return Ok(None)
 
     def end_model(mut self) -> Result[None, str]:
@@ -162,11 +165,15 @@ pub class TextSource with Source[str]:
         return Ok(None)
 
     def begin_variant(mut self, shape: ShapeInfo) -> Result[VariantInfo, str]:
-        """This source has no enum representation."""
+        """Read the single alternative used by the text fixture when it exists."""
+        if self.restore_fields and len(shape.variants) == 1:
+            return Ok(shape.variants[0])
         return Err(self.malformed("variant"))
 
     def end_variant(mut self) -> Result[None, str]:
-        """An unentered variant cannot be completed."""
+        """Complete a variant read by the fixture."""
+        if self.restore_fields:
+            return Ok(None)
         return Err(self.malformed("variant end"))
 
     def reference(mut self, kind: FrozenStr) -> Result[FrozenBytes, str]:

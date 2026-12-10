@@ -147,6 +147,9 @@ pub fn lower_function(
     initialize_body_frame(module, body, &mut builder, &parameters, &declared_type, &span)?;
     lower_frame_block(module, &mut builder, body)?;
     finish_body_frame(&mut builder, &return_type, &span)?;
+    // A reached stored reconstruction can introduce nested result carriers in its checked codec calls.
+    intrinsics.extend(builder.intrinsics.drain(intrinsics.len()..));
+
     // 3. Retain the completed frame and any producer or program entry wrappers.
     let mut function = Function::new(
         builder.name.clone(),

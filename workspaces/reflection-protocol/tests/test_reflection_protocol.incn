@@ -5,6 +5,8 @@ from std.primitives.reflection import (
     DecimalValueError,
     DecimalValueErrorKind,
     LifecycleInfo,
+    Reconstruct,
+    Source,
     SequenceKind,
     ShapeInfo,
     Walk,
@@ -224,4 +226,43 @@ def test_source_refusals_and_collection() -> Result[None, str]:
             assert str(error) == original_text
         None => return Err("original validation error lost")
     assert len(source.failures) == 15
+    return Ok(None)
+
+
+model StoredNames:
+    pub z: str
+    x: str = "hidden"
+
+
+enum StoredChoice:
+    Selected(str)
+
+
+type StoredLabel = newtype str
+
+
+def restore_stored[T with Reconstruct, E, S with Source[E]](mut source: S) -> Result[T, E]:
+    """Resolve the associated hook through its ordinary generic bound."""
+    return T.__reconstruct__(source)
+
+
+def test_generated_stored_members() -> Result[None, str]:
+    """Models, positional enums and transparent newtypes use the same source and walker."""
+    mut walker = RecordingWalker(values=[])
+    stored = StoredNames(z="public")
+    stored.__walk__(walker)?
+    assert walker.values == ["hidden", "public"]
+    shape = StoredNames.__shape__()
+    assert [str(field.name) for field in shape.fields] == ["x", "z"]
+
+    mut source = TextSource(text="stored", restore_fields=true)
+    rebuilt = restore_stored[StoredNames, str, TextSource](source)?
+    assert rebuilt.z == "stored"
+    rebuilt.__walk__(walker)?
+    choice = restore_stored[StoredChoice, str, TextSource](source)?
+    choice.__walk__(walker)?
+    label = restore_stored[StoredLabel, str, TextSource](source)?
+    label.__walk__(walker)?
+    assert source.reads == 4
+    assert walker.values == ["hidden", "public", "stored", "stored", "stored", "stored"]
     return Ok(None)

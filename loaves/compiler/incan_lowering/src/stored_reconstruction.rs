@@ -1,0 +1,642 @@
+//! Fill a reached reconstruction through the selected source's typed slots.
+
+use incan_lang::lang::magic_methods::{self, MagicMethodId};
+use incan_lang::lang::stdlib::stored_value as slots;
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_mir_plan_native::{Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign};
+use incan_semantics_core::body_ir::{
+    ArgumentElement, BodyIrModule, NamedCallableTarget, NominalDeclaration, Place as SourcePlace,
+};
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind, generic};
+
+use crate::callable_calls::checked_type_arguments;
+use crate::defaults::evaluate_default;
+use crate::frame::{
+    Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary, variant_payload_place,
+};
+use crate::list_methods::call_destination;
+use crate::options::{
+    assign_carrier, carrier_layout, none_operand, replace_owned_destination, result_layout, variant_condition,
+};
+use crate::plan_indices::{plan_index, table_position};
+use crate::stored_dispatch::{StoredDispatch, native_type};
+use crate::stored_members::{
+    closed_receiver, emit_shape, primitive_reflection_identity, selected_shape, selects_generated_member, shape_carrier,
+};
+use crate::stored_walking::{argument_place, frozen_item, metadata_field};
+
+/// Resolve the closed receiver and preserve written reconstructions before filling a source-owned slot.
+pub(super) fn lower_stored_reconstruction(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: &NamedCallableTarget,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<bool, String> {
+    let member = magic_methods::as_str(MagicMethodId::Reconstruct);
+    let Some(identity) = target.canonical.as_ref().filter(|identity| {
+        identity.kind == SemanticSourceTargetKind::Method
+            && identity.declaration_name == member
+            && primitive_reflection_identity(identity)
+    }) else {
+        return Ok(false);
+    };
+    let Some(receiver) = &target.receiver_type else {
+        return Ok(false);
+    };
+    let receiver = closed_receiver(builder, receiver)?;
+    let owner = native_type(builder, &receiver)?;
+    if !selects_generated_member(module, &owner, identity, member, target.trait_arguments.as_deref())? {
+        return Ok(false);
+    }
+    let [source] = arguments else {
+        return Err("stored reconstruction requires one source".into());
+    };
+    let types = checked_type_arguments(builder, &target.type_args)?;
+    let [error, _] = types.as_slice() else {
+        return Err("stored reconstruction lacks its checked error and codec type arguments".into());
+    };
+    let source = argument_place(builder, source, true, span)?;
+    let dispatch = StoredDispatch::new(module, builder, source, error.clone(), slots::SOURCE)?;
+    let result_ty = generic(
+        collections::as_str(CollectionTypeId::Result).to_owned(),
+        vec![receiver.clone(), error.clone()],
+    );
+    let result = native_type(builder, &result_ty)?;
+    let (result_owner, _) = result_layout(builder, &result)?;
+    let output = call_destination(builder, destination, result, span)?;
+    drop_owned(builder, output.local, span);
+    let owners = builder.owned.clone();
+    let mut restore = Restore {
+        dispatch,
+        result_owner,
+        output,
+        done: builder.new_block(span),
+        live: &owners,
+        span,
+    };
+    let value = restore.value(builder, &receiver, &owner)?;
+    restore.complete(builder, 0, read_place(value, true, span));
+    builder.owned.clone_from(&owners);
+    builder.select(restore.done);
+    builder.owned.push(restore.output.local);
+    Ok(true)
+}
+
+/// One source, one checked result type and one join for all successful and failing exits.
+struct Restore<'a> {
+    dispatch: StoredDispatch<'a>,
+    result_owner: i64,
+    output: Place,
+    done: i64,
+    live: &'a [i64],
+    span: &'a SourceSpan,
+}
+
+impl Restore<'_> {
+    /// Select the reconstruction protocol by the declared type's checked carrier.
+    fn value(&mut self, builder: &mut Builder, declared: &IncanType, owner: &PlanType) -> Result<Place, String> {
+        match owner {
+            PlanType::Model(index, _) => {
+                let nomination = builder.nominals()[table_position(*index)].clone();
+                if nomination.canonical.kind == SemanticSourceTargetKind::Newtype {
+                    let inner = nomination
+                        .field_types
+                        .first()
+                        .ok_or("stored newtype has no underlying type")?;
+                    let inner_native = native_type(builder, inner)?;
+                    let field = self.value(builder, inner, &inner_native)?;
+                    self.construct(
+                        builder,
+                        owner.clone(),
+                        RvalueKind::Model(*index, vec![read_place(field, true, self.span)]),
+                    )
+                } else {
+                    self.model(builder, declared, *index, owner.clone(), &nomination)
+                }
+            }
+            PlanType::Enum(index, _) if table_position(*index) < builder.enums().len() => {
+                self.enumeration(builder, declared, *index, owner.clone())
+            }
+            PlanType::Enum(..)
+                if matches!(declared, IncanType::Generic { base, .. }
+                    if collections::from_str(base) == Some(CollectionTypeId::Option)) =>
+            {
+                let IncanType::Generic { args, .. } = declared else {
+                    return Err("stored optional type lost its checked element".into());
+                };
+                let result = self.dispatch.call(builder, slots::SOME, args, &[], self.span)?;
+                self.require_success(builder, result)
+            }
+            _ => self.scalar(builder, declared, owner),
+        }
+    }
+
+    /// Restore the model's complete physical layout from the same identity-ordered fields as its walk.
+    fn model(
+        &mut self,
+        builder: &mut Builder,
+        declared: &IncanType,
+        owner: i64,
+        native: PlanType,
+        nomination: &NominalDeclaration,
+    ) -> Result<Place, String> {
+        let data = selected_shape(self.dispatch.module, builder, declared)?;
+        let shape = self.shape(builder, declared)?;
+        let fields = metadata_field(builder, &shape, "fields", self.span)?;
+        let begin = self
+            .dispatch
+            .call(builder, slots::BEGIN_MODEL, &[], &[shape], self.span)?;
+        self.require_success(builder, begin)?;
+        let collected = temporary(builder, PlanType::Bool, self.span);
+        builder.emit(assign(
+            collected.clone(),
+            RvalueKind::Use(literal(Constant::Bool(false), self.span)),
+            self.span,
+        ));
+        let mut values = vec![None; nomination.field_types.len()];
+        for (index, metadata) in data.root.fields.iter().enumerate() {
+            let slot = table_position(metadata.position);
+            let info = frozen_item(builder, &fields, plan_index(index), self.span)?;
+            let ty = &nomination.field_types[slot];
+            let value = self.field(builder, ty, info, &collected, Some((nomination, slot)))?;
+            values[slot] = Some(value);
+        }
+        let end = self.dispatch.call(builder, slots::END_MODEL, &[], &[], self.span)?;
+        self.require_success(builder, end)?;
+        self.require_complete(builder, collected)?;
+        let mut fields = Vec::with_capacity(values.len());
+        for value in values {
+            let value = value.ok_or("stored model field is missing from its checked shape")?;
+            fields.push(self.take_payload(builder, value, 1)?);
+        }
+        let instance = self.construct(builder, native, RvalueKind::Model(owner, fields))?;
+        if let Some(contract) = &nomination.validated_constructor {
+            self.validate(builder, owner, &contract.validator, &instance)?;
+        }
+        Ok(instance)
+    }
+
+    /// Resolve an enum alternative by its reported identity, then read precisely its checked payload slots.
+    fn enumeration(
+        &mut self,
+        builder: &mut Builder,
+        declared: &IncanType,
+        owner: i64,
+        native: PlanType,
+    ) -> Result<Place, String> {
+        let data = selected_shape(self.dispatch.module, builder, declared)?;
+        let shape = self.shape(builder, declared)?;
+        let variants = metadata_field(builder, &shape, "variants", self.span)?;
+        let begin = self
+            .dispatch
+            .call(builder, slots::BEGIN_VARIANT, &[], &[shape], self.span)?;
+        let selected = self.require_success(builder, begin)?;
+        let selected_id = metadata_field(builder, &selected, "identity", self.span)?;
+        let destination = temporary(builder, native, self.span);
+        let done = builder.new_block(self.span);
+        for (index, variant) in data.root.variants.iter().enumerate() {
+            let info = frozen_item(builder, &variants, plan_index(index), self.span)?;
+            let identity = metadata_field(builder, &info, "identity", self.span)?;
+            let matches = self.identity_matches(builder, &selected_id, &identity)?;
+            let next = builder.new_block(self.span);
+            let found = builder.new_block(self.span);
+            builder.finish(
+                TerminatorKind::SwitchBool(read_place(matches, false, self.span), next, found),
+                self.span,
+            );
+            let owners = builder.owned.clone();
+            builder.select(found);
+            let fields = metadata_field(builder, &info, "fields", self.span)?;
+            let layout = &builder.enums()[table_position(owner)];
+            let (variant_slot, nominal) = layout
+                .variants
+                .iter()
+                .enumerate()
+                .find(|(_, decl)| decl.name == variant.name)
+                .ok_or("stored variant is missing from checked declaration")?;
+            let payload_types = nominal.fields.clone();
+            let collected = temporary(builder, PlanType::Bool, self.span);
+            builder.emit(assign(
+                collected.clone(),
+                RvalueKind::Use(literal(Constant::Bool(false), self.span)),
+                self.span,
+            ));
+            let mut payloads = Vec::with_capacity(payload_types.len());
+            for (position, ty) in payload_types.iter().enumerate() {
+                let info = frozen_item(builder, &fields, plan_index(position), self.span)?;
+                payloads.push(self.field(builder, ty, info, &collected, None)?);
+            }
+            let end = self.dispatch.call(builder, slots::END_VARIANT, &[], &[], self.span)?;
+            self.require_success(builder, end)?;
+            self.require_complete(builder, collected)?;
+            let payloads = payloads
+                .into_iter()
+                .map(|value| self.take_payload(builder, value, 1))
+                .collect::<Result<Vec<_>, _>>()?;
+            assign_carrier(
+                builder,
+                destination.clone(),
+                owner,
+                plan_index(variant_slot),
+                payloads,
+                self.span,
+            );
+            builder.finish(TerminatorKind::Goto(done), self.span);
+            builder.owned = owners;
+            builder.select(next);
+        }
+        self.malformed(builder, "source selected a variant outside the checked shape")?;
+        builder.select(done);
+        builder.owned.push(destination.local);
+        Ok(destination)
+    }
+
+    /// Preserve the source's full Option[V] boundary. Only successful absence reaches the default policy.
+    fn field(
+        &mut self,
+        builder: &mut Builder,
+        ty: &IncanType,
+        info: Place,
+        collected: &Place,
+        default: Option<(&NominalDeclaration, usize)>,
+    ) -> Result<Place, String> {
+        let decoded = self.dispatch.call(
+            builder,
+            slots::FIELD,
+            std::slice::from_ref(ty),
+            &[info.clone()],
+            self.span,
+        )?;
+        let success = builder.new_block(self.span);
+        let failure = builder.new_block(self.span);
+        let done = builder.new_block(self.span);
+        let condition = variant_condition(builder, &decoded, 0, self.span);
+        builder.finish(TerminatorKind::SwitchBool(condition, failure, success), self.span);
+        let owners = builder.owned.clone();
+        let option = payload_type(builder, &decoded, 0)?;
+        let (option_owner, _) = carrier_layout(builder, &option)?;
+        let value = temporary(builder, option, self.span);
+
+        builder.select(failure);
+        let error = self.take_payload(builder, decoded.clone(), 1)?;
+        self.field_error(builder, error, collected, &value, option_owner, done)?;
+
+        builder.owned = owners;
+        builder.select(success);
+        let present = self.take_payload(builder, decoded, 0)?;
+        replace_owned_destination(builder, value.clone(), RvalueKind::Use(present), self.span);
+        let present = builder.new_block(self.span);
+        let absent = builder.new_block(self.span);
+        let condition = variant_condition(builder, &value, 1, self.span);
+        builder.finish(TerminatorKind::SwitchBool(condition, absent, present), self.span);
+        builder.select(present);
+        builder.finish(TerminatorKind::Goto(done), self.span);
+        builder.select(absent);
+        drop_owned(builder, value.local, self.span);
+        self.absent(builder, ty, info, collected, &value, option_owner, default, done)?;
+        builder.select(done);
+        if !builder.owned.contains(&value.local) {
+            builder.owned.push(value.local);
+        }
+        Ok(value)
+    }
+
+    /// An absent optional becomes its own None; an absent required value needs explicit source approval.
+    #[allow(clippy::too_many_arguments)]
+    fn absent(
+        &mut self,
+        builder: &mut Builder,
+        ty: &IncanType,
+        info: Place,
+        collected: &Place,
+        value: &Place,
+        option: i64,
+        default: Option<(&NominalDeclaration, usize)>,
+        done: i64,
+    ) -> Result<(), String> {
+        let stored = native_type(builder, ty)?;
+        if matches!(ty, IncanType::Generic { base, .. }
+            if collections::from_str(base) == Some(CollectionTypeId::Option))
+        {
+            let empty = none_operand(builder, &stored, self.span)?;
+            assign_carrier(builder, value.clone(), option, 1, vec![empty], self.span);
+            builder.finish(TerminatorKind::Goto(done), self.span);
+            return Ok(());
+        }
+        if let Some((declaration, slot)) = default
+            && let Some(frame) = declaration.field_default_body.as_deref()
+            && matches!(
+                frame.params.get(slot).map(|param| &param.default),
+                Some(incan_semantics_core::body_ir::CallableParamDefault::Source(_))
+            )
+        {
+            let allowed = self
+                .dispatch
+                .call(builder, slots::TAKES_DEFAULT, &[], &[info.clone()], self.span)?;
+            let fallback = builder.new_block(self.span);
+            let missing = builder.new_block(self.span);
+            builder.finish(
+                TerminatorKind::SwitchBool(read_place(allowed, false, self.span), missing, fallback),
+                self.span,
+            );
+            let owners = builder.owned.clone();
+            builder.select(fallback);
+            let default = evaluate_default(self.dispatch.module, builder, frame, slot, &stored, self.span, true)?;
+            assign_carrier(builder, value.clone(), option, 1, vec![default], self.span);
+            builder.finish(TerminatorKind::Goto(done), self.span);
+            builder.owned = owners;
+            builder.select(missing);
+        }
+        let error = self.dispatch.call(builder, slots::MISSING, &[], &[info], self.span)?;
+        self.field_error(
+            builder,
+            read_place(error, true, self.span),
+            collected,
+            value,
+            option,
+            done,
+        )
+    }
+
+    /// Continue only if the selected source collects errors, leaving the field unavailable on that edge.
+    fn field_error(
+        &mut self,
+        builder: &mut Builder,
+        error: Operand,
+        collected: &Place,
+        value: &Place,
+        option: i64,
+        done: i64,
+    ) -> Result<(), String> {
+        let error_ty = crate::frame::value_type(builder, &error)?;
+        let error_place = temporary(builder, error_ty, self.span);
+        replace_owned_destination(builder, error_place.clone(), RvalueKind::Use(error), self.span);
+        let should_collect = self.dispatch.call(builder, slots::COLLECTS, &[], &[], self.span)?;
+        let stop = builder.new_block(self.span);
+        let next = builder.new_block(self.span);
+        builder.finish(
+            TerminatorKind::SwitchBool(read_place(should_collect, false, self.span), stop, next),
+            self.span,
+        );
+        let owners = builder.owned.clone();
+        builder.select(stop);
+        self.complete_error(builder, read_place(error_place.clone(), true, self.span));
+        builder.owned = owners;
+        builder.select(next);
+        drop_owned(builder, error_place.local, self.span);
+        builder.emit(assign(
+            collected.clone(),
+            RvalueKind::Use(literal(Constant::Bool(true), self.span)),
+            self.span,
+        ));
+        assign_carrier(builder, value.clone(), option, 0, Vec::new(), self.span);
+        builder.finish(TerminatorKind::Goto(done), self.span);
+        Ok(())
+    }
+
+    /// The caller can construct the model only on the edge where every field became available.
+    fn require_complete(&mut self, builder: &mut Builder, collected: Place) -> Result<(), String> {
+        let complete = builder.new_block(self.span);
+        let incomplete = builder.new_block(self.span);
+        builder.finish(
+            TerminatorKind::SwitchBool(read_place(collected, false, self.span), complete, incomplete),
+            self.span,
+        );
+        let owners = builder.owned.clone();
+        builder.select(incomplete);
+        let errors = self.dispatch.call(builder, slots::COLLECTED, &[], &[], self.span)?;
+        let reports = builder.new_block(self.span);
+        let missing = builder.new_block(self.span);
+        let condition = variant_condition(builder, &errors, 1, self.span);
+        builder.finish(TerminatorKind::SwitchBool(condition, missing, reports), self.span);
+        builder.select(reports);
+        let error = self.take_payload(builder, errors, 1)?;
+        self.complete_error(builder, error);
+        builder.owned = owners.clone();
+        builder.select(missing);
+        self.malformed(builder, "source could not report its collected field failures")?;
+        builder.owned = owners;
+        builder.select(complete);
+        Ok(())
+    }
+
+    /// Preserve the complete model's existing final-state validation and its original ValidationError.
+    fn validate(
+        &mut self,
+        builder: &mut Builder,
+        owner: i64,
+        validator: &incan_semantics_core::CanonicalSymbolId,
+        instance: &Place,
+    ) -> Result<(), String> {
+        let validation = crate::validated_constructors::call_stored_validator(
+            self.dispatch.module,
+            builder,
+            table_position(owner),
+            validator,
+            instance,
+            self.span,
+        )?;
+        let valid = builder.new_block(self.span);
+        let invalid = builder.new_block(self.span);
+        let condition = variant_condition(builder, &validation, 0, self.span);
+        builder.finish(TerminatorKind::SwitchBool(condition, invalid, valid), self.span);
+        let owners = builder.owned.clone();
+        builder.select(invalid);
+        let error = self.take_payload(builder, validation.clone(), 1)?;
+        let error_ty = crate::frame::value_type(builder, &error)?;
+        let error_place = temporary(builder, error_ty, self.span);
+        replace_owned_destination(builder, error_place.clone(), RvalueKind::Use(error), self.span);
+        let invalid = self
+            .dispatch
+            .call(builder, slots::INVALID, &[], &[error_place], self.span)?;
+        self.complete_error(builder, read_place(invalid, true, self.span));
+        builder.owned = owners;
+        builder.select(valid);
+        drop_owned(builder, validation.local, self.span);
+        Ok(())
+    }
+
+    /// Read primitives via the source's documented scalar methods, preserving the original failure.
+    fn scalar(&mut self, builder: &mut Builder, ty: &IncanType, native: &PlanType) -> Result<Place, String> {
+        let slot = match native {
+            PlanType::Unit => slots::NONE,
+            PlanType::Bool => slots::BOOL,
+            PlanType::String => slots::STR,
+            PlanType::List(incan_mir_plan_native::ListLeaf::U8, 1) => slots::BYTES,
+            PlanType::I128 | PlanType::Int => slots::INTEGER,
+            PlanType::U128 => slots::UNSIGNED,
+            PlanType::Float | PlanType::F64 => slots::FLOAT,
+            _ => return Err(format!("stored scalar reconstruction is unavailable for {ty}")),
+        };
+        let value = self.dispatch.call(builder, slot, &[], &[], self.span)?;
+        let value = self.require_success(builder, value)?;
+        let from = place_type(&builder.locals, &value);
+        if from == *native {
+            return Ok(value);
+        }
+        let narrowed = temporary(builder, native.clone(), self.span);
+        builder.emit(assign(
+            narrowed.clone(),
+            RvalueKind::NumericCast(
+                read_place(value.clone(), false, self.span),
+                from.clone(),
+                native.clone(),
+            ),
+            self.span,
+        ));
+        let round_trip = temporary(builder, from.clone(), self.span);
+        builder.emit(assign(
+            round_trip.clone(),
+            RvalueKind::NumericCast(read_place(narrowed.clone(), false, self.span), native.clone(), from),
+            self.span,
+        ));
+        let equal = temporary(builder, PlanType::Bool, self.span);
+        builder.emit(assign(
+            equal.clone(),
+            RvalueKind::Binary(
+                incan_mir_plan_native::BinaryOp::Equal,
+                read_place(value, false, self.span),
+                read_place(round_trip, false, self.span),
+            ),
+            self.span,
+        ));
+        let success = builder.new_block(self.span);
+        let failure = builder.new_block(self.span);
+        builder.finish(
+            TerminatorKind::SwitchBool(read_place(equal, false, self.span), failure, success),
+            self.span,
+        );
+        let owners = builder.owned.clone();
+        builder.select(failure);
+        let requested = temporary(builder, PlanType::FrozenStr, self.span);
+        builder.emit(assign(
+            requested.clone(),
+            RvalueKind::FrozenText(literal(Constant::Text(ty.to_string()), self.span)),
+            self.span,
+        ));
+        let error = self
+            .dispatch
+            .call(builder, slots::NUMERIC_RANGE, &[], &[requested], self.span)?;
+        self.complete_error(builder, read_place(error, true, self.span));
+        builder.owned = owners;
+        builder.select(success);
+        Ok(narrowed)
+    }
+
+    /// Compare only the immutable variant identities the source and checked shape supply.
+    fn identity_matches(&self, builder: &mut Builder, left: &Place, right: &Place) -> Result<Place, String> {
+        let reference = PlanType::ScalarRef(vec![PlanType::FrozenBytes]);
+        let operands = vec![
+            crate::stored_dispatch::stored_argument(builder, left, &reference, self.span)?,
+            crate::stored_dispatch::stored_argument(builder, right, &reference, self.span)?,
+        ];
+        let result = temporary(builder, PlanType::Bool, self.span);
+        crate::calls::instantiated_external_call(
+            builder,
+            "core::cmp::PartialEq::eq",
+            vec![PlanType::FrozenBytes, PlanType::FrozenBytes],
+            vec![reference.clone(), reference],
+            PlanType::Bool,
+            operands,
+            result.clone(),
+            self.span,
+        )?;
+        Ok(result)
+    }
+
+    /// Read the immutable shape once for begin and field lookup.
+    fn shape(&self, builder: &mut Builder, declared: &IncanType) -> Result<Place, String> {
+        let carrier = shape_carrier(builder)?;
+        let place = temporary(builder, carrier.clone(), self.span);
+        emit_shape(
+            self.dispatch.module,
+            builder,
+            declared,
+            place.clone(),
+            carrier,
+            self.span,
+        )?;
+        Ok(place)
+    }
+
+    /// Publish an initialized native aggregate only after all of its checked inputs exist.
+    fn construct(&self, builder: &mut Builder, ty: PlanType, value: RvalueKind) -> Result<Place, String> {
+        let output = temporary(builder, ty, self.span);
+        replace_owned_destination(builder, output.clone(), value, self.span);
+        Ok(output)
+    }
+
+    /// Propagate a structural source failure, keeping success available for an ordinary destination.
+    fn require_success(&mut self, builder: &mut Builder, source: Place) -> Result<Place, String> {
+        let success = builder.new_block(self.span);
+        let failure = builder.new_block(self.span);
+        let condition = variant_condition(builder, &source, 0, self.span);
+        builder.finish(TerminatorKind::SwitchBool(condition, failure, success), self.span);
+        let owners = builder.owned.clone();
+        builder.select(failure);
+        let error = self.take_payload(builder, source.clone(), 1)?;
+        self.complete_error(builder, error);
+        builder.owned = owners;
+        builder.select(success);
+        let ty = payload_type(builder, &source, 0)?;
+        let payload = self.take_payload(builder, source, 0)?;
+        let output = temporary(builder, ty, self.span);
+        replace_owned_destination(builder, output.clone(), RvalueKind::Use(payload), self.span);
+        Ok(output)
+    }
+
+    /// Move the single active payload, transferring the option or result's ownership exactly once.
+    fn take_payload(&self, builder: &mut Builder, carrier: Place, branch: i64) -> Result<Operand, String> {
+        let ty = payload_type(builder, &carrier, branch)?;
+        let place = variant_payload_place(&carrier, branch, 0, ty, self.span)?;
+        forget_owned(builder, carrier.local);
+        Ok(read_place(place, true, self.span))
+    }
+
+    /// Ask the source to report a structurally invalid input.
+    fn malformed(&mut self, builder: &mut Builder, reason: &str) -> Result<(), String> {
+        let reason = crate::text_plan::owned_literal(builder, reason, self.span);
+        let error = self
+            .dispatch
+            .call(builder, slots::MALFORMED, &[], &[reason], self.span)?;
+        self.complete_error(builder, read_place(error, true, self.span));
+        Ok(())
+    }
+
+    /// Transfer the typed error the source supplied without making a new codec error.
+    fn complete_error(&mut self, builder: &mut Builder, error: Operand) {
+        self.complete(builder, 1, error);
+    }
+
+    /// Keep the caller's initialized owners live while dropping all temporaries of this restoration.
+    fn complete(&mut self, builder: &mut Builder, variant: i64, value: Operand) {
+        assign_carrier(
+            builder,
+            self.output.clone(),
+            self.result_owner,
+            variant,
+            vec![value],
+            self.span,
+        );
+        let remaining = builder.owned.clone();
+        for local in remaining.into_iter().rev() {
+            if local != self.output.local && !self.live.contains(&local) {
+                drop_owned(builder, local, self.span);
+            }
+        }
+        builder.finish(TerminatorKind::Goto(self.done), self.span);
+    }
+}
+
+/// Read the active carrier's sole payload type before transferring ownership.
+fn payload_type(builder: &Builder, carrier: &Place, branch: i64) -> Result<PlanType, String> {
+    let (_, layout) = carrier_layout(builder, &place_type(&builder.locals, carrier))?;
+    let payload = layout
+        .variants
+        .get(table_position(branch))
+        .and_then(|variant| variant.fields.first())
+        .ok_or("stored codec result has no checked payload")?;
+    Ok(payload.clone())
+}
