@@ -44,26 +44,36 @@ fn governed_zip_layouts_are_declared_before_checked_frame_demand() -> Result<(),
     Ok(())
 }
 
-/// Refusing to stage an archive leaves the authored checked module available to its original owner.
+/// Staging transfers only the selected module, and a failed write preserves its original executable.
 #[test]
 fn checked_spool_retains_its_source_on_staging_failure() -> Result<(), Box<dyn std::error::Error>> {
-    use incan_lowering::{RecordedLayouts, namespace_nominal_frames};
+    use incan_lowering::RecordedLayouts;
 
     use super::{CheckedUnitSpool, SOURCE, check_fixture};
 
     let mut module = check_fixture(SOURCE)?;
     let mut layouts = RecordedLayouts::default();
-    let frames = namespace_nominal_frames(&module);
-    layouts.record_plan_frames(module.module_id.path(), Vec::new(), frames, "fixture".into())?;
     let authored: Vec<_> = module
         .executable_roles()
         .map(|(frame, _)| frame.block.stmts.len())
         .collect();
     let directory = tempfile::tempdir()?;
     let absent = directory.path().join("uncreated");
-    assert!(CheckedUnitSpool::issue(&absent, &layouts, std::slice::from_mut(&mut module)).is_err());
+    assert!(CheckedUnitSpool::issue(&absent, &mut layouts, std::slice::from_mut(&mut module)).is_err());
     assert!(
         module
+            .executable_roles()
+            .map(|(frame, _)| frame.block.stmts.len())
+            .eq(authored.iter().copied())
+    );
+    let mut retained = check_fixture(SOURCE)?;
+    let modules = [&mut module, &mut retained];
+    let lease = CheckedUnitSpool::issue(directory.path(), &mut layouts, modules.into_iter().take(1))?
+        .ok_or("checked archive has no selected module")?;
+    let _reader = lease.install(directory.path(), &mut layouts)?;
+    assert!(module.executable_roles().all(|(frame, _)| frame.block.stmts.is_empty()));
+    assert!(
+        retained
             .executable_roles()
             .map(|(frame, _)| frame.block.stmts.len())
             .eq(authored)

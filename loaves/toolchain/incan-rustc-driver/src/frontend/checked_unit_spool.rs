@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use incan_lowering::{RecordedLayouts, SpooledExecutables, UnitBodySpool, UnitBodySpoolInputs};
@@ -17,21 +17,39 @@ pub(crate) struct CheckedUnitSpool {
     authority: UnitBodySpool,
 }
 
+/// Bind an archive name to its request-owned staging directory without following directory components.
+pub(super) fn staged_path(staging: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = Path::new(name);
+    let mut components = path.components();
+    if !matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err("checked unit archive is outside its staging directory".into());
+    }
+    Ok(staging.join(path))
+}
+
 impl CheckedUnitSpool {
     /// Reserve a source for every authored role before releasing its executable fields.
     ///
     /// Published roles keep their existing authority. Any other role joins one immutable archive, and a failed
-    /// write leaves the authored module intact. The caller has already finished checked-body publication.
-    pub(crate) fn issue(
+    /// write leaves the authored modules intact. A module without a graph companion lends its declaration facts
+    /// directly from the checked input before releasing the executable.
+    pub(crate) fn issue<'a>(
         staging: &Path,
-        layouts: &RecordedLayouts,
-        modules: &mut [BodyIrModule],
+        layouts: &mut RecordedLayouts,
+        modules: impl IntoIterator<Item = &'a mut BodyIrModule>,
     ) -> Result<Option<Self>, String> {
+        let mut modules: Vec<_> = modules.into_iter().collect();
+        for module in &modules {
+            layouts.admit_authored_frames(module);
+        }
         let issued = layouts
-            .select_authored_spool(modules.iter())?
+            .select_authored_spool(modules.iter().map(|module| &**module))?
             .map(|selected| Self::write_archive(staging, selected))
             .transpose()?;
-        for (frame, _) in modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut) {
+        for (frame, _) in modules.iter_mut().flat_map(|module| module.executable_roles_mut()) {
             frame.block.stmts = Vec::new();
             frame.scopes = Vec::new();
             frame.panic_facts = Vec::new();
@@ -69,15 +87,7 @@ impl CheckedUnitSpool {
         staging: &Path,
         layouts: &mut RecordedLayouts,
     ) -> Result<Arc<SpooledExecutables<File>>, String> {
-        let path = Path::new(&self.file_name);
-        let mut components = path.components();
-        if !matches!(
-            (components.next(), components.next()),
-            (Some(Component::Normal(_)), None)
-        ) {
-            return Err("checked unit archive is outside its staging directory".into());
-        }
-        let backing = File::open(staging.join(path)).map_err(|why| why.to_string())?;
+        let backing = File::open(staged_path(staging, &self.file_name)?).map_err(|why| why.to_string())?;
         self.authority.install(layouts, backing)
     }
 }

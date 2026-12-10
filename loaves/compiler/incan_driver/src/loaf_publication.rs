@@ -50,8 +50,8 @@ use incan_lang::interop::{RustItemKind, RustItemMetadata};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::body_ir::NativeUnionDeclaration;
 use incan_semantics_core::executable_representation::{
-    EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, PublicationSource, SurfaceFragments, SurfaceReader,
-    prepare_surface_fragments,
+    CompiledSurfaceBodies, EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, PublicationSource, SurfaceFragments,
+    SurfaceReader, prepare_surface_fragments,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
@@ -434,7 +434,13 @@ pub fn prepare_executable_surface(
     native_storage: bool,
 ) -> CliResult<PreparedSurface> {
     let surface = prepare_executable_fragments(manifest, bodies, native_storage)?;
-    surface.encode(manifest, native_storage, |_| false, &BTreeMap::new(), bodies)
+    surface.encode(
+        manifest,
+        native_storage,
+        |_| false,
+        &BTreeMap::new(),
+        CompiledSurfaceBodies::from_modules(bodies),
+    )
 }
 
 /// Checked Loaf fragments and the exact public identities used to select them.
@@ -452,7 +458,7 @@ impl LoafSurfaceFragments {
         native_storage: bool,
         native_export: impl Fn(&CanonicalSymbolId) -> bool,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
-        bodies: &[BodyIrModule],
+        bodies: CompiledSurfaceBodies<'_>,
     ) -> CliResult<PreparedSurface> {
         let linked_layout = |fragment: &mut incan_semantics_core::executable_representation::ExecutableDeclaration| {
             if let Some(model) = fragment.nominal_mut()

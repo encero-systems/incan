@@ -6,7 +6,8 @@ use incan_mir_plan_native::{
     describe_nominals, encode_checked_layout, product_nominals, unit_nominals,
 };
 use incan_semantics_core::body_ir::{
-    EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration, StaticInitializer,
+    BodyIrModule, EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration,
+    StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
@@ -113,7 +114,7 @@ enum RecordedPlanFrames {
     Produced {
         frames: Vec<PlanFrameWitness>,
         nominals: Vec<NominalFrameFacts>,
-        revision: String,
+        revision: Option<String>,
     },
     Selected {
         source: Arc<dyn PlanFrameSource>,
@@ -193,6 +194,22 @@ impl RecordedLayouts {
         self.frames.contains_key(module)
     }
 
+    /// Admit the declaration facts for a fresh authored module that has no graph companion.
+    /// When a graph reader already admitted the module, its declaration authority stays selected.
+    pub fn admit_authored_frames(&mut self, module: &BodyIrModule) {
+        let owner = module.module_id.path();
+        if !self.has_source_roster(owner) {
+            self.frames.insert(
+                owner.to_owned(),
+                Arc::new(RecordedPlanFrames::Produced {
+                    frames: Vec::new(),
+                    nominals: crate::namespace_nominal_frames(module),
+                    revision: None,
+                }),
+            );
+        }
+    }
+
     /// Record the layout witness, its specialization and version digests, of the model declared at `canonical`.
     pub fn record_model(&mut self, canonical: CanonicalSymbolId, witness: (String, String)) {
         self.models.insert(canonical, witness);
@@ -219,7 +236,7 @@ impl RecordedLayouts {
             RecordedPlanFrames::Produced {
                 frames,
                 nominals,
-                revision,
+                revision: Some(revision),
             },
         )
     }
@@ -289,7 +306,7 @@ impl RecordedLayouts {
         module: &str,
     ) -> Option<(&str, Option<&BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>)> {
         match self.frames.get(module)?.as_ref() {
-            RecordedPlanFrames::Produced { revision, .. } => Some((revision, None)),
+            RecordedPlanFrames::Produced { revision, .. } => Some((revision.as_deref()?, None)),
             RecordedPlanFrames::Selected {
                 source, rebound_calls, ..
             } => Some((

@@ -8,6 +8,9 @@ use super::{
     prepare_loaf_publication, prepare_native_executable_surface, publication_sources, publish_native_unions,
     reached_names, report_uncovered_declarations,
 };
+use incan_semantics_core::executable_representation::CompiledSurfaceBodies;
+
+use super::checked_unit_spool::CheckedUnitSpool;
 
 /// Compile one unit with the invocation's immutable-input retention policy; source checking and native execution
 /// remain fresh for both short-lived and resident callers. A leading `--certify PATH` option names where a refusal
@@ -197,6 +200,22 @@ impl CheckedUnit<'_> {
         let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
             Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
         });
+        let mut returned = program
+            .retained_namespaces
+            .iter()
+            .map(|module| module.authored_offset())
+            .peekable();
+        let outgoing = program.modules[program.own..]
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(offset, module)| {
+                if returned.next_if_eq(&offset).is_some() {
+                    None
+                } else {
+                    Some(module)
+                }
+            });
+        let spool = StagedCheckedBodies::issue(self.output, Arc::make_mut(&mut recorded_layouts), outgoing)?;
         let mut published_unions = Vec::new();
         let mut runtime_records = RuntimePlanRecords::read(self.dependencies.plan_products());
         let mut plan_admissions = PlanAdmissions::with_selection(self.selection.take());
@@ -228,7 +247,19 @@ impl CheckedUnit<'_> {
                     plan.exports.iter().any(|export| export.name == name)
                 };
                 let surface = surface
-                    .encode(manifest, true, native_export, &sources, &program.modules[program.own..])
+                    .encode(
+                        manifest,
+                        true,
+                        native_export,
+                        &sources,
+                        CompiledSurfaceBodies {
+                            modules: &program.modules[program.own..],
+                            archived: &|body| match &spool {
+                                Some(spool) => spool.reader.encoded_callable(body),
+                                None => Ok(None),
+                            },
+                        },
+                    )
                     .map_err(|error| error.to_string())?;
                 report_uncovered_declarations(manifest, &surface, &sources);
                 Ok::<_, String>(surface)
@@ -241,6 +272,7 @@ impl CheckedUnit<'_> {
             drop(std::mem::take(&mut program.modules));
             incan_platform::release_free_heap();
         }
+        drop(spool);
         self.timing.mark("plan_lowered");
         let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
         Ok(LoweredUnit {
@@ -376,6 +408,39 @@ impl CheckedUnit<'_> {
                 .compile_body_count_report
                 .map(|report| (report, body_evaluations)),
         })
+    }
+}
+
+/// One native unit's checked reader, with custody of the private staging directory through its last consumer.
+struct StagedCheckedBodies {
+    reader: Arc<incan_lowering::SpooledExecutables<std::fs::File>>,
+    _directory: tempfile::TempDir,
+}
+
+impl StagedCheckedBodies {
+    /// Issue and open the exact per-owner checked archive beside the unit's output.
+    fn issue<'a>(
+        output: &Path,
+        layouts: &mut incan_lowering::RecordedLayouts,
+        modules: impl Iterator<Item = &'a mut incan_semantics_core::body_ir::BodyIrModule>,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let mut modules = modules.peekable();
+        if modules.peek().is_none() {
+            return Ok(None);
+        }
+        let staging = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let directory = tempfile::Builder::new().prefix("checked-unit-").tempdir_in(staging)?;
+        let Some(lease) = CheckedUnitSpool::issue(directory.path(), layouts, modules)? else {
+            return Ok(None);
+        };
+        let reader = lease.install(directory.path(), layouts)?;
+        Ok(Some(Self {
+            reader,
+            _directory: directory,
+        }))
     }
 }
 
