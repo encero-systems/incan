@@ -12,15 +12,24 @@ use rustc_span::{Span, Symbol};
 use std::collections::BTreeSet;
 use thin_vec::{ThinVec, thin_vec};
 
-/// Name the immutable metadata accessor of one exact model layout.
-pub fn name(owner: i64) -> String {
-    format!("__incan_field_metadata_{owner}")
+/// Select the metadata accessor name from the model's declared native identity.
+pub(crate) fn name_at(models: &[ModelDeclaration], owner: i64) -> Result<String, PlanError> {
+    let model = usize::try_from(owner)
+        .ok()
+        .and_then(|index| models.get(index))
+        .ok_or_else(|| PlanError::UnknownCallee(format!("field metadata owner {owner}")))?;
+    Ok(accessor_name(model))
+}
+
+/// Keep the same accessor identity when unrelated model layouts change placement.
+fn accessor_name(model: &ModelDeclaration) -> String {
+    format!("__incan_field_metadata_{}", hex::encode(model.name.as_bytes()))
 }
 
 /// Validate the source declaration and the checked Incan metadata role before generating any accessor.
 pub fn result(models: &[crate::plan::ModelDeclaration], owner: i64, info: i64) -> Result<PlanType, PlanError> {
     let refused = || PlanError::Invalid {
-        function: name(owner),
+        function: format!("__incan_field_metadata_{owner}"),
         reason: "unsupported field metadata declaration or checked result identity".into(),
     };
     let model = usize::try_from(owner)
@@ -55,24 +64,20 @@ pub fn items(plan: &Plan, uses: &[(i64, i64)], span: Span) -> Result<Vec<Box<ast
         if !seen.insert(owner) {
             continue;
         }
-        let index = usize::try_from(owner).map_err(|_| PlanError::UnknownCallee(name(owner)))?;
-        let info_index = usize::try_from(info).map_err(|_| PlanError::UnknownCallee(name(owner)))?;
+        let index =
+            usize::try_from(owner).map_err(|_| PlanError::UnknownCallee(format!("field metadata owner {owner}")))?;
+        let info_index =
+            usize::try_from(info).map_err(|_| PlanError::UnknownCallee(format!("field metadata owner {info}")))?;
+        let model = &plan.models[index];
         let lifecycle = lifecycle_carrier(plan, &plan.models[info_index])?;
-        items.push(storage(
-            owner,
-            &plan.models[index],
-            info,
-            &plan.models[info_index],
-            lifecycle,
-            span,
-        ));
-        items.push(accessor(owner, &output, span));
+        items.push(storage(model, info, &plan.models[info_index], lifecycle, span));
+        items.push(accessor(model, &output, span));
     }
     Ok(items)
 }
 
 /// Declare a zero-input accessor; the source receiver has already been evaluated by Body IR and is never consumed.
-fn accessor(owner: i64, output: &PlanType, span: Span) -> Box<ast::Item> {
+fn accessor(model: &ModelDeclaration, output: &PlanType, span: Span) -> Box<ast::Item> {
     let value = call(
         &[
             "incan_std_primitives",
@@ -80,20 +85,19 @@ fn accessor(owner: i64, output: &PlanType, span: Span) -> Box<ast::Item> {
             collections::as_str(CollectionTypeId::FrozenList),
             "new",
         ],
-        thin_vec![local(&storage_name(owner), span)],
+        thin_vec![local(&storage_name(model), span)],
         span,
     );
-    accessor_item(owner, output, value, span)
+    accessor_item(model, output, value, span)
 }
 
 /// Name the private static slice independently from its accessor's function identity.
-fn storage_name(owner: i64) -> String {
-    format!("__incan_field_records_{owner}")
+fn storage_name(model: &ModelDeclaration) -> String {
+    format!("__incan_field_records_{}", hex::encode(model.name.as_bytes()))
 }
 
 /// Construct the records in an explicit static initializer; const-function calls do not promote runtime temporaries.
 fn storage(
-    owner: i64,
     model: &ModelDeclaration,
     info: i64,
     metadata: &ModelDeclaration,
@@ -132,7 +136,7 @@ fn storage(
     });
     crate::declarations::item(
         ast::ItemKind::Static(Box::new(ast::StaticItem {
-            ident: ident(&storage_name(owner), span),
+            ident: ident(&storage_name(model), span),
             ty,
             safety: ast::Safety::Default,
             mutability: ast::Mutability::Not,
@@ -145,11 +149,11 @@ fn storage(
 }
 
 /// Declare the native accessor with its exact validated frozen-list result type.
-fn accessor_item(owner: i64, output: &PlanType, value: Box<ast::Expr>, span: Span) -> Box<ast::Item> {
+fn accessor_item(model: &ModelDeclaration, output: &PlanType, value: Box<ast::Expr>, span: Span) -> Box<ast::Item> {
     crate::declarations::item(
         ast::ItemKind::Fn(Box::new(ast::Fn {
             defaultness: ast::Defaultness::Implicit,
-            ident: ident(&name(owner), span),
+            ident: ident(&accessor_name(model), span),
             generics: ast::Generics::default(),
             sig: ast::FnSig {
                 header: ast::FnHeader::default(),
@@ -407,4 +411,32 @@ fn call(path: &[&str], arguments: ThinVec<Box<ast::Expr>>, span: Span) -> Box<as
         ),
         span,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelDeclaration, name_at, storage_name};
+    use incan_mir_plan_native::source_span;
+
+    /// Adding an unrelated layout changes placement while the checked metadata item keeps its own name.
+    #[test]
+    fn metadata_helpers_keep_their_declared_model_identity() -> Result<(), crate::error::PlanError> {
+        let model = |name: &str| {
+            ModelDeclaration::new(
+                name.into(),
+                false,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                source_span("declared.incn", 1, 1),
+            )
+        };
+        let before = [model("report")];
+        let after = [model("unrelated"), model("report")];
+        assert_eq!(name_at(&before, 0)?, name_at(&after, 1)?);
+        assert_eq!(storage_name(&before[0]), storage_name(&after[1]));
+        assert_ne!(name_at(&after, 0)?, name_at(&after, 1)?);
+        assert!(name_at(&before, 1).is_err());
+        Ok(())
+    }
 }
