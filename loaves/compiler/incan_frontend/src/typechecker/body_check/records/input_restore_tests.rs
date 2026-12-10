@@ -3,7 +3,94 @@
 use std::collections::BTreeMap;
 
 use super::super::{BodyLocal, Positions, fixture};
+use super::input_flow::CaptureLayout;
 use super::{InputFlow, Reader, restore};
+
+/// An inline callback replays the identity and parent loan of a captured alias without introducing a local closure.
+#[test]
+fn inline_callback_roundtrips_its_alias_capture() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"def unavailable() -> Result[int, str]:
+    return Err("unavailable")
+
+def selection(items: list[str], index: int) -> Result[int, str]:
+    let key: Borrowed[str] = items[index]
+    return unavailable().map_err((error) => f"{key}: {error}")
+"#;
+    let (program, checker, owner) = fixture(source, "selection")?;
+    let view = checker.checked_body(owner).ok_or("missing closure owner")?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let mut fields = Vec::new();
+    super::project(&positions, &view.local, &mut fields)?;
+    let row = fields
+        .into_iter()
+        .find(|row| row.first().is_some_and(|family| family == "input-flow"))
+        .ok_or("missing inline closure flow")?;
+    assert_eq!(row[3], "11");
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    restore(&positions, &mut restored, &row)?;
+    let Some(InputFlow::Checked { graph, .. }) = restored.protocols.explicit_input_flow.values().next() else {
+        return Err("missing replayed closure graph".into());
+    };
+    let closure = graph.closures.values().next().ok_or("missing replayed closure")?;
+    let [(binding, loan)] = closure.loans.as_slice() else {
+        return Err("the callback must retain one capture loan".into());
+    };
+    assert!(closure.local.is_none());
+    assert_eq!(binding.declaration_name, "key");
+    assert_eq!(graph.loans[loan.0].parent.as_ref(), graph.local_loans.get(binding));
+    let mut roundtrip = Vec::new();
+    super::project(&positions, &restored, &mut roundtrip)?;
+    assert_eq!(roundtrip, vec![row]);
+    Ok(())
+}
+
+/// Replay a stored capture's snapshot decision from its original loan and the write that supersedes it.
+#[test]
+fn stored_capture_snapshot_roundtrips() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"class Cursor:
+    pub items: list[int]
+    pub index: int = 0
+
+    pub def peek(self) -> int:
+        return self.items[self.index]
+
+def snapshot() -> int:
+    rows = [Cursor(items=[13, 17])]
+    selected = rows[0]
+    assert selected.peek() == 13
+    mut original = Cursor(items=[31, 47])
+    saved = () => original.peek()
+    original.index = 1
+    return saved()
+"#;
+    let (program, checker, owner) = fixture(source, "snapshot")?;
+    let view = checker.checked_body(owner).ok_or("missing closure owner")?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let mut fields = Vec::new();
+    super::project(&positions, &view.local, &mut fields)?;
+    let row = fields
+        .into_iter()
+        .find(|row| row.first().is_some_and(|family| family == "input-flow"))
+        .ok_or("missing stored closure flow")?;
+    assert_eq!(row[3], "12");
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    restore(&positions, &mut restored, &row)?;
+    let Some(InputFlow::Checked { analysis, .. }) = restored.protocols.explicit_input_flow.values().next() else {
+        return Err("missing replayed closure graph".into());
+    };
+    assert_eq!(analysis.snapshot_captures.len(), 1);
+    assert!(analysis.conflicts.is_empty());
+    let mut roundtrip = Vec::new();
+    super::project(&positions, &restored, &mut roundtrip)?;
+    assert_eq!(roundtrip, vec![row]);
+    Ok(())
+}
 
 /// Rebind a Rust field through the current provider and the record's exact checked field occurrence.
 #[test]
@@ -335,6 +422,43 @@ fn native_value_types_roundtrip_by_local_identity() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// An ordinary body replays its writable alias and the immutable tuple projection of its shared alias.
+#[test]
+fn ordinary_place_alias_graph_replays_its_local_loan() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def through(pair: tuple[int, int]) -> int:\n    mut source = 1\n    mut alias = source\n    alias = 2\n    let first = pair[0]\n    return source + first\n";
+    let (program, checker, owner) = fixture(source, "through")?;
+    let positions = Positions::new(&checker, &program, owner, false)?;
+    let row = checker
+        .produced_final_record(owner)
+        .and_then(|fields| {
+            fields
+                .iter()
+                .find(|row| row.first().is_some_and(|family| family == "input-flow"))
+        })
+        .ok_or("missing ordinary place graph")?;
+    assert_eq!(row.get(3).map(String::as_str), Some("10"));
+    let mut local = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    restore(&positions, &mut local, row)?;
+    let restored = local.protocols.explicit_input_flow.values().collect::<Vec<_>>();
+    let [InputFlow::Checked { graph, analysis }] = restored.as_slice() else {
+        return Err("missing checked ordinary place graph".into());
+    };
+    assert!(
+        graph.ordinary_place_aliases && graph.local_loans.len() == 2,
+        "{graph:?}"
+    );
+    assert_eq!(graph.place_binding_read_only_indices.len(), 1);
+    assert!(matches!(
+        graph.place_binding_read_only_indices.values().next(),
+        Some(super::flow::ReadOnlyIndex::TupleSlot(0))
+    ));
+    assert!(analysis.conflicts.is_empty(), "{analysis:?}");
+    Ok(())
+}
+
 /// A graph with an invalid entry restores only as its exact recomputed refusal, never as successful analysis.
 #[test]
 fn invalid_graph_restore_requires_the_exact_analysis_fault() -> Result<(), Box<dyn std::error::Error>> {
@@ -352,7 +476,7 @@ fn invalid_graph_restore_requires_the_exact_analysis_fault() -> Result<(), Box<d
     assert_eq!(checked.get(4).map(String::as_str), Some("checked"));
 
     let mut reader = Reader::new(&positions, &checked[5..]);
-    let graph = reader.graph(5)?;
+    let graph = reader.graph(5, CaptureLayout::Local)?;
     reader.finish()?;
     let invalid_entry = graph.nodes.len();
     let mut invalid = checked.clone();
@@ -407,7 +531,7 @@ fn owned_initializer_restore_requires_the_exact_source_event() -> Result<(), Box
         .ok_or("missing owned initializer graph")?;
     assert_eq!(checked.get(4).map(String::as_str), Some("checked"));
     let mut reader = Reader::new(&positions, &checked[5..]);
-    let graph = reader.graph(5)?;
+    let graph = reader.graph(5, CaptureLayout::Local)?;
     reader.finish()?;
     let initializer = graph.owned_locals.values().next().ok_or("missing owned initializer")?;
     assert!(initializer.source.is_some());
@@ -435,7 +559,7 @@ fn owned_initializer_restore_requires_the_exact_source_event() -> Result<(), Box
             initializer.access_node = Some(node_count);
         }
         let mut row = checked[..5].to_vec();
-        super::input_flow::project(&positions, &altered, &mut row)?;
+        super::input_flow::project(&positions, &altered, false, CaptureLayout::Local, &mut row)?;
         let mut refused = BodyLocal {
             owner,
             ..BodyLocal::default()
@@ -462,7 +586,7 @@ fn operation_dependency_restore_requires_its_exact_analysis_fault() -> Result<()
         .find(|row| row.first().is_some_and(|family| family == "input-flow"))
         .ok_or("missing observed operation graph")?;
     let mut reader = Reader::new(&positions, &checked[5..]);
-    let graph = reader.graph(5)?;
+    let graph = reader.graph(5, CaptureLayout::Local)?;
     reader.finish()?;
     assert_eq!(graph.operations.len(), 1);
     for completion in [true, false] {
@@ -478,7 +602,7 @@ fn operation_dependency_restore_requires_its_exact_analysis_fault() -> Result<()
             .err()
             .ok_or("invalid operation unexpectedly analyzed")?;
         let mut row = checked[..5].to_vec();
-        super::input_flow::project(&positions, &altered, &mut row)?;
+        super::input_flow::project(&positions, &altered, false, CaptureLayout::Local, &mut row)?;
         let mut refused = BodyLocal {
             owner,
             ..BodyLocal::default()
@@ -523,7 +647,7 @@ fn invocation_evaluation_restore_requires_its_exact_analysis_fault() -> Result<(
         .find(|row| row.first().is_some_and(|family| family == "input-flow"))
         .ok_or("missing invocation graph")?;
     let mut reader = Reader::new(&positions, &checked[5..]);
-    let graph = reader.graph(5)?;
+    let graph = reader.graph(5, CaptureLayout::Local)?;
     reader.finish()?;
     assert_eq!(graph.invocations.len(), 1);
     let mut positive = BodyLocal {
@@ -552,7 +676,7 @@ fn invocation_evaluation_restore_requires_its_exact_analysis_fault() -> Result<(
             .ok_or("invalid invocation unexpectedly analyzed")?;
         assert_eq!(fault.0, "invocation event link is outside callable");
         let mut row = checked[..5].to_vec();
-        super::input_flow::project(&positions, &altered, &mut row)?;
+        super::input_flow::project(&positions, &altered, false, CaptureLayout::Local, &mut row)?;
         let mut refused = BodyLocal {
             owner,
             ..BodyLocal::default()
@@ -726,7 +850,7 @@ fn check_tuple_projection_schema(
 /// classification has a wire representation. The next activation therefore checks the body afresh.
 #[test]
 fn current_source_value_uses_are_not_projected_as_record_authority() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Borrowed[int], rows: list[list[str]], proof: Owned[int] = 0) -> Result[Family, str]:\n    header = rows[0]\n    family = read_family(header[3])?\n    return Ok(family)\n";
+    let source = "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Borrowed[int], proof: Owned[int] = 0) -> Result[Family, str]:\n    header = [\"family\"]\n    family = read_family(header[0])?\n    return Ok(family)\n";
     let (program, checker, owner) = fixture(source, "collect")?;
     let positions = Positions::new(&checker, &program, owner, false)?;
     let view = checker.checked_body(owner).ok_or("missing classified owner body")?;

@@ -6,6 +6,7 @@ use super::{
     HashSet, LibraryManifestError, MemberVisibilityExport, Path, RUST_ABI_SCHEMA_VERSION, RawLibraryManifest,
     SemanticSourceTargetKind, validate_checked_api_public_namespaces,
 };
+use crate::library_manifest::NATIVE_RECORD_REVISION;
 
 /// Reject field-visibility states that are not valid on their decoded manifest surface.
 pub(super) fn validate_field_visibilities(raw: &RawLibraryManifest) -> Result<(), LibraryManifestError> {
@@ -51,7 +52,12 @@ pub(super) fn validate_rust_abi(raw: &RawLibraryManifest) -> Result<(), LibraryM
         )));
     }
     if let Some(digest) = &abi.cache_digest {
-        sha256_digest("rust_abi.cache_digest", digest, true).map_err(LibraryManifestError::Invalid)?;
+        let label = "rust_abi.cache_digest";
+        match digest.strip_prefix(NATIVE_RECORD_REVISION) {
+            Some(hash) => sha256_digest(label, hash, false),
+            None => sha256_digest(label, digest, true),
+        }
+        .map_err(LibraryManifestError::Invalid)?;
     }
     let mut paths = HashSet::new();
     for item in &abi.items {

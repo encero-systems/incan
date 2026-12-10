@@ -39,7 +39,13 @@ impl TypeChecker {
     ///   - `symbols.lookup(name)` → `Option<SymbolId>`
     ///   - `symbols.get(id)` → `Option<&Symbol>`
     pub fn lookup_symbol(&self, name: &str) -> Option<&Symbol> {
-        self.check_environment().lookup(name).map(|binding| binding.symbol)
+        let symbol = self.check_environment().lookup(name)?.symbol;
+        if let SymbolKind::RustItem(info) = &symbol.kind
+            && let Some(metadata) = &info.metadata
+        {
+            self.observe_attached_rust_metadata(&info.path, metadata);
+        }
+        Some(symbol)
     }
 
     /// Return the generic-parameter name for a type-like placeholder visible in the current scope.
@@ -457,7 +463,7 @@ impl TypeChecker {
         }
     }
 
-    /// Look up a variable by walking the whole enclosing scope chain, not just the innermost scope.
+    /// Look up a variable's declared storage type through the whole enclosing scope chain.
     ///
     /// This is what plain assignment resolves against. `scopes_and_name_resolution.md` states the contract
     /// directly: "if `x` already exists in any enclosing scope, it is a **reassignment** (so `x` must be mutable)",
@@ -468,7 +474,7 @@ impl TypeChecker {
     /// what let a plain assignment inside any block silently create a fresh immutable binding instead of
     /// reassigning the outer one, with no diagnostic even when the types disagreed (#1072).
     pub fn lookup_variable_info_in_scope_chain(&self, name: &str) -> Option<&VariableInfo> {
-        let id = self.symbols.lookup(name)?;
+        let id = self.symbols.lookup_declared(name)?;
         let sym = self.symbols.get(id)?;
         match &sym.kind {
             SymbolKind::Variable(info) => Some(info),

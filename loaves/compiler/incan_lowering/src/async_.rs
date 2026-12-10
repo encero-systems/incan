@@ -10,7 +10,7 @@ use incan_semantics_core::{
     IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
 };
 
-use crate::call_arguments::stored_parameter_type;
+use crate::call_arguments::stored_parameter_type_for_frame;
 use crate::classes::{frame_type, function_name, is_program_entry};
 use crate::explicit_arguments::direct_view_access;
 use crate::frame::{
@@ -26,6 +26,7 @@ pub fn validate_futures(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
     intrinsics: &[EnumDeclaration],
+    recorded: &crate::RecordedLayouts,
 ) -> Result<(), String> {
     for body in &module.bodies {
         if !body.is_async {
@@ -42,7 +43,7 @@ pub fn validate_futures(
             None => return Err("unsupported Body IR async body without canonical identity".into()),
         }
         if body.type_parameters.is_empty() {
-            capture_types(constructors, module, body, intrinsics)?;
+            capture_types(constructors, module, body, intrinsics, recorded.is_generator(body)?)?;
         }
     }
     Ok(())
@@ -72,6 +73,7 @@ fn capture_types(
     module: &BodyIrModule,
     body: &Body,
     intrinsics: &[EnumDeclaration],
+    generator: bool,
 ) -> Result<Vec<PlanType>, String> {
     let mut fields = Vec::with_capacity(body.params.len());
     let mut loans = 0;
@@ -90,7 +92,7 @@ fn capture_types(
             IncanInputAccess::Exclusive => ty = mutable_receiver_type(ty)?,
             // The ordinary caller and evaluator already agree on nominal slot storage, including a `mut` loan.
             IncanInputAccess::Inferred if matches!(ty, PlanType::Model(..)) => {
-                ty = stored_parameter_type(body, parameter, ty)?;
+                ty = stored_parameter_type_for_frame(body, parameter, ty, generator)?;
             }
             _ => {}
         }
@@ -183,7 +185,13 @@ pub fn construct_future(
     if is_program_entry(module, body) {
         return Err("unsupported Body IR calling async main".into());
     }
-    let fields = capture_types(builder.constructors(), module, body, &builder.intrinsics)?;
+    let fields = capture_types(
+        builder.constructors(),
+        module,
+        body,
+        &builder.intrinsics,
+        builder.program.recorded.is_generator(body)?,
+    )?;
     let mut output = native_source_type(
         builder.constructors(),
         &module.nominal_declarations,

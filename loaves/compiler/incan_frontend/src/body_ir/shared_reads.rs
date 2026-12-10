@@ -7,20 +7,28 @@ use crate::body_ir::ContextModules;
 use std::collections::{HashMap, HashSet};
 
 use super::{CanonicalSymbolId, IncanPrimitiveType, IncanType, bir};
+use crate::typechecker::TypeCheckInfo;
 use incan_lang::lang::{builtins::BuiltinFnId, types::collections::CollectionTypeId};
 
+mod call_copies;
+mod callable_slots;
 mod closure_reads;
 mod consumed_reads;
 mod cursor_reads;
 mod derived_reads;
 mod ended_loans;
 mod loop_reads;
-mod match_reads;
+pub(super) mod match_reads;
+mod place_reads;
 mod published_reads;
 mod string_parameter_reads;
 
 use derived_reads::{derived_temporaries_are_read_only, retain_shared_temporaries, temporary_is_read_only};
 use match_reads::{match_bindings_are_read_only, pattern_is_read_only, pattern_selects_shared_carrier};
+use place_reads::{
+    argument_uses, borrowed, independent_access, independent_value, place_uses, projection_uses, scalar_projection,
+    uses,
+};
 use string_parameter_reads::retain_shared_call_temporaries;
 
 type Candidate = (usize, usize, usize);
@@ -48,20 +56,22 @@ struct FieldType {
 
 /// Checked field types grouped by canonical member identity. Repeated inherited layouts remain visible so a
 /// conflicting projection refuses instead of choosing whichever declaration was collected first.
-struct FieldTypes {
+struct FieldTypes<'a> {
     by_identity: HashMap<CanonicalSymbolId, Vec<FieldType>>,
     /// Available closed native loop-item layouts. A conflict between model and enum storage refuses the loan.
     native_loop_items: HashMap<CanonicalSymbolId, Option<incan_semantics_core::SemanticSourceTargetKind>>,
+    places: crate::typechecker::LendingPlaces<'a>,
 }
 
-impl FieldTypes {
+impl<'a> FieldTypes<'a> {
     /// Collect the exact field contracts available to the bodies participating in this analysis.
-    fn collect(modules: &[bir::BodyIrModule], context: ContextModules<'_>) -> Self {
+    fn collect(modules: &[bir::BodyIrModule], context: ContextModules<'_>, facts: &[&'a TypeCheckInfo]) -> Self {
         use incan_semantics_core::SemanticSourceTargetKind::{Enum, Model};
 
         let mut fields = Self {
             by_identity: HashMap::new(),
             native_loop_items: HashMap::new(),
+            places: crate::typechecker::LendingPlaces::new(facts),
         };
         for module in context.iter().chain(modules) {
             for declaration in &module.nominal_declarations {
@@ -162,6 +172,8 @@ struct SignatureParameter {
     ty: IncanType,
     access: incan_semantics_core::IncanInputAccess,
     candidate: Option<Candidate>,
+    /// An ordinary ABI may already lend a collection even without an inferred-shared tag.
+    transfers: bool,
     callback_does_not_escape: bool,
     /// Whether the callable's result may hold a loan of this input: a declared returned view or result dependency
     /// names it, the callable is deferred, or no checked frame says otherwise.
@@ -193,7 +205,7 @@ impl SignatureParameter {
 struct ReadContext<'a> {
     locals: &'a [bir::LocalDecl],
     signatures: &'a Signatures,
-    field_types: &'a FieldTypes,
+    field_types: &'a FieldTypes<'a>,
     candidates: &'a HashSet<Candidate>,
     local: bir::LocalId,
     cursor: bool,
@@ -213,7 +225,7 @@ pub(super) fn retain_modules_with_selected(
     context: ContextModules<'_>,
     selected: &HashSet<CanonicalSymbolId>,
 ) {
-    retain_modules_with_namespaces(modules, context, selected, &[]);
+    retain_modules_with_namespaces(modules, context, selected, &[], &[]);
 }
 
 /// A namespace owns the settled ABI of all its bodies. Re-running inference over its rewritten reads can
@@ -223,9 +235,11 @@ pub(super) fn retain_modules_with_namespaces(
     context: ContextModules<'_>,
     selected: &HashSet<CanonicalSymbolId>,
     restored: &[bool],
+    type_infos: &[&TypeCheckInfo],
 ) {
+    callable_slots::retain(modules, context, selected, restored);
     let no_candidates = HashSet::new();
-    let field_types = FieldTypes::collect(modules, context);
+    let field_types = FieldTypes::collect(modules, context, type_infos);
     let signatures = collect_signatures(modules, context);
     for (index, module) in modules.iter_mut().enumerate() {
         if restored.get(index) == Some(&true) {
@@ -268,14 +282,26 @@ pub(super) fn retain_modules_with_namespaces(
             }
             match_reads::retain_borrowed_payload_bindings(body, &signatures, &field_types, &candidates);
             loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates);
-            retain_body_calls(body, &signatures, &field_types, &candidates);
+            retain_body_calls(
+                body,
+                &signatures,
+                &field_types,
+                &candidates,
+                type_infos.get(index).copied(),
+            );
         }
         // A stored function value uses the same checked forwarder as an ordinary body.
         for storage in &mut module.static_declarations {
             if matches!(storage.ty, IncanType::Function { .. })
                 && let bir::StaticInitializer::Computed(body) = &mut storage.initial
             {
-                retain_body_calls(body, &signatures, &field_types, &candidates);
+                retain_body_calls(
+                    body,
+                    &signatures,
+                    &field_types,
+                    &candidates,
+                    type_infos.get(index).copied(),
+                );
             }
         }
     }
@@ -332,7 +358,14 @@ fn candidate_parameters(
         let trait_implementations = module
             .trait_implementations
             .iter()
+            .filter(|implementation| !super::source_comparison::authored_equality(implementation))
             .map(|implementation| implementation.implementation.clone())
+            .collect::<HashSet<_>>();
+        let equalities = module
+            .trait_implementations
+            .iter()
+            .filter(|implementation| super::source_comparison::authored_equality(implementation))
+            .map(|implementation| &implementation.implementation)
             .collect::<HashSet<_>>();
         let method_partial_targets = module
             .nominal_declarations
@@ -356,7 +389,12 @@ fn candidate_parameters(
                 continue;
             }
             for (parameter_index, parameter) in body.params.iter().enumerate() {
-                if parameter_is_candidate(body, parameter, rule, &copy_nominals) {
+                let equality_operand = parameter_index == 1
+                    && body
+                        .canonical
+                        .as_ref()
+                        .is_some_and(|identity| equalities.contains(identity));
+                if parameter_is_candidate(body, parameter, rule, &copy_nominals, equality_operand) {
                     candidates.insert((module_index, body_index, parameter_index));
                 }
             }
@@ -439,17 +477,21 @@ fn parameter_is_candidate(
     parameter: &bir::CallableParam,
     rule: InputRule,
     copy_nominals: &HashSet<CanonicalSymbolId>,
+    equality_operand: bool,
 ) -> bool {
+    let ty = declaring_parameter_type(body, parameter);
     let shareable = match rule {
         InputRule::Base => !matches!(
-            parameter.ty,
+            ty,
             IncanType::Ref(_)
                 | IncanType::RefMut(_)
                 | IncanType::Function { .. }
                 | IncanType::TypeVar(_)
                 | IncanType::SelfType
         ),
-        InputRule::NeverConsumed => parameter.ty.has_shared_executable_form(),
+        InputRule::NeverConsumed => {
+            ty.has_shared_executable_form() || (equality_operand && matches!(ty, IncanType::Generic { .. }))
+        }
     };
     parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
         && parameter.kind == incan_semantics_core::IncanCallableParamKind::Normal
@@ -457,11 +499,11 @@ fn parameter_is_candidate(
             .params
             .iter()
             .all(|input| input.kind == incan_semantics_core::IncanCallableParamKind::Normal)
-        && matches!(parameter.default, bir::CallableParamDefault::Required)
+        && (equality_operand || matches!(parameter.default, bir::CallableParamDefault::Required))
         && !parameter.mutable
         && !parameter.native_owned
-        && !parameter.ty.abi_v0_facts().ownership.is_trivially_copy()
-        && !is_copy_nominal(body, &parameter.ty, copy_nominals)
+        && !ty.abi_v0_facts().ownership.is_trivially_copy()
+        && !is_copy_nominal(body, ty, copy_nominals)
         && shareable
         && !body
             .locals
@@ -476,20 +518,31 @@ fn retain_body_calls(
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
+    facts: Option<&TypeCheckInfo>,
 ) {
     closure_reads::retain(body, signatures, field_types, candidates);
-    retain_shared_call_temporaries(body, signatures, field_types, candidates);
-    let locals = &body.locals;
+    retain_shared_call_temporaries(body, signatures, field_types, candidates, facts);
+    let locals = &mut body.locals;
     let mut visited = 0;
     let mut ended = Vec::new();
+    let mut copies = HashMap::new();
     walk_calls_mut(&mut body.block.stmts, &mut |statement| {
         closure_reads::retain_function_item_adapter(statement, locals, signatures, candidates);
+        if let Some(inputs) = facts.and_then(|facts| facts.call_input_overlaps(statement.span)) {
+            let prepared = call_copies::prepare(statement, locals, signatures, field_types, candidates, inputs);
+            if !prepared.is_empty() {
+                copies.insert(statement.span, prepared);
+            }
+        }
         for local in retain_call_loans(statement, locals, signatures, field_types, candidates) {
             ended.push((visited, local));
         }
         visited += 1;
     });
     ended_loans::drop_after_last_loans(body, signatures, candidates, &ended);
+    if !copies.is_empty() {
+        call_copies::insert(&mut body.block.stmts, &mut copies);
+    }
 }
 
 /// Combine linked, previously settled module and current-body signatures without deriving a callable from its name.
@@ -533,6 +586,8 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
                     ty: callable.parameters[index].clone(),
                     access: parameter.input_access,
                     candidate: None,
+                    transfers: crate::typechecker::settled_call_access(frame, index)
+                        == Some(incan_semantics_core::IncanInputAccess::Owned),
                     callback_does_not_escape: only_called_parameter(frame, parameter),
                     result_holds_loan: result_holds_loan(frame, index),
                 })
@@ -546,6 +601,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
                     ty: ty.clone(),
                     access: incan_semantics_core::IncanInputAccess::Inferred,
                     candidate: None,
+                    transfers: !matches!(ty, IncanType::Ref(_) | IncanType::RefMut(_)),
                     callback_does_not_escape: false,
                     result_holds_loan: true,
                 })
@@ -580,15 +636,28 @@ fn body_signature(body: &bir::Body, owner: Option<(usize, usize)>) -> Option<Sig
                     Some(bir::LocalOrigin::Receiver { mutable: true }) => {
                         IncanType::RefMut(Box::new(parameter.ty.clone()))
                     }
-                    _ => parameter.ty.clone(),
+                    _ => declaring_parameter_type(body, parameter).clone(),
                 },
                 access: parameter.input_access,
                 candidate: owner.map(|(module, body)| (module, body, parameter_index)),
+                transfers: crate::typechecker::settled_call_access(body, parameter_index)
+                    == Some(incan_semantics_core::IncanInputAccess::Owned),
                 callback_does_not_escape: only_called_parameter(body, parameter),
                 result_holds_loan: result_holds_loan(body, parameter_index),
             })
             .collect(),
     })
+}
+
+/// Access settlement reads the concrete value in the declaration's frame. A written `Self` in the signature
+/// remains open for inheritance and cannot change the declaring body's existing access classification.
+fn declaring_parameter_type<'a>(body: &'a bir::Body, parameter: &'a bir::CallableParam) -> &'a IncanType {
+    if parameter.ty.contains_self_type()
+        && let Some(local) = body.locals.get(parameter.local.index())
+    {
+        return &local.ty;
+    }
+    &parameter.ty
 }
 
 /// Whether a callable's result may hold a loan of its input `index`. A returned view and an owned result's dependency
@@ -723,22 +792,25 @@ fn shared_statement(statement: &bir::Statement, context: &ReadContext<'_>) -> bo
     use bir::StatementKind as S;
     match &statement.kind {
         S::Assign { place, rvalue } => {
-            if place.local_id() == Some(context.local) {
-                return context.cursor && place.projection.is_empty() && matches!(rvalue, bir::Rvalue::Use(_));
+            if context.writes(place) {
+                return context.cursor
+                    && place.root == bir::PlaceRoot::Local(context.local)
+                    && place.projection.is_empty()
+                    && matches!(rvalue, bir::Rvalue::Use(_));
             }
-            if place_uses(place, context.local) {
+            if place_uses(place, context) {
                 return false;
             }
             if let bir::Rvalue::Use(value) = rvalue {
-                if projection_uses(value, context.local) {
+                if projection_uses(value, context) {
                     return false;
                 }
-                if !uses(value, context.local) {
+                if !uses(value, context) {
                     return true;
                 }
                 let source = operand_type(value, context.locals, context.field_types);
                 let destination = whole_type(place, context.locals);
-                return scalar_projection(value, context.local)
+                return independent_value(value, context)
                     || source.as_ref().is_some_and(|source| {
                         destination == Some(&IncanType::Ref(Box::new(source.clone())))
                             || borrowed_temporary(value, place, source, context.locals)
@@ -752,24 +824,22 @@ fn shared_statement(statement: &bir::Statement, context: &ReadContext<'_>) -> bo
             args,
             ..
         } => {
-            if destination
-                .as_ref()
-                .is_some_and(|place| place.local_id() == Some(context.local))
-            {
+            if destination.as_ref().is_some_and(|place| context.reaches(place)) {
                 return false;
             }
             args.iter().enumerate().all(|(index, argument)| {
-                if !argument_uses(argument, context.local) {
+                if !argument_uses(argument, context) {
                     return true;
                 }
                 let Some(value) = argument.as_one() else { return false };
-                if projection_uses(value, context.local) {
+                if projection_uses(value, context) {
                     return false;
                 }
                 if collection_argument_requires_owned(callee, index) {
-                    return false;
+                    return independent_value(value, context);
                 }
-                scalar_projection(value, context.local)
+                scalar_projection(value, context)
+                    || independent_value(value, context)
                     || (read_only_callee(callee) && !through_payload(value))
                     || call_parameter(callee, index, context.signatures, context.candidates)
                         .and_then(|parameter| parameter.shared_owner(context.candidates))
@@ -780,40 +850,32 @@ fn shared_statement(statement: &bir::Statement, context: &ReadContext<'_>) -> bo
         }
         S::If { .. } => true,
         S::Loop { .. } | S::UnsafeRegion { .. } | S::Drop { .. } | S::Continue => true,
-        S::Return { value } | S::Break { value } => value.as_ref().is_none_or(|value| {
-            !projection_uses(value, context.local)
-                && (!uses(value, context.local) || scalar_projection(value, context.local))
-        }),
+        S::Return { value } | S::Break { value } => value
+            .as_ref()
+            .is_none_or(|value| !projection_uses(value, context) && independent_value(value, context)),
         S::Expr { value } => {
-            !projection_uses(value, context.local)
-                && (!uses(value, context.local)
+            !projection_uses(value, context)
+                && (!uses(value, context)
                     || !matches!(value, bir::Operand::Place(read) if read.fact == bir::OwnershipFact::Move))
         }
         S::IterNext {
             destination, iterator, ..
-        } => destination.local_id() != Some(context.local) && !uses(iterator, context.local),
+        } => !context.reaches(destination) && !uses(iterator, context),
         S::Assert { kind, .. } => match kind {
-            bir::AssertionKind::Pattern { scrutinee, pattern } if uses(scrutinee, context.local) => {
-                borrowed(scrutinee, context.local)
-                    && pattern_selects_shared_carrier(pattern)
-                    && pattern_is_read_only(pattern)
+            bir::AssertionKind::Pattern { scrutinee, pattern } if uses(scrutinee, context) => {
+                borrowed(scrutinee, context) && pattern_selects_shared_carrier(pattern) && pattern_is_read_only(pattern)
             }
-            bir::AssertionKind::Raises { call, .. } => !uses(call, context.local),
+            bir::AssertionKind::Raises { call, .. } => !uses(call, context),
             _ => true,
         },
         S::TryPropagate {
             destination, operand, ..
-        } => destination.local_id() != Some(context.local) && !uses(operand, context.local),
+        } => !context.reaches(destination) && !uses(operand, context),
         S::Await { destination, awaited } => {
-            destination
-                .as_ref()
-                .is_none_or(|place| place.local_id() != Some(context.local))
-                && !uses(awaited, context.local)
+            destination.as_ref().is_none_or(|place| !context.reaches(place)) && !uses(awaited, context)
         }
-        S::Race { destination, .. } => destination
-            .as_ref()
-            .is_none_or(|place| place.local_id() != Some(context.local)),
-        S::Yield { value } => !uses(value, context.local),
+        S::Race { destination, .. } => destination.as_ref().is_none_or(|place| !context.reaches(place)),
+        S::Yield { value } => !uses(value, context),
         S::Unsupported { .. } => false,
     }
 }
@@ -831,16 +893,16 @@ fn collection_argument_requires_owned(callee: &bir::Callee, index: usize) -> boo
             || target.builtin_frozen_set().is_some())
 }
 
-/// Admit rvalues that either do not mention this parameter or have read-only semantics. Aggregate construction,
-/// closure capture and generator capture remain ownership boundaries when they contain the parameter. Result and
-/// Option payloads may copy scalar projections, just like a direct scalar return.
+/// Admit observations and independent copies of selected parts. Aggregate and capture operations that take the
+/// whole parameter still need its owned storage.
 fn shared_rvalue(value: &bir::Rvalue, context: &ReadContext<'_>) -> bool {
-    let local = context.local;
     match value {
         bir::Rvalue::Use(value) | bir::Rvalue::UnaryOp(_, value) => {
-            !uses(value, local) || scalar_projection(value, local)
+            !uses(value, context) || scalar_projection(value, context)
         }
-        bir::Rvalue::IsInstance(payload) => !uses(&payload.value, local) || scalar_projection(&payload.value, local),
+        bir::Rvalue::IsInstance(payload) => {
+            !uses(&payload.value, context) || scalar_projection(&payload.value, context)
+        }
         bir::Rvalue::BinaryOp(operator, left, right) => {
             let comparison = matches!(
                 operator,
@@ -853,46 +915,40 @@ fn shared_rvalue(value: &bir::Rvalue, context: &ReadContext<'_>) -> bool {
                     | bir::BinOp::Is
                     | bir::BinOp::IsNot
             );
-            (!uses(left, local) || comparison || scalar_projection(left, local))
-                && (!uses(right, local) || comparison || scalar_projection(right, local))
+            (!uses(left, context) || comparison || scalar_projection(left, context))
+                && (!uses(right, context) || comparison || scalar_projection(right, context))
         }
         bir::Rvalue::Format(parts) => parts.iter().all(|part| match part {
             bir::FormatPart::Literal(_) => true,
             bir::FormatPart::Expr { .. } => true,
         }),
         bir::Rvalue::Match { scrutinee, arms } => {
-            !projection_uses(scrutinee, local)
-                && (!uses(scrutinee, local)
-                || ((borrowed(scrutinee, local) || context.derived)
+            !projection_uses(scrutinee, context)
+                && (!uses(scrutinee, context)
+                || ((borrowed(scrutinee, context) || context.derived)
                     && arms.iter().any(|arm| pattern_selects_shared_carrier(&arm.pattern))
                     && arms.iter().all(|arm| pattern_is_read_only(&arm.pattern))))
                 && arms.iter().all(|arm| {
                     arm.guard
                         .as_ref()
-                        .is_none_or(|guard| !uses(guard, local) || scalar_projection(guard, local))
-                        && (!uses(&arm.result, local) || scalar_projection(&arm.result, local))
+                        .is_none_or(|guard| !uses(guard, context) || scalar_projection(guard, context))
+                        && (!uses(&arm.result, context) || scalar_projection(&arm.result, context))
                 })
                 // Payload ownership constrains the matched owner, not an unrelated parameter. The normal statement
                 // walk still checks that parameter's uses inside every arm and guard.
-                && (!uses(scrutinee, local) || match_bindings_are_read_only(arms, context))
+                && (!uses(scrutinee, context) || match_bindings_are_read_only(arms, context))
         }
-        bir::Rvalue::Aggregate(bir::AggregateKind::OptionSome, elements) => {
-            elements.iter().all(|element| match element {
-                bir::ArgumentElement::One(payload) => !uses(payload, local) || scalar_projection(payload, local),
-                _ => !argument_uses(element, local),
-            })
+        bir::Rvalue::Aggregate(..)
+        | bir::Rvalue::Dict(_)
+        | bir::Rvalue::ResultVariant(_)
+        | bir::Rvalue::Closure { .. }
+        | bir::Rvalue::Generator { .. } => {
+            let mut independent = true;
+            value.visit_operands(&mut |operand, usage| {
+                independent &= independent_access(operand, usage, context);
+            });
+            independent
         }
-        bir::Rvalue::Aggregate(_, elements) => !elements.iter().any(|element| argument_uses(element, local)),
-        bir::Rvalue::Dict(entries) => !entries.iter().any(|entry| dict_entry_uses(entry, local)),
-        bir::Rvalue::ResultVariant(variant) => {
-            !uses(&variant.payload, local) || scalar_projection(&variant.payload, local)
-        }
-        bir::Rvalue::Closure { captured_operands, .. } => !captured_operands.iter().any(|operand| uses(operand, local)),
-        bir::Rvalue::Generator {
-            source,
-            captured_operands,
-            ..
-        } => !uses(source, local) && !captured_operands.iter().any(|operand| uses(operand, local)),
         bir::Rvalue::ValueEnumVariant(_) | bir::Rvalue::FieldlessEnumVariant(_) => true,
     }
 }
@@ -915,24 +971,6 @@ fn borrowed_temporary(
             .local_id()
             .and_then(|local| locals.get(local.index()))
             .is_some_and(|local| matches!(local.origin, bir::LocalOrigin::Temporary))
-}
-
-/// Whether a call element reads this local. Named and spread elements stay distinct from a resolved fixed slot.
-fn argument_uses(argument: &bir::ArgumentElement, local: bir::LocalId) -> bool {
-    match argument {
-        bir::ArgumentElement::One(operand) | bir::ArgumentElement::Named { operand, .. } => {
-            uses(operand, local) || projection_uses(operand, local)
-        }
-        bir::ArgumentElement::Spread(spread) => uses(&spread.source, local) || projection_uses(&spread.source, local),
-    }
-}
-
-/// Whether a dictionary construction entry consumes this local.
-fn dict_entry_uses(entry: &bir::DictEntry, local: bir::LocalId) -> bool {
-    match entry {
-        bir::DictEntry::Pair(key, value) => uses(key, local) || uses(value, local),
-        bir::DictEntry::Spread(spread) => uses(&spread.source, local),
-    }
 }
 
 /// Whether a read reaches a narrowed union or option payload, which native lowering can't project through a lent enum.
@@ -977,40 +1015,6 @@ fn read_only_callee(callee: &bir::Callee) -> bool {
     )
 }
 
-/// Whether this exact operand is already represented as a shared read of the candidate.
-fn borrowed(value: &bir::Operand, local: bir::LocalId) -> bool {
-    matches!(value, bir::Operand::Place(read)
-        if read.place.local_id() == Some(local) && read.fact == bir::OwnershipFact::Borrow)
-}
-
-/// A checked Copy read through a field observes that field rather than transferring its native owner.
-fn scalar_projection(value: &bir::Operand, local: bir::LocalId) -> bool {
-    matches!(value, bir::Operand::Place(read) if read.place.local_id() == Some(local)
-        && !read.place.projection.is_empty() && read.fact == bir::OwnershipFact::Copy)
-}
-
-/// Detect a read rooted in this lexical local, independently of its diagnostic spelling.
-fn uses(value: &bir::Operand, local: bir::LocalId) -> bool {
-    matches!(value, bir::Operand::Place(read) if read.place.local_id() == Some(local))
-}
-
-/// Detect a local used by an index or slice bound embedded in an assignment target. Such an operand becomes part of
-/// the mutation rather than an ordinary observation, so it cannot justify a shared parameter contract.
-fn place_uses(place: &bir::Place, local: bir::LocalId) -> bool {
-    place.projection.iter().any(|projection| match projection {
-        bir::PlaceElem::Index(index) => uses(index, local),
-        bir::PlaceElem::Slice { start, end, step } => {
-            [start, end, step].into_iter().flatten().any(|bound| uses(bound, local))
-        }
-        _ => false,
-    })
-}
-
-/// Detect a local embedded as an index or slice bound in another operand's place.
-fn projection_uses(value: &bir::Operand, local: bir::LocalId) -> bool {
-    matches!(value, bir::Operand::Place(read) if place_uses(&read.place, local))
-}
-
 /// Compare the effective contracts of duplicate signature records without treating analysis-local candidate
 /// coordinates as published ABI facts.
 fn same_parameters(left: &[SignatureParameter], right: &[SignatureParameter], candidates: &HashSet<Candidate>) -> bool {
@@ -1031,6 +1035,30 @@ fn call_parameter<'a>(
     signatures: &'a Signatures,
     candidates: &HashSet<Candidate>,
 ) -> Option<&'a SignatureParameter> {
+    let (identity, arguments, slot) = call_argument_slot(callee, index)?;
+    let matching = signatures.by_identity.get(identity)?;
+    let mut exact = matching
+        .iter()
+        .filter(|signature| signature.arguments.as_slice() == arguments);
+    if let Some(signature) = exact.next() {
+        if exact.any(|other| !same_parameters(&other.parameters, &signature.parameters, candidates)) {
+            return None;
+        }
+        return signature.parameters.get(slot);
+    }
+    let mut generic = matching.iter().filter(|signature| signature.generic);
+    let signature = generic.next()?;
+    if generic.any(|other| !same_parameters(&other.parameters, &signature.parameters, candidates)) {
+        return None;
+    }
+    signature.parameters.get(slot)
+}
+
+/// Read the same checked declaration and slot for settlement and for linking source overlap positions.
+pub(super) fn call_argument_slot(
+    callee: &bir::Callee,
+    index: usize,
+) -> Option<(&CanonicalSymbolId, &[IncanType], usize)> {
     let (identity, arguments, slot) = match callee {
         bir::Callee::Function(bir::CallableTarget::Named(target)) => (
             target.canonical.as_ref()?,
@@ -1047,20 +1075,7 @@ fn call_parameter<'a>(
         }
         _ => return None,
     };
-    let matching = signatures.by_identity.get(identity)?;
-    let mut exact = matching.iter().filter(|signature| signature.arguments == *arguments);
-    if let Some(signature) = exact.next() {
-        if exact.any(|other| !same_parameters(&other.parameters, &signature.parameters, candidates)) {
-            return None;
-        }
-        return signature.parameters.get(slot);
-    }
-    let mut generic = matching.iter().filter(|signature| signature.generic);
-    let signature = generic.next()?;
-    if generic.any(|other| !same_parameters(&other.parameters, &signature.parameters, candidates)) {
-        return None;
-    }
-    signature.parameters.get(slot)
+    Some((identity, arguments, slot))
 }
 
 /// Record the callee's shared passing decision at each source call. A read of the selected owner, or of a checked
@@ -1118,23 +1133,13 @@ fn retain_call_loans(
             && read.fact == bir::OwnershipFact::Move
             && lent
                 .iter()
-                .any(|(slot, place)| *slot != index && overlapping(place, &read.place))
+                .any(|(slot, place)| *slot != index && field_types.places.overlaps(place, &read.place, locals))
         {
             read.fact = bir::OwnershipFact::Clone;
             read.last_use = false;
         }
     }
     ended
-}
-
-/// Whether two reads reach shared storage: the same root, with one projection path a prefix of the other.
-fn overlapping(left: &bir::Place, right: &bir::Place) -> bool {
-    left.root == right.root
-        && left
-            .projection
-            .iter()
-            .zip(&right.projection)
-            .all(|(left, right)| left == right)
 }
 
 /// Traverse lexical control flow while leaving closure and generator frames independent.
@@ -1178,7 +1183,7 @@ fn walk_neighbors(statements: &[bir::Statement], visit: &mut impl FnMut(&bir::St
 }
 
 /// Rewrite the same lexical statement surface without allowing a nested callable to share frame-local identities.
-fn walk_mut(statements: &mut [bir::Statement], visit: &mut impl FnMut(&mut bir::Statement)) {
+pub(super) fn walk_mut(statements: &mut [bir::Statement], visit: &mut impl FnMut(&mut bir::Statement)) {
     walk_statements_mut(statements, false, visit);
 }
 

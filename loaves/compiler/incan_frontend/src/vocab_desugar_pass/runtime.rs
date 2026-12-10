@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::VocabDesugarPassError;
-use super::surface::{self, Output};
+use super::surface::{self, Expansion, Output};
 use crate::ast;
-use crate::library_manifest::VocabExports;
+use crate::library_manifest::VocabDesugarerArtifact;
 use crate::loaf_index::{LoafEntry, LoafIndex};
 
 /// Externally tagged serde Result::Ok reply in the native vocabulary protocol.
@@ -39,6 +39,8 @@ struct Provider {
     name: String,
     /// Compiled vocabulary unit identity, independent of its artifact location.
     identity: String,
+    /// Public syntax version selected by this worker's native artifact.
+    syntax_version: u32,
     /// Verified executable under the providing artifact directory.
     path: PathBuf,
     /// Output position from the published declaration descriptor.
@@ -47,10 +49,6 @@ struct Provider {
 
 /// A worker executable whose published digest was verified, retained until its file changes.
 struct Executable {
-    /// The providing Loaf's published name.
-    name: String,
-    /// Compiled vocabulary unit identity.
-    identity: String,
     /// Canonical executable path under the providing artifact directory.
     path: PathBuf,
     /// The file generation the digest was verified against.
@@ -122,7 +120,7 @@ pub struct NativeDesugarerRuntime {
     /// Verified worker executables, so a digest is computed once per file generation rather than once per node.
     executables: HashMap<ExecutableKey, Executable>,
     /// Only validated responses and node-local errors are retained in memory.
-    responses: HashMap<String, Result<Output, VocabDesugarPassError>>,
+    responses: HashMap<String, Result<Expansion, VocabDesugarPassError>>,
     /// Module nodes collected by the same traversal that later rewrites them.
     pending: Vec<Pending>,
     /// Collection visits source nodes without invoking providers or using placeholder output.
@@ -215,7 +213,7 @@ impl NativeDesugarerRuntime {
         block: &ast::VocabBlockStmt,
         span: ast::Span,
         module: Option<&str>,
-    ) -> Result<Option<Output>, VocabDesugarPassError> {
+    ) -> Result<Option<Expansion>, VocabDesugarPassError> {
         let provider = self.provider(loaves, block)?;
         let failure = |message| native_error(&provider, message);
         if !self.covered_by.contains_key(&provider.name) {
@@ -230,7 +228,7 @@ impl NativeDesugarerRuntime {
                 "provider policy denied this vocabulary unit; a locked dependency and admission are required".into(),
             ));
         }
-        let request = surface::request(block, span, module.unwrap_or("")).map_err(failure)?;
+        let request = surface::request(block, span, module.unwrap_or(""), provider.syntax_version).map_err(failure)?;
         let digest = request_digest(&provider.identity, &request, span);
         if self.collecting {
             self.pending.push(Pending {
@@ -353,12 +351,11 @@ impl NativeDesugarerRuntime {
             .vocab
             .as_ref()
             .ok_or_else(|| refusal(format!("dependency `{key}` has no vocab payload")))?;
-        let executable = self.executable(entry, vocab).map_err(refusal)?;
-        let (name, identity, path) = (
-            executable.name.clone(),
-            executable.identity.clone(),
-            executable.path.clone(),
-        );
+        let artifact = vocab
+            .desugarer_artifact
+            .as_ref()
+            .ok_or_else(|| refusal(format!("dependency `{key}` has no desugarer artifact")))?;
+        let executable = self.executable(entry, artifact).map_err(refusal)?;
         let target = vocab
             .dsl_surfaces
             .iter()
@@ -366,20 +363,16 @@ impl NativeDesugarerRuntime {
             .find_map(|declaration| declaration_target(declaration, block))
             .ok_or_else(|| refusal("native desugarer requires a registered output position".into()))?;
         Ok(Provider {
-            name,
-            identity,
-            path,
+            name: vocab.package_name.clone(),
+            identity: artifact.unit_identity.clone(),
+            syntax_version: artifact.abi_version,
+            path: executable.path.clone(),
             target,
         })
     }
 
     /// The dependency's verified worker executable, hashed again only when its file generation changes.
-    fn executable(&mut self, entry: &LoafEntry, vocab: &VocabExports) -> Result<&Executable, String> {
-        let key = &entry.key;
-        let artifact = vocab
-            .desugarer_artifact
-            .as_ref()
-            .ok_or_else(|| format!("dependency `{key}` has no desugarer artifact"))?;
+    fn executable(&mut self, entry: &LoafEntry, artifact: &VocabDesugarerArtifact) -> Result<&Executable, String> {
         if !matches!(artifact.artifact_kind, incan_vocab::DesugarerArtifactKind::NativeWorker) {
             return Err(
                 "WebAssembly vocabulary desugarers are refused; rebuild the Loaf with a native desugarer".into(),
@@ -398,12 +391,7 @@ impl NativeDesugarerRuntime {
             let path = verified_executable(&entry.artifact.dir, &artifact.relative_path, &artifact.sha256)?;
             let stamp = ExecutableStamp::observe(&path)
                 .map_err(|error| format!("cannot inspect native desugarer {}: {error}", path.display()))?;
-            let verified = Executable {
-                name: vocab.package_name.clone(),
-                identity: artifact.unit_identity.clone(),
-                path,
-                stamp,
-            };
+            let verified = Executable { path, stamp };
             self.executables.insert(cache_key.clone(), verified);
         }
         self.executables
@@ -412,7 +400,7 @@ impl NativeDesugarerRuntime {
     }
 
     /// Revalidate cached public output against this request before accepting persistence as evidence of reuse.
-    fn read_cached(&self, item: &Pending) -> Option<Result<Output, VocabDesugarPassError>> {
+    fn read_cached(&self, item: &Pending) -> Option<Result<Expansion, VocabDesugarPassError>> {
         let bytes = fs::read(self.directory.join(format!("{}.json", item.digest))).ok()?;
         let value = serde_json::from_slice(&bytes).ok()?;
         validate_reply(&item.provider, &value, item.span, &item.digest)
@@ -535,7 +523,7 @@ fn validate_reply(
     reply: &Value,
     span: ast::Span,
     request_identity: &str,
-) -> Result<Output, ReplyFailure> {
+) -> Result<Expansion, ReplyFailure> {
     let malformed = |message| ReplyFailure::Malformed(native_error(provider, message));
     surface::validate_spans(reply, span).map_err(malformed)?;
     if reply.as_object().is_none_or(|fields| fields.len() != 1) {
@@ -544,15 +532,16 @@ fn validate_reply(
         ));
     }
     if let Some(response) = reply.get(RUST_VOCAB_RESULT_OK_SYMBOL) {
-        let output = surface::response(response, span, request_identity).map_err(malformed)?;
+        let expansion =
+            surface::response(response, span, request_identity, provider.syntax_version).map_err(malformed)?;
         let position_matches = matches!(
-            (&output, provider.target),
+            (&expansion.output, provider.target),
             (Output::Expression(_), incan_vocab::DesugarTarget::Expression)
                 | (Output::Statements(_), incan_vocab::DesugarTarget::Statements)
                 | (Output::Declarations(_), incan_vocab::DesugarTarget::Declarations)
         );
         return if position_matches {
-            Ok(output)
+            Ok(expansion)
         } else {
             Err(malformed(
                 "wrong output position for the registered vocabulary declaration".into(),

@@ -6,7 +6,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, NominalDeclaration};
 
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
-use crate::nominal_instances::{NominalInstance, nominal_symbol};
+use crate::nominal_instances::{NominalInstance, nominal_symbol, opaque_rust_template};
 use crate::plan_indices::plan_index;
 
 /// Select the retained template of a local closed carrier, so its storage aliases the ADT published by this Loaf.
@@ -22,6 +22,7 @@ pub fn local_generic_item(declaration: &NominalDeclaration, instances: &[Nominal
 }
 
 /// Transport retained instance arguments against the enclosing layout pass's ordered union inventory.
+/// An opaque Rust application can use its retained arguments directly because it has no source field ABI to adapt.
 pub fn library_model_arguments(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -31,7 +32,7 @@ pub fn library_model_arguments(
     intrinsics: &[EnumDeclaration],
 ) -> Result<Vec<PlanType>, String> {
     let native_item = declaration.native_item.clone();
-    if declaration.type_parameters.is_empty() {
+    if declaration.type_parameters.is_empty() || opaque_rust_template(declaration) {
         return native_arguments(constructors, module, declaration, unions, intrinsics)
             .map_err(|reason| format!("{reason} in native arguments of {native_item}"));
     }
@@ -65,8 +66,7 @@ pub fn library_model_arguments(
         .map_err(|reason| format!("{reason} in native instance arguments of {native_item}"))
 }
 
-/// Lay out a non-generic standard library model's declared native type arguments through the module's own nominal and
-/// enum tables.
+/// Lay out a model's retained native type arguments through the module's own nominal and enum tables.
 fn native_arguments(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,

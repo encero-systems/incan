@@ -1,0 +1,16 @@
+# behavior: A reused noncopyable input obtains the ordinary call's borrow from the settled declaration (#3531).
+# cli-commands:
+#   check src/main.incn --profile release --format json
+# expect-stderr:
+
+from rust::std::os::unix::net import UnixStream
+
+
+def connected(socket: UnixStream) -> bool:
+    return socket.peer_addr().is_ok()
+
+
+def verify(socket: UnixStream, expected: int) -> bool:
+    let sample = expected
+    connected_before = connected(socket)
+    return connected_before and connected(socket) and sample > 0

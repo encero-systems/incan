@@ -1,0 +1,23 @@
+# behavior: A builtin list extension reads the contributing list and keeps independent elements (#3531).
+# expect-stdout:
+#   1
+#   kept
+#   kept
+# expect-stderr-once:
+#   the owner is changed while this loan is live
+
+model Source:
+    count: int
+
+def report(values: list[str]) -> None:
+    mut source = Source(count=1)
+    let count = source.count.clone()
+    mut items: list[str] = []
+    items.extend(values)
+    source.count = 2
+    println(count)
+    println(items[0])
+    println(values[0])
+
+def main() -> None:
+    report(["kept"])

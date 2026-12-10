@@ -1,23 +1,118 @@
-//! Closures bound to a local of an explicit body. A closure reads captured Copy values when it is built and borrows
-//! every other captured place until its last call. A captured alias or returned view is reborrowed through its own
-//! loan, using a writable reborrow only when the checked closure writes through it. Passing a closure to a
-//! parameter whose body only calls it lends all retained captures for that call; returning or storing it is refused.
+//! Closures bound to a local of an explicit body. Construction copies scalar captures, lends read-only storage,
+//! and transfers captures the invocation takes by ownership. A capture through an alias reborrows the original
+//! loan. A call uses the retained loans and transfers a consuming environment exactly once.
 
 use super::super::flow::{ClosureCaptures, InputEvaluation, InvocationArgument};
+use super::retained_results::RetainedResult;
 use super::{Access, Builder, Event, Loan, LoanId, LoanKind, Path, Unavailable};
 use crate::ast::{CallArg, Expr, ParamKind, Span, Spanned};
 use crate::symbols::ResolvedType;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
 
+/// An invocation uses the closure's retained loans and transfers its environment when the body takes a capture.
+pub(super) struct BoundClosure {
+    pub(super) borrowed: Vec<Path>,
+    pub(super) consumes_environment: bool,
+}
+
+/// Capture events kept until a closure's local or consuming invocation takes ownership.
+struct EvaluatedCaptures {
+    incoming: Vec<usize>,
+    identities: Vec<CanonicalSymbolId>,
+    borrowed: Vec<Path>,
+    loans: Vec<(CanonicalSymbolId, LoanId)>,
+    reads: Vec<(CanonicalSymbolId, usize)>,
+    snapshot_candidates: Vec<LoanId>,
+    consumes_environment: bool,
+}
+
 impl Builder<'_> {
-    /// Bind a closure to a new local: read each captured Copy value, then borrow every other captured place for as
-    /// long as the local can still be called.
+    /// Bind the environment to its local and retain the capture dependencies through invocation.
     pub(super) fn bind_closure(
         &mut self,
         local: CanonicalSymbolId,
         closure: &Spanned<Expr>,
-        mut incoming: Vec<usize>,
+        incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        let captured = self.evaluate_closure_captures(closure, false, incoming)?;
+        let record = ClosureCaptures {
+            local: Some(local.clone()),
+            captures: captured.identities,
+            loans: captured.loans,
+            reads: captured.reads,
+            snapshot_candidates: captured.snapshot_candidates,
+        };
+        self.graph.closures.insert(closure.span, record);
+        if captured.consumes_environment {
+            self.constrained.insert(super::Root::Binding(local.clone()));
+        }
+        self.closures.insert(
+            local,
+            BoundClosure {
+                borrowed: captured.borrowed,
+                consumes_environment: captured.consumes_environment,
+            },
+        );
+        Ok(captured.incoming)
+    }
+
+    /// Evaluate a literal's captures for its invocation. Preserve exact alias captures for the deferred Body IR
+    /// frame, which can read the capture slots but cannot resolve aliases in the enclosing frame.
+    pub(super) fn inline_closure_input(
+        &mut self,
+        closure: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let project_owned_captures = self.prospective;
+        let captured = self.evaluate_closure_captures(closure, project_owned_captures, incoming)?;
+        let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
+        if captured
+            .identities
+            .iter()
+            .any(|identity| self.aliases.contains_key(identity))
+        {
+            self.graph.closures.insert(
+                closure.span,
+                ClosureCaptures {
+                    local: None,
+                    captures: captured.identities,
+                    loans: captured.loans,
+                    reads: captured.reads,
+                    snapshot_candidates: Vec::new(),
+                },
+            );
+        }
+        Ok(RetainedResult {
+            incoming: captured.incoming,
+            loans,
+        })
+    }
+
+    /// Evaluate a closure literal entering independent storage. A capture that retains a loan still needs a
+    /// destination that represents that dependency.
+    pub(super) fn independent_closure_value(
+        &mut self,
+        closure: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let value = self.inline_closure_input(closure, incoming)?;
+        if !value.loans.is_empty() {
+            return Err(Unavailable {
+                span: closure.span,
+                reason: "a stored closure needs checked capture dependencies at its destination".into(),
+            });
+        }
+        Ok(value.incoming)
+    }
+
+    /// Evaluate checked captures in order. An ordinary inline value may copy a capture into its own environment.
+    /// Copies of the outer value still preserve dependencies held inside that value.
+    fn evaluate_closure_captures(
+        &mut self,
+        closure: &Spanned<Expr>,
+        project_owned_captures: bool,
+        mut incoming: Vec<usize>,
+    ) -> Result<EvaluatedCaptures, Unavailable> {
         let refuse = |reason: &str| Unavailable {
             span: closure.span,
             reason: reason.into(),
@@ -31,6 +126,13 @@ impl Builder<'_> {
         let mut borrowed = Vec::new();
         let mut loans = Vec::new();
         let mut reads = Vec::new();
+        let mut snapshot_candidates = Vec::new();
+        let transfers = self
+            .checker
+            .type_info
+            .closure_transfers(closure.span)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut consumes_environment = false;
         for capture in &captures {
             let identity = capture
                 .identity
@@ -59,10 +161,29 @@ impl Builder<'_> {
                 },
             };
             let retained_place = path.through.is_some() || self.borrowed_inputs.contains(&path.place.root);
-            if self.copy_value(&capture.ty) && !retained_place {
+            let can_snapshot = !retained_place
+                && !capture.writes
+                && self.checker.is_clone_type(&capture.ty)
+                && !self.checker.type_holds_borrow(&capture.ty)
+                && !self.checker.type_holds_native_loan(&capture.ty);
+            let copies_value = self.copy_value(&capture.ty) || (project_owned_captures && can_snapshot);
+            let transfers_capture = transfers.contains(&identity);
+            if transfers_capture && retained_place {
+                return Err(refuse(
+                    "an owning closure capture cannot transfer from a borrowed place",
+                ));
+            }
+            if (copies_value || transfers_capture) && !retained_place {
+                let access = if transfers_capture {
+                    self.constrained.insert(path.place.root.clone());
+                    consumes_environment = true;
+                    Access::Move
+                } else {
+                    Access::Read
+                };
                 let read = Event::Access {
                     place: path.place.clone(),
-                    access: Access::Read,
+                    access,
                     through: path.through,
                 };
                 incoming = self.event(incoming, read, closure.span);
@@ -94,6 +215,9 @@ impl Builder<'_> {
                 });
                 incoming = self.event(incoming, Event::Borrow(loan), closure.span);
                 loans.push((identity.clone(), loan));
+                if can_snapshot {
+                    snapshot_candidates.push(loan);
+                }
                 borrowed.push(Path {
                     place: path.place,
                     through: Some(loan),
@@ -101,15 +225,15 @@ impl Builder<'_> {
             }
             identities.push(identity);
         }
-        let closure_record = ClosureCaptures {
-            local: local.clone(),
-            captures: identities,
+        Ok(EvaluatedCaptures {
+            incoming,
+            identities,
+            borrowed,
             loans,
             reads,
-        };
-        self.graph.closures.insert(closure.span, closure_record);
-        self.closures.insert(local, borrowed);
-        Ok(incoming)
+            snapshot_candidates,
+            consumes_environment,
+        })
     }
 
     /// The closure local an expression names, if it names one: a callee, or an argument passed on.
@@ -121,23 +245,30 @@ impl Builder<'_> {
         self.closures.contains_key(identity).then(|| identity.clone())
     }
 
-    /// Evaluate a closure local's Copy or fresh immutable arguments, then use the borrow it holds.
+    /// Evaluate a closure local's Copy or independent arguments, then use the borrow it holds.
     pub(super) fn closure_call(
         &mut self,
         closure: &CanonicalSymbolId,
+        callee: &Spanned<Expr>,
         arguments: &[CallArg],
         span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let checker = self.checker;
-        let parameters = checker
-            .capturing_callables
-            .origins
-            .get(&closure.declaration_span)
-            .and_then(|origin| match checker.type_info.expr_type(*origin) {
-                Some(ResolvedType::Function(parameters, _)) => Some(parameters.as_slice()),
-                _ => None,
-            });
+        let callable = checker.type_info.expr_type(callee.span).or_else(|| {
+            checker
+                .type_info
+                .resolved_write_type(closure.declaration_span, &closure.declaration_name)
+        });
+        let parameters = match callable {
+            Some(ResolvedType::Function(parameters, _)) => parameters.as_slice(),
+            _ => {
+                return Err(Unavailable {
+                    span: callee.span,
+                    reason: "a closure call has no checked callable type".into(),
+                });
+            }
+        };
         for (position, argument) in arguments.iter().enumerate() {
             let CallArg::Positional(value) = argument else {
                 return Err(Unavailable {
@@ -149,25 +280,28 @@ impl Builder<'_> {
                 .type_info
                 .expr_type(value.span)
                 .is_some_and(|ty| self.copy_value(ty));
-            if !copy {
-                let fresh = if let Some(parameter) = parameters
-                    .and_then(|parameters| parameters.get(position))
-                    .filter(|parameter| parameter.kind == ParamKind::Normal)
-                {
-                    self.fresh_ordinary_argument(value, parameter, true)?
-                } else {
-                    false
-                };
-                if !fresh {
-                    return Err(Unavailable {
-                        span: value.span,
-                        reason: "a closure call argument needs a Copy value".into(),
-                    });
-                }
+            if copy {
+                incoming = self.expression(value, incoming, false)?;
+                continue;
             }
-            incoming = self.expression(value, incoming, false)?;
+            if parameters
+                .get(position)
+                .is_none_or(|parameter| parameter.kind != ParamKind::Normal || parameter.is_mut)
+            {
+                return Err(Unavailable {
+                    span: value.span,
+                    reason: "an inferred callable input must have a fixed immutable slot".into(),
+                });
+            }
+            if self.optional_place(value)?.is_some() {
+                return Err(Unavailable {
+                    span: value.span,
+                    reason: "an inferred callable input needs independently owned storage".into(),
+                });
+            }
+            incoming = self.evaluate_independent_callable_argument(value, incoming)?.incoming;
         }
-        Ok(self.use_closure_captures(closure, span, incoming))
+        self.use_closure_captures(closure, span, incoming)
     }
 
     /// Keep a closure's captured loans live until the call has used them, regardless of how inputs are passed.
@@ -176,8 +310,12 @@ impl Builder<'_> {
         closure: &CanonicalSymbolId,
         span: Span,
         mut incoming: Vec<usize>,
-    ) -> Vec<usize> {
-        let borrowed = self.closures.get(closure).cloned().unwrap_or_default();
+    ) -> Result<Vec<usize>, Unavailable> {
+        let Some(binding) = self.closures.get(closure) else {
+            return Ok(incoming);
+        };
+        let borrowed = binding.borrowed.clone();
+        let consumes_environment = binding.consumes_environment;
         for path in borrowed {
             incoming = {
                 let use_of_borrow = Event::Access {
@@ -188,7 +326,19 @@ impl Builder<'_> {
                 self.event(incoming, use_of_borrow, span)
             };
         }
-        incoming
+        if consumes_environment {
+            let place = self.root(closure, span)?;
+            incoming = self.event(
+                incoming,
+                Event::Access {
+                    place,
+                    access: Access::Move,
+                    through: None,
+                },
+                span,
+            );
+        }
+        Ok(incoming)
     }
 
     /// Pass a closure local to a parameter its callee only calls: use the borrow it holds, then read the closure local
@@ -202,7 +352,7 @@ impl Builder<'_> {
         mut incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, InvocationArgument), Unavailable> {
         let (slot, written_position) = position;
-        if !self.checker.closure_parameter_only_called(callee, slot) {
+        if !self.checker.closure_parameter_only_called(callee, slot) || self.closures[closure].consumes_environment {
             return Err(Unavailable {
                 span: expression.span,
                 reason: "a closure passed to a parameter that may keep it".into(),
@@ -210,7 +360,7 @@ impl Builder<'_> {
         }
         let start_node = self.graph.nodes.len();
         incoming = self.event(incoming, Event::Nothing, expression.span);
-        let borrowed = self.closures.get(closure).cloned().unwrap_or_default();
+        let borrowed = self.closures[closure].borrowed.clone();
         for path in borrowed {
             let use_of_borrow = Event::Access {
                 place: path.place,
@@ -236,6 +386,7 @@ impl Builder<'_> {
             access: IncanInputAccess::Inferred,
             loan: None,
             source: Some(place),
+            dependencies: Vec::new(),
             closed_enum_parameter_observer: false,
             evaluation: InputEvaluation {
                 start_node,

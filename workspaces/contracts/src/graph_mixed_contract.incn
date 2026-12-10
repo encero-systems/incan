@@ -1,0 +1,91 @@
+"""Verify that the Rust declaration selected by an Incan call names a completed Oven unit."""
+
+from std.fs import Path
+from std.json import JsonValue
+from files import items, json_text, optional_text, parse_json, read, required, required_text
+from run import invoke
+
+
+pub def build_mixed_fixture(incan: str, project: Path) -> Result[None, str]:
+    """Inspect before building so a prepared graph miss cannot hide the first native publication."""
+    query = ["inspect", "codegraph", ".", "--query", "defs", "receipt_value", "--format", "json"]
+    initial = invoke(incan, query, project)?
+    if initial.code != Some(0):
+        return Err(f"mixed fixture inspection before building failed: {initial.stderr}")
+    output = invoke(incan, ["run", "src/main.incn"], project)?
+    if output.code != Some(0) or output.stdout.strip() != "917":
+        return Err(f"mixed fixture run failed: {output.stdout} {output.stderr}")
+    return Ok(None)
+
+
+pub def check_mixed_receipt(incan: str, project: Path) -> Result[None, str]:
+    """Match the queried call and Rust declaration to the library's verified native artifact receipt."""
+    declaration = selected_record(incan, project, "defs", "receipt_value", "declaration", "rust")?
+    call = published_call(incan, project, required_text(declaration, "id")?)?
+    if required_text(call, "target_id")? != required_text(declaration, "id")?:
+        return Err("the Incan call did not resolve to the checked Rust declaration")
+    if required_text(call, "stable_key")? != required_text(declaration, "stable_key")?:
+        return Err("the Incan call names another Rust declaration identity")
+    _ = required_text(declaration, "semantic_digest")?
+    publication = required(declaration, "native_publication")?
+    if json_text(publication)? != json_text(required(call, "native_publication")?)?:
+        return Err("the Incan call and Rust definition name different native publications")
+    if required_text(publication, "engine")? != "oven":
+        return Err("the Rust declaration omitted its Oven provenance")
+    unit_receipt(project, publication)?
+    return Ok(None)
+
+
+def published_call(incan: str, project: Path, target: str) -> Result[JsonValue, str]:
+    """Find the mixed edge in the public JSONL export."""
+    output = invoke(incan, ["inspect", "codegraph", ".", "--format", "jsonl"], project)?
+    if output.code != Some(0):
+        return Err(output.stderr)
+    mut calls: list[JsonValue] = []
+    for line in output.stdout.split("\n"):
+        if line == "":
+            continue
+        row = parse_json(line)?
+        if optional_text(row, "record") == "call" and optional_text(row, "language") == "incan":
+            if optional_text(row, "target_id") == target:
+                calls.append(row)
+    if len(calls) != 1:
+        return Err("the graph omitted the unique checked Incan call to the Rust declaration")
+    return Ok(calls[0])
+
+
+pub def selected_record(
+    incan: str, project: Path, query: str, term: str, kind: str, language: str,
+) -> Result[JsonValue, str]:
+    """Select one native boundary record from the public structured query response."""
+    output = invoke(incan, ["inspect", "codegraph", ".", "--query", query, term, "--format", "json"], project)?
+    if output.code != Some(0):
+        return Err(output.stderr)
+    records = items(parse_json(output.stdout)?)?
+    hits = [
+        row for row in records if optional_text(row, "record") == kind and optional_text(row, "language") == language
+    ]
+    if len(hits) != 1:
+        return Err(f"expected exactly one {language} {kind} for {term}, got {len(hits)}")
+    return Ok(hits[0])
+
+
+def unit_receipt(project: Path, publication: JsonValue) -> Result[None, str]:
+    """Require the selected archive, its graph and its checker records to share one native producer."""
+    output = project.joinpath("target/incan/rust/debug")
+    artifact = required_text(publication, "artifact")?
+    unit = required_text(publication, "unit")?
+    graph = required_text(publication, "crate")? + ".incngraph"
+    for directory in output.iterdir().map_err((error) => error.message())?:
+        receipt = directory.joinpath(artifact + ".oven-unit")
+        if receipt.is_file():
+            native = parse_json(read(receipt)?)?
+            if required_text(native, "unit")? == unit:
+                if required_text(native, "payload")? != required_text(publication, "payload_digest")?:
+                    return Err("the Rust declaration names a different native artifact payload")
+                for member in [graph, graph + ".rustabi"]:
+                    sidecar = parse_json(read(directory.joinpath(member + ".oven-unit"))?)?
+                    if required_text(sidecar, "unit")? != unit:
+                        return Err(f"{member} and the Rust archive name different Oven producers")
+                return Ok(None)
+    return Err("the published Rust declaration has no matching Oven native unit receipt")

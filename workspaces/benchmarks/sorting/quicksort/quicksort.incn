@@ -10,7 +10,7 @@ def quicksort(mut arr: List[int], low: int, high: int) -> None:
 
 def partition(mut arr: List[int], low: int, high: int) -> int:
     """Use the last item as the pivot and return its final index."""
-    pivot = arr[high]
+    pivot = arr[high].clone()
     mut i = low - 1
 
     for j in range(low..high):
@@ -25,7 +25,7 @@ def generate_random_array(size: int, seed: int) -> List[int]:
     """Generate reproducible sort input from a fixed size and seed."""
     # Simple LCG random number generator for reproducibility
     mut arr: List[int] = []
-    mut state = seed
+    mut state = seed.clone()
     for _ in range(size):
         state = (state * 1103515245 + 12345) % 2147483648
         arr.append(state % 1000000)

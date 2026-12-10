@@ -619,7 +619,7 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("OrderedDict key is not present")
-        value = self.entries[index].value
+        value = self.entries[index].value.clone()
         self.entries.remove(index)
         return value
 
@@ -790,7 +790,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("SortedDict key is not present")
-        value = self.entries[index].value
+        value = self.entries[index].value.clone()
         self.entries.remove(index)
         return value
 
@@ -856,7 +856,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
 
     pub def bubble_entry_left(mut self, start: int) -> None:
         """Move the entry at `start` left past every entry with a greater key, restoring order after an append."""
-        mut index = start
+        mut index = start.clone()
         while index > 0 and self.entries[index].key < self.entries[index - 1].key:
             self.entries.swap(index, index - 1)
             index -= 1
@@ -873,16 +873,16 @@ def _counter_elements[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> l
 
 def _counter_most_common[T with (Clone, Eq)](source: list[_MapEntry[T, int]], n: int) -> list[Tuple[T, int]]:
     """Return up to `n` pairs, every pair when `n` is negative, highest count first and ties in first-seen order."""
-    mut entries: list[_MapEntry[T, int]] = source
+    mut entries: list[_MapEntry[T, int]] = source.clone()
     mut out: list[Tuple[T, int]] = []
     while len(entries) > 0 and (n < 0 or len(out) < n):
         mut best_index = 0
-        mut best_count = entries[0].value
+        mut best_count = entries[0].value.clone()
         for index in range(len(entries)):
             if entries[index].value > best_count:
                 best_count = entries[index].value
                 best_index = index
-        best = entries[best_index]
+        best = entries[best_index].clone()
         entries.remove(best_index)
         out.append((best.key, best.value))
     return out

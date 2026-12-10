@@ -137,7 +137,7 @@ pub struct CallableParam {
     pub local: LocalId,
     /// Source-level parameter name.
     pub name: String,
-    /// Fully resolved parameter type.
+    /// Checked parameter type. An instance template can retain a written `Self` until receiver instantiation.
     pub ty: IncanType,
     /// Checked source role. Rest parameters own their packed list or dictionary, while ordinary collection
     /// parameters retain their normal borrowed passing convention. `ty` is the packed frame type for a rest role.
@@ -311,9 +311,8 @@ pub struct ClosureBody {
     /// arguments without captures.
     #[serde(default)]
     pub function_item: bool,
-    /// Invocation consumes the owned environment because a proven captured iterator moves into deferred work.
-    /// Consumers must construct an FnOnce object and invoke it through a moved last-use operand; reusable Fn
-    /// borrowing or cloning the iterator for another invocation would change this contract.
+    /// Invocation transfers ownership out of the environment. The checked body takes a captured value or
+    /// consumes a retained iterator. Consumers construct an FnOnce object and move it at the invocation.
     #[serde(default)]
     pub consumes_environment: bool,
     /// The closure's own captured-binding locals, in the same order as [`Rvalue::Closure::captured_operands`] --

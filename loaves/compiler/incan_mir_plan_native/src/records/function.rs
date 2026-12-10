@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use incan_semantics_core::body_ir::loaf_item_path;
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, decode_incan_symbol_identity};
+use internal_models_bindings::MappedView;
 use internal_models_native::record_lengths::record_length;
 
 use crate::body::{
@@ -16,7 +17,7 @@ use crate::body::{
 };
 use crate::nominal::{
     NominalKind, NominalReference, NominalRemap, ProductNominal, UnitNominals, binding_remap, capture_remap,
-    preserving_remap, resolve_nominals,
+    is_carrier_index, preserving_remap, remap_leaf, resolve_nominals,
 };
 use crate::plan::{ExternalFunction, Function, FunctionSlot, GenericLoan};
 use crate::positions::{PositionChange, WirePositions};
@@ -33,7 +34,7 @@ use crate::records::wire_function_records::{
 };
 use crate::records::wire_schema::{STORED_EXTERNAL_SCHEMA, STORED_FUNCTION_SCHEMA, STORED_PRODUCT_SCHEMA};
 use crate::types::{PlanType, SourceSpan};
-use crate::wire::{Wire, read_wire, write_wire};
+use crate::wire::{Wire, admit_root_view, read_wire, write_wire};
 
 /// The root selector of a keyed function product.
 const PRODUCT_ROOT: &[u8] = b"G\xc7\x7f$\xca!\x00";
@@ -109,6 +110,33 @@ pub fn encode_product(
         return Err("native product round trip changed its helper frames".to_owned());
     }
     Ok(text)
+}
+
+/// Encode one function in declaration order with the interface's own names for its nominal references. The caller
+/// loss-checks the complete interface after assembling its independently encoded tables.
+pub(crate) fn encode_interface_function(
+    function: &Function,
+    declaration_names: impl FnOnce(&[NominalReference]) -> Result<Vec<ProductNominal>, String>,
+) -> Result<(Vec<u8>, Vec<NominalReference>), String> {
+    let mut remap = capture_remap();
+    let mut stored = stored_product(function, &[], &[], &mut remap)?;
+    stored.nominals = declaration_names(&remap.references)?;
+    let encoded = write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)?;
+    Ok((encoded, remap.references))
+}
+
+/// Project a final function under its module's shared nominal ordinals.
+pub(super) fn project_positioned_function(function: &Function, remap: &mut NominalRemap) -> Result<Wire, String> {
+    wire_stored_function(&store_function(function, remap)?)
+}
+
+/// Restore the exact positioned function using its module's verified reference table and shared span files.
+pub(super) fn restore_positioned_function(
+    wire: &Wire,
+    positions: &WirePositions,
+    remap: &mut NominalRemap,
+) -> Result<Function, String> {
+    restore_function(&read_stored_function(wire, positions)?, remap)
 }
 
 /// Compare the whole plan's exact encoded function, helper frames and demand with an admitted capture.
@@ -236,16 +264,20 @@ type RestoredProduct = (Function, Vec<ExternalFunction>, Vec<Function>);
 
 /// The link and pending-runtime decisions consumed while admitting an ordinary Plan slot.
 // E2-current-whole-plan-applicability: the authored Plan boundary cannot read these exact restore facts.
+#[derive(Default)]
 pub struct RestoreApplicability {
     crates: Vec<String>,
     pending_runtime: Option<Arc<BTreeSet<String>>>,
+    runtime_paths: Vec<String>,
 }
 
 impl RestoreApplicability {
     /// Whether the same product can use the decisions made when its slot was restored.
-    pub fn applies_to(&self, product: &PlacedRecord, linked: &BTreeSet<String>, allows: &dyn Fn(&str) -> bool) -> bool {
+    pub fn applies_to(&self, linked: &BTreeSet<String>, allows: &dyn Fn(&str) -> bool) -> bool {
         self.crates.iter().all(|name| linked.contains(name))
-            && runtime_candidates(&product.stored)
+            && self
+                .runtime_paths
+                .iter()
                 .all(|path| self.pending_runtime.as_ref().is_some_and(|paths| paths.contains(path)) == allows(path))
     }
 }
@@ -285,6 +317,7 @@ fn restore_for_unit(
         RestoreApplicability {
             crates,
             pending_runtime,
+            runtime_paths: Vec::new(),
         },
     ))
 }
@@ -415,7 +448,7 @@ pub fn positioned_product_requirements(
 /// from this one decode: the placed product is not written back to bytes, and those bytes are not read again.
 #[derive(Clone)]
 pub struct PlacedRecord {
-    stored: StoredProduct,
+    stored: Arc<StoredProduct>,
 }
 
 /// A restored ordinary slot and the current-unit inputs needed to use it again.
@@ -427,6 +460,37 @@ pub struct RestoredSlot {
 }
 
 impl PlacedRecord {
+    /// Keep a final slot in place of its stored body when no unit-specific binding can affect it.
+    pub fn independent_slot(&self) -> Option<FunctionSlot> {
+        if !self.stored.nominals.is_empty()
+            || !self.stored.runtime.is_empty()
+            || !self.stored.frames.is_empty()
+            || self
+                .stored
+                .function
+                .blocks
+                .iter()
+                .any(|block| matches!(block.exit, StoredExit::Call(..)))
+        {
+            return None;
+        }
+        let restored = self.restore_slot(&[], &BTreeSet::new(), None).ok()?;
+        restored.slot.keeps_placement().then_some(restored.slot)
+    }
+
+    /// Authenticate a placed product's declaration and helper frames against its unit positions. The unit interface
+    /// uses the assembled plan, so this check does not serialize the placed product again.
+    pub fn verify_function(&self, references: &[NominalReference], function: &Function) -> Result<Vec<String>, String> {
+        let (restored, _, _) = restore_noted_product(&self.stored, references, None)?;
+        if restored != *function {
+            return Err(format!(
+                "admitted plan function {} differs from its unit plan",
+                function.name
+            ));
+        }
+        Ok(self.stored.frames.iter().map(|frame| frame.name.clone()).collect())
+    }
+
     /// The declarations the product names, in its ordinal order.
     pub fn nominals(&self) -> &[ProductNominal] {
         &self.stored.nominals
@@ -463,20 +527,15 @@ impl PlacedRecord {
         linked: &BTreeSet<String>,
         can_request_runtime: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<RestoredSlot, String> {
-        let ((function, runtime, frames), applicability) =
+        let ((function, runtime, frames), mut applicability) =
             restore_for_unit(&self.stored, references, linked, can_request_runtime)?;
+        applicability.runtime_paths = runtime_candidates(&self.stored).map(str::to_owned).collect();
         let mut slot = FunctionSlot::from(function);
-        // Every carrier position in a stored product is recorded in its nominal inventory. Avoid keeping a body whose
-        // call target or runtime mode may still change in the current request.
-        if applicability.crates.is_empty()
-            && self.stored.nominals.is_empty()
-            && runtime.is_empty()
-            && frames.is_empty()
-            && slot.future_callee.is_none()
-            && !slot
-                .blocks
-                .iter()
-                .any(|block| matches!(&block.terminator.kind, TerminatorKind::Call(..)))
+        // The carrier fold only changes carrier enum positions. The product binds all of its positions through
+        // this inventory, so ordinary model, enum and static positions can keep the restored function in place.
+        if !references
+            .iter()
+            .any(|reference| reference.kind == NominalKind::Enum && is_carrier_index(reference.index))
         {
             slot.keep_placement();
         }
@@ -507,24 +566,43 @@ impl PlacedRecord {
 /// the bytes that function returns.
 pub fn place_product_record(encoded: &[u8], positions: &WirePositions) -> Result<PlacedRecord, String> {
     Ok(PlacedRecord {
-        stored: positioned_record(encoded, positions)?,
+        stored: Arc::new(positioned_record(encoded, positions)?),
     })
 }
 
 /// Apply the selected coordinate mapping to one fully admitted typed product.
 fn positioned_record(encoded: &[u8], positions: &WirePositions) -> Result<StoredProduct, String> {
     let value = read_wire(encoded, PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA)?;
+    place_stored_product(&value, positions)
+}
+
+/// Place a typed product through an authenticated module page range without copying the encoded product.
+pub fn place_mapped_product_record(view: &MappedView, positions: &WirePositions) -> Result<PlacedRecord, String> {
+    let product = admit_root_view(view, PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, "native plan wire")?;
+    let (_, value) = product.row.read_root()?;
+    Ok(PlacedRecord {
+        stored: Arc::new(place_stored_product(&value, positions)?),
+    })
+}
+
+/// Resolve the product's root coordinate before applying the same checked placement to all of its frames.
+fn place_stored_product(value: &Wire, positions: &WirePositions) -> Result<StoredProduct, String> {
     let mapping = match &positions.change {
         PositionChange::Relocate(_, _, file, line) => {
-            let root = product_root_span(&value, &WirePositions::preserve())?;
-            WirePositions::new(PositionChange::Relocate(root.file, root.line, file.clone(), *line))
+            let root = product_root_span(value, &WirePositions::preserve())?;
+            WirePositions::new(PositionChange::Relocate(
+                root.file.to_string(),
+                root.line,
+                file.clone(),
+                *line,
+            ))
         }
         PositionChange::PlaceAt(nodes, _, _, file, line) => {
             let placing = WirePositions::new(PositionChange::Place(nodes.clone()));
-            let root = product_root_span(&value, &placing)?;
+            let root = product_root_span(value, &placing)?;
             WirePositions::new(PositionChange::PlaceAt(
                 nodes.clone(),
-                root.file,
+                root.file.to_string(),
                 root.line,
                 file.clone(),
                 *line,
@@ -532,7 +610,7 @@ fn positioned_record(encoded: &[u8], positions: &WirePositions) -> Result<Stored
         }
         _ => positions.clone(),
     };
-    let stored = read_stored_product(&value, &mapping)?;
+    let stored = read_stored_product(value, &mapping)?;
     if stored.schema != SCHEMA {
         return Err("unknown native product schema".to_owned());
     }
@@ -988,16 +1066,32 @@ fn store_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result<StoredT
         }
         // The formatted carrier names its model or enum by product-local ordinal, like any stored type.
         CalleeKind::FormatValue(ty, debug) => StoredTarget::FormatValue(store_type(ty, remap)?, *debug),
+        CalleeKind::FieldMetadata(owner, carrier) => StoredTarget::FieldMetadata(
+            remap.slot(NominalKind::Model, *owner, "")?.index,
+            remap.slot(NominalKind::Model, *carrier, "")?.index,
+        ),
         // A static cell is named by its declaration, through a product-local ordinal like a model or enum.
         CalleeKind::StaticLoad(slot) => StoredTarget::StaticLoad(remap.slot(NominalKind::Static, *slot, "")?.index),
         CalleeKind::StaticStore(slot) => StoredTarget::StaticStore(remap.slot(NominalKind::Static, *slot, "")?.index),
         CalleeKind::StaticForce(slot) => StoredTarget::StaticForce(remap.slot(NominalKind::Static, *slot, "")?.index),
+        CalleeKind::ModuleInitialized(slot) => {
+            StoredTarget::ModuleInitialized(remap.slot(NominalKind::Static, *slot, "")?.index)
+        }
+        CalleeKind::ModuleComplete(slot) => {
+            StoredTarget::ModuleComplete(remap.slot(NominalKind::Static, *slot, "")?.index)
+        }
+        CalleeKind::InstallPanicHook(signature) => StoredTarget::InstallPanicHook(store_types(signature, remap)?),
         CalleeKind::StaticMethod(slot, name) => {
             StoredTarget::StaticMethod(remap.slot(NominalKind::Static, *slot, "")?.index, name.clone())
         }
         CalleeKind::LinkedStaticMethod(path, name) => {
             StoredTarget::LinkedStaticMethod(store_binding(path)?, name.clone())
         }
+        CalleeKind::SpawnGenerator(name, leaf, depth) => {
+            StoredTarget::SpawnGenerator(name.clone(), remap_leaf(leaf, remap)?, *depth)
+        }
+        CalleeKind::YieldGenerator(leaf, depth) => StoredTarget::YieldGenerator(remap_leaf(leaf, remap)?, *depth),
+        CalleeKind::CollectGenerator(leaf, depth) => StoredTarget::CollectGenerator(remap_leaf(leaf, remap)?, *depth),
         _ => return store_closure_target(target, remap),
     })
 }
@@ -1031,6 +1125,10 @@ fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<Cal
             restore_runtime_binding(identity, remap)?,
             restore_types(arguments, remap)?,
         ),
+        StoredTarget::FieldMetadata(owner, carrier) => CalleeKind::FieldMetadata(
+            remap.slot(NominalKind::Model, *owner, "")?.index,
+            remap.slot(NominalKind::Model, *carrier, "")?.index,
+        ),
         StoredTarget::CloneModel(ordinal) => {
             let slot = remap.slot(NominalKind::Model, *ordinal, "")?;
             CalleeKind::CloneModel(slot.index, slot.name)
@@ -1062,12 +1160,24 @@ fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) -> Result<Cal
         StoredTarget::StaticForce(ordinal) => {
             CalleeKind::StaticForce(remap.slot(NominalKind::Static, *ordinal, "")?.index)
         }
+        StoredTarget::ModuleInitialized(ordinal) => {
+            CalleeKind::ModuleInitialized(remap.slot(NominalKind::Static, *ordinal, "")?.index)
+        }
+        StoredTarget::ModuleComplete(ordinal) => {
+            CalleeKind::ModuleComplete(remap.slot(NominalKind::Static, *ordinal, "")?.index)
+        }
+        StoredTarget::InstallPanicHook(signature) => CalleeKind::InstallPanicHook(restore_types(signature, remap)?),
         StoredTarget::StaticMethod(ordinal, name) => {
             CalleeKind::StaticMethod(remap.slot(NominalKind::Static, *ordinal, "")?.index, name.clone())
         }
         StoredTarget::LinkedStaticMethod(path, name) => {
             CalleeKind::LinkedStaticMethod(restore_named_binding(path, remap)?, name.clone())
         }
+        StoredTarget::SpawnGenerator(name, leaf, depth) => {
+            CalleeKind::SpawnGenerator(name.clone(), remap_leaf(leaf, remap)?, *depth)
+        }
+        StoredTarget::YieldGenerator(leaf, depth) => CalleeKind::YieldGenerator(remap_leaf(leaf, remap)?, *depth),
+        StoredTarget::CollectGenerator(leaf, depth) => CalleeKind::CollectGenerator(remap_leaf(leaf, remap)?, *depth),
     })
 }
 

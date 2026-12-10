@@ -1,6 +1,6 @@
 //! Defaulted parameter slots: the representations a call slot may own or borrow.
 
-use incan_mir_plan_native::{Constant, Local, Operand, OperandKind, PlanType, SourceSpan};
+use incan_mir_plan_native::{Constant, Local, Operand, OperandKind, PlanType, RvalueKind, SourceSpan, assign};
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParamDefault, LoafCallable, NominalDeclaration,
@@ -9,11 +9,14 @@ use incan_semantics_core::body_ir::{
 
 use crate::call_arguments::call_argument_operand;
 use crate::collections::is_collection;
-use crate::explicit_arguments::{argument_access, parameter_accesses};
-use crate::frame::{Builder, drop_owned, literal, read_place, temporary};
+use crate::explicit_arguments::{argument_access, parameter_accesses, reference_contract};
+use crate::frame::{
+    Builder, drop_owned, forget_moved_arguments, lend_invocation_storage, literal, read_place, temporary,
+};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
+use crate::mutable_parameters::exclusive_referent;
 use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
 
@@ -261,8 +264,8 @@ fn unreachable_slot(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> 
 
 /// Isolate default-local identities from caller locals and drop temporary owners after extracting the result.
 ///
-/// With `owned`, a collection default is moved into the slot that stores it; otherwise the call borrows it and its
-/// owner stays in the caller frame until the call returns.
+/// With `owned`, the result moves into the slot that stores it. A reference parameter lends fresh default storage
+/// through the invocation that receives it.
 pub fn evaluate_default(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -273,14 +276,12 @@ pub fn evaluate_default(
     owned: bool,
 ) -> Result<Operand, String> {
     let access = body.params[index].input_access;
-    if matches!(
-        access,
-        IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive
-    ) {
+    if matches!(access, IncanInputAccess::Shared | IncanInputAccess::Exclusive) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }
+    let recorded = builder.program.recorded.clone();
     let computation = match &body.params[index].default {
-        CallableParamDefault::Source(computation) => computation,
+        CallableParamDefault::Source(computation) => recorded.source_default(body, index, computation)?,
         CallableParamDefault::Unsupported { description, .. } => {
             return Err(format!("unsupported Body IR default: {description}"));
         }
@@ -319,6 +320,43 @@ pub fn evaluate_default(
         }
     }
     builder.anchor = anchor;
+    let loan = if access == IncanInputAccess::InferredShared {
+        Some((reference_contract(ty)?.0, false))
+    } else if !owned {
+        exclusive_referent(ty).map(|referent| (referent, true))
+    } else {
+        None
+    };
+    if let Some((referent, mutable)) = loan {
+        let value = call_argument_operand(
+            builder,
+            &computation.result,
+            &referent,
+            span,
+            false,
+            IncanInputAccess::Inferred,
+        )?;
+        builder.local_offset = saved;
+        forget_moved_arguments(builder, std::slice::from_ref(&value));
+        let owner = temporary(builder, referent, span);
+        builder.emit(assign(owner.clone(), RvalueKind::Use(value), span));
+        let reference = temporary(builder, ty.clone(), span);
+        let borrow = if mutable {
+            RvalueKind::MutBorrow(owner.clone())
+        } else {
+            RvalueKind::Borrow(owner.clone())
+        };
+        builder.emit(assign(reference.clone(), borrow, span));
+        let argument = read_place(reference, mutable, span);
+        lend_invocation_storage(builder, &owner, &argument);
+        let retained = builder.owned.clone();
+        for temporary in retained.into_iter().rev() {
+            if temporary != owner.local && !incoming.contains(&temporary) {
+                drop_owned(builder, temporary, span);
+            }
+        }
+        return Ok(argument);
+    }
     let before = builder.owned.clone();
     let result = call_argument_operand(builder, &computation.result, ty, span, owned, access)?;
     let mut result_owner = match &result.kind {

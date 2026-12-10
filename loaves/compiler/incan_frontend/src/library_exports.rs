@@ -595,6 +595,10 @@ pub struct CheckedNewtypeExport {
     pub trait_adoptions: Vec<CheckedTypeBound>,
     /// `@derive(...)` names that must remain available to `pub::` consumers.
     pub derives: Vec<String>,
+    /// Builtin derives selected by the declaring module's Rust derive checker.
+    pub rust_builtin_derives: Vec<String>,
+    /// Whether the checked declaration can prove the absence of an unlisted derive.
+    pub derive_list_complete: bool,
     pub is_rusttype: bool,
     pub underlying: ResolvedType,
     pub checked_constructor: Option<String>,

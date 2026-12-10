@@ -18,7 +18,7 @@ pub(super) struct StringTable {
 
 impl StringTable {
     /// The index of `text`, adding it on first use.
-    fn intern(&mut self, text: &str) -> Result<u32, String> {
+    pub(super) fn intern(&mut self, text: &str) -> Result<u32, String> {
         if let Some(&id) = self.ids.get(text) {
             return Ok(id);
         }
@@ -51,10 +51,19 @@ pub(super) fn encode<T: Serialize + ?Sized>(value: &T, table: &RefCell<StringTab
 
 /// Decode one record whose strings index `strings`.
 pub(super) fn decode<'de, T: de::Deserialize<'de>>(bytes: &'de [u8], strings: &[String]) -> Result<T, String> {
+    decode_projected(bytes, strings, None)
+}
+
+/// Restore a metadata payload with consumer-visible spellings. Definition keys and declaration rows use raw decode.
+pub(super) fn decode_projected<'de, T: de::Deserialize<'de>>(
+    bytes: &'de [u8],
+    strings: &[String],
+    project: Option<&PathProjection>,
+) -> Result<T, String> {
     let mut deserializer = postcard::Deserializer::from_bytes(bytes);
     T::deserialize(Restoring {
         inner: &mut deserializer,
-        strings,
+        table: Restoration { strings, project },
     })
     .map_err(|error| format!("cannot decode a Rust ABI cache record: {error}"))
 }
@@ -412,16 +421,25 @@ impl<C: ser::SerializeStructVariant> ser::SerializeStructVariant for Compound<'_
 
 // ---- Decoding ----
 
+pub(super) type PathProjection<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
+/// The immutable string table and, for checker metadata, the unit's selected public paths.
+#[derive(Clone, Copy)]
+struct Restoration<'s> {
+    strings: &'s [String],
+    project: Option<&'s PathProjection<'s>>,
+}
+
 /// A deserializer that forwards to `inner`, reading each string as an index into `strings`.
 struct Restoring<'s, D> {
     inner: D,
-    strings: &'s [String],
+    table: Restoration<'s>,
 }
 
 /// A seed, visitor or access that restores strings in everything nested below it.
 struct Restored<'s, T> {
     inner: T,
-    strings: &'s [String],
+    table: Restoration<'s>,
 }
 
 impl<'s, T> Restored<'s, T> {
@@ -429,7 +447,7 @@ impl<'s, T> Restored<'s, T> {
     fn wrap<U>(&self, inner: U) -> Restored<'s, U> {
         Restored {
             inner,
-            strings: self.strings,
+            table: self.table,
         }
     }
 }
@@ -438,8 +456,7 @@ impl<'s, T> Restored<'s, T> {
 macro_rules! forward_nested {
     ($($method:ident($($argument:ident: $type:ty),*)),* $(,)?) => {
         $(fn $method<V: Visitor<'de>>(self, $($argument: $type,)* visitor: V) -> Result<V::Value, D::Error> {
-            let strings = self.strings;
-            self.inner.$method($($argument,)* Restored { inner: visitor, strings })
+            self.inner.$method($($argument,)* Restored { inner: visitor, table: self.table })
         })*
     };
 }
@@ -481,8 +498,10 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Restoring<'_, D> {
 
     /// Read a `u32` table index where the string was written, and hand `visitor` the string it names.
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-        let strings = self.strings;
-        self.inner.deserialize_u32(StringIndex { visitor, strings })
+        self.inner.deserialize_u32(StringIndex {
+            visitor,
+            table: self.table,
+        })
     }
 
     /// Read an owned string the same way as a borrowed one: as its table index.
@@ -499,7 +518,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Restoring<'_, D> {
 /// Reads a string's table index and hands the string to `visitor`.
 struct StringIndex<'s, V> {
     visitor: V,
-    strings: &'s [String],
+    table: Restoration<'s>,
 }
 
 impl<'de, V: Visitor<'de>> Visitor<'de> for StringIndex<'_, V> {
@@ -514,8 +533,11 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for StringIndex<'_, V> {
     fn visit_u32<E: de::Error>(self, id: u32) -> Result<V::Value, E> {
         let text = usize::try_from(id)
             .ok()
-            .and_then(|id| self.strings.get(id))
+            .and_then(|id| self.table.strings.get(id))
             .ok_or_else(|| E::custom(format!("string index {id} is outside the ABI cache's table")))?;
+        if let Some(selected) = self.table.project.and_then(|project| project(text)) {
+            return self.visitor.visit_string(selected);
+        }
         self.visitor.visit_str(text)
     }
 }
@@ -527,7 +549,7 @@ impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Restored<'_, S> {
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<S::Value, D::Error> {
         self.inner.deserialize(Restoring {
             inner: deserializer,
-            strings: self.strings,
+            table: self.table,
         })
     }
 }
@@ -592,19 +614,17 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restored<'_, V> {
 
     /// Hand the wrapped visitor the present value through `Restoring`, so its strings are restored.
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<V::Value, D::Error> {
-        let strings = self.strings;
         self.inner.visit_some(Restoring {
             inner: deserializer,
-            strings,
+            table: self.table,
         })
     }
 
     /// Hand the wrapped visitor the inner value through `Restoring`, so its strings are restored.
     fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<V::Value, D::Error> {
-        let strings = self.strings;
         self.inner.visit_newtype_struct(Restoring {
             inner: deserializer,
-            strings,
+            table: self.table,
         })
     }
 
@@ -670,15 +690,9 @@ impl<'de, 's, A: EnumAccess<'de>> EnumAccess<'de> for Restored<'s, A> {
     /// Read the variant tag with the seed wrapped, then wrap the variant access it returns so the payload restores
     /// its strings.
     fn variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<(T::Value, Self::Variant), A::Error> {
-        let strings = self.strings;
-        let (value, variant) = self.inner.variant_seed(Restored { inner: seed, strings })?;
-        Ok((
-            value,
-            Restored {
-                inner: variant,
-                strings,
-            },
-        ))
+        let table = self.table;
+        let (value, variant) = self.inner.variant_seed(Restored { inner: seed, table })?;
+        Ok((value, Restored { inner: variant, table }))
     }
 }
 

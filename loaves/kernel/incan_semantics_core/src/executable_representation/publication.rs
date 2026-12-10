@@ -166,13 +166,19 @@ pub(super) fn project_compiled_frame(
         audit.identity(&mut profile.owner, false)?;
         profile.owned_initializers.clear();
         profile.result_requirements.clear();
-        if matches!(profile.version, 3 | 4) {
-            profile.version -= 2;
-        }
+        let version = profile.frame_version();
+        profile.version = if matches!(version, 3 | 4) { version - 2 } else { version };
     }
     let identity = declaration_id(&canonical)?;
-    audit.ty(&source.return_type)?;
+    let mut return_type = source.return_type.clone();
     let mut params = source.params.clone();
+    if let Some(receiver) = source.declaring_receiver_type() {
+        return_type.bind_self_type(receiver);
+        for parameter in params.iter_mut().skip(1) {
+            parameter.ty.bind_self_type(receiver);
+        }
+    }
+    audit.ty(&return_type)?;
     audit.parameters(&mut params)?;
     let retained_slots = audit
         .local_slots
@@ -215,7 +221,7 @@ pub(super) fn project_compiled_frame(
         implements,
         name: source.name.clone(),
         span: source.span,
-        return_type: source.return_type.clone(),
+        return_type,
         callable_representation: source.callable_representation.clone(),
         checked_input_profile,
         explicit_input_bindings,
@@ -331,7 +337,7 @@ fn project_body_at(
         || source
             .checked_input_profile
             .as_ref()
-            .is_some_and(|profile| !matches!(profile.version, 1 | 3))
+            .is_some_and(|profile| !matches!(profile.frame_version(), 1 | 3))
     {
         return Err(CoverageReason::UnsupportedConstruct);
     }
@@ -342,7 +348,7 @@ fn project_body_at(
         .canonical
         .as_ref()
         .and_then(|member| module.trait_declarations.iter().find(|owner| encloses(owner, member)));
-    audit.trait_self = trait_owner.is_some()
+    audit.receiver_self = trait_owner.is_some()
         || source.locals.first().is_some_and(|local| {
             local.ty == IncanType::SelfType && matches!(local.origin, LocalOrigin::Receiver { .. })
         });
@@ -351,6 +357,11 @@ fn project_body_at(
         for owner in &module.nominal_declarations {
             if encloses(&owner.canonical, member) || owns_default_frame(owner, source) {
                 audit.type_parameters.extend(owner.type_parameters.iter().cloned());
+                if owner.canonical.kind == crate::SemanticSourceTargetKind::Class
+                    && super::class_receivers::declares_receiver(&owner.canonical, source)
+                {
+                    audit.receiver_self = true;
+                }
             }
         }
         if let Some(owner) = trait_owner {
@@ -682,8 +693,8 @@ struct PublicationAudit<'a> {
     current_callable: Option<CanonicalSymbolId>,
     /// Validated bindings authorize replacement reads; the binding retains its module or per-instance lifetime.
     replacement_bindings: BTreeSet<CanonicalSymbolId>,
-    /// Trait-default receiver placeholders remain abstract until concrete checked dispatch specialization.
-    trait_self: bool,
+    /// A trait default or a class receiver can bind the checked template's written `Self` during specialization.
+    receiver_self: bool,
     /// Only binders retained by the declaration or its canonical nominal owner may remain open in publication.
     type_parameters: BTreeSet<String>,
     library: &'a str,

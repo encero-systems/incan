@@ -1,0 +1,14 @@
+# behavior: slicing an inferred str at Unicode scalar positions produces fresh text
+# expect-stdout:
+#   inferred str slice passed
+
+
+def main() -> None:
+    text = "aé日🙂z"
+    assert text[1:4] == "é日🙂"
+    assert text == "aé日🙂z"
+    assert text[:2] == "aé"
+    assert text == "aé日🙂z"
+    assert text[4:0:-2] == "z日"
+    assert text == "aé日🙂z"
+    println("inferred str slice passed")

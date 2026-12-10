@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use incan_lang::lang::surface::types as surface_types;
 use incan_semantics_core::{CanonicalSymbolId, write_rust_type_with_nominal_names};
 
 use super::{CheckingNominalScope, TypeChecker, split_canonical_public_library_type_name};
@@ -61,8 +62,11 @@ impl TypeChecker {
             .unwrap_or_else(|| diagnostic_nominal_name(name, &self.type_info.declarations.named_type_identities))
     }
 
-    /// Name a private Loaf type key through its admitted declaration. Source aliases retain their own spelling.
+    /// Name a private Loaf key or standard native carrier through its admitted surface declaration.
     fn diagnostic_provider_type_name(&self, key: &str) -> Option<&str> {
+        if let Some(surface) = surface_types::from_runtime_rust_path(key) {
+            return Some(surface_types::as_str(surface));
+        }
         split_canonical_public_library_type_name(key)?;
         let declaration = self.public_library_type_identities.get(key)?.canonical.as_ref()?;
         Some(&declaration.declaration_name)

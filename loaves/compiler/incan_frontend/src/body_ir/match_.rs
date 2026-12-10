@@ -1,8 +1,9 @@
 //! Lowering for `match` expressions and their patterns.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::control_flow::intersect_local_states;
 use super::primitives::{is_optional_union, lower_checked_literal, result_type_parts, result_variant_kind};
-use super::reads::{count_reads_in_match_arm, count_reads_in_stmts};
 use super::refusals::{match_pattern_is_supported, tuple_element_types};
 use super::{
     BodyBuilder, CanonicalSymbolId, CollectionTypeId, ConstructorId, DeriveId, HashMap, HashSet, HirSourceSpan,
@@ -12,28 +13,85 @@ use super::{
 mod match_lowering;
 mod pattern_lowering;
 
-/// Where the names a pattern binds can still be read once that pattern has matched.
-///
-/// [`BodyBuilder::lower_match_pattern`] seeds each fresh binding's last-use countdown from this, and its two
-/// callers disagree about what "afterwards" means. A `match` arm's bindings are visible only inside that arm, so
-/// its guard and body are the whole live range. An `assert value is P` binding instead stays live for the rest of
-/// the enclosing block, so its live range is the statement suffix following the assertion. Passing the counting
-/// context in rather than hard-coding one keeps a single pattern lowerer serving both.
-pub(super) enum PatternReadScope<'ast> {
-    /// A `match` arm: its guard plus its body.
-    MatchArm(&'ast ast::MatchArm),
-    /// The statement suffix following an `assert value is P` in its enclosing block.
-    FollowingStatements(&'ast [ast::Spanned<ast::Statement>]),
+/// How a pattern may access the parts of its checked scrutinee.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatternAccess {
+    /// Keep the ordinary Copy, clone, or owned-payload rules.
+    Ordinary,
+    /// Project through a local alias without taking ownership of its payload.
+    SharedAlias,
+    /// Reborrow the subject so changes through its pattern bindings reach the original place.
+    InPlace,
 }
 
-impl PatternReadScope<'_> {
-    /// Count reads of `name` reachable from this scope, using the same source-order over-approximation
-    /// [`count_reads_in_stmts`] documents.
-    fn count_reads(&self, name: &str) -> usize {
-        match self {
-            Self::MatchArm(arm) => count_reads_in_match_arm(name, arm),
-            Self::FollowingStatements(stmts) => count_reads_in_stmts(name, stmts),
+/// Read the requested pattern and tuple binding facts from a settled source body. Multiple lowered occurrences of
+/// one authored binding agree or leave it unresolved. The graph never infers ownership from local storage.
+pub(crate) fn settled_pattern_accesses(
+    body: &bir::Body,
+    bindings: &BTreeSet<HirSourceSpan>,
+) -> BTreeMap<HirSourceSpan, Option<bir::OwnershipFact>> {
+    let mut facts = BTreeMap::new();
+    super::shared_reads::walk(&body.block.stmts, &mut |statement| {
+        let bir::StatementKind::Assign { place, rvalue } = &statement.kind else {
+            return;
+        };
+        let mut record = |local: &bir::LocalDecl, fact| {
+            if bindings.contains(&local.span) {
+                facts
+                    .entry(local.span)
+                    .and_modify(|previous| {
+                        if *previous != Some(fact) {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(Some(fact));
+            }
+        };
+        match rvalue {
+            bir::Rvalue::Match { arms, .. } => {
+                for arm in arms {
+                    visit_pattern_bindings(&arm.pattern, &mut |binding| {
+                        if let Some(local) = body.locals.get(binding.local.index()) {
+                            record(local, binding.fact);
+                        }
+                    });
+                }
+            }
+            bir::Rvalue::Use(bir::Operand::Place(value))
+                if place.projection.is_empty() && !value.place.projection.is_empty() =>
+            {
+                if let Some(local) = place.local_id().and_then(|id| body.locals.get(id.index()))
+                    && statement.span.start <= local.span.start
+                    && local.span.end <= statement.span.end
+                {
+                    record(local, value.fact);
+                }
+            }
+            _ => {}
         }
+    });
+    facts
+}
+
+/// Visit the Body IR leaves that carry the settled access of a pattern name.
+pub(super) fn visit_pattern_bindings(pattern: &bir::Pattern, visit: &mut impl FnMut(&bir::PatternBinding)) {
+    match pattern {
+        bir::Pattern::Var(binding) => visit(binding),
+        bir::Pattern::Tuple(items)
+        | bir::Pattern::Or(items)
+        | bir::Pattern::Result { fields: items, .. }
+        | bir::Pattern::Enum { fields: items, .. }
+        | bir::Pattern::UnionMember { fields: items, .. } => {
+            for item in items {
+                visit_pattern_bindings(item, visit);
+            }
+        }
+        bir::Pattern::Struct { fields, .. } | bir::Pattern::Nominal { fields, .. } => {
+            for (_, field) in fields {
+                visit_pattern_bindings(field, visit);
+            }
+        }
+        bir::Pattern::Wildcard | bir::Pattern::Literal(_) | bir::Pattern::FieldlessEnumVariant(_) => {}
     }
 }
 

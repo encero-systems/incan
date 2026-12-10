@@ -42,7 +42,7 @@ use incan_lang::lang::keywords::{self, KeywordId};
 use incan_lang::lang::surface::constructors;
 use incan_lang::lang::surface::dict_methods::{self, DictMethodId};
 use incan_lang::lang::types::collections::CollectionTypeId;
-use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 use super::TypeChecker;
 
@@ -233,29 +233,6 @@ struct MutParamBody {
     /// and the names a `match`, `if let` or `while let` pattern binds. A change through a view is a change to the
     /// place, and to the caller-visible parameter the place belongs to, if any.
     views: Vec<ParamView>,
-    /// Provisional fields of this callable's active statement writer, drained before graph selection.
-    inferred_fields: Option<InferredParameterFields>,
-}
-
-#[derive(Debug, Clone)]
-struct InferredParameterFields {
-    warning_start: usize,
-    child_start: usize,
-    output_start: usize,
-    locals: Vec<InferredParameterField>,
-    closure_bindings: Vec<Span>,
-    capture_writes: Vec<(CanonicalSymbolId, Span)>,
-    last_suspension: Option<Span>,
-}
-
-#[derive(Debug, Clone)]
-struct InferredParameterField {
-    destination: CanonicalSymbolId,
-    statement: Span,
-    initializer: Span,
-    warning_slot: usize,
-    parameter: String,
-    writable: bool,
 }
 
 /// Checker state for caller-visible `mut` parameters across one module's check.
@@ -533,14 +510,14 @@ impl TypeChecker {
         if !self.mutation.activates_graph(&owner) {
             return;
         }
-        let field_changes = self.inferred_parameter_field_changes(body);
-        if !field_changes.is_empty() {
+        let alias_changes = self.parameter_alias_changes(body);
+        if !alias_changes.is_empty() {
             self.mutation
                 .source
                 .changed
                 .entry(owner.clone())
                 .or_default()
-                .extend(field_changes);
+                .extend(alias_changes);
         }
         let mutation = self.mutation.graph_body(&owner);
         let existing = self.type_info.protocols.explicit_input_flow.get_mut(&owner);
@@ -557,9 +534,9 @@ impl TypeChecker {
         }
     }
 
-    /// Add reachable writes through admitted direct field aliases to their caller-visible parameter's effects.
-    fn inferred_parameter_field_changes(&self, body: &MutParamBody) -> BTreeSet<String> {
-        use super::flow::{Access, Event, LoanKind, Projection, Root};
+    /// Add reachable writes through checked local loans to the corresponding caller-visible parameter's effects.
+    fn parameter_alias_changes(&self, body: &MutParamBody) -> BTreeSet<String> {
+        use super::flow::{Access, Event, LoanKind, Root};
 
         let protocols = &self.type_info.protocols;
         let Some(super::InputFlow::Checked { graph, analysis }) = protocols.explicit_input_flow.get(&body.identity)
@@ -569,41 +546,54 @@ impl TypeChecker {
         if !analysis.conflicts.is_empty() {
             return BTreeSet::new();
         }
-        let fields: BTreeMap<_, _> = graph
+        let aliases: BTreeMap<_, _> = graph
             .local_loans
             .iter()
             .filter_map(|(binding, id)| {
                 let mode = protocols.explicit_local_modes.get(binding)?;
-                // An inferred field mode is anchored at the binding rather than an authored ownership annotation.
-                if mode.owner != body.identity || !mode.writable || mode.annotation != binding.declaration_span {
+                if mode.owner != body.identity || !mode.writable {
                     return None;
                 }
                 let loan = graph.loans.get(id.0)?;
-                let (Root::Binding(parameter), [Projection::Field(_)]) =
-                    (&loan.source.root, loan.source.projection.as_slice())
-                else {
+                let Root::Binding(parameter) = &loan.source.root else {
                     return None;
                 };
                 (loan.kind == LoanKind::Exclusive
                     && loan.writable
-                    && loan.parent.is_none()
                     && parameter.kind == SemanticSourceTargetKind::Parameter
                     && body.params.get(&parameter.declaration_name) == Some(&parameter.declaration_span))
                 .then_some((*id, parameter.declaration_name.as_str()))
             })
             .collect();
         let mut changes = BTreeSet::new();
-        if !fields.is_empty() {
+        if !aliases.is_empty() {
+            let parameter_for = |loan| {
+                std::iter::successors(Some(loan), |id: &super::flow::LoanId| graph.loans[id.0].parent)
+                    .find_map(|id| aliases.get(&id).copied())
+            };
             for (node, live) in graph.nodes.iter().zip(&analysis.live_before) {
                 if let Event::Access {
-                    access: Access::Write,
+                    access: Access::Write | Access::Replace,
                     through: Some(loan),
                     ..
                 } = &node.event
                     && live.contains(loan)
-                    && let Some(parameter) = fields.get(loan)
+                    && let Some(parameter) = parameter_for(*loan)
                 {
-                    changes.insert((*parameter).to_owned());
+                    changes.insert(parameter.to_owned());
+                }
+            }
+            for invocation in graph.invocations.values().filter(|invocation| {
+                matches!(invocation.callee.origin, SymbolOrigin::RustCrate(_))
+                    && !analysis.live_before[invocation.completion_node].is_empty()
+            }) {
+                let arguments = invocation.arguments.iter().filter_map(|argument| argument.loan);
+                for loan in invocation.receiver.into_iter().chain(arguments) {
+                    if graph.loans[loan.0].kind == LoanKind::Exclusive
+                        && let Some(parameter) = parameter_for(loan)
+                    {
+                        changes.insert(parameter.to_owned());
+                    }
                 }
             }
         }
@@ -675,6 +665,18 @@ impl MutationFacts {
         self.loop_variables.extend(local.loop_variables);
         self.pending.extend(local.pending);
         debug_assert!(local.current.is_none());
+    }
+}
+
+impl MutationFacts {
+    /// Return whether the checked ordinary argument can receive caller-visible writes. Detached and immutable
+    /// arguments are read into independent storage when the mutation check permits the call.
+    pub(super) fn mut_argument_writes_through(&self, span: Span, slot: usize) -> Option<bool> {
+        self.pending
+            .iter()
+            .rev()
+            .find(|argument| argument.span == span && argument.position == slot + 1)
+            .map(|argument| matches!(argument.place, ArgumentPlace::Mutable { .. }))
     }
 }
 

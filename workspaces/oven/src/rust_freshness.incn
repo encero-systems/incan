@@ -2,6 +2,7 @@
 
 from rust::std::mem import take
 from std.fs import Path
+pub from pub::incan_platform.native_source_evidence import dependency_inputs
 from files import read, write
 from observation import Ledger, file_metadata, load_ledger, note_variable, observe, skipped_directory
 from toolchain import Toolchain
@@ -11,6 +12,7 @@ from invocation_identity import invocation_facts
 from lock_format import LOCK_NAME
 from source_identity import source_inputs
 from compiler_observations import CompilerObservations, captured_compiler_inputs, collecting_compiler_observations
+from compiler_facts import rust_fact_files
 from request_environment import environment_value
 from target_selection import build_host
 
@@ -69,7 +71,7 @@ def observed_library_key(
     paths, variables = dependency_inputs(text)?
     selected = source_paths(project, dependencies, arguments, paths)?
     mut ledger = load_ledger(directory.joinpath("observations.crumb"))
-    mut selected_compiler = compiler
+    mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?
     # 2. Reconcile the exact observed inputs through the same unit identity function for libraries and binaries.
@@ -301,6 +303,15 @@ pub def dependency_arguments(arguments: list[str], dependencies: Path) -> list[s
     return without_emission(arguments) + ["--emit", f"dep-info={dependencies.0}"]
 
 
+pub def session_environment_arguments(dependencies: Path) -> Result[list[str], str]:
+    """Select only the environment names reported by rustc's dependency scan for this compilation session."""
+    _, names = dependency_inputs(read(dependencies)?)?
+    mut arguments: list[str] = []
+    for name in sorted(names):
+        arguments.extend(["--incan-rust-session-environment", name])
+    return Ok(arguments)
+
+
 pub def graph_arguments(arguments: list[str]) -> list[str]:
     """Analyze the native inputs without writing a library or replacing its retained dependency evidence."""
     return without_emission(arguments) + ["--emit", "metadata"]
@@ -335,7 +346,7 @@ pub def compilation_observations(
     """
     # 1. Collect authored files, known external dependencies and installed native inputs.
     mut paths = authored_files(project, set())?
-    paths.extend([toolchain.driver] + toolchain.rust_abi + [native.path for native in toolchain.externs])
+    paths.extend([toolchain.driver] + rust_fact_files(toolchain.rust_abi) + [native.path for native in toolchain.externs])
     paths.extend(linked + extern_paths(arguments))
     # The previous compilation's list only adds early observations: one that cannot be read or parsed adds none, and
     # `inputs_unchanged` then refuses proof for any dependency the new list names that was not observed here.
@@ -374,7 +385,7 @@ pub def inputs_unchanged(
     # 1. Read the compiler's complete dependency list.
     text = read(dependencies)?
     paths, _ = dependency_inputs(text)?
-    mut selected = paths
+    mut selected = paths.clone()
     if let Some(root) = project:
         selected = source_paths(root, dependencies, arguments, paths)?
     # 2. Require every recorded dependency to have been observed before compilation.
@@ -408,44 +419,6 @@ def authored_files(root: Path, mut visited: set[str]) -> Result[list[str], str]:
         if skipped_directory(name) or (name == LOCK_NAME and entry.is_file()):
             continue
         paths.extend(authored_files(entry, visited)?)
-    return Ok(paths)
-
-
-pub def dependency_inputs(text: str) -> Result[tuple[list[str], list[str]], str]:
-    """Read rustc's first dependency rule and tracked environment names, never its recorded values."""
-    mut paths: list[str] = []
-    mut variables: list[str] = []
-    for line in text.replace("\\\n", "").split("\n"):
-        if len(paths) == 0 and ": " in line and not line.startswith("#"):
-            paths = dependency_paths(": ".join(line.split(": ")[1:]))?
-        if line.startswith("# env-dep:"):
-            variables.append(line[10:].split("=")[0])
-    if len(paths) == 0:
-        return Err("Rust dependency evidence contains no source files")
-    return Ok((paths, variables))
-
-
-def dependency_paths(text: str) -> Result[list[str], str]:
-    """Decode make-style escaped spaces and backslashes; malformed evidence triggers compilation."""
-    mut paths: list[str] = []
-    mut path = ""
-    mut escaped = false
-    for character in text:
-        if escaped:
-            path += character
-            escaped = false
-        elif character == "\\":
-            escaped = true
-        elif character in " \t":
-            if path != "":
-                paths.append(path)
-                path = ""
-        else:
-            path += character
-    if escaped:
-        return Err("Rust dependency evidence ends with an escape")
-    if path != "":
-        paths.append(path)
     return Ok(paths)
 
 

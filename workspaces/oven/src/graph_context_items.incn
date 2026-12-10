@@ -119,10 +119,10 @@ pub def observed_anchor_root(path: Path) -> Result[Path, str]:
 def resolve_anchor_root(path: Path, observed: bool, marker_only: bool = false) -> AnchorObservation:
     """Find the nearest repository or owning project, retaining the first marker observation failure."""
     mut result = AnchorObservation(path=path)
-    mut directory = path
+    mut directory = path.clone()
     if selected_marker(directory, false, observed, marker_only, result):
         directory = directory.parent()
-    mut project = directory
+    mut project = directory.clone()
     mut found = false
     while true:
         if selected_marker(directory.joinpath(".git"), true, observed, marker_only, result):

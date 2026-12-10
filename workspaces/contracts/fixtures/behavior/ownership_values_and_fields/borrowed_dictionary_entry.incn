@@ -1,0 +1,16 @@
+# behavior: A Borrowed binding from a dictionary entry reads the stored item (#4149).
+# expect-stdout:
+#   one
+
+model Item:
+    name: str
+
+
+def name(item: Borrowed[Item]) -> str:
+    return str(item.name)
+
+
+def main() -> None:
+    items = {"key": Item(name="one")}
+    let item: Borrowed[Item] = items["key"]
+    println(name(item))

@@ -1,17 +1,93 @@
 //! Complete native-interface round trips include SDK layouts and selected entries, not only function instructions.
 
-use super::support::empty_function;
-use crate::body::Parameter;
-use crate::plan::{Carrier, EnumDeclaration, EnumVariant, ExternalFunction, ModelDeclaration, Plan};
-use crate::record_types::{CheckedPrimitiveType, CheckedType};
-use crate::records::codec::{
-    decode_record_plan, encode_record_plan, encode_record_plan_products, record_plan_products,
+use super::support::{block, empty_function, place_at};
+use crate::body::{Callee, CalleeKind, Parameter, Projection, Terminator, TerminatorKind, Unwind};
+use crate::nominal::{NominalKind, ProductNominal};
+use crate::plan::{
+    Carrier, EnumDeclaration, EnumVariant, ExternalFunction, GenericEnumDeclaration, GenericEnumVariant,
+    GenericLayoutField, GenericLayoutType, GenericModelDeclaration, ModelDeclaration, Plan, PlanExport, StaticCell,
 };
-use crate::records::function::encode_product;
+use crate::record_types::{CheckedPrimitiveType, CheckedType};
+use crate::records::codec::{decode_record_plan, encode_record_plan};
+use crate::records::function::{decode_product, encode_product, product_nominals};
 use crate::records::plan_function::LoweringDemands;
+use crate::records::unit_interface::UnitTable;
 use crate::types::{ListLeaf, PlanType, TupleElement, source_span};
 use crate::wire::read_wire;
 use incan_lang::lang::derives::{self, DeriveId};
+
+/// Generator calls keep the producer name and relocate their yield carrier like any other nominal.
+#[test]
+fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String> {
+    let span = source_span("generator_calls.incn", 1, 1);
+    let mut function = empty_function("main", PlanType::Unit, &span);
+    let leaf = ListLeaf::Model(4, "Item".into());
+    for kind in [
+        CalleeKind::SpawnGenerator("items".into(), leaf.clone(), 2),
+        CalleeKind::YieldGenerator(leaf.clone(), 2),
+        CalleeKind::CollectGenerator(leaf, 2),
+        CalleeKind::CallExclusiveClosure(vec![PlanType::Unit]),
+        CalleeKind::CloneModel(4, "Item".into()),
+    ] {
+        let call = TerminatorKind::Call(
+            Callee {
+                kind,
+                span: span.clone(),
+            },
+            Vec::new(),
+            place_at(0, Projection::Whole, &span),
+            0,
+            Unwind::Continue,
+        );
+        function.blocks.push(block(
+            Vec::new(),
+            Terminator {
+                kind: call,
+                span: span.clone(),
+            },
+            &span,
+        ));
+    }
+    let names = [ProductNominal {
+        kind: NominalKind::Model,
+        identity: "Item".into(),
+        digest: "checked Item".into(),
+    }];
+    let references = product_nominals(&function, &[], &[])?;
+    assert_eq!(references.len(), 1);
+    assert_eq!(references[0].index, 4);
+    let product = encode_product(&function, &[], &names, &[])?;
+    assert!(decode_product(&product, &references)?.0 == function);
+
+    let first = crate::FunctionSlot::from(function);
+    let mut second = first.clone();
+    let body = second.make_mut();
+    body.name = "body".into();
+    let TerminatorKind::Call(callee, ..) = &mut body.blocks.last_mut().ok_or("missing cloned model")?.terminator.kind
+    else {
+        return Err("missing clone call".into());
+    };
+    callee.kind = CalleeKind::CloneModel(4, "SecondName".into());
+    let expected = [first, second];
+    let members: Vec<_> = expected.iter().enumerate().collect();
+    let stored = crate::encode_interface_module(&members)?;
+    let prefix = b"incan.native-plan-module/3\0";
+    let compressed = stored
+        .strip_prefix(prefix)
+        .ok_or("unexpected positioned module version")?;
+    let raw = snap::raw::Decoder::new()
+        .decompress_vec(compressed)
+        .map_err(|error| error.to_string())?;
+    let path = span.file.as_str().as_bytes();
+    assert_eq!(raw.windows(path.len()).filter(|window| *window == path).count(), 1);
+    let restored = crate::decode_interface_module(&stored)?;
+    assert!(restored == expected);
+    assert!(restored[0].span.file.shares(&restored[1].span.file));
+
+    let old_header = [b"incan.native-plan-module/2\0".as_slice(), compressed].concat();
+    assert!(crate::decode_interface_module(&old_header).is_err());
+    Ok(())
+}
 
 /// Concrete collection fields, uninhabited aggregate slots and typed enum witnesses survive the complete-plan check.
 #[test]
@@ -68,17 +144,133 @@ fn complete_plan_round_trip() -> Result<(), String> {
         assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
     }
 
-    plan.tests.push("unsupported entry".to_owned());
-    assert!(
-        encode_record_plan(&plan).is_err(),
-        "native-interface dropped a collected test entry"
-    );
+    plan.tests.push("main".to_owned());
+    assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
     Ok(())
 }
 
-/// A runtime demand owned by the second declaration stays on that exact keyed product in the whole plan.
+/// Keep computed storage and its slot references, library names and generic declarations, and test registration.
 #[test]
-fn whole_plan_keeps_keyed_product_bytes() -> Result<(), String> {
+fn complete_native_inventory() -> Result<(), String> {
+    let span = source_span("native_tables.incn", 12, 8);
+    let mut initialize = empty_function("initialize", PlanType::String, &span);
+    for kind in [
+        CalleeKind::StaticLoad(4),
+        CalleeKind::ModuleInitialized(4),
+        CalleeKind::ModuleComplete(4),
+        CalleeKind::FieldMetadata(0, 0),
+        CalleeKind::InstallPanicHook(vec![PlanType::Unit]),
+    ] {
+        initialize.blocks.push(block(
+            Vec::new(),
+            Terminator {
+                kind: TerminatorKind::Call(
+                    Callee {
+                        kind,
+                        span: span.clone(),
+                    },
+                    Vec::new(),
+                    place_at(0, Projection::Whole, &span),
+                    0,
+                    Unwind::Continue,
+                ),
+                span: span.clone(),
+            },
+            &span,
+        ));
+    }
+    let test = empty_function("test_storage", PlanType::Unit, &span);
+    let mut plan = Plan::new(Vec::new(), Vec::new(), vec![initialize, test], Vec::new(), span.clone());
+    plan.models.push(ModelDeclaration::new(
+        "MetadataOwner".to_owned(),
+        true,
+        vec![Parameter {
+            name: "value".to_owned(),
+            ty: PlanType::String,
+            span: span.clone(),
+        }],
+        vec![true],
+        Vec::new(),
+        span.clone(),
+    ));
+    plan.statics.push(StaticCell {
+        slot: 4,
+        ty: PlanType::String,
+        initializer: "initialize".to_owned(),
+        span: span.clone(),
+        module_completion: true,
+    });
+    plan.exports = vec![
+        PlanExport {
+            name: "Published".to_owned(),
+            path: "crate::Provider".to_owned(),
+        },
+        PlanExport {
+            name: "Imported".to_owned(),
+            path: "::dependency::Name".to_owned(),
+        },
+    ];
+    plan.tests.push("test_storage".to_owned());
+    let parameter = GenericLayoutType::Parameter("T".to_owned());
+    let applied = GenericLayoutType::Applied("Provider".to_owned(), vec![parameter.clone()]);
+    let signature = GenericLayoutType::FunctionPointer(vec![
+        GenericLayoutType::SharedReference(Box::new(parameter.clone())),
+        GenericLayoutType::Concrete(PlanType::Bool),
+    ]);
+    plan.generic_models.push(GenericModelDeclaration {
+        name: "Provider".to_owned(),
+        source_name: "PublicProvider".to_owned(),
+        parameters: vec!["T".to_owned()],
+        fields: vec![
+            GenericLayoutField {
+                name: "payload".to_owned(),
+                ty: parameter,
+                public: true,
+            },
+            GenericLayoutField {
+                name: "check".to_owned(),
+                ty: signature,
+                public: false,
+            },
+        ],
+        derives: vec![derives::as_str(DeriveId::Clone).to_owned()],
+        span: span.clone(),
+    });
+    plan.generic_enums.push(GenericEnumDeclaration {
+        name: "Payload".to_owned(),
+        parameters: vec!["T".to_owned()],
+        variants: vec![
+            GenericEnumVariant {
+                name: "Empty".to_owned(),
+                fields: Vec::new(),
+            },
+            GenericEnumVariant {
+                name: "Pair".to_owned(),
+                fields: vec![GenericLayoutType::Tuple(vec![applied])],
+            },
+        ],
+        derives: Vec::new(),
+        span,
+    });
+    assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    let mut retained = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
+    for &table in UnitTable::ALL {
+        let bytes = table.encode(&plan, &mut retained)?;
+        assert!(table.agrees(&plan, &retained));
+        assert!(table.encode(&plan, &mut retained)? == bytes);
+    }
+    let members: Vec<_> = plan.functions.iter().enumerate().collect();
+    let module = crate::encode_interface_module(&members)?;
+    assert_eq!(module, crate::encode_interface_module(&members)?);
+    assert!(crate::decode_interface_module(&module[..module.len() - 1]).is_err());
+    retained.functions = crate::decode_interface_module(&module)?;
+    assert!(retained == plan);
+    Ok(())
+}
+
+/// A keyed product owns its own demand. The interface independently holds the resolved runtime inventory.
+#[test]
+fn whole_plan_keeps_its_own_runtime_inventory() -> Result<(), String> {
     let span = source_span("keyed_products.incn", 1, 1);
     let first = empty_function("first", PlanType::Unit, &span);
     let second = empty_function("second", PlanType::Unit, &span);
@@ -104,18 +296,15 @@ fn whole_plan_keeps_keyed_product_bytes() -> Result<(), String> {
         encode_product(&second, &second_runtime, &[], &[])?,
     ];
     let plan = Plan::new(Vec::new(), Vec::new(), vec![first, second], second_runtime, span);
-    let encoded = encode_record_plan_products(&plan, keyed.clone(), Vec::new())?;
+    let encoded = encode_record_plan(&plan)?;
     assert!(encoded.starts_with(b"CRMB"));
     assert!(keyed[0].starts_with(b"CRMB") && keyed[1].starts_with(b"CRMB"));
-    assert!(record_plan_products(&encoded)? == keyed);
+    assert!(decode_record_plan(&encoded)? == plan);
+    assert_eq!(decode_product(&keyed[1], &[])?.1, plan.externals);
     let schema = &crate::records::wire_schema::STORED_PRODUCT_SCHEMA;
     assert!(
         read_wire(&keyed[0], b"mirpln\x00", schema).is_err(),
         "a function product was accepted under the unit plan selector"
-    );
-    assert!(
-        encode_record_plan_products(&plan, vec![keyed[0].clone(), b"{}".to_vec()], Vec::new()).is_err(),
-        "a textual child reached native-plan publication"
     );
     Ok(())
 }

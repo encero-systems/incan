@@ -1,15 +1,170 @@
-//! Access projection for fresh model values and primitive text formatting. Neither route calls user hooks implicitly.
+//! Access projection for computed values and construction from checked sources.
 
 use std::collections::BTreeSet;
 
+use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
+use super::retained_results::RetainedResult;
 use super::{Builder, ResolvedType, Unavailable};
-use crate::ast::{CallArg, Expr, FStringFormat, FStringPart, ListEntry, Span, Spanned};
+use crate::ast::{CallArg, Expr, ListEntry, Span, Spanned};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::symbols::TypeInfo;
 
 impl Builder<'_> {
+    /// Use the constructor binding selected for the exact call, including foreign and module-qualified layouts.
+    pub(super) fn selected_constructor_fields(
+        &self,
+        span: Span,
+    ) -> Option<&crate::typechecker::type_info::ConstructorFieldBinding> {
+        self.checker.type_info.body_ir_constructor_field_binding(span)
+    }
+
+    /// Evaluate the checked call and its indices once, then carry any source loan needed by the projected value.
+    pub(super) fn read_call_result_projection(
+        &mut self,
+        expression: &Spanned<Expr>,
+        projection: super::call_results::CallResultProjection<'_>,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let call = projection.call;
+        let value = if projection.retains_source {
+            self.evaluate_input_value(call, incoming, false)?
+        } else {
+            RetainedResult {
+                incoming: self.expression(call, incoming, false)?,
+                loans: Vec::new(),
+            }
+        };
+        self.finish_computed_projection(expression, projection.indices, value)
+    }
+
+    /// A computed projection has temporary storage. A result relation on its base determines the loans
+    /// available to the projected value, and the projection grants no write access to their source.
+    pub(super) fn read_computed_projection(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Option<RetainedResult>, Unavailable> {
+        let (base, index) = match &expression.node {
+            Expr::Index(base, index) if self.checker.type_info.resolved_operator_call(expression.span).is_none() => {
+                (base, Some(index.as_ref()))
+            }
+            Expr::Field(base, _)
+                if super::call_results::stored_projection_identity(&self.checker.type_info, expression).is_some() =>
+            {
+                (base, None)
+            }
+            _ => return Ok(None),
+        };
+        let value = self.evaluate_input_value(base, incoming, false)?;
+        self.finish_computed_projection(expression, index, value).map(Some)
+    }
+
+    /// Recognize a projection before evaluating it so callers can retain its loans without evaluating it twice.
+    pub(super) fn retained_projection(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<Option<RetainedResult>, Unavailable> {
+        if let Expr::Paren(inner) = &expression.node {
+            return self.retained_projection(inner, incoming);
+        }
+        if let Some(projection) = super::call_results::call_result_projection(&self.checker.type_info, expression) {
+            return self
+                .read_call_result_projection(expression, projection, incoming)
+                .map(Some);
+        }
+        if matches!(expression.node, Expr::Field(..) | Expr::Index(..)) && self.optional_place(expression)?.is_none() {
+            return self.read_computed_projection(expression, incoming);
+        }
+        Ok(None)
+    }
+
+    /// Independent extracted values end the base's loans at the read. A projected value holding a loan carries it
+    /// into its destination, as it would if the call result had been bound first.
+    pub(super) fn projection_holds_dependency(&self, expression: &Spanned<Expr>) -> bool {
+        self.checker
+            .type_info
+            .expr_type(expression.span)
+            .is_some_and(|ty| self.checker.type_holds_borrow(ty) || self.checker.type_holds_native_loan(ty))
+    }
+
+    /// Identify an authenticated computed projection whose loan lasts past the projection itself.
+    pub(super) fn retaining_call_projection(&self, expression: &Spanned<Expr>) -> bool {
+        let expression = super::super::builtins::view_call(expression);
+        self.projection_holds_dependency(expression)
+            && super::call_results::call_result_projection(&self.checker.type_info, expression)
+                .is_some_and(|projection| projection.retains_source)
+    }
+
+    /// Evaluate index operands before the projection reads the base's retained sources.
+    fn finish_computed_projection<'a>(
+        &mut self,
+        expression: &Spanned<Expr>,
+        indices: impl IntoIterator<Item = &'a Spanned<Expr>>,
+        mut value: RetainedResult,
+    ) -> Result<RetainedResult, Unavailable> {
+        for index in indices {
+            value.incoming = self.expression(index, value.incoming, false)?;
+        }
+        for &id in &value.loans {
+            let source = self.graph.loans[id.0].source.clone();
+            value.incoming = self.event(
+                value.incoming,
+                super::Event::Access {
+                    place: source,
+                    access: super::Access::Read,
+                    through: Some(id),
+                },
+                expression.span,
+            );
+        }
+        if !self.projection_holds_dependency(expression) {
+            value.loans.clear();
+        }
+        Ok(value)
+    }
+
+    /// A checked tuple evaluates each independent value or transferred element at its written position.
+    pub(super) fn tuple_construction(
+        &mut self,
+        items: &[Spanned<Expr>],
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let components = self
+            .checker
+            .type_info
+            .expr_type(span)
+            .and_then(ResolvedType::tuple_elements)
+            .filter(|types| types.len() == items.len())
+            .ok_or(Unavailable {
+                span,
+                reason: "tuple construction needs checked component types".into(),
+            })?;
+        for (item, expected) in items.iter().zip(components) {
+            if self.fresh_or_copy_field(item)
+                || self
+                    .checker
+                    .native_result_is_independent(super::super::builtins::view_call(item).span)
+            {
+                incoming = self.expression(item, incoming, false)?;
+            } else if let Some(plan) =
+                self.classify_value_use(item, super::value_uses::ValueUseContext::AggregateElement(expected))?
+            {
+                incoming = self.apply_value_use(item, plan, incoming)?;
+            } else {
+                self.require_source_profile(Unavailable {
+                    span: item.span,
+                    reason: "tuple element needs checked retained-owner projection".into(),
+                })?;
+                incoming = self.stored_value(item, expected, incoming)?;
+            }
+        }
+        Ok(incoming)
+    }
+
     /// Mark constructor arguments whose selected stored field is itself a view type. This is the direct-field form of
     /// the older generic-carrier projection below; both use the checked argument-slot binding and declaration order.
     pub(super) fn constructor_view_fields(&self, span: Span) -> Option<Vec<bool>> {
@@ -30,7 +185,7 @@ impl Builder<'_> {
             _ => return None,
         };
         let substitution = type_param_subst_map(parameters, arguments);
-        let binding = self.checker.type_info.constructor_field_binding(span)?;
+        let binding = self.selected_constructor_fields(span)?;
         Some(
             binding
                 .argument_slots
@@ -66,7 +221,7 @@ impl Builder<'_> {
             _ => return None,
         };
         let substitution = type_param_subst_map(parameters, arguments);
-        let binding = self.checker.type_info.constructor_field_binding(span)?;
+        let binding = self.selected_constructor_fields(span)?;
         binding
             .argument_slots
             .iter()
@@ -135,7 +290,7 @@ impl Builder<'_> {
         span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        for argument in arguments {
+        for (index, argument) in arguments.iter().enumerate() {
             let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
                 return Err(Unavailable {
                     span,
@@ -143,11 +298,28 @@ impl Builder<'_> {
                 });
             };
             if !self.fresh_or_copy_field(value) {
-                let place = self.optional_place(value)?.ok_or(Unavailable {
-                    span: value.span,
-                    reason: "non-Copy variant payload needs checked ownership transfer materialization".into(),
-                })?;
+                let Some(place) = self.optional_place(value)? else {
+                    self.require_source_profile(Unavailable {
+                        span: value.span,
+                        reason: "non-Copy variant payload needs checked ownership transfer materialization".into(),
+                    })?;
+                    let destination = self
+                        .checker
+                        .type_info
+                        .call_site_callable_params(span)
+                        .and_then(|params| params.get(index))
+                        .ok_or(Unavailable {
+                            span: value.span,
+                            reason: "variant store has no selected payload type".into(),
+                        })?;
+                    incoming = self.stored_value(value, &destination.ty, incoming)?;
+                    continue;
+                };
                 if place.through.is_some() || self.borrowed_inputs.contains(&place.place.root) {
+                    if self.inferred_element_copy(value, &place) {
+                        incoming = self.expression(value, incoming, false)?;
+                        continue;
+                    }
                     return Err(Unavailable {
                         span: value.span,
                         reason: super::BORROWED_VALUE_IN_OWNED_FIELD.into(),
@@ -155,11 +327,33 @@ impl Builder<'_> {
                 }
                 self.constrained.insert(place.place.root);
                 incoming = self.expression(value, incoming, true)?;
+                self.record_store_read(value, &incoming);
                 continue;
             }
             incoming = self.expression(value, incoming, false)?;
         }
         Ok(incoming)
+    }
+
+    /// An inferred element alias may supply an independent stored value through its ordinary copy operation.
+    /// Keep the loan active for the read. An explicit borrowed local still requires an owned value at the boundary.
+    fn inferred_element_copy(&self, mut value: &Spanned<Expr>, source: &super::Path) -> bool {
+        while let Expr::Paren(inner) = &value.node {
+            value = inner;
+        }
+        if !matches!(source.place.projection.last(), Some(super::Projection::Element(_))) {
+            return false;
+        }
+        let facts = &self.checker.type_info;
+        facts.resolved_identity(value.span).is_some_and(|identity| {
+            facts.protocols.explicit_local_modes.get(identity).is_some_and(|mode| {
+                mode.mode == OwnershipMode::Borrowed
+                    && mode.annotation == identity.declaration_span
+                    && !self.checker.type_holds_borrow(&mode.value_type)
+                    && !self.checker.type_holds_native_loan(&mode.value_type)
+                    && self.source_can_copy(&mode.value_type)
+            })
+        })
     }
 
     /// Mark constructor arguments whose declared field is exactly the type parameter selected by a carried view.
@@ -201,12 +395,16 @@ impl Builder<'_> {
         let mut has_dependency = false;
         for entry in entries {
             let ListEntry::Element(value) = entry else { continue };
+            if self.retains_lazy_value(value) {
+                has_dependency = true;
+                break;
+            }
             if let Some(path) = self.optional_place(value)?
                 && let super::Root::Binding(root) = path.place.root
                 && self.graph.dependent_locals.contains_key(&root)
             {
                 has_dependency = true;
-                continue;
+                break;
             }
             let call = super::super::builtins::view_call(value);
             let native = self
@@ -217,6 +415,9 @@ impl Builder<'_> {
                 .get(&call.span)
                 .is_some_and(|call| call.kind == super::super::InputCallKind::Native);
             has_dependency |= !native && self.view_source(value)?.is_some();
+            if has_dependency {
+                break;
+            }
         }
         if !has_dependency {
             return Ok(None);
@@ -241,7 +442,11 @@ impl Builder<'_> {
                 .explicit_input_calls
                 .get(&call.span)
                 .is_some_and(|call| call.kind == super::super::InputCallKind::Native);
-            if let Some(stored) = self.stored_result(value, incoming.clone())? {
+            let retained = match self.retained_result(value, incoming.clone(), false)? {
+                Some(result) => Some(result),
+                None => self.stored_result(value, incoming.clone())?,
+            };
+            if let Some(stored) = retained {
                 incoming = stored.incoming;
                 for dependency in stored.loans {
                     let (next, _, loan) = self.carry_dependency(dependency, value.span, incoming)?;
@@ -332,10 +537,16 @@ impl Builder<'_> {
                 continue;
             }
             if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
-                return Err(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: value.span,
                     reason: "list element needs checked retained-owner projection".into(),
-                });
+                })?;
+                let element = element_type.ok_or(Unavailable {
+                    span: value.span,
+                    reason: "list storage has no checked element type".into(),
+                })?;
+                incoming = self.stored_value(value, element, incoming)?;
+                continue;
             }
             incoming = self.expression(value, incoming, false)?;
         }
@@ -364,9 +575,8 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
-    /// A complete model or class field binding, declared in this project or by a provider, constructs fresh storage
-    /// after evaluating supplied values in written order. Only proven closed defaults can omit caller accesses. Native
-    /// constructors and non-Copy place transfer require separate proofs.
+    /// A complete source constructor field binding constructs fresh storage after evaluating and transferring its
+    /// supplied values in written order. Only proven closed defaults can omit caller accesses.
     pub(super) fn model_construction(
         &mut self,
         callee: &Spanned<Expr>,
@@ -374,8 +584,25 @@ impl Builder<'_> {
         span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        let owner = self.checker.type_info.resolved_identity(callee.span);
-        if !matches!(callee.node, Expr::Ident(_))
+        let facts = &self.checker.type_info;
+        let projected = facts.constructor_field_binding(span).is_none();
+        if projected && !self.prospective {
+            self.require_source_profile(Unavailable {
+                span,
+                reason: "call has no selected explicit input access facts".into(),
+            })?;
+        }
+        if let Some(owner) = facts.body_ir_native_constructor_identity(span) {
+            return self.native_construction(owner, arguments, span, incoming);
+        }
+        let owner = if self.prospective || projected {
+            facts
+                .resolved_identity(span)
+                .or_else(|| facts.resolved_identity(callee.span))
+        } else {
+            facts.resolved_identity(callee.span)
+        };
+        if (!self.prospective && !projected && !matches!(callee.node, Expr::Ident(_)))
             || owner.is_none_or(|owner| {
                 !matches!(
                     owner.kind,
@@ -391,7 +618,6 @@ impl Builder<'_> {
             });
         }
         self.require_complete_field_binding(owner, arguments.len(), span)?;
-        let view_arguments = self.constructor_view_fields(span);
         let argument_types = self.constructor_argument_types(span);
         for (index, argument) in arguments.iter().enumerate() {
             let value = match argument {
@@ -403,28 +629,17 @@ impl Builder<'_> {
                     });
                 }
             };
-            let stores_view = view_arguments
-                .as_ref()
-                .and_then(|arguments| arguments.get(index))
-                .copied()
-                .unwrap_or(false);
+            let expected = argument_types.as_ref().and_then(|types| types.get(index));
+            let stores_view = expected.is_some_and(|ty| self.checker.type_holds_borrow(ty));
             if stores_view {
                 self.validate_view_field_source(value)?;
             }
-            let fresh_loop_index = argument_types
-                .as_ref()
-                .and_then(|types| types.get(index))
-                .is_some_and(|expected| self.fresh_loop_index_field(value, expected));
-            let fresh_loop_slice = argument_types
-                .as_ref()
-                .and_then(|types| types.get(index))
-                .is_some_and(|expected| self.fresh_loop_slice_field(value, expected));
+            let fresh_loop_index = expected.is_some_and(|expected| self.fresh_loop_index_field(value, expected));
+            let fresh_loop_slice = expected.is_some_and(|expected| self.fresh_loop_slice_field(value, expected));
             let classified = if stores_view {
                 None
             } else {
-                argument_types
-                    .as_ref()
-                    .and_then(|types| types.get(index))
+                expected
                     .map(|expected| {
                         self.classify_value_use(value, super::value_uses::ValueUseContext::ConstructorField(expected))
                     })
@@ -433,6 +648,7 @@ impl Builder<'_> {
             };
             if let Some(plan) = classified {
                 incoming = self.apply_value_use(value, plan, incoming)?;
+                self.record_store_read(value, &incoming);
                 continue;
             }
             if !stores_view && !self.fresh_or_copy_field(value) {
@@ -443,36 +659,100 @@ impl Builder<'_> {
                 let borrowed = self
                     .optional_place(value)?
                     .is_some_and(|path| path.through.is_some() || self.borrowed_inputs.contains(&path.place.root));
-                return Err(Unavailable {
+                self.require_source_profile(Unavailable {
                     span: value.span,
                     reason: if borrowed {
                         super::BORROWED_VALUE_IN_OWNED_FIELD.into()
                     } else {
                         "non-Copy constructor field needs checked ownership transfer materialization".into()
                     },
-                });
+                })?;
+                let expected = expected.ok_or(Unavailable {
+                    span: value.span,
+                    reason: "constructor store has no checked field type".into(),
+                })?;
+                incoming = self.stored_value(value, expected, incoming)?;
+                continue;
             }
             incoming = self.expression(value, incoming, false)?;
         }
         Ok(incoming)
     }
 
-    /// Require the construction at `span` to bind every field once, from its supplied arguments and from omitted
-    /// fields whose declaration-owned defaults are proven fresh.
-    fn require_complete_field_binding(
+    /// Project a foreign constructor from the checked layout and the same slots used for lowering. Native defaults
+    /// admitted by the checker are declaration calls without caller inputs.
+    fn native_construction(
+        &mut self,
+        owner: &incan_semantics_core::CanonicalSymbolId,
+        arguments: &[CallArg],
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_complete_field_binding(Some(owner), arguments.len(), span)?;
+        let fields = self.native_constructor_argument_types(owner, span).ok_or(Unavailable {
+            span,
+            reason: "native construction needs checked field types".into(),
+        })?;
+        for (argument, field) in arguments.iter().zip(&fields) {
+            let value = match argument {
+                CallArg::Positional(value) | CallArg::Named(_, value) => value,
+                _ => {
+                    return Err(Unavailable {
+                        span,
+                        reason: "construction expansion lacks checked field access".into(),
+                    });
+                }
+            };
+            incoming = self.stored_value(value, field, incoming)?;
+        }
+        Ok(incoming)
+    }
+
+    /// Instantiate the selected native layout's field types in written argument order.
+    fn native_constructor_argument_types(
         &self,
+        owner: &incan_semantics_core::CanonicalSymbolId,
+        span: Span,
+    ) -> Option<Vec<ResolvedType>> {
+        let path = incan_semantics_core::body_ir::native_nominal_item(owner)?;
+        let facts = &self.checker.type_info;
+        let layout = facts.rust.checked_layouts.get(&path)?;
+        let binding = self.selected_constructor_fields(span)?;
+        if layout.fields.len() != binding.field_count {
+            return None;
+        }
+        let arguments = if layout.type_parameters.is_empty() {
+            &[][..]
+        } else {
+            let ResolvedType::Generic(_, arguments) = facts.calls.body_ir_constructor_types.get(&span)? else {
+                return None;
+            };
+            if arguments.len() != layout.type_parameters.len() {
+                return None;
+            }
+            arguments.as_slice()
+        };
+        let substitution = type_param_subst_map(&layout.type_parameters, arguments);
+        binding
+            .argument_slots
+            .iter()
+            .map(|&slot| Some(substitute_resolved_type(&layout.fields.get(slot)?.ty, &substitution)))
+            .collect()
+    }
+
+    /// Require the construction at `span` to bind every field once, from its supplied arguments and from omitted
+    /// fields whose checked default slots evaluate in the declaration. Current admission additionally requires
+    /// its existing proof of closed defaults.
+    fn require_complete_field_binding(
+        &mut self,
         owner: Option<&incan_semantics_core::CanonicalSymbolId>,
         argument_count: usize,
         span: Span,
     ) -> Result<(), Unavailable> {
-        let binding = self
-            .checker
-            .type_info
-            .constructor_field_binding(span)
-            .ok_or(Unavailable {
-                span,
-                reason: "construction has no checked field binding".into(),
-            })?;
+        let binding = self.selected_constructor_fields(span).ok_or(Unavailable {
+            span,
+            reason: "construction has no checked field binding".into(),
+        })?;
         let mut selected = BTreeSet::new();
         if binding.field_count != argument_count + binding.defaulted_slots.len()
             || binding.argument_slots.len() != argument_count
@@ -489,15 +769,17 @@ impl Builder<'_> {
         }
         if !binding.defaulted_slots.is_empty()
             && !owner.is_some_and(|owner| {
-                self.checker
-                    .constructor_defaults
-                    .proves(owner, binding.field_count, &binding.defaulted_slots)
+                self.checker.type_info.body_ir_native_constructor_identity(span) == Some(owner)
+                    || self
+                        .checker
+                        .constructor_defaults
+                        .proves(owner, binding.field_count, &binding.defaulted_slots)
             })
         {
-            return Err(Unavailable {
+            self.require_source_profile(Unavailable {
                 span,
                 reason: "construction needs declaration-owned fresh defaults for all omitted fields".into(),
-            });
+            })?;
         }
         Ok(())
     }
@@ -728,7 +1010,7 @@ impl Builder<'_> {
                         .protocols
                         .explicit_input_calls
                         .get(&value.span)
-                        .and_then(|call| self.checker.type_info.selected_input_contract(call).ok())
+                        .and_then(|call| self.selected_call_contract(call).ok())
                         .is_some_and(|contract| {
                             crate::ownership_metadata::owned_result(contract).is_ok_and(|result| result.is_some())
                                 && contract.is_some_and(|contract| contract.result_source.is_none())
@@ -748,44 +1030,5 @@ impl Builder<'_> {
             }
             _ => false,
         }
-    }
-
-    /// Primitive formatting observes each interpolation in source order and creates a new string. Nominal/native
-    /// display hooks and unsupported format expressions cannot acquire ordinary read semantics through this route.
-    pub(super) fn formatted_text(
-        &mut self,
-        parts: &[FStringPart],
-        span: Span,
-        mut incoming: Vec<usize>,
-    ) -> Result<Vec<usize>, Unavailable> {
-        let mut operands = Vec::new();
-        for part in parts {
-            let FStringPart::Expr { expr, format } = part else {
-                continue;
-            };
-            if !matches!(format, FStringFormat::Display | FStringFormat::Debug)
-                || !matches!(
-                    self.checker.type_info.expr_type(expr.span),
-                    Some(
-                        ResolvedType::Str
-                            | ResolvedType::FrozenStr
-                            | ResolvedType::Int
-                            | ResolvedType::Float
-                            | ResolvedType::Bool
-                            | ResolvedType::Unit
-                    )
-                )
-            {
-                return Err(Unavailable {
-                    span: expr.span,
-                    reason: "formatting needs selected display-hook access facts".into(),
-                });
-            }
-            incoming = self.expression(expr, incoming, false)?;
-            let (evaluated, dependency) = self.retain_operation_operand(expr, incoming)?;
-            incoming = evaluated;
-            operands.extend(dependency);
-        }
-        self.finish_operation(span, operands, incoming)
     }
 }

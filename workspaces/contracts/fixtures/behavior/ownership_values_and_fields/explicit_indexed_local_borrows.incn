@@ -1,0 +1,200 @@
+# behavior: Indexed locals keep their original elements and fields through repeated reads and conditional writes (#4119, #3531).
+# expect-stdout:
+#  indexed local borrows passed
+
+from std.fs import Path
+
+model Item:
+    name: str
+
+
+model Catalog:
+    items: list[Item]
+    named: Dict[int, Item]
+    names: Dict[int, str]
+
+
+model Entry:
+    kind: str
+    key: str
+    target: str
+    declaration: str
+
+
+class Index:
+    pub entries: Dict[str, Entry]
+
+    pub def join(mut self, names: Dict[str, str]) -> None:
+        """Join reference entries to their declarations."""
+        for identifier in [key for key in self.entries.keys()]:
+            mut entry = self.entries[identifier]
+            if entry.kind == "declaration":
+                continue
+            mut name = ""
+            for target in [entry.target, entry.declaration]:
+                if target in names:
+                    name = names[target]
+            if name != "":
+                entry.key = name
+                self.entries[identifier] = entry
+
+
+model ByteBuffers:
+    values: Dict[str, bytes]
+
+    def count(self, key: str, short: bool) -> int:
+        """Lend the same indexed byte buffer to readers on either branch."""
+        let selected: Borrowed[bytes] = self.values[key]
+        if short:
+            return read_bytes(key, selected)
+        return len(selected)
+
+
+def item_name(item: Borrowed[Item]) -> str:
+    """Read the selected item through its loan."""
+    return str(item.name)
+
+
+def borrow_list_places(mut items: BorrowedMut[list[Item]]) -> None:
+    """Bind the indexed item once and lend both the item and its field."""
+    mut index = 0
+    let item: Borrowed[Item] = items[index]
+    index = 1
+    assert item_name(item) == "one"
+    assert item_name(item) == "one"
+    let exclusive_item: BorrowedMut[Item] = items[index]
+    assert item_name(exclusive_item) == "two"
+    let name: Borrowed[str] = items[0].name
+    assert name == "one"
+    let exclusive_name: BorrowedMut[str] = items[1].name
+    assert exclusive_name == "two"
+    mut writable_name: BorrowedMut[str] = items[0].name
+    writable_name = "changed"
+    assert items[0].name == "changed"
+
+
+def borrow_dictionary_places(mut items: BorrowedMut[Dict[str, Item]]) -> None:
+    """Borrow dictionary values and their fields using a stored key and a literal key."""
+    key = "a"
+    let item: Borrowed[Item] = items[key]
+    assert item_name(item) == "one"
+    if let Some(found) = items.get("a"):
+        assert found.name == "one"
+    let exclusive_item: BorrowedMut[Item] = items["a"]
+    assert item_name(exclusive_item) == "one"
+    let name: Borrowed[str] = items[key].name
+    assert name == "one"
+    assert name[len("o"):] == "ne"
+    mut names: list[str] = []
+    names.append(name)
+    assert names == ["one"]
+    let exclusive_name: BorrowedMut[str] = items["a"].name
+    assert exclusive_name == "one"
+    mut writable_name: BorrowedMut[str] = items["a"].name
+    writable_name = "changed"
+    assert items["a"].name == "changed"
+
+
+def borrow_catalog_places(mut catalog: BorrowedMut[Catalog]) -> None:
+    """Borrow from a collection field while a disjoint field receives the result."""
+    let item: Borrowed[Item] = catalog.items[0]
+    catalog.names[0] = item_name(item)
+    let exclusive_item: BorrowedMut[Item] = catalog.items[0]
+    assert item_name(exclusive_item) == "one"
+    let named: Borrowed[Item] = catalog.named[0]
+    assert item_name(named) == "two"
+    let exclusive_named: BorrowedMut[Item] = catalog.named[0]
+    assert item_name(exclusive_named) == "two"
+
+
+def borrow_scalar_places() -> None:
+    """Read and update scalar elements through their checked references."""
+    mut values = [1]
+    let first: Borrowed[int] = values[0]
+    assert first == 1
+    mut changed: BorrowedMut[int] = values[0]
+    changed = 2
+    assert values[0] == 2
+    mut named = {0: 3}
+    let selected: Borrowed[int] = named[0]
+    assert selected == 3
+    mut changed_named: BorrowedMut[int] = named[0]
+    changed_named = 4
+    assert named[0] == 4
+
+
+def join_dictionary_entries() -> None:
+    """Keep the loop's key available across branches and a write through the entry alias."""
+    mut index = Index(entries={
+        "d": Entry(kind="declaration", key="old", target="", declaration=""),
+        "r": Entry(kind="reference", key="", target="d", declaration=""),
+    })
+    index.join({"d": "stable"})
+    assert index.entries["d"].key == "old"
+    assert index.entries["r"].key == "stable"
+
+
+def wrapped_path(owner: Path) -> str:
+    """Read the wrapped string through a checked local loan."""
+    let selected: Borrowed[Path] = owner
+    return selected.0
+
+
+def read_bytes(key: str, value: bytes) -> int:
+    """Observe both inputs borrowed by the caller."""
+    return len(key) + len(value)
+
+
+def measure_delta(changes: Dict[str, list[int]], key: str) -> int:
+    """Read both list positions through the selected dictionary element."""
+    let delta: Borrowed[list[int]] = changes[key]
+    if delta[0] < 0:
+        return delta[0]
+    return delta[0] + delta[1]
+
+
+def unavailable() -> Result[int, str]:
+    """Supply an error to an inline callback."""
+    return Err("unavailable")
+
+
+def explain_selection(items: list[str], index: int) -> Result[int, str]:
+    """Capture the selected element in an inline callback."""
+    let key: Borrowed[str] = items[index]
+    return unavailable().map_err((error) => f"{key}: {error}")
+
+
+def child_entries() -> Result[list[str], str]:
+    """Provide one entry for the queue."""
+    return Ok(["child"])
+
+
+def scan_entries() -> Result[str, str]:
+    """Release the callback's capture before extending its source list."""
+    mut pending = ["parent"]
+    let directory: Borrowed[str] = pending[0]
+    for entry in child_entries().map_err((error) => f"cannot list {directory}: {error}")?:
+        pending.append(entry)
+    return Ok(pending[1].clone())
+
+
+def main() -> None:
+    """Exercise native list, dictionary, and field borrows through explicit locals."""
+    mut items = [Item(name="one"), Item(name="two")]
+    borrow_list_places(items)
+    mut named = {"a": Item(name="one")}
+    borrow_dictionary_places(named)
+    mut catalog = Catalog(items=[Item(name="one")], named={0: Item(name="two")}, names={})
+    borrow_catalog_places(catalog)
+    assert catalog.names[0] == "one"
+    borrow_scalar_places()
+    join_dictionary_entries()
+    assert wrapped_path(Path("tree")) == "tree"
+    buffers = ByteBuffers(values={"buffer": b"ink"})
+    assert buffers.count("buffer", true) == 9
+    assert buffers.count("buffer", false) == 3
+    assert measure_delta({"file": [2, 3]}, "file") == 5
+    assert measure_delta({"binary": [-1, 0]}, "binary") == -1
+    assert explain_selection(["ink"], 0) == Err("ink: unavailable")
+    assert scan_entries() == Ok("child")
+    println("indexed local borrows passed")

@@ -1,0 +1,20 @@
+# behavior: A class inherits comparison signatures and bodies from a compiled ancestor two levels up (#4178)
+# expect-stdout:
+#   true
+#   true
+#   true
+#   second
+
+from pub::parents import Middle
+
+class Grandchild extends Middle:
+    pub extra: str
+
+
+def main() -> None:
+    first = Grandchild(value=1, tag=1, extra="first")
+    second = Grandchild(value=2, tag=2, extra="second")
+    println(first == second)
+    println(first != second)
+    println(first < second)
+    println(first.choose(second).extra)

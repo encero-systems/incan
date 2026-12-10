@@ -445,11 +445,14 @@ impl TypeChecker {
             .identity
             .as_ref()
             .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
+        let written_arguments =
+            (!explicit_type_args.is_empty()).then(|| Self::arguments_with_parameter_types(&method_info.params, args));
         self.emit_explicit_bound_errors(
             (method, project_source),
             &method_info.type_param_bounds,
             &method_info.type_param_bound_details,
             &instantiation,
+            written_arguments.as_deref().unwrap_or(&arguments),
             Self::type_argument_origin(explicit_type_args),
             call_site_span,
         );
@@ -525,11 +528,52 @@ impl TypeChecker {
                 method_info.identity.as_ref(),
             );
         }
+        if explicit_type_args.is_empty() && self.errors.len() == errors_before_call {
+            self.settle_generic_method_result(
+                method,
+                &method_info,
+                &return_type,
+                args,
+                &type_bindings,
+                &instantiation,
+                call_site_span,
+            );
+        }
         self.type_info
             .calls
             .body_ir_call_result_types
             .get(&call_site_span)
             .cloned()
             .unwrap_or_else(|| substitute_resolved_type(&return_type, &type_bindings))
+    }
+
+    /// Apply lexical result inference before reporting an unresolved method type parameter.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_generic_method_result(
+        &mut self,
+        name: &str,
+        method: &MethodInfo,
+        result: &ResolvedType,
+        args: &[CallArg],
+        bindings: &HashMap<String, ResolvedType>,
+        instantiation: &HashMap<String, ResolvedType>,
+        span: Span,
+    ) {
+        self.retain_open_source_method(method, result, bindings, instantiation, span);
+        self.refuse_unsettled_call_type_params(
+            OpenTypeParamCall {
+                callee: name,
+                method: true,
+                declaration: method.identity.as_ref(),
+                type_params: &method.type_params,
+                bound_details: &method.type_param_bound_details,
+                params: &method.params,
+                return_type: result,
+                args,
+                bindings,
+                span,
+            },
+            method.receiver.is_none(),
+        );
     }
 }

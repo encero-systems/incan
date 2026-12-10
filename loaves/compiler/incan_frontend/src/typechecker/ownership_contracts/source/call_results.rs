@@ -13,16 +13,68 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNa
 
 use super::super::{InputCallKind, flow};
 
+/// One checked projection rooted in a call that produces its own storage.
+pub(in crate::typechecker::ownership_contracts) struct CallResultProjection<'a> {
+    pub call: &'a Spanned<Expr>,
+    /// Checked index operands, innermost first, in their evaluation order.
+    pub indices: Vec<&'a Spanned<Expr>>,
+    pub retains_source: bool,
+}
+
+/// Select fields and builtin indices on an owned result or a result carrying a borrow in its own storage.
+/// A direct returned view still uses the source place named by its checked contract.
+pub(in crate::typechecker::ownership_contracts) fn call_result_projection<'a>(
+    facts: &TypeCheckInfo,
+    expression: &'a Spanned<Expr>,
+) -> Option<CallResultProjection<'a>> {
+    if !matches!(expression.node, Expr::Field(..) | Expr::Index(..)) {
+        return None;
+    }
+    let mut value = expression;
+    let mut indices = Vec::new();
+    loop {
+        match &value.node {
+            Expr::Paren(inner) => value = inner,
+            Expr::Field(base, _) => {
+                stored_projection_identity(facts, value)?;
+                value = base;
+            }
+            Expr::Index(base, index) if facts.resolved_operator_call(value.span).is_none() => {
+                indices.push(index.as_ref());
+                value = base;
+            }
+            Expr::Call(..) | Expr::MethodCall(..) => break,
+            _ => return None,
+        }
+    }
+    let call = facts.protocols.explicit_input_calls.get(&value.span)?;
+    let contract = facts.selected_input_contract(call).ok()?;
+    let owned = crate::ownership_metadata::owned_result(contract).ok()?.is_some();
+    let owns_carried_view = crate::ownership_metadata::returned_view(contract)
+        .ok()?
+        .is_some_and(|view| !view.component.is_empty() && view.carried.is_none());
+    if !owned && !owns_carried_view {
+        return None;
+    }
+    let retains_source = owns_carried_view || crate::ownership_metadata::owned_result_source(contract).ok()?.is_some();
+    indices.reverse();
+    Some(CallResultProjection {
+        call: value,
+        indices,
+        retains_source,
+    })
+}
+
 /// Select the checked identity for one stored projection.
 ///
-/// Ordinary fields carry their canonical `Field` identity. A newtype's physical `.0` slot deliberately carries the
-/// canonical `Newtype` owner used by Body IR, so accept it only when the exact member spelling and the base
-/// expression's checked root nominal identity agree. Computed properties never become stored projections.
+/// Ordinary fields carry their canonical `Field` identity. A newtype's physical slot carries the declaration
+/// identity used by Body IR, including generic instantiations reached through an imported field.
+/// A computed property has no stored projection.
 pub(in crate::typechecker::ownership_contracts) fn stored_projection_identity<'a>(
     facts: &'a TypeCheckInfo,
     expression: &Spanned<Expr>,
 ) -> Option<&'a CanonicalSymbolId> {
-    let Expr::Field(base, member) = &expression.node else {
+    let Expr::Field(_, member) = &expression.node else {
         return None;
     };
     if facts.computed_property_access(expression.span).is_some() {
@@ -32,19 +84,42 @@ pub(in crate::typechecker::ownership_contracts) fn stored_projection_identity<'a
     if identity.kind == SemanticSourceTargetKind::Field {
         return Some(identity);
     }
-    if member != "0"
-        || identity.namespace != SymbolNamespace::OrdinaryLexical
-        || identity.kind != SemanticSourceTargetKind::Newtype
-        || facts
-            .expressions
-            .expression_type_identities
-            .get(&base.span)
-            .and_then(|identities| identities.get(&Vec::new()))
-            != Some(identity)
-    {
+    facts.checked_newtype_slot_owner(member, expression.span)
+}
+
+/// The checked ordinal of a builtin tuple projection. The type and exact result are recorded by field checking.
+pub(in crate::typechecker::ownership_contracts) fn stored_tuple_field(
+    facts: &TypeCheckInfo,
+    expression: &Spanned<Expr>,
+) -> Option<usize> {
+    let Expr::Field(base, member) = &expression.node else {
         return None;
+    };
+    let mut ty = facts.expr_type(base.span)?;
+    while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+        ty = inner;
     }
-    Some(identity)
+    let elements = ty.tuple_elements()?;
+    let slot = crate::typechecker::helpers::tuple_field_slot(member, elements.len())?;
+    (facts.expr_type(expression.span) == elements.get(slot)).then_some(slot)
+}
+
+/// Build the same checked field projections for source flow, call overlap, and executable input validation.
+///
+/// A field read through a native extractor's forwarding slot names that slot before the field, the physical path
+/// Body IR lowers, so a place loan of `query.q` authenticates as `query.0.q` and overlaps `query.value`.
+pub(in crate::typechecker::ownership_contracts) fn stored_field_projections(
+    facts: &TypeCheckInfo,
+    expression: &Spanned<Expr>,
+) -> Option<Vec<flow::Projection>> {
+    if let Some(tuple_slot) = stored_tuple_field(facts, expression) {
+        return Some(vec![flow::Projection::TupleSlot(tuple_slot)]);
+    }
+    let field = stored_projection_identity(facts, expression)?;
+    let Some(path) = facts.rust.field_projection_paths.get(&expression.span) else {
+        return Some(vec![flow::Projection::Field(field.clone())]);
+    };
+    (path.last() == Some(field)).then(|| path.iter().cloned().map(flow::Projection::Field).collect())
 }
 
 /// Authenticate a direct method result before its checked newtype `.0` slot is treated as a fresh value. Ordinary

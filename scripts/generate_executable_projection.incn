@@ -11,7 +11,10 @@ const HEADER: str = "// Generated from the Incan executable shapes by scripts/ge
 # The invocation-only fields each native projection initializes explicitly, by model name.
 const OMITTED_FIELDS: FrozenDict[str, str] = {
     "Body": "nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes",
-    "BodyIrModule": "runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables",
+    "BodyIrModule": (
+        "runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables, "
+        + "inherited_receiver_bodies"
+    ),
     "EnumDeclaration": "linked_layout_witness",
     "LoafCallable": "declaration_frame",
     "NominalDeclaration": "linked_layout_witness, owned_callable_fields",

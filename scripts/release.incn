@@ -49,7 +49,6 @@ from release_support import (
     REFERENCE_CACHE_ARGUMENT, REFERENCE_JOBS_ARGUMENT, REFERENCE_OUTPUT_ARGUMENT, REFERENCE_SEED_HOME_ARGUMENT,
     REFERENCE_SEED_LSP_ARGUMENT, REFERENCE_SOURCE_ARGUMENT, REFERENCE_TIMEOUT_ARGUMENT,
     TOOLCHAIN_DIRECTORY,
-    TOOLCHAIN_VERSION,
     BackgroundStep,
     BaselineReport,
     Counts,
@@ -81,6 +80,7 @@ from release_registry_index import RegistryIndex
 from release_reference import finish_seed, reference_cache, start_reference_census
 from release_residents import ReleaseResidents
 from release_registry_supply import complete_registry_supply, refresh_registry_pins
+from rust_std_dispatch import build_rust_std_dispatch
 from relink_source import record_oven_source, require_oven_sources
 from release_helpers import (
     SEED_GENERATION_SOURCES,
@@ -115,7 +115,9 @@ from release_receipts import REFERENCE_ORIGIN, phase, refused, write_receipt
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import remove_passing_work_trees, verified_installation
 from release_verifier_teardown import finish_installed_verifier
-from relink_driver import DriverBuild, Relink, release_relink, seed_candidate_toolchain, withdraw_seed_providers
+from relink_driver import (
+    DriverBuild, Relink, bind_seed_version, release_relink, seed_candidate_toolchain, withdraw_seed_providers,
+)
 from verify_fixed_point import prove_fixed_point
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [
@@ -472,11 +474,7 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[tuple[PreparedRegistrySupp
     make_directory(run.paths.toolchain)?
     # A seed of the previous version reads the candidate home through its own version's directory name.
     seed_version = manifest_string(read_json(seed.joinpath("toolchain.json"))?, "name")?
-    if seed_version != TOOLCHAIN_VERSION:
-        if seed_version == "" or Path(seed_version).name() != seed_version or seed_version in [".", ".."]:
-            return Err(f"the seed toolchain manifest has an invalid version: {seed_version}")
-        alias = run.paths.home.joinpath(TOOLCHAINS).joinpath(seed_version)
-        io_result(alias.symlink_to(Path(run.paths.toolchain.name())))?
+    bind_seed_version(run.paths.toolchain, seed_version)?
     seed_candidate_toolchain(seed, run.paths.toolchain)?
     apply_release_trust(run.paths.source, run.paths.toolchain)?
     supply = read_registry_supply(run.paths.source, run.root)?
@@ -615,7 +613,7 @@ def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
     and so every shipped artifact, builds the qualified sources alone.
     """
     _ = require_commit(run.root, run.options.seed_source, "--seed-source")?
-    mut selected_source = run.options.source_sha
+    mut selected_source = run.options.source_sha.clone()
     if run.options.seed_bridge != "":
         verify_bridge = ["-C", run.root.0, "rev-parse", "--verify", f"{run.options.seed_bridge}^{{commit}}"]
         if command_text("git", verify_bridge)?.strip() != run.options.seed_bridge:
@@ -683,40 +681,39 @@ pub def validate_seed_bridge(source: str, bridge: str, parents: list[str], paths
 
 def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Candidate, str]:
     """Bootstrap through an authenticated bridge when needed, then build and select only the qualified compiler."""
-    mut seed_builder = run.seed_oven.0
-    mut seed_driver_home = run.seed_home.0
+    mut seed_builder = run.seed_oven.0.clone()
+    mut seed_driver_home = run.seed_home.0.clone()
     if run.options.seed_bridge != "":
         build_bridge_compiler(run, candidate)?
         seed_builder = ""
         seed_driver_home = run.paths.home.0
     driver_started = Instant.now()
     driver_span = run.trace.begin("driver-build")?
-    driver_result = release_relink(
-        Relink(
-            repo=run.paths.source,
-            bootstrap=run.paths.lane.joinpath("bootstrap"),
-            toolchain_home=run.paths.home,
-            builder=candidate.oven.0,
-            stdlib=run.paths.source.joinpath("loaves/stdlib").0,
-            profile="release",
-            log=run.paths.output.joinpath("driver-build.log"),
-            trace_directory=run.paths.output.joinpath("trace").0,
-            seed_builder=seed_builder,
-            seed_driver_home=seed_driver_home,
-        ),
+    relink = Relink(
+        repo=run.paths.source,
+        bootstrap=run.paths.lane.joinpath("bootstrap"),
+        toolchain_home=run.paths.home,
+        builder=candidate.oven.0,
+        stdlib=run.paths.source.joinpath("loaves/stdlib").0,
+        profile="release",
+        log=run.paths.output.joinpath("driver-build.log"),
+        trace_directory=run.paths.output.joinpath("trace").0,
+        seed_builder=seed_builder,
+        seed_driver_home=seed_driver_home,
     )
+    driver_result = release_relink(relink)
     run.trace.finish(driver_span)?
-    built = driver_result?
+    first = driver_result?
     append_timing(run.paths.output.joinpath("timings.tsv"), "driver-build", driver_started.elapsed().as_secs_f64())?
     context = native_context(run, candidate.oven, run.paths.home)
     helper = run.paths.lane.joinpath("out/native-builds/toolchain-native")
-    pair = build_candidate_providers(context, helper, built)?
+    built, retained = retain_candidate_compiler(context, helper, relink, first)?
     evidence = retain_driver_build_evidence(run.paths.toolchain, run.paths.source, run.paths.output, built.executable, built.companion)?
     # The language server's and Oven's Rust closures import the release providers, so they are published first.
     build_standard_packages(context, helper, "candidate-", [StandardProfile.Release])?
     return Ok(Candidate(
         context=context, oven=candidate.oven, lsp=Path(""), driver=Some(built.executable),
-        driver_evidence=Some(evidence), driver_pair=Some(pair),
+        driver_evidence=Some(evidence), driver_pair=Some(retained),
     ))
 
 
@@ -747,15 +744,33 @@ def build_bridge_compiler(run: ReleaseRun, candidate: Candidate) -> Result[None,
     return Ok(None)
 
 
-def build_candidate_providers(context: NativeContext, helper: Path, built: DriverBuild) -> Result[PortableDriverPair, str]:
-    """Readmit the selected compiler and retain its exact producing Facts from the Bakery that built it."""
+def retain_candidate_compiler(
+    context: NativeContext, helper: Path, relink: Relink, first: DriverBuild,
+) -> Result[tuple[DriverBuild, PortableDriverPair], str]:
+    """Rebuild from the same sources only if retention found a missing native unit."""
+    if let Some(pair) = build_candidate_providers(context, helper, first)?:
+        return Ok((first, pair))
+    mut retry = relink.clone()
+    retry.log = relink.log.parent().joinpath("driver-build-missing-unit.log")
+    rebuilt = release_relink(retry)?
+    if let Some(pair) = build_candidate_providers(context, helper, rebuilt)?:
+        return Ok((rebuilt, pair))
+    return Err("the producing Bakery still lacks a native compiler unit after rebuilding it")
+
+
+def build_candidate_providers(
+    context: NativeContext, helper: Path, built: DriverBuild,
+) -> Result[Option[PortableDriverPair], str]:
+    """Readmit and retain the compiler pair; a successful helper without a report found a missing unit."""
     result = context.lane.joinpath("driver-binary-facts.json")
     if result.exists() or result.is_symlink():
         return Err(f"candidate driver Fact report already exists: {result.0}")
     request = DriverFactRequest(compiler_home=built.compiler_home, driver=built.executable, linker=built.companion, destination=result)
     readmit_build_home(context, helper, "candidate-driver-readmit", Some(request))?
+    if not result.is_file():
+        return Ok(None)
     require_unique_runtime_root(context)?
-    return read_driver_pair(result)
+    return read_driver_pair(result).map((pair) => Some(pair))
 
 
 def build_bundle(
@@ -783,6 +798,7 @@ def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Pa
     _ = io_result(lsp.copy(bundle_lsp, true, true))?
     context = native_context(run, bundle_oven, run.paths.home)
     record_oven_source(context, require_oven_sources(context, bundle_oven)?)?
+    build_rust_std_dispatch(run.paths.source, run.paths.toolchain)?
     require_release_step(
         run,
         release_step(

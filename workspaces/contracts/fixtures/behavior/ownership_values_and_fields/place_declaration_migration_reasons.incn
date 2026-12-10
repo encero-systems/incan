@@ -1,0 +1,50 @@
+# behavior: Explicit clones preserve writable snapshots while read-only declarations warn about owner changes (RFC 129, #3531).
+# expect-stdout:
+#   2
+#   2
+#   4
+#   6
+#   17
+# expect-stderr-once:
+#   the owner is changed while this loan is live
+#   the owner is replaced or moved while this loan is live
+
+model Page:
+    count: int
+
+def read_only() -> int:
+    source = 1
+    mut value: int = source.clone()
+    value += 1
+    return value
+
+def write_observed() -> int:
+    mut page = Page(count=2)
+    mut value = page.count.clone()
+    value = 3
+    return page.count
+
+def changed_owner() -> int:
+    mut page = Page(count=4)
+    let value = page.count.clone()
+    page.count = 5
+    return value
+
+def replaced_owner() -> int:
+    mut page = Page(count=6)
+    value = page.count.clone()
+    page = Page(count=7)
+    return value
+
+def separate_access() -> int:
+    mut page = Page(count=8)
+    mut value = page.count.clone()
+    before = page.count + 1
+    return before + value
+
+def main() -> None:
+    println(read_only())
+    println(write_observed())
+    println(changed_owner())
+    println(replaced_owner())
+    println(separate_access())

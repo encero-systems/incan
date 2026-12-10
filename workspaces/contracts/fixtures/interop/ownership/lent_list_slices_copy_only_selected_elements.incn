@@ -1,0 +1,46 @@
+# behavior: Slicing a lent list copies only the selected elements (#3670)
+# expect-stdout:
+#   20
+#   30
+#   40
+#   20 40
+#   50 30
+#   0
+#   10
+#   20
+#   5 10 50
+
+from rust::std::cell import RefCell
+
+
+def copy_windows(values: list[RefCell[int]]) -> None:
+    """Keep an exclusive guard on the element that every slice here excludes."""
+    # RefCell cannot be cloned while its contents are exclusively borrowed.
+    guard = values[0].borrow_mut()
+    for start in range(1, 4):
+        window = values[start:start + 1]
+        println(str(window[0].borrow()))
+
+    stride = values[-4::2]
+    println(f"{str(stride[0].borrow())} {str(stride[1].borrow())}")
+    backwards = values[:-5:-2]
+    println(f"{str(backwards[0].borrow())} {str(backwards[1].borrow())}")
+    println(len(values[:0]))
+    println(str(guard))
+
+    stride[0].replace(99)
+    println(str(values[1].borrow()))
+
+
+def copy_full(values: list[RefCell[int]]) -> None:
+    """Include every element when both bounds are omitted."""
+    full = values[:]
+    reversed = values[::-1]
+    println(f"{len(full)} {str(full[0].borrow())} {str(reversed[0].borrow())}")
+
+
+def main() -> None:
+    """Exercise slicing with live borrows and with omitted bounds."""
+    values = [RefCell.new(10), RefCell.new(20), RefCell.new(30), RefCell.new(40), RefCell.new(50)]
+    copy_windows(values)
+    copy_full(values)

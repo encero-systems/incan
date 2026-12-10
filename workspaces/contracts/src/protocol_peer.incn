@@ -112,6 +112,11 @@ pub class Peer:
             envelope["params"] = params
         return self.send(JsonValue.object(envelope))
 
+    pub def exchange_line(mut self, request: JsonValue) -> Result[JsonValue, str]:
+        """Exchange one unwrapped request and response with a JSONL service."""
+        self.send(request)?
+        return self.receive_line()
+
     pub def request(mut self, identifier: int, method: str, params: JsonValue) -> Result[JsonValue, str]:
         """Read the matching result while allowing intervening server notifications."""
         mut envelope = {"jsonrpc": JsonValue.string("2.0"), "id": JsonValue.int(identifier), "method": JsonValue.string(

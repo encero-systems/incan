@@ -12,6 +12,7 @@ from git_store import GitPin, GitStore
 from home_paths import installed
 from lock_format import LockLoaf, OvenLock
 from manifest_models import LocalDependency
+from observation import ObservationClock
 from semver_req import parse_requirement, parse_version, requirement_matches
 from workspace_inheritance import WorkspaceMembers
 from error_text import toml_result
@@ -148,13 +149,13 @@ pub class GitPins:
         """The lines of the local Loaves this preparation admitted, in admission order."""
         return self.admissions
 
-    pub def selected(mut self, request: GitRequest) -> Result[GitLoaf, str]:
+    pub def selected(mut self, request: GitRequest, mut clock: BorrowedMut[ObservationClock]) -> Result[GitLoaf, str]:
         """
         The Loaf a Git dependency selects.
 
         1. The revision's pin: this preparation's, else resolved now and kept for the rest of it. A locked preparation
            refuses a revision the lock does not pin instead of resolving it.
-        2. The pinned commit's tree, which the store extracts only when it holds none.
+        2. The pinned commit's tree, which the store extracts and settles only when it holds none.
         3. The Loaf in that tree the entry selects, at a version its requirement accepts.
         """
         store = GitStore.selected()?
@@ -163,16 +164,17 @@ pub class GitPins:
         if key not in self.pins:
             if self.locked:
                 return Err(f"{request.spelled()} is not pinned in oven.lock; run `oven lock`")
-            self.pins[key] = store.resolved(request)?
+            self.pins[key] = store.resolved(request, clock)?
         # 2. The tree is verified against the pinned digest.
-        tree = store.tree(self.pins[key])?
+        tree = store.tree(self.pins[key], clock)?
         if tree.0 not in self.trees:
             self.trees[tree.0] = key
         # 3. The Loaf and its version.
         return selected_loaf(tree, request)
 
     pub def read_source(
-        mut self, root: Path, dependency: LocalDependency, resolve: bool = true,
+        mut self, root: Path, dependency: LocalDependency, mut clock: BorrowedMut[ObservationClock],
+        resolve: bool = true,
     ) -> Result[Option[DependencySource], str]:
         """
         Where a build reads the Loaf a dependency edge of the project at `root` names. The build and capture both ask
@@ -187,7 +189,7 @@ pub class GitPins:
         if let Some(request) = dependency.git:
             mut selected: Option[GitLoaf] = None
             if resolve:
-                selected = Some(self.selected(request)?)
+                selected = Some(self.selected(request, clock)?)
             else:
                 if let Some(tree) = self.held_tree(request)?:
                     selected = Some(selected_loaf(tree, request)?)
@@ -322,7 +324,7 @@ pub const EVERY_LOCAL: str = "*"
 pub def lexical(root: Path, path: str) -> str:
     """`path` under `root` with `.` and `..` resolved by name, as a lock's relative path spells a directory."""
     mut parts: list[str] = []
-    mut joined = path
+    mut joined = path.clone()
     if not path.startswith("/"):
         joined = root.0 + "/" + path
     for part in joined.split("/"):
@@ -468,7 +470,7 @@ def manifest_loaf(root: Path, document: TomlValue, manifest: Path) -> Result[Git
         Some(name) =>
             version = toml_result(document.get_optional[str]("project.version"))?.unwrap_or("")
             # The Incan library sits under the source root intake selects for the Loaf.
-            mut sources = root
+            mut sources = root.clone()
             match toml_result(document.get_optional[str]("build.source-root"))?:
                 Some(declared) => sources = root.joinpath(declared)
                 None =>

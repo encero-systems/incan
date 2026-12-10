@@ -100,7 +100,7 @@ fn explicit_conflicts_report_origin_and_dependent_use() -> Result<(), Box<dyn st
             .any(|error| error.stable_code() == Some("INCAN-T0123"))
     );
 
-    let source = "def transfer(value: Owned[str]) -> str:\n    first = value\n    return value\n";
+    let source = "def transfer(value: Owned[str]) -> str:\n    let first: Owned[str] = value\n    return value\n";
     let checker = checked(source)?;
     let conflict = checker
         .errors
@@ -640,7 +640,7 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
         },
     },
     SourceRow {
-        name: "a_shared_lambda_cannot_keep_an_input_without_clone",
+        name: "a_shared_closure_cannot_keep_an_input_without_clone",
         source: "def use() -> None:\n    hold: (Borrowed[Generator[int]]) -> Generator[int] = (value) => value\n",
         check: |_source, closure| {
             let direct = checked("def keep(value: Borrowed[Generator[int]]) -> Generator[int]:\n    return value\n")?;

@@ -2,25 +2,24 @@
 
 from rust::incan_loaf_names import artifact_stem
 from rust::std::process import id
-from std.encoding.hex import hexlify
 from std.fs import Path
 from view_lock import write_project_view_lock
 from rust::std::mem import drop
-from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from std.vocab import VocabRegistration, registration_metadata
-from checked_vocabulary import project_vocabulary
 from features import FeatureRequest
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
-from files import json_text, make_directory, parse_json, read, read_bytes, remove, write
+from files import json_text, make_directory, parse_json, read, read_bytes, remove
 from graph_cache import content_facts, interface_inputs, is_unchecked, publish_unchecked
 from graph_exports import claim_export, exported, pending_export, publish_export as admit_export
 from publication import publish, publish_binary
 from rust_metadata_admission import RustMetadataInputs, write_metadata_unit
+from rust_library_items import append_linked_record_sets
+from rust_manifest import rust_facet
+from compiler_rust_records import supports_rust_records
 from unit_freshness import (
-    artifact_files,
+    published_artifact_files,
     compiler_fingerprint,
     description_digest,
     fingerprint,
@@ -34,15 +33,15 @@ from unit_freshness import (
     vocabulary_facts,
 )
 from bakery_views import read_view
-from observation import observe
+from observation import observe, settle_watched_publication
 from unit_compiler import crate_name, run_compiler, write_unit
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription, UnitLoaf, describe
-from unit_rust import prepare_linked, prepare_linked_inputs
+from unit_rust import add_rust_root, prepare_linked, prepare_linked_inputs
+from vocabulary import read_vocabulary
 from registry_units import RegistryUnits
 from intake import ManifestReader
 from loaf_local_graph import LocalFacet
-from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
 # The version of the key an export is cached under; changing it discards every cached export.
@@ -95,6 +94,7 @@ pub def inspect_incan_with_unit(
     reader: ManifestReader = ManifestReader(),
     facets: list[LocalFacet] = [],
     metadata: Option[RustMetadataInputs] = None,
+    own_rust: Option[NativeCrate] = None,
 ) -> Result[Tuple[Path, UnitDescription], str]:
     """
     Export one unit, checked or not, once per digest; dependency interfaces stay in the inspection cache and never
@@ -121,14 +121,20 @@ pub def inspect_incan_with_unit(
     )?
     if source.name() == "lib.incn":
         unit.kind = "library"
+    if len(built) > 0:
+        owned = rust_facet(unit.project_root, false, reader)?
+        if owned.kind != "" and owned.crate_name in built and owned.crate_name not in unit.rust_crates:
+            unit.rust_crates.append(owned.crate_name)
     metadata_only = metadata is not None
-    mut checked_loaves = source_loaves
+    mut checked_loaves = source_loaves.clone()
     mut reads_rust_facts = false
     if let Some(inputs) = metadata:
         checked_loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
         unit = inputs.bind(unit)
         reads_rust_facts = inputs.reads_facts
-    ready = prepared_unit(unit, toolchain, built, interfaces, checked_loaves, registry, metadata_only)?
+    mut ready = prepared_unit(unit, toolchain, built, interfaces, checked_loaves, registry, metadata_only, own_rust)?
+    if metadata_only:
+        ready = read_vocabulary(ready, toolchain)?
     # 2. Export the prepared unit through the same cache used by explicit native-library publication.
     path = inspect_prepared(ready, toolchain, owner, metadata_only, reads_rust_facts)?
     return Ok((path, ready))
@@ -143,7 +149,7 @@ pub def inspect_prepared(
 ) -> Result[Path, str]:
     """Retain one prepared unit's checked graph without selecting dependencies or compiling native code."""
     project = Path(ready.project_root)
-    mut cache_root = project
+    mut cache_root = project.clone()
     if let Some(selected) = owner:
         cache_root = selected
     digest, source_portable = export_digest(ready, project, toolchain, metadata_only)?
@@ -159,10 +165,13 @@ pub def inspect_prepared(
     directory = interface_directory(pending_entry)
     interface = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
     if metadata_only:
-        export_metadata(ready, toolchain, pending_entry, interface, digest, reads_rust_facts)?
+        export_metadata(ready, toolchain, pending_entry, interface, reads_rust_facts)?
     else:
         # 3. The compiler writes its output beside the entry's name, so a failed export leaves nothing at the entry.
-        description = write_unit(ready, crate_name(ready), Some(cache_root), typed=toolchain.typed_unit_descriptions())?
+        description = write_unit(
+            ready, crate_name(ready), Some(cache_root), rust_reader=Some(toolchain),
+            typed=toolchain.typed_unit_descriptions(),
+        )?
         output = Path(f"{pending_entry.0}.{id()}.analysis")
         pending = Path(f"{interface.0}.{id()}.analysis")
         mut arguments = ["--codegraph", description.0, toolchain.sysroot, output.0]
@@ -189,31 +198,17 @@ def export_metadata(
     toolchain: Toolchain,
     pending_entry: Path,
     interface: Path,
-    digest: str,
     reads_rust_facts: bool,
 ) -> Result[None, str]:
-    """
-    Publish one dependency's strict checked interface and the grammar admitted with it.
-
-    1. Check the dependency once, binding any vocabulary report to the export claim.
-    2. Finalize the checked parser projection before publishing the interface and graph.
-    """
-    # 1. A vocabulary report is private to this description and export claim.
+    """Publish a dependency's checked interface with the vocabulary of its selected registration unit."""
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
     description = write_metadata_unit(ready, toolchain, directory, reads_rust_facts)?
-    arguments = ["--source-interface", description.0, toolchain.sysroot, directory.0]
-    has_vocabulary = ready.vocab_entry is not None
-    mut check = arguments + ["--checked-metadata"]
-    if has_vocabulary:
-        check.extend(["--export-digest", digest])
+    check = ["--source-interface", description.0, toolchain.sysroot, directory.0, "--checked-metadata"]
     status = run_compiler(toolchain, check)?
     if status != 0:
         return Err(f"Incan checked dependency export failed for {ready.package}")
 
-    # 2. The driver validates the projection against the private report before the interface leaves this directory.
-    if has_vocabulary:
-        finalize_checked_vocabulary(toolchain, arguments, directory, digest, ready.package)?
     make_directory(interface.parent())?
     stem = artifact_stem(ready.package)
     return publish_export(
@@ -224,52 +219,6 @@ def export_metadata(
         directory.joinpath(f"{stem}.incnlib"),
         true,
     )
-
-
-pub def finalize_checked_vocabulary(
-    toolchain: Toolchain,
-    arguments: list[str],
-    directory: Path,
-    digest: str,
-    package: str,
-) -> Result[None, str]:
-    """
-    Attach the checked parser projection to the private manifest in `directory` as publication would.
-
-    The driver checks the projection against the manifest rules native publication applies, so a registration native
-    publication refuses is refused here with the same diagnostic. `arguments` name the description, sysroot and
-    `directory` exactly as the checking run did, and `digest` is the export claim that run was given.
-    """
-    if let Some(projection) = checked_vocabulary_projection(directory)?:
-        payload = directory.joinpath("checked-vocabulary-projection.json")
-        write(payload, json_text(projection)?)?
-        finished = run_compiler(toolchain, arguments + ["--finalize-checked-metadata", digest, payload.0])?
-        if finished != 0:
-            return Err(f"Incan checked vocabulary finalization failed for {package} (exit {finished})")
-    return Ok(None)
-
-
-def checked_vocabulary_projection(directory: Path) -> Result[Option[JsonValue], str]:
-    """Project the provider's parser descriptors and name the exact checked report the projection consumed."""
-    path = directory.joinpath("checked-vocabulary.json")
-    report = io_result(path.read_bytes())?
-    text = match report.decode("utf-8", "strict"):
-        Ok(decoded) => decoded
-        Err(error) => return Err(f"{path.0}: {error}")
-    document = match parse_json(text):
-        Ok(parsed) => parsed
-        Err(error) => return Err(f"{path.0}: {error}")
-    registration = json_result(document.require("registration"))?
-    if registration.is_null():
-        return Ok(None)
-    surfaces = project_vocabulary(registration)?
-    if len(surfaces) == 0:
-        return Ok(None)
-    metadata = registration_metadata(VocabRegistration.new().with_surfaces(surfaces))
-    return Ok(Some(JsonValue.object({
-        "report_sha256": JsonValue.string(hexlify(sha256.digest(report))),
-        "metadata": metadata,
-    })))
 
 
 pub def published_library_graph(ready: UnitDescription, toolchain: Toolchain, directory: Path) -> Result[i32, str]:
@@ -290,7 +239,7 @@ pub def publish_prepared_graph(
     if is_unchecked(cached):
         return Err(f"{ready.package}: cannot publish an unchecked graph")
     key = unit_key(ready, toolchain)?
-    package = ready.package
+    package = ready.package.clone()
     if unit_key(ready, toolchain)?.replayed() != key.replayed():
         return Err(f"{package}: inputs changed while exporting its graph; retry the build")
     drop(ready)
@@ -302,7 +251,7 @@ pub def publish_prepared_graph(
         Some(selection) => current_native = selection.identity == key.digest
         None =>
             if release.is_file():
-                current_native = staleness(artifact_files(directory, package)?, release, key)? == ""
+                current_native = staleness(published_artifact_files(directory, package)?, release, key)? == ""
     if not current_native:
         return Ok(None)
     graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
@@ -311,7 +260,10 @@ pub def publish_prepared_graph(
     exported = replay_key(key)
     if staleness([graph], stamp, exported)? != "":
         publish_binary(graph, read_bytes(cached)?)?
+        settle_watched_publication(graph)?
         record(stamp, exported, [graph])?
+        # The proof and payload receipt also changed directory membership.
+        settle_watched_publication(directory)?
     return Ok(Some(observe(graph)?.stamp))
 
 
@@ -323,37 +275,47 @@ pub def prepared_unit(
     source_loaves: list[UnitLoaf],
     registry: Option[RegistryUnits],
     metadata_only: bool = false,
+    own_rust: Option[NativeCrate] = None,
 ) -> Result[UnitDescription, str]:
     """
     The unit as the exporting compiler is told about it.
 
     It searches the toolchain's directories and reads its Rust ABI caches. Its native crates are the toolchain's, with
-    each built crate replacing the toolchain's of the same name. Its standard Loaves are kept, and every other Loaf it
-    reaches is linked to its checked interface.
+    each built crate replacing the toolchain's of the same name. The unit's own selected Rust library is also an
+    import root. Standard Loaves are kept, and every other Loaf it reaches is linked to its checked interface.
     """
-    mut selected = unit
+    mut selected = unit.clone()
     selected.loaves = linked_loaves(
         [loaf for loaf in unit.loaves if not loaf.is_dependency()] + source_loaves,
         interfaces,
     )?
+    mut own_name = ""
+    if let Some(native) = own_rust:
+        selected = add_rust_root(selected, native)?
+        own_name = native.name
+        selected.search.append(Path(native.path).parent().0)
     checking = [loaf.name for loaf in source_loaves]
-    mut ready = selected
+    mut ready = selected.clone()
     if metadata_only:
         ready = prepare_linked_inputs(selected, toolchain, checking, registry, metadata_only=true)?
     else:
         ready = prepare_linked(selected, toolchain, checking, registry)?
     for name in sorted([key for key in built.keys()]):
+        if name == own_name:
+            continue
         native = built[name]
         ready.externs = [item for item in ready.externs if item.name != name] + [native]
         ready.search.append(Path(native.path).parent().0)
+    if supports_rust_records(toolchain):
+        append_linked_record_sets(ready.externs, ready.rust_crates, ready.rust_abi)?
     return Ok(ready)
 
 
 def linked_loaves(loaves: list[UnitLoaf], interfaces: Dict[str, Path]) -> Result[list[UnitLoaf], str]:
     """The Loaves with each non-standard one pointing at its checked interface; one without an interface is refused."""
-    mut linked = loaves
+    mut linked = loaves.clone()
     for index in range(len(linked)):
-        mut loaf = linked[index]
+        mut loaf = linked[index].clone()
         if loaf.is_dependency():
             if loaf.name not in interfaces:
                 return Err(f"inspection needs the checked interface of {loaf.name}")
@@ -391,8 +353,6 @@ def export_digest(
         inputs.extend(["vocabulary", vocabulary_facts(Path(vocabulary))?])
     if let Some(entry) = ready.vocab_entry:
         inputs.extend(["vocabulary-entry", relative_name(entry, project)])
-        if metadata_only:
-            inputs.append("checked-vocabulary/1")
     for loaf in ready.loaves:
         inputs.extend([loaf.key, loaf.name] + interface_inputs(Path(loaf.dir), loaf.name)?)
     return Ok((fingerprint(inputs)?, portable))
@@ -439,7 +399,7 @@ def publish_export(
     Publish what the compiler exported, and remove its pending files.
 
     1. A unit that failed checking leaves a note, which is published beside the entry before the entry itself.
-    2. Otherwise a library's interface is published.
+    2. Otherwise a library's interface is published with the compiler's exact bytes.
     3. The graph is published when the compiler wrote one; an export without a graph and without a note is an error.
     """
     note = Path(f"{output.0}.unchecked")
@@ -453,7 +413,12 @@ def publish_export(
         remove(note)?
     elif library:
         # 2. A checked library publishes the interface its dependents are checked against.
-        publish(interface, read(pending)?)?
+        for extension in ["incnrecords", "incnfacts"]:
+            record = pending.parent().joinpath(f"{pending.stem()}.{extension}")
+            selected = interface.parent().joinpath(f"{interface.stem()}.{extension}")
+            publish_binary(selected, record.read_bytes().map_err((error) => f"cannot {error.message()}")?)?
+            remove(record)?
+        publish_binary(interface, read_bytes(pending)?)?
         remove(pending)?
     # 3. The graph the compiler wrote becomes the entry; an export with neither a graph nor a note is an error.
     if output.is_file():

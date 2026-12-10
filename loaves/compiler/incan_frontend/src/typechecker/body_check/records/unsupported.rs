@@ -39,10 +39,11 @@ pub(super) fn expression_artifacts(value: &ExpressionArtifacts) -> Result<(), No
 /// are represented.
 fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<&'static str>) {
     let ExpressionArtifacts {
+        vocabulary_helper_tokens,
         body_ir_open_calls,
         body_ir_open_values,
         body_ir_open_bindings,
-        body_ir_empty_list_requirements,
+        body_ir_empty_collection_requirements,
         body_ir_callable_name_reads,
         body_ir_expr_types: _,
         body_ir_binding_types: _,
@@ -63,7 +64,8 @@ fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<
         source_targets: _,
         local_partial_method_targets,
     } = value;
-    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, body_ir_empty_list_requirements, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, numeric_conversion_destinations, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets);
+    collect_nonempty!(refusals, "ExpressionArtifacts"; vocabulary_helper_tokens);
+    collect_nonempty!(refusals, "ExpressionArtifacts"; body_ir_open_calls, body_ir_open_values, body_ir_open_bindings, body_ir_empty_collection_requirements, body_ir_callable_name_reads, body_ir_nominal_pattern_owners, computed_property_accesses, numeric_conversion_destinations, read_only_dict_lookups, chained_values_written_per_target, validated_newtype_coercions, local_partial_method_targets);
 }
 
 /// Refuse every unrepresented nonempty ReferenceArtifacts field; additions must choose a canonical capability.
@@ -104,6 +106,7 @@ pub(super) fn call_artifacts(value: &CallArtifacts) -> Result<(), NodeBindingErr
         resolved_builtin_method_calls: _,
         fixed_unpack_plans: _,
         call_site_monomorph_type_args: _,
+        membership_operand_checks: _,
         isinstance_targets: _,
         call_site_callable_params: _,
         race_arm_binding_types: _,
@@ -141,6 +144,7 @@ pub(super) fn protocol_artifacts(value: &ProtocolArtifacts) -> Result<(), NodeBi
 fn collect_protocol_artifacts(value: &ProtocolArtifacts, refusals: &mut Vec<&'static str>) {
     let ProtocolArtifacts {
         explicit_input_calls: _,
+        call_input_overlaps: _,
         // Derived from the checked native calls on restore, so it is never recorded.
         native_input_contracts: _,
         explicit_local_modes: _,

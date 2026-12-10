@@ -13,12 +13,14 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use incan_mir_plan_native::{
-    ExternalFunction, FunctionSlot, NominalReference, PlacedRecord, PlanModuleValue, RestoreApplicability,
+    ExternalFunction, FunctionSlot, NominalReference, PlacedRecord, PlanModuleValue, ProductNominal,
+    RestoreApplicability,
 };
 use sha2::{Digest, Sha256};
 
 use crate::plan_indices::recorded_length;
-use crate::plan_modules::AdmittedPage;
+use crate::plan_modules::{AdmittedPage, AdmittedProduct, SegmentRange};
+use crate::program_entries::modules::PositionedModule;
 use crate::record_positions::placed_record;
 use crate::scalar_store::AdmittedPayload;
 
@@ -39,7 +41,9 @@ const MAX_FULL_PAGE_BYTES: u64 = 2 << 30;
 pub(crate) struct FinalizedMember {
     /// Helper-bearing members prove roster membership but use their ordinary restore to recover the helpers.
     pub lending: Option<(FunctionSlot, Vec<ExternalFunction>)>,
-    pub product: Arc<AdmittedPayload>,
+    pub product: AdmittedProduct,
+    pub identity: String,
+    pub nominals: Vec<ProductNominal>,
     pub references: Vec<NominalReference>,
     pub applicability: RestoreApplicability,
 }
@@ -47,14 +51,21 @@ pub(crate) struct FinalizedMember {
 impl FinalizedMember {
     /// Retain the checked inputs and the slot when the ordinary restore carries no helper frames.
     pub(crate) fn retain(
-        product: Arc<AdmittedPayload>,
+        payload: &AdmittedPayload,
         references: Vec<NominalReference>,
         lending: Option<(&FunctionSlot, &[ExternalFunction])>,
         applicability: RestoreApplicability,
     ) -> Arc<Self> {
         Arc::new(Self {
             lending: lending.map(|(slot, runtime)| (slot.clone(), runtime.to_vec())),
-            product,
+            product: AdmittedProduct {
+                key: payload.event.key.clone(),
+                digest: payload.digest.clone(),
+                // A helper-bearing member proves roster membership. Its body and helpers are restored together.
+                helpers: Vec::new(),
+            },
+            identity: payload.event.identity.clone(),
+            nominals: payload.function.nominals().to_vec(),
             references,
             applicability,
         })
@@ -74,31 +85,54 @@ struct ResidentPages {
     finalized_bytes: u64,
 }
 
-/// What a product restored from a module page is a function of besides the page's bytes: the body's frame name, its
-/// file and line, its overflow policy, its checker witness, the producer profile, and the body's current node
-/// positions when its page asks for placement (`None` keeps the event's own positions).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RestoreInputs {
-    pub frame: String,
-    pub file: String,
-    pub line: i64,
-    pub overflow: bool,
-    pub reads: String,
-    pub generation: String,
-    pub positions: Option<Vec<(i64, i64)>>,
+/// Previously settled outcomes backed by one positioned page.
+#[derive(Default)]
+struct PositionedOutcomes {
+    slots: Option<Arc<FinalizedSlots>>,
+    module: Option<Arc<PositionedModule>>,
 }
 
-impl RestoreInputs {
+/// Admitted member products and the authenticated segment that supplies their immutable page.
+#[derive(Default)]
+struct RestoredProducts {
+    members: HashMap<[u8; 32], Arc<AdmittedPayload>>,
+    segment: Option<SegmentRange>,
+}
+
+/// What a product restored from a module page is a function of besides the page's bytes: the body's frame name, its
+/// file and line, overflow policy, checker witness, producer profile, and independently selected meaning and positions.
+/// A page without a new placement keeps the event's own current position map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RestoreInputs<'a> {
+    pub frame: &'a str,
+    pub file: &'a str,
+    pub line: i64,
+    pub overflow: bool,
+    pub reads: &'a str,
+    pub generation: &'a str,
+    /// Checked frame meaning if the selected namespace carries it separately.
+    pub meaning: Option<&'a str>,
+    /// Current node placement when the admitted page requires it.
+    pub positions: Option<&'a [(i64, i64)]>,
+}
+
+impl RestoreInputs<'_> {
     /// The digest of every input, each length-prefixed, the positions after whether there are any.
     pub(crate) fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        for text in [&self.frame, &self.file, &self.reads, &self.generation] {
+        for text in [
+            self.frame,
+            self.file,
+            self.reads,
+            self.generation,
+            self.meaning.unwrap_or(""),
+        ] {
             hasher.update(recorded_length(text.len()).to_le_bytes());
             hasher.update(text.as_bytes());
         }
         hasher.update(self.line.to_le_bytes());
         hasher.update([u8::from(self.overflow)]);
-        match &self.positions {
+        match self.positions {
             None => hasher.update([0]),
             Some(positions) => {
                 hasher.update([1]);
@@ -120,10 +154,10 @@ pub struct ResidentPage {
     /// The bytes the page was read from; none for a page read for one request only.
     bytes: u64,
     cache_key: Option<[u8; 32]>,
-    /// Each restored product by the digest of its restore inputs, so a kept product holds no copy of them.
-    restored: Mutex<HashMap<[u8; 32], Arc<AdmittedPayload>>>,
+    /// Products by their restore inputs, sharing the page's last verified segment identity.
+    restored: Mutex<RestoredProducts>,
     /// One completed positioned inventory for this content, keyed by the checked body inputs.
-    finalized: Mutex<Option<Arc<FinalizedSlots>>>,
+    finalized: Mutex<Option<PositionedOutcomes>>,
 }
 
 impl Deref for ResidentPage {
@@ -141,47 +175,68 @@ impl ResidentPage {
             page,
             bytes: 0,
             cache_key: None,
-            restored: Mutex::new(HashMap::new()),
+            restored: Mutex::new(RestoredProducts::default()),
             finalized: Mutex::new(None),
         })
+    }
+
+    /// Compare the current opened range with the one that authenticated this page's content.
+    pub(crate) fn authenticated_segment(&self, range: &SegmentRange) -> bool {
+        self.restored
+            .lock()
+            .is_ok_and(|held| held.segment.as_ref() == Some(range))
+    }
+
+    /// Retain the identity of the verified range for an unchanged request.
+    pub(crate) fn remember_segment(&self, range: SegmentRange) {
+        if let Ok(mut held) = self.restored.lock() {
+            held.segment = Some(range);
+        }
     }
 
     /// The product restored from this page for `inputs`, restored with `restore` the first time; a product that does
     /// not restore is not kept, so its reason is given again.
     pub fn restored<E>(
         &self,
-        inputs: &RestoreInputs,
+        inputs: &RestoreInputs<'_>,
         restore: impl FnOnce() -> Result<AdmittedPayload, E>,
     ) -> Result<Arc<AdmittedPayload>, E> {
         let key = inputs.digest();
         if let Ok(guard) = self.restored.lock()
-            && let Some(kept) = guard.get(&key)
+            && let Some(kept) = guard.members.get(&key)
         {
             return Ok(kept.clone());
         }
         let payload = Arc::new(restore()?);
         if let Ok(mut guard) = self.restored.lock() {
-            guard.insert(key, payload.clone());
+            guard.members.insert(key, payload.clone());
         }
         Ok(payload)
     }
 
     /// Borrow the prior complete inventory while the current request checks its body witnesses.
     pub(crate) fn finalized(&self) -> Option<Arc<FinalizedSlots>> {
-        self.finalized.lock().ok()?.clone()
+        self.finalized.lock().ok()?.as_ref()?.slots.clone()
     }
 
-    /// Retain one complete inventory while its page remains resident and the encoded page budget permits it.
-    pub(crate) fn keep_finalized(&self, slots: FinalizedSlots) {
+    /// Borrow the complete module without consulting its member restoration cache.
+    pub(crate) fn positioned_module(&self) -> Option<Arc<PositionedModule>> {
+        self.finalized.lock().ok()?.as_ref()?.module.clone()
+    }
+
+    /// Retain the completed module alongside any reusable members while it fits the existing page budget.
+    pub(crate) fn keep_finalized(&self, slots: Option<FinalizedSlots>, module: Option<PositionedModule>) {
         let Some(key) = self.cache_key else {
             return;
         };
         if self.bytes == 0 || self.bytes > MAX_FULL_PAGE_BYTES {
             return;
         }
-        if slots.values().any(|member| member.lending.is_none())
-            && !slots.values().any(|member| member.lends_unchanged_in_mixed_module())
-        {
+        let slots = slots.filter(|slots| {
+            !slots.values().any(|member| member.lending.is_none())
+                || slots.values().any(|member| member.lends_unchanged_in_mixed_module())
+        });
+        if slots.is_none() && module.is_none() {
             return;
         }
         if let Ok(mut guard) = PAGES.lock()
@@ -194,7 +249,8 @@ impl ResidentPage {
             {
                 return;
             }
-            if pages.finalized_bytes.saturating_add(self.bytes) > MAX_FULL_PAGE_BYTES {
+            let exists = self.finalized.lock().is_ok_and(|value| value.is_some());
+            if !exists && pages.finalized_bytes.saturating_add(self.bytes) > MAX_FULL_PAGE_BYTES {
                 for page in pages.pages.values() {
                     if let Ok(mut value) = page.finalized.lock() {
                         *value = None;
@@ -206,7 +262,25 @@ impl ResidentPage {
                 if kept.is_none() {
                     pages.finalized_bytes += self.bytes;
                 }
-                *kept = Some(Arc::new(slots));
+                let outcomes = kept.get_or_insert_with(PositionedOutcomes::default);
+                if module.is_some() && self.page.reuse.is_some() {
+                    if let Ok(mut restored) = self.restored.lock() {
+                        restored.members.clear();
+                    }
+                    outcomes.slots = None;
+                } else if let Some(slots) = slots {
+                    if let Ok(mut restored) = self.restored.lock() {
+                        for ((key, _, _), member) in &slots {
+                            if member.lending.is_some() {
+                                restored.members.remove(key);
+                            }
+                        }
+                    }
+                    outcomes.slots = Some(Arc::new(slots));
+                }
+                if let Some(module) = module {
+                    outcomes.module = Some(Arc::new(module));
+                }
             }
         }
     }
@@ -237,7 +311,7 @@ pub fn resident_page(
         page,
         bytes,
         cache_key: Some(key),
-        restored: Mutex::new(HashMap::new()),
+        restored: Mutex::new(RestoredProducts::default()),
         finalized: Mutex::new(None),
     });
     if let Ok(mut guard) = PAGES.lock() {
@@ -307,48 +381,73 @@ pub(crate) fn resident_placed(
     Ok((placed, false))
 }
 
-/// Drop every lowering page, placement and restored product this worker keeps, as an idle worker does; the next
-/// request reads its pages again.
-pub fn release_resident() {
+/// Drop scratch placements and individually decoded member products. A complete module can still lend its immutable
+/// slots after the next request has authenticated the exact selected page and checked placement context.
+pub fn release_idle_scratch() {
     if let Ok(mut guard) = PLACED.lock() {
         *guard = None;
     }
-    if let Ok(mut guard) = PAGES.lock() {
-        *guard = None;
+    if let Ok(mut guard) = PAGES.lock()
+        && let Some(pages) = guard.as_mut()
+    {
+        pages.pages.retain(|_, page| {
+            let Ok(mut outcomes) = page.finalized.lock() else {
+                return false;
+            };
+            let Some(outcomes) = outcomes.as_mut().filter(|outcomes| outcomes.module.is_some()) else {
+                return false;
+            };
+            outcomes.slots = None;
+            if let Ok(mut restored) = page.restored.lock() {
+                restored.members = HashMap::new();
+            }
+            true
+        });
+        pages.pages.shrink_to_fit();
+        pages.finalized_bytes = pages.pages.values().map(|page| page.bytes).sum();
     }
     if let Ok(mut guard) = FULL_PAGES.lock() {
         *guard = None;
     }
 }
 
-/// What this worker keeps between requests, store by store: the values kept and the bytes they were read from (a
-/// restored product is read from its page's bytes, so it adds none of its own).
+/// What the worker keeps between requests and the source bytes each group covers. A restored product's source
+/// envelope also belongs to its mapped page. Its wire charge is attributed here without implying an extra mapping.
 pub fn resident_inventory() -> Vec<(&'static str, usize, u64)> {
     let mut inventory = Vec::new();
-    if let Ok(guard) = PAGES.lock() {
-        let pages: Vec<&Arc<ResidentPage>> = guard
-            .as_ref()
-            .map(|pages| pages.pages.values().collect())
-            .unwrap_or_default();
-        let bytes = pages.iter().map(|page| page.bytes).sum();
-        let restored = pages
-            .iter()
-            .map(|page| page.restored.lock().map_or(0, |restored| restored.len()))
-            .sum();
-        inventory.push(("lowering module pages", pages.len(), bytes));
-        inventory.push(("lowering restored products", restored, 0));
+    if let Ok(guard) = PAGES.lock()
+        && let Some(pages) = guard.as_ref()
+    {
+        let mut bytes = 0;
+        let mut restored_count = 0;
+        let mut restored_bytes = 0;
+        for page in pages.pages.values() {
+            bytes += page.bytes;
+            if let Ok(restored) = page.restored.lock() {
+                restored_count += restored.members.len();
+                restored_bytes += restored
+                    .members
+                    .values()
+                    .map(|product| recorded_length(product.wire_bytes))
+                    .sum::<u64>();
+            }
+        }
+        inventory.push(("lowering module pages", pages.pages.len(), bytes));
+        inventory.push(("lowering restored products", restored_count, restored_bytes));
     }
     if let Ok(guard) = FULL_PAGES.lock()
         && let Some((pages, held)) = guard.as_ref()
     {
         inventory.push(("lowering module pages with events", pages.len(), *held));
     }
-    if let Ok(guard) = PLACED.lock() {
-        let placements: Vec<u64> = guard
-            .as_ref()
-            .map(|placements| placements.values().map(|(_, bytes)| *bytes).collect())
-            .unwrap_or_default();
-        inventory.push(("lowering placed products", placements.len(), placements.iter().sum()));
+    if let Ok(guard) = PLACED.lock()
+        && let Some(placements) = guard.as_ref()
+    {
+        inventory.push((
+            "lowering placed products",
+            placements.len(),
+            placements.values().map(|(_, bytes)| *bytes).sum(),
+        ));
     }
     inventory
 }

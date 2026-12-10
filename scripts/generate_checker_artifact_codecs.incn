@@ -40,6 +40,7 @@ def call_fields() -> list[ArtifactField]:
         ArtifactField(name="resolved_builtin_method_calls", codec="legacy"),
         ArtifactField(name="fixed_unpack_plans", codec="fixed-unpack"),
         ArtifactField(name="call_site_monomorph_type_args", codec="legacy"),
+        ArtifactField(name="membership_operand_checks", codec="legacy"),
         ArtifactField(name="isinstance_targets", codec="manual"),
         ArtifactField(name="call_site_callable_params", codec="legacy"),
         ArtifactField(name="race_arm_binding_types", codec="span-type"),
@@ -101,6 +102,7 @@ def protocol_fields() -> list[ArtifactField]:
     """Declare every ProtocolArtifacts collection exactly once, in native declaration order."""
     return [
         ArtifactField(name="explicit_input_calls", codec="legacy"),
+        ArtifactField(name="call_input_overlaps", codec="legacy"),
         ArtifactField(name="native_input_contracts", codec="derived"),
         ArtifactField(name="explicit_local_modes", codec="legacy"),
         ArtifactField(name="explicit_input_flow", codec="legacy"),
@@ -321,7 +323,7 @@ mod generated_tests {
 
         let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 37);
+        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 38);
     }
 
     #[test]
@@ -800,7 +802,7 @@ mod generated_tests {
         use sha2::{Digest, Sha256};
         let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(PROTOCOL_ARTIFACT_SCHEMA.len(), 13);
+        assert_eq!(PROTOCOL_ARTIFACT_SCHEMA.len(), 14);
         let source = "def owner(value: int) -> bool:\n    return bool(value)\n";
         let (program, checker, owner) = super::super::fixture(source, "owner")?;
         let local = checker.checked_body(owner).ok_or("missing checked body")?.local.as_ref();

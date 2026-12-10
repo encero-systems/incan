@@ -1,0 +1,262 @@
+//! Rust facts admitted by this unit's bounded extractions.
+
+use super::{LoafIndex, LoafIndexError, LoafNamespace};
+use crate::rust_abi_cache::{
+    LibraryDeclarationKey, NativeDeclaration, NativeLookup, RustAbiCache, RustPublicRoot, RustTypeIdentity,
+    select_rust_type, type_paths,
+};
+use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+
+/// One admitted cache and the native receipt namespace that may answer separately declared paths.
+#[derive(Clone, Debug)]
+pub(super) struct BoundRustAbi {
+    pub(super) cache: Arc<RustAbiCache>,
+    pub(super) library: Option<String>,
+    /// Receipt path as selected by Oven, retaining its native publication directory.
+    pub(super) receipt: Option<std::path::PathBuf>,
+    /// Aliases whose exact artifacts share this receipt's native publication.
+    pub(super) aliases: Vec<String>,
+}
+
+impl BoundRustAbi {
+    /// Match a published Rust ABI receipt to an archive in the same native publication view.
+    fn names_artifact(&self, artifact: &Path) -> bool {
+        let Some(directory) = self.receipt.as_deref().and_then(Path::parent) else {
+            return false;
+        };
+        let Some(library) = self.library.as_deref() else {
+            return false;
+        };
+        let Some(leaf) = artifact.file_name().and_then(|leaf| leaf.to_str()) else {
+            return false;
+        };
+        Some(directory) == artifact.parent()
+            && leaf
+                .strip_prefix("lib")
+                .and_then(|stem| stem.strip_prefix(library))
+                .is_some_and(|suffix| suffix.starts_with(['-', '.']))
+    }
+}
+
+/// One memoized winning lookup with its original declaration retained alongside the shared checker projection.
+#[derive(Debug)]
+pub(super) struct ResolvedRustFact {
+    pub(super) item: Arc<RustItemMetadata>,
+    declaration: Option<Arc<NativeDeclaration>>,
+}
+
+impl LoafIndex {
+    /// Select public type names through the native bindings in this exact unit description.
+    pub fn bind_rust_crates<'a>(&mut self, crates: impl IntoIterator<Item = (&'a str, &'a Path)>) {
+        let crates = crates.into_iter().collect::<Vec<_>>();
+        self.bound_rust_crates = crates.iter().map(|(name, _)| (*name).to_owned()).collect();
+        for binding in &mut self.rust_abi_caches {
+            binding.aliases = crates
+                .iter()
+                .filter(|(_, artifact)| binding.names_artifact(artifact))
+                .map(|(alias, _)| (*alias).to_owned())
+                .collect();
+        }
+        self.forget_resolved_rust_items();
+    }
+
+    /// Keep a linked library's receipt name alongside its canonical shared cache handle. The canonical payload
+    /// filename may be a digest. A library's private API observations grant no authority over another declared crate.
+    pub fn admit_rust_abi_cache(&mut self, path: &Path) -> Result<(), LoafIndexError> {
+        let library = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".incngraph.rustabi"))
+            .map(str::to_owned);
+        let cache = Self::read_rust_abi_cache(path)?;
+        let receipt = library.as_ref().map(|_| path.to_owned());
+        self.rust_abi_caches.push(BoundRustAbi {
+            cache,
+            library,
+            receipt,
+            aliases: Vec::new(),
+        });
+        self.forget_resolved_rust_items();
+        Ok(())
+    }
+
+    /// Identify declared native roots already represented by a completed library publication.
+    pub fn has_linked_rust_abi(&self, root: &str) -> bool {
+        self.rust_abi_caches
+            .iter()
+            .any(|binding| binding.library.as_deref() == Some(root))
+    }
+
+    /// Rust metadata for one path, in the ordinary shipped, linked and extracted resolution order.
+    pub fn rust_abi_item(&self, path: &str) -> Option<Arc<RustItemMetadata>> {
+        self.rust_abi_fact(path, |fact| Arc::clone(&fact.item))
+    }
+
+    /// Check whether an admitted set indexes this storage selector without decoding its payload until checking reads
+    /// it.
+    pub fn has_rust_thread_safety(&self, owner: &str) -> bool {
+        self.resolve_rust_fact(
+            &rust_thread_safety_key(owner),
+            |item| matches!(item.kind, RustItemKind::ThreadSafety(_)),
+            |cache, path| Ok(cache.contains(path).then_some(true)),
+        )
+        .unwrap_or(false)
+    }
+
+    /// Return the defining origin of the same selected lookup, including on an already resolved path.
+    pub fn rust_abi_origin(&self, path: &str) -> Option<Arc<NativeDeclaration>> {
+        self.rust_abi_fact(path, |fact| fact.declaration.clone())?
+    }
+
+    /// Read names exported by the native bindings of this unit. A Rust dependency answers for its own public
+    /// tree independently of whether that crate supplied any of the unit's imported declarations.
+    pub fn rust_public_roots(&self) -> impl Iterator<Item = (&str, &RustPublicRoot)> {
+        let linked = self
+            .rust_abi_caches
+            .iter()
+            .filter_map(|binding| {
+                if binding.aliases.is_empty() {
+                    return None;
+                }
+                let library = binding.library.as_deref()?;
+                let names = self.cache_fact(binding.cache.type_names(), || cache_origin(&binding.cache))?;
+                let root = names.roots.get(library)?;
+                Some(binding.aliases.iter().map(move |alias| (alias.as_str(), root)))
+            })
+            .flatten();
+        let acquired = self.rust_fact_cache.iter().flat_map(|cache| {
+            self.cache_fact(cache.type_names(), || cache_origin(cache))
+                .into_iter()
+                .flat_map(|names| &names.roots)
+                .filter(|(root, _)| self.bound_rust_crates.contains(root.as_str()))
+                .map(|(root, paths)| (root.as_str(), paths))
+        });
+        linked.chain(acquired)
+    }
+
+    /// Find a public name of the exact native definition without changing its declaration identity.
+    pub fn select_rust_type(&self, path: &str, identity: RustTypeIdentity) -> Option<String> {
+        select_rust_type(path, identity, self.rust_public_roots()).and_then(|path| match path {
+            std::borrow::Cow::Owned(path) => Some(path),
+            std::borrow::Cow::Borrowed(_) => None,
+        })
+    }
+
+    /// An already projected default can enter explicit storage only through roots this unit can link.
+    pub(crate) fn rust_default_roots_bound(&self, display: &str) -> bool {
+        type_paths(display).all(|(_, path)| {
+            path.trim_start_matches("::").split_once("::").is_none_or(|(root, _)| {
+                matches!(root, "std" | "core" | "alloc") || self.bound_rust_crates.contains(root)
+            })
+        })
+    }
+
+    /// Observe the nominal type identities of a selected declaration when planning its bounded extraction.
+    pub fn observe_rust_type_names(&self, path: &str, observe: impl Fn(&str, RustTypeIdentity)) {
+        self.resolve_rust_fact(
+            path,
+            |_| (),
+            |cache, path| {
+                cache
+                    .get_with_type_projection(
+                        path,
+                        |path, id| {
+                            observe(path, id);
+                            None
+                        },
+                        false,
+                    )
+                    .map(|lookup| lookup.map(|_| ()))
+            },
+        );
+    }
+
+    /// Read the winning checker projection and its defining signature for record publication.
+    pub fn rust_abi_record(&self, path: &str) -> Option<NativeLookup> {
+        self.resolve_rust_fact(
+            path,
+            |item| NativeLookup::from(item.clone()),
+            |cache, path| cache.get_with_type_projection(path, |path, id| self.select_rust_type(path, id), true),
+        )
+    }
+
+    /// Name the same selected Rust definition without rehydrating whole checker items after checking releases them.
+    pub fn rust_declaration_identity(&self, path: &str) -> Option<(String, LibraryDeclarationKey)> {
+        self.resolve_rust_fact(path, |_| None, RustAbiCache::declaration_identity)?
+    }
+
+    /// Report a checker's read while the winning metadata and declaration share the resolution memo entry.
+    pub(crate) fn read_rust_abi_item(
+        &self,
+        path: &str,
+        mut observe: impl FnMut(bool, Option<&NativeDeclaration>),
+    ) -> Option<Arc<RustItemMetadata>> {
+        let item = self.rust_abi_fact(path, |fact| {
+            observe(true, fact.declaration.as_deref());
+            Arc::clone(&fact.item)
+        });
+        if item.is_none() {
+            observe(false, None);
+        }
+        item
+    }
+
+    /// Record the authority of an already attached item without re-reading its metadata or granting an unrelated
+    /// indexed item authority over a checked import.
+    pub(crate) fn attached_rust_origin(&self, path: &str, item: &RustItemMetadata) -> Option<Arc<NativeDeclaration>> {
+        let resolved = self.resolved_rust_items.lock().ok()?;
+        let selected = resolved.get(path)?;
+        std::ptr::eq(selected.item.as_ref(), item).then(|| selected.declaration.clone())?
+    }
+
+    /// Keep a found declaration and metadata together, rather than trying to infer the source of a memo hit.
+    fn rust_abi_fact<T>(&self, path: &str, project: impl FnOnce(&ResolvedRustFact) -> T) -> Option<T> {
+        if let Some(resolved) = self.resolved_rust_items.lock().ok()?.get(path) {
+            return Some(project(resolved));
+        }
+        let lookup = self.resolve_rust_fact(
+            path,
+            |item| NativeLookup::from(item.clone()),
+            |cache, path| cache.get_with_type_projection(path, |path, id| self.select_rust_type(path, id), false),
+        )?;
+        let resolved = ResolvedRustFact {
+            item: Arc::new(lookup.item),
+            declaration: lookup.declaration.map(Arc::new),
+        };
+        let result = project(&resolved);
+        if let Ok(mut items) = self.resolved_rust_items.lock() {
+            items.insert(path.to_owned(), resolved);
+        }
+        Some(result)
+    }
+
+    /// Native storage records admitted by this unit's bounded set, including the private types extraction followed.
+    /// Publication copies them beside the public types they support.
+    pub fn extracted_thread_safety_paths(&self) -> impl Iterator<Item = &str> {
+        self.rust_fact_cache
+            .iter()
+            .flat_map(|cache| cache.thread_safety_paths())
+    }
+
+    /// Name the dependency Loaves' published Rust selectors, including those reached through an Incan interface.
+    /// Frozen standard inputs use the compiler generation and need no project graph entry.
+    pub fn published_rust_record_paths(&self) -> Result<BTreeSet<String>, LoafIndexError> {
+        let mut paths = BTreeSet::new();
+        for entry in self.entries.values() {
+            if matches!(entry.namespace, LoafNamespace::Dependency { .. }) {
+                paths.extend(entry.summary()?.rust_paths.iter().cloned());
+            }
+        }
+        Ok(paths)
+    }
+}
+
+/// Locate a naming-record refusal at its cache, including in-memory compiler facts.
+fn cache_origin(cache: &RustAbiCache) -> std::path::PathBuf {
+    cache
+        .source_path()
+        .map_or_else(|| "Rust type names".into(), Path::to_path_buf)
+}

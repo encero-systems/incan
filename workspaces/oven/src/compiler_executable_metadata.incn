@@ -1,16 +1,14 @@
-"""Read the selected executable format's owner and scope metadata without rebuilding checked bodies."""
+"""Read typed executable owner and scope metadata without rebuilding checked bodies."""
 
-from rust::incan_semantics_core import encode_incan_symbol_identity
-from rust::incan_semantics_core::executable_representation import decode_owner
 from std.primitives.views import MappedFile, MappedView
+from pub::internal_models import CompiledNamespaceValue
 from pub::internal_models.checker_records import decode_owned_namespace_view
 from pub::internal_models.executable_body_wire import (
     OWNER_HEADER_IDENTITY, OWNER_HEADER_NAME, OWNER_HEADER_SCOPE, OWNER_HEADER_SOURCE, OWNER_HEADER_SYMBOL,
-    NamespaceAtom, PreparedWireReader, executable_graph_output_marker, prepare_executable_namespace_reader, prepare_executable_owner_reader,
+    NamespaceAtom, PreparedWireReader, prepare_executable_namespace_reader,
     read_executable_namespace_scopes, read_executable_owner_header,
 )
 from pub::internal_models.executable_scope import complete_scope_digest
-from pub::internal_models.overload_members import scope_output_suffix
 
 
 pub model ExecutableOwnerMetadata:
@@ -23,29 +21,12 @@ pub model ExecutableOwnerMetadata:
     pub scope: Option[str] = None
 
 
-pub def typed_executable_output(path: str) -> bool:
-    """Distinguish the published typed transport from the explicit predecessor handoff."""
-    return path.endswith(executable_graph_output_marker() + ".published" + scope_output_suffix())
-
-
 pub def executable_view(data: bytes) -> Result[MappedView, str]:
     """Borrow authenticated fields from one owned input buffer."""
     file = MappedFile.owned(data)?
     return match file.view(0, file.len()):
         Some(view) => Ok(view)
         None => Err("executable value has no mapped view")
-
-
-pub def typed_owner_reader() -> Result[PreparedWireReader, str]:
-    """Prepare the dictionary once for the caller's owner inventory."""
-    return prepare_executable_owner_reader()
-
-
-pub def selected_owner_metadata_reader(typed: bool) -> Result[Option[PreparedWireReader], str]:
-    """Prepare the typed reader only if the request selected the current executable profile."""
-    if typed:
-        return Ok(Some(typed_owner_reader()?))
-    return Ok(None)
 
 
 pub def typed_owner_metadata(reader: Borrowed[PreparedWireReader], data: bytes) -> Result[ExecutableOwnerMetadata, str]:
@@ -58,26 +39,36 @@ pub def typed_owner_metadata(reader: Borrowed[PreparedWireReader], data: bytes) 
     ))
 
 
-pub def predecessor_owner_metadata(data: bytes) -> Result[ExecutableOwnerMetadata, str]:
-    """Read a predecessor compiler handoff used by explicit legacy fixtures."""
-    decoded = decode_owner(data).map_err((error) => str(error))?
-    symbol = match decoded.body.canonical:
-        Some(canonical) => encode_incan_symbol_identity(canonical)
-        None => ""
-    return Ok(ExecutableOwnerMetadata(identity=decoded.identity, source=decoded.source,
-        name=str(decoded.body.name), symbol=symbol))
-
-
 pub def typed_namespace_reader() -> Result[PreparedWireReader, str]:
     """Prepare the dictionary once for the caller's namespace inventory."""
     return prepare_executable_namespace_reader()
 
 
-pub def namespace_digests(reader: Borrowed[PreparedWireReader], module: str, record: bytes) -> Result[list[str], str]:
-    """Admit the published namespace and extract only its unique, first-use scope addresses."""
+pub def compiled_namespace_digests(
+    reader: Borrowed[PreparedWireReader], namespace: Borrowed[CompiledNamespaceValue],
+) -> Result[list[str], str]:
+    """Read the typed namespace's first-use scope addresses without restoring its declarations."""
+    if len(namespace.published_record) == 0:
+        return executable_scope_digests(reader, namespace.module, executable_view(namespace.body_ir)?)
+    return namespace_digests(reader, namespace.module, namespace.published_record)
+
+
+pub def namespace_digests(
+    reader: Borrowed[PreparedWireReader], module: str, record: bytes,
+) -> Result[list[str], str]:
+    """Read typed executable scope addresses from a published namespace envelope."""
     selected = decode_owned_namespace_view(record).map_err((error) => f"published namespace refused: {error:?}")?
-    fields = read_executable_namespace_scopes(reader, selected.body_ir)?
-    if selected.module != module or metadata_text(fields[0])? != module:
+    if selected.module != module:
+        return Err("published executable namespace disagrees with its source")
+    return executable_scope_digests(reader, module, selected.body_ir)
+
+
+def executable_scope_digests(
+    reader: Borrowed[PreparedWireReader], module: str, body: MappedView,
+) -> Result[list[str], str]:
+    """Admit one typed executable namespace and read its unique digest directory."""
+    fields = read_executable_namespace_scopes(reader, body)?
+    if metadata_text(fields[0])? != module:
         return Err("executable namespace disagrees with its published source")
     mut digests: list[str] = []
     if let NamespaceAtom.Items(values) = fields[1]:

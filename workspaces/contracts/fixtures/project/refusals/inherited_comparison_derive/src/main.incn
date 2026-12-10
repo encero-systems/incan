@@ -1,0 +1,63 @@
+# behavior: An inherited comparison conflicts with a derive that provides the same behavior and names its declaring class (#4180)
+# cli-commands:
+#   check src/main.incn
+#   build src/main.incn
+#   run src/main.incn
+# expect-stdout:
+# expect-stderr-contains:
+#   error[INCAN-T0001]
+#   class 'Child' inherits __eq__ from 'Parent' and derives PartialEq, which both provide the same behavior
+#   class 'Grandchild' inherits __eq__ from 'Parent' and derives Eq, which both provide the same behavior
+#   class 'Grandchild' inherits __ne__ from 'Parent' and derives Eq, which both provide the same behavior
+#   class 'Ordered' inherits __lt__ from 'Ordering' and derives Ord, which both provide the same behavior
+#   class 'Ordered' inherits __le__ from 'Ordering' and derives Ord, which both provide the same behavior
+#   class 'Ordered' inherits __gt__ from 'Ordering' and derives Ord, which both provide the same behavior
+#   class 'Ordered' inherits __ge__ from 'Ordering' and derives Ord, which both provide the same behavior
+#   class 'RustOrdered' inherits __lt__ from 'Ordering' and derives PartialOrd, which both provide the same behavior
+#   class 'LoafGrandchild' inherits __eq__ from 'LoafParent' and derives Eq, which both provide the same behavior
+#   class 'Override' defines __eq__ and derives PartialEq, which both provide the same behavior
+# expect-exit: 1
+
+from base import Ordering
+from pub::comparisons import LoafMiddle
+
+class Parent:
+    pub value: int
+
+    def __eq__(self, other: Self) -> bool:
+        return true
+
+    def __ne__(self, other: Self) -> bool:
+        return false
+
+@derive(PartialEq)
+class Child extends Parent:
+    pub tag: int
+
+class Middle extends Parent:
+    pub tag: int
+
+@derive(Eq)
+class Grandchild extends Middle:
+    pub extra: int
+
+@derive(Ord)
+class Ordered extends Ordering:
+    pub tag: int
+
+@rust.derive(PartialEq, PartialOrd)
+class RustOrdered extends Ordering:
+    pub tag: int
+
+@derive(Eq)
+class LoafGrandchild extends LoafMiddle:
+    pub extra: int
+
+@derive(PartialEq)
+class Override extends Parent:
+    def __eq__(self, other: Self) -> bool:
+        return false
+
+
+def main() -> None:
+    println(Child(value=2, tag=1) == Child(value=1, tag=1))

@@ -20,13 +20,13 @@ use crate::typecheck::receiver_inheritance::{SourceReceivers, has_extension};
 use crate::typecheck::{TypecheckedModules, typecheck_modules};
 use crate::unit::UnitDescription;
 use incan_frontend::ast::{Program, Span};
+use incan_frontend::checker_records::{GraphBodyRecords, GraphNamespaceRecord};
 use incan_frontend::contract_metadata::{
     CanonicalModelBundle, materialize_contract_models, read_project_model_bundles,
 };
 use incan_frontend::hir::build_semantic_module_snapshot_v0;
 use incan_frontend::loaf_index::{LIBRARY_MANIFEST_EXTENSION, LoafIndex};
 use incan_frontend::parsed_module::ParsedModule;
-use incan_frontend::rust_abi_cache::RustAbiCache;
 use incan_frontend::testing_markers::{TestingMarkerSemantics, testing_marker_semantics_from_manifest};
 use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_frontend::{diagnostics, lexer, parser, vocab_desugar_pass};
@@ -34,16 +34,22 @@ use incan_frontend::{diagnostics, lexer, parser, vocab_desugar_pass};
 #[cfg(test)]
 mod static_storage_tests;
 
+mod namespace_bodies;
+pub use namespace_bodies::DeferredNamespace;
+pub(crate) use namespace_bodies::RetainedNamespace;
+use namespace_bodies::{NamespaceBodies, NamespaceBody};
+
 /// Checked products produced by one [`CompilationSession`] analysis pass: each module's checked facts, which Body IR
 /// lowers from, and its portable semantic snapshot, which tooling reads.
 #[derive(Debug, Clone)]
 pub struct CompilationAnalysis {
     pub(crate) imports: Arc<SourceModuleImports>,
     source_receivers: Vec<Option<Arc<SourceReceivers>>>,
+    pub(crate) callable_inputs: crate::body_ir::CallableInputChecks,
     type_info_by_path: BTreeMap<PathBuf, Arc<TypeCheckInfo>>,
     type_info_by_module_path: BTreeMap<Vec<String>, Arc<TypeCheckInfo>>,
     semantic_snapshots_by_path: BTreeMap<PathBuf, incan_semantics_core::SemanticModuleSnapshot>,
-    pub(crate) namespace_body_by_path: BTreeMap<PathBuf, Arc<incan_semantics_core::body_ir::BodyIrModule>>,
+    namespace_bodies: NamespaceBodies,
     pub(crate) namespace_package_roots: BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     lowering_namespaces: Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
 }
@@ -67,9 +73,54 @@ impl CompilationAnalysis {
         &self.semantic_snapshots_by_path
     }
 
-    /// Return a whole-module Body IR record admitted with this source namespace.
-    pub fn namespace_body_for_path(&self, path: &Path) -> Option<&incan_semantics_core::body_ir::BodyIrModule> {
-        self.namespace_body_by_path.get(path).map(Arc::as_ref)
+    /// Release source facts after Body IR construction and checked call settlement.
+    /// Namespace admission and lowering witnesses remain available to graph publication.
+    pub fn release_source_check_facts(&mut self) {
+        self.source_receivers = Vec::new();
+        self.type_info_by_path.clear();
+        self.type_info_by_module_path.clear();
+    }
+
+    /// Identify an authenticated source namespace without reading its executable frame.
+    pub fn namespace_admitted(&self, path: &Path) -> bool {
+        self.namespace_bodies.contains(path)
+    }
+
+    /// Borrow the exact executable frame for a selected source when a consumer needs its body.
+    pub fn namespace_body_for_path(
+        &self,
+        path: &Path,
+    ) -> Result<Option<&incan_semantics_core::body_ir::BodyIrModule>, CliDiagnosticFailure> {
+        self.namespace_bodies.open(path)
+    }
+
+    /// Return the independently authenticated preparation reader of an admitted source namespace.
+    pub fn namespace_planning(
+        &self,
+        path: &Path,
+    ) -> Option<&Arc<dyn incan_frontend::checker_records::NamespacePlanningSource>> {
+        self.namespace_bodies.planning(path)
+    }
+
+    /// Supply the selected payloads to the Body IR consumers and transfer the request's owners if requested.
+    pub(crate) fn read_admitted_namespace_bodies(
+        &self,
+        modules: &[ParsedModule],
+    ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
+        self.namespace_bodies.read_admitted_namespace_bodies(modules)
+    }
+
+    /// Release the selected body handles after transferring the executable payloads to native preparation.
+    pub(crate) fn release_namespace_bodies(&mut self) {
+        self.namespace_bodies.entries.clear();
+    }
+
+    /// Transfer the source declarations to native preparation without opening their selected executables.
+    pub(crate) fn take_namespace_planning_modules(
+        &mut self,
+        modules: &[ParsedModule],
+    ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
+        self.namespace_bodies.take_planning_modules(modules, &self.imports)
     }
 
     /// Project the inheritance demands the native request adds to its ordinary Loaf declaration roots.
@@ -81,7 +132,7 @@ impl CompilationAnalysis {
         ReceiverSelection::collect(
             modules,
             &self.source_receivers,
-            |index| Ok(self.namespace_body_for_path(&modules[index].file_path)),
+            |index| self.namespace_bodies.declarations(&modules[index].file_path),
             package,
         )
     }
@@ -97,13 +148,23 @@ impl CompilationAnalysis {
         selection.validate(
             modules,
             &self.source_receivers,
-            |index| Ok(self.namespace_body_for_path(&modules[index].file_path)),
+            |index| self.namespace_bodies.declarations(&modules[index].file_path),
+            |index| {
+                let source = &modules[index].file_path;
+                let Some(planning) = self.namespace_planning(source) else {
+                    return Ok(None);
+                };
+                planning
+                    .read_preparation()
+                    .map(|facts| Some(facts.receiver_calls.as_slice()))
+                    .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", source.display())))
+            },
             published,
             package,
         )
     }
 
-    /// Return lowering witnesses carried by complete namespaces admitted in this analysis pass.
+    /// Return lowering witnesses from the selected namespace headers.
     pub fn namespace_lowering_inputs(&self) -> impl Iterator<Item = &(incan_semantics_core::CompilerNodeId, String)> {
         self.lowering_namespaces
             .iter()
@@ -122,23 +183,11 @@ impl CompilationAnalysis {
     }
 }
 
-/// Rust facts: the checker's view of the Rust items a unit imports, keyed by path.
-pub type RustFacts = BTreeMap<String, incan_lang::interop::RustItemMetadata>;
-
-/// Where a session reads the Rust facts no ABI cache holds: the compiler's own rustc, over the unit's crates. The
-/// caches answer first; a source is asked only for the paths they leave uncovered, so a crate never has two answers.
-pub trait RustFactsSource: std::fmt::Debug + Send + Sync {
-    /// Facts for `paths`, as one ABI cache whose items decode when a checker reads them.
-    fn facts(&self, paths: &BTreeSet<String>) -> Result<RustAbiCache, String>;
-}
-
-/// Where one session's Rust facts come from: the ABI caches of the crates the unit links, then the source.
+/// The frozen Rust record sets supplied by the selected toolchain.
 #[derive(Debug, Clone, Default)]
 pub struct RustFactsSetup {
-    /// The ABI caches the session reads first, in order.
+    /// The installed record sets, in lookup order.
     pub caches: Vec<PathBuf>,
-    /// Where the facts of paths no cache holds come from, when the caller can read them.
-    pub source: Option<Arc<dyn RustFactsSource>>,
 }
 
 /// Fallback scalar products for a module that enters ordinary checking after namespace selection.
@@ -160,7 +209,6 @@ impl CallableBodySource for BTreeMap<PathBuf, incan_frontend::declaration_interf
 #[derive(Debug, Clone)]
 pub struct CompilationSession {
     /// Where Rust facts no ABI cache holds come from, when the compiler can read them.
-    rust_facts_source: Option<Arc<dyn RustFactsSource>>,
     /// Whether this session checks source metadata without native verification or worker expansion.
     checked_metadata: bool,
     /// Native vocabulary workers and pure responses shared across cloned sessions.
@@ -175,7 +223,7 @@ pub struct CompilationSession {
     callable_body_reuse: Arc<dyn CallableBodySource>,
     /// Graph-selected checker values remain a separate identity-keyed transport and never enter scalar callable-body
     /// products or the compilation-unit description.
-    graph_body_records: incan_frontend::checker_records::GraphBodyRecords,
+    graph_body_records: Arc<GraphBodyRecords>,
     /// The unit's source root, copied from its description.
     pub source_root: PathBuf,
     /// The compiled Loaves the program imports from: its dependencies and the standard packages.
@@ -262,7 +310,6 @@ impl CompilationSession {
                 .map_err(|error| CliError::failure(error.to_string()))?
         };
         Ok(Self {
-            rust_facts_source: None,
             checked_metadata: false,
             vocab_runtime: Arc::default(),
             desugar_diagnostics: Arc::default(),
@@ -277,7 +324,7 @@ impl CompilationSession {
             unit: unit.clone(),
             captured_source_paths: Arc::default(),
             callable_body_reuse: Arc::new(BTreeMap::new()),
-            graph_body_records: incan_frontend::checker_records::GraphBodyRecords::default(),
+            graph_body_records: Arc::default(),
         })
     }
 
@@ -285,8 +332,8 @@ impl CompilationSession {
     ///
     /// Source metadata keeps checked C declarations without probing their native headers and layouts. Local Rust crates
     /// Oven found no admitted facts for are marked, so the checker refuses their imported items.
-    pub fn for_checked_metadata(unit: &UnitDescription, caches: Vec<PathBuf>) -> CliResult<Self> {
-        let mut session = Self::new(unit)?.with_rust_facts(&RustFactsSetup { caches, source: None })?;
+    pub fn for_checked_metadata(unit: &UnitDescription, rust: &RustFactsSetup) -> CliResult<Self> {
+        let mut session = Self::new(unit)?.with_rust_facts(rust)?;
         session.checked_metadata = true;
         let loaves = Arc::make_mut(&mut session.loaves);
         for unadmitted in &unit.unadmitted_rust {
@@ -339,8 +386,8 @@ impl CompilationSession {
     }
 
     /// Install graph-admitted checker values for the record-scoped body boundary of this session's module checks.
-    pub fn set_graph_body_records(&mut self, records: incan_frontend::checker_records::GraphBodyRecords) {
-        self.graph_body_records = records;
+    pub fn set_graph_body_records(&mut self, records: GraphBodyRecords) {
+        self.graph_body_records = Arc::new(records);
     }
 
     /// The compiled Loaves the program imports from.
@@ -348,51 +395,60 @@ impl CompilationSession {
         &self.loaves
     }
 
-    /// Read the Rust facts of the unit's crates from their ABI caches and ask the setup's source for any path they
-    /// leave uncovered.
+    /// Admit the selected toolchain's frozen record sets into the same index used for request-selected Rust facts.
     pub fn with_rust_facts(mut self, setup: &RustFactsSetup) -> CliResult<Self> {
         for cache in &setup.caches {
-            let decoded =
-                LoafIndex::read_rust_abi_cache(cache).map_err(|error| CliError::failure(error.to_string()))?;
-            Arc::make_mut(&mut self.loaves).add_rust_abi_cache(decoded);
+            Arc::make_mut(&mut self.loaves)
+                .admit_rust_abi_cache(cache)
+                .map_err(|error| CliError::failure(error.to_string()))?;
         }
-        Arc::make_mut(&mut self.loaves).declare_rust_crates(self.unit.rust_crates.iter().cloned());
-        self.rust_facts_source = setup.source.clone();
+        let loaves = Arc::make_mut(&mut self.loaves);
+        loaves.declare_rust_crates(self.unit.rust_crates.iter().cloned());
+        loaves.bind_rust_crates(
+            self.unit
+                .externs
+                .iter()
+                .map(|native| (native.name.as_str(), native.path.as_path())),
+        );
         Ok(self)
     }
 
-    /// Before checking: the facts of the Rust paths `modules` import that neither a Loaf nor an ABI cache holds, from
-    /// the session's source. A path the source describes nothing at is absent from its crate, and its import is
-    /// refused. Without a source, an uncovered path keeps no facts and its uses refuse where checked. Manifest
-    /// inventory determines coverage before the caches and source are consulted.
+    /// Bind the record set selected for checking the Rust paths imported by these modules.
     pub fn resolve_rust_facts(&mut self, modules: &[ParsedModule]) -> CliResult<()> {
         self.resolve_rust_facts_for(&imported_rust_paths(modules))
     }
 
-    /// Resolve the already collected exact Rust import paths for this activation.
+    /// Bind the graph's bounded record set after the frozen sets and Loaf facts. Metadata without an admitted set
+    /// diagnoses unavailable imports at their source sites. Read failures in a selected set refuse the request.
     pub(crate) fn resolve_rust_facts_for(&mut self, paths: &BTreeSet<String>) -> CliResult<()> {
         let _invocation = tracing::trace_span!(
             target: "incan::invocation",
             "incan_driver::resolve_rust_facts"
         )
         .entered();
-        if self.checked_metadata && self.unit.rust_facts.is_some() {
-            return self.resolve_admitted_rust_facts(paths);
-        }
-        let Some(source) = self.rust_facts_source.clone() else {
-            return Ok(());
-        };
-        let uncovered = self.uncovered_rust_paths(paths)?;
-        if uncovered.is_empty() {
+        if let Some(selected) = &self.unit.graph_rust_records {
+            let uncovered = self.uncovered_rust_paths(paths)?;
+            let decoded =
+                LoafIndex::read_rust_abi_cache(selected).map_err(|error| CliError::failure(error.to_string()))?;
+            Arc::make_mut(&mut self.loaves).add_rust_fact_cache(&uncovered, decoded);
             return Ok(());
         }
-        let cache = source.facts(&uncovered).map_err(CliError::failure)?;
-        Arc::make_mut(&mut self.loaves).add_rust_fact_cache(&uncovered, Arc::new(cache));
+        if self.checked_metadata {
+            let uncovered = self.uncovered_rust_paths(paths)?;
+            let loaves = Arc::make_mut(&mut self.loaves);
+            for crate_name in uncovered.iter().filter_map(|path| path.split("::").next()) {
+                if loaves.unadmitted_rust(crate_name).is_none() {
+                    loaves.mark_unadmitted_rust(incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(
+                        crate_name,
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
     /// The paths of `paths`, and of stale shipped caches, that no Loaf or ABI cache holds, once every cache read held.
-    fn uncovered_rust_paths(&self, paths: &BTreeSet<String>) -> CliResult<BTreeSet<String>> {
+    pub fn uncovered_rust_paths(&self, paths: &BTreeSet<String>) -> CliResult<BTreeSet<String>> {
         let uncovered = paths
             .iter()
             .cloned()
@@ -403,33 +459,6 @@ impl CompilationSession {
             .validate_demands()
             .map_err(|error| CliError::failure(error.to_string()))?;
         Ok(uncovered)
-    }
-
-    /// Checked metadata starts no native work: the paths no cache holds take the extraction a build of the project
-    /// admitted for the same request, from the facts index Oven placed beside the description. Bindings that only
-    /// identify the old build are withheld from lookup. Without an extraction, each uncovered crate is marked as
-    /// having no admitted facts, and the checker refuses its imported items.
-    fn resolve_admitted_rust_facts(&mut self, paths: &BTreeSet<String>) -> CliResult<()> {
-        let uncovered = self.uncovered_rust_paths(paths)?;
-        if uncovered.is_empty() {
-            return Ok(());
-        }
-        let loaves = Arc::make_mut(&mut self.loaves);
-        match crate::rust_abi::admitted_path_facts(&self.unit, &uncovered) {
-            Some(admitted) => {
-                for name in admitted.withheld {
-                    loaves.mark_unadmitted_rust(incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(&name));
-                }
-                loaves.add_rust_fact_cache(&uncovered, Arc::new(admitted.cache));
-            }
-            None => {
-                for crate_name in uncovered.iter().filter_map(|path| path.split("::").next()) {
-                    let missing = incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(crate_name);
-                    loaves.mark_unadmitted_rust(missing);
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The standard package the program is, when it is one.
@@ -476,106 +505,56 @@ impl CompilationSession {
             crate::typecheck::TypecheckOutput::Full
         };
         let checked = self.typecheck_unit(modules, package, &imports, visit, output)?;
+        Ok(self.analysis_from_checked(modules, imports, collect_semantic_snapshots, checked))
+    }
+
+    /// Assemble the products of the shared checker for consumers of settled source frames.
+    pub(crate) fn analysis_from_checked(
+        &self,
+        modules: &[ParsedModule],
+        imports: Arc<SourceModuleImports>,
+        collect_semantic_snapshots: bool,
+        checked: TypecheckedModules,
+    ) -> CompilationAnalysis {
         let mut lowering_namespaces = checked.lowering_namespaces;
         let mut namespace_package_roots = checked.namespace_package_roots;
-        let mut namespace_bodies = checked.namespace_bodies;
-        self.read_admitted_namespace_bodies(
-            modules,
-            &checked.header_admitted,
-            &mut namespace_bodies,
-            &mut lowering_namespaces,
-            &mut namespace_package_roots,
-        )?;
         let mut type_info_by_path = BTreeMap::new();
         let mut type_info_by_module_path = BTreeMap::new();
         let mut semantic_snapshots_by_path = BTreeMap::new();
-        let mut namespace_body_by_path = BTreeMap::new();
-        for ((module, type_info), namespace_body) in modules.iter().zip(checked.type_infos).zip(namespace_bodies) {
+        let mut namespace_bodies = BTreeMap::new();
+        let selected = checked.namespace_bodies.into_iter().zip(checked.header_admitted);
+        for ((module, type_info), (namespace_body, header)) in modules.iter().zip(checked.type_infos).zip(selected) {
             if collect_semantic_snapshots {
                 let snapshot = build_semantic_module_snapshot_v0(&module.ast, &module.path_segments, &type_info);
                 semantic_snapshots_by_path.insert(module.file_path.clone(), snapshot);
             }
-            let type_info = Arc::new(type_info);
             type_info_by_path.insert(module.file_path.clone(), Arc::clone(&type_info));
             type_info_by_module_path.insert(module.path_segments.clone(), type_info);
-            if let Some(body) = namespace_body {
-                namespace_body_by_path.insert(module.file_path.clone(), Arc::new(body));
+            if let Some(header) = header {
+                namespace_bodies.insert(
+                    module.file_path.clone(),
+                    NamespaceBody::selected(header.source.clone(), header.planning.clone()),
+                );
+                namespace_package_roots.extend(header.package_roots.iter().cloned());
+                lowering_namespaces.push(header);
+            } else if let Some(body) = namespace_body {
+                namespace_bodies.insert(module.file_path.clone(), NamespaceBody::Ready(Arc::new(body)));
             }
         }
-        Ok(CompilationAnalysis {
+        CompilationAnalysis {
             imports,
             source_receivers: checked.source_receivers,
+            callable_inputs: checked.callable_inputs,
             type_info_by_path,
             type_info_by_module_path,
             semantic_snapshots_by_path,
-            namespace_body_by_path,
+            namespace_bodies: NamespaceBodies {
+                entries: namespace_bodies,
+                records: Arc::clone(&self.graph_body_records),
+            },
             lowering_namespaces,
             namespace_package_roots,
-        })
-    }
-
-    /// Read the Body IR, lowering witnesses and package roots of every namespace checking admitted by its header, for
-    /// the consumers that lower them. Checking itself read no frame of these namespaces beyond installed interfaces.
-    fn read_admitted_namespace_bodies(
-        &self,
-        modules: &[ParsedModule],
-        header_admitted: &[bool],
-        bodies: &mut [Option<incan_semantics_core::body_ir::BodyIrModule>],
-        lowering_namespaces: &mut Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
-        package_roots: &mut BTreeSet<incan_semantics_core::CanonicalSymbolId>,
-    ) -> Result<(), CliDiagnosticFailure> {
-        if !header_admitted.contains(&true) {
-            return Ok(());
         }
-        let _invocation = tracing::trace_span!(
-            target: "incan::invocation",
-            "incan_driver::read_admitted_namespace_bodies",
-            modules = header_admitted.iter().filter(|admitted| **admitted).count(),
-        )
-        .entered();
-        for ((module, admitted), body) in modules.iter().zip(header_admitted).zip(bodies.iter_mut()) {
-            if !admitted {
-                continue;
-            }
-            let record = self.admitted_namespace_body(module)?;
-            lowering_namespaces.push(Arc::clone(&record.header));
-            package_roots.extend(record.header.package_roots.iter().cloned());
-            *body = Some(record.body_ir);
-        }
-        Ok(())
-    }
-
-    /// Open exactly the graph frame authorized by an already admitted namespace header.
-    fn admitted_namespace_body(
-        &self,
-        module: &ParsedModule,
-    ) -> Result<incan_frontend::checker_records::GraphNamespaceRecord, CliDiagnosticFailure> {
-        let refused = |message: String| {
-            CliDiagnosticFailure::single(
-                "",
-                "",
-                diagnostics::CompileError::new(message, Span::default()),
-                diagnostics::DiagnosticPhase::Tooling,
-            )
-        };
-        let source = module
-            .file_path
-            .strip_prefix(&self.unit.project_root)
-            .map_err(|_| {
-                refused(format!(
-                    "admitted namespace {} is outside the project",
-                    module.file_path.display()
-                ))
-            })?
-            .to_string_lossy();
-        self.graph_body_records
-            .namespace(&source)
-            .map_err(|error| refused(format!("graph namespace `{source}` refused: {error:?}")))?
-            .ok_or_else(|| {
-                refused(format!(
-                    "graph namespace `{source}` was admitted by its header but has no frame"
-                ))
-            })
     }
 
     /// Validate the same receiver selection as a native request, without demanding the ordinary callable roots of
@@ -592,11 +571,19 @@ impl CompilationSession {
             .map(|_| std::cell::OnceCell::new())
             .collect::<Vec<_>>();
         let namespace = |index: usize| {
-            if checked.header_admitted[index] {
+            if let Some(header) = &checked.header_admitted[index] {
                 retained[index]
-                    .get_or_init(|| self.admitted_namespace_body(&modules[index]))
+                    .get_or_init(|| match &header.planning {
+                        Some(planning) => planning
+                            .read_declarations(
+                                incan_frontend::checker_records::NamespaceDeclarationUse::ReceiverInheritance,
+                            )
+                            .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", header.source))),
+                        None => admitted_namespace_body(&self.graph_body_records, &header.source)
+                            .map(|record| record.body_ir),
+                    })
                     .as_ref()
-                    .map(|record| Some(&record.body_ir))
+                    .map(Some)
                     .map_err(Clone::clone)
             } else {
                 Ok(checked.namespace_bodies[index].as_ref())
@@ -611,7 +598,26 @@ impl CompilationSession {
             &Default::default(),
         )
         .map_err(|error| selection.unavailable(modules, error.to_string()))?;
-        selection.validate(modules, &checked.source_receivers, namespace, &admitted.modules, None)
+        let receiver_calls = |index: usize| {
+            let Some(header) = &checked.header_admitted[index] else {
+                return Ok(None);
+            };
+            let Some(planning) = &header.planning else {
+                return Ok(None);
+            };
+            planning
+                .read_preparation()
+                .map(|facts| Some(facts.receiver_calls.as_slice()))
+                .map_err(|why| namespace_body_refusal(format!("graph namespace {}: {why}", header.source)))
+        };
+        selection.validate(
+            modules,
+            &checked.source_receivers,
+            namespace,
+            receiver_calls,
+            &admitted.modules,
+            None,
+        )
     }
 
     /// Check the unit once and combine retained expansion errors with ordinary diagnostics and warnings.
@@ -865,8 +871,33 @@ impl CompilationSession {
     }
 }
 
+/// Open exactly the graph frame authorized by an already admitted namespace header.
+fn admitted_namespace_body(
+    records: &GraphBodyRecords,
+    source: &str,
+) -> Result<GraphNamespaceRecord, CliDiagnosticFailure> {
+    records
+        .namespace(source)
+        .map_err(|error| namespace_body_refusal(format!("graph namespace `{source}` refused: {error:?}")))?
+        .ok_or_else(|| {
+            namespace_body_refusal(format!(
+                "graph namespace `{source}` was admitted by its header but has no frame"
+            ))
+        })
+}
+
+/// Render a failed namespace read as a tooling error rather than a source refusal.
+fn namespace_body_refusal(message: String) -> CliDiagnosticFailure {
+    CliDiagnosticFailure::single(
+        "",
+        "",
+        diagnostics::CompileError::new(message, Span::default()),
+        diagnostics::DiagnosticPhase::Tooling,
+    )
+}
+
 /// The Rust paths a unit imports directly or names through `@rust.derive`.
-pub(crate) fn imported_rust_paths(modules: &[ParsedModule]) -> BTreeSet<String> {
+pub fn imported_rust_paths(modules: &[ParsedModule]) -> BTreeSet<String> {
     use incan_frontend::ast::{Declaration, DecoratorArg, Expr, ImportKind, Literal};
     let mut paths = BTreeSet::new();
     for module in modules {

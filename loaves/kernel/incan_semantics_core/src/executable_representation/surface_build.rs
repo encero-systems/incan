@@ -1,10 +1,12 @@
 //! Surface index construction: checked candidates, reachability, coverage and declaration projection.
 
 use super::{
-    AdmittedDeclaration, BTreeMap, BTreeSet, Body, BodyIrModule, CanonicalSymbolId, CompilerNodeId, CoverageReason,
-    DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, ExecutableRepresentationError,
-    PublicationSource, PublishedSource, SurfaceIndex, append_trait_fields, linked_layout_codec, publication,
-    source_locations,
+    AdmittedDeclaration, BTreeMap, BTreeSet, Body, BodyIrModule, CanonicalSymbolId, ClassReceiverMembers,
+    CompilerNodeId, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableRepresentationError,
+    PublicationSource, PublishedSource, SurfaceIndex,
+    checked_bodies::CheckedBodies,
+    crumb_projection::{self, Kind},
+    linked_layout_codec, publication, source_locations, trait_fields,
 };
 use crate::{HirSourceSpan, canonical_module_identity};
 
@@ -40,10 +42,22 @@ pub struct PreparedSurface {
     pub bytes: Vec<u8>,
     /// Independent checked receiver section. Ordinary declaration reads never open this section.
     pub receiver_bytes: Vec<u8>,
+    /// Checked bodies that travel with the Loaf as an independently addressed archive.
+    pub checked_bodies: Vec<u8>,
+    /// Consumer-visible declaration dependencies and body digests selected by this publication.
+    pub declaration_facts: BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>,
     /// One native binding per selected static or decorated replacement, in canonical order.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
     /// Public declarations the publisher could not cover, with the original failing form when known.
     pub uncovered: Vec<PublicationRefusal>,
+}
+
+/// Semantic evidence collected before a consumer-visible implementation is separated into an addressed body.
+pub struct ExecutableDeclarationFacts {
+    /// Direct declarations required to check or execute this fragment.
+    pub requirements: BTreeSet<CanonicalSymbolId>,
+    /// Stable semantic digest when consumers compile the declaration's authored implementation.
+    pub body_digest: Option<[u8; 32]>,
 }
 
 /// One public declaration's recorded coverage reason and its producer-side diagnostic position.
@@ -72,13 +86,25 @@ pub struct SurfaceFragments {
 impl SurfaceFragments {
     /// Encode checked fragments once, attaching identities of layouts the native plan actually publishes.
     pub fn encode(
-        self,
+        mut self,
         library: &str,
         package_version: &str,
         public: &BTreeSet<CanonicalSymbolId>,
         linked_layout: Option<LinkedLayoutProducer<'_>>,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
+        compiled_modules: Option<&[BodyIrModule]>,
     ) -> Result<PreparedSurface, ExecutableRepresentationError> {
+        let mut bodies = compiled_modules
+            .map(|modules| CheckedBodies::collect(modules, library))
+            .transpose()?;
+        let declaration_facts = if bodies.is_some() {
+            declaration_facts(&mut self.admitted)?
+        } else {
+            BTreeMap::new()
+        };
+        if let Some(bodies) = &mut bodies {
+            address_implementations(bodies, &mut self.admitted, &mut self.receivers, sources)?;
+        }
         let (bytes, uncovered) = encode_surface(
             library,
             package_version,
@@ -110,13 +136,48 @@ impl SurfaceFragments {
             )?
             .0
         };
+        let checked_bodies = bodies.map(CheckedBodies::finish).transpose()?.unwrap_or_default();
         Ok(PreparedSurface {
             bytes,
             receiver_bytes,
+            checked_bodies,
+            declaration_facts,
             linked_statics: self.linked_statics,
             uncovered,
         })
     }
+}
+
+/// Take the existing portable closure as authority and bind its authored bodies without retaining a second frame.
+fn declaration_facts(
+    admitted: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+) -> Result<BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>, ExecutableRepresentationError> {
+    admitted
+        .iter_mut()
+        .map(|(identity, entry)| {
+            let body_digest = entry
+                .declaration
+                .portable_body_mut()
+                .map(|body| {
+                    let value = crate::semantic_digest::body_semantic_digest(body)
+                        .map_err(|error| malformed(error.to_string()))?;
+                    let value = value
+                        .strip_prefix("sha256:")
+                        .ok_or_else(|| malformed("invalid checked body digest"))?;
+                    let mut digest = [0; 32];
+                    hex::decode_to_slice(value, &mut digest).map_err(|error| malformed(error.to_string()))?;
+                    Ok::<_, ExecutableRepresentationError>(digest)
+                })
+                .transpose()?;
+            Ok((
+                identity.clone(),
+                ExecutableDeclarationFacts {
+                    requirements: entry.requirements.clone(),
+                    body_digest,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Prepare one producer surface. Source-only interfaces cannot promise native storage and keep the original
@@ -137,6 +198,7 @@ pub fn prepare_surface(
         public,
         linked_layout,
         &BTreeMap::new(),
+        native_storage.then_some(modules),
     )
 }
 
@@ -807,7 +869,9 @@ pub(super) fn record_type_context_members(
             | ExecutableDeclaration::Constant(_) => Vec::new(),
             ExecutableDeclaration::TypeAlias(_)
             | ExecutableDeclaration::Static(_)
-            | ExecutableDeclaration::ClassReceiverBodies(_) => Vec::new(),
+            | ExecutableDeclaration::ClassReceiverBodies(_)
+            | ExecutableDeclaration::ClassReceiverMembers(_)
+            | ExecutableDeclaration::CheckedCallable(..) => Vec::new(),
         };
         for member in members {
             declarations.insert(
@@ -864,10 +928,7 @@ fn is_standard_iterator(identity: &CanonicalSymbolId) -> bool {
         })
 }
 
-/// Encode the admitted fragments and the index that addresses them into the framed wire form.
-///
-/// The frame is version, then index length, then index, then payload. A consumer reads the version before anything
-/// else, so it can refuse an interpretation it does not support without having to parse the rest.
+/// Publish an independently readable Crumb index followed by the Crumb declaration records it addresses.
 #[allow(clippy::too_many_arguments)]
 fn encode_surface(
     library: &str,
@@ -884,22 +945,13 @@ fn encode_surface(
     let mut line_indexes = BTreeMap::new();
     for (identity, mut entry) in admitted {
         let witness = linked_layout.and_then(|produce| produce(&mut entry.declaration));
-        let mut encoded = postcard::to_allocvec(&entry.declaration).map_err(|error| malformed(error.to_string()))?;
-        if let Some(body) = entry.declaration.portable_body()
-            && let Some(owner) = canonical_module_identity(&identity)
-            && let Some((owner, source)) = sources.get_key_value(owner.as_str())
-        {
-            let starts = line_indexes
-                .entry(*owner)
-                .or_insert_with(|| source_locations::line_starts(source.text));
-            PublishedSource::from_index(source.file, starts, body.span).append(&mut encoded)?;
-        }
-        if let Some((specialization, version)) = witness {
-            linked_layout_codec::append(&mut encoded, &specialization, &version)?;
-        }
-        if let Some(nominal) = entry.declaration.nominal() {
-            append_trait_fields(&mut encoded, std::slice::from_ref(nominal))?;
-        }
+        let encoded = encode_declaration(
+            &identity,
+            &entry.declaration,
+            witness.as_ref(),
+            sources,
+            &mut line_indexes,
+        )?;
         declarations.insert(
             identity,
             DeclarationCoverage::Covered {
@@ -936,18 +988,87 @@ fn encode_surface(
         declarations,
         implementation,
     };
-    // ---- Envelope: stable version prefix precedes all version-specific content ----
-    let encoded_index = postcard::to_allocvec(&index).map_err(|error| malformed(error.to_string()))?;
-    let mut bytes =
-        postcard::to_allocvec(&EXECUTABLE_REPRESENTATION_VERSION).map_err(|error| malformed(error.to_string()))?;
-    bytes.extend(
-        u64::try_from(encoded_index.len())
-            .map_err(|_| malformed("index length exceeds wire range"))?
-            .to_le_bytes(),
-    );
-    bytes.extend(encoded_index);
+    // ---- Directory: use the same bounded Crumb model in streaming and in-memory readers ----
+    let mut bytes = crumb_projection::write(Kind::Index, &index)?;
+    let _ = crumb_projection::split(&bytes, super::MAX_SURFACE_INDEX_BYTES)?;
     bytes.extend(payload);
     Ok((bytes, uncovered))
+}
+
+/// Place executable frames in the common callable inventory. Declaration and inheritance records carry addresses
+/// and checked requirements, leaving already compiled calls on their small declaration-only frames.
+fn address_implementations(
+    bodies: &mut CheckedBodies<'_>,
+    ordinary: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+    receivers: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+    sources: &BTreeMap<&str, PublicationSource<'_>>,
+) -> Result<(), ExecutableRepresentationError> {
+    let mut line_indexes = BTreeMap::new();
+    for (identity, entry) in ordinary.iter_mut().chain(receivers.iter_mut()) {
+        if entry.declaration.portable_body().is_some() {
+            let range = bodies.project(identity, || {
+                encode_declaration(identity, &entry.declaration, None, sources, &mut line_indexes)
+            })?;
+            entry.declaration = ExecutableDeclaration::CheckedCallable(identity.clone(), range);
+        }
+    }
+    for entry in receivers.values_mut() {
+        let ExecutableDeclaration::ClassReceiverBodies(bundle) = &mut entry.declaration else {
+            continue;
+        };
+        let mut members = BTreeMap::new();
+        for body in std::mem::take(&mut bundle.bodies) {
+            let identity = body
+                .canonical
+                .clone()
+                .ok_or_else(|| malformed("receiver body has no checked identity"))?;
+            let range = bodies.project(&identity, || {
+                encode_declaration(
+                    &identity,
+                    &ExecutableDeclaration::Body(Box::new(body)),
+                    None,
+                    sources,
+                    &mut line_indexes,
+                )
+            })?;
+            members.insert(identity, range);
+        }
+        entry.declaration = ExecutableDeclaration::ClassReceiverMembers(ClassReceiverMembers {
+            owner: bundle.owner.clone(),
+            members,
+            callables: std::mem::take(&mut bundle.callables),
+        });
+    }
+    Ok(())
+}
+
+/// Encode a checked declaration and its producer coordinates when it supplies an instantiable body.
+fn encode_declaration<'source>(
+    identity: &CanonicalSymbolId,
+    declaration: &ExecutableDeclaration,
+    witness: Option<&(String, String)>,
+    sources: &BTreeMap<&'source str, PublicationSource<'_>>,
+    line_indexes: &mut BTreeMap<&'source str, Vec<usize>>,
+) -> Result<Vec<u8>, ExecutableRepresentationError> {
+    let source = if let Some(body) = declaration.portable_body()
+        && let Some(owner) = canonical_module_identity(identity)
+        && let Some((owner, source)) = sources.get_key_value(owner.as_str())
+    {
+        let starts = line_indexes
+            .entry(*owner)
+            .or_insert_with(|| source_locations::line_starts(source.text));
+        Some(PublishedSource::from_index(source.file, starts, body.span))
+    } else {
+        None
+    };
+    let fields = declaration
+        .nominal()
+        .map(|nominal| trait_fields(std::slice::from_ref(nominal)))
+        .unwrap_or_default();
+    if let Some((specialization, version)) = witness {
+        linked_layout_codec::validate(specialization, version)?;
+    }
+    crumb_projection::write(Kind::Declaration, &(declaration, source, witness, fields))
 }
 
 /// Normalize codec and contract errors without coupling this layer to package filesystem diagnostics.

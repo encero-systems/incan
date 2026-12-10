@@ -45,8 +45,6 @@ pub(crate) struct CollectedTest {
 pub(crate) struct CollectedUnit {
     pub(crate) tests: Vec<CollectedTest>,
     pub(crate) sources: Vec<(PathBuf, String)>,
-    /// In a batch, the directory the entry module's logical path is spelled from (`crate::test_batch`).
-    pub(crate) frame: Option<PathBuf>,
 }
 
 /// Collect a test unit using the session's vocabulary and active features; unsupported harness contracts refuse by
@@ -59,7 +57,6 @@ pub(crate) fn collect(unit: &UnitDescription, session: &CompilationSession) -> R
     let mut unit_collected = CollectedUnit {
         tests: Vec::new(),
         sources: Vec::new(),
-        frame: None,
     };
     if unit.kind != UnitKind::Test {
         return Ok(unit_collected);
@@ -77,13 +74,13 @@ pub(crate) fn collect(unit: &UnitDescription, session: &CompilationSession) -> R
         .iter()
         .map(|file| Conftest::chain(file, &context, session))
         .collect::<Result<Vec<Vec<Conftest>>, String>>()?;
-    if batched {
+    let frame = batched.then(|| {
         let conftests = chains.iter().flatten().map(|conftest| conftest.path.as_path());
-        unit_collected.frame = Some(crate::test_batch::frame(&files, conftests));
-    }
+        crate::test_batch::frame(&files, conftests)
+    });
     let mut hosted: Vec<SessionFixture> = Vec::new();
     for (position, (file, conftests)) in files.iter().zip(&chains).enumerate() {
-        let place = unit_collected.frame.as_ref().map(|frame| BatchPlace {
+        let place = frame.as_ref().map(|frame| BatchPlace {
             position,
             files: files.clone(),
             frame: frame.clone(),

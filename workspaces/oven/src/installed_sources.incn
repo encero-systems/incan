@@ -12,6 +12,7 @@ The comparison reads the same evidence the guard does: the producer's recorded s
 """
 
 from std.fs import Path
+from pub::incan_platform.native_source_evidence import SOURCE_PROOFS, recorded_sources_part
 from files import read
 from home_paths import release_directory
 from loaf_local_graph import LocalFacet
@@ -20,11 +21,6 @@ from rust_build import RustBuild, native_artifacts, selected_toolchain
 from rust_freshness import dependency_inputs, recorded_sources, source_paths
 from rust_manifest import rust_facet
 from unit_freshness import fingerprint
-
-# The input proofs of an installed producer, the portable one first; each names its `sources` dimension.
-const PROOFS: FrozenList[str] = ["library.portable-inputs", "library.oven-inputs"]
-const SOURCES_PART: str = "sources "
-
 
 pub def mismatch(differing: list[str]) -> str:
     """The refusal: the rule, the crates it names, and both ways forward."""
@@ -72,6 +68,16 @@ def installed_directory(artifacts: Dict[str, list[str]], name: str) -> Option[Pa
     return Some(Path(artifacts[name][0]).parent())
 
 
+def read_source_proof(directory: Path) -> Result[str, str]:
+    """Read the first available source dimension through Oven's file observation boundary."""
+    for name in SOURCE_PROOFS:
+        proof = directory.joinpath(name)
+        if proof.is_file():
+            if let Some(digest) = recorded_sources_part(read(proof)?):
+                return Ok(digest)
+    return Ok("")
+
+
 pub def built_from(project: Path, directory: Path) -> Result[bool, str]:
     """
     Whether the installed producer in `directory` was built from the sources `project` holds now.
@@ -81,7 +87,7 @@ pub def built_from(project: Path, directory: Path) -> Result[bool, str]:
     3. Missing evidence, or a listed file the project lacks, is no proof that it was.
     """
     # 1. A producer without a recorded source dimension was never proved against any sources.
-    recorded = recorded_sources_part(directory)?
+    recorded = read_source_proof(directory)?
     inventory = directory.joinpath("library.d")
     if recorded == "" or not inventory.is_file():
         return Ok(false)
@@ -98,14 +104,3 @@ pub def built_from(project: Path, directory: Path) -> Result[bool, str]:
                 Ok(sources) =>
                     ledger.save()?
                     return Ok(fingerprint(sorted(sources))? == recorded)
-
-
-def recorded_sources_part(directory: Path) -> Result[str, str]:
-    """The `sources` digest of the first input proof the producer kept; empty when it kept none."""
-    for name in PROOFS:
-        proof = directory.joinpath(name)
-        if proof.is_file():
-            for line in read(proof)?.split("\n"):
-                if line.startswith(SOURCES_PART):
-                    return Ok(line[len(SOURCES_PART):])
-    return Ok("")

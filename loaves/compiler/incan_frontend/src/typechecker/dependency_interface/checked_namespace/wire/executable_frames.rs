@@ -12,6 +12,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+pub mod nominal_planning;
+mod planning_roster;
+
+pub use planning_roster::{
+    NamespaceDefaultRows, encode_namespace_plan_roster, has_deferred_declaration, open_namespace_plan_roster,
+};
+
 /// Borrowed graph provenance captured from the same activation that built this checked owner.
 pub struct ExecutableOwnerInputs<'a> {
     /// Canonical module reached by the checked backend.
@@ -402,6 +409,53 @@ pub fn encode_graph_executable_namespace(
     .map_err(CheckedNamespaceError::Codec)
 }
 
+/// Project the authored declaration tables and frame roster with the same scope directory as the executable.
+///
+/// Statement blocks, panic sites and the lexical scope tree belong to the independently addressed executable.
+/// Parameter defaults remain part of the declaration contract because a different callable can evaluate them.
+pub fn encode_graph_namespace_declarations(
+    source: &str,
+    module: &mut BodyIrModule,
+    scopes: &[Option<String>],
+    slots: &[usize],
+) -> Result<Vec<u8>, CheckedNamespaceError> {
+    let executables = module
+        .bodies
+        .iter_mut()
+        .map(|body| {
+            (
+                std::mem::take(&mut body.block.stmts),
+                std::mem::take(&mut body.panic_facts),
+                std::mem::take(&mut body.scopes),
+            )
+        })
+        .collect::<Vec<_>>();
+    let encoded = encode_graph_executable_namespace(source, module, scopes, slots);
+    for (body, (statements, panics, lexical_scopes)) in module.bodies.iter_mut().zip(executables) {
+        body.block.stmts = statements;
+        body.panic_facts = panics;
+        body.scopes = lexical_scopes;
+    }
+    encoded
+}
+
+/// Restore the declaration projection from a verified planning companion and the selected scope directory.
+pub fn restore_graph_namespace_declarations(
+    value: NamespaceAtom,
+    source: &str,
+    resolve: impl FnMut(&str) -> Result<SharedIdentities, String>,
+) -> Result<BodyIrModule, String> {
+    let module = restore_graph_executable_namespace(value, source, resolve)?;
+    if module
+        .bodies
+        .iter()
+        .any(|body| !body.block.stmts.is_empty() || !body.panic_facts.is_empty())
+    {
+        return Err("namespace declarations contain executable callable statements".into());
+    }
+    Ok(module)
+}
+
 /// Install the exact namespace's independently admitted scope map into each checked owner before lowering. The
 /// resolver's error is the caller's own; a namespace that does not restore converts into it.
 pub fn restore_graph_executable_namespace<E: From<CheckedNamespaceError>>(
@@ -507,5 +561,87 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     })?;
     assert_eq!(reads.len(), packed.values.len());
     assert_eq!(restored, module);
+    let declarations = encode_graph_namespace_declarations(source, &mut module, &packed.digests, &packed.slots)?;
+    let projected = restore_graph_namespace_declarations(
+        internal_models::decode_executable_namespace_frame(&declarations)?,
+        source,
+        |digest| {
+            packed
+                .values
+                .get(digest)
+                .ok_or_else(|| "missing declaration scope".to_owned())
+                .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
+        },
+    )?;
+    let planning = encode_namespace_plan_roster(source, &mut module, &packed, &[])?;
+    let default_rows = NamespaceDefaultRows::open(&planning)?;
+    let native = open_namespace_plan_roster(&planning, source, None, |_, reason, owner| {
+        Err(format!(
+            "native preparation opened full nominal bindings of {owner}: {reason}"
+        ))
+    })?;
+    use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness};
+    for (live, planned) in restored.nominal_declarations.iter().zip(&native.nominal_declarations) {
+        assert_eq!(
+            model_layout_witness(live).map_err(|error| error.to_string())?,
+            model_layout_witness(planned).map_err(|error| error.to_string())?
+        );
+    }
+    for (live, planned) in restored.enum_declarations.iter().zip(&native.enum_declarations) {
+        assert_eq!(
+            enum_layout_witness(live).map_err(|error| error.to_string())?,
+            enum_layout_witness(planned).map_err(|error| error.to_string())?
+        );
+    }
+    let mut receiver = open_namespace_plan_roster(&planning, source, Some("receiver inheritance"), |digest, _, _| {
+        packed
+            .values
+            .get(digest)
+            .ok_or_else(|| "missing planning scope".to_owned())
+            .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
+    })?;
+    verify_planning_defaults(&mut receiver, &default_rows, &planning, source)?;
+    assert_eq!(receiver, projected);
+    let field_default = receiver
+        .nominal_declarations
+        .iter()
+        .find_map(|declaration| declaration.field_default_body.as_deref())
+        .ok_or("missing retained model field defaults")?;
+    assert!(!has_deferred_declaration(field_default));
+    assert_eq!(restored, module, "publication preserves the source's executable");
+    for (declaration, executable) in projected.bodies.iter().zip(&restored.bodies) {
+        assert!(declaration.scopes.is_empty());
+        assert_eq!(declaration.params, executable.params);
+    }
+    Ok(())
+}
+
+/// Rejoin each ordinary default from its exact owner and slot, then compare the declaration projection as a whole.
+#[cfg(test)]
+fn verify_planning_defaults(
+    receiver: &mut BodyIrModule,
+    rows: &NamespaceDefaultRows,
+    defaults: &[u8],
+    source: &str,
+) -> Result<(), String> {
+    use incan_semantics_core::body_ir::CallableParamDefault;
+    let rebindings = crate::body_ir::CallRebindings::new();
+    let mut found = 0;
+    for frame in receiver.bodies.iter_mut().filter(|body| has_deferred_declaration(body)) {
+        for slot in 0..frame.params.len() {
+            let CallableParamDefault::Source(default) = &frame.params[slot].default else {
+                continue;
+            };
+            assert!(default.stmts.is_empty());
+            let restored = rows.read(defaults, frame, slot, source, &rebindings)?;
+            assert!(std::ptr::eq(
+                rows.read(defaults, frame, slot, source, &rebindings)?,
+                restored
+            ));
+            frame.params[slot].default = CallableParamDefault::Source(Box::new(restored.clone()));
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
     Ok(())
 }

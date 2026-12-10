@@ -58,10 +58,7 @@ fn absent_standard_trait_method_preserves_checked_nominal_scope() -> Result<(), 
         .extend_checked_api_exports(package, &api, &[(path, exports)])?;
     manifest.contract_metadata.api = Some(api);
     let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join(format!("{package}.incnlib")),
-        manifest.to_json_string()?,
-    )?;
+    manifest.write_checked_interface(&directory.path().join(format!("{package}.incnlib")))?;
     let entry = LoafIndex::standard(package, directory.path())?;
     let mut consumer = TypeChecker::new();
     consumer.set_loaves(std::sync::Arc::new(LoafIndex::new([entry])?));

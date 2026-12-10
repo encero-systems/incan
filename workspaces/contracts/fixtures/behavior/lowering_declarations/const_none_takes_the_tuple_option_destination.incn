@@ -1,0 +1,11 @@
+# behavior: An annotated const tuple supplies the option type for its None member
+# expect-stdout:
+#   true
+#   1
+
+const PAIR: tuple[Option[int], int] = (None, 1)
+
+def main() -> None:
+    """Read both fields of the constant."""
+    println(PAIR[0] is None)
+    println(PAIR[1])

@@ -1,9 +1,72 @@
 //! Rust path and crate description, primitive types, public items, constructors and path resolution.
 
+use super::item_descriptions::native_size;
 use super::{
     BTreeMap, BTreeSet, DefId, DefKind, HashMap, HashSet, MacroKinds, RustItemKind, RustItemMetadata, RustMacroForm,
     RustMacroInfo, RustTypeInfo, RustVisibility, Ty, TyCtxt, describe, inherent_methods, note_named, trait_impls, ty,
 };
+use rustc_hir::{attrs::CrateType, find_attr};
+use rustc_middle::metadata::ModChild;
+use rustc_span::hygiene::MacroKind;
+use std::cell::Cell;
+
+thread_local! {
+    static SOURCE_CRATE: Cell<Option<DefId>> = const { Cell::new(None) };
+}
+
+/// Expose a source library under its native crate name while its own publication is being extracted.
+pub(super) struct SourceCrate(Option<DefId>);
+
+impl SourceCrate {
+    /// Activate the source crate only for Rust item extraction. Incan's native callees keep their extern bindings.
+    pub(super) fn enter(local: DefId) -> Self {
+        Self(SOURCE_CRATE.with(|active| active.replace(Some(local))))
+    }
+}
+
+impl Drop for SourceCrate {
+    /// End the source crate's visibility when the scoped extraction finishes.
+    fn drop(&mut self) {
+        SOURCE_CRATE.with(|active| active.set(self.0));
+    }
+}
+
+/// Prefer the scoped source crate for its own published name during extraction, preserving ordinary extern lookup.
+pub(super) fn fact_crate_root(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+    SOURCE_CRATE
+        .get()
+        .filter(|root| tcx.crate_name(root.krate).as_str() == name)
+        .or_else(|| crate::native_crates::root(tcx, name))
+}
+
+/// Read the same resolved child table before or after a Rust crate is emitted as metadata.
+pub(super) fn module_children<'tcx>(tcx: TyCtxt<'tcx>, module: DefId) -> &'tcx [ModChild] {
+    match module.as_local() {
+        Some(local) => tcx.module_children_local(local),
+        None => tcx.module_children(module),
+    }
+}
+
+/// Match rustc's metadata encoder, which publishes local procedural macro functions as macro definitions.
+pub(crate) fn native_item_kind(tcx: TyCtxt<'_>, def: DefId) -> DefKind {
+    let kind = tcx.def_kind(def);
+    if kind == DefKind::Fn
+        && let Some(local) = def.as_local()
+        && tcx.crate_types().contains(&CrateType::ProcMacro)
+    {
+        let attrs = tcx.hir_attrs(tcx.local_def_id_to_hir_id(local));
+        if find_attr!(attrs, ProcMacroDerive { .. }) {
+            return DefKind::Macro(MacroKind::Derive.into());
+        }
+        if find_attr!(attrs, ProcMacroAttribute) {
+            return DefKind::Macro(MacroKind::Attr.into());
+        }
+        if find_attr!(attrs, ProcMacro) {
+            return DefKind::Macro(MacroKind::Bang.into());
+        }
+    }
+    kind
+}
 
 /// Describe named paths and bounded signature dependencies, closing unambiguous selected public field layouts
 /// transitively. Field records can be reached through nested Options and collections without a source import of each
@@ -13,11 +76,17 @@ pub(super) fn describe_paths(
     tcx: TyCtxt<'_>,
     paths: &BTreeSet<String>,
     depth: usize,
+    definitions: &mut BTreeMap<String, DefId>,
+    layouts: &mut HashMap<DefId, Vec<super::thread_safety::StoredField>>,
+    name_type: impl Fn(DefId) -> String,
 ) -> BTreeMap<String, RustItemMetadata> {
     let mut facts = BTreeMap::new();
     let mut pending = Vec::new();
+    let mut thread_safety_roots = HashSet::new();
     for path in paths {
-        if let Some(principal) = path.strip_prefix("dyn ") {
+        if let Some(owner) = incan_lang::interop::metadata::rust_thread_safety_owner(path) {
+            thread_safety_roots.extend(resolve(tcx, owner, false));
+        } else if let Some(principal) = path.strip_prefix("dyn ") {
             if let Some(def) = resolve(tcx, principal, false) {
                 pending.push((path.clone(), def));
             }
@@ -33,6 +102,7 @@ pub(super) fn describe_paths(
             if api_item_is_described(&facts, &path) {
                 continue;
             }
+            thread_safety_roots.insert(def);
             if path.starts_with("dyn ") {
                 if let Some(kind) = object_methods(tcx, def, &mut named) {
                     facts.insert(path.clone(), object_method_metadata(path, kind));
@@ -43,7 +113,7 @@ pub(super) fn describe_paths(
                 layout_dependencies(tcx, def)
                     .into_iter()
                     .filter(|dependency| has_selected_native_crate(tcx, *dependency))
-                    .map(|dependency| (visible_path(tcx, dependency), dependency)),
+                    .map(|dependency| (name_type(dependency), dependency)),
             );
             pending.extend(public_associated_constants(tcx, def, &path));
             let metadata = describe(tcx, def, &path, &mut named);
@@ -57,16 +127,24 @@ pub(super) fn describe_paths(
                 let metadata = describe(tcx, constructor, &constructor_path, &mut named);
                 facts.entry(constructor_path).or_insert(metadata);
             }
+            definitions.insert(path.clone(), def);
             facts.insert(path, metadata);
         }
         pending = named
             .into_iter()
             .filter(|def| has_selected_native_crate(tcx, *def))
-            .map(|def| (visible_path(tcx, def), def))
+            .map(|def| (name_type(def), def))
             .filter(|(path, _)| !api_item_is_described(&facts, path))
             .collect();
     }
-    close_api_dependencies(tcx, &mut facts, pending.into_iter().map(|(_, def)| def).collect());
+    close_api_dependencies(
+        tcx,
+        &mut facts,
+        pending.into_iter().map(|(_, def)| def).collect(),
+        &mut thread_safety_roots,
+        definitions,
+    );
+    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots, definitions, layouts);
     facts
 }
 
@@ -76,6 +154,8 @@ pub(super) fn close_api_dependencies(
     tcx: TyCtxt<'_>,
     facts: &mut BTreeMap<String, RustItemMetadata>,
     mut pending: HashSet<DefId>,
+    thread_safety_roots: &mut HashSet<DefId>,
+    definitions: &mut BTreeMap<String, DefId>,
 ) {
     let mut visited = HashSet::new();
     while let Some(def) = pending.iter().next().copied() {
@@ -95,12 +175,14 @@ pub(super) fn close_api_dependencies(
             continue;
         }
         let metadata = describe(tcx, def, &path, &mut pending);
+        thread_safety_roots.insert(def);
         if matches!(metadata.kind, RustItemKind::Trait(_))
             && let Some(kind) = object_methods(tcx, def, &mut pending)
         {
             let object = format!("dyn {path}");
             facts.insert(object.clone(), object_method_metadata(object, kind));
         }
+        definitions.insert(path.clone(), def);
         facts.insert(path, metadata);
     }
 }
@@ -129,14 +211,13 @@ pub(super) fn api_item_is_described(facts: &BTreeMap<String, RustItemMetadata>, 
 pub(super) fn restricted_prefix(tcx: TyCtxt<'_>, path: &str) -> Option<String> {
     let mut segments = path.split("::").peekable();
     let root = segments.next()?;
-    let mut current = crate::native_crates::root(tcx, root)?;
+    let mut current = fact_crate_root(tcx, root)?;
     let mut prefix = root.to_owned();
     while let Some(segment) = segments.next() {
         if tcx.def_kind(current) != DefKind::Mod {
             return None;
         }
-        let child = tcx
-            .module_children(current)
+        let child = module_children(tcx, current)
             .iter()
             .filter(|child| child.ident.name.as_str() == segment)
             .filter_map(|child| child.res.opt_def_id().map(|def| (child, def)))
@@ -166,7 +247,7 @@ pub(super) fn restricted_prefix(tcx: TyCtxt<'_>, path: &str) -> Option<String> {
 /// another version's fields or traits. Use the definition's crate identity, preserving standard-library reexports.
 pub(super) fn has_selected_native_crate(tcx: TyCtxt<'_>, definition: DefId) -> bool {
     let name = tcx.crate_name(definition.krate);
-    crate::native_crates::root(tcx, name.as_str()).is_some_and(|root| root.krate == definition.krate)
+    fact_crate_root(tcx, name.as_str()).is_some_and(|root| root.krate == definition.krate)
 }
 
 /// Collect public field and enum payload owners, including generic arguments, without expanding method signatures.
@@ -196,52 +277,69 @@ pub(super) fn layout_dependencies(tcx: TyCtxt<'_>, def: DefId) -> HashSet<DefId>
 
 /// Every public item of the named crates, under each public module path that reaches it. Standard roots also retain
 /// primitive impl facts, whose scalar carriers have no public item DefId for the module walker.
-pub(super) fn describe_crates(tcx: TyCtxt<'_>, crates: &BTreeSet<String>) -> BTreeMap<String, RustItemMetadata> {
+pub(super) fn describe_crates(
+    tcx: TyCtxt<'_>,
+    crates: &BTreeSet<String>,
+    definitions: &mut BTreeMap<String, DefId>,
+    layouts: &mut HashMap<DefId, Vec<super::thread_safety::StoredField>>,
+) -> BTreeMap<String, RustItemMetadata> {
+    let entries = crates.iter().flat_map(|name| {
+        fact_crate_root(tcx, name)
+            .into_iter()
+            .flat_map(move |root| public_items(tcx, root, name))
+    });
+    let includes_standard = crates
+        .iter()
+        .any(|name| matches!(name.as_str(), "std" | "core" | "alloc"));
+    describe_crate_items(tcx, entries, includes_standard, definitions, layouts)
+}
+
+/// Describe each selected path of a crate's public tree and close its native layout inputs.
+pub(super) fn describe_crate_items(
+    tcx: TyCtxt<'_>,
+    entries: impl IntoIterator<Item = (String, DefId)>,
+    includes_standard: bool,
+    definitions: &mut BTreeMap<String, DefId>,
+    layouts: &mut HashMap<DefId, Vec<super::thread_safety::StoredField>>,
+) -> BTreeMap<String, RustItemMetadata> {
     let mut facts = BTreeMap::new();
     let mut named = HashSet::new();
     let mut described = HashMap::new();
     let mut objects = HashMap::new();
-    for name in crates {
-        let Some(krate) = crate::native_crates::root(tcx, name) else {
+    for (path, def) in entries {
+        if resolve(tcx, &path, false).is_none() {
+            facts.insert(path.clone(), visibility_fence(&path));
             continue;
-        };
-        for (path, def) in public_items(tcx, krate, name) {
-            if resolve(tcx, &path, false).is_none() {
-                facts.insert(path.clone(), visibility_fence(&path));
-                continue;
-            }
-            let template = described
-                .entry(def)
-                .or_insert_with(|| describe(tcx, def, &path, &mut named));
-            let mut metadata = template.clone();
-            metadata.canonical_path = path.clone();
-            let definition = visible_path(tcx, def);
-            metadata.definition_path = (definition != path).then_some(definition);
-            if let RustItemKind::Trait(info) = &mut metadata.kind {
-                info.derive_macro =
-                    resolve(tcx, &path, true).map(|_| RustMacroInfo::with_forms(vec![RustMacroForm::Derive]));
-                if let Some(kind) = objects
-                    .entry(def)
-                    .or_insert_with(|| object_methods(tcx, def, &mut named))
-                {
-                    let object = format!("dyn {path}");
-                    facts.insert(object.clone(), object_method_metadata(object, kind.clone()));
-                }
-            }
-            if matches!(metadata.kind, RustItemKind::Macro(_))
-                && facts
-                    .get(&path)
-                    .is_some_and(|existing: &RustItemMetadata| !matches!(existing.kind, RustItemKind::Macro(_)))
-            {
-                continue;
-            }
-            facts.insert(path, metadata);
         }
+        let template = described
+            .entry(def)
+            .or_insert_with(|| describe(tcx, def, &path, &mut named));
+        let mut metadata = template.clone();
+        metadata.canonical_path = path.clone();
+        let definition = visible_path(tcx, def);
+        metadata.definition_path = (definition != path).then_some(definition);
+        if let RustItemKind::Trait(info) = &mut metadata.kind {
+            info.derive_macro =
+                resolve(tcx, &path, true).map(|_| RustMacroInfo::with_forms(vec![RustMacroForm::Derive]));
+            if let Some(kind) = objects
+                .entry(def)
+                .or_insert_with(|| object_methods(tcx, def, &mut named))
+            {
+                let object = format!("dyn {path}");
+                facts.insert(object.clone(), object_method_metadata(object, kind.clone()));
+            }
+        }
+        if matches!(metadata.kind, RustItemKind::Macro(_))
+            && facts
+                .get(&path)
+                .is_some_and(|existing: &RustItemMetadata| !matches!(existing.kind, RustItemKind::Macro(_)))
+        {
+            continue;
+        }
+        definitions.insert(path.clone(), def);
+        facts.insert(path, metadata);
     }
-    if crates
-        .iter()
-        .any(|name| matches!(name.as_str(), "std" | "core" | "alloc"))
-    {
+    if includes_standard {
         describe_primitives(tcx, &mut facts, &mut named);
         describe_str(tcx, &mut facts, &mut named);
         let element = Ty::new_param(tcx, 0, rustc_span::Symbol::intern("T"));
@@ -265,7 +363,9 @@ pub(super) fn describe_crates(tcx: TyCtxt<'_>, crates: &BTreeSet<String>) -> BTr
             },
         );
     }
-    close_api_dependencies(tcx, &mut facts, named);
+    let mut thread_safety_roots = described.into_keys().collect();
+    close_api_dependencies(tcx, &mut facts, named, &mut thread_safety_roots, definitions);
+    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots, definitions, layouts);
     facts
 }
 
@@ -301,6 +401,8 @@ pub(super) fn describe_str(
     let info = RustTypeInfo {
         methods: inherent_methods(tcx, tcx.incoherent_impls(ty::fast_reject::SimplifiedType::Str), named),
         implemented_traits: trait_impls(tcx, tcx.types.str_, named),
+        native_sized: native_size(tcx, tcx.types.str_, ty::SizedTraitKind::Sized, named),
+        native_meta_sized: native_size(tcx, tcx.types.str_, ty::SizedTraitKind::MetaSized, named),
         ..RustTypeInfo::default()
     };
     publish_primitive(facts, "str", info);
@@ -318,6 +420,8 @@ pub(super) fn describe_primitives(
         let info = RustTypeInfo {
             methods: inherent_methods(tcx, crate::callees::primitive_inherent_impls(tcx, native), named),
             implemented_traits: trait_impls(tcx, native, named),
+            native_sized: native_size(tcx, native, ty::SizedTraitKind::Sized, named),
+            native_meta_sized: native_size(tcx, native, ty::SizedTraitKind::MetaSized, named),
             ..RustTypeInfo::default()
         };
         publish_primitive(facts, name, info);
@@ -391,7 +495,7 @@ pub(super) fn public_items(tcx: TyCtxt<'_>, root: DefId, name: &str) -> Vec<(Str
         if !walked.insert(module) {
             continue;
         }
-        for child in tcx.module_children(module).iter() {
+        for child in module_children(tcx, module) {
             let Some(def) = child.res.opt_def_id() else {
                 continue;
             };
@@ -403,7 +507,7 @@ pub(super) fn public_items(tcx: TyCtxt<'_>, root: DefId, name: &str) -> Vec<(Str
                 continue;
             }
             items.extend(enum_constructors(tcx, def, &child_path));
-            match tcx.def_kind(def) {
+            match native_item_kind(tcx, def) {
                 DefKind::Mod => {
                     items.push((child_path.clone(), def));
                     pending.push((child_path, def));
@@ -477,7 +581,7 @@ pub(super) fn public_associated_constants(tcx: TyCtxt<'_>, owner: DefId, path: &
 pub(crate) fn resolve(tcx: TyCtxt<'_>, path: &str, derive_macro: bool) -> Option<DefId> {
     let mut segments = path.split("::").peekable();
     let root = segments.next()?;
-    let mut current = crate::native_crates::root(tcx, root)?;
+    let mut current = fact_crate_root(tcx, root)?;
     while let Some(segment) = segments.next() {
         let last = segments.peek().is_none();
         if tcx.def_kind(current) != DefKind::Mod {
@@ -495,8 +599,7 @@ pub(crate) fn resolve(tcx: TyCtxt<'_>, path: &str, derive_macro: bool) -> Option
             let (_, selected) = constants.next()?;
             return constants.next().is_none().then_some(selected);
         }
-        let children = tcx
-            .module_children(current)
+        let children = module_children(tcx, current)
             .iter()
             .filter(|child| child.ident.name.as_str() == segment && child.vis.is_public())
             .filter_map(|child| child.res.opt_def_id())
@@ -507,7 +610,7 @@ pub(crate) fn resolve(tcx: TyCtxt<'_>, path: &str, derive_macro: bool) -> Option
                 .copied()
                 .filter(|child| {
                     !derive_macro
-                        || matches!(tcx.def_kind(*child), DefKind::Macro(kinds) if kinds.contains(MacroKinds::DERIVE))
+                        || matches!(native_item_kind(tcx, *child), DefKind::Macro(kinds) if kinds.contains(MacroKinds::DERIVE))
                 })
                 .min_by_key(|child| resolution_rank(tcx.def_kind(*child)))?
         } else {

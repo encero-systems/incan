@@ -1,0 +1,60 @@
+# behavior: list, dictionary, and set mutation reaches the fields and indexed values of static storage (#4275)
+# expect-stdout:
+#   removed
+#   field 2 true
+#   indexed 7 false
+#   changed 8 9
+#   list-root
+#   dict-root
+
+model Bucket:
+    names: list[str]
+    scores: dict[str, int]
+    tags: set[int]
+
+    def summary(self, name: str, tag: int) -> None:
+        println(self.names[0], self.scores[name], self.tags.contains(tag))
+
+    def set_later_score(mut self, score: int) -> None:
+        self.scores.insert("later", score)
+
+model Store:
+    field: Bucket
+    indexed: list[Bucket]
+    keyed: dict[str, Bucket]
+
+    def show(self) -> None:
+        self.field.summary("field", 6)
+        self.indexed[0].summary("indexed", 7)
+        println(self.keyed["row"].names[0], self.keyed["row"].scores["changed"], self.indexed[0].scores["later"])
+
+def bucket() -> Bucket:
+    tags: set[int] = set()
+    return Bucket(names=[], scores={}, tags=tags)
+
+static STORE: Store = Store(field=bucket(), indexed=[bucket()], keyed={"row": bucket()})
+static ROWS: list[Bucket] = [bucket()]
+static GROUPS: dict[str, Bucket] = {"row": bucket()}
+
+def main() -> None:
+    STORE.field.names.reserve(2)
+    STORE.field.names.extend(["field", "removed"])
+    println(STORE.field.names.pop())
+    STORE.field.scores.insert("discard", 1)
+    STORE.field.scores.clear()
+    STORE.field.scores.insert("field", 2)
+    STORE.field.tags.add(6)
+    STORE.indexed[0].names.append("indexed")
+    STORE.indexed[0].tags.add(7)
+    STORE.indexed[0].tags.clear()
+    STORE.indexed[0].scores["indexed"] = 7
+    STORE.indexed[0].set_later_score(9)
+    STORE.keyed["row"].names = ["original"]
+    STORE.keyed["row"].names[0] = "changed"
+    STORE.keyed["row"].scores["changed"] = 8
+    STORE.show()
+    ROWS[0].names = ["original"]
+    ROWS[0].names[0] = "list-root"
+    GROUPS["row"].names.append("dict-root")
+    println(ROWS[0].names[0])
+    println(GROUPS["row"].names[0])

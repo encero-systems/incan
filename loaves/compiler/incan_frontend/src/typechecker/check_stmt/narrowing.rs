@@ -50,7 +50,7 @@ impl TypeChecker {
             if !matches!(expected, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) {
                 self.require_copyable_static_value(e, &return_ty);
             }
-            self.allow_body_ir_empty_list_return(e, &expected);
+            self.allow_body_ir_empty_collection_return(e, &expected);
             self.record_value_destination_if_compatible(e.span, &return_ty, &expected);
             if matches!(expected, ResolvedType::Function(..)) {
                 self.check_capturing_return(e);
@@ -402,7 +402,7 @@ impl TypeChecker {
         self.apply_branch_refinements(incoming_refinements);
 
         let cond_ty = self.check_expr(expr);
-        self.validate_truthiness_condition(&cond_ty, expr.span);
+        self.validate_truthiness_condition(&cond_ty, expr);
         self.available_c_abi_output_slots
             .extend(self.c_abi_output_slots_available_for_condition(expr));
         let true_narrowing = self.condition_branch_narrowing(expr);

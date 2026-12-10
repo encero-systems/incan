@@ -49,6 +49,18 @@ pub fn editor_loaves(unit: &UnitDescription) -> CliResult<EditorLoaves> {
     Ok(loaves)
 }
 
+/// Read a compiled dependency's selected callable through the same admission used by editor checks.
+pub fn editor_callable_signature(
+    unit: &UnitDescription,
+    library: &str,
+    module: &[String],
+    name: &str,
+) -> CliResult<Option<String>> {
+    let session = CompilationSession::new(unit)?;
+    incan_frontend::checked_document::editor_loaves::callable_signature(session.loaves(), library, module, name)
+        .map_err(|error| CliError::failure(error.to_string()))
+}
+
 /// The files identities point into, named as the check's diagnostics name files: every collected module, and every
 /// published module of a Loaf whose sources sit beside its artifacts.
 ///

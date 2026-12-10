@@ -516,6 +516,30 @@ fn format_error_at_sources<'a>(
         "{bold}{kind_color}{heading}{reset}{bold}: {message}{reset}\n",
         message = crate::source_security::escape_bidirectional_controls(&error.message),
     );
+    let primary_label = error.primary_label().or_else(|| {
+        error
+            .related_spans()
+            .iter()
+            .find(|related| related.span == error.span)
+            .map(|related| related.label.as_str())
+    });
+    let mut annotations = vec![SourceAnnotation {
+        span: error.span,
+        label: primary_label,
+        style: SourceAnnotationStyle::Primary,
+    }];
+    annotations.extend(
+        error
+            .related_spans()
+            .iter()
+            .filter(|related| related.span != error.span)
+            .map(|related| SourceAnnotation {
+                span: related.span,
+                label: Some(related.label.as_str()),
+                style: SourceAnnotationStyle::Related,
+            }),
+    );
+    render_source_annotations(&mut out, file_name, source, &mut annotations, kind_color, cyan, reset);
     if let Some(excerpt) = excerpt {
         match excerpt {
             SourceExcerpt::Text {
@@ -565,30 +589,6 @@ fn format_error_at_sources<'a>(
             None => unresolved.push(related),
         }
     }
-    let primary_label = error.primary_label().or_else(|| {
-        error
-            .related_spans()
-            .iter()
-            .find(|related| related.span == error.span)
-            .map(|related| related.label.as_str())
-    });
-    let mut annotations = vec![SourceAnnotation {
-        span: error.span,
-        label: primary_label,
-        style: SourceAnnotationStyle::Primary,
-    }];
-    annotations.extend(
-        error
-            .related_spans()
-            .iter()
-            .filter(|related| related.span != error.span)
-            .map(|related| SourceAnnotation {
-                span: related.span,
-                label: Some(related.label.as_str()),
-                style: SourceAnnotationStyle::Related,
-            }),
-    );
-    render_source_annotations(&mut out, file_name, source, &mut annotations, kind_color, cyan, reset);
     for note in error.notes() {
         out.push_str(&format!(
             "  {cyan}= note:{reset} {}\n",

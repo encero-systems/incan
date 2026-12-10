@@ -95,7 +95,6 @@ pub from rust::incan_mir_plan_native import (
     fold_inventories,
     decode_record_plan,
     encode_entry_binding,
-    record_plan_products,
     WirePositions,
     PositionChange,
     encode_checked_layout,
@@ -107,7 +106,6 @@ from rust::incan_mir_plan_native import (
     decode_product as native_decode_product,
     encode_product as native_encode_product,
     encode_record_plan as native_encode_record_plan,
-    encode_record_plan_products as native_encode_record_plan_products,
     product_nominals as native_product_nominals,
     transform_product_positions as native_transform_product_positions,
 )
@@ -155,6 +153,7 @@ pub from rust::incan_mir_plan_native import (
     PARTIAL_MODULE_NOTE,
     PLAN_MODULE_FAMILY,
     PLAN_MODULE_PAGE,
+    PLAN_MODULE_REUSE_REPORT,
     PLAN_MODULE_SELECTION_PAGE,
     POSITIONED_MODULE_PAGE,
     REPOSITION_MODULE_PAGE,
@@ -169,6 +168,7 @@ pub from rust::incan_mir_plan_native import (
     decode_plan_module_selection,
     decode_whole_module_admission,
     encode_plan_module,
+    encode_plan_module_with_reuse,
     encode_whole_module_admission,
 )
 from std.fs import Path
@@ -222,15 +222,6 @@ pub def transform_product_positions(
 pub def encode_record_plan(plan: Borrowed[Plan]) -> Result[bytes, str]:
     """Encode one complete plan or explicitly refuse a field the codec cannot preserve."""
     return native_encode_record_plan(plan)
-
-
-pub def encode_record_plan_products(
-    plan: Borrowed[Plan],
-    functions: list[bytes],
-    references: list[list[NominalReference]] = [],
-) -> Result[bytes, str]:
-    """Encode a complete interface while retaining its keyed function-product bytes in declaration order."""
-    return native_encode_record_plan_products(plan, functions, references)
 
 
 pub def read_module_admission(path: Path) -> Result[AdmittedModule, str]:

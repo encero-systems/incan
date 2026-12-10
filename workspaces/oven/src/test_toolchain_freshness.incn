@@ -79,7 +79,7 @@ pub def test_toolchain_change_rekeys_every_unit() -> Result[None, str]:
     first_sdk = sdk_settings_identity(settings)?
     write(settings, "sdk two")?
     assert sdk_settings_identity(settings)? != first_sdk
-    mut library = setup.unit
+    mut library = setup.unit.clone()
     library.kind = "library"
     library.c_headers = []
     assert unit_compiler_identity(library, "compiler", "sdk one")? == unit_compiler_identity(
@@ -87,21 +87,21 @@ pub def test_toolchain_change_rekeys_every_unit() -> Result[None, str]:
         "compiler",
         "sdk two",
     )?
-    mut program = library
+    mut program = library.clone()
     program.kind = "program"
     assert unit_compiler_identity(program, "compiler", "sdk one")? != unit_compiler_identity(
         program,
         "compiler",
         "sdk two",
     )?
-    mut test = library
+    mut test = library.clone()
     test.kind = "test"
     assert unit_compiler_identity(test, "compiler", "sdk one")? != unit_compiler_identity(test, "compiler", "sdk two")?
     mut c_abi = library
     c_abi.c_headers = ["include/library.h"]
     assert unit_compiler_identity(c_abi, "compiler", "sdk one")? != unit_compiler_identity(c_abi, "compiler", "sdk two")?
     first = compiler_fingerprint(setup.toolchain)?
-    mut pinned = setup.unit
+    mut pinned = setup.unit.clone()
     pinned.selected_toolchain = Some(setup.toolchain)
     assert json_text(pinned.to_json())? == json_text(setup.unit.to_json())?
     assert compiler_fingerprint(setup.toolchain)? == first
@@ -115,7 +115,7 @@ pub def test_toolchain_change_rekeys_every_unit() -> Result[None, str]:
     write(Path(setup.toolchain.rust_abi[0]), "abi two, other facts")?
     abi = compiler_fingerprint(setup.toolchain)?
     assert abi != runtime
-    mut recorded = setup.toolchain
+    mut recorded = setup.toolchain.clone()
     lock = scratch.path().joinpath("selected.json")
     write(lock, "first producer closure")?
     recorded.registry_lock = lock.0
@@ -123,7 +123,7 @@ pub def test_toolchain_change_rekeys_every_unit() -> Result[None, str]:
     assert selected == abi
     write(lock, "other producer closure")?
     assert compiler_fingerprint(recorded)? == selected
-    mut moved = setup.toolchain
+    mut moved = setup.toolchain.clone()
     moved.sysroot = "/rust/1.98.0-x86_64-unknown-linux-gnu"
     moved.target = "x86_64-unknown-linux-gnu"
     assert compiler_fingerprint(moved)? != abi
@@ -165,11 +165,11 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
         unit,
         scratch.joinpath("stage"),
     )?
-    assert portable.get("source") == None, "a source-free producer gained an empty source archive"
-    assert portable.get("checksum") == None, "a source-free producer gained an empty source checksum"
+    assert portable.get("source") is None, "a source-free producer gained an empty source archive"
+    assert portable.get("checksum") is None, "a source-free producer gained an empty source checksum"
 
     digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    mut checksum_only = unit
+    mut checksum_only = unit.clone()
     checksum_only.source_digest = digest
     identified = portable_registry_unit(
         scratch.joinpath("registry/closure.json"),
@@ -177,12 +177,12 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
         checksum_only,
         scratch.joinpath("stage"),
     )?
-    assert identified.get("source") == None, "a checksum-only producer gained a source archive"
+    assert identified.get("source") is None, "a checksum-only producer gained a source archive"
     assert required_text(identified, "checksum")? == digest
 
     archive = scratch.joinpath("registry/legacy.loaf")
     write(archive, "legacy source archive")?
-    mut sourced = unit
+    mut sourced = unit.clone()
     sourced.source_archive = archive.0
     sourced.source_digest = digest
     staged = portable_registry_unit(
@@ -194,7 +194,7 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
     assert required_text(staged, "source")? == ("sources/sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.loaf")
     assert required_text(staged, "checksum")? == digest
 
-    mut missing = unit
+    mut missing = unit.clone()
     missing.source_archive = archive.0
     match portable_registry_unit(scratch.joinpath("registry/closure.json"), document, missing, scratch.joinpath("stage")):
         Ok(_) => return Err("a source archive without its checksum reached the portable registry")
@@ -216,7 +216,7 @@ def check_compiler_probes(scratch: Path, toolchain: Toolchain) -> Result[None, s
     rustc = scratch.joinpath("rust").joinpath("bin").joinpath("rustc")
     probing_rustc(rustc, probes, "1.98.0")?
     settled(rustc)?
-    mut probing = toolchain
+    mut probing = toolchain.clone()
     probing.sysroot = scratch.joinpath("rust").0
     probing.target = ""
     first = compiler_fingerprint(probing)?
@@ -368,6 +368,11 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     assert selected.registry == "loaves.pub"
     locked = toolchain_entry(selected, [selected], [], {}, "aarch64-apple-darwin")?
     assert locked.registry == "loaves.pub", f"lock registry: {locked.registry}"
+    return check_registry_generation(scratch, closure, first, toolchain)
+
+
+def check_registry_generation(scratch: Path, closure: Path, first: RegistryUnit, toolchain: Toolchain) -> Result[None, str]:
+    """Reuse the completed typed page until the closure or its compiler selection changes."""
     # 2. The exact typed page answers without a closure or completion JSON document.
     selection = completion_selection(rust_compiler(toolchain))?
     observed = observe(closure)?

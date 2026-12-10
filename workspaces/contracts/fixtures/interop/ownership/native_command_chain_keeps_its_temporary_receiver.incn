@@ -1,0 +1,11 @@
+# behavior: Chained Rust Command calls can use the mutable borrow of a temporary within its statement
+# expect-stdout:
+#   5
+
+from rust::std::process import Command
+
+def main() -> None:
+    program = "incan"
+    name = program
+    count = Command.new(name).arg("check").get_program().len()
+    println(count)

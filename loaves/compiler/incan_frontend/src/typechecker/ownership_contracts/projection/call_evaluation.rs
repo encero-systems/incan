@@ -18,14 +18,11 @@ pub(super) fn validate_invocation_events(
     declaration_order: bool,
 ) -> Result<(), &'static str> {
     let mut end = None;
-    let mut loans = Vec::new();
     match (invocation.receiver, &invocation.receiver_evaluation) {
         (Some(loan), Some(evaluation)) => {
             let source = graph.loans.get(loan.0).ok_or("receiver loan is absent")?;
             validate_evaluation(graph, source.span, evaluation, Some(&source.source), Some(loan), None)?;
             end = Some(evaluation.end_node);
-            loans.extend(&invocation.receiver_dependencies);
-            loans.push(loan);
         }
         (None, Some(evaluation)) if invocation.receiver_owned => {
             let receiver_span = graph
@@ -55,7 +52,6 @@ pub(super) fn validate_invocation_events(
                 None,
                 access,
             )?;
-            loans.extend(&invocation.receiver_dependencies);
             end = Some(evaluation.end_node);
         }
         (None, None) => {}
@@ -94,7 +90,6 @@ pub(super) fn validate_invocation_events(
             return Err("argument evaluation intervals are not consecutive");
         }
         end = Some(argument.evaluation.end_node);
-        loans.extend(argument.loan);
         // Resolve the expression type as well as the selected parameter: a corrupt slot cannot change Copy
         // semantics even when the declaration's public access tag happens to agree.
         if argument.loan.is_none() && argument.source.is_some() {
@@ -111,6 +106,7 @@ pub(super) fn validate_invocation_events(
     if end.is_some_and(|previous| previous + 1 != invocation.completion_node) {
         return Err("invocation completes before all input evaluations");
     }
+    let loans = graph.invocation_loan_uses(invocation);
     if loans.len() != invocation.final_accesses.len() {
         return Err("invocation final loan uses are incomplete");
     }
@@ -192,12 +188,13 @@ fn contains(outer: HirSourceSpan, inner: HirSourceSpan) -> bool {
 }
 
 impl CheckedInputBody<'_> {
-    /// Reconstruct fixed argument association from the AST and selected canonical parameters. Persisted vector
-    /// order and source spans alone cannot authorize another written argument or a different physical owner.
+    /// Reconstruct fixed argument association from the AST and selected canonical parameters. The binary right
+    /// operand supplies slot zero directly. Stored spans alone cannot authorize a different argument or owner.
     pub(super) fn validate_call_expression(
         &self,
         span: HirSourceSpan,
         arguments: &[CallArg],
+        right_operand: Option<&Spanned<Expr>>,
     ) -> Result<(), &'static str> {
         let call = self
             .facts
@@ -210,10 +207,11 @@ impl CheckedInputBody<'_> {
             .invocations
             .get(&span)
             .ok_or("selected call has no retained evaluation")?;
-        let mut paired = TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments)
-            .into_iter()
-            .enumerate()
-            .collect::<Vec<_>>();
+        let pairs = match right_operand {
+            Some(right) => vec![(right, Some(0))],
+            None => TypeChecker::arguments_with_parameter_slots(&call.parameters, arguments),
+        };
+        let mut paired = pairs.into_iter().enumerate().collect::<Vec<_>>();
         if call.kind != super::super::InputCallKind::Indirect && invocation.receiver_evaluation.is_none() {
             paired.sort_by_key(|(_, (_, slot))| *slot);
         }
@@ -282,12 +280,15 @@ impl CheckedInputBody<'_> {
         Ok(())
     }
 
-    /// Resolve ordinary owners and explicit aliases through existing checked binding and field identities.
+    /// Resolve ordinary owners and explicit aliases through checked bindings, nominal fields, and tuple slots.
     pub(super) fn call_place(
         &self,
         expression: &Spanned<Expr>,
     ) -> Result<Option<(flow::Place, Option<flow::LoanId>)>, &'static str> {
         if self.facts.immutable_ownership_value(expression) {
+            return Ok(None);
+        }
+        if super::super::source::call_results::call_result_projection(self.facts, expression).is_some() {
             return Ok(None);
         }
         match &expression.node {
@@ -298,7 +299,11 @@ impl CheckedInputBody<'_> {
                     .ok_or("input place has no canonical identity")?;
                 // A closure local holds its closure value; its loan is the captured borrow, not an alias.
                 if let Some(id) = self.graph.local_loans.get(identity)
-                    && !self.graph.closures.values().any(|closure| &closure.local == identity)
+                    && !self
+                        .graph
+                        .closures
+                        .values()
+                        .any(|closure| closure.local.as_ref() == Some(identity))
                 {
                     let loan = self.graph.loans.get(id.0).ok_or("input alias loan is absent")?;
                     return Ok(Some((loan.source.clone(), Some(*id))));
@@ -323,9 +328,9 @@ impl CheckedInputBody<'_> {
             }
             Expr::Field(base, _) => {
                 let (mut place, through) = self.call_place(base)?.ok_or("input field has no stored owner")?;
-                let field = super::super::source::call_results::stored_projection_identity(self.facts, expression)
+                let fields = super::super::source::call_results::stored_field_projections(self.facts, expression)
                     .ok_or("input field has no canonical declaration")?;
-                place.projection.push(flow::Projection::Field(field.clone()));
+                place.projection.extend(fields);
                 Ok(Some((place, through)))
             }
             Expr::Index(base, index) => {

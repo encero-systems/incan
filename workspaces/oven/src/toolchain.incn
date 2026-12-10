@@ -7,7 +7,7 @@ Its description is `toolchain.json` (`incan.toolchain/1`) in the generation the 
 - `sysroot`: the pinned Rust toolchain the compiler was built against. The compiler verifies the match by content
   (its `rustc -vV` output and `rustc_driver` library bytes), so any location of the same compiler is accepted. An
   installed toolchain names its `sysroot` link, which points at the machine's Rust installation.
-- `rust_abi`: the ABI caches of the toolchain's Rust crates (`std`, `core`, `alloc`): the Rust facts checking reads.
+- `rust_abi`: the checked Rust library publications of the toolchain's Rust crates (`std`, `core`, `alloc`).
 - `externs`: the crates every unit may name, each `{"name", "path"}`: the runtime and its support crates. An explicit
   manifest dependency takes precedence over a support crate's ambient alias. Packed references also carry
   `unit_identity` and `payload_digest` for admission without deriving a producer identity from its bytes.
@@ -22,7 +22,7 @@ Its description is `toolchain.json` (`incan.toolchain/1`) in the generation the 
 - `closure_anchors`: this compiler accepts `--toolchain-root` and `--bakery-root` and publishes anchored native
   closures. Its absence keeps those options away from a driver that predates them, as in a release's source closure,
   which the preceding release's driver builds.
-- `graph_executable_crumb` enables typed checked owner and namespace values with snapshot-bound scope records.
+- `graph_executable_crumb` must be true for typed checked owners and namespaces with snapshot-bound scope records.
 - `targets`: the targets this release supports besides its host (RFC 163); a cross build selects one with `--target`.
 - `target`, in a target support component (`targets/<triple>/toolchain.json`): the triple it compiles for. Its `driver`
   and `sysroot` are the host's; its natives, standard Loaves, registry closure and ABI caches are the target's.
@@ -49,6 +49,7 @@ from json_fields import array, field, strings, text_field, required_items, requi
 from native_closure_input import NativeClosureInput
 from compiler_record_admission import CompilerRecordPin
 pub from toolchain_types import NativeCrate, Toolchain
+from toolchain_types import GRAPH_EXECUTABLE_FIELD, GRAPH_EXECUTABLE_REQUIRED
 from payload_types import PayloadAdmission
 from unit_publication import (
     import_payload,
@@ -57,9 +58,9 @@ from unit_publication import (
     verified_payload,
     relocate_payload,
 )
-from compiler_facts import FactAdmission, admit_fact, retire_facts, verified_fact, relocate_fact
+from compiler_facts import FactAdmission, admit_fact, retire_facts, verified_fact, relocate_fact, rust_fact_files
 from apple_sdk import selected_sdk
-from std.environ import get_or
+from request_environment import get_or
 from jec import begin, record
 from installation_codec import Installation
 from installation_capability import DriverCapabilityIntake, DriverCapabilityProof
@@ -90,7 +91,8 @@ pub def prepare_installation(directory: Path) -> Result[tuple[Toolchain, Install
     paths = admit_toolchain(document, directory)?
     admit_compiler_facts(toolchain)?
     payloads = [(path.0[len(directory.0) + 1:], verified_payload(path)?) for path in paths]
-    facts = [(path[len(directory.0) + 1:], verified_fact(Path(path))?) for path in [toolchain.driver] + toolchain.rust_abi]
+    files = [toolchain.driver] + rust_fact_files(toolchain.rust_abi)
+    facts = [(path[len(directory.0) + 1:], verified_fact(Path(path))?) for path in files]
     return Ok((toolchain, InstallationAdmission(payloads=payloads, facts=facts)))
 
 
@@ -155,11 +157,16 @@ pub def installed_versions(carrier: Path) -> Result[list[str], str]:
 pub def installed_libraries() -> Result[list[Path], str]:
     """
     The native libraries the selected installation links into builds, which collection keeps whatever project
-    registered them; a home with nothing installed links none.
+    registered them. Read the selected page, or its installation description if the home has yet to admit it.
+    Retention inspection never admits an installation as a side effect.
     """
-    if not toolchain_directory()?.joinpath("toolchain.json").is_file():
+    selected = toolchain_directory()?
+    if not selected.joinpath("toolchain.json").is_file():
         return Ok([])
-    return Ok([Path(native.path) for native in load_toolchain()?.externs])
+    directory = io_result(selected.resolve())?
+    if let Some(page) = recall_installation(directory)?:
+        return Ok([Path(native.path) for native in page.toolchain.select().externs])
+    return Ok([Path(native.path) for native in parsed_without_admission(directory)?.externs])
 
 
 pub def load_toolchain_at(directory: Path) -> Result[Toolchain, str]:
@@ -278,6 +285,8 @@ def parsed_toolchain(directory: Path) -> Result[tuple[Toolchain, JsonValue], str
 
 pub def described_toolchain(document: JsonValue, directory: Path) -> Result[Toolchain, str]:
     """The toolchain a description names, located in `directory`, without admitting anything it names."""
+    if not optional_flag(document, GRAPH_EXECUTABLE_FIELD).map_err((_) => GRAPH_EXECUTABLE_REQUIRED)?:
+        return Err(GRAPH_EXECUTABLE_REQUIRED)
     return toolchain_of(document, directory).map_err((failed) => f"`{".".join(failed)}` is missing or malformed")
 
 
@@ -312,7 +321,7 @@ def retire_legacy_admission(directory: Path) -> Result[None, str]:
 pub def admit_compiler_facts(toolchain: Toolchain) -> Result[None, str]:
     """Admit compiler, Rust fact caches and SDK settings before any unit asks for their content identities."""
     clock = begin()
-    for path in [toolchain.driver] + toolchain.rust_abi:
+    for path in [toolchain.driver] + rust_fact_files(toolchain.rust_abi):
         admit_fact(Path(path))?
     compiler = Path(toolchain.sysroot).joinpath("bin/rustc")
     if compiler.is_file():
@@ -338,11 +347,11 @@ def admit_toolchain(document: JsonValue, directory: Path) -> Result[list[Path], 
     # 1. Packed native references carry both identities even when their registry store is read-only.
     for native in required_items(document, "externs")?:
         path = Path(located(directory, required_text(native, "path")?))
-        if native.get("unit_identity") != None:
+        if native.get("unit_identity") is not None:
             import_payload(path, required_text(native, "unit_identity")?, required_text(native, "payload_digest")?)?
         elif record_path(path).is_file():
             import_publication(path)?
-        if native.get("unit_identity") != None or record_path(path).is_file():
+        if native.get("unit_identity") is not None or record_path(path).is_file():
             paths[path.0] = path
         for artifact in admit_provider(path.parent())?:
             paths[artifact.0] = artifact
@@ -388,7 +397,7 @@ def admit_registry(document: JsonValue, directory: Path) -> Result[list[Path], s
         declared = required_text(native, "path")?
         artifact = Path(located(closure_root, declared))
         mut expected = ""
-        if native.get("payload_digest") != None:
+        if native.get("payload_digest") is not None:
             expected = required_text(native, "payload_digest")?
         import_payload(artifact, identity, expected)?
         # A compiler home links the installed registry. Published native dependencies can address the same
@@ -466,14 +475,12 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             captured_source_inputs=optional_flag(document, "captured_source_inputs")?,
             worker_protocol_crumb=optional_flag(document, "worker_protocol_crumb")?,
             unit_descriptor_crumb=optional_flag(document, "unit_descriptor_crumb")?,
-            graph_executable_crumb=optional_flag(document, "graph_executable_crumb")?,
             compiler_record_export_crumb=optional_flag(document, "compiler_record_export_crumb")?,
             namespace_references=optional_flag(document, "namespace_references")?,
             retain_checked_modules=optional_flag(document, "retain_checked_modules")?,
             editor_document=optional_flag(document, "editor_document")?,
             unit_descriptor_schema=optional_text(document, "unit_descriptor_schema")?,
             console="",
-            worker_generation="",
             native_closures=NativeClosureInput(),
             registry_lock=optional_path(document, "registry_lock", directory)?,
             c_compiler=optional_path(document, "c_compiler", directory)?,
@@ -494,7 +501,7 @@ def optional_compiler_records(document: JsonValue, directory: Path) -> Result[Op
             if root == "" or digest == "":
                 return Err(["compiler_records"])
             mut top = ""
-            if value.get("directory") != None:
+            if value.get("directory") is not None:
                 top = text_field(value, "directory", ["compiler_records"])?
                 if top == "":
                     return Err(["compiler_records", "directory"])
@@ -503,7 +510,7 @@ def optional_compiler_records(document: JsonValue, directory: Path) -> Result[Op
 
 def optional_path(document: JsonValue, key: str, directory: Path) -> Result[str, list[str]]:
     """Locate an optional recorded input without treating an empty path as the toolchain directory."""
-    if document.get(key) == None:
+    if document.get(key) is None:
         return Ok("")
     value = text_field(document, key, [])?
     if value == "":
@@ -513,7 +520,7 @@ def optional_path(document: JsonValue, key: str, directory: Path) -> Result[str,
 
 def optional_text(document: JsonValue, key: str) -> Result[str, list[str]]:
     """Read an absent optional text field as empty without accepting another JSON type."""
-    if document.get(key) == None:
+    if document.get(key) is None:
         return Ok("")
     return text_field(document, key, [])
 

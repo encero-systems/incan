@@ -276,7 +276,7 @@ impl TypeChecker {
 
     /// Whether `ty` is a type parameter whose bounds give it no clone (RFC 164): a type parameter has one only where
     /// it is bounded `with Clone`, directly or through a supertrait.
-    fn type_parameter_without_clone(&self, ty: &ResolvedType) -> bool {
+    pub(in crate::typechecker) fn type_parameter_without_clone(&self, ty: &ResolvedType) -> bool {
         let Some(name) = self.generic_placeholder_name(ty) else {
             return false;
         };

@@ -11,6 +11,21 @@ use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::{TypeCheckInfo, TypeChecker};
 
 impl TypeChecker {
+    /// Whether a checked value can supply an ordinary callable's separate input when its source is still needed.
+    /// This is the same Copy-or-Clone capability used when adapting an ordinary callable from a shared input.
+    pub(super) fn can_supply_call_copy(&self, ty: &ResolvedType) -> bool {
+        self.input_copy_value(ty) || self.is_clone_type(ty)
+    }
+
+    /// Require the ordinary argument's checked declaration to supply its copy. A generic name can be represented
+    /// as a nominal placeholder during checking, so its active declaration bounds own the answer.
+    pub(super) fn argument_has_checked_copy(&self, ty: &ResolvedType) -> bool {
+        if self.generic_placeholder_name(ty).is_some() {
+            return !self.type_parameter_without_clone(ty);
+        }
+        !matches!(ty, ResolvedType::Unknown | ResolvedType::CallSiteInfer) && self.can_supply_call_copy(ty)
+    }
+
     /// Shared references copy their address and exclusive references transfer access. Other values use the one
     /// checked derive relation, including nominal, generic and native evidence; an unknown result is not Copy.
     pub(super) fn input_copy_value(&self, ty: &ResolvedType) -> bool {
@@ -41,7 +56,7 @@ impl TypeChecker {
             .protocols
             .explicit_input_calls
             .values()
-            .filter(|call| call.owner.as_ref() == Some(owner))
+            .filter(|call| !call.prospective_only && call.owner.as_ref() == Some(owner))
             .flat_map(|call| {
                 call.parameters.iter().map(|parameter| {
                     if call.kind == super::InputCallKind::Indirect {

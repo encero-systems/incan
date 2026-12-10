@@ -22,14 +22,18 @@ use incan_vocab::{KeywordActivation, KeywordRegistration};
 use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustTypeAliasLookup, ShippedRustAbiCache};
 
 mod compiler_record_set;
+pub use compiler_record_set::InstalledRecordReads;
 pub use compiler_record_set::install_directory_reader;
-mod decoded_manifest;
 mod lazy_entry;
 mod manifest_input;
 mod native_reference;
+mod published_artifact;
+pub(crate) use published_artifact::read_fact_manifest;
 mod retained;
+mod rust_facts;
 
 use lazy_entry::IndexedLoaf;
+pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
 pub use native_reference::{NATIVE_CLOSURE_SCHEMA, NativeAnchors, NonUtf8NativePath, PublishedNativeClosure};
 
 /// What this process keeps of the Loaves it read: each store, how many readings it holds and their files' bytes.
@@ -86,13 +90,10 @@ use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
 use crate::library_manifest::executable_ranges::{HEAD, RANGE, RangeHead, RangeRecord};
 use crate::library_manifest::executable_surface::ExecutableSurface;
-use crate::library_manifest::{ExportIdentity, LibraryManifest};
+use crate::library_manifest::{ExportIdentity, LibraryManifest, NATIVE_RECORD_REVISION};
 
 /// The extension of a Loaf's library manifest, `<name>.incnlib`.
 pub const LIBRARY_MANIFEST_EXTENSION: &str = "incnlib";
-
-/// The extension of a Loaf's executable representation, `<name>.incnbody`.
-pub const EXECUTABLE_REPRESENTATION_EXTENSION: &str = "incnbody";
 
 /// The identity of one compiled Loaf: its package, version, manifest digest and public feature projection.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -151,6 +152,9 @@ impl LoafArtifact {
         {
             return Self::from_records(dir, name, manifest, digest);
         }
+        if let Some(artifact) = Self::read_path_records(dir, name, true)? {
+            return Ok(artifact);
+        }
         Self::read(dir, name)
     }
 
@@ -161,37 +165,6 @@ impl LoafArtifact {
         manifest: Arc<LibraryManifest>,
         digest: String,
     ) -> Result<Self, LoafIndexError> {
-        let identity = LoafIdentity {
-            name: manifest.name.clone(),
-            version: manifest.version.clone(),
-            digest,
-            feature_projection: BTreeSet::new(),
-        };
-        let (rust_abi_cache, stale_rust_paths) = Self::read_rust_abi_cache(dir, name, &manifest)?;
-        Ok(Self {
-            identity,
-            name: name.to_owned(),
-            dir: dir.to_path_buf(),
-            manifest,
-            rust_abi_cache,
-            stale_rust_paths,
-        })
-    }
-
-    /// Read and validate an artifact's current filesystem generation on a path cache miss.
-    fn read_path_manifest(dir: &Path, name: &str) -> Result<Self, LoafIndexError> {
-        let _invocation =
-            tracing::trace_span!(target: "incan::invocation", "incan_frontend::read_loaf_manifest", loaf = name)
-                .entered();
-        let path = dir.join(format!("{}.{LIBRARY_MANIFEST_EXTENSION}", artifact_stem(name)));
-        let unreadable = |reason: String| LoafIndexError::Unreadable {
-            path: path.clone(),
-            reason,
-        };
-        let (manifest, digest) = decoded_manifest::read(&path).map_err(unreadable)?;
-        if manifest.name != name {
-            return Err(unreadable(format!("the manifest names the Loaf `{}`", manifest.name)));
-        }
         let identity = LoafIdentity {
             name: manifest.name.clone(),
             version: manifest.version.clone(),
@@ -230,6 +203,15 @@ impl LoafArtifact {
         name: &str,
         expected: &str,
     ) -> Result<(Option<Arc<RustAbiCache>>, BTreeSet<String>), LoafIndexError> {
+        if expected.starts_with(NATIVE_RECORD_REVISION) {
+            let path = dir.join(format!("{}.incnlib", artifact_stem(name)));
+            return RustAbiCache::open_mixed(&path, expected)
+                .map(|index| (Some(Arc::new(index)), BTreeSet::new()))
+                .map_err(|error| LoafIndexError::Unreadable {
+                    path,
+                    reason: error.to_string(),
+                });
+        }
         let path = dir.join(format!("{}.rustabi", artifact_stem(name)));
         let unreadable = |reason: String| LoafIndexError::Unreadable {
             path: path.clone(),
@@ -409,13 +391,14 @@ pub struct LoafIndex {
     native_links: BTreeSet<String>,
     /// The ABI caches of the Rust crates the compilation links: the toolchain's standard crates and each compiled
     /// unit's.
-    rust_abi_caches: Vec<Arc<RustAbiCache>>,
+    rust_abi_caches: Vec<rust_facts::BoundRustAbi>,
     /// The Rust crates the unit declares itself, read in the unit's session rather than from a standard Loaf's
     /// closure.
     declared_rust_crates: BTreeSet<String>,
+    bound_rust_crates: BTreeSet<String>,
     /// Bounded Rust-fact extractions for paths no complete cache holds, retained in the same lazy encoded form as
     /// shipped ABI caches instead of expanding every trait implementation into the session heap.
-    rust_fact_caches: Vec<Arc<RustAbiCache>>,
+    rust_fact_cache: Option<Arc<RustAbiCache>>,
     /// Direct facts used by focused frontend tests that do not run the ABI encoder.
     #[cfg(test)]
     rust_facts: BTreeMap<String, RustItemMetadata>,
@@ -426,7 +409,7 @@ pub struct LoafIndex {
     unadmitted_rust: BTreeMap<String, crate::unadmitted_rust::UnadmittedRustCrate>,
     /// Items already resolved through the lookup order, decoded once and shared: the checker asks for the same
     /// items many times, and a trait's metadata carries every implementation it has.
-    resolved_rust_items: Arc<Mutex<HashMap<String, Arc<RustItemMetadata>>>>,
+    resolved_rust_items: Arc<Mutex<HashMap<String, rust_facts::ResolvedRustFact>>>,
     /// The first Rust ABI cache read that failed during a lookup, which `validate_demands` reports: a cache that
     /// cannot answer refuses the compilation instead of looking like a missing item.
     rust_abi_failure: Arc<OnceLock<LoafIndexError>>,
@@ -470,7 +453,8 @@ impl LoafIndex {
             native_links: BTreeSet::new(),
             rust_abi_caches: Vec::new(),
             declared_rust_crates: BTreeSet::new(),
-            rust_fact_caches: Vec::new(),
+            bound_rust_crates: BTreeSet::new(),
+            rust_fact_cache: None,
             #[cfg(test)]
             rust_facts: BTreeMap::new(),
             absent_rust_paths: BTreeSet::new(),
@@ -670,23 +654,43 @@ impl LoafIndex {
         indexed.runtime_binding(path)
     }
 
-    /// Read one declaration's signature, layout or defaults in one Loaf by its module-qualified name, without the rest
-    /// of its checked API.
-    pub fn declaration_facts(
+    /// Resolve an authored spelling to the published declaration rows it names.
+    pub(crate) fn declaration_sources(
         &self,
-        key: &str,
-        facet: crate::library_manifest::declaration_records::DeclarationFacet,
-        declaration: &str,
-    ) -> Result<Option<Vec<serde_json::Value>>, LoafIndexError> {
-        let Some(indexed) = self.entries.get(key) else {
+        library: &str,
+        name: &str,
+    ) -> Result<Option<Vec<crate::library_manifest::declaration_records::DeclarationSource>>, LoafIndexError> {
+        use crate::library_manifest::compiler_records::RecordFamily;
+        let Some(indexed) = self.entries.get(library) else {
             return Ok(None);
         };
-        tracing::trace!(
-            target: "incan::invocation", phase = "dependency_fact", loaf = %indexed.name,
-            family = crate::library_manifest::compiler_records::RecordFamily::of_declaration(facet).as_str(),
-            name = declaration,
-        );
-        Ok(Some(indexed.declaration_facts(facet, declaration)?))
+        let Some(values) = indexed.named_records(RecordFamily::DeclarationSource.as_str(), name)? else {
+            return Ok(None);
+        };
+        let [value] = values.as_slice() else {
+            return Err(LoafIndexError::Unreadable {
+                path: indexed.dir.clone(),
+                reason: format!("ambiguous declaration source `{name}`"),
+            });
+        };
+        serde::Deserialize::deserialize(value)
+            .map(Some)
+            .map_err(|error| LoafIndexError::Unreadable {
+                path: indexed.dir.clone(),
+                reason: format!("invalid declaration source `{name}`: {error}"),
+            })
+    }
+
+    /// Borrow the authored declaration selected by its stable kind and identity.
+    pub(crate) fn scoped_declaration(
+        &self,
+        library: &str,
+        key: &internal_models_native::library_declaration_rows::LibraryDeclarationKey,
+    ) -> Result<Option<Arc<crate::api_metadata::ApiDeclaration>>, LoafIndexError> {
+        let Some(indexed) = self.entries.get(library) else {
+            return Ok(None);
+        };
+        indexed.scoped_declaration(key)
     }
 
     /// One public namespace of the Loaf indexed as `key`, by its path, from its own record without demanding the
@@ -752,9 +756,8 @@ impl LoafIndex {
         indexed.names_record(&exports, Some(name))
     }
 
-    /// The admitted records of a root export or authored layout addressed by `family` and `name`. A Loaf without
-    /// the named records returns `None`. An unreadable admitted record is an error.
-    pub(crate) fn named_layout_records(
+    /// The typed declaration records selected by a root export's family and spelling.
+    pub(crate) fn root_declaration_records(
         &self,
         key: &str,
         family: crate::library_manifest::compiler_records::RecordFamily,
@@ -820,7 +823,7 @@ impl LoafIndex {
     }
     /// The identity of the indexed entry under `key`, read from its metadata record on first demand. `None` when no
     /// entry has that key; an error when the record is unreadable, missing or disagrees with the global contributors.
-    pub(crate) fn package_identity(&self, key: &str) -> Result<Option<&LoafIdentity>, LoafIndexError> {
+    pub fn package_identity(&self, key: &str) -> Result<Option<&LoafIdentity>, LoafIndexError> {
         self.entries
             .get(key)
             .map(|entry| entry.summary().map(|s| &s.identity))
@@ -854,11 +857,16 @@ impl LoafIndex {
 
     /// Add the ABI cache of linked Rust crates; it answers after the Loaves' own shipped ABI.
     pub fn add_rust_abi_cache(&mut self, cache: Arc<RustAbiCache>) {
-        self.rust_abi_caches.push(cache);
+        self.rust_abi_caches.push(rust_facts::BoundRustAbi {
+            cache,
+            library: None,
+            receipt: None,
+            aliases: Vec::new(),
+        });
         self.forget_resolved_rust_items();
     }
 
-    /// Paths whose manifest-authenticated version-10 cache was skipped and must be extracted by this compiler.
+    /// Paths whose authenticated older indexed cache was skipped and must be extracted by this compiler.
     pub fn stale_shipped_rust_paths(&self) -> BTreeSet<String> {
         self.entries
             .values()
@@ -878,7 +886,7 @@ impl LoafIndex {
     pub fn add_rust_fact_cache(&mut self, requested: &BTreeSet<String>, facts: Arc<RustAbiCache>) {
         self.absent_rust_paths
             .extend(requested.iter().filter(|path| !facts.contains(path)).cloned());
-        self.rust_fact_caches.push(facts);
+        self.rust_fact_cache = Some(facts);
         self.forget_resolved_rust_items();
     }
 
@@ -1041,20 +1049,6 @@ impl LoafIndex {
         self.entry(key).map(|entry| entry.artifact.manifest.as_ref())
     }
 
-    /// Rust item metadata for `canonical_path`: a Loaf's shipped manifest ABI first (in key order), then the linked
-    /// crates' ABI caches, then facts read at check time. A standard Loaf's shipped facts do not answer for a crate the
-    /// unit declares. Each item is decoded once and then shared.
-    pub fn rust_abi_item(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
-        if let Some(resolved) = self.resolved_rust_items.lock().ok()?.get(canonical_path) {
-            return Some(Arc::clone(resolved));
-        }
-        let resolved = Arc::new(self.resolve_rust_fact(canonical_path, Clone::clone, RustAbiCache::get)?);
-        if let Ok(mut items) = self.resolved_rust_items.lock() {
-            items.insert(canonical_path.to_owned(), Arc::clone(&resolved));
-        }
-        Some(resolved)
-    }
-
     /// Resolve the ABI item shipped by the exact Loaf defining this public Rust re-export.
     pub(crate) fn indexed_rust_reexport(&self, key: &str, path: &str) -> Option<Arc<RustItemMetadata>> {
         let entry = self.entries.get(key)?;
@@ -1096,13 +1090,11 @@ impl LoafIndex {
     /// two alias fields directly and create no parallel memo or second metadata table.
     pub(crate) fn rust_type_alias(&self, canonical_path: &str) -> Option<RustTypeAliasLookup> {
         if let Some(resolved) = self.resolved_rust_items.lock().ok()?.get(canonical_path) {
-            return Some(RustTypeAliasLookup::from_item(resolved));
+            return Some(RustTypeAliasLookup::from_item(&resolved.item));
         }
-        self.resolve_rust_fact(
-            canonical_path,
-            RustTypeAliasLookup::from_item,
-            RustAbiCache::get_type_alias,
-        )
+        self.resolve_rust_fact(canonical_path, RustTypeAliasLookup::from_item, |cache, path| {
+            cache.get_type_alias_with_type_projection(path, |path, id| self.select_rust_type(path, id))
+        })
     }
 
     /// Resolve one projection through the common Rust-fact lookup order, without adding a parallel memo or provider
@@ -1126,7 +1118,7 @@ impl LoafIndex {
         };
         // A Loaf whose demand fails is skipped here; `validate_demands` reports its retained failure.
         for entry in shipping().filter(|entry| entry.summary().is_ok_and(|s| s.rust_paths.contains(canonical_path))) {
-            match entry.indexed_rust_reexports() {
+            match entry.rust_abi_cache() {
                 Ok(Some(cache)) => {
                     if let Some(item) = self.cache_fact(read_cache(&cache, canonical_path), || entry.dir.clone()) {
                         return Some(item);
@@ -1167,21 +1159,28 @@ impl LoafIndex {
                 return Some(item);
             }
         }
-        for cache in &self.rust_abi_caches {
+        for binding in &self.rust_abi_caches {
+            if declared && binding.library.as_deref().is_some_and(|library| library != root) {
+                continue;
+            }
+            let cache = &binding.cache;
             if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                PathBuf::from("the toolchain Rust ABI cache")
+                cache
+                    .source_path()
+                    .map_or_else(|| PathBuf::from("toolchain Rust records"), Path::to_path_buf)
             }) {
                 return Some(item);
             }
         }
-        if !self.unadmitted_rust.contains_key(root) {
-            for cache in &self.rust_fact_caches {
-                if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                    PathBuf::from("the bounded Rust facts cache")
-                }) {
-                    return Some(item);
-                }
-            }
+        if !self.unadmitted_rust.contains_key(root)
+            && let Some(cache) = &self.rust_fact_cache
+            && let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
+                cache
+                    .source_path()
+                    .map_or_else(|| PathBuf::from("selected Rust records"), Path::to_path_buf)
+            })
+        {
+            return Some(item);
         }
         #[cfg(test)]
         if let Some(item) = self.rust_facts.get(canonical_path) {

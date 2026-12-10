@@ -67,6 +67,7 @@ pub fn lower_computed_statics(
     inventories: &mut Inventories,
     start_slot: usize,
 ) -> Result<Vec<StaticCell>, String> {
+    let _stage = crate::trace_channel::planning_stage("lower_static_initializers");
     let sources = StaticSources { sources, files, owners };
     let mut cells = Vec::new();
     let mut keys: Vec<i64> = Vec::new();
@@ -854,22 +855,27 @@ pub fn write_static(
     if !destination.projection.is_empty() {
         if let PlanType::List(leaf, depth) = &ty
             && has_native_static_cell(&builder.program.statics[slot])
+            && plan_index(destination.projection.len()) <= *depth
+            && destination
+                .projection
+                .iter()
+                .all(|step| matches!(step, PlaceElem::Index(_)))
         {
             let count = destination.projection.len();
             let indexed_depth = plan_index(count);
-            if indexed_depth > *depth {
-                return Err("unsupported Body IR static list projection beyond its list depth".into());
-            }
             let selected = list_element(leaf, depth - indexed_depth + 1);
             return write_guarded_list(builder, destination, slot, ty, selected, value, span);
         }
-        if is_computed_static(&builder.program.statics[slot]) && matches!(ty, PlanType::Model(..)) {
+        if is_computed_static(&builder.program.statics[slot])
+            && matches!(ty, PlanType::Model(..))
+            && !has_element_steps(builder, ty.clone(), &destination.projection)?
+        {
             return write_guarded_static_field(module, builder, destination, global, value, ty, span);
         }
-        if !is_collection(&ty) {
-            return Err("unsupported Body IR static projection".into());
+        if matches!(ty, PlanType::Dict(..)) && matches!(destination.projection.as_slice(), [PlaceElem::Index(_)]) {
+            return write_static_entry(builder, destination, global, value, span);
         }
-        return write_static_entry(builder, destination, global, value, span);
+        return crate::static_projections::write_projected_static(module, builder, destination, value, span);
     }
     let target = temporary(builder, ty, span);
     lower_local_assignment(module, builder, target.clone(), value, span)?;

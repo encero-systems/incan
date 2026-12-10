@@ -1,0 +1,22 @@
+# behavior: An equality method returning an expression does not supply inequality (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-once:
+#   type error:
+# expect-stderr-contains:
+#   __ne__
+
+model Expression:
+    text: str
+
+
+model Column:
+    name: str
+
+    def __eq__(self, other: str) -> Expression:
+        return Expression(text=f"{self.name} == {other}")
+
+
+def main() -> None:
+    println(Column(name="status") != "paid")

@@ -2,21 +2,23 @@
 //! ordinary manifest reader; an unavailable summary takes that reader again rather than guessing at absent facts.
 
 use incan_loaf_names::artifact_stem;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::decoded_manifest::compiler_generation;
+use super::manifest_input::compiler_generation;
 use super::manifest_input::{self, Generation, generation};
 use super::{LoafArtifact, LoafEntry, LoafIdentity, LoafIndexError, LoafNamespace};
+use crate::api_metadata::ApiDeclaration;
 use crate::library_manifest::capabilities::Contributions;
 use crate::library_manifest::compiler_records::RecordFamily;
-use crate::library_manifest::declaration_records::{DeclarationFacet, declaration_facts};
 use crate::library_manifest::executable_surface::{ExecutableSurface, runtime_bindings};
+use crate::library_manifest::fact_set::FACT_SET_EXTENSION;
 use crate::library_manifest::install_record::{
     INSTALL_RECORD_SCHEMA, LoafInstallRecord, PathExecutableValues, PathInstallFacts,
 };
@@ -26,6 +28,11 @@ use crate::library_manifest::{
 };
 use crate::rust_abi_cache::RustAbiCache;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, body_ir::RuntimeCallableBinding};
+
+/// The extension of a Loaf's executable representation, `<name>.incnbody`.
+pub const EXECUTABLE_REPRESENTATION_EXTENSION: &str = "incnbody";
+/// The extension of a Loaf's archive of its checked callable bodies.
+pub const CHECKED_BODY_ARCHIVE_EXTENSION: &str = "incnchecked";
 
 /// Maximum encoded inventory proof size; larger optional records fall back to ordinary manifest admission.
 const MAX_INVENTORY_RECORD_BYTES: u64 = 4 * 1024 * 1024;
@@ -67,6 +74,7 @@ impl Summary {
                     abi.items
                         .iter()
                         .map(|item| item.canonical_path.clone())
+                        .chain(abi.binding_paths.iter().cloned())
                         .collect::<BTreeSet<_>>()
                 })
                 .unwrap_or_default()
@@ -107,6 +115,8 @@ pub(super) struct IndexedLoaf {
     /// The records read by family and name, kept for the rest of the compilation so each is read once; `None` where
     /// the installed set holds no such record.
     named: Arc<Mutex<NamedRecords>>,
+    scoped: Arc<Mutex<ScopedRecords>>,
+    scoped_failure: Arc<OnceLock<LoafIndexError>>,
     /// The one admitted install record, including any authentication failure, for this indexed owner.
     install: Arc<OnceLock<Result<Option<Arc<LoafInstallRecord>>, LoafIndexError>>>,
     /// The admitted install and named API values of a path Loaf, including its refusal.
@@ -115,6 +125,7 @@ pub(super) struct IndexedLoaf {
 
 /// Records read by name, keyed by family and name.
 type NamedRecords = HashMap<(&'static str, String), Option<Arc<Vec<serde_json::Value>>>>;
+type ScopedRecords = BTreeMap<LibraryDeclarationKey, Option<Arc<ApiDeclaration>>>;
 
 impl IndexedLoaf {
     /// Each pending lazy read keeps its outcome in the prefetch until the caller selects that context.
@@ -128,6 +139,7 @@ impl IndexedLoaf {
         isolate_pending(&mut self.rust_abi);
         isolate_pending(&mut self.install);
         isolate_pending(&mut self.path_install);
+        isolate_pending(&mut self.scoped_failure);
     }
 
     /// Start with the admitted owner and keep each later demand local to that exact indexed artifact.
@@ -155,6 +167,8 @@ impl IndexedLoaf {
             vocabulary: Arc::default(),
             rust_abi: Arc::default(),
             named: Arc::default(),
+            scoped: Arc::default(),
+            scoped_failure: Arc::default(),
             install: Arc::default(),
             path_install: Arc::default(),
         }
@@ -358,10 +372,7 @@ impl IndexedLoaf {
         &self,
         name: &str,
     ) -> Result<Option<(Vec<String>, CanonicalSymbolId)>, LoafIndexError> {
-        if !super::compiler_record_set::configured()
-            || self.path_generation.is_none()
-            || !matches!(self.namespace, LoafNamespace::Dependency { .. })
-        {
+        if self.path_generation.is_none() || !matches!(self.namespace, LoafNamespace::Dependency { .. }) {
             return Ok(None);
         }
         let Some(facts) = self.path_install_facts()? else {
@@ -373,7 +384,10 @@ impl IndexedLoaf {
         {
             return Ok(None);
         }
-        let Some(alias) = facts.record.aliases.iter().find(|alias| alias.name == name) else {
+        let Some(record) = facts.record.as_deref() else {
+            return Ok(None);
+        };
+        let Some(alias) = record.aliases.iter().find(|alias| alias.name == name) else {
             return Ok(None);
         };
         let [root, rust_path @ ..] = alias.target_path.as_slice() else {
@@ -382,7 +396,7 @@ impl IndexedLoaf {
         if root != "rust" || alias.projected_function.is_some() || alias.projected_type.is_some() {
             return Ok(None);
         }
-        let mut roots = facts.record.identity_graph.exports.iter().filter(|entry| {
+        let mut roots = record.identity_graph.exports.iter().filter(|entry| {
             matches!(entry.public_path.as_slice(), [package, member] if package == &self.name && member == name)
         });
         let (Some(identity), None) = (roots.next(), roots.next()) else {
@@ -443,12 +457,12 @@ impl IndexedLoaf {
                     }
                     return Ok(surface);
                 }
-                if let Some(surface) =
-                    self.read_path_executable(|values, identity| values.surface(&identity.name, &identity.version))?
-                {
-                    return Ok(Arc::new(surface));
-                }
                 let build = || {
+                    if let Some(surface) =
+                        self.read_path_executable(|values, identity| values.surface(&identity.name, &identity.version))?
+                    {
+                        return Ok(Arc::new(surface));
+                    }
                     let manifest = self.execution_manifest()?;
                     Ok(Arc::new(ExecutableSurface::of(&manifest)))
                 };
@@ -516,49 +530,8 @@ impl IndexedLoaf {
         Ok(value)
     }
 
-    /// One declaration's signature, layout or defaults, by its module-qualified name: its own records when the
-    /// installed set publishes them, otherwise projected from the executable projection's checked API. An overloaded
-    /// name has one value per overload.
-    ///
-    /// A set that publishes declaration records holds one for every fact a declaration has, so a missing record there
-    /// is a fact the declaration does not have, such as the defaults of a function without parameters; only a set
-    /// converted before declarations had records is projected.
-    pub fn declaration_facts(
-        &self,
-        facet: DeclarationFacet,
-        declaration: &str,
-    ) -> Result<Vec<serde_json::Value>, LoafIndexError> {
-        let family = RecordFamily::of_declaration(facet).as_str();
-        if super::compiler_record_set::configured() {
-            if let Some(values) = self.named_records(family, declaration)? {
-                return Ok(values.as_ref().clone());
-            }
-            if self.names_record(&[RecordFamily::DeclarationSignature.as_str()], None)? == Some(true) {
-                return Ok(Vec::new());
-            }
-        }
-        let manifest = self.execution_manifest()?;
-        let Some(api) = manifest.contract_metadata.split_documentation().0.api else {
-            return Ok(Vec::new());
-        };
-        let facts = declaration_facts(&api).map_err(|error| LoafIndexError::Unreadable {
-            path: self.dir.join(format!("{}.incnlib", artifact_stem(&self.name))),
-            reason: format!("cannot project its declarations: {error}"),
-        })?;
-        Ok(facts
-            .into_iter()
-            .filter(|fact| fact.facet == facet && fact.name == declaration)
-            .map(|fact| fact.value)
-            .collect())
-    }
-
-    /// One public namespace by its path, from its own record. `None` when the installed set holds no namespace record
-    /// at that path, including a set converted before namespaces had records of their own and every Loaf outside
-    /// records mode; such a caller reads the namespace from the manifest.
+    /// One public namespace by its path in the selected Loaf's authenticated directory.
     pub fn public_namespace(&self, path: &[String]) -> Result<Option<serde_json::Value>, LoafIndexError> {
-        if !super::compiler_record_set::configured() {
-            return Ok(None);
-        }
         let Some(values) = self.named_records(RecordFamily::PublicNamespace.as_str(), &path.join("::"))? else {
             return Ok(None);
         };
@@ -568,13 +541,8 @@ impl IndexedLoaf {
         }
     }
 
-    /// The type scope of the module `module` of this Loaf, from its own record. `None` when the installed set holds no
-    /// one such record, including a set converted before modules had type scope records and every Loaf outside records
-    /// mode; such a caller reads the scope from the manifest's checked API.
+    /// The type scope of a module in the selected Loaf's authenticated directory.
     pub fn type_scope(&self, module: &[String]) -> Result<Option<ModuleTypeScope>, LoafIndexError> {
-        if !super::compiler_record_set::configured() {
-            return Ok(None);
-        }
         let Some(values) = self.named_records(RecordFamily::TypeScope.as_str(), &module.join("::"))? else {
             return Ok(None);
         };
@@ -582,6 +550,44 @@ impl IndexedLoaf {
             return Ok(None);
         };
         Ok(serde_json::from_value(scope.clone()).ok())
+    }
+
+    /// Share the checked declaration under its attributed key, and retain an invalid publication's refusal.
+    pub(super) fn scoped_declaration(
+        &self,
+        key: &LibraryDeclarationKey,
+    ) -> Result<Option<Arc<ApiDeclaration>>, LoafIndexError> {
+        let mut kept = self.scoped.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(selected) = kept.get(key) {
+            return Ok(selected.clone());
+        }
+        let value = self
+            .read_scoped_declaration(key)
+            .map_err(|error| {
+                let _ = self.scoped_failure.set(error.clone());
+                error
+            })?
+            .map(Arc::new);
+        kept.insert(key.clone(), value.clone());
+        Ok(value)
+    }
+
+    /// Select the same declaration address in either published directory.
+    fn read_scoped_declaration(&self, key: &LibraryDeclarationKey) -> Result<Option<ApiDeclaration>, LoafIndexError> {
+        if let Some((declaration, digest)) = super::compiler_record_set::read_scoped(&self.dir, &self.name, key)? {
+            if digest != self.summary()?.identity.digest {
+                return Err(self.inventory_mismatch("scoped declaration differs from its admitted inventory"));
+            }
+            return Ok(Some(declaration));
+        }
+        if self.path_generation.is_some()
+            && let Some(facts) = self.path_install_facts()?
+        {
+            return facts
+                .scoped_declaration(key)
+                .map_err(|error| self.inventory_mismatch(&error.to_string()));
+        }
+        Ok(None)
     }
 
     /// The `family` records named `name`, read from the installed set the first time they are asked for and kept for
@@ -601,17 +607,13 @@ impl IndexedLoaf {
                 return Err(self.inventory_mismatch("records read by name differ from their admitted inventory"));
             }
             Some((values, _)) => Some(Arc::new(values)),
-            None if self.path_generation.is_some()
-                && matches!(self.namespace, LoafNamespace::Dependency { .. })
-                && PathInstallFacts::supports(family) =>
-            {
-                self.path_install_facts()?
-                    .map(|facts| facts.lookup(family, name))
-                    .transpose()
-                    .map_err(|error| self.inventory_mismatch(&error.to_string()))?
-                    .flatten()
-                    .map(Arc::new)
-            }
+            None if self.path_generation.is_some() && PathInstallFacts::supports(family) => self
+                .path_install_facts()?
+                .map(|facts| facts.lookup(family, name))
+                .transpose()
+                .map_err(|error| self.inventory_mismatch(&error.to_string()))?
+                .flatten()
+                .map(Arc::new),
             None => None,
         };
         kept.insert((family, name.to_owned()), values.clone());
@@ -623,7 +625,7 @@ impl IndexedLoaf {
         if matches!(self.namespace, LoafNamespace::Dependency { .. }) {
             return self
                 .path_install_facts()
-                .map(|facts| facts.map(|facts| Arc::clone(&facts.record)));
+                .map(|facts| facts.and_then(|facts| facts.record.clone()));
         }
         self.install
             .get_or_init(|| {
@@ -643,12 +645,12 @@ impl IndexedLoaf {
             .clone()
     }
 
-    /// Read the sidecar at most once per indexed Loaf, including when a legacy artifact has no install record.
+    /// Retain the checked path directory across named reads in this compilation.
     fn path_install_facts(&self) -> Result<Option<Arc<PathInstallFacts>>, LoafIndexError> {
         self.path_install.get_or_init(|| self.read_path_install_facts()).clone()
     }
 
-    /// Reuse the install descriptor in the guarded inventory without materializing the manifest's other facts.
+    /// Reuse a guarded path inventory without materializing the manifest's other facts.
     fn read_path_install_facts(&self) -> Result<Option<Arc<PathInstallFacts>>, LoafIndexError> {
         let path = self.dir.join(format!("{}.incnlib", artifact_stem(&self.name)));
         let (identity, install_digest) = if self.path_generation.is_some() {
@@ -662,15 +664,12 @@ impl IndexedLoaf {
                 artifact.manifest.contract_metadata.install_record_digest.as_deref(),
             )
         };
-        let Some(expected) = install_digest else {
+        if install_digest.is_none() && self.path_generation.is_none() && !path.is_file() {
             return Ok(None);
-        };
+        }
         let read = || {
-            let facts = PathInstallFacts::read(&path, &self.name, &identity.digest, expected)
+            let facts = PathInstallFacts::read(&path, &self.name, &identity.digest, install_digest)
                 .map_err(|error| self.inventory_mismatch(&error.to_string()))?;
-            if facts.record.schema != INSTALL_RECORD_SCHEMA {
-                return Err(self.inventory_mismatch("unsupported install record schema"));
-            }
             Ok(Arc::new(facts))
         };
         let facts = if self.path_generation.is_some() {
@@ -738,16 +737,11 @@ impl IndexedLoaf {
         }
     }
 
-    /// Whether the installed set holds a record of one of `families` for this Loaf, named `record` when one is given,
-    /// without opening any value; `None` outside records mode.
+    /// Check the installed or path directory for a selected family and optional name, without opening a value.
     pub fn names_record(&self, families: &[&str], record: Option<&str>) -> Result<Option<bool>, LoafIndexError> {
-        if !super::compiler_record_set::configured() {
-            return Ok(None);
-        }
         let installed = super::compiler_record_set::names_record(&self.dir, &self.name, families, record)?;
         if installed.is_some()
             || self.path_generation.is_none()
-            || !matches!(self.namespace, LoafNamespace::Dependency { .. })
             || !families.iter().all(|family| PathInstallFacts::supports(family))
         {
             return Ok(installed);
@@ -759,7 +753,10 @@ impl IndexedLoaf {
 
     /// The governed bodies sidecar can be located from admitted identity without demanding declaration records.
     pub fn bodies_path(&self) -> PathBuf {
-        self.dir.join(format!("{}.incnbody", artifact_stem(&self.name)))
+        self.dir.join(format!(
+            "{}.{EXECUTABLE_REPRESENTATION_EXTENSION}",
+            artifact_stem(&self.name)
+        ))
     }
 
     /// Return only this parser vocabulary; a non-indexed producer retains normal manifest validation.
@@ -790,6 +787,7 @@ impl IndexedLoaf {
             .or_else(|| self.surface.get().and_then(|result| result.as_ref().err()))
             .or_else(|| self.install.get().and_then(|result| result.as_ref().err()))
             .or_else(|| self.path_install.get().and_then(|result| result.as_ref().err()))
+            .or_else(|| self.scoped_failure.get())
     }
 
     /// Resolve namespace ownership from the index's declared binding, before reading manifest contents.
@@ -810,15 +808,41 @@ fn isolate_pending<T>(value: &mut Arc<OnceLock<T>>) {
 struct Observation {
     path: PathBuf,
     source: Generation,
+    receipt: Option<Generation>,
+    records: Option<Generation>,
     compiler: (PathBuf, Generation),
+}
+
+impl Observation {
+    /// Keep a private inventory valid only for the marker and the two exact inputs that supply its checked facts.
+    fn guard(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(manifest_input::checked_guard(&self.path, self.source, &self.compiler));
+        for (extension, generation) in [("incnfacts", self.receipt), (FACT_SET_EXTENSION, self.records)] {
+            if let Some(generation) = generation {
+                hash.update([1]);
+                hash.update(generation.guard(extension.as_bytes()));
+            } else {
+                hash.update([0]);
+            }
+        }
+        hash.finalize().into()
+    }
 }
 
 /// Observe the exact file and running compiler; unsupported filesystems keep full admission.
 fn observation(path: &Path) -> Option<Observation> {
     let compiler = compiler_generation()?;
+    let optional = |extension| match fs::metadata(path.with_extension(extension)) {
+        Ok(metadata) => generation(&metadata).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    };
     Some(Observation {
         path: path.canonicalize().ok()?,
         source: generation(&fs::metadata(path).ok()?)?,
+        receipt: optional("incnfacts")?,
+        records: optional(FACT_SET_EXTENSION)?,
         compiler: compiler.clone(),
     })
 }
@@ -834,7 +858,7 @@ fn record_path(path: &Path) -> Option<PathBuf> {
 fn retained(path: &Path) -> Option<(Summary, Observation)> {
     let observed = observation(path)?;
     let cache = record_path(path)?;
-    let guard = manifest_input::checked_guard(&observed.path, observed.source, &observed.compiler);
+    let guard = observed.guard();
     let (digest, payload) = manifest_input::read_cache(&cache, "inventory", guard, MAX_INVENTORY_RECORD_BYTES)?;
     let row = internal_models::decode_manifest_inventory(&payload).ok()?;
     if observation(path).as_ref() != Some(&observed) {
@@ -864,7 +888,7 @@ fn retained(path: &Path) -> Option<(Summary, Observation)> {
 /// Atomically publish an optional inventory only after ordinary manifest admission has succeeded.
 fn retain(path: &Path, observation: &Observation, summary: &Summary) -> std::io::Result<()> {
     let Some(cache) = record_path(path) else { return Ok(()) };
-    let guard = manifest_input::checked_guard(&observation.path, observation.source, &observation.compiler);
+    let guard = observation.guard();
     let row = internal_models::ManifestInventory {
         name: summary.identity.name.clone(),
         version: summary.identity.version.clone(),
@@ -905,12 +929,9 @@ mod tests {
             ..Default::default()
         };
         let install = manifest.prepare_install_record(&install, false)?;
-        let encoded = manifest.to_json_string()?;
+        let encoded = manifest.publication_header()?;
         fs::write(&manifest_path, &encoded)?;
-        fs::write(
-            manifest_path.with_extension("incnfacts"),
-            manifest.encode_loaf_facts(&encoded, Some(install))?,
-        )?;
+        manifest.write_test_loaf_facts(&manifest_path.with_extension("incnfacts"), &encoded, Some(install))?;
         let expected = ExecutableSurface::of(&manifest);
         let selected = IndexedLoaf::open(
             name.to_owned(),
@@ -925,7 +946,7 @@ mod tests {
 
         let replacement = manifest_path.with_extension("replacement");
         manifest.version = "1.0.1".to_owned();
-        fs::write(&replacement, manifest.to_json_string()?)?;
+        fs::write(&replacement, manifest.publication_header()?)?;
         let mut replaced = false;
         let result = selected.read_path_executable(|values, identity| {
             let surface = values.surface(&identity.name, &identity.version)?;

@@ -106,17 +106,17 @@ pub struct DerivationArtifacts {
     pub trait_rust_derive_paths: HashMap<String, Vec<String>>,
 }
 
-/// Transient requirements for one exact mutable empty-list initializer; only successful checked uses can close it.
+/// Transient requirements for one exact empty collection initializer, closed by successful checked writes.
 #[derive(Debug, Clone)]
-pub(crate) struct BodyIrEmptyListRequirement {
-    /// Source span of the syntactically empty initializer whose element is still unknown.
+pub(crate) struct BodyIrEmptyCollectionRequirement {
+    /// Source span of the syntactically empty initializer whose type arguments are still unknown.
     pub(crate) initializer: crate::ast::Span,
     /// The declaration's only authorized write; any additional write prevents publication for this initializer.
     pub(crate) declaration_write: crate::ast::Span,
-    /// Checked builtin collection name, preserved when the agreed element replaces its hole.
-    pub(crate) list_name: String,
-    /// Agreed fully closed append element, absent until a validated append supplies one.
-    pub(crate) element: Option<ResolvedType>,
+    /// The checked builtin collection name whose representation takes these arguments.
+    pub(crate) collection_name: String,
+    /// Closed type arguments supplied by the collection's validated writes, in storage order.
+    pub(crate) arguments: Option<Vec<ResolvedType>>,
     /// A conflict, reassignment or unproven method prevents later appends from reinstating a grant.
     pub(crate) invalidated: bool,
     /// Exact receiver and length-argument reads whose checked contracts do not escape the candidate binding.
@@ -126,15 +126,17 @@ pub(crate) struct BodyIrEmptyListRequirement {
 /// Expression-local resolution facts keyed by source spans.
 #[derive(Debug, Default, Clone)]
 pub struct ExpressionArtifacts {
+    /// Opaque wire values for checked helper arguments, lowered as ordinary byte literals.
+    pub(crate) vocabulary_helper_tokens: HashMap<Span, Vec<u8>>,
     /// Unbounded source call binders awaiting constraints from their exact lexical result values.
     pub(crate) body_ir_open_calls: Vec<BodyIrOpenCall>,
     /// Symbolic results tied to one source call's binder scope, including tuple elements and method results.
     pub(crate) body_ir_open_values: HashMap<crate::ast::Span, BodyIrOpenValue>,
     /// Lexical aliases of a symbolic result; spelling never joins independent factory calls.
     pub(crate) body_ir_open_bindings: HashMap<CanonicalSymbolId, BodyIrOpenValue>,
-    /// Candidate empty-list constraints collected during checking and consumed by successful final publication.
+    /// Candidate empty collection constraints collected during checking and consumed at body settlement.
     /// Legacy never reads this state; overload transactions preserve it with the rest of TypeCheckInfo.
-    pub(crate) body_ir_empty_list_requirements: HashMap<CanonicalSymbolId, BodyIrEmptyListRequirement>,
+    pub(crate) body_ir_empty_collection_requirements: HashMap<CanonicalSymbolId, BodyIrEmptyCollectionRequirement>,
     /// Body IR-only callable-name reads selected by checking the receiver, keyed by the full field expression span.
     /// Ordinary source fields and metadata on type expressions do not enter this set; legacy member tables stay
     /// intact.
@@ -221,9 +223,13 @@ pub struct ExpressionArtifacts {
 #[derive(Debug, Clone)]
 pub(crate) struct BodyIrOpenCall {
     pub span: Span,
+    /// Selected source function for a refusal if its lexical constraints leave a parameter open.
+    pub target: CanonicalSymbolId,
     pub parameters: Vec<String>,
     pub result: ResolvedType,
     pub bindings: HashMap<String, ResolvedType>,
+    /// Parameters already fixed by the caller's checked arguments or result context.
+    pub checked_parameters: Vec<usize>,
     /// This complete lexical group has passed explicit destination settlement.
     pub settled: bool,
     pub invalidated: bool,
@@ -264,8 +270,6 @@ pub struct ReferenceArtifacts {
 /// Additive Body IR values do not replace legacy's classification or scalar evaluation tables.
 #[derive(Debug, Default, Clone)]
 pub struct ConstArtifacts {
-    /// Exact immutable sized-integer constructor values selected by the const checker, keyed by initializer span.
-    pub(crate) body_ir_newtype_values: HashMap<crate::ast::Span, BodyIrNewtypeConstantValue>,
     /// Const category classification (RFC 008): const name -> kind.
     pub const_kinds: HashMap<String, const_eval::ConstKind>,
     /// Computed const values (when available), keyed by const name.
@@ -276,13 +280,4 @@ pub struct ConstArtifacts {
     /// collected it with the dependency's semantics. A const initializer reads only its own module's consts, so the
     /// digest changes whenever such a const's value can.
     pub dependency_const_witnesses: HashMap<CanonicalSymbolId, [u8; 32]>,
-}
-
-/// A validated const expression's newtype owner and full numeric value, without a backend-selected layout.
-#[derive(Debug, Clone)]
-pub(crate) struct BodyIrNewtypeConstantValue {
-    /// Canonical lexical newtype binding selected during const validation.
-    pub owner: CanonicalSymbolId,
-    /// Complete checked numeric kind and value; source `int` and noninteger carriers are outside this slice.
-    pub value: incan_semantics_core::body_ir::TypedNumericConstant,
 }

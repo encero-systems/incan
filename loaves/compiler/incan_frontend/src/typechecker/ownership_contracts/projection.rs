@@ -1,9 +1,14 @@
 //! Authenticate the source body's ownership proof before any native projection consumes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use incan_lang::lang::magic_methods::{self, ComparisonDunderId};
+use incan_lang::lang::stdlib;
+use incan_lang::lang::traits::TraitId;
 use incan_lang::lang::types::ownership::OwnershipMode;
-use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{
+    CanonicalSymbolId, HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin,
+};
 
 use super::{InputCall, InputCallKind, InputFlow, flow};
 use crate::typechecker::TypeCheckInfo;
@@ -22,12 +27,28 @@ pub(crate) struct CheckedInputBody<'a> {
     owner: CanonicalSymbolId,
     pub(super) facts: &'a TypeCheckInfo,
     pub(super) graph: &'a flow::Graph,
+    snapshot_captures: &'a BTreeSet<flow::LoanId>,
+    /// Reads whose owner remains visible through a local alias after the read.
+    aliased_reads: BTreeSet<HirSourceSpan>,
+    /// Uses that consume a read-only local alias at its last use and so move the alias's source.
+    handed_over: BTreeSet<HirSourceSpan>,
 }
 
 impl CheckedInputBody<'_> {
     /// Retain the source proof's exact owner for the frame profile it publishes.
     pub(crate) fn canonical_owner(&self) -> &CanonicalSymbolId {
         &self.owner
+    }
+
+    /// Whether a checked source read must leave its storage available to a later use of a local alias.
+    pub(crate) fn preserves_aliased_place(&self, span: HirSourceSpan) -> bool {
+        self.aliased_reads.contains(&span)
+    }
+
+    /// Whether the use written at `span` consumes a read-only local alias at its last use, which moves the alias's
+    /// source under the source's own permission (RFC 129).
+    pub(crate) fn hands_over_source(&self, span: HirSourceSpan) -> bool {
+        self.handed_over.contains(&span)
     }
 
     /// Authenticate one inline capture-free callback against the exact selected outer call and classified receiver.
@@ -89,6 +110,33 @@ impl CheckedInputBody<'_> {
     }
 }
 
+/// Project the validated local loans onto the reads that must preserve their storage. Body IR can then select
+/// copies before recording a move, even when later source uses spell an alias rather than the physical owner.
+fn aliased_reads(graph: &flow::Graph, analysis: &flow::Analysis) -> BTreeSet<HirSourceSpan> {
+    let locals = graph.local_loans.values().copied().collect::<BTreeSet<_>>();
+    if locals.is_empty() {
+        return BTreeSet::new();
+    }
+    graph
+        .nodes
+        .iter()
+        .zip(&analysis.live_after)
+        .filter_map(|(node, live)| {
+            let flow::Event::Access {
+                place,
+                access: flow::Access::Read,
+                ..
+            } = &node.event
+            else {
+                return None;
+            };
+            live.iter()
+                .any(|loan| locals.contains(loan) && graph.loans[loan.0].source.overlaps(place))
+                .then_some(node.span)
+        })
+        .collect()
+}
+
 /// Resolve one spelling against the exact nominal scope selected by the caller's checking phase.
 pub(in crate::typechecker) fn checked_nominal_identity_in<'a>(
     identities: &'a BTreeMap<String, CanonicalSymbolId>,
@@ -138,6 +186,79 @@ pub(in crate::typechecker) fn same_checked_value_type_in(
 }
 
 impl TypeCheckInfo {
+    /// Identify the selected source length hook and its exact checked receiver slot.
+    pub(super) fn selected_length_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Len
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.is_empty())
+        .then_some(call)
+    }
+
+    /// Retain a selected Boolean comparison's exact canonical method and its single receiver-first slot.
+    pub(super) fn selected_comparison_input_call(
+        &self,
+        span: crate::ast::Span,
+    ) -> Option<(ComparisonDunderId, &InputCall)> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        let comparison = magic_methods::comparison_from_str(&dispatch.method)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Binary
+            && self.expr_type(span) == Some(&crate::symbols::ResolvedType::Bool)
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.len() == 1)
+            .then_some((comparison, call))
+    }
+
+    /// Match the exact subject of the existing executable equality proof.
+    pub(super) fn selected_equality_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let (comparison, call) = self.selected_comparison_input_call(span)?;
+        (comparison == ComparisonDunderId::Eq).then_some(call)
+    }
+
+    /// Identify the standard Eq equality selected for an operator. The canonical declaration ties it to its stdlib
+    /// owner, so an authored method with the same name never inherits the slot's shared access.
+    pub(crate) fn is_standard_equality_operator(&self, span: crate::ast::Span) -> bool {
+        let Some(operator) = self.resolved_operator_call(span) else {
+            return false;
+        };
+        let Some(identity) = self.resolved_identity(span) else {
+            return false;
+        };
+        if operator.kind != crate::typechecker::ResolvedOperatorKind::Binary
+            || magic_methods::comparison_from_str(&operator.method) != Some(ComparisonDunderId::Eq)
+            || identity.kind != SemanticSourceTargetKind::Method
+            || identity.declaration_name != operator.method
+        {
+            return false;
+        }
+        stdlib::STDLIB_TRAIT_METHOD_MODULES
+            .iter()
+            .find(|entry| entry.owner == stdlib::StdlibTraitMethodOwner::Trait(TraitId::Eq))
+            .is_some_and(|entry| match &identity.origin {
+                SymbolOrigin::Module(path) => path
+                    .iter()
+                    .map(String::as_str)
+                    .eq(entry.module_segments.iter().copied()),
+                SymbolOrigin::Package { library, module_path } => {
+                    let package = entry
+                        .module_segments
+                        .get(1)
+                        .and_then(|name| stdlib::find_namespace(name))
+                        .and_then(|namespace| namespace.package);
+                    package == Some(library.as_str())
+                        && module_path
+                            .iter()
+                            .map(String::as_str)
+                            .eq(entry.module_segments.iter().skip(1).copied())
+                }
+                _ => false,
+            })
+    }
+
     /// Resolve one checked nominal spelling to its retained declaration identity. An exact key is authoritative;
     /// a leaf-name fallback exists only when every retained match is the same canonical declaration. Distinct
     /// same-leaf declarations therefore refuse instead of depending on map iteration order.
@@ -161,6 +282,24 @@ impl TypeCheckInfo {
     pub(in crate::typechecker) fn selected_input_contract(
         &self,
         call: &InputCall,
+    ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
+        self.checked_input_contract(call, false)
+    }
+
+    /// Authenticate the instantiation selected for the prospective source graph. The native proof still requires
+    /// the executable profile's concrete header.
+    pub(super) fn selected_prospective_input_contract(
+        &self,
+        call: &InputCall,
+    ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
+        self.checked_input_contract(call, true)
+    }
+
+    /// Read the checked contract for either consumer of the same selected declaration.
+    fn checked_input_contract(
+        &self,
+        call: &InputCall,
+        prospective: bool,
     ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
         let contract = self.declarations.ownership_contracts.get(&call.callee);
         match call.kind {
@@ -187,7 +326,7 @@ impl TypeCheckInfo {
                 }
                 Ok(Some(contract))
             }
-            InputCallKind::Ordinary => self.ordinary_input_contract(call, contract),
+            InputCallKind::Ordinary => self.ordinary_input_contract(call, contract, prospective),
             InputCallKind::Indirect => {
                 if !matches!(
                     call.callee.kind,
@@ -206,13 +345,14 @@ impl TypeCheckInfo {
         }
     }
 
-    /// Authenticate an ordinary invocation: the compiler-selected `Clone.clone` and `Result.map_err` surfaces have no
-    /// contract, and any other ordinary callee must be a canonical source declaration whose checked header the call
-    /// keeps unchanged.
+    /// Authenticate an ordinary invocation from its canonical source declaration and checked call-site header.
+    /// The current executable proof also requires its admitted declaration shape. The compiler-owned clone and
+    /// error-mapping operations authenticate their respective builtin selections.
     fn ordinary_input_contract(
         &self,
         call: &InputCall,
         contract: Option<&crate::ownership_metadata::CheckedOwnershipContract>,
+        prospective: bool,
     ) -> Result<Option<&crate::ownership_metadata::CheckedOwnershipContract>, &'static str> {
         let selected_clone = call.callee
             == crate::symbols::canonical_builtin_member_identity(
@@ -237,6 +377,25 @@ impl TypeCheckInfo {
             self.require_builtin_map_err_surface(call, contract)?;
             return Ok(None);
         }
+        if prospective && call.prospective_only && call.parameters.is_empty() {
+            let selected_receiver = if super::builtins::selects_mutable_option_payload(self, call.site) {
+                Some(crate::ast::Receiver::Mutable)
+            } else if self.is_compiler_generated_member_identity(&call.callee) {
+                Some(crate::ast::Receiver::Immutable)
+            } else {
+                None
+            };
+            if selected_receiver.is_some() {
+                if call.receiver == selected_receiver
+                    && call.owner.is_some()
+                    && self.resolved_identity(call.site) == Some(&call.callee)
+                    && contract.is_none()
+                {
+                    return Ok(None);
+                }
+                return Err("compiler-owned member differs from its checked receiver");
+            }
+        }
         if !matches!(
             call.callee.origin,
             SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
@@ -248,6 +407,11 @@ impl TypeCheckInfo {
         }
         if self.call_site_callable_params(call.site) != Some(call.parameters.as_slice()) {
             return Err("ordinary invocation differs from its selected call-site header");
+        }
+        // The call binder has already authenticated the selected declaration and closed its argument slots.
+        // The prospective graph consumes that source header, including instantiations and parameter adapters.
+        if prospective {
+            return Ok(None);
         }
         let Some(binding) = self.ordinary_header_binding(call)? else {
             return Ok(None);
@@ -412,6 +576,15 @@ impl TypeCheckInfo {
         }
         let access = crate::ownership_metadata::slot_input_access(contract, slot, &parameter.ty)?;
         if access == IncanInputAccess::Inferred
+            && slot == 0
+            && !parameter.is_mut
+            && call.receiver == Some(crate::ast::Receiver::Immutable)
+            && self.selected_equality_input_call(call.site).is_some()
+            && self.is_standard_equality_operator(call.site)
+        {
+            return Ok(IncanInputAccess::InferredShared);
+        }
+        if access == IncanInputAccess::Inferred
             && call.kind == InputCallKind::Ordinary
             && parameter.is_mut
             && self.calls.body_ir_async_call_targets.get(&call.site) == Some(&call.callee)
@@ -480,7 +653,19 @@ impl TypeCheckInfo {
             .get(&owner.declaration_span)
             .into_iter()
             .chain(self.declarations.method_bindings_by_span.get(&owner.declaration_span))
-            .any(|binding| binding.identity.as_ref() == Some(owner));
+            .chain(
+                self.declarations
+                    .body_ir_property_bindings
+                    .get(&owner.declaration_span)
+                    .map(|property| &property.callable),
+            )
+            .any(|binding| binding.identity.as_ref() == Some(owner))
+            || (crate::closure_body::is_closure(owner)
+                && self
+                    .declarations
+                    .nested_declaration_identities
+                    .get(&owner.declaration_span)
+                    == Some(owner));
         if !declaration {
             return Err("explicit input proof has no matching callable declaration");
         }
@@ -492,11 +677,16 @@ impl TypeCheckInfo {
         if &graph.owner != owner {
             return Err("explicit input graph belongs to another callable");
         }
-        let recomputed = flow::analyze(graph).map_err(|_| "explicit input body has an invalid source graph")?;
+        if graph.ordinary_place_aliases != self.ordinary_place_body(owner) {
+            return Err("input body profile differs from its checked declaration");
+        }
+        let recomputed = flow::analyze(graph).map_err(|_| "input body has an invalid source graph")?;
         if &recomputed != analysis || !analysis.conflicts.is_empty() {
             return Err("explicit input body has conflicting or stale source flow evidence");
         }
-        self.validate_input_invocations(owner, graph)?;
+        if !self.ordinary_place_body(owner) {
+            self.validate_input_invocations(owner, graph)?;
+        }
 
         // Current-source classifications are exact owner/type facts. Records restore this map empty and cannot
         // manufacture the authority; a fresh source check supplies it again when one of the new routes is needed.
@@ -513,6 +703,13 @@ impl TypeCheckInfo {
             owner: owner.clone(),
             facts: self,
             graph,
+            snapshot_captures: &analysis.snapshot_captures,
+            aliased_reads: aliased_reads(graph, analysis),
+            handed_over: analysis
+                .handed_over
+                .iter()
+                .map(|&node| graph.nodes[node].span)
+                .collect(),
         }))
     }
 
@@ -559,20 +756,26 @@ impl TypeCheckInfo {
             }
             if call.kind == InputCallKind::Indirect {
                 for (slot, parameter) in call.parameters.iter().enumerate() {
+                    let argument = invocation.arguments.iter().find(|argument| argument.slot == slot);
                     // A closure local passed to a function-typed parameter: checking admits a capturing closure only
                     // where its callee calls it and keeps it no longer.
                     let closure = matches!(parameter.ty, crate::symbols::ResolvedType::Function(..))
-                        && invocation
-                            .arguments
-                            .iter()
-                            .find(|argument| argument.slot == slot)
-                            .is_some_and(|argument| closure_argument(graph, argument));
+                        && argument.is_some_and(|argument| closure_argument(graph, argument));
+                    let independent = argument.is_some_and(|argument| {
+                        argument.access == IncanInputAccess::Inferred
+                            && argument.source.is_none()
+                            && argument.loan.is_none()
+                            && argument.dependencies.is_empty()
+                    });
                     if parameter.is_mut
                         || !(closure
+                            || independent
                             || self.checked_function_input(&parameter.ty).is_some()
-                            || self.checked_input_copy_value(owner, &parameter.ty)?)
+                            || self.checked_input_copy_value(owner, &parameter.ty)?
+                            || (call.indirect_text_slot(slot)
+                                && argument.is_some_and(|argument| callback_text_move(graph, argument))))
                     {
-                        return Err("indirect invocation needs checked immutable Copy inputs");
+                        return Err("indirect invocation needs checked immutable input access");
                     }
                 }
             }
@@ -683,7 +886,7 @@ impl TypeCheckInfo {
         {
             if local.kind != SemanticSourceTargetKind::Local
                 || self.resolved_write_identity(local.declaration_span, &local.declaration_name) != Some(local)
-                || self.resolved_write_type(local.declaration_span, &local.declaration_name) != Some(&mode.value_type)
+                || !mode.declares(self.resolved_write_type(local.declaration_span, &local.declaration_name))
             {
                 return Err("local ownership annotation has no matching checked value declaration");
             }
@@ -694,7 +897,9 @@ impl TypeCheckInfo {
                 OwnershipMode::Owned if !graph.owned_locals.contains_key(local) => {
                     return Err("owned local annotation has no retained initializer");
                 }
-                OwnershipMode::Reference => return Err("returned local dependencies require a later ownership stage"),
+                OwnershipMode::Reference => {
+                    return Err("returned local dependencies require a later ownership stage");
+                }
                 _ => {}
             }
         }
@@ -730,6 +935,19 @@ impl TypeCheckInfo {
         }
         Ok(())
     }
+}
+
+/// A callback's inferred text slot consumes the whole source local named by its current-source move fact.
+fn callback_text_move(graph: &flow::Graph, argument: &flow::InvocationArgument) -> bool {
+    matches!(&argument.source, Some(place)
+        if place.projection.is_empty()
+            && matches!(&place.root, flow::Root::Binding(local) if local.kind == SemanticSourceTargetKind::Local))
+        && argument.access == incan_semantics_core::IncanInputAccess::Owned
+        && graph.value_uses.get(&argument.span).is_some_and(|value_use| {
+            value_use.kind == flow::ValueUseKind::Move
+                && matches!(value_use.accesses.as_slice(), [access]
+                    if Some(&access.place) == argument.source.as_ref() && access.through.is_none())
+        })
 }
 
 /// Each argument of a checked invocation has the access its selected parameter grants, or is an inferred slot the
@@ -802,5 +1020,5 @@ pub(super) fn closure_argument(graph: &flow::Graph, argument: &flow::InvocationA
         && graph
             .closures
             .values()
-            .any(|closure| matches!(&place.root, flow::Root::Binding(local) if *local == closure.local))
+            .any(|closure| matches!(&place.root, flow::Root::Binding(local) if closure.local.as_ref() == Some(local)))
 }

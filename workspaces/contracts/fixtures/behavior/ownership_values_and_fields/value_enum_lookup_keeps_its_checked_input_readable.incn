@@ -1,0 +1,16 @@
+# behavior: Looking up a value enum reads its checked backing value and leaves the input available
+# expect-stdout:
+#   found
+#   minor
+
+enum Change(str):
+    Minor = "minor"
+    Major = "major"
+
+def main() -> None:
+    token = "minor"
+    selected = token
+    match Change.from_value(selected):
+        Some(_) => println("found")
+        None => println("missing")
+    println(token)

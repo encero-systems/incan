@@ -107,8 +107,8 @@ pub def test_paged_compiler_admission_checks_origin_producer_and_content_revisio
     before = store_result(snapshot(store))?.generation
     for field in ["origin", "producer", "revision"]:
         mut origin = "installed-toolchain"
-        mut producer = expected_producer
-        mut revision = actual
+        mut producer = expected_producer.clone()
+        mut revision = actual.clone()
         mut reason = "sealed record revision differs from its value digest"
         if field == "origin":
             origin = "different origin"
@@ -242,7 +242,7 @@ def verify_contributor_crumb() -> Result[None, str]:
     assert selected.profile == facts.profile and selected.scope == facts.scope
     assert selected.vocabulary == facts.vocabulary and selected.operations == facts.operations
     assert decode_compiler_contributors(b"altered").is_err()
-    mut duplicate = facts
+    mut duplicate = facts.clone()
     duplicate.operations = ["two", "two"]
     assert encode_compiler_contributors(duplicate).is_err()
     return Ok(None)

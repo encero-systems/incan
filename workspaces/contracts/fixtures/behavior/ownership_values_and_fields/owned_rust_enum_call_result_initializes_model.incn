@@ -1,0 +1,25 @@
+# behavior: A Rust Copy enum returned by an owning call can fill a model field (#4214).
+# expect-stdout:
+#   true
+#   greater
+
+from rust::std::cmp import Ordering
+
+model Comparison:
+    value: Ordering
+
+def snapshot(value: Owned[Ordering]) -> Owned[Ordering]:
+    return value
+
+def name(value: Ordering) -> str:
+    match value:
+        Ordering.Less => return "less"
+        Ordering.Equal => return "equal"
+        Ordering.Greater => return "greater"
+        _ => return "unknown"
+
+def main() -> None:
+    result = snapshot(Ordering.Greater)
+    held = Comparison(value=result)
+    println(held.value == Ordering.Greater)
+    println(name(held.value))

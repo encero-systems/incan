@@ -116,7 +116,7 @@ pub def test_a_retiring_settlement_that_ignores_its_closed_stream_is_ended_at_it
     mut slot = Slot(
         identity=zero_id(),
         process=Process.from_child(stubborn.map_err((error) => str(error))?),
-        channel=Channel(transport=Connection.from_stream(here)),
+        channel=Channel(transport=Connection.from_stream(here)?),
     )
     slot.retire(RETIRE_DEADLINE_MS)
     sleep(Duration.from_millis(EXIT_SETTLE_MS))

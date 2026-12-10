@@ -1,0 +1,317 @@
+"""Publication, checking and documentation use the provider's recorded registration."""
+
+from rust::std::process import Command
+from rust::std::os::unix::process import CommandExt
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from api_markdown import api_markdown
+from error_text import json_result
+from files import json_text, make_directory, parse_json, read, write
+from graph_queries import text
+from json_fields import required_items
+from library_publication import read_library_header
+from lowering_record_fixtures import stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_vocabulary_registration_is_shared_and_reused() -> Result[None, str]:
+    """The provider, dependent and Markdown readers select the same unchanged producer result."""
+    scratch = scratch_directory()?
+    mut failures: list[str] = []
+    for variant in ["source-expression", "string-expression"]:
+        if let Err(error) = verify_registration_readers(scratch.path().joinpath(variant), variant):
+            failures.append(f"{variant}: {error}")
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+pub def test_vocabulary_readers_refuse_invalid_registration() -> Result[None, str]:
+    """A retained registration that violates a descriptor rule is refused by all readers."""
+    scratch = scratch_directory()?
+    accepted = read(fixture().joinpath("string-expression.incn"))?
+    mut failures: list[str] = []
+    for edit in refusal_cases():
+        label, original, replacement, diagnostic = edit
+        text = accepted.replace(original, replacement)
+        assert text != accepted, f"{label}: the fixture no longer holds the registration this case edits"
+        if let Err(error) = verify_refusal_parity(scratch.path().joinpath(label), text, diagnostic):
+            failures.append(f"{label}: {error}")
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+pub def test_unattended_description_keeps_the_refusal_and_excludes_the_native_loaf() -> Result[None, str]:
+    """
+    1. Describe a fresh program that depends on an untrusted local vocabulary Loaf.
+    2. Require the exact trust stop and retain the Loaf as unprepared in the descriptor.
+    3. Require the native extern and search path to be absent.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("consumer")
+    store = scratch.path().joinpath("bakery")
+    # 1. The fixture's registration refuses if unattended preparation runs it.
+    copy_vocabulary_case("project/vocabulary/unattended_registration", project, [
+        "loaf.toml", "src/main.incn", "deps/words/loaf.toml", "deps/words/src/lib.incn", "deps/words/src/vocab.incn",
+    ])?
+    mut command = Command.new(engine_binary())
+    command.arg0("oven").current_dir(project.0).args(["describe-unit", "--unattended", "src/main.incn"])
+    described = run(command, store)?
+    assert described.succeeded, described.errors
+    # 2. The diagnostic remains visible both to the terminal and to the descriptor's reader.
+    assert len([line for line in described.errors.split("\n") if line.startswith("error[INCAN-T0134]")]) == 1
+    descriptor = parse_json(described.output)?
+    assert text(descriptor, "trust_stop").startswith("error[INCAN-T0134]")
+    unprepared = required_items(descriptor, "not_prepared_loaves")?
+    assert len(unprepared) == 1
+    assert json_result(unprepared[0].expect_str())? == "words"
+    held = [item for item in required_items(descriptor, "loaves")? if text(item, "name") == "words"]
+    assert len(held) == 1
+    # 3. A refused Loaf contributes no native input an unattended caller could select.
+    assert len([item for item in required_items(descriptor, "externs")? if text(item, "name") == "words"]) == 0
+    directory = text(held[0], "dir")
+    for path in required_items(descriptor, "search")?:
+        assert json_result(path.expect_str())? != directory
+    stop_engine(store)?
+    return Ok(None)
+
+
+pub def test_a_warm_consumer_refuses_a_removed_helper_export() -> Result[None, str]:
+    """
+    1. Build a consumer against its workspace member's public helper.
+    2. Remove the helper re-export with the provider and consumer still using the same Bakery.
+    3. Require a refusal of the removed export exactly once.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("consumer")
+    store = scratch.path().joinpath("bakery")
+    # 1. A workspace member has live sources, so the second build can see this edit without a lock update.
+    copy_vocabulary_case("library/vocabulary/checked_helper_references", project, [
+        "loaf.toml", "src/main.incn", "deps/recipes/loaf.toml", "deps/recipes/src/lib.incn",
+        "deps/recipes/src/facade.incn", "deps/recipes/src/implementation.incn",
+        "deps/recipes/vocabulary/entry.incn",
+    ])?
+    manifest = project.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + "\n[workspace]\nmembers = [\"deps/recipes\"]\n")?
+    before = build_vocabulary_consumer(project, store)?
+    assert before.succeeded, before.errors
+    # 2. The helper implementation and vocabulary entry stay in place while the public spelling is withdrawn.
+    exports = project.joinpath("deps/recipes/src/lib.incn")
+    original = read(exports)?
+    removed = original.replace("pub from crate.facade import projected\n", "")
+    assert removed != original
+    write(exports, removed)?
+    after = build_vocabulary_consumer(project, store)?
+    # 3. The next build must resolve against the edited provider surface.
+    assert not after.succeeded, after.output
+    diagnostic = "error: no public vocabulary helper `api.projected`"
+    assert len([line for line in after.errors.split("\n") if line == diagnostic]) == 1, after.errors
+    stop_engine(store)?
+    return Ok(None)
+
+
+def build_vocabulary_consumer(project: Path, store: Path) -> Result[Run, str]:
+    """Build the same executable entry against the same physical store across a provider edit."""
+    mut command = Command.new(engine_binary())
+    command.current_dir(project.0).args(["build", "src/main.incn", "--profile", "release"])
+    return run(command, store)
+
+
+def copy_vocabulary_case(fixture: str, project: Path, paths: list[str]) -> Result[None, str]:
+    """Stage selected authored fixture sources in a fresh project that the test can edit."""
+    origin = Path("../contracts/fixtures").joinpath(fixture)
+    for relative in paths:
+        destination = project.joinpath(relative)
+        make_directory(destination.parent())?
+        write(destination, read(origin.joinpath(relative))?)?
+    return Ok(None)
+
+
+def refusal_cases() -> list[tuple[str, str, str, str]]:
+    """Each case: its label, the registration text it replaces, the replacement and the rule's diagnostic."""
+    return [
+        (
+            "receiver",
+            "path.with_receiver(ScopedSurfaceReceiver.OwningDeclaration)",
+            "path",
+            "expression-form scoped surface descriptor `query.field` must declare receiver derivation",
+        ),
+        (
+            "duplicate",
+            "[join, mapping, field]",
+            "[join, mapping, field, join]",
+            "duplicate scoped surface descriptor key `query.join`",
+        ),
+    ]
+
+
+def verify_registration_readers(sandbox: Path, variant: str) -> Result[None, str]:
+    """Reuse the original registration for a provider check, Markdown, and a relocated dependent's source interface."""
+    registration = read(fixture().joinpath(variant + ".incn"))?
+    project = provider(sandbox.joinpath("native"), variant, registration)?
+    store = sandbox.joinpath("bakery")
+    built = native_build(project, store)?
+    assert built.succeeded, built.errors
+    # The library header declares the vocabulary and its worker. Its descriptors are the recorded registration's, which
+    # the compiler publishes as the Loaf's vocabulary record.
+    published = vocabulary_of(project.joinpath("target/incan/loaves/queries/debug/queries.incnlib"))?
+    assert published.get("metadata_version") is not None, "the library publication declared no vocabulary"
+    recorded = project.joinpath("target/incan/vocabulary/registration.json")
+    before = read(recorded)?
+    produced = parse_json(before)?
+    assert produced.get("unit_identity") is not None, "published vocabulary omitted its native registration identity"
+    native = produced.require("metadata").map_err((error) => f"{recorded.0}: {error.message()}")?
+    assert len(required_items(native, "dsl_surfaces")?) > 0, "published vocabulary omitted its surfaces"
+
+    executable = recorded.parent().joinpath("register")
+    io_result(executable.rename(sandbox.joinpath("first-registration")))?
+    checked = provider_check(project, store)?
+    assert checked.succeeded, checked.errors
+    assert not executable.is_file(), "the unchanged check rebuilt the registration program"
+    assert read(recorded)? == before, "the unchanged check changed the registration record"
+
+    docs = metadata(project, store)?
+    assert docs.succeeded, docs.errors
+    empty_api: Dict[str, JsonValue] = {}
+    expected = api_markdown(JsonValue.object(empty_api), Some(native))?.split("## Vocabulary")[1]
+    assert docs.output.endswith("## Vocabulary" + expected), "Markdown differs from the published grammar"
+
+    consumer = consumer_of(sandbox.joinpath("checked"), variant, registration)?
+    dependent = metadata(consumer, store)?
+    assert dependent.succeeded, dependent.errors
+    checked_manifest = vocabulary_of(exported_interface(store, "queries.incnlib")?)?
+    assert json_text(published)? == json_text(checked_manifest)?, "source metadata changed the published registration"
+    assert not executable.is_file(), "a metadata reader rebuilt the registration program"
+    relocated = consumer.joinpath("deps/queries/target/incan/vocabulary/register")
+    assert not relocated.is_file(), "the dependent built its own registration program"
+    return Ok(None)
+
+
+def verify_refusal_parity(sandbox: Path, registration: str, diagnostic: str) -> Result[None, str]:
+    """Require the same descriptor refusal from publication, the unit check, and Markdown."""
+    project = provider(sandbox.joinpath("provider"), "string-expression", registration)?
+    store = sandbox.joinpath("bakery")
+    refused(native_build(project, store)?, "publication", diagnostic)?
+    refused(provider_check(project, store)?, "unit check", diagnostic)?
+    return refused(metadata(project, store)?, "Markdown", diagnostic)
+
+
+def refused(run: Run, route: str, diagnostic: str) -> Result[None, str]:
+    """A refusal that names the rule; an acceptance, or a refusal for another reason, is the failure."""
+    if run.succeeded:
+        return Err(f"{route} accepted a registration native publication refuses")
+    if diagnostic not in run.errors and diagnostic not in run.output:
+        return Err(f"{route} refused without naming the rule `{diagnostic}`:\n{run.errors}\n{run.output}")
+    return Ok(None)
+
+
+model Run:
+    """One finished command: whether it succeeded and what it wrote to standard error."""
+
+    pub succeeded: bool
+    pub errors: str
+    pub output: str
+
+
+def native_build(project: Path, store: Path) -> Result[Run, str]:
+    """Publish the provider natively with a Bakery of its own, then stop any engine that build started."""
+    mut command = Command.new(engine_binary())
+    command.current_dir(project.0).args(["build", "src/lib.incn", "--codegraph"]).env("INCAN_ENGINE", "records")
+    built = run(command, store)?
+    stop_engine(store)?
+    return Ok(built)
+
+
+def provider_check(project: Path, store: Path) -> Result[Run, str]:
+    """Check the provider's library entry through the ordinary compiler command."""
+    mut command = Command.new(engine_binary())
+    command.current_dir(project.0).args(["check", "src/lib.incn", "--format", "json"])
+    checked = run(command, store)?
+    stop_engine(store)?
+    return Ok(checked)
+
+
+def metadata(project: Path, store: Path) -> Result[Run, str]:
+    """The project's ordinary checked API reference, with a Bakery of its own, then stop any engine it started."""
+    mut command = Command.new(engine_binary())
+    command.current_dir(project.0).args(["tools", "metadata", "api", "src/lib.incn", "--format", "markdown"])
+    checked = run(command, store)?
+    stop_engine(store)?
+    return Ok(checked)
+
+
+def run(mut command: Command, store: Path) -> Result[Run, str]:
+    """Run `command` against `store` without the caller's trace."""
+    command.env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    outcome = command.output().map_err((error) => str(error))?
+    errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    output = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    return Ok(Run(succeeded=outcome.status.success(), errors=errors, output=output))
+
+
+def provider(root: Path, variant: str, registration: str) -> Result[Path, str]:
+    """A `queries` provider at `root` whose vocabulary entry holds `registration`, placed as the fixture places it."""
+    mut entry = "src/vocab.incn"
+    if variant == "string-expression":
+        entry = "vocabulary/registration.incn"
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), read(fixture().joinpath("loaf.toml"))?.replace("src/vocab.incn", entry))?
+    write(root.joinpath("src/lib.incn"), read(fixture().joinpath("lib.incn"))?)?
+    make_directory(root.joinpath(entry).parent())?
+    write(root.joinpath(entry), registration)?
+    return Ok(root)
+
+
+def consumer_of(root: Path, variant: str, registration: str) -> Result[Path, str]:
+    """A library at `root` that declares the provider as a local dependency and uses its `FROM` clause."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), read(fixture().joinpath("dependent.toml"))?)?
+    write(root.joinpath("src/lib.incn"), read(fixture().joinpath("dependent.incn"))?)?
+    _ = provider(root.joinpath("deps/queries"), variant, registration)?
+    return Ok(root)
+
+
+def vocabulary_of(manifest: Path) -> Result[JsonValue, str]:
+    """The vocabulary section of a library publication's header, read through the typed publication reader."""
+    return read_library_header(manifest)?.require("vocab").map_err((error) => f"{manifest.0}: {error.message()}")
+
+
+def exported_interface(directory: Path, name: str) -> Result[Path, str]:
+    """The checked interface named `name` that a Bakery holds for a dependency."""
+    for entry in io_result(directory.iterdir())?:
+        if entry.is_dir():
+            if let Ok(found) = exported_interface(entry, name):
+                return Ok(found)
+        elif entry.name() == name and entry.parent().name().endswith(".interface"):
+            return Ok(entry)
+    return Err(f"no exported {name} under {directory.0}")
+
+
+def fixture() -> Path:
+    """The cold-metadata vocabulary fixtures."""
+    return Path("tests/fixtures/cold-metadata-vocabulary")
+
+
+def engine_binary() -> str:
+    """The Oven these tests run: the engine under test, or the installed one."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+def stop_engine(store: Path) -> Result[None, str]:
+    """Stop the engine a command started for `store`; a command refused before admission started none."""
+    if store.is_dir():
+        stop_example_engine(engine_binary(), store)?
+    return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

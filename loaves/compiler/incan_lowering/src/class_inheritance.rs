@@ -3,13 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::nominal_instances::close_owner_body_at;
+use crate::nominal_records::RecordedLayouts;
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
     Block, Body, BodyIrModule, LocalOrigin, NominalDeclaration, Operand, Rvalue, StatementKind,
 };
 
 /// Add one concrete receiver frame per inherited implementation after original module validation.
-pub fn specialize_classes(module: &BodyIrModule, declarations: &[NominalDeclaration]) -> Result<Vec<Body>, String> {
+pub fn specialize_classes(
+    module: &BodyIrModule,
+    declarations: &[NominalDeclaration],
+    recorded: &RecordedLayouts,
+) -> Result<Vec<Body>, String> {
     if !declarations
         .iter()
         .any(|declaration| declaration.class_inheritance.is_some() && declaration.native_item.is_empty())
@@ -70,6 +75,7 @@ pub fn specialize_classes(module: &BodyIrModule, declarations: &[NominalDeclarat
                     &receiver,
                     parameters,
                     &declaration.native_type_arguments,
+                    recorded,
                 )?);
             }
         }
@@ -84,13 +90,14 @@ fn owns_member(owner: &NominalDeclaration, member: &incan_semantics_core::Canoni
         && member.declaration_span.end <= owner.canonical.declaration_span.end
 }
 
-/// Retarget the receiver and its local aliases. Ordinary parameters and values of the parent type keep their
-/// original contracts, so passing the child to a function requiring the parent still cannot bind that argument.
+/// Retarget the receiver, written `Self` parameters and result, and aliases of those inputs. An explicitly
+/// named parent type keeps its original contract.
 fn instantiate_body(
     body: &Body,
     receiver: &IncanType,
     parameters: &[String],
     arguments: &[IncanType],
+    recorded: &RecordedLayouts,
 ) -> Result<Body, String> {
     if body.locals.is_empty() || body.params.is_empty() {
         return Err("unsupported Body IR inherited class receiver frame".into());
@@ -103,54 +110,94 @@ fn instantiate_body(
     } else {
         close_owner_body_at(body, parameters, arguments)?
     };
-    for local in receiver_aliases(body) {
-        result.locals[local].ty = receiver.clone();
+    if result.returned_view.as_ref().is_some_and(|view| {
+        view.slot == 0 && view.access != incan_semantics_core::IncanInputAccess::Owned && view.component.is_empty()
+    }) && result.return_type == result.params[0].ty
+    {
+        // A whole-receiver view names the source place's concrete type in the declaring frame.
+        result.return_type = receiver.clone();
+    } else {
+        result.return_type.bind_self_type(receiver);
     }
     result.params[0].ty = receiver.clone();
+    let mut aliases = BTreeMap::from([(0, 0)]);
+    for parameter in result.params.iter_mut().skip(1) {
+        if parameter.ty.bind_self_type(receiver) {
+            let local = parameter.local.index();
+            result.locals[local].ty = parameter.ty.clone();
+            aliases.insert(local, local);
+        }
+    }
+    if let Some(frame) = recorded.namespace_frame(body)? {
+        for &(local, source) in &frame.facts.demands.receiver_aliases {
+            retain_receiver_alias(body, &mut aliases, local, source);
+        }
+    } else {
+        visit_receiver_aliases(&body.block, &mut |local, source| {
+            retain_receiver_alias(body, &mut aliases, local, source);
+        });
+    }
+    result.locals[0].ty = receiver.clone();
+    for (local, source) in aliases {
+        if local != source {
+            result.locals[local].ty = result.locals[source].ty.clone();
+        }
+    }
     Ok(result)
 }
 
-/// Track inferred locals initialized directly from the receiver or an earlier alias. A declared parameter or
-/// another value of the same nominal type has no receiver provenance.
-fn receiver_aliases(body: &Body) -> BTreeSet<usize> {
-    let mut aliases = BTreeSet::from([0]);
-    collect_receiver_aliases(body, &body.block, &mut aliases);
-    aliases
+/// Record the ordered local assignments an inherited receiver frame may use to propagate its binding.
+pub(crate) fn receiver_alias_edges(body: &Body) -> Vec<(usize, usize)> {
+    let mut edges = Vec::new();
+    if body
+        .locals
+        .first()
+        .is_some_and(|local| matches!(local.origin, LocalOrigin::Receiver { .. }))
+    {
+        visit_receiver_aliases(&body.block, &mut |local, source| edges.push((local, source)));
+    }
+    edges
 }
 
-/// Collect receiver aliases in the frame's nested blocks. Their local identities carry lexical scope, including
-/// when two arms use the same source name. A nested callable has its own frame and is not visited here.
-fn collect_receiver_aliases(body: &Body, block: &Block, aliases: &mut BTreeSet<usize>) {
+/// Retain a selected alias only when both locals prove the same current checked type.
+fn retain_receiver_alias(body: &Body, aliases: &mut BTreeMap<usize, usize>, local: usize, source: usize) {
+    if let Some(source) = aliases.get(&source).copied()
+        && let Some(local) = body.locals.get(local)
+        && local.ty == body.locals[source].ty
+        && matches!(local.origin, LocalOrigin::UserBinding | LocalOrigin::Temporary)
+    {
+        aliases.insert(local.id.index(), source);
+    }
+}
+
+/// Visit local assignments in nested frame blocks, leaving separately owned nested callables alone.
+fn visit_receiver_aliases(block: &Block, visit: &mut impl FnMut(usize, usize)) {
     for statement in &block.stmts {
         match &statement.kind {
             StatementKind::Assign {
                 place,
                 rvalue: Rvalue::Use(Operand::Place(read)),
-            } if place.projection.is_empty()
-                && read.place.projection.is_empty()
-                && read.place.local_id().is_some_and(|id| aliases.contains(&id.index())) =>
-            {
-                if let Some(local) = place.local_id().and_then(|id| body.locals.get(id.index()))
-                    && local.ty == body.locals[0].ty
-                    && matches!(local.origin, LocalOrigin::UserBinding | LocalOrigin::Temporary)
+            } if place.projection.is_empty() && read.place.projection.is_empty() => {
+                if let Some(source) = read.place.local_id()
+                    && let Some(local) = place.local_id()
                 {
-                    aliases.insert(local.id.index());
+                    visit(local.index(), source.index());
                 }
             }
             StatementKind::If {
                 then_block, else_block, ..
             } => {
-                collect_receiver_aliases(body, then_block, aliases);
+                visit_receiver_aliases(then_block, visit);
                 if let Some(block) = else_block {
-                    collect_receiver_aliases(body, block, aliases);
+                    visit_receiver_aliases(block, visit);
                 }
             }
             StatementKind::Loop { body: nested } | StatementKind::UnsafeRegion { body: nested, .. } => {
-                collect_receiver_aliases(body, nested, aliases);
+                visit_receiver_aliases(nested, visit);
             }
             StatementKind::Race { arms, .. } => {
                 for arm in arms {
-                    collect_receiver_aliases(body, &arm.body, aliases);
+                    visit_receiver_aliases(&arm.body, visit);
                 }
             }
             _ => {}

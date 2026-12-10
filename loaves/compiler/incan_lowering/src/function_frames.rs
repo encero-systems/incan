@@ -35,7 +35,7 @@ use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::redo_counts::record_lowering;
 use crate::result_requirements::validate_result_requirements;
-use crate::signature_lifetimes::signature_lifetimes;
+use crate::signature_lifetimes::{NominalSignatureKey, signature_lifetimes};
 use crate::statements::{is_nominal_type, is_owned_callable, lower_block};
 use crate::text_plan::owned_literal;
 use crate::traits::append_default_type_bindings;
@@ -104,7 +104,15 @@ pub fn lower_function(
     let declared_type = return_representation(body, declared_carrier)?;
     let return_type = producer_return_type(constructors, module, body, declared_type.clone(), intrinsics)?;
     validate_entry_signature(module, body, &return_type, intrinsics)?;
-    let parameters = frame_parameters(constructors, module, body, source, file, intrinsics)?;
+    let parameters = frame_parameters(
+        constructors,
+        module,
+        body,
+        source,
+        file,
+        intrinsics,
+        body.is_generator(),
+    )?;
     // 2. Initialize storage and lower the checked executable body.
     let start = FrameStart {
         parameters: &parameters,
@@ -138,18 +146,7 @@ pub fn lower_function(
     }
     initialize_body_frame(module, body, &mut builder, &parameters, &declared_type, &span)?;
     lower_frame_block(module, &mut builder, body)?;
-    if !builder.closed[builder.current] {
-        if return_type != PlanType::Unit {
-            return Err("Body IR non-unit body has no retained Return".into());
-        }
-        builder.emit(plan_assign(
-            plan_place(0, &span),
-            RvalueKind::Use(literal(Constant::Unit, &span)),
-            &span,
-        ));
-        drop_all_owned(&mut builder, &span);
-        builder.finish(TerminatorKind::Return, &span);
-    }
+    finish_body_frame(&mut builder, &return_type, &span)?;
     // 3. Retain the completed frame and any producer or program entry wrappers.
     let mut function = Function::new(
         builder.name.clone(),
@@ -162,12 +159,16 @@ pub fn lower_function(
     function.is_async = body.is_async;
     function.attributes = native_attributes(body);
     function.retained_result_source = retained_result_source(body);
-    // A returned view's result shares its source parameter's loan; instances recompute the same relation.
-    if let Some(view) = &body.returned_view
-        && view.access != IncanInputAccess::Owned
-    {
-        function.signature_lifetimes = signature_lifetimes(body, type_arguments)?;
-    }
+    attach_signature_loans(
+        &mut function,
+        body,
+        program,
+        module,
+        unions,
+        intrinsics,
+        file,
+        type_arguments,
+    )?;
     if body.is_generator() {
         let Some((leaf, depth)) = generator_shape(&declared_type) else {
             return Err("unsupported Body IR generator return type".into());
@@ -180,6 +181,74 @@ pub fn lower_function(
         builder.synthesized.push(entry);
     }
     Ok((function, builder.externals, builder.instances, builder.synthesized))
+}
+
+/// Close the implicit unit return and release its owned locals when the source has no terminal statement.
+fn finish_body_frame(
+    builder: &mut Builder,
+    return_type: &PlanType,
+    span: &SourceSpan,
+) -> Result<(), crate::method_refusals::FrameRefusal> {
+    if builder.closed[builder.current] {
+        return Ok(());
+    }
+    if *return_type != PlanType::Unit {
+        return Err("Body IR non-unit body has no retained Return".into());
+    }
+    builder.emit(plan_assign(
+        plan_place(0, span),
+        RvalueKind::Use(literal(Constant::Unit, span)),
+        span,
+    ));
+    drop_all_owned(builder, span);
+    builder.finish(TerminatorKind::Return, span);
+    Ok(())
+}
+
+/// Attach the checked return loan and resolve any linked nominal loans against this concrete frame's carriers.
+#[allow(clippy::too_many_arguments)]
+fn attach_signature_loans(
+    function: &mut Function,
+    body: &Body,
+    program: &ProgramContext,
+    module: &BodyIrModule,
+    unions: &[IncanType],
+    intrinsics: &mut Vec<EnumDeclaration>,
+    file: &str,
+    type_arguments: &[IncanType],
+) -> Result<(), crate::method_refusals::FrameRefusal> {
+    // A returned view's result shares its source parameter's loan; instances recompute the same relation.
+    if let Some(view) = &body.returned_view
+        && view.access != IncanInputAccess::Owned
+    {
+        function.signature_lifetimes = signature_lifetimes(body, type_arguments)?;
+    }
+    if let Some(key) = NominalSignatureKey::for_body(body)
+        && let Some(signature) = program.nominal_signatures.get(&key)
+    {
+        if !signature.lifetimes.is_empty() {
+            function.signature_lifetimes.clone_from(&signature.lifetimes);
+        }
+        if !signature.linked.is_empty() {
+            let arguments = body
+                .nominal_instantiation
+                .iter()
+                .map(|binding| {
+                    native_source_type(
+                        &program.constructors,
+                        &module.nominal_declarations,
+                        &module.enum_declarations,
+                        unions,
+                        &binding.argument,
+                        intrinsics,
+                        file,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            function.generic_loans = signature.linked.iter().map(|loan| loan.plan(&arguments)).collect();
+        }
+    }
+    Ok(())
 }
 
 /// Keep the innermost refusing statement's original offset through the native-frame boundary.
@@ -626,6 +695,30 @@ pub fn frame_parameter_type(
     intrinsics: &[EnumDeclaration],
     file: &str,
 ) -> Result<PlanType, String> {
+    frame_parameter_type_for_frame(
+        constructors,
+        nominals,
+        enums,
+        body,
+        parameter,
+        intrinsics,
+        file,
+        body.is_generator(),
+    )
+}
+
+/// Convert an exact checked parameter using the deferred flag of its selected callable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn frame_parameter_type_for_frame(
+    constructors: &ConstructorIndex,
+    nominals: &[NominalDeclaration],
+    enums: &[SourceEnumDeclaration],
+    body: &Body,
+    parameter: &CallableParam,
+    intrinsics: &[EnumDeclaration],
+    file: &str,
+    generator: bool,
+) -> Result<PlanType, String> {
     let local = &body.locals[parameter.local.index()];
     let ty = parameter_representation(
         body,
@@ -638,7 +731,7 @@ pub fn frame_parameter_type(
     if parameter.input_access == IncanInputAccess::Inferred && ty == PlanType::FrozenStr && parameter.mutable {
         return Err("unsupported Body IR mutable FrozenStr parameter: mutable scalar parameter representation".into());
     }
-    stored_parameter_type(body, parameter, ty)
+    crate::call_arguments::stored_parameter_type_for_frame(body, parameter, ty, generator)
 }
 
 /// Build declaration-ordered parameters from their checked frame storage and source locations.
@@ -649,13 +742,23 @@ pub fn frame_parameters(
     source: &str,
     file: &str,
     intrinsics: &[EnumDeclaration],
+    generator: bool,
 ) -> Result<Vec<Parameter>, String> {
     let mut parameters: Vec<Parameter> = Vec::new();
     let starts = line_starts(source);
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
     for parameter in &body.params {
-        let ty = frame_parameter_type(constructors, nominals, enums, body, parameter, intrinsics, file)?;
+        let ty = frame_parameter_type_for_frame(
+            constructors,
+            nominals,
+            enums,
+            body,
+            parameter,
+            intrinsics,
+            file,
+            generator,
+        )?;
         if parameter.local.index() != parameters.len() {
             return Err("Body IR parameter order disagrees with scalar frame".into());
         }

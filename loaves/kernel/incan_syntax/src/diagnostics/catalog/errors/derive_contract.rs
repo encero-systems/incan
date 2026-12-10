@@ -161,7 +161,7 @@ pub fn dunder_signature_mismatch(owner_name: &str, dunder: &str, expected: &str,
     .with_hint(format!("Declare it as 'def {dunder}{expected}'"))
 }
 
-/// Report a type that defines a dunder and derives what provides the same behavior (#1872).
+/// Report a type that declares or inherits a dunder and derives what provides the same behavior (#1872).
 ///
 /// `derive` is the derive as written, which may provide the dunder's behavior through what it implies (`Ord` implies
 /// `Eq`).
@@ -170,14 +170,18 @@ pub fn dunder_conflicts_with_derive(
     owner_name: &str,
     dunder: &str,
     derive: &str,
+    ancestor: Option<&str>,
     span: Span,
 ) -> CompileError {
+    let method = match ancestor {
+        Some(ancestor) => format!("inherits {dunder} from '{ancestor}'"),
+        None => format!("defines {dunder}"),
+    };
     CompileError::type_error(
-        format!(
-            "{owner_kind} '{owner_name}' defines {dunder} and derives {derive}, which both provide the same behavior"
-        ),
+        format!("{owner_kind} '{owner_name}' {method} and derives {derive}, which both provide the same behavior"),
         span,
     )
+    .with_stable_code("INCAN-T0001")
     .with_hint(format!(
         "Keep one: remove {derive} from @derive(...), or remove the {dunder} method"
     ))

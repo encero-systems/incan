@@ -74,7 +74,7 @@ def test_reservations_share_physical_memory_less_the_headroom() -> Result[None, 
 
 
 def test_explicit_options_override_the_defaults() -> Result[None, str]:
-    """`--jobs` selects the count and `--memory` the shared memory in GiB, before or after the operands."""
+    """The jobs, memory and per-invocation timeout can precede or follow the operands."""
     options = parse_options(["--jobs", "5", "oven", "evidence"], "2", 18, 7 * GIB)?
     assert options.jobs == 5
     assert options.memory == 6 * GIB
@@ -84,6 +84,8 @@ def test_explicit_options_override_the_defaults() -> Result[None, str]:
     assert parse_options(["oven", "evidence"], "2", 18, 4 * GIB)?.jobs == 2
     assert parse_options(["oven", "evidence", "--jobs", "1"], "", 18, 0)?.jobs == 1
     assert parse_options(["oven", "evidence", "--memory", "15"], "", 18, 128 * GIB)?.memory == 15 * GIB
+    assert parse_options(["oven", "evidence", "--timeout", "11"], "", 18, 0)?.timeout_seconds == 11
+    assert parse_options(["oven", "evidence", "--timeout", "0"], "", 18, 0).is_err()
     return Ok(None)
 
 
@@ -834,12 +836,12 @@ def test_start_error_drains_every_owned_process_tree() -> Result[None, str]:
     make_directory(logs)?
     mut planned: list[Invocation] = []
     for index in range(2):
+        # The drain signals the group and its leader. Record the first TERM without spawning a command inside the trap.
+        trap = f"trap 'trap \"\" TERM; wait \"$child\" || :; : > stopped-{index}; exit 0' TERM; "
+        shell = trap + f"echo $$ > root-{index}.pid; sleep 60 & child=$!; echo $child > child-{index}.pid; "
         planned.append(
             Invocation(
-                arguments=[
-                    "-c",
-                    f"trap 'touch stopped-{index}; exit 0' TERM; echo $$ > root-{index}.pid; " + f"sleep 60 & echo $! > child-{index}.pid; touch ready-{index}; wait",
-                ],
+                arguments=["-c", shell + f": > ready-{index}; wait"],
                 directory=root.0,
                 reservation=GIB,
                 log=logs.joinpath(f"00{index}-running.log"),
@@ -863,15 +865,16 @@ def test_start_error_drains_every_owned_process_tree() -> Result[None, str]:
     )
     message = refusal(run_all_failures("/bin/sh", planned, 3, 0))
     assert message.contains("cannot start `/bin/sh`"), message
-    assert root.joinpath("stopped-0").exists()
-    assert root.joinpath("stopped-1").exists()
     pids = [
         read_pid(root.joinpath("root-0.pid"))?,
         read_pid(root.joinpath("child-0.pid"))?,
         read_pid(root.joinpath("root-1.pid"))?,
         read_pid(root.joinpath("child-1.pid"))?,
     ]
-    assert live_pids(pids)? == [], f"start-error cleanup left processes alive: {pids}"
+    stopped = [index for index in range(2) if root.joinpath(f"stopped-{index}").is_file()]
+    alive = live_pids(pids)?
+    assert stopped == [0, 1], f"TERM markers found for invocations {stopped}; live PIDs {alive}; {message}"
+    assert alive == [], f"start-error cleanup left processes alive: {alive}"
     return Ok(None)
 
 
@@ -896,6 +899,39 @@ def test_timeout_stops_the_complete_child_tree_and_later_admission() -> Result[N
     )
     assert run_all_failures("/bin/sh", [timed, queued], 1, 0)? == [0]
     assert not root.joinpath("queued").exists()
+    pids = [read_pid(root.joinpath("root.pid"))?, read_pid(root.joinpath("child.pid"))?]
+    assert live_pids(pids)? == [], f"timeout cancellation left processes alive: {pids}"
+    return Ok(None)
+
+
+def test_timed_out_invoke_names_the_test_and_continues_the_inventory() -> Result[None, str]:
+    """The installed inventory kills a TERM-resistant test and its child, retains the timeout log, and continues."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    options = parse_options(["/bin/sh", root.0, "--timeout", "1", "--keep-going"], "", 1, 0)?
+    timed = Invocation(
+        name="test_stalled.incn",
+        arguments=["-c", "trap '' TERM; echo $$ > root.pid; sleep 60 & echo $! > child.pid; echo stalled; wait"],
+        directory=root.0,
+        reservation=GIB,
+        log=root.joinpath("stalled.log"),
+        timeout_seconds=options.timeout_seconds,
+    )
+    later = Invocation(
+        name="test_later.incn",
+        arguments=["-c", "echo 'test_later.incn::test_finishes PASSED'"],
+        directory=root.0,
+        reservation=GIB,
+        log=root.joinpath("later.log"),
+        timeout_seconds=options.timeout_seconds,
+    )
+    outcome = planned_outcome(options.oven, [timed, later], options.jobs, options.memory, options.keep_going)?
+    assert not outcome.succeeded
+    assert len(outcome.started) == 2
+    joined = join_logs(outcome.started, root.joinpath("joined.log"))?
+    assert "Oven invocation timed out: test_stalled.incn after 1s; log: " + timed.log.0 in joined
+    counts = summarize(joined, "test_later.incn::test_finishes\n")?
+    assert counts.failed == 1 and counts.passed == 1
     pids = [read_pid(root.joinpath("root.pid"))?, read_pid(root.joinpath("child.pid"))?]
     assert live_pids(pids)? == [], f"timeout cancellation left processes alive: {pids}"
     return Ok(None)

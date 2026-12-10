@@ -4,8 +4,8 @@
 use super::{
     BTreeSet, Body, BodyIrModule, CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, IncanType, LocalOrigin,
     SemanticSourceTargetKind, StaticInitializer, SymbolNamespace, canonical_module_identity, declares_member,
-    decorated_parameter_matches, is_closed_type, is_getter_frame, is_owner_bound_type, nominal_receiver_type,
-    static_initializer_matches_parts,
+    decorated_parameter_matches, is_closed_type, is_getter_frame, is_owner_bound_type, native_layout_bindings_match,
+    nominal_receiver_type, static_initializer_matches_parts,
 };
 
 impl BodyIrModule {
@@ -161,8 +161,8 @@ impl BodyIrModule {
             && **return_type == wrapper.return_type
     }
 
-    /// Whether a normal enum layout and every variant belong to their exact declared owner. A native enum may retain
-    /// only its checked Copy capability beside that identity; the adapter verifies it against the concrete Rust type.
+    /// Whether a normal enum and its variants belong to their declared owner. Native enums retain their checked
+    /// Copy capability and projected payload bindings. The adapter verifies the concrete Rust type.
     pub fn is_well_formed_native_enum_declaration(&self, declaration: &crate::body_ir::EnumDeclaration) -> bool {
         if !Self::record_package_matches_owner(declaration.record_package_identity.as_ref(), &declaration.canonical) {
             return false;
@@ -187,7 +187,14 @@ impl BodyIrModule {
             if declaration.derives.len() > 1 || declaration.derives.iter().any(|derive| derive != "Copy") {
                 return false;
             }
+            if !native_layout_bindings_match(
+                declaration.variants.iter().flat_map(|variant| &variant.fields),
+                &declaration.named_type_identities,
+            ) {
+                return false;
+            }
             expected.derives.clone_from(&declaration.derives);
+            expected.named_type_identities = declaration.named_type_identities.clone();
             return declaration == &expected
                 && crate::body_ir::native_nominal_module(&declaration.canonical).as_deref()
                     == Some(self.module_id.path())

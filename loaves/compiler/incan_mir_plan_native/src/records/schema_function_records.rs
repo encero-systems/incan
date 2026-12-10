@@ -276,8 +276,86 @@ pub(crate) static SHAPE_FUNCTION_RECORDS_STORED_UNWIND: Shape = Shape {
 };
 
 pub(crate) const CALL_EXCLUSIVE_CLOSURE: &[u8] = b"\xe4\x35\xa8\xda\x10\x51";
-pub(crate) const EXCLUSIVE_TARGET_VARIANTS: &[ShapeVariant] = &[variant(
+const EXCLUSIVE_TARGET: ShapeVariant = variant(
     CALL_EXCLUSIVE_CLOSURE,
     "CallExclusiveClosure",
     &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
-)];
+);
+pub(crate) const EXCLUSIVE_TARGET_VARIANTS: &[ShapeVariant] = &[EXCLUSIVE_TARGET];
+
+pub(crate) const SPAWN_GENERATOR: &[u8] = b"\x85\xb4\x8c\x14\x50\x1c";
+pub(crate) const YIELD_GENERATOR: &[u8] = b"\xe3\x4a\xdd\xda\x3e\x76";
+pub(crate) const COLLECT_GENERATOR: &[u8] = b"\xc3\xae\xf8\x79\xdc\x41";
+const SPAWN_TARGET: ShapeVariant = variant(
+    SPAWN_GENERATOR,
+    "SpawnGenerator",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "string"),
+        field(b"k\x86\xb2s\xff4", "1", "enum@dd8db593bdc0"),
+        field(b"\xd4s^:&^", "2", "i64"),
+    ],
+);
+const YIELD_TARGET: ShapeVariant = variant(
+    YIELD_GENERATOR,
+    "YieldGenerator",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "enum@dd8db593bdc0"),
+        field(b"k\x86\xb2s\xff4", "1", "i64"),
+    ],
+);
+const COLLECT_TARGET: ShapeVariant = variant(
+    COLLECT_GENERATOR,
+    "CollectGenerator",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "enum@dd8db593bdc0"),
+        field(b"k\x86\xb2s\xff4", "1", "i64"),
+    ],
+);
+pub(crate) const MODULE_INITIALIZED: &[u8] = b"\x67\x77\xd2\x6c\xe6\xba";
+pub(crate) const MODULE_COMPLETE: &[u8] = b"\x08\xef\x13\xeb\xe5\x3b";
+pub(crate) const INSTALL_PANIC_HOOK: &[u8] = b"\xce\x3f\x1b\x1f\x2d\x41";
+/// Generator calls keep their exact element carrier and depth alongside the spawn's producer name.
+pub(crate) const GENERATOR_TARGET_VARIANTS: &[ShapeVariant] =
+    &[EXCLUSIVE_TARGET, SPAWN_TARGET, YIELD_TARGET, COLLECT_TARGET];
+
+pub(crate) const FIELD_METADATA: &[u8] = b"T?\x92[\xf5(";
+const FIELD_METADATA_TARGET: ShapeVariant = variant(
+    FIELD_METADATA,
+    "FieldMetadata",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "i64"),
+        field(b"k\x86\xb2s\xff4", "1", "i64"),
+    ],
+);
+/// Reflection names both the checked owner and the standard metadata-model layout.
+pub(crate) const REFLECTION_TARGET_VARIANTS: &[ShapeVariant] = &[
+    EXCLUSIVE_TARGET,
+    SPAWN_TARGET,
+    YIELD_TARGET,
+    COLLECT_TARGET,
+    FIELD_METADATA_TARGET,
+];
+
+/// Computed storage completion and checked metadata hooks retain their exact native owner slots.
+pub(crate) const MODULE_TARGET_VARIANTS: &[ShapeVariant] = &[
+    EXCLUSIVE_TARGET,
+    SPAWN_TARGET,
+    YIELD_TARGET,
+    COLLECT_TARGET,
+    FIELD_METADATA_TARGET,
+    variant(
+        MODULE_INITIALIZED,
+        "ModuleInitialized",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "i64")],
+    ),
+    variant(
+        MODULE_COMPLETE,
+        "ModuleComplete",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "i64")],
+    ),
+    variant(
+        INSTALL_PANIC_HOOK,
+        "InstallPanicHook",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
+    ),
+];

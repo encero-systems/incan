@@ -566,7 +566,7 @@ pub(super) fn push_rust_binding_completions(
                     RustItemKind::Constant { .. } => CompletionItemKind::CONSTANT,
                     RustItemKind::Trait(_) => CompletionItemKind::INTERFACE,
                     RustItemKind::Macro(_) => CompletionItemKind::FUNCTION,
-                    RustItemKind::Unsupported { .. } => CompletionItemKind::REFERENCE,
+                    RustItemKind::Unsupported { .. } | RustItemKind::ThreadSafety(_) => CompletionItemKind::REFERENCE,
                 },
                 format!("rust::{} ({item_kind})", symbol.path),
             )

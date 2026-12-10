@@ -5,7 +5,6 @@ from rust::std::time import Instant
 from std.fs import Path
 from bakery import bakery, claim
 from features import FeatureRequest
-from files import remove
 from git_store import GitStore
 from driver_command import driver_command
 from graph_cache import GraphUnit, content_facts, is_unchecked, publish_unchecked
@@ -25,17 +24,17 @@ from graph_dependencies import GraphDependencies, prepare_graph
 from graph_loaves import registry_artifacts, registry_graphs, standard_graphs
 from loaf_local_graph import LocalFacet
 from observation import trace
-from publication import publish_binary
+from rust_library_items import graph_publication, publish_rust_graph
 from rust_activation import DependencyDomain
 from rust_binaries import binary_arguments, binary_environment
 from rust_build import library_arguments, linking
 from rust_manifest import RustBinary, RustFacet, package_environment, rust_facet
 from rust_target import decoded
-from toolchain import Toolchain
+from toolchain import NativeCrate, Toolchain
 from unit_freshness import compiler_fingerprint, fingerprint
 
 # The version of the key a Rust export is cached under; changing it discards every cached export.
-const EXPORT_DOMAIN: str = "incan.codegraph.rust/6"
+const EXPORT_DOMAIN: str = "incan.codegraph.rust/7"
 
 
 model NativeContext:
@@ -63,7 +62,7 @@ pub def inspect_rust(
     """
     # 1. The dependencies contribute the graphs they published, and the standard Loaves those graphs reach add theirs.
     prepared = prepare_graph(root, profile, features, substitutes, toolchain, [], published_only)?
-    mut paths = prepared.paths
+    mut paths = prepared.paths.clone()
     if len(paths) > 0:
         paths = paths + standard_graphs(
             root,
@@ -76,7 +75,7 @@ pub def inspect_rust(
     # 2. Every Rust export is keyed by the compiler, the libraries built and the registry artifacts it links against.
     context = native_context(prepared, toolchain)?
     registry = registry_artifacts(prepared.facets, prepared.request)?
-    mut inputs = context.inputs
+    mut inputs = context.inputs.clone()
     mut registry_inputs: list[str] = []
     for artifact in registry.keys():
         registry_inputs.append(f"{registry[artifact]} {published_identity(Path(artifact))?}")
@@ -143,17 +142,12 @@ def library_graph(
     """
     The graph of a facet's Rust library.
 
-    1. A dependency contributes its published graph, or refuses by name when the publication is missing.
-    2. Only the selected project's own library is exported from source, once per digest of its inputs.
+    1. A current publication supplies the library's checked graph.
+    2. An own library without a current publication can be inspected from source.
     """
-    # 1. A library built for a dependency has published its graph beside it, and that graph is the one used.
-    key = facet.key()
-    mut graph = Path("")
-    if not own and key in prepared.built:
-        graph = Path(prepared.built[key].directory).joinpath(f"{declared.crate_name}.incngraph")
-    if graph.0 != "" and graph.is_file():
-        project = Path(GitStore.authored_path(facet.project)?)
-        return Ok(GraphUnit(path=graph, root=project, package=declared.package, version=declared.version))
+    # 1. Every selected library can contribute its graph from the same publication.
+    if let Some(published) = published_library_graph(facet, declared, prepared)?:
+        return Ok(published)
     if not own:
         return Err(f"{declared.package}: missing published dependency graph; build its Loaf before inspection")
     # 2. Any other library is exported once per digest of its sources, features and inputs.
@@ -162,6 +156,33 @@ def library_graph(
     keyed = inputs + [facet.domain.value(), str(sorted(facet.features)), "library"]
     graph = checked_export(facet, declared.package, arguments, environment, false, keyed, toolchain)?
     return Ok(GraphUnit(path=graph, root=Path(facet.project), source_root=facet.project))
+
+
+pub def published_rust_graphs(prepared: GraphDependencies) -> Result[list[GraphUnit], str]:
+    """Use only the completed Rust graphs of an Incan source's prepared native closure."""
+    mut graphs: list[GraphUnit] = []
+    for facet in prepared.facets:
+        if facet.key() in prepared.built:
+            declared = rust_facet(facet.project, false, prepared.request.manifests)?
+            if declared.kind != "":
+                if let Some(graph) = published_library_graph(facet, declared, prepared)?:
+                    graphs.append(graph)
+    return Ok(graphs)
+
+
+def published_library_graph(facet: LocalFacet, declared: RustFacet, prepared: GraphDependencies) -> Result[Option[GraphUnit], str]:
+    """Read the exact library's graph and native unit evidence through its current producer selection."""
+    if let Some(library) = prepared.built.get(facet.key()):
+        graph = Path(library.directory).joinpath(f"{declared.crate_name}.incngraph")
+        if graph.is_file():
+            native = NativeCrate(name=declared.crate_name, path=library.artifact)
+            publication = graph_publication(native, graph, prepared.request.profile)?
+            project = Path(GitStore.authored_path(facet.project)?)
+            return Ok(Some(GraphUnit(
+                path=graph, root=project, package=declared.crate_name, version=declared.version,
+                native_publication=publication,
+            )))
+    return Ok(None)
 
 
 def binary_graph(
@@ -287,6 +308,4 @@ def observe(
         publish_unchecked(path, unit_name, "contributing no facts", "Rust analysis failed\n" + "\n".join(failure))?
         return Ok(None)
     # 3. A completed analysis publishes its whole graph, and only a complete one is ever visible at the final name.
-    publish_binary(path, output.read_bytes().map_err((error) => f"cannot {error.message()}")?)?
-    remove(output)?
-    return Ok(None)
+    return publish_rust_graph(output, path)

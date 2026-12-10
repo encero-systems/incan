@@ -13,21 +13,21 @@ use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::{SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::{emit_selected_body_call, lower_callable_result};
-use crate::classes::frame_type;
+use crate::classes::{frame_type, function_name};
 use crate::closure_lifting::synthesize;
 use crate::closures::return_representation;
 use crate::computed_statics::{guarded_static_call, initialize_module_statics, is_computed_static, static_owner};
 use crate::decls::static_slot;
 use crate::defaults::library_default_arguments;
-use crate::frame::{Builder, read_place, value_type};
+use crate::explicit_arguments::explicit_place_argument;
+use crate::frame::{Builder, read_place, terminate_call, value_type};
 use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::list_methods::call_destination;
-use crate::method_calls::{
-    instantiated_method_body, method_ordinary_operands, owner_method_index, source_method_symbol,
-};
+use crate::method_calls::{instantiated_method_body, method_ordinary_operands, owner_method_index};
 use crate::models::field_path;
 use crate::nominal_instances::instance_arguments;
 use crate::plan_indices::{plan_index, table_position};
+use crate::static_projections::prepare_projected_method;
 use crate::static_storage::computed_static_type;
 use crate::type_parameters::substitute;
 use crate::types::static_method_result_type;
@@ -321,11 +321,12 @@ pub fn lower_static_method_body(
         destination,
     } = *call;
     let slot = static_slot(&builder.program.statics, global)?;
-    if !is_computed_static(&builder.program.statics[slot]) {
+    let projected_mutation = read.fact == OwnershipFact::MutBorrow && !read.place.projection.is_empty();
+    if !projected_mutation && !is_computed_static(&builder.program.statics[slot]) {
         return Err("unsupported Body IR noncomputed global method receiver".into());
     }
     let owner = frame_carrier(builder, &global.ty)?;
-    if !matches!(owner, PlanType::Model(..)) {
+    if !projected_mutation && !matches!(owner, PlanType::Model(..)) {
         return Err("unsupported Body IR nonmodel global method receiver".into());
     }
     let selected = computed_static_type(builder, &read.place, global)?;
@@ -358,9 +359,32 @@ pub fn lower_static_method_body(
         return Err("unsupported Body IR global method borrowed or unproven result".into());
     }
     let operands = method_ordinary_operands(module, builder, target, arguments, &body, span)?;
+    let mut symbol = function_name(module, &body);
+    if projected_mutation {
+        let (callee, arguments) = prepare_projected_method(
+            builder,
+            &read.place,
+            operands,
+            result,
+            span,
+            |frame, place, mut arguments, output| {
+                let operand = explicit_place_argument(
+                    frame,
+                    place,
+                    OwnershipFact::MutBorrow,
+                    &receiver,
+                    IncanInputAccess::Exclusive,
+                    span,
+                )?;
+                arguments.insert(0, operand);
+                terminate_call(frame, CalleeKind::Planned(symbol), arguments, output, span);
+                Ok(())
+            },
+        )?;
+        return emit_selected_body_call(module, builder, &body, callee, arguments, destination, span);
+    }
     let owner_module = static_owner(&builder.program.statics[slot]);
     initialize_module_statics(builder, &owner_module, span);
-    let mut symbol = source_method_symbol(module, builder, target, &body, span)?;
     if !read.place.projection.is_empty() {
         let fields = field_path(
             builder.tables(),
@@ -372,14 +396,7 @@ pub fn lower_static_method_body(
         for operand in &operands {
             inputs.push(value_type(builder, operand)?);
         }
-        let root_reference = if read.fact == OwnershipFact::MutBorrow {
-            match &owner {
-                PlanType::Model(index, name) => PlanType::ModelMutRef(*index, name.clone()),
-                _ => return Err("unsupported Body IR static projection mutable root".into()),
-            }
-        } else {
-            shared_receiver_type(owner)?
-        };
+        let root_reference = shared_receiver_type(owner)?;
         let wrapper = format!(
             "{}__incan_static_projection_{slot}_{}",
             builder.name,
@@ -393,7 +410,7 @@ pub fn lower_static_method_body(
     emit_selected_body_call(module, builder, &body, callee, operands, destination, span)
 }
 
-/// Borrow the retained field path under the root's guard and call its selected method without a snapshot.
+/// Lend a structural field under the root's shared guard for a read-only method.
 fn static_projection_forwarder(
     name: &str,
     method: &str,
@@ -403,7 +420,6 @@ fn static_projection_forwarder(
     result: &PlanType,
     span: &SourceSpan,
 ) -> Function {
-    let mutable = matches!(root_reference, PlanType::ModelMutRef(..));
     let mut parameters = vec![Parameter {
         name: "__incan_root".into(),
         ty: root_reference.clone(),
@@ -427,11 +443,7 @@ fn static_projection_forwarder(
         projection: Projection::DerefFields(fields),
         span: span.clone(),
     };
-    let borrow = if mutable {
-        RvalueKind::MutBorrow(field)
-    } else {
-        RvalueKind::Borrow(field)
-    };
+    let borrow = RvalueKind::Borrow(field);
     let mut operands = vec![read_place(receiver.clone(), true, span)];
     operands.extend(arguments);
     let invocation = forwarding_call(CalleeKind::Planned(method.to_string()), operands, span);

@@ -1,0 +1,13 @@
+# behavior: A selected Rust associated function has no receiver value to borrow (#3531).
+# expect-stdout:
+#   7
+# expect-stderr:
+
+from rust::std::os::unix::net import UnixStream
+
+
+def main() -> None:
+    seed = 7
+    let reading = seed
+    pair = UnixStream.pair()
+    println(reading)

@@ -58,7 +58,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-pub use canonical_rebinding::DependencyCallTargets;
+pub use canonical_rebinding::{
+    CallRebindings, DependencyCallTargets, apply_body_call_rebindings, apply_default_call_rebindings,
+    retained_dependency_call_targets,
+};
 pub use context_modules::{ContextModules, ContextModulesIter};
 pub use free_function_baseline::verify_module as verify_free_function_inputs;
 pub use nominal_carriers::{linked_enum_item, linked_model_item, publish_linked_layout};
@@ -201,9 +204,10 @@ pub fn settle_shared_reads_with_namespaces(
     context: &[bir::BodyIrModule],
     selected: &HashSet<CanonicalSymbolId>,
     restored: &[bool],
+    type_infos: &[&TypeCheckInfo],
 ) {
     assert_eq!(modules.len(), restored.len());
-    shared_reads::retain_modules_with_namespaces(modules, context.into(), selected, restored);
+    shared_reads::retain_modules_with_namespaces(modules, context.into(), selected, restored, type_infos);
 }
 
 /// Return the canonical owners whose final Body IR was selected from the graph for this checked module.
@@ -281,7 +285,9 @@ type LocalValueEnumDeclarations = HashMap<String, bir::ValueEnumDeclaration>;
 /// These facts are collected once from checked source and remain frontend-only: emitted Body IR carries only the
 /// identities and representations a later direct executor needs. Keeping the bundle explicit avoids widening any
 /// individual lowering helper's parameter surface as profiles add one bounded source-local fact at a time.
+#[derive(Clone, Copy)]
 struct BodyIrLoweringFacts<'type_info, 'source> {
+    /// Checked deferred callable bodies enter the same module inventory as named functions.
     /// Canonical provider-owned immutable method signatures available at the checked consumer boundary.
     published_methods: &'source [published_methods::PublishedMethod],
     /// Validated source-local model constant values, without static initialization semantics.
@@ -354,61 +360,27 @@ const fn hir_span(span: ast::Span) -> HirSourceSpan {
     span
 }
 
-/// The evaluated element an augmented index assignment writes, which the element read in its value reuses.
-struct CompoundIndexTarget {
-    /// The span of the element read the parser repeated into the assigned value.
+/// The evaluated place a compound assignment writes and its expanded left-hand expression reads.
+struct CompoundPlaceTarget {
+    /// The span of the read the parser repeated into the assigned value.
     read: ast::Span,
-    /// The evaluated receiver and index in the form required by the selected element read.
-    target: CompoundIndexRead,
-    /// Each local's reads in the repeated text that the reuse does not lower, consumed when the read takes the place.
-    unlowered_reads: Vec<(bir::LocalId, usize)>,
+    /// The inputs already evaluated by the assignment.
+    target: CompoundPlaceRead,
 }
 
-/// Invocation-local inputs shared by the read and write of a compound index assignment.
-enum CompoundIndexRead {
-    /// A builtin index projects the evaluated place.
+/// Invocation-local inputs shared by the projected read and write of a compound assignment.
+enum CompoundPlaceRead {
+    /// A field or builtin index projects the evaluated place.
     Projection(bir::Place),
     /// A checked index hook receives the evaluated receiver and index as arguments.
     Hook(bir::Operand, bir::Operand),
 }
 
-/// Source reads still available for one local, including whether projections shortened the legacy countdown.
-#[derive(Clone, Copy)]
-struct ReadCountdown {
-    remaining: usize,
-    projected: bool,
-}
-
-impl ReadCountdown {
-    /// Seed an ordinary local or a synthetic chained-assignment value before any source read is consumed.
-    fn new(remaining: usize) -> Self {
-        Self {
-            remaining,
-            projected: false,
-        }
-    }
-}
-
-/// A block that ends by returning, such as a match arm that refuses its input. Only its own statements follow a read
-/// in it, so the reads it holds decide whether a read is an enclosing owner's last on this path. Inside a loop the
-/// block qualifies only when no `break` or `continue` in it can leave for the statements after the loop.
-struct TerminalPath {
-    /// The block's scope; owners declared inside it keep their ordinary countdown.
-    scope: bir::ScopeId,
-    /// Conditional depth when the block was entered. A read in a branch nested inside the block can leave the owner
-    /// live on a sibling path, and a read in a loop nested inside it can repeat, so only a read at this depth and
-    /// this loop depth transfers.
-    conditionals: usize,
-    /// Loop depth when the block was entered. A read deeper than this is inside a loop nested in the block and can
-    /// repeat; a `return` lowers its value outside every loop it leaves, so a shallower read is still on this path.
-    loops: usize,
-    /// Source reads the block still holds of each non-Copy owner declared before it.
-    reads: HashMap<bir::LocalId, usize>,
-}
-
 /// Per-function lowering state: fresh local/scope allocation, current name bindings, and accumulated body-level
 /// facts (runtime requirements, panic facts, which locals have been moved out of their declaring scope).
 struct BodyBuilder<'type_info, 'source> {
+    /// Shared source contracts used when this frame declares a deferred callable.
+    lowering_facts: BodyIrLoweringFacts<'type_info, 'source>,
     /// Owned native payload and iterator-item locals whose exact carrier replaces an opaque pattern placeholder.
     native_enum_payload_bindings: HashSet<bir::LocalId>,
     /// Provider-owned method records; the Incan consumer receives their selected identity rather than names to
@@ -436,6 +408,8 @@ struct BodyBuilder<'type_info, 'source> {
     input_paths_checked: bool,
     /// Actual whole non-Copy Owned initializer assignments retained for staged conditional cleanup.
     input_owned_initializers: Vec<bir::CheckedOwnedInitializer>,
+    /// Proof obligations from lexical callable invocations published with this declaration's executable frame.
+    nested_input_requirements: Option<Vec<(HirSourceSpan, IncanType)>>,
     /// Explicit local bindings, retained on the body so they still require a profile if the profile is lost.
     input_local_bindings: Vec<bir::ExplicitInputBinding>,
     /// The declared view this body returns, once its parameter locals exist.
@@ -505,8 +479,10 @@ struct BodyBuilder<'type_info, 'source> {
     /// write; [`Self::bindings`] remains only as a lexical bookkeeping projection for lowering constructs that
     /// introduce and restore source names.
     identity_bindings: HashMap<CanonicalSymbolId, bir::LocalId>,
-    /// Explicit local loans select existing places; they do not allocate reference-valued owners or drops.
+    /// Local loans select existing storage, directly or through a retained indexed reference.
     input_aliases: HashMap<CanonicalSymbolId, input_locals::LocalInputAlias>,
+    /// Checked storage path behind each physical reference emitted for an indexed local loan.
+    indexed_alias_sources: HashMap<bir::LocalId, bir::Place>,
     /// Canonical storage currently selected by a direct local static binding; reads retain a global place rather than
     /// a snapshot.
     static_aliases: HashMap<bir::LocalId, bir::GlobalPlace>,
@@ -515,40 +491,26 @@ struct BodyBuilder<'type_info, 'source> {
     /// Names lowering could not resolve to a tracked local (e.g. module-level `const`/`static`), reused across
     /// repeated reads instead of allocating a fresh external local per read.
     external_locals: HashMap<String, bir::LocalId>,
-    /// Remaining textual reads for each tracked (non-temporary) local, seeded at declaration time by counting
-    /// `Ident` occurrences of its name in the declaring scope's statement suffix (see [`count_reads_in_stmts`]).
-    /// Source operands consume their root's occurrence; generated projections do not. A final whole-owner read
-    /// selects [`bir::OwnershipFact::Move`] only when its control-flow and pending-operand guards also permit it.
-    remaining_reads: HashMap<bir::LocalId, ReadCountdown>,
-    /// Local owners whose earlier operands remain unread until a call, dictionary write, or comprehension insertion.
-    /// Nested evaluation cannot move one of these owners out from under the pending outer operand.
-    pending_argument_reads: Vec<bir::LocalId>,
-    /// The element an augmented index assignment (`items[i] += value`) writes, already evaluated, keyed by the span of
-    /// the element read its value repeats, with the reads of that repeated text the reuse leaves unlowered. Both
-    /// builtin and user-defined indexes reuse their inputs in written order (#3886, #3897).
-    compound_index_target: Option<CompoundIndexTarget>,
-    /// Active normalized loop scopes. Reads of enclosing owners must survive the next iteration even at their last
-    /// textual use.
+    /// The evaluated place a compound field or index assignment writes, keyed by the read duplicated by the parser.
+    /// Reusing it keeps the receiver and any index in written order.
+    compound_place_target: Option<CompoundPlaceTarget>,
+    /// Active normalized loop scopes for checked transfers and loop-local storage.
     loop_scopes: Vec<bir::ScopeId>,
-    /// Active conditional bodies. An enclosing owner cannot be marked unconditionally moved by just one path;
-    /// locals created within that body retain ordinary final transfers.
+    /// Active conditional bodies that constrain checked explicit transfers.
     conditional_scopes: Vec<bir::ScopeId>,
-    /// Active blocks that end by returning, innermost last. Statements after such a block are not on its path, so
-    /// an enclosing owner's last read in it transfers the owner although later statements still read it.
-    terminal_paths: Vec<TerminalPath>,
-    /// Assignment destination whose current value ends when its right-hand side completes, with the enclosing loop
-    /// depth. A loop nested inside that expression still repeats reads of the current value.
-    replacing_local: Option<(bir::LocalId, usize)>,
     /// Source-annotated function locals whose Rust representation is a function pointer rather than an inferred item.
     function_pointer_locals: Vec<bir::LocalId>,
     /// Local bindings the checker proved hold capturing callable values rather than function pointers.
     closure_holding_locals: Vec<bir::LocalId>,
-    /// Locals whose value has been moved out via a full-value (non-projected) read, so scope-exit drop insertion
-    /// skips them.
+    /// Locals already dropped or moved by an explicit transfer, so scope-exit cleanup does not repeat it.
     moved_out: HashSet<bir::LocalId>,
-    /// Owner and field of each copied source read of an enum field that may leave its owner. The liveness pass
+    /// Owner and field of each copied source read of a field that may leave its owner. The liveness pass
     /// transfers the field at such a read when nothing reads the owner afterward.
     field_transfer_candidates: HashSet<(bir::LocalId, CanonicalSymbolId)>,
+    /// Unguarded carrier bindings whose payload may transfer once the carrier is dead along the selected arm.
+    pattern_transfer_candidates: HashSet<bir::LocalId>,
+    /// Checked derived Clone calls whose source tree contains only effect-free storage.
+    unobservable_clone_calls: HashSet<HirSourceSpan>,
     /// `mut` parameters of non-`Copy` type: the callee borrows the caller's value (#2022), so it never drops one.
     pub(super) borrowed_parameters: HashSet<bir::LocalId>,
     /// Rest packs and native collection value parameters own their storage, despite their builtin collection layout.
@@ -580,10 +542,8 @@ struct BodyBuilder<'type_info, 'source> {
     contextual_type_identities: std::collections::BTreeMap<String, CanonicalSymbolId>,
     /// Only a checker-planned shared method chain may rewrite its callable receiver signature positions.
     shared_method_chain: bool,
-    /// Whether the pattern being lowered matches its scrutinee in place: an arm changes a part of a writable place
-    /// through a name the pattern binds (#1561), so each such name borrows that part mutably instead of reading a
-    /// copy.
-    in_place_pattern: bool,
+    /// The current pattern's access to the scrutinee and its payloads.
+    pattern_access: match_::PatternAccess,
     /// Source-span types of `Ok(...)` and `Err(...)` values whose open `Result` side the checker settled where the
     /// value flows, on the call parameter, closure or comprehension it flows into rather than on the value's own span
     /// (see [`Self::settle_open_result_value`]). Canonical set conversions also retain the exact element their
@@ -616,6 +576,7 @@ const fn lower_unary_op(op: ast::UnaryOp) -> bir::UnOp {
 }
 
 mod match_;
+pub(crate) use match_::settled_pattern_accesses;
 
 mod checked_json;
 mod newtype_string_conversion;
@@ -639,7 +600,7 @@ mod trait_partials;
 mod async_;
 
 mod class_inheritance;
-pub use class_inheritance::retained_receiver_argument_call;
+pub use class_inheritance::{retained_receiver_argument_call, visit_receiver_argument_calls};
 mod literals;
 mod liveness;
 mod nominal_carriers;
@@ -677,7 +638,6 @@ mod properties;
 mod provider_ops;
 mod refusals;
 
-mod reads;
 mod shared_reads;
 
 mod canonical_rebinding;
@@ -702,6 +662,8 @@ mod union_layouts;
 pub use union_layouts::reaches_union;
 
 mod bodies;
+mod derived_clone_copies;
+mod derived_cursors;
 mod enum_types;
 mod opaque_returns;
 mod parameter_types;
@@ -747,7 +709,6 @@ pub use direct_replacement::{
 use module_seed::{build_module_seed, build_module_seed_observed, named_leaf_paths, retain_module_representations};
 use provider_ops::ProviderOperationRecord;
 pub use provider_ops::{ProviderCatalogError, ProviderOperationCatalog};
-use reads::{count_reads_in_expr, count_reads_in_stmts};
 
 #[cfg(test)]
 mod representation_tests;

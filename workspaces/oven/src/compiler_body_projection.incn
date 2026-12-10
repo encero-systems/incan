@@ -2,8 +2,9 @@
 records selected from a recreated projection, and the dependency read, span and signature keys they expose."""
 
 from std.fs import Path
-from std.environ import get_or
-from compiler_executable_metadata import predecessor_owner_metadata, selected_owner_metadata_reader, typed_owner_metadata
+from request_environment import get_or
+from compiler_executable_metadata import typed_owner_metadata
+from pub::internal_models.executable_body_wire import prepare_executable_owner_reader
 from pub::incan_platform.store import Snapshot, get
 from pub::internal_models import CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyValue
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
@@ -18,7 +19,6 @@ from compiler_source_projection import (
     SourceProjectionRecord,
     compiled_owner_source,
     project_source,
-    signature_record,
 )
 from compiler_projection_cache import (
     cached_editable_dependency_header_record,
@@ -57,7 +57,9 @@ pub def projection_refusal_mode() -> Result[ProjectionRefusalMode, str]:
     return Err("OVEN_BODY_REFUSALS must be default or list")
 
 
-pub def projection_refusals(unit: UnitDescription, origin: str, values: list[CompiledBodyValue]) -> list[str]:
+pub def projection_refusals(
+    unit: UnitDescription, origin: str, values: list[CompiledBodyValue], project_sources: Borrowed[Dict[str, str]],
+) -> list[str]:
     """Preflight every body and editable-source dependency projection, retaining one refusal per reference."""
     mut refusals: list[str] = []
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
@@ -90,7 +92,7 @@ pub def projection_refusals(unit: UnitDescription, origin: str, values: list[Com
                             )
                             Ok(_) => pass
                 None =>
-                    match project_dependency_module(unit, dependency.module):
+                    match project_dependency_module(project_sources, dependency.module):
                         Err(reason) => refusals.append(
                             dependency_projection_refusal(reason, value.module, value.name, value.identity, dependency),
                         )
@@ -105,10 +107,9 @@ pub def projection_refusals(unit: UnitDescription, origin: str, values: list[Com
                                         dependency,
                                     ),
                                 )
-                                Ok(_) =>
-                                    match project_signature_record(
-                                        unit,
-                                        origin,
+                                Ok(projection) =>
+                                    match dependency_owner(
+                                        projection,
                                         dependency.module,
                                         dependency.name,
                                         dependency.identity,
@@ -292,7 +293,6 @@ pub def namespace_dependency_reads(
     cutoff: EditCutoff,
     mut local_receipts: BorrowedMut[PublicationLocalReceipts],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
-    typed: bool = false,
 ) -> Result[NamespaceDependencyReads, str]:
     """
     Gather the imports a namespace's Body IR uses. A rechecked module can include restored owners: their selected
@@ -317,8 +317,10 @@ pub def namespace_dependency_reads(
                 add_namespace_read(modules, module, key)
             if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
                 add_namespace_read(modules, module, key)
+    if len(retained) == 0:
+        return Ok(NamespaceDependencyReads(modules=modules, retained=prior_values))
     if let Some(prior) = selected:
-        reader = selected_owner_metadata_reader(typed and len(retained) > 0)?
+        reader = prepare_executable_owner_reader()?
         for record in retained:
             if len(record.body_ir) == 0:
                 continue
@@ -326,9 +328,7 @@ pub def namespace_dependency_reads(
             local = match local_receipts.for_spans(prior, local_key, cutoff)?:
                 Some(found) => found
                 None => continue
-            metadata = match reader:
-                Some(prepared) => typed_owner_metadata(prepared, record.body_ir)?
-                None => predecessor_owner_metadata(record.body_ir)?
+            metadata = typed_owner_metadata(reader, record.body_ir)?
             if metadata.identity != record.identity:
                 return Err("retained Body IR disagrees with its graph owner")
             let module: Borrowed[str] = metadata.source
@@ -354,7 +354,7 @@ def interface_families() -> list[str]:
     return [SourceFamily.DeclarationSignature.value(), SourceFamily.Header.value()]
 
 
-def add_namespace_read(mut modules: Dict[str, list[RecordKey]], module: str, key: RecordKey) -> None:
+pub def add_namespace_read(mut modules: Dict[str, list[RecordKey]], module: str, key: RecordKey) -> None:
     """Retain each exact dependency key once for its consuming namespace."""
     if module not in modules:
         modules[module] = []
@@ -373,40 +373,18 @@ pub def dependency_projection_refusal(
     return (error + f"; body_owner={owner_module}:{owner_name}; body_identity={owner_identity}" + f"; reference_subject={dependency.reference_subject}")
 
 
-def project_signature_record(
-    unit: UnitDescription,
-    origin: str,
-    module: str,
-    name: str,
-    identity: str,
-) -> Result[SourceProjectionRecord, str]:
-    """Bind a checked project callee to its body-independent source header under its stable identity."""
-    projection = source_projection(unit, origin, project_dependency_module(unit, module)?)?
-    return Ok(signature_record(dependency_owner(projection, module, name, identity)?))
-
-
 pub def dependency_signature_key(
     projections: Borrowed[Dict[str, SourceProjection]],
-    unit: UnitDescription,
-    origin: str,
+    project_sources: Borrowed[Dict[str, str]],
     dependency: CompiledBodyDependencyRead,
-    editable_packages: list[str],
 ) -> Result[Option[RecordKey], str]:
     """Expose each editable callee's signature as a direct checker and lowering invalidation dependency."""
-    match dependency.package:
-        None =>
-            return Ok(
-                Some(
-                    cached_project_signature_record(
-                        projections,
-                        unit,
-                        dependency.module,
-                        dependency.name,
-                        dependency.identity,
-                    )?.key,
-                ),
-            )
-        Some(_) => return Ok(None)
+    if dependency.package is not None:
+        return Ok(None)
+    record = cached_project_signature_record(
+        projections, project_sources, dependency.module, dependency.name, dependency.identity,
+    )?
+    return Ok(Some(record.key))
 
 
 pub def root(encoded: bytes) -> Result[str, str]:

@@ -1,0 +1,22 @@
+# behavior: A literal pattern cannot use an operator-only method to match a model (#1371)
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   declares `def __eq__(self, other: Str) -> Bool`, which cannot supply `Eq`
+#   Bind the value in the pattern and use a guard that returns bool
+
+model Column:
+    name: str
+
+    def __eq__(self, other: str) -> bool:
+        return self.name == other
+
+
+def main() -> None:
+    status = Column(name="status")
+    match status:
+        case "paid":
+            println("matched")
+        case _:
+            println("other")

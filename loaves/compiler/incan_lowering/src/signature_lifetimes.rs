@@ -3,11 +3,71 @@
 use std::collections::BTreeMap;
 
 use incan_mir_plan_native::{GenericLoan, PlanType};
-use incan_semantics_core::body_ir::Body;
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
+use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
 use crate::type_parameters::source_nominal_owner;
+
+mod storage;
+
+pub(crate) use storage::SignatureLayouts;
+
+/// Native AST lifetime slots in parameter order, followed by the result's slots.
+pub(crate) type SignatureLoans = Vec<Vec<String>>;
+
+/// A checked binder occurrence in a linked type whose Rust alias hides the physical reference from the AST.
+#[derive(Clone, Debug)]
+pub(crate) struct LinkedLoan {
+    slot: i64,
+    path: Vec<i64>,
+    parameter: usize,
+}
+
+impl LinkedLoan {
+    /// Resolve the selected type argument at the same plan boundary that resolves the closed frame's storage.
+    pub(crate) fn plan(&self, arguments: &[PlanType]) -> GenericLoan {
+        GenericLoan {
+            slot: self.slot,
+            path: self.path.clone(),
+            parameter: plan_index(self.parameter),
+            ty: arguments[self.parameter].clone(),
+        }
+    }
+}
+
+/// Both representations of a specialized method's signature. Local layout lifetimes go into its AST, and linked
+/// aliases retain checked type-argument paths for rustc's native signature query.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NominalSignature {
+    pub lifetimes: SignatureLoans,
+    pub linked: Vec<LinkedLoan>,
+}
+
+/// A checked method and its concrete receiver. A resumed dependency supplies the same declaration and receiver
+/// even when its native symbol is named relative to a different project context.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NominalSignatureKey {
+    declaration: CanonicalSymbolId,
+    receiver: IncanType,
+}
+
+impl NominalSignatureKey {
+    /// Identify an owner specialization before assigning the frame a native name.
+    pub(crate) fn for_body(body: &Body) -> Option<Self> {
+        if body.nominal_instantiation.is_empty() {
+            return None;
+        }
+        Some(Self {
+            declaration: body.canonical.clone()?,
+            receiver: body.locals.first()?.ty.clone(),
+        })
+    }
+}
+
+/// Checked nominal frames keep lifetime facts independently of the unit that emits them.
+pub(crate) type NominalSignatures = BTreeMap<NominalSignatureKey, NominalSignature>;
 
 /// 1. Retain parameter occurrences. 2. Retain result occurrences under the same source type identities.
 pub fn generic_loans(body: &Body, arguments: &[PlanType]) -> Vec<GenericLoan> {
@@ -89,16 +149,40 @@ fn element_generic_loans(
 ///
 /// Each reference introduced by one type argument has a distinct binder, reused at every occurrence of that argument.
 /// Source-written references remain elided; they never acquire a substituted argument's binder.
-pub fn signature_lifetimes(body: &Body, arguments: &[IncanType]) -> Result<Vec<Vec<String>>, String> {
-    let names = &body.type_parameters;
+pub fn signature_lifetimes(body: &Body, arguments: &[IncanType]) -> Result<SignatureLoans, String> {
+    signature_with_layouts(body, &body.type_parameters, arguments, None)
+}
+
+/// Preserve the declaration's generic loans through layouts whose native carrier hides its type arguments.
+pub(crate) fn stored_signature_lifetimes(
+    body: &Body,
+    names: &[String],
+    arguments: &[IncanType],
+    module: &BodyIrModule,
+    constructors: &ConstructorIndex,
+) -> Result<SignatureLoans, String> {
+    signature_with_layouts(body, names, arguments, Some(SignatureLayouts { module, constructors }))
+}
+
+/// Read the open signature with its checked substitution, before specialization removes binder occurrences.
+fn signature_with_layouts(
+    body: &Body,
+    names: &[String],
+    arguments: &[IncanType],
+    layouts: Option<SignatureLayouts<'_>>,
+) -> Result<SignatureLoans, String> {
+    let generic_slots = layouts.and_then(|layouts| layouts.generic_slots(body, names, arguments));
     // 1. Visit original parameters while the source type parameters still exist.
-    let mut signature: Vec<Vec<String>> = body
-        .params
-        .iter()
-        .map(|parameter| type_lifetimes(&parameter.ty, names, arguments, ""))
-        .collect();
-    // 2. Visit the original result under the same binder identities.
-    signature.push(type_lifetimes(&body.return_type, names, arguments, ""));
+    let mut signature = generic_slots.unwrap_or_else(|| {
+        let mut signature: SignatureLoans = body
+            .params
+            .iter()
+            .map(|parameter| type_lifetimes(&parameter.ty, names, arguments, ""))
+            .collect();
+        // 2. Visit the original result under the same binder identities.
+        signature.push(type_lifetimes(&body.return_type, names, arguments, ""));
+        signature
+    });
     // 3. A returned view's reference shares its source parameter's outer borrow, and nothing else. A direct view's
     // reference is the result itself; a carried view's is the first reference of its carrying payload.
     if let Some(view) = &body.returned_view

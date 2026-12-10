@@ -55,6 +55,8 @@ pub(super) struct CapturingCallables {
     capturing_bindings: HashSet<crate::ast::Span>,
     /// Captured names, checked value types and declarations, frozen before a closure shadows its enclosing scope.
     pub(super) captures: HashMap<crate::ast::Span, Vec<Capture>>,
+    /// Closures whose checked bodies are currently being visited, innermost last.
+    frames: Vec<Span>,
     /// Originating closure spans for locally retained callable values.
     pub(super) origins: HashMap<crate::ast::Span, crate::ast::Span>,
 }
@@ -66,7 +68,7 @@ pub(super) struct Capture {
     pub(super) ty: ResolvedType,
     /// The captured declaration; `None` only for a local the symbol table gives no canonical identity.
     pub(super) identity: Option<CanonicalSymbolId>,
-    /// The checked closure body writes through this captured field alias.
+    /// The checked closure body writes through this captured place alias.
     pub(super) writes: bool,
 }
 
@@ -291,6 +293,12 @@ impl TypeChecker {
                 let SymbolKind::Variable(info) = &binding.symbol.kind else {
                     return None;
                 };
+                if binding
+                    .canonical
+                    .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Const)
+                {
+                    return None;
+                }
                 Some(Capture {
                     name: name.clone(),
                     ty: info.ty.clone(),
@@ -304,6 +312,23 @@ impl TypeChecker {
             self.capturing_callables.capturing_closures.insert(span);
         }
         self.capturing_callables.captures.insert(span, captures);
+        self.capturing_callables.frames.push(span);
+    }
+
+    /// Mark a write through the exact borrowed local captured by the active closure.
+    pub(super) fn note_place_capture_write(&mut self, binding: &CanonicalSymbolId) -> bool {
+        let Some(span) = self.capturing_callables.frames.last() else {
+            return false;
+        };
+        let Some(capture) = self.capturing_callables.captures.get_mut(span).and_then(|captures| {
+            captures
+                .iter_mut()
+                .find(|capture| capture.identity.as_ref() == Some(binding))
+        }) else {
+            return false;
+        };
+        capture.writes = true;
+        true
     }
 
     /// Discard apparent captures from an unused type-argument reading once a bracket call has been checked.
@@ -314,6 +339,8 @@ impl TypeChecker {
         body: &Spanned<Expr>,
         span: Span,
     ) {
+        let active = self.capturing_callables.frames.pop();
+        debug_assert_eq!(active, Some(span));
         if !any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::BracketCallee(_))) {
             return;
         }
@@ -338,6 +365,12 @@ impl TypeChecker {
     /// The locals the closure at `span` captures, each resolved in the scope the closure is built in.
     pub(super) fn closure_captures(&self, span: crate::ast::Span) -> Option<&[Capture]> {
         self.capturing_callables.captures.get(&span).map(Vec::as_slice)
+    }
+
+    /// Distinguish a checked empty environment from an untracked callable, including closures that capture self.
+    pub(super) fn closure_has_capture_environment(&self, span: Span) -> Option<bool> {
+        self.closure_captures(span)
+            .map(|_| self.capturing_callables.capturing_closures.contains(&span))
     }
 
     /// Return whether the module being checked is a module of the standard library, whose function-typed slots,
@@ -388,6 +421,11 @@ impl TypeChecker {
             }
             _ => None,
         }
+    }
+
+    /// A checked source callable with a held environment uses callable-object storage instead of a function pointer.
+    pub(super) fn callable_has_environment(&self, expression: &Spanned<Expr>) -> bool {
+        self.capturing_callable_description(expression).is_some()
     }
 
     /// Refuse `expr` when it is a capturing callable held where a function type is a function pointer, described by

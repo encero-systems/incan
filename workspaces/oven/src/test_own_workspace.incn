@@ -1,0 +1,55 @@
+"""Exercise the selected toolchain on the two native workspaces that qualify compiler changes."""
+
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from lowering_record_fixtures import stop_example_engine
+from scratch import scratch_directory
+from workspace import find_workspace
+
+const SELECTED_OVEN_TEST: str = "test_a_source_reexport_reads_the_selected_path_loaf_declaration"
+
+
+pub def test_the_contract_runner_builds_under_the_selected_toolchain() -> Result[None, str]:
+    """Compile the contract runner from its authored entry with the selected compiler."""
+    scratch = scratch_directory()?
+    workspace = find_workspace(Path("."))?
+    runner = workspace.root.joinpath("workspaces/contracts/src/main.incn")
+    output = scratch.path().joinpath("runner")
+    _ = verify_command(
+        ["build", runner.0, output.0, "--profile", "release"], scratch.path().joinpath("store"),
+    )?
+    assert output.joinpath("contracts").is_file(), "the contract runner build produced no executable"
+    return Ok(None)
+
+
+pub def test_a_focused_oven_selection_has_no_other_ownership_diagnostics() -> Result[None, str]:
+    """Select and run one Oven test while keeping ownership diagnostics scoped to its module."""
+    scratch = scratch_directory()?
+    workspace = find_workspace(Path("."))?
+    module = workspace.root.joinpath("workspaces/oven/src/test_path_dependency_edits.incn")
+    report = verify_command(
+        ["test", module.0, "--profile", "release", "--fail-on-empty", "-k", SELECTED_OVEN_TEST],
+        scratch.path().joinpath("store"),
+    )?
+    passed = [line for line in report.split("\n") if line.endswith(" PASSED")]
+    assert passed == [f"test_path_dependency_edits.incn::{SELECTED_OVEN_TEST} PASSED"], report
+    for code in ["INCAN-T0117", "INCAN-T0120", "INCAN-T0123", "INCAN-T0124", "INCAN-T0126", "INCAN-T0137"]:
+        assert code not in report, report
+    for declaration in ["CheckedUnit", "bodies", "check_prepared", "code"]:
+        assert f"could not publish `{declaration}`" not in report, report
+    return Ok(None)
+
+
+def verify_command(arguments: list[str], store: Path) -> Result[str, str]:
+    """Run the selected compiler through its ordinary entry and return its complete test diagnostics."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = Command.new(binary).args(arguments).env("INCAN_BAKERY", store.0).output().map_err((error) => str(error))?
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    stdout = result.stdout.decode().map_err((error) => str(error))?
+    stderr = result.stderr.decode().map_err((error) => str(error))?
+    report = stdout + "\n" + stderr
+    if not result.status.success():
+        return Err(report)
+    return Ok(report)

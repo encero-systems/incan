@@ -10,12 +10,18 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
-use std::collections::HashMap;
-use std::sync::Arc;
+use incan_semantics_core::{
+    CanonicalSymbolId, CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
+};
+use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
+use internal_models_native::namespace_layout_records::PlanFrameWitness;
+use internal_models_native::namespace_nominal_records::NominalFrameFacts;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock};
 
 use sha2::{Digest, Sha256};
 
+use crate::classes::body_module_identity;
 use crate::program_context::ProgramContext;
 use crate::scalar_store::retain_scalar;
 use crate::symbols::model_symbol;
@@ -66,16 +72,122 @@ impl DescribedCarrier {
     }
 }
 
-/// The layout witnesses a program's namespaces recorded when they were checked and published, by declaration
-/// identity. A source declaration is described from its namespace's record instead of being digested again; a
-/// specialization lowering closes, which carries its type arguments, is always digested.
+/// Checked planning facts admitted from a program's exact namespace revisions, by declaration or frame identity.
+/// A source frame or declaration can use the producer's recorded facts. A specialization lowering closes supplies
+/// the checked meaning and positions of its own frame.
 #[derive(Clone, Debug, Default)]
 pub struct RecordedLayouts {
     models: HashMap<CanonicalSymbolId, (String, String)>,
     enums: HashMap<CanonicalSymbolId, (String, String)>,
+    frames: HashMap<String, Arc<RecordedPlanFrames>>,
+    pub(crate) executables: HashMap<String, Arc<dyn crate::NamespaceExecutableSource>>,
+    dependencies: Option<Arc<dyn PlanDependencySource>>,
+}
+
+/// Authenticated provider generations selected by the current compilation's dependency bindings.
+pub trait PlanDependencySource: std::fmt::Debug + Send + Sync {
+    /// Resolve a checked lookup spelling to the defining library and declaration key. A re-export selects its target.
+    fn definition(&self, path: &str) -> Option<(String, LibraryDeclarationKey)>;
+
+    /// Resolve a checked package owner to its exact admitted manifest generation.
+    fn package_generation(&self, library: &str) -> Option<Arc<str>>;
+}
+
+/// Read the positioned Plan inputs from one independently authenticated namespace companion.
+pub trait PlanFrameSource: std::fmt::Debug + Send + Sync {
+    /// Identify the positioned companion selected by the request's graph lease, when available.
+    fn positioned_revision(&self) -> Option<&str> {
+        None
+    }
+
+    /// Decode the companion after its exact selected namespace address and value digest agree.
+    fn read_plan_frames(&self) -> Result<Arc<[PlanFrameWitness]>, String>;
+
+    /// Decode checked storage and member selections independently of executable statements.
+    fn read_nominal_frames(&self) -> Result<Arc<[NominalFrameFacts]>, String>;
+}
+
+/// One namespace's exact frame input roster, read at most once in the request that consumes it.
+#[derive(Debug)]
+enum RecordedPlanFrames {
+    Produced {
+        frames: Vec<PlanFrameWitness>,
+        nominals: Vec<NominalFrameFacts>,
+        revision: String,
+    },
+    Selected {
+        source: Arc<dyn PlanFrameSource>,
+        opened: OnceLock<Result<Arc<[PlanFrameWitness]>, String>>,
+        nominals: OnceLock<Result<Arc<[NominalFrameFacts]>, String>>,
+        rebound_calls: Arc<BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>,
+    },
+}
+
+/// One selected nominal frame and the invocation's exact locator updates for its namespace.
+pub(crate) struct RecordedNominalFrame<'a> {
+    /// Checked storage, selections and generic demands from the original namespace producer.
+    pub(crate) facts: &'a NominalFrameFacts,
+    /// Current locators chosen in the same dependency context that would rebind the executable body.
+    pub(crate) rebound_calls: Option<&'a BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>,
+}
+
+impl RecordedPlanFrames {
+    /// Borrow the complete positioned roster, opening a selected record only on demand.
+    fn frames(&self) -> Result<&[PlanFrameWitness], String> {
+        Ok(match self {
+            Self::Produced { frames, .. } => frames,
+            Self::Selected { source, opened, .. } => opened
+                .get_or_init(|| source.read_plan_frames())
+                .as_ref()
+                .map_err(Clone::clone)?,
+        })
+    }
+
+    /// Locate an exact authored frame's layout and member facts without loading its checked statements.
+    fn nominal(&self, body: &incan_semantics_core::body_ir::Body) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        let (rows, rebound_calls): (&[NominalFrameFacts], _) = match self {
+            Self::Produced { nominals, .. } => (nominals, None),
+            Self::Selected {
+                source,
+                nominals,
+                rebound_calls,
+                ..
+            } => (
+                nominals
+                    .get_or_init(|| source.read_nominal_frames())
+                    .as_ref()
+                    .map_err(Clone::clone)?,
+                Some(rebound_calls.as_ref()),
+            ),
+        };
+        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(body.direct_call_id.path()));
+        let available = index
+            .ok()
+            .map(|position| &rows[position])
+            .filter(|row| body.canonical.as_ref() == Some(&row.canonical));
+        if available.is_some_and(|row| row.local_count != body.locals.len()) {
+            return Err(format!("namespace frame storage differs for {}", body.direct_call_id));
+        }
+        Ok(available.map(|facts| RecordedNominalFrame { facts, rebound_calls }))
+    }
 }
 
 impl RecordedLayouts {
+    /// Bind Plan products to the same admitted declarations and provider generations the checker used.
+    pub fn select_dependencies(&mut self, source: Arc<dyn PlanDependencySource>) {
+        self.dependencies = Some(source);
+    }
+
+    /// Identify the selected provider generation for a governed body that has no authored namespace roster.
+    pub(crate) fn dependency_generation(&self, library: &str) -> Option<Arc<str>> {
+        self.dependencies.as_ref()?.package_generation(library)
+    }
+
+    /// Identify editable source namespaces that have an exact produced or selected placement roster.
+    pub(crate) fn has_source_roster(&self, module: &str) -> bool {
+        self.frames.contains_key(module)
+    }
+
     /// Record the layout witness, its specialization and version digests, of the model declared at `canonical`.
     pub fn record_model(&mut self, canonical: CanonicalSymbolId, witness: (String, String)) {
         self.models.insert(canonical, witness);
@@ -84,6 +196,126 @@ impl RecordedLayouts {
     /// Record the layout witness, its specialization and version digests, of the enum declared at `canonical`.
     pub fn record_enum(&mut self, canonical: CanonicalSymbolId, witness: (String, String)) {
         self.enums.insert(canonical, witness);
+    }
+
+    /// Keep a position-bearing key witness for one exact source frame in the selected namespace.
+    pub fn record_plan_frames(
+        &mut self,
+        module: &str,
+        frames: Vec<PlanFrameWitness>,
+        nominals: Vec<NominalFrameFacts>,
+        revision: String,
+    ) -> Result<(), String> {
+        if frames.windows(2).any(|pair| pair[0].owner >= pair[1].owner) {
+            return Err("invalid or duplicate namespace Plan witness order".into());
+        }
+        self.add_plan_frames(
+            module,
+            RecordedPlanFrames::Produced {
+                frames,
+                nominals,
+                revision,
+            },
+        )
+    }
+
+    /// Select a namespace planner's input record without reading it until a keyed frame requests its facts.
+    pub fn select_plan_frames(
+        &mut self,
+        module: &str,
+        source: Arc<dyn PlanFrameSource>,
+        rebound_calls: Arc<BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>,
+    ) -> Result<(), String> {
+        self.add_plan_frames(
+            module,
+            RecordedPlanFrames::Selected {
+                source,
+                opened: OnceLock::new(),
+                nominals: OnceLock::new(),
+                rebound_calls,
+            },
+        )
+    }
+
+    /// Associate an authored declaration roster with its exact executable supplier for this request.
+    pub fn select_executable(
+        &mut self,
+        module: String,
+        source: Arc<dyn crate::NamespaceExecutableSource>,
+    ) -> Result<(), String> {
+        if !self.frames.contains_key(&module) || self.executables.insert(module, source).is_some() {
+            return Err("namespace executable has no unique selected planning roster".into());
+        }
+        Ok(())
+    }
+
+    /// A module gets exactly one producer roster in this request, including an explicitly empty roster.
+    fn add_plan_frames(&mut self, module: &str, frames: RecordedPlanFrames) -> Result<(), String> {
+        if self.frames.insert(module.to_owned(), Arc::new(frames)).is_some() {
+            return Err("multiple namespace Plan witness rosters for one selected module".into());
+        }
+        Ok(())
+    }
+
+    /// Borrow the already authenticated input of one declaration in the selected source graph.
+    pub(crate) fn plan_frame(&self, module: &str, id: &CompilerNodeId) -> Result<Option<&PlanFrameWitness>, String> {
+        Ok(plan_frame_witness(self.plan_frames(module)?, id))
+    }
+
+    /// Lend the positioned roster once for all of a module's product lookups.
+    pub(crate) fn plan_frames(&self, module: &str) -> Result<&[PlanFrameWitness], String> {
+        match self.frames.get(module) {
+            Some(frames) => frames.frames(),
+            None => Ok(&[]),
+        }
+    }
+
+    /// Identify the exact selected placement and the call locators rebound by this invocation.
+    pub(crate) fn positioned_revision(
+        &self,
+        module: &str,
+    ) -> Option<(&str, Option<&BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>)> {
+        match self.frames.get(module)?.as_ref() {
+            RecordedPlanFrames::Produced { revision, .. } => Some((revision, None)),
+            RecordedPlanFrames::Selected {
+                source, rebound_calls, ..
+            } => Some((
+                source.positioned_revision()?,
+                (!rebound_calls.is_empty()).then_some(rebound_calls.as_ref()),
+            )),
+        }
+    }
+
+    /// Find a source frame's statement-derived facts even after closing its receiver or generic bindings.
+    pub(crate) fn namespace_frame(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        if self.frames.is_empty() || body.canonical.is_none() {
+            return Ok(None);
+        }
+        let owner = body_module_identity(body)?;
+        let frame = match self.frames.get(&owner) {
+            Some(frames) => frames.nominal(body),
+            None => Ok(None),
+        }?;
+        if frame.is_none() && self.executables.contains_key(&owner) {
+            return Err(format!(
+                "namespace planning omits selected frame {}",
+                body.direct_call_id
+            ));
+        }
+        Ok(frame)
+    }
+
+    /// Whether this frame owns a yield, from its original statements or their independently checked demand.
+    pub(crate) fn is_generator(&self, body: &incan_semantics_core::body_ir::Body) -> Result<bool, String> {
+        if !body.block.stmts.is_empty() {
+            return Ok(body.is_generator());
+        }
+        Ok(self
+            .namespace_frame(body)?
+            .map_or_else(|| body.is_generator(), |frame| frame.facts.demands.generator))
     }
 
     /// The witness recorded for a source model, which carries no type arguments.
@@ -101,6 +333,15 @@ impl RecordedLayouts {
         }
         self.enums.get(&declaration.canonical).cloned()
     }
+}
+
+/// Find the exact positioned frame in one authenticated, owner-ordered roster.
+pub(crate) fn plan_frame_witness<'a>(
+    rows: &'a [PlanFrameWitness],
+    id: &CompilerNodeId,
+) -> Option<&'a PlanFrameWitness> {
+    let index = rows.binary_search_by(|row| row.owner.as_str().cmp(id.path())).ok()?;
+    Some(&rows[index])
 }
 
 #[cfg(test)]
@@ -161,6 +402,24 @@ pub fn unit_product_nominals(program: &mut ProgramContext, intrinsics: &[EnumDec
     unit
 }
 
+/// Describe only the model suffix that governed frame preparation appended after product selection began.
+///
+/// The program's context and the product table use the same ordinal order. Earlier declarations keep their
+/// bindings while these newly closed layouts become available for both product lookup and capture.
+pub fn sync_product_models(program: &mut ProgramContext, unit: &mut UnitNominals) -> Result<(), String> {
+    describe_new_rows(program);
+    let start = unit.models.len();
+    let added = program
+        .described
+        .models
+        .get(start..)
+        .ok_or("governed model preparation withdrew existing product ordinals")?;
+    for (model, name) in added {
+        unit.append_model(model.clone(), name.clone());
+    }
+    Ok(())
+}
+
 /// Borrow the retained carrier prefix, forgetting withdrawn slots before describing the current suffix.
 fn describe_current_carriers(program: &mut ProgramContext, intrinsics: &[EnumDeclaration]) {
     let existing = &program.described.carriers;
@@ -217,7 +476,7 @@ fn describe_new_rows(program: &mut ProgramContext) {
                 },
                 Ok,
             );
-        let row = source_nominal(NominalKind::Model, &declaration.canonical, witness);
+        let row = declaration_nominal(&recorded, NominalKind::Model, &declaration.canonical, witness);
         described.models.push((row, model_symbol(&declaration.name)));
     }
     for declaration in &enums[described.enums.len()..] {
@@ -239,7 +498,7 @@ fn describe_new_rows(program: &mut ProgramContext) {
                 },
                 Ok,
             );
-        let row = source_nominal(NominalKind::Enum, &declaration.canonical, witness);
+        let row = declaration_nominal(&recorded, NominalKind::Enum, &declaration.canonical, witness);
         described.enums.push((row, model_symbol(&carrier)));
     }
     let start = described.statics.len();
@@ -318,8 +577,9 @@ pub fn retain_named_scalar(
     Ok(references)
 }
 
-/// Combine the existing stable declaration identity with its closed specialization and complete checked version.
-fn source_nominal(
+/// Combine an admitted declaration identity with its closed specialization and complete checked version.
+fn declaration_nominal(
+    recorded: &RecordedLayouts,
     kind: NominalKind,
     canonical: &CanonicalSymbolId,
     witness: Result<(String, String), String>,
@@ -329,15 +589,21 @@ fn source_nominal(
         identity: String::new(),
         digest: String::new(),
     };
-    let Some(stable) = StableDeclarationId::from_canonical(canonical, None, None) else {
-        return unnamed;
-    };
     let Ok((specialization, version)) = witness else {
         return unnamed;
     };
+    let identity = match &canonical.origin {
+        SymbolOrigin::RustCrate(path) => recorded
+            .dependencies
+            .as_ref()
+            .and_then(|source| source.definition(&path.join("::")))
+            .and_then(|(library, key)| semantic_digest(&("rust", library, key.kind.name(), key.identity)).ok()),
+        _ => StableDeclarationId::from_canonical(canonical, None, None).map(|stable| stable.render_compact()),
+    };
+    let Some(identity) = identity else { return unnamed };
     ProductNominal {
         kind,
-        identity: format!("{}#{specialization}", stable.render_compact()),
+        identity: format!("{identity}#{specialization}"),
         digest: version,
     }
 }

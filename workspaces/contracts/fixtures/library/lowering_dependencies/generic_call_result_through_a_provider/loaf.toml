@@ -1,0 +1,9 @@
+[project]
+name = "generic_call_result_through_a_provider"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+provider = { path = "deps/provider" }

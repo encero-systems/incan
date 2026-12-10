@@ -23,7 +23,7 @@ use internal_models_bindings::{
 use sha2::{Digest, Sha256};
 
 pub const CHECKER_SCHEMA: &str = "incan.checker-fields/11";
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/23";
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/24";
 pub(crate) const MAX_FIELDS: usize = 4096;
 const CHECKER_SELECTOR: &[u8] = b"checkr\x00";
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
@@ -34,7 +34,7 @@ const PROOF_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam4\x00";
 const GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam5\x00";
 const MAX_PROOF_BYTES: usize = 65_536;
 
-const FAMILIES: [&str; 31] = [
+const FAMILIES: [&str; 32] = [
     "type",
     "type-identity",
     "identity-context",
@@ -54,6 +54,7 @@ const FAMILIES: [&str; 31] = [
     "final-type",
     "native-call",
     "native-value",
+    "native-read",
     "artifact-call",
     "artifact-protocol",
     "artifact-rust",
@@ -697,6 +698,27 @@ pub fn decode_owned_namespace_view(encoded: &[u8]) -> Result<GraphNamespaceView,
     let owner = mapped_bytes(&encoded.to_vec()).map_err(|_| Malformed)?;
     let view = complete_view(&owner).ok_or(Malformed)?;
     decode_graph_namespace_view(&view)
+}
+
+/// Lend just the executable bytes of a current namespace record written by this compiler.
+pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFault> {
+    let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
+    let descriptions = vec![
+        graph_namespace_description(5),
+        graph_namespace_description(4),
+        graph_namespace_description(3),
+    ];
+    let rows = admit_rows_view(view, &descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
+    let width = match row_key(&rows, 0).as_slice() {
+        GRAPH_NAMESPACE_SELECTOR => 8,
+        PROOF_GRAPH_NAMESPACE_SELECTOR => 7,
+        CALLS_GRAPH_NAMESPACE_SELECTOR => 6,
+        _ => return Err(Malformed),
+    };
+    if row_count(&rows) != 1 || row_field_count(&rows, 0) != width {
+        return Err(Malformed);
+    }
+    binary_field_at(&rows, 0, &b"bodyir".to_vec(), &mut budget).map_err(|_| Malformed)
 }
 
 /// Validate the envelope and materialize only the namespace's small logical metadata.

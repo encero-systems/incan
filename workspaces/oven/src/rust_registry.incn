@@ -18,8 +18,8 @@ from bakery import bakery, claim
 from files import read_json
 from json_fields import array_value, field, required_flag, required_items, required_text, string_value, strings
 from intake import ManifestReader, resolved_lock_text
-from home import configured_stdlib, standard_artifact_dir
-from home_paths import TOOLCHAIN, toolchain_directory
+from home import standard_artifact_dir, standard_library_dir
+from home_paths import TOOLCHAIN
 from lock_format import OvenLock, lock_path, read_lock, read_lock_text, recorded_bindings
 from loaf_local_graph import LocalFacet
 from native_closure_input import NativeClosureInput, native_bindings
@@ -227,7 +227,7 @@ pub def project_registry(
     if lock.toolchain.version != TOOLCHAIN or lock.toolchain.identity != identity:
         trace(f"lock stale {path.0}: toolchain {lock.toolchain.version} ({lock.toolchain.identity}), not {TOOLCHAIN} ({identity})")
         return Ok(registry)
-    mut selected = registry
+    mut selected = registry.clone()
     selected.recorded_bindings = recorded_bindings(lock, registry.units)?
     selected.installation_bindings = []
     selected.resolution_mode = lock.mode
@@ -290,7 +290,7 @@ def registry_unit(item: JsonValue, entries: str, closure_directory: Path) -> Res
             entry=entry,
             dependencies=registry_dependencies(item)?,
             profile=registry_text(item, "profile")?,
-            recorded=item.get("dependencies") != None,
+            recorded=item.get("dependencies") is not None,
             name=registry_text(item, "name")?,
             kind=registry_text(item, "kind")?,
             crate_hash=registry_text(item, "crate_hash")?,
@@ -369,9 +369,9 @@ pub def selected_source_registry(
     readings: NativeClosureInput,
 ) -> Result[RegistryUnits, str]:
     """Resolve and import source registry inputs after binding the selected standard generation."""
-    mut registry = registry
-    bind_installed_standard_registry(registry, root, facets, readings)?
-    return selected_registry(registry, facets, profile)
+    mut source_registry = registry.clone()
+    bind_installed_standard_registry(source_registry, root, facets, readings)?
+    return selected_registry(source_registry, facets, profile)
 
 
 pub def bind_installed_standard_registry(
@@ -442,14 +442,7 @@ pub def bind_standard_registry_facets(
 
 pub def standard_source_root(root: Path) -> Result[bool, str]:
     """Whether a resolved source project is a child of the selected standard-library directory."""
-    parent = root.parent().0
-    match configured_stdlib():
-        None => return Ok(parent == toolchain_directory()?.joinpath("stdlib").0)
-        Some(path) =>
-            if parent == path:
-                return Ok(true)
-            directory = Path(path)
-            return Ok(directory.is_dir() and parent == directory.resolve().map_err((error) => error.message())?.0)
+    return Ok(root.parent().0 == standard_library_dir()?.0)
 
 
 pub def resolve_registry(

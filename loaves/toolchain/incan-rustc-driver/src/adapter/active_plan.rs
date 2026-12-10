@@ -371,7 +371,7 @@ impl PlanReader {
 
     /// Emit deterministic test evidence only when explicitly requested by the caller.
     pub(super) fn write_fingerprint_report(&self) -> Result<(), DriverError> {
-        let Some(path) = std::env::var_os("INCAN_NATIVE_FINGERPRINT_REPORT") else {
+        let Some(path) = incan_driver::invocation_inputs::setting("INCAN_NATIVE_FINGERPRINT_REPORT") else {
             return Ok(());
         };
         let mut rows = self
@@ -527,7 +527,6 @@ mod tests {
         let fingerprint =
             incan_semantics_core::semantic_digest::semantic_digest(&vec![compact.key.clone(), compact.digest.clone()])?;
         let interface = encode_native_interface(&NativeInterface {
-            entry: event.key,
             plan: encode_record_plan(&plan)?,
         })?;
         for with_interface in [false, true] {

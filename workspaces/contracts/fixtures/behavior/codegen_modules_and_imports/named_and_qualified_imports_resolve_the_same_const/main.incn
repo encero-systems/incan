@@ -1,0 +1,27 @@
+# behavior: Named, aliased and qualified reads of an imported const agree on its type and value
+# expect-stdout:
+#   7
+#   7
+#   7
+#   1.25
+#   true
+#   8
+
+import constants
+from constants import NUMBER, NUMBER as ALIAS, FRACTION, BYTE
+
+const NAMED: int = NUMBER
+const RENAMED = ALIAS
+const QUALIFIED: int = constants.NUMBER
+const COPIED_FRACTION = FRACTION
+const COPIED_FLAG = constants.FLAG
+const COPIED_BYTE = BYTE
+
+def main() -> None:
+    """Print the values reached by each source spelling."""
+    println(NAMED)
+    println(RENAMED)
+    println(QUALIFIED)
+    println(COPIED_FRACTION)
+    println(COPIED_FLAG)
+    println(int(COPIED_BYTE))

@@ -10,6 +10,22 @@ use super::{
 };
 
 impl TypeCheckInfo {
+    /// Return the native variant's checked payload types and named slots in storage order.
+    pub(crate) fn checked_rust_variant_payload(
+        &self,
+        identity: &CanonicalSymbolId,
+    ) -> Option<(&[ResolvedType], &[String])> {
+        let incan_semantics_core::SymbolOrigin::RustCrate(path) = &identity.origin else {
+            return None;
+        };
+        let layout = self.rust.checked_enums.get(&path.join("::"))?;
+        let (_, types, names) = layout
+            .variants
+            .iter()
+            .find(|(variant, _, _)| *variant == identity.declaration_name)?;
+        Some((types, names))
+    }
+
     /// RFC 164: the borrow a native reference parameter of `owner` spells at `slot` (`&T` shared, `&mut T` exclusive).
     /// The source-flow proof treats it as the same borrowed input its explicit spelling is, though it carries no
     /// contract mode; only a binding whose canonical identity is `owner` answers.
@@ -165,6 +181,19 @@ impl TypeCheckInfo {
         self.references.resolved_identities.insert(span, identity);
     }
 
+    /// Select a newtype's physical slot by the declaration identity retained at the member access.
+    /// This identity is shared by every checked instantiation of that declaration.
+    pub(crate) fn checked_newtype_slot_owner(&self, member: &str, span: Span) -> Option<&CanonicalSymbolId> {
+        use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace};
+
+        if member != incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD {
+            return None;
+        }
+        self.resolved_identity(span).filter(|identity| {
+            identity.namespace == SymbolNamespace::OrdinaryLexical && identity.kind == SemanticSourceTargetKind::Newtype
+        })
+    }
+
     /// Retain the checked member and its enclosing source declaration together for stable dependency reads.
     pub(in crate::typechecker) fn record_resolved_member_identity(
         &mut self,
@@ -241,6 +270,17 @@ impl TypeCheckInfo {
     /// Return the computed const value for `name`, when const evaluation succeeded.
     pub fn const_value(&self, name: &str) -> Option<&ConstValue> {
         self.consts.const_values.get(name)
+    }
+
+    /// Borrow an already evaluated scalar for executable or API publication. Attribute metadata still sees its
+    /// original limited scalar projection through `const_value`.
+    pub(crate) fn evaluated_const_scalar(&self, name: &str) -> Option<&ConstValue> {
+        self.const_value(name)
+            .or_else(|| match self.consts.baked_values.get(name)?.as_ref() {
+                crate::typechecker::BakedConst::Scalar(ConstValue::Float(value)) if !value.is_finite() => None,
+                crate::typechecker::BakedConst::Scalar(value) => Some(value),
+                _ => None,
+            })
     }
 
     /// Return the recorded Rust-boundary argument coercion for the expression at `span`, if any.
@@ -564,6 +604,7 @@ impl TypeCheckInfo {
         let key = span;
         CallSiteFacts {
             explicit_input_call: self.protocols.explicit_input_calls.remove(&key),
+            call_input_overlaps: self.protocols.call_input_overlaps.remove(&key),
             checked_rust_call: self.rust.checked_calls.remove(&key),
             checked_rust_function_value: self.rust.checked_function_values.remove(&key),
             body_ir_reexport_call: self.calls.body_ir_reexport_calls.remove(&key),
@@ -575,6 +616,7 @@ impl TypeCheckInfo {
             stable_declaration_context: self.references.stable_declaration_contexts.remove(&key),
             callable_params: self.calls.call_site_callable_params.remove(&key),
             monomorph_type_args: self.calls.call_site_monomorph_type_args.remove(&key),
+            membership_operand_checks: self.calls.membership_operand_checks.remove(&key),
             body_ir_constructor_type: self.calls.body_ir_constructor_types.remove(&key),
             body_ir_generic_newtype_constructor: self.calls.body_ir_generic_newtype_constructors.remove(&key),
             body_ir_call_type_arguments: self.calls.body_ir_call_type_arguments.remove(&key),
@@ -593,10 +635,12 @@ impl TypeCheckInfo {
     pub(crate) fn clear_body_ir_call_site_facts(&mut self, span: Span) {
         let key = span;
         self.protocols.explicit_input_calls.remove(&key);
+        self.protocols.call_input_overlaps.remove(&key);
         self.rust.checked_calls.remove(&key);
         self.rust.checked_function_values.remove(&key);
         self.calls.body_ir_reexport_calls.remove(&key);
         self.calls.body_ir_string_slice_members.remove(&key);
+        self.calls.membership_operand_checks.remove(&key);
         self.calls.body_ir_constructor_types.remove(&key);
         self.calls.body_ir_generic_newtype_constructors.remove(&key);
         self.calls.body_ir_call_type_arguments.remove(&key);
@@ -630,6 +674,10 @@ impl TypeCheckInfo {
         self.protocols.explicit_input_calls.remove(&key);
         if let Some(call) = facts.explicit_input_call {
             self.protocols.explicit_input_calls.insert(key, call);
+        }
+        self.protocols.call_input_overlaps.remove(&key);
+        if let Some(overlaps) = facts.call_input_overlaps {
+            self.protocols.call_input_overlaps.insert(key, overlaps);
         }
         put(&mut self.rust.checked_calls, key, facts.checked_rust_call);
         put(
@@ -666,6 +714,11 @@ impl TypeCheckInfo {
             facts.stable_declaration_context,
         );
         put(&mut self.calls.call_site_callable_params, key, facts.callable_params);
+        put(
+            &mut self.calls.membership_operand_checks,
+            key,
+            facts.membership_operand_checks,
+        );
         put(
             &mut self.calls.call_site_monomorph_type_args,
             key,

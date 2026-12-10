@@ -188,16 +188,14 @@ fn rejected_nominal_name(declarations: &[NominalDeclaration], name: &str) -> Str
     name.to_owned()
 }
 
-/// Admit a retained model as a set element or dictionary key with derived Hash and derived or selected Eq.
+/// Admit a model key by its checked carrier and retain the same native slot and symbol as any other model value.
 pub fn hashed_element(declarations: &[NominalDeclaration], ty: &IncanType) -> Result<ListLeaf, String> {
-    if let IncanType::Named(name) = ty {
-        for (index, declaration) in declarations.iter().enumerate() {
-            if declaration.name == *name
-                && model_equality(declaration)
-                && has_derive(&declaration.derives, DeriveId::Hash)
-            {
-                return Ok(ListLeaf::Model(plan_index(index), name.clone()));
-            }
+    if let IncanType::Named(name) = ty
+        && let Ok(PlanType::Model(index, symbol)) = named_model_type(declarations, name)
+    {
+        let declaration = &declarations[table_position(index)];
+        if model_equality(declaration) && has_derive(&declaration.derives, DeriveId::Hash) {
+            return Ok(ListLeaf::Model(index, symbol));
         }
     }
     primitive_leaf(ty, true)
@@ -286,7 +284,8 @@ pub fn model_prefix(
         let fields = field_path(tables, referent, &value.projection, count)?;
         return place(Projection::DerefFields(fields));
     }
-    // An enum method's shared receiver reads the whole enum through its reference.
+    // An enum method's shared receiver reads the whole enum through its reference. A lent enum, an optional or result
+    // input say, reads a narrowed payload through it.
     match slot_type {
         PlanType::TupleRef(elements) => {
             if count == 0 {
@@ -296,10 +295,12 @@ pub fn model_prefix(
             return place(Projection::DerefFields(fields));
         }
         PlanType::EnumRef(owner, name) => {
+            let referent = PlanType::Enum(*owner, name.clone());
             if count == 0 {
-                return place(Projection::Deref(PlanType::Enum(*owner, name.clone())));
+                return place(Projection::Deref(referent));
             }
-            return Err("unsupported Body IR projection through an enum receiver".into());
+            let fields = field_path(tables, referent, &value.projection, count)?;
+            return place(Projection::DerefFields(fields));
         }
         _ => {}
     }
@@ -462,11 +463,15 @@ fn field_projection(
     }
 }
 
-/// Retain each reference layer traversed before a canonical field, including references stored in tuple slots.
+/// Retain each reference layer traversed before a canonical field, including references stored in tuple slots. A
+/// lent optional or result input reads its narrowed payload through its reference, as a lent model reads a field.
 fn field_referent(ty: &PlanType) -> Option<PlanType> {
     match ty {
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => {
             Some(PlanType::Model(*owner, name.clone()))
+        }
+        PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => {
+            Some(PlanType::Enum(*owner, name.clone()))
         }
         PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => Some(PlanType::Tuple(elements.clone())),
         PlanType::ScalarRef(elements) | PlanType::ScalarMutRef(elements) if elements.len() == 1 => {

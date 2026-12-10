@@ -1,0 +1,56 @@
+# behavior: Function, method, and static method results can be projected and borrowed as method receivers within their statements (#4200)
+# expect-stdout:
+#   ba
+#   2
+#   3
+#   a
+#   ba
+#   2
+#   3
+#   a
+#   ba
+#   2
+#   3
+#   a
+
+class Payload:
+    pub text: str
+    pub values: list[int]
+
+    pub def length(self) -> int:
+        return len(self.text)
+
+
+model Envelope:
+    pub payload: Payload
+
+
+class Maker:
+    pub seed: str
+
+    pub def make(self) -> Owned[Envelope]:
+        return Envelope(payload=Payload(text="ba", values=[3, 5]))
+
+    @staticmethod
+    pub def static_make() -> Owned[Envelope]:
+        return Envelope(payload=Payload(text="ba", values=[3, 5]))
+
+
+def make() -> Owned[Envelope]:
+    return Envelope(payload=Payload(text="ba", values=[3, 5]))
+
+
+def main() -> None:
+    maker = Maker(seed="seed")
+    println(make().payload.text)
+    println(make().payload.length())
+    println(make().payload.values[0])
+    println(make().payload.text[1:])
+    println(maker.make().payload.text)
+    println(maker.make().payload.length())
+    println(maker.make().payload.values[0])
+    println(maker.make().payload.text[1:])
+    println(Maker.static_make().payload.text)
+    println(Maker.static_make().payload.length())
+    println(Maker.static_make().payload.values[0])
+    println(Maker.static_make().payload.text[1:])

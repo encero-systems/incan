@@ -1,0 +1,23 @@
+# behavior: Unpacking a stored native tuple transfers a consumed field and lends the field that is read
+# expect-stdout:
+#   true
+
+from rust::std::sync::mpsc import Receiver, Sender, channel
+from rust::std::sync import Mutex
+
+def send(sender: Borrowed[Sender[bool]]) -> None:
+    match sender.send(true):
+        Ok(_value) => pass
+        Err(_error) => assert false, "channel send failed"
+
+def main() -> None:
+    pair: tuple[Sender[bool], Receiver[bool]] = channel()
+    sender, receiver = pair
+    send(sender)
+    wrapped = Mutex.new(receiver)
+    match wrapped.lock():
+        Ok(guard) =>
+            match guard.recv():
+                Ok(value) => println(value)
+                Err(_error) => assert false, "channel read failed"
+        Err(_error) => assert false, "channel lock failed"

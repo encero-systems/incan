@@ -11,6 +11,7 @@ use crate::ast::{CallArg, Span};
 use crate::diagnostics::errors;
 use crate::symbols::ResolvedType;
 use crate::typechecker::helpers::collection_type_id;
+use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::{iterator_methods, list_methods};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
@@ -62,6 +63,8 @@ impl TypeChecker {
                     &self.diagnostic_type(&value_ty),
                     span,
                 ));
+            } else {
+                self.refuse_operator_only_comparison(&element_ty, DeriveId::PartialEq, &callee, span);
             }
             return Some(ResolvedType::Int);
         }

@@ -81,7 +81,7 @@ impl TypeChecker {
                 }
                 ComprehensionClause::If(condition) => {
                     let cond_ty = self.check_expr(condition);
-                    self.validate_truthiness_condition(&cond_ty, condition.span);
+                    self.validate_truthiness_condition(&cond_ty, condition);
                 }
             }
         }
@@ -204,9 +204,14 @@ impl TypeChecker {
             .collect();
 
         let errors_before_body = self.errors.len();
+        let previous_callable = self.deferred_callable.clone();
+        let deferred = self.enter_closure_body(span, &param_types, &ResolvedType::Unknown);
         self.enter_mut_param_closure();
         let return_ty = self.check_expr(body);
         self.exit_mut_param_closure();
+        if let Some(identity) = deferred {
+            self.check_closure_body(&identity, previous_callable, params, body, &return_ty);
+        }
         self.retain_checked_bracket_captures(params, body, span);
         // A side the body's `Ok(...)` or `Err(...)` leaves open is built with a type all the same (#1561).
         let return_ty = self.settle_open_closure_result_side(body, return_ty, None);
@@ -299,6 +304,8 @@ impl TypeChecker {
             })
             .collect();
 
+        let previous_callable = self.deferred_callable.clone();
+        let deferred = self.enter_closure_body(span, &param_types, expected_ret);
         self.enter_mut_param_closure();
         let return_ty = self.check_expr_with_expected(body, Some(expected_ret));
         if expected_params.iter().any(|slot| {
@@ -309,6 +316,9 @@ impl TypeChecker {
         }
         let executable_return = self.body_ir_checked_value_type(body.span).unwrap_or(&return_ty).clone();
         self.exit_mut_param_closure();
+        if let Some(identity) = deferred {
+            self.check_closure_body(&identity, previous_callable, params, body, &executable_return);
+        }
         self.retain_checked_bracket_captures(params, body, span);
         if !matches!(return_ty, ResolvedType::Unknown) && !self.types_compatible(&return_ty, expected_ret) {
             self.errors.push(errors::type_mismatch(

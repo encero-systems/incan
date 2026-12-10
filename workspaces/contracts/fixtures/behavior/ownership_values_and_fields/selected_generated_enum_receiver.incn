@@ -1,0 +1,18 @@
+# behavior: The compiler-generated value member reads a selected enum receiver computed at the call site (#3531).
+# expect-stdout:
+#   ready
+# expect-stderr:
+
+enum State(str):
+    Ready = "ready"
+    Waiting = "waiting"
+
+def state(seed: int) -> State:
+    if seed > 0:
+        return State.Ready
+    return State.Waiting
+
+def main() -> None:
+    seed = 3
+    let count = seed
+    println(state(count).value())

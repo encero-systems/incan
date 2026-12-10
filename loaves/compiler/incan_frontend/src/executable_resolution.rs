@@ -22,7 +22,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, StaticInitialize
 use incan_semantics_core::executable_representation::{
     AdmittedLayoutFrame, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableDiagnosticFacts,
     ExecutableRepresentationError, LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, PublishedDeclaration,
-    SurfaceIndex, require_supported_version,
+    SurfaceIndex, read_surface_index,
 };
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, canonical_module_identity};
 
@@ -31,6 +31,8 @@ use crate::library_manifest::executable_surface::ExecutableSurface;
 use crate::loaf_index::{LoafIdentity, LoafIndex, LoafIndexError};
 
 mod inheritance;
+
+use incan_semantics_core::executable_representation::PublishedBodyRange;
 
 /// Bound temporary storage while verifying the selected executable artifact's content digest.
 const CONTENT_DIGEST_BUFFER_BYTES: usize = 64 * 1024;
@@ -393,20 +395,7 @@ fn resolve_from_catalog(
             if identity.kind == incan_semantics_core::SemanticSourceTargetKind::Module {
                 return Ok(());
             }
-            if !opened.contains_key(library) {
-                let surface = OpenSurface::open(package, &identity)?;
-                resolved.content_bytes_verified += surface.content_bytes_verified;
-                opened.insert(library.clone(), surface);
-            }
-            resolved
-                .package_versions
-                .insert(library.clone(), package.surface.version.clone());
-            let surface = opened
-                .get_mut(library)
-                .ok_or_else(|| package.unusable(malformed("opened surface missing")))?;
-            // Every incoming edge is authorized before deduplication. An explicit private root must refuse even if
-            // another public root already loaded that implementation through a same-package dependency.
-            surface.admit_range(loaves, package, &identity)?;
+            let surface = admit_catalog_surface(loaves, library, package, &identity, &mut opened, &mut resolved)?;
             let coverage = if implementation_allowed {
                 surface.index.execution_coverage(&identity)
             } else {
@@ -456,19 +445,54 @@ fn resolve_from_catalog(
             }));
             let declaration = surface.read_selected(package, &identity, (*offset, *length), earlier, &mut resolved)?;
             queue_lazy_defaults(&mut pending, &mut parents, required, &declaration, &identity);
-            let owner = canonical_module_identity(&identity)
-                .ok_or_else(|| package.unusable(malformed("declaration has no module owner")))?;
-            let module = modules
-                .entry(owner.clone())
-                .or_insert_with(|| BodyIrModule::declarations_only(owner));
-            retain_declaration(module, declaration);
-            Ok(())
+            retain_selected_declaration(&mut modules, package, &identity, declaration)
         })();
         step.map_err(|source| required_refusal(identity, &parents, source))?;
     }
     resolved.entries = package_entries(&resolved.package_versions, &visited, &parents);
     resolved.modules = published_modules(modules);
     Ok(resolved)
+}
+
+/// Open each selected package surface once. Authorize every incoming edge before deduplicating the declaration.
+fn admit_catalog_surface<'a>(
+    loaves: &LoafIndex,
+    library: &str,
+    package: &PackageArtifact,
+    identity: &CanonicalSymbolId,
+    opened: &'a mut BTreeMap<String, OpenSurface>,
+    resolved: &mut ResolvedExecutableModules,
+) -> Result<&'a mut OpenSurface, ExecutableResolutionError> {
+    if !opened.contains_key(library) {
+        let surface = OpenSurface::open(package, identity)?;
+        resolved.content_bytes_verified += surface.content_bytes_verified;
+        opened.insert(library.to_owned(), surface);
+        resolved
+            .package_versions
+            .insert(library.to_owned(), package.surface.version.clone());
+    }
+    let surface = opened
+        .get_mut(library)
+        .ok_or_else(|| package.unusable(malformed("opened surface missing")))?;
+    // An explicit private root must refuse even if a public root already loaded it through a same-package dependency.
+    surface.admit_range(loaves, package, identity)?;
+    Ok(surface)
+}
+
+/// Move an admitted declaration into its canonical module after the caller queues its requirements.
+fn retain_selected_declaration(
+    modules: &mut BTreeMap<String, BodyIrModule>,
+    package: &PackageArtifact,
+    identity: &CanonicalSymbolId,
+    declaration: ExecutableDeclaration,
+) -> Result<(), ExecutableResolutionError> {
+    let owner = canonical_module_identity(identity)
+        .ok_or_else(|| package.unusable(malformed("declaration has no module owner")))?;
+    let module = modules
+        .entry(owner.clone())
+        .or_insert_with(|| BodyIrModule::declarations_only(owner));
+    retain_declaration(module, declaration);
+    Ok(())
 }
 
 /// Carry only the failing declaration and its checked source requirement across the diagnostic boundary.
@@ -672,7 +696,9 @@ fn retain_declaration(module: &mut BodyIrModule, declaration: ExecutableDeclarat
             module.trait_implementations.extend(implementations);
             retain_native_callables(module, callables);
         }
-        ExecutableDeclaration::ClassReceiverBodies(_) => {}
+        ExecutableDeclaration::ClassReceiverBodies(_)
+        | ExecutableDeclaration::ClassReceiverMembers(_)
+        | ExecutableDeclaration::CheckedCallable(..) => {}
     }
 }
 /// Merge authenticated native call selections without duplicating an already-retained ABI declaration.
@@ -687,6 +713,7 @@ fn retain_native_callables(module: &mut BodyIrModule, callables: Vec<LoafCallabl
 /// File handle and already-decoded metadata; executable payloads remain on disk until their identity is selected.
 struct OpenSurface {
     file: File,
+    checked: Option<CheckedArchive>,
     path: PathBuf,
     payload_offset: u64,
     index: SurfaceIndex,
@@ -704,7 +731,7 @@ impl OpenSurface {
         earlier: Option<&LinkedLayoutAdmissions>,
         resolved: &mut ResolvedExecutableModules,
     ) -> Result<ExecutableDeclaration, ExecutableResolutionError> {
-        let (PublishedDeclaration { declaration, source }, range_read) = self.read(
+        let (mut fragment, range_read) = self.read(
             package,
             identity,
             offset,
@@ -712,7 +739,16 @@ impl OpenSurface {
             earlier,
             &mut resolved.layout_admissions,
         )?;
-        if matches!(&declaration, ExecutableDeclaration::ClassReceiverBodies(_)) {
+        if let ExecutableDeclaration::CheckedCallable(_, range) = fragment.declaration {
+            fragment = read_callable(&mut self.checked, package, identity, range)?;
+            resolved.payload_bytes_read += range.length;
+            resolved.content_bytes_verified += range.length;
+        }
+        let PublishedDeclaration { declaration, source } = fragment;
+        if matches!(
+            &declaration,
+            ExecutableDeclaration::ClassReceiverBodies(_) | ExecutableDeclaration::ClassReceiverMembers(_)
+        ) {
             return Err(package.unusable(malformed("receiver body selected as an ordinary declaration")));
         }
         package.require_producer_storage(&declaration)?;
@@ -743,53 +779,17 @@ impl OpenSurface {
         if let Some(head) = &package.range_head {
             return Self::open_sealed_range(file, path, package, head);
         }
-        // The frame is written by `encode_surface` as a postcard-encoded `u32` version, then an 8-byte
-        // little-endian index length, then the index, then the payload. `SurfaceReader` parses that same frame
-        // from a slice with `postcard::take_from_bytes`; this reader cannot, because it streams from a file and
-        // must know where the version ends before it can seek.
-        //
-        // So this loop reimplements postcard's varint framing: continuation bit 0x80, at most five bytes for a
-        // `u32`. That is a coupling to a third-party wire format, and it is the reason the two readers are pinned
-        // against each other by test rather than left to drift -- see the paired test in the crate that owns the
-        // frame. If postcard ever changes its integer encoding, this loop is what breaks, and it breaks only on
-        // real artifacts, because every in-memory test goes through the other reader.
-        let mut version = Vec::new();
-        for _ in 0..5 {
-            let mut byte = [0u8; 1];
-            file.read_exact(&mut byte)
-                .map_err(|error| package.unreadable(path.clone(), error))?;
-            version.push(byte[0]);
-            if byte[0] & 128 == 0 {
-                break;
-            }
-        }
-        require_supported_version(&version).map_err(|error| package.unusable(error))?;
         let descriptor = package
             .surface
             .descriptor
             .as_ref()
-            .ok_or_else(|| package.unusable(malformed("manifest descriptor disappeared")))?;
+            .ok_or_else(|| package.unusable(malformed("library record descriptor disappeared")))?;
         if !incan_semantics_core::executable_representation::supports_version(descriptor.representation_version) {
             return Err(package.unusable(ExecutableRepresentationError::UnsupportedVersion {
                 found: descriptor.representation_version,
                 supported: incan_semantics_core::executable_representation::EXECUTABLE_REPRESENTATION_VERSION,
             }));
         }
-        let encoded_version = incan_semantics_core::executable_representation::representation_version(&version)
-            .map_err(|error| package.unusable(error))?;
-        if descriptor.representation_version != encoded_version {
-            return Err(package.unusable(malformed("manifest and executable representation versions differ")));
-        }
-        let mut length = [0u8; 8];
-        file.read_exact(&mut length)
-            .map_err(|error| package.unreadable(path.clone(), error))?;
-        let index_length = u64::from_le_bytes(length);
-        let prefix_length = u64::try_from(version.len())
-            .map_err(|_| package.unusable(malformed("version length exceeds host range")))?
-            + 8;
-        let payload_offset = prefix_length
-            .checked_add(index_length)
-            .ok_or_else(|| package.unusable(malformed("index length overflow")))?;
         let file_length = file
             .metadata()
             .map_err(|error| package.unreadable(path.clone(), error))?
@@ -797,20 +797,8 @@ impl OpenSurface {
         let (declaration_end, declaration_digest) = descriptor
             .declarations(file_length)
             .map_err(|error| package.unusable(malformed(error)))?;
-        if index_length > incan_semantics_core::executable_representation::MAX_SURFACE_INDEX_BYTES
-            || payload_offset > declaration_end
-        {
-            return Err(package.unusable(malformed("index length exceeds its bounded envelope")));
-        }
-        let mut bytes = vec![
-            0;
-            usize::try_from(index_length)
-                .map_err(|_| package.unusable(malformed("index exceeds host range")))?
-        ];
-        file.read_exact(&mut bytes)
-            .map_err(|error| package.unreadable(path.clone(), error))?;
-        let index =
-            SurfaceIndex::decode(&bytes, declaration_end - payload_offset).map_err(|error| package.unusable(error))?;
+        let (index, payload_offset) =
+            read_surface_index(&mut file, declaration_end).map_err(|error| package.unusable(error))?;
         if index.library != package.surface.name || index.package_version != package.surface.version {
             return Err(package.unusable(malformed(
                 "representation package identity/version differs from manifest",
@@ -833,6 +821,7 @@ impl OpenSurface {
         );
         Ok(Self {
             file,
+            checked: None,
             path,
             payload_offset,
             index,
@@ -865,6 +854,7 @@ impl OpenSurface {
         );
         Ok(Self {
             file,
+            checked: None,
             path,
             payload_offset: head.payload_offset,
             index: SurfaceIndex {
@@ -1038,6 +1028,67 @@ impl OpenSurface {
         }
         Ok((declaration, true))
     }
+}
+
+/// The immutable archive handle for the checked bodies demanded from one provider generation.
+struct CheckedArchive {
+    file: File,
+    path: PathBuf,
+    length: u64,
+}
+
+impl CheckedArchive {
+    /// Pin the archive once when a consumer first selects a checked implementation.
+    fn open(artifact: &PackageArtifact) -> Result<Self, ExecutableResolutionError> {
+        let path = artifact
+            .bodies
+            .with_extension(crate::loaf_index::CHECKED_BODY_ARCHIVE_EXTENSION);
+        let file = File::open(&path).map_err(|error| artifact.unreadable(path.clone(), error))?;
+        let length = file
+            .metadata()
+            .map_err(|error| artifact.unreadable(path.clone(), error))?
+            .len();
+        Ok(Self { file, path, length })
+    }
+
+    /// Verify the selected bytes before making their checked body available to the consumer.
+    fn read(
+        &mut self,
+        artifact: &PackageArtifact,
+        member: &CanonicalSymbolId,
+        range: PublishedBodyRange,
+    ) -> Result<PublishedDeclaration, ExecutableResolutionError> {
+        if range
+            .offset
+            .checked_add(range.length)
+            .is_none_or(|end| end > self.length)
+        {
+            return Err(artifact.unusable(malformed("checked body range exceeds its archive")));
+        }
+        let length = usize::try_from(range.length).map_err(|error| artifact.unusable(malformed(error.to_string())))?;
+        self.file
+            .seek(SeekFrom::Start(range.offset))
+            .map_err(|error| artifact.unreadable(self.path.clone(), error))?;
+        let mut bytes = vec![0; length];
+        self.file
+            .read_exact(&mut bytes)
+            .map_err(|error| artifact.unreadable(self.path.clone(), error))?;
+        range.decode(member, &bytes).map_err(|error| artifact.unusable(error))
+    }
+}
+
+/// Open the archive only on the first authorized body request, then reuse the same handle for later requests.
+fn read_callable(
+    checked: &mut Option<CheckedArchive>,
+    artifact: &PackageArtifact,
+    member: &CanonicalSymbolId,
+    range: PublishedBodyRange,
+) -> Result<PublishedDeclaration, ExecutableResolutionError> {
+    let archive = match checked {
+        Some(archive) => archive,
+        None => checked.insert(CheckedArchive::open(artifact)?),
+    };
+    archive.read(artifact, member, range)
 }
 
 /// A sealed membership must describe this package's exact immutable surface and the selected canonical identity.

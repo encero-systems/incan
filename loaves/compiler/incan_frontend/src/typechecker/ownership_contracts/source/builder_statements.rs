@@ -1,21 +1,32 @@
 //! Source graph builder assignments, compound assignments, loops and statements.
 
+use super::super::local_sources::ElementBorrowSource;
 use super::{
-    Access, AssignmentStmt, BindingKind, Builder, CanonicalSymbolId, CompoundAssignmentStmt, Condition, Event, Expr,
+    Access, AssignmentStmt, BindingKind, Builder, CanonicalSymbolId, CompoundAssignmentStmt, Event, Expr,
     FieldAssignmentStmt, ForStmt, IndexAssignmentStmt, Loan, LoanId, LoanKind, LoopEdges, OwnedInitialization,
     OwnershipMode, Path, Permission, Place, Projection, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned,
     Statement, Unavailable, matches, view_error,
 };
 
 impl Builder<'_> {
-    /// Bind an explicit local loan to its exact source, or transfer an owned value. Unannotated declarations keep
-    /// their existing behavior; reassignment through an already borrowed local writes through without retargeting.
+    /// Bind a checked local loan to its exact source or transfer an owned value. Reassignment through a borrowed
+    /// local writes through without retargeting it.
     pub(super) fn assignment(
         &mut self,
         assignment: &AssignmentStmt,
         span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        // The checker records the checked value type for a discard without introducing a symbol.
+        if assignment.name == "_" && self.checker.type_info.assignment_binding_type(span).is_some() {
+            let value = &assignment.value;
+            return if self.optional_place(value)?.is_some() {
+                self.expression(value, incoming, true)
+            } else {
+                self.evaluate_input_value(value, incoming, true)
+                    .map(|result| result.incoming)
+            };
+        }
         let root = self
             .checker
             .type_info
@@ -43,6 +54,21 @@ impl Builder<'_> {
             .flatten();
         if mode.is_none()
             && root.declaration_span == assignment.name_span
+            && self
+                .checker
+                .native_local_borrows
+                .get(&root)
+                .is_some_and(|mode| mode.mode == OwnershipMode::Borrowed)
+            && let Some(Ok(element)) = self.checker.type_info.element_borrow_source(&assignment.value)
+        {
+            let (incoming, source) = self.local_borrow_place(&assignment.value, incoming, Some(element))?;
+            let loan = self.call_loan(source, false, false, assignment.value.span);
+            self.root(&root, assignment.name_span)?;
+            self.retain_dependent_local(assignment, &root, vec![loan], "local element reference")?;
+            return Ok(self.event(incoming, Event::Borrow(loan), assignment.value.span));
+        }
+        if mode.is_none()
+            && root.declaration_span == assignment.name_span
             && root.kind == SemanticSourceTargetKind::Local
         {
             let (next, bound) = self.bind_unannotated_local(assignment, &root, incoming)?;
@@ -51,9 +77,15 @@ impl Builder<'_> {
                 return Ok(incoming);
             }
         }
-        let mut source = self.optional_place(&assignment.value)?;
+        let borrowed =
+            mode.is_some_and(|mode| matches!(mode.mode, OwnershipMode::Borrowed | OwnershipMode::BorrowedMut));
+        let source = if borrowed {
+            None
+        } else {
+            self.optional_place(&assignment.value)?
+        };
         if let Some(mode) = mode {
-            let (next, bound) = self.annotated_local(assignment, span, &root, mode, &mut source, incoming)?;
+            let (next, bound) = self.annotated_local(assignment, span, &root, mode, source.as_ref(), incoming)?;
             incoming = next;
             if bound {
                 return Ok(incoming);
@@ -64,7 +96,7 @@ impl Builder<'_> {
         } else {
             None
         };
-        let incoming = match value_use {
+        let mut incoming = match value_use {
             Some(plan) => match &assignment.value.node {
                 Expr::Match(scrutinee, arms) => {
                     self.apply_match_value_use(&assignment.value, scrutinee, arms, plan, incoming)?
@@ -76,6 +108,31 @@ impl Builder<'_> {
         if mode.is_some_and(|mode| mode.mode == OwnershipMode::Owned) {
             self.retain_owned_initializer(assignment, &root, source.as_ref(), &incoming)?;
         }
+        if root.declaration_span == assignment.name_span
+            && let Some(place) = &source
+            && let Some(loans) = self.indexed_value_dependencies(&assignment.value, place)
+        {
+            let result = self.carry_result(loans, assignment.value.span, incoming)?;
+            self.retain_dependent_local(assignment, &root, result.loans, "indexed aggregate value")?;
+            incoming = result.incoming;
+        }
+        if mode.is_some()
+            || source.is_some_and(|source| source.through.is_some() || self.constrained.contains(&source.place.root))
+        {
+            self.constrained.insert(Root::Binding(root.clone()));
+        }
+        self.write_name(root, assignment.binding, assignment.name_span, incoming)
+    }
+
+    /// Retain the checked access of a destination after its value has been evaluated. Aliases write through the
+    /// active loan, existing owners are replaced, and new owners simply enter the graph.
+    fn write_name(
+        &mut self,
+        root: CanonicalSymbolId,
+        binding: BindingKind,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
         if let Some(path) = self.aliases.get(&root).cloned() {
             return Ok(self.event(
                 incoming,
@@ -84,17 +141,12 @@ impl Builder<'_> {
                     access: Access::Write,
                     through: path.through,
                 },
-                assignment.name_span,
+                span,
             ));
         }
         let previously_known = self.graph.permissions.contains_key(&Root::Binding(root.clone()));
-        let place = self.root(&root, assignment.name_span)?;
-        if mode.is_some()
-            || source.is_some_and(|source| source.through.is_some() || self.constrained.contains(&source.place.root))
-        {
-            self.constrained.insert(Root::Binding(root));
-        }
-        if !previously_known && !matches!(assignment.binding, BindingKind::Reassign) {
+        let place = self.root(&root, span)?;
+        if !previously_known && !matches!(binding, BindingKind::Reassign) {
             return Ok(incoming);
         }
         Ok(self.event(
@@ -104,8 +156,50 @@ impl Builder<'_> {
                 access: Access::Replace,
                 through: None,
             },
-            assignment.name_span,
+            span,
         ))
+    }
+
+    /// Evaluate an independent tuple or chained value once, then retain each name's checked write in order.
+    pub(super) fn write_multiple_names(
+        &mut self,
+        value: &Spanned<Expr>,
+        names: &[String],
+        spans: &[Span],
+        binding: BindingKind,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        if names.len() != spans.len() {
+            return Err(Unavailable {
+                span: value.span,
+                reason: "assignment names lack target spans".into(),
+            });
+        }
+        let incoming = self.expression(value, incoming, true)?;
+        self.write_names(names, spans, binding, incoming)
+    }
+
+    /// Write already evaluated targets in authored order, using each checked declaration identity.
+    pub(super) fn write_names(
+        &mut self,
+        names: &[String],
+        spans: &[Span],
+        binding: BindingKind,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        for (name, &span) in names.iter().zip(spans) {
+            let identity = self
+                .checker
+                .type_info
+                .resolved_write_identity(span, name)
+                .cloned()
+                .ok_or(Unavailable {
+                    span,
+                    reason: "assignment name lacks its checked identity".into(),
+                })?;
+            incoming = self.write_name(identity, binding, span, incoming)?;
+        }
+        Ok(incoming)
     }
 
     /// Check an annotated local declaration against its checked mode. A borrowed or mutably borrowed local takes a
@@ -117,7 +211,7 @@ impl Builder<'_> {
         span: Span,
         root: &CanonicalSymbolId,
         mode: &super::super::LocalMode,
-        source: &mut Option<Path>,
+        source: Option<&Path>,
         incoming: Vec<usize>,
     ) -> Result<(Vec<usize>, bool), Unavailable> {
         if root.kind != SemanticSourceTargetKind::Local || mode.owner != self.owner {
@@ -132,23 +226,38 @@ impl Builder<'_> {
                 reason: "returned-reference local dependency".into(),
             });
         }
-        if self.checker.type_info.assignment_binding_type(span) != Some(&mode.value_type) {
+        if !mode.declares(self.checker.type_info.assignment_binding_type(span)) {
             return Err(Unavailable {
                 span: mode.annotation,
                 reason: "local mode and checked value type disagree".into(),
             });
         }
         if mode.mode == OwnershipMode::Owned {
-            if let Some(source) = source.as_ref() {
+            if let Some(source) = source {
                 self.constrained.insert(source.place.root.clone());
             }
             return Ok((incoming, false));
         }
-        let source = source.take().ok_or(Unavailable {
-            span: assignment.value.span,
-            reason: "local borrow requires a checked owner place".into(),
-        })?;
-        let incoming = self.evaluate_place(&assignment.value, incoming)?;
+        // A selected native reference already has an evaluated value. Retain the loan with that local slot:
+        // the owner may be a native wrapper with a different layout from the borrowed referent.
+        if (self.prospective || self.checker.native_borrow_pass)
+            && let Some(relation) = self.native_result_relation(&assignment.value)?
+        {
+            let (incoming, loans) = self.evaluate_native_result(&assignment.value, &relation, incoming)?;
+            self.root(root, assignment.name_span)?;
+            self.retain_dependent_local(assignment, root, loans, "native borrowed result local")?;
+            return Ok((incoming, true));
+        }
+        let element = self
+            .checker
+            .type_info
+            .element_borrow_source(&assignment.value)
+            .transpose()
+            .map_err(|span| Unavailable {
+                span,
+                reason: "local element borrow requires existing storage".into(),
+            })?;
+        let (incoming, source) = self.local_borrow_place(&assignment.value, incoming, element)?;
         let loan = LoanId(self.graph.loans.len());
         self.graph.loans.push(Loan {
             source: source.place.clone(),
@@ -177,15 +286,37 @@ impl Builder<'_> {
         Ok((self.event(incoming, Event::Borrow(loan), assignment.value.span), true))
     }
 
-    /// Classify how a fresh unannotated local's initializer is used: a match assignment, or a local initialized from
-    /// a checked source place. Any other initializer has no value-use plan.
+    /// Evaluate a local borrow's exact source path, retaining the returned call's loan when it supplies the owner.
+    fn local_borrow_place(
+        &mut self,
+        source: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        element: Option<ElementBorrowSource>,
+    ) -> Result<(Vec<usize>, Path), Unavailable> {
+        if matches!(element, Some(ElementBorrowSource::ReturnedView)) {
+            return self.projected_view_place(source, incoming)?.ok_or(Unavailable {
+                span: source.span,
+                reason: "local element borrow has no checked returned view".into(),
+            });
+        }
+        let place = self.optional_place(source)?.ok_or(Unavailable {
+            span: source.span,
+            reason: "local borrow requires a checked owner place".into(),
+        })?;
+        Ok((self.evaluate_place(source, incoming)?, place))
+    }
+
+    /// Classify a fresh local's checked source place or executable match extraction. Prospective matches use the
+    /// ordinary pattern and stored-value projection, which tracks copies and transfers from checked payload types.
     fn classify_local_initializer(
         &mut self,
         assignment: &AssignmentStmt,
         root: &CanonicalSymbolId,
         source: Option<&Path>,
     ) -> Result<Option<super::value_uses::ValueUsePlan>, Unavailable> {
-        if let Expr::Match(_, arms) = &assignment.value.node {
+        if !self.prospective
+            && let Expr::Match(_, arms) = &assignment.value.node
+        {
             self.classify_value_use(
                 &assignment.value,
                 super::value_uses::ValueUseContext::MatchAssignment(arms),
@@ -218,6 +349,15 @@ impl Builder<'_> {
             let incoming = self.bind_closure(root.clone(), &assignment.value, incoming)?;
             return Ok((incoming, true));
         }
+        let value = &assignment.value;
+        if self.projection_holds_dependency(value)
+            && let Some(result) = self.retained_projection(value, incoming.clone())?
+        {
+            if !result.loans.is_empty() {
+                self.retain_dependent_local(assignment, root, result.loans, "computed projection")?;
+            }
+            return Ok((result.incoming, true));
+        }
         // A lazy builtin result owns its runtime cursor while retaining ordinary graph loans to every stored source.
         let lazy_result = matches!(self.checker.type_info.expr_type(assignment.value.span),
             Some(ResolvedType::Generic(name, _))
@@ -228,11 +368,13 @@ impl Builder<'_> {
                 .type_info
                 .expr_type(assignment.value.span)
                 .is_some_and(|ty| ty.iterator_item_type().is_some());
-        if lazy_result && let Some(result) = self.retained_result(&assignment.value, incoming.clone(), false)? {
+        if (lazy_result || matches!(assignment.value.node, Expr::Try(_)))
+            && let Some(result) = self.retained_result(&assignment.value, incoming.clone(), false)?
+        {
             if result.loans.is_empty() {
                 return Ok((result.incoming, false));
             }
-            self.retain_dependent_local(assignment, root, result.loans, "lazy result")?;
+            self.retain_dependent_local(assignment, root, result.loans, "retained result")?;
             return Ok((result.incoming, true));
         }
         if let Some(result) = self.retained_carrier(&assignment.value, incoming.clone(), false)? {
@@ -293,6 +435,11 @@ impl Builder<'_> {
             self.retain_dependent_local(assignment, root, vec![loan], "owned result local")?;
             return Ok((incoming, true));
         }
+        if let Some(slot) = self.generic_result_slot(&assignment.value) {
+            let result = self.evaluate_generic_result(&assignment.value, slot, incoming)?;
+            self.retain_dependent_local(assignment, root, result.loans, "generic result local")?;
+            return Ok((result.incoming, true));
+        }
         if let Expr::List(entries) = &assignment.value.node
             && let Some((incoming, loans)) = self.dependent_list(entries, &incoming)?
         {
@@ -343,7 +490,8 @@ impl Builder<'_> {
     }
 
     /// Record the loans a fresh local's value depends on. A local has one dependency destination; `subject` names
-    /// the initializer in the refusal of a second.
+    /// the initializer in the refusal of a second. A selected aggregate view can adopt its hidden source
+    /// temporary when its named result is lowered. Other result kinds have no such storage.
     fn retain_dependent_local(
         &mut self,
         assignment: &AssignmentStmt,
@@ -351,6 +499,20 @@ impl Builder<'_> {
         loans: Vec<LoanId>,
         subject: &str,
     ) -> Result<(), Unavailable> {
+        if loans
+            .iter()
+            .any(|id| matches!(self.graph.loans[id.0].source.root, Root::Temporary { .. }))
+            && self
+                .checker
+                .type_info
+                .selected_aggregate_view(assignment.value.span)
+                .is_none()
+        {
+            return Err(Unavailable {
+                span: assignment.value.span,
+                reason: "a local cannot retain a loan of statement temporary storage".into(),
+            });
+        }
         if self.graph.dependent_locals.insert(root.clone(), loans).is_some() {
             return Err(Unavailable {
                 span: assignment.name_span,
@@ -412,8 +574,8 @@ impl Builder<'_> {
     }
 
     /// Evaluate a stored field destination before its replacement value. Only canonical stored fields participate;
-    /// computed setters remain unavailable. A primitive compound update already contains its checked read/operator
-    /// expression; only static stored projections can reuse it without repeating an effectful destination.
+    /// computed setters remain unavailable. A builtin scalar, text or list update contains its checked read/operator
+    /// expression. A static stored projection can reuse it without repeating an effectful destination.
     pub(super) fn field_assignment(
         &mut self,
         assignment: &FieldAssignmentStmt,
@@ -431,21 +593,29 @@ impl Builder<'_> {
             .clone();
         let mut path = self.place(&assignment.object)?;
         path.place.projection.push(Projection::Field(identity));
-        if assignment.compound_op.is_some()
-            && (path
-                .place
-                .projection
-                .iter()
-                .any(|projection| matches!(projection, Projection::Element(_)))
-                || !matches!(
-                    self.checker.type_info.expr_type(assignment.target_span),
-                    Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
-                ))
-        {
-            return Err(Unavailable {
-                span: assignment.target_span,
-                reason: "compound field destination needs checked scalar single-evaluation facts".into(),
-            });
+        if let Some(operation) = assignment.compound_op {
+            let info = &self.checker.type_info;
+            let target = info.expr_type(assignment.target_span);
+            let scalar = matches!(
+                target,
+                Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
+            );
+            let text = operation == crate::ast::CompoundOp::Add
+                && target == Some(&ResolvedType::Str)
+                && info.resolved_operator_call(assignment.value.span).is_none();
+            let list = self.builtin_list_concat_argument(&assignment.value);
+            if (!scalar && !text && !list)
+                || path
+                    .place
+                    .projection
+                    .iter()
+                    .any(|projection| matches!(projection, Projection::Element(_)))
+            {
+                return Err(Unavailable {
+                    span: assignment.target_span,
+                    reason: "compound field destination needs checked builtin single-evaluation facts".into(),
+                });
+            }
         }
         let incoming = self.evaluate_place(&assignment.object, incoming)?;
         let incoming = self.expression(&assignment.value, incoming, true)?;
@@ -494,7 +664,7 @@ impl Builder<'_> {
         ))
     }
 
-    /// Primitive scalar compound assignment reads its selected target before the right operand, then writes the
+    /// Builtin compound assignment reads its selected target before the right operand, then writes the
     /// same place. Overloaded operators remain calls whose access contract cannot be inferred from their spelling.
     pub(super) fn compound_assignment(
         &mut self,
@@ -511,16 +681,27 @@ impl Builder<'_> {
             })?
             .clone();
         let target = info.resolved_write_type(assignment.name_span, &assignment.name);
+        let scalar_target = match target {
+            Some(ResolvedType::RefMut(referent)) if self.aliases.contains_key(&identity) => Some(referent.as_ref()),
+            target => target,
+        };
         let scalar = matches!(
-            target,
+            scalar_target,
             Some(ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool)
         );
         let checked_local_list = identity.kind == SemanticSourceTargetKind::Local
             && !self.aliases.contains_key(&identity)
             && assignment.op == crate::ast::CompoundOp::Add
-            && matches!(target, Some(ResolvedType::Generic(name, _)) if name == "List")
+            && matches!(target, Some(ResolvedType::Generic(name, _))
+                if incan_lang::lang::types::collections::from_str(name)
+                    == Some(incan_lang::lang::types::collections::CollectionTypeId::List))
             && info.expr_type(assignment.value.span) == target;
-        if info.resolved_operator_call(span).is_some() || (!scalar && !checked_local_list) {
+        let checked_text = target == Some(&ResolvedType::Str)
+            && assignment.op == crate::ast::CompoundOp::Add
+            && info
+                .expr_type(assignment.value.span)
+                .is_some_and(super::super::super::helpers::is_str_like);
+        if info.resolved_operator_call(span).is_some() || (!scalar && !checked_local_list && !checked_text) {
             return Err(Unavailable {
                 span,
                 reason: "compound operator needs selected callable access facts".into(),
@@ -584,6 +765,7 @@ impl Builder<'_> {
             Some(result) => result.incoming.clone(),
             None => self.expression(iter, incoming, takes_items)?,
         };
+        let direct_read = evaluated.first().copied().filter(|_| evaluated.len() == 1);
         let iteration = match iterable {
             Some(path) => {
                 let place = path.place.clone();
@@ -651,6 +833,7 @@ impl Builder<'_> {
             }
             let transfer = iteration.map(|(loan, _)| super::super::loop_items::TransferNodes {
                 loan,
+                read: direct_read,
                 transfer,
                 poll: poll[0],
             });
@@ -759,7 +942,7 @@ impl Builder<'_> {
             Statement::Expr(Spanned {
                 node: Expr::Match(scrutinee, arms),
                 ..
-            }) => self.match_statement(scrutinee, arms, None, incoming),
+            }) => self.match_statement(scrutinee, arms, matches::MatchUse::Statement, incoming),
             // A discarded returned view still borrows its source for the call; its result loan is never used. A
             // discarded call that carries a view drops its carrier the same way, with its view and its error.
             Statement::Expr(value) => match self.view_source(value)? {
@@ -773,28 +956,19 @@ impl Builder<'_> {
             Statement::Return(value) => self.return_statement(statement.span, value.as_ref(), incoming),
             Statement::Assignment(assignment) => self.assignment(assignment, statement.span, incoming),
             Statement::TupleUnpack(unpack) => self.tuple_unpack(unpack, incoming),
+            Statement::ChainedAssignment(chain) => self.write_multiple_names(
+                &chain.value,
+                &chain.targets,
+                &chain.target_spans,
+                chain.binding,
+                incoming,
+            ),
             Statement::FieldAssignment(assignment) => self.field_assignment(assignment, incoming),
             Statement::IndexAssignment(assignment) => self.index_assignment(assignment, statement.span, incoming),
             Statement::CompoundAssignment(assignment) => self.compound_assignment(assignment, statement.span, incoming),
             Statement::If(branch) => self.if_statement(branch, incoming),
             Statement::While(loop_) => self.while_statement(statement.span, loop_, incoming),
-            Statement::Loop(loop_) => {
-                let header = self.event(incoming, Event::Nothing, statement.span)[0];
-                self.loops.push(LoopEdges {
-                    header,
-                    breaks: Vec::new(),
-                });
-                let body = self.block(&loop_.body, vec![header])?;
-                self.connect(&body, header);
-                Ok(self
-                    .loops
-                    .pop()
-                    .ok_or(Unavailable {
-                        span: statement.span,
-                        reason: "missing loop owner".into(),
-                    })?
-                    .breaks)
-            }
+            Statement::Loop(loop_) => self.loop_block(&loop_.body, statement.span, incoming),
             Statement::For(loop_) => self.for_loop(loop_, statement.span, incoming),
             Statement::Break(None) => {
                 self.loops
@@ -838,7 +1012,7 @@ impl Builder<'_> {
         }
     }
 
-    /// Evaluate a checked boolean assertion. Its text message is read only on the terminating failure path, so the
+    /// Evaluate a checked assertion with no payload bindings. The text message is read only on the failure path, so the
     /// message's transfers never reach the statements that follow.
     fn assert_statement(
         &mut self,
@@ -846,13 +1020,15 @@ impl Builder<'_> {
         assertion: &crate::ast::AssertStmt,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        let crate::ast::AssertKind::Condition(condition) = &assertion.kind else {
+        let Some(condition) = super::super::assertion_observation(&assertion.kind) else {
             return Err(Unavailable {
                 span,
                 reason: "pattern assertion needs checked binding access".into(),
             });
         };
-        if self.checker.type_info.expr_type(condition.span) != Some(&ResolvedType::Bool) {
+        if matches!(assertion.kind, crate::ast::AssertKind::Condition(_))
+            && self.checker.type_info.expr_type(condition.span) != Some(&ResolvedType::Bool)
+        {
             return Err(Unavailable {
                 span: condition.span,
                 reason: "assertion truthiness needs checked callable access".into(),
@@ -914,9 +1090,16 @@ impl Builder<'_> {
                 });
             }
             (Some(value), None, None) => {
-                if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
+                if matches!(value.node, Expr::Closure(..)) {
+                    if !self.prospective {
+                        self.require_source_profile(Unavailable {
+                            span: value.span,
+                            reason: "a closure needs a local binding before it is called".into(),
+                        })?;
+                    }
+                    let result = self.inline_closure_input(value, incoming)?;
                     self.escape_retained_result(result, value.span)?;
-                } else if let Some(result) = self.retained_carrier(value, incoming.clone(), true)? {
+                } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
                     self.escape_retained_result(result, value.span)?;
                 } else if let Some(result) = self.stored_result(value, incoming.clone())? {
                     self.escape_retained_result(result, value.span)?;
@@ -935,6 +1118,31 @@ impl Builder<'_> {
         Ok(Vec::new())
     }
 
+    /// Project an unconditional loop's common edges. A break evaluates its value before recording an exit, and
+    /// reaching the end of the body or a continue returns to the header.
+    pub(super) fn loop_block(
+        &mut self,
+        body: &[Spanned<Statement>],
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let header = self.event(incoming, Event::Nothing, span)[0];
+        self.loops.push(LoopEdges {
+            header,
+            breaks: Vec::new(),
+        });
+        let frontier = self.block(body, vec![header])?;
+        self.connect(&frontier, header);
+        Ok(self
+            .loops
+            .pop()
+            .ok_or(Unavailable {
+                span,
+                reason: "missing loop owner".into(),
+            })?
+            .breaks)
+    }
+
     /// Project a while loop: its condition, or its dictionary lookup binding, guards the body, the body loops back to
     /// the header, and the loop exits when the condition fails or through a break.
     fn while_statement(
@@ -944,22 +1152,13 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let header = self.event(incoming, Event::Nothing, span)[0];
-        let (condition, exit, dictionary_bindings) = match &loop_.condition {
-            Condition::Let { pattern, value } => match self.dictionary_condition(pattern, value, vec![header])? {
-                Some((matched, unmatched, bindings)) => (matched, unmatched, bindings),
-                None => (self.condition(&loop_.condition, vec![header])?, Vec::new(), Vec::new()),
-            },
-            Condition::Expr(_) => {
-                let evaluated = self.condition(&loop_.condition, vec![header])?;
-                (evaluated.clone(), evaluated, Vec::new())
-            }
-        };
         self.loops.push(LoopEdges {
             header,
             breaks: Vec::new(),
         });
+        let (condition, exit, scoped_bindings) = self.condition(&loop_.condition, vec![header])?;
         let body = self.block(&loop_.body, condition.clone())?;
-        self.leave_dictionary_bindings(&dictionary_bindings);
+        self.leave_pattern_bindings(&scoped_bindings);
         self.connect(&body, header);
         let loop_ = self.loops.pop().ok_or(Unavailable {
             span,

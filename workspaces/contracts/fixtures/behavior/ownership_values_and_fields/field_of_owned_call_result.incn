@@ -1,0 +1,12 @@
+# behavior: A field can be read directly from an owned call result (#4200)
+# expect-stdout:
+#   a
+
+model Tag:
+    pub name: str
+
+def make(name: Owned[str]) -> Owned[Tag]:
+    return Tag(name=name)
+
+def main() -> None:
+    println(make("a").name)

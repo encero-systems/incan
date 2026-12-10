@@ -5,16 +5,20 @@ from store_selection_records import read_binding
 from std.encoding.hex import hexlify
 from std.fs import Path
 from bakery_records import Fact, claim_file, decode_unit_variants, record_key, staging_root, store_failure
+from bakery_selection_roots import native_selection_roots
 from bakery_views import layout_identity
+from editor_view_owners import retire_unowned_editors
 from files import make_directory, read
 from observation import trace
 from publication import publish
-from sealed_set import payload_references as sealed_payload_references
+from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.process_lease import ProcessLease, held, hold
-from pub::incan_platform.store import Snapshot, begin, commit, delete, get, keys
-from pub::incan_platform.store.files import StoreError
-from store_path_conversion import collect_records, snapshot
+from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys
+from pub::incan_platform.store.collection import StoredPayload, inspect_payloads
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import StoreError, failure
+from store_path_conversion import collect_records, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from unit_freshness import fingerprint
 
@@ -111,9 +115,9 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     """
     Reclaim unreachable immutable storage and abandoned unit staging without invalidating readers or producers.
 
-    1. Expire the unit records that only superseded or orphaned registrations used; the `installed` libraries are a
-       root of their own.
-    2. Reclaim the layouts and payloads that no current record or live lease names.
+    1. Expire the unit records only superseded or orphaned registrations used, retaining installed libraries and
+       the units the engine's live selectors name.
+    2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease.
     3. Clear abandoned staging, and count the unit records that remain.
 
     Current views and live snapshots retain their unit and sealed-set payloads. Preparation descriptors protect
@@ -126,6 +130,7 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         f"bakery {store.0}: registration collection (keep-days {keep_days} unused), expired {expired.records}/{expired.roots}",
     )
     # 2. Live views, snapshots and preparations still protect what they name.
+    retire_unowned_editors(store)?
     collected = collect_records(store, payload_references).map_err(store_failure)?
     # 3. Staging is cleared only under its producer's free claim.
     current = snapshot(store).map_err(store_failure)?
@@ -153,14 +158,15 @@ pub model Expired:
 
 model Registrations:
     """
-    The identities live registrations use, the units running programs lease, the candidates superseded or orphaned
-    registrations used, and orphaned projects.
+    The identities current registrations, running programs and engine selectors use, plus the candidates
+    superseded or orphaned registrations used, and orphaned projects.
     """
 
     live: list[str]
     candidates: list[str]
     orphaned: list[Path]
     leased: list[str] = []
+    selected: list[str] = []
 
 
 def expire_unregistered(store: Path, installed: list[Path] = []) -> Result[Expired, str]:
@@ -170,16 +176,18 @@ def expire_unregistered(store: Path, installed: list[Path] = []) -> Result[Expir
     1. Read every project's registrations and the running programs' leases; a project whose directory is gone is
        orphaned, and its registrations retire. The units whose libraries the installation links are live, whichever
        project registered them.
-    2. A candidate that a live registration or a lease reaches, directly or through the records it reaches, stays. A
-       record no registration ever named, such as one the installed toolchain supplied, is never a candidate.
-    3. Remove the expired records, and the name entries that select them, in one transaction; then the orphaned
-       projects' registrations. The superseded log keeps only the candidates a lease alone kept, for a later collection.
+    2. Use the store's current manifest under publication ordering to protect units named by live selectors.
+       Keep the closure reached by those selectors, live registrations and leases.
+    3. Remove the expired records and their name entries in one transaction, then retire orphaned registrations.
+       Keep the candidates protected only by running programs or engine selectors for a later collection.
     """
-    # 1. Registrations and leases are read before the snapshot, so a result registered meanwhile can only keep more.
+    # 1. Order expiry against publications that select a new native descriptor.
+    mut order = PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(store))).map_err(store_failure)?
     mut registrations = read_registrations(store)?
     registrations.live += installed_units(store, installed)?
-    # 2. Reachability is read from one snapshot, so a record and what it reaches are judged together.
-    current = snapshot(store).map_err(store_failure)?
+    # 2. The descriptors, units and dependencies are judged at the same store revision.
+    current = order.home().map_err(store_failure)?
+    registrations.selected = native_selection_roots(current)?
     reaches = unit_reaches(current)?
     expired = expiring(registrations, reaches)
     registered = reached_from(registrations.live, reaches)
@@ -189,23 +197,7 @@ def expire_unregistered(store: Path, installed: list[Path] = []) -> Result[Expir
         if identity in reaches and identity not in expired and identity not in registered
     ]
     # 3. Records and their name bindings leave together; a later build of the same name bakes again.
-    if len(expired) > 0:
-        mut transaction = begin(current)
-        for identity in expired.keys():
-            transaction = delete(transaction, record_key(identity))
-        for key in keys(current).map_err(store_failure)?:
-            if not key.startswith("incan.bakery.name\t"):
-                continue
-            match get(current, key).map_err(store_failure)?:
-                None => pass
-                Some(value) =>
-                    match read_binding(key, value):
-                        Ok(identity) =>
-                            if identity in expired:
-                                transaction = delete(transaction, key)
-                        # A binding that does not decode names no expired unit, so collection keeps it.
-                        Err(_) => pass
-        _ = commit(transaction).map_err(store_failure)?
+    remove_expired_records(order, current, expired)?
     for project in registrations.orphaned:
         remove_dir_all(project.0).map_err((error) => str(error))?
     log = store.joinpath("roots").joinpath("superseded")
@@ -214,6 +206,28 @@ def expire_unregistered(store: Path, installed: list[Path] = []) -> Result[Expir
     elif log.is_file():
         log.unlink().map_err((error) => f"cannot {error.message()}")?
     return Ok(Expired(records=len(expired), roots=len(registrations.orphaned)))
+
+
+def remove_expired_records(
+    mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool],
+) -> Result[None, str]:
+    """Tombstone records and their name bindings in the publication that selected the expiry candidates."""
+    if len(expired) == 0:
+        order.release()
+        return Ok(None)
+    mut transaction = begin(current)
+    for identity in expired.keys():
+        transaction = delete(transaction, record_key(identity))
+    for key in keys(current).map_err(store_failure)?:
+        if not key.startswith("incan.bakery.name\t"):
+            continue
+        if let Some(value) = get(current, key).map_err(store_failure)?:
+            # A damaged name binding cannot authorize expiry of any unit.
+            if let Ok(identity) = read_binding(key, value):
+                if identity in expired:
+                    transaction = delete(transaction, key)
+    _ = order.commit([transaction]).map_err(store_failure)?
+    return Ok(None)
 
 
 def unique_lines(lines: list[str]) -> list[str]:
@@ -249,7 +263,7 @@ def installed_units(store: Path, installed: list[Path]) -> Result[list[str], str
 
 def expiring(registrations: Registrations, reaches: dict[str, list[str]]) -> dict[str, bool]:
     """The candidate records no live registration or running program's lease reaches, directly or transitively."""
-    live = reached_from(registrations.live + registrations.leased, reaches)
+    live = reached_from(registrations.live + registrations.leased + registrations.selected, reaches)
     mut expired: dict[str, bool] = {}
     for identity in registrations.candidates:
         if identity in reaches and identity not in live:
@@ -257,38 +271,46 @@ def expiring(registrations: Registrations, reaches: dict[str, list[str]]) -> dic
     return expired
 
 
+pub model CollectionPreview:
+    """What explicit collection would expire, with the entire physical payload inventory."""
+
+    pub expiring: dict[str, bool]
+    pub collectable: Collectable
+    pub payloads: list[StoredPayload]
+
+
 pub def preview_collection(store: Path) -> Result[Collectable, str]:
+    """Estimate reclaimable storage for a refused admission."""
+    return Ok(collection_preview(store)?.collectable)
+
+
+pub def collection_preview(store: Path, installed: list[Path] = []) -> Result[CollectionPreview, str]:
     """
     What `collect` would reclaim now, read without changing registrations, records or staging.
 
     1. Decide the expiring records exactly as collection does.
-    2. Count the payload bytes only expiring records name; a payload another record or sealed set names stays.
+    2. Attribute actual payload files to records and leases. Count the files no remaining owner retains.
     3. Count the staging directories whose producer's claim is free.
 
-    Superseded layout files and payloads no record names are not estimated; collection removes them as well.
+    Superseded layout files are excluded from the byte estimate.
     """
     # 1. The same registrations and snapshot rule as `expire_unregistered`.
-    registrations = read_registrations(store)?
+    mut registrations = read_registrations(store)?
+    registrations.live += installed_units(store, installed)?
     current = snapshot(store).map_err(store_failure)?
+    registrations.selected = native_selection_roots(current)?
     expired = expiring(registrations, unit_reaches(current)?)
-    # 2. A payload is reclaimed only once every record naming it leaves.
-    mut leaving: dict[str, int] = {}
-    mut remaining: dict[str, bool] = {}
-    for key in keys(current).map_err(store_failure)?:
-        match get(current, key).map_err(store_failure)?:
-            None => pass
-            Some(value) =>
-                if key.startswith("incan.bakery.unit\t") and key[len("incan.bakery.unit\t"):] in expired:
-                    for fact in checked_facts(key, value).map_err(store_failure)?:
-                        for file in fact.files:
-                            leaving[file.digest] = file.size
-                else:
-                    for digest in payload_references(key, value).map_err(store_failure)?:
-                        remaining[digest] = true
+    # 2. A payload remains if any current record, live old snapshot or active preparation owns its digest.
+    payloads = inspect_payloads(
+        store_path(store),
+        [record_key("")] + payload_record_prefixes(),
+        set([record_key(identity) for identity in expired.keys()]),
+        payload_references,
+    ).map_err(store_failure)?
     mut payload_bytes = 0
-    for digest in leaving.keys():
-        if digest not in remaining:
-            payload_bytes += leaving[digest]
+    for payload in payloads:
+        if payload.reference == "":
+            payload_bytes += payload.bytes
     # 3. Ended staging is what collection clears; a live producer's staging stays.
     mut staging = 0
     mut staging_bytes = 0
@@ -296,12 +318,16 @@ pub def preview_collection(store: Path) -> Result[Collectable, str]:
         staging += 1
         staging_bytes += tree_bytes(entry)
     return Ok(
-        Collectable(
-            units=len(expired),
-            projects=len(registrations.orphaned),
-            payload_bytes=payload_bytes,
-            staging=staging,
-            staging_bytes=staging_bytes,
+        CollectionPreview(
+            expiring=expired,
+            payloads=payloads,
+            collectable=Collectable(
+                units=len(expired),
+                projects=len(registrations.orphaned),
+                payload_bytes=payload_bytes,
+                staging=staging,
+                staging_bytes=staging_bytes,
+            ),
         ),
     )
 
@@ -362,7 +388,7 @@ pub def project_roots(store: Path) -> Result[list[ProjectRoots], str]:
         owner = directory.joinpath("project")
         if not directory.is_dir():
             continue
-        mut project = directory.0
+        mut project = directory.0.clone()
         mut orphaned = false
         if owner.is_file():
             project = read(owner)?
@@ -376,13 +402,6 @@ pub def project_roots(store: Path) -> Result[list[ProjectRoots], str]:
                 registrations[lines[0]] = registered(marker)?
         projects.append(ProjectRoots(project=project, orphaned=orphaned, registrations=registrations))
     return Ok(projects)
-
-
-pub def expiring_records(store: Path) -> Result[list[str], str]:
-    """The identities collection would expire now: records only superseded or orphaned registrations use."""
-    registrations = read_registrations(store)?
-    current = snapshot(store).map_err(store_failure)?
-    return Ok([identity for identity in expiring(registrations, unit_reaches(current)?).keys()])
 
 
 pub def unit_facts(store: Path) -> Result[dict[str, list[Fact]], str]:
@@ -453,11 +472,11 @@ def payload_references(key: str, value: bytes) -> Result[list[str], StoreError]:
 
 def checked_facts(key: str, value: bytes) -> Result[list[Fact], StoreError]:
     """Decode complete unit payload ownership before collection can unlink anything."""
-    variants = decode_unit_variants(value).map_err((detail) => StoreError(kind="integrity", object=key, detail=detail))?
+    variants = decode_unit_variants(value).map_err((detail) => failure(StoreFailure.Integrity, key, detail))?
     mut facts: list[Fact] = []
     for variant in variants:
         if record_key(variant.fact.identity) != key:
-            return Err(StoreError(kind="integrity", object=key, detail="unit names another identity"))
+            return Err(failure(StoreFailure.Integrity, key, "unit names another identity"))
         facts.append(variant.fact)
     return Ok(facts)
 
@@ -514,7 +533,7 @@ def staging_owners(store: Path) -> Result[list[StagingOwner], str]:
         parts = entry.name().split(".")
         if len(parts) != 2:
             continue
-        mut digest = parts[0]
+        mut digest = parts[0].clone()
         if digest.startswith("sha256:"):
             digest = digest[7:]
         if canonical_digest(digest):

@@ -15,6 +15,7 @@ use crate::models::PlaceTables;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_context::ProgramContext;
+use crate::tuples::element_has_owner;
 use crate::type_parameters::Instance;
 
 /// One reusable unwind path for an exact initialized-owner and partial-transfer state.
@@ -209,7 +210,8 @@ pub fn forget_owned(builder: &mut Builder, index: i64) {
     builder.moved_tuple_fields.retain(|(local, _)| *local != index);
 }
 
-/// Describe one state's initialized remainder without borrowing the Builder that will receive its drop blocks.
+/// Describe one state's initialized owning fields without borrowing the Builder that will receive its drop blocks.
+/// Copy fields have no destructor and can be absent from rustc's move paths when a pattern leaves them unused.
 fn remaining_owned_places(
     locals: &[Local],
     moved_tuple_fields: &[(i64, i64)],
@@ -222,7 +224,7 @@ fn remaining_owned_places(
     let mut places = Vec::new();
     if let PlanType::Tuple(elements) = &locals[table_position(index)].ty {
         for (slot, element) in elements.iter().enumerate() {
-            if !moved_tuple_fields.contains(&(index, plan_index(slot))) {
+            if element_has_owner(element) && !moved_tuple_fields.contains(&(index, plan_index(slot))) {
                 places.push(Place {
                     local: index,
                     projection: Projection::Field(plan_index(slot), tuple_element_type(element)),

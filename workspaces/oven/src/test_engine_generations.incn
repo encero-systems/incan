@@ -27,7 +27,7 @@ pub def test_engines_of_two_compiler_generations_coexist_over_one_store() -> Res
     mut first = service_identity(store)?
     first.service_generation = service_generation(binary)?
     first.compiler_generation = "compiler-generation-a"
-    mut second = first
+    mut second = first.clone()
     second.compiler_generation = "compiler-generation-b"
     a = connect_with(store, first, binary).map_err((refusal) => f"generation A: {refusal.detail}")?
     _ = a.transport.close()

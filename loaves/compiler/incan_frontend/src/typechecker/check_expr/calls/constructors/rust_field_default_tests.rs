@@ -126,10 +126,12 @@ fn rust_construction_omitting_published_defaults_retains_defaulted_slots() -> Re
 #[test]
 fn rust_construction_refuses_fields_without_a_published_default() -> Result<(), Box<dyn std::error::Error>> {
     let default_trait = RustImplementedTrait {
+        predicate_evidence: None,
         path: "core::default::Default".into(),
         mutable_reference: false,
         self_type: OWNER.into(),
         type_params: Vec::new(),
+        const_params: Vec::new(),
         type_arguments: Vec::new(),
         bounds: Vec::new(),
         associated_type_bindings: Vec::new(),

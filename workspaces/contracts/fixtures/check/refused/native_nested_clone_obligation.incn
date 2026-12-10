@@ -1,0 +1,16 @@
+# behavior: An owned clone result requires Clone on every nested Box payload (#4159, #4177).
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::boxed import Box
+from rust::std::sync import Mutex
+
+
+def duplicate(value: Borrowed[Box[Box[Mutex[int]]]]) -> Box[Box[Mutex[int]]]:
+    """Require the owned Clone implementation for the nested native carrier."""
+    return value.clone()
+
+
+def main() -> None:
+    """Keep the nested obligation independent of any other Clone refusal."""
+    inner: Box[Mutex[int]] = Box.new(Mutex.new(4))
+    duplicate(Box.new(inner))

@@ -46,20 +46,24 @@ impl TypeChecker {
         span: Span,
     ) {
         let Some(binding) = self.declaration_view().function(span).cloned() else {
+            self.discard_callable_body(span);
             self.check_function(function, span);
             return;
         };
         if !matches!(self.reuse_declaration_record(program, span), Ok(true)) {
+            self.discard_callable_body(span);
             self.check_function(function, span);
             return;
         }
         if self.callable_body_matches_current_scope(span) {
-            let body_trace = self.owner_body_trace(span);
-            let _trace = body_trace.enter();
-            self.select_callable_final_record(span);
-            self.symbols.enter_scope(crate::symbols::ScopeKind::Function);
-            self.symbols.exit_scope();
-            return;
+            if self.select_callable_final_record(program, span).is_ok() {
+                let body_trace = self.owner_body_trace(span);
+                let _trace = body_trace.enter();
+                self.symbols.enter_scope(crate::symbols::ScopeKind::Function);
+                self.symbols.exit_scope();
+                return;
+            }
+            self.discard_callable_body(span);
         }
         let prepared = self.prepare_reused_function_body(function, span, &binding);
         self.check_prepared_function(function, span, prepared, Some(program));
@@ -113,6 +117,7 @@ impl TypeChecker {
         let nested = std::mem::take(&mut previous.nested);
         let mut diagnostics = std::mem::take(&mut previous.diagnostic_slots);
         let mut warnings = std::mem::take(&mut previous.warning_slots);
+        let rust_record_reads = std::mem::take(&mut previous.rust_record_reads);
 
         // ---- Resume post-body declaration work ----
         let scope = BodyCheckScope::enter(self);
@@ -129,6 +134,7 @@ impl TypeChecker {
         completed.kind = LocalOwnerKind::Declaration;
         completed.order = order;
         completed.nested.extend(nested);
+        completed.rust_record_reads.extend(rust_record_reads);
         diagnostics.append(&mut completed.diagnostic_slots);
         warnings.append(&mut completed.warning_slots);
         completed.diagnostic_slots = diagnostics;
@@ -217,15 +223,18 @@ impl TypeChecker {
         if self.legacy_body_checking {
             self.check_property_body_in_frame(body);
             self.settle_appended_bindings(body);
+            self.record_property_place_bindings(body, span);
             return;
         }
         let scope = BodyCheckScope::enter(self);
         self.check_property_body_in_frame(body);
         self.settle_appended_bindings(body);
+        self.record_property_place_bindings(body, span);
         let mut local = scope.finish(self);
         local.owner = span;
         self.body_checks.push(BodyCheckInput::Local(local));
     }
+
     /// Apply the property's existing synchronous statement semantics under its prepared receiver and return scope.
     /// Callable-only flow finalization stays outside this property boundary, matching the original checker.
     pub(super) fn check_property_body_in_frame(&mut self, body: &[Spanned<Statement>]) {

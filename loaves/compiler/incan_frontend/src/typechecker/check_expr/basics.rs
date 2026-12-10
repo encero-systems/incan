@@ -391,7 +391,7 @@ impl TypeChecker {
 
     /// Retain one Rust constant read and return its source type. A `&'static str` constant reads as Incan text, while
     /// Body IR keeps its native borrow and converts it where the text is used, as it does a native `&str` result.
-    pub(in crate::typechecker::check_expr) fn checked_rust_constant(
+    pub(in crate::typechecker) fn checked_rust_constant(
         &mut self,
         span: Span,
         path: String,

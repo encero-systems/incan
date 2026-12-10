@@ -1,0 +1,17 @@
+pub model Expression:
+    pub text: str
+
+
+pub model Column:
+    pub name: str
+
+    def __eq__(self, other: str) -> Expression:
+        return Expression(text=f"{self.name} == {other}")
+
+    def __gt__(self, other: float) -> Expression:
+        return Expression(text=f"{self.name} > {other}")
+
+
+pub def col(name: str) -> Column:
+    """Make a reference to a named column."""
+    return Column(name=name)

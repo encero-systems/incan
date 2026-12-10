@@ -73,6 +73,7 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         owners,
         context,
         nominal_instances,
+        nominal_signatures,
         ..
     } = plan_contexts(
         modules,
@@ -84,6 +85,7 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         inputs.package_versions,
         &modules[entry],
         &empty_templates,
+        &crate::RecordedLayouts::default(),
     )?;
     let mut context = context;
     let (constructor_table, body_indices, unions, initial_intrinsics) = layout_tables(
@@ -93,6 +95,7 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         inputs.package_versions,
         Vec::new(),
         None,
+        &crate::RecordedLayouts::default(),
     )?;
     let constructors = Arc::new(with_generic_constructor_arities(
         constructor_table,
@@ -112,8 +115,10 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         inputs.overflow_checks,
         false,
         &mut inventories,
+        &crate::RecordedLayouts::default(),
     )?;
     program.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
+    program.nominal_signatures = Arc::new(nominal_signatures);
     let mut refusals = Vec::new();
     let selected = ordinary_refusals(
         &context,

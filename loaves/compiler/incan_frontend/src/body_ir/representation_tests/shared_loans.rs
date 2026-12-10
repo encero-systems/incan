@@ -21,6 +21,7 @@ fn restored_namespace_access_guides_fresh_calls() -> Result<(), Box<dyn std::err
             &[],
             &std::collections::HashSet::new(),
             &[true, false],
+            &[],
         );
         assert_eq!(modules[0].bodies, provider.bodies);
         let caller = modules[1].bodies.first().ok_or("missing fresh caller")?;
@@ -75,6 +76,54 @@ fn only_direct_readers_see_a_changed_settled_input() -> Result<(), Box<dyn std::
         .find(|b| b.name == "invoke")
         .ok_or("missing invoke")?;
     assert_eq!(stale[0].reader, invoke.direct_call_id.path());
+    Ok(())
+}
+
+/// An edit inside an observing callee keeps the caller's access witness valid. Changing the same callee to
+/// retain the owner invalidates the caller's witness without changing either source signature.
+#[test]
+fn owner_consumption_changes_the_callers_passing_mode_witness() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "
+model Item:
+    value: int
+
+model Holder:
+    item: Item
+    revision: int
+
+pub def inspect(item: Item, owner: Holder) -> None:
+    println(item.value)
+    {implementation}
+
+def caller(owner: Holder) -> None:
+    inspect(owner.item, owner)
+";
+    let settled = |implementation| {
+        let (_, facts, mut module) = checked_seed(&source.replace("{implementation}", implementation))?;
+        crate::body_ir::settle_shared_reads_with_namespaces(
+            std::slice::from_mut(&mut module),
+            &[],
+            &std::collections::HashSet::new(),
+            &[false],
+            &[&facts],
+        );
+        Ok::<_, Box<dyn std::error::Error>>(module)
+    };
+    let mut origin = settled("println(owner.revision)")?;
+    let equal = settled("println(owner.revision + 1)")?;
+    let changed = settled("retained = Some(owner)\n    println(retained.is_some())")?;
+    let prior = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&origin))?.reads(&mut origin);
+    let caller = origin
+        .bodies
+        .iter()
+        .find(|body| body.name == "caller")
+        .ok_or("missing caller")?;
+    let witness = prior
+        .iter()
+        .find(|read| read.reader == caller.direct_call_id.path())
+        .ok_or("missing call witness")?;
+    assert!(crate::body_ir::SettledCallInputs::from_modules(&[equal])?.matches(witness));
+    assert!(!crate::body_ir::SettledCallInputs::from_modules(&[changed])?.matches(witness));
     Ok(())
 }
 
@@ -405,7 +454,8 @@ pub(super) fn assert_projected_shared_loans() -> Result<(), Box<dyn std::error::
 
 /// Prove every immutable parameter with a shared executable form borrows at entry unless its body consumes it on any
 /// path, as a store, a return or a capture does. Unrelated aggregates, results, closures and matches do not weaken the
-/// ABI. A result or an optional union input has no shared executable form and keeps its by-value input.
+/// ABI. A result and an optional union input have a shared executable form too: a match over the result, a payload it
+/// returns as a copy of a part, and a read of the narrowed option all borrow it.
 pub(super) fn assert_complete_shared_read_shapes() -> Result<(), Box<dyn std::error::Error>> {
     let source = "model Native:\n    value: int\ndef narrowed(value: str | None) -> str:\n    if value is not None:\n        return value.upper()\n    return \"missing\"\ndef discarded(item: Native) -> int:\n    _ = item\n    return 1\ndef formatted(item: Native) -> str:\n    return f\"{item:?}\"\ndef stored(item: Native) -> list[Native]:\n    return [item]\ndef compared(value: str) -> bool:\n    return value == \"chosen\"\ndef returned(value: str) -> str:\n    return value\ndef matched(item: Result[Native, str]) -> int:\n    match item:\n        Ok(_) => return 1\n        Err(_) => return 0\ndef match_take(item: Result[Native, str]) -> Native:\n    match item:\n        Ok(value) => return value\n        Err(_) => return Native(value=0)\ndef indexed(items: list[Native]) -> int:\n    return items[0].value\ndef index_take(items: list[Native]) -> Native:\n    return items[0]\ndef iterated(items: list[Native]) -> int:\n    mut total = 0\n    for item in items:\n        total += item.value\n    return total\ndef loop_take(items: list[Native]) -> Native:\n    for item in items:\n        return item\n    return Native(value=0)\ndef unrelated(item: Native) -> int:\n    values = [1, 2]\n    callback: Callable[int, int] = (value) => value + 1\n    result: Result[int, str] = Ok(callback(values[0]))\n    match result:\n        Ok(_) => pass\n        Err(_) => pass\n    return item.value\ndef captured(item: Native) -> int:\n    callback: () -> int = () => item.value\n    return callback()\n";
     let (_, _, mut module) = checked_seed(source)?;
@@ -426,9 +476,9 @@ pub(super) fn assert_complete_shared_read_shapes() -> Result<(), Box<dyn std::er
         ("discarded", incan_semantics_core::IncanInputAccess::InferredShared),
         ("loop_take", incan_semantics_core::IncanInputAccess::InferredShared),
         ("captured", incan_semantics_core::IncanInputAccess::Inferred),
-        ("matched", incan_semantics_core::IncanInputAccess::Inferred),
-        ("match_take", incan_semantics_core::IncanInputAccess::Inferred),
-        ("narrowed", incan_semantics_core::IncanInputAccess::Inferred),
+        ("matched", incan_semantics_core::IncanInputAccess::InferredShared),
+        ("match_take", incan_semantics_core::IncanInputAccess::InferredShared),
+        ("narrowed", incan_semantics_core::IncanInputAccess::InferredShared),
     ] {
         let body = module
             .bodies
@@ -676,6 +726,32 @@ fn first_argument_to<'body>(body: &'body bir::Body, target: &str) -> Option<&'bo
         } if named.name == target => args.first(),
         _ => None,
     })
+}
+
+/// A shared string input can lend the field on its own, but a later payload transfer needs the original snapshot.
+#[test]
+fn field_argument_only_lends_when_its_owner_stays_available() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, _, mut module) = checked_seed(
+        "model Toolchain:\n    driver: str\ndef invoke(driver: str, toolchain: Option[Toolchain]) -> None:\n    pass\ndef lends() -> None:\n    toolchain = Toolchain(driver=\"rustc\")\n    invoke(toolchain.driver, None)\ndef transfers() -> None:\n    toolchain = Toolchain(driver=\"rustc\")\n    invoke(toolchain.driver, Some(toolchain))\n",
+    )?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let text = super::IncanType::Primitive(super::IncanPrimitiveType::Str);
+    for (name, expected) in [
+        ("lends", super::IncanType::Ref(Box::new(text.clone()))),
+        ("transfers", text),
+    ] {
+        let body = named_body(&module, name, "missing field argument caller")?;
+        let argument = first_argument_to(body, "invoke").ok_or("missing field argument")?;
+        let bir::ArgumentElement::One(bir::Operand::Place(read)) = argument else {
+            return Err("field argument has no storage".into());
+        };
+        let local = read.place.local_id().ok_or("field argument has no frame local")?;
+        assert_eq!(body.locals[local.index()].ty, expected);
+    }
+    Ok(())
 }
 
 /// The body named `name` in `module`; `missing` describes the absence.

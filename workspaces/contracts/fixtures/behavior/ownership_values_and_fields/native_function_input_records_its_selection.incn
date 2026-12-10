@@ -1,0 +1,12 @@
+# behavior: A Rust free call records its exact selected input after a place declaration (#3531).
+# expect-stdout:
+#   7
+# expect-stderr:
+
+from rust::std::convert import identity
+
+
+def main() -> None:
+    seed = 7
+    let reading = seed
+    println(identity(reading))

@@ -99,7 +99,7 @@ def show_envelope(value: Envelope) -> str:
 def bump(value: Envelope) -> int:
     match value:
         IntExpr(expr) =>
-            mut total = expr.value
+            mut total = expr.value.clone()
             total += 4
             return total
         int(plain) => return plain

@@ -1,0 +1,11 @@
+# behavior: The provider build refuses the private vocabulary helper before the consumer uses any expansion (#759).
+# expect-exit: 1
+# expect-stderr-once:
+#   no public vocabulary helper `api.helper`
+
+from pub::recipes import marker
+
+
+def main() -> None:
+    """Link the provider without using its vocabulary."""
+    println(marker)

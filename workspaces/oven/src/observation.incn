@@ -16,7 +16,7 @@ again. Frozen inputs retain the identity of their admitted generation.
 (`engine_capture`) alike.
 """
 
-from rust::std::env import temp_dir
+from request_environment import temporary_root
 from rust::std::env::consts import OS
 from rust::std::rc import Rc
 from rust::std::sync import Arc
@@ -200,7 +200,7 @@ pub model ObservationClock:
     attempted_directories: set[str] = set()
 
     pub def for_publication(path: Path, input: FileMetadata) -> Self:
-        """Sample past a new output's tick, with one short monotonic budget for the filesystem to advance."""
+        """Sample past a writer's new stamp, with one short monotonic budget for the filesystem to advance."""
         started = Instant.now()
         filesystem = input.filesystem()
         mut clock = ObservationClock()
@@ -213,6 +213,42 @@ pub model ObservationClock:
             clock = ObservationClock()
         return clock
 
+    pub def settle(mut self, path: Path, input: FileMetadata) -> bool:
+        """Refresh a writer's stale sample for this filesystem without discarding its other volume observations."""
+        if self.proves(path, input):
+            return true
+        filesystem = input.filesystem()
+        if filesystem not in self.times or not input.advances():
+            return false
+        later = ObservationClock.for_publication(path, input)
+        if filesystem in later.times:
+            self.times[filesystem] = later.times[filesystem]
+        return self.proves(path, input)
+
+    pub def settle_publication(mut self, written: list[tuple[Path, FileMetadata]]) -> None:
+        """Settle a writer's newest usable stamp on each filesystem, covering the whole batch with one wait each."""
+        mut newest: Dict[str, tuple[int, int]] = {}
+        for index in range(len(written)):
+            _path, info = written[index]
+            if not info.immutable() and info.advances():
+                volume = info.filesystem()
+                tick = max([info.modified_ns, info.changed_ns])
+                if volume not in newest or tick > newest[volume][1]:
+                    newest[volume] = (index, tick)
+        for index, _tick in newest.values():
+            path, info = written[index]
+            _ = self.settle(path, info)
+
+    pub def carry_publication(
+        mut self, writer: Borrowed[ObservationClock], written: list[tuple[Path, FileMetadata]],
+    ) -> None:
+        """Use a writer's later witnesses for the written filesystems without sampling them again."""
+        for _path, info in written:
+            volume = info.filesystem()
+            if let Some(time) = writer.times.get(volume):
+                if volume not in self.times or time.timestamp_ns > self.times[volume].timestamp_ns:
+                    self.times[volume] = time
+
     pub def proves(mut self, path: Path, input: FileMetadata) -> bool:
         """Keep an immutable generation or put the read beyond the stamp's tick on its own filesystem."""
         if input.immutable():
@@ -222,7 +258,8 @@ pub model ObservationClock:
         volume = input.filesystem()
         if volume not in self.times and not self.configured_sampled:
             self.configured_sampled = true
-            self.keep(sample(Path(str(temp_dir().display()))))
+            if let Ok(directory) = temporary_root():
+                self.keep(sample(Path(directory)))
         if volume not in self.times and not self.home_sampled:
             self.home_sampled = true
             if let Ok(root) = home():
@@ -265,7 +302,7 @@ pub model ObservationClock:
         match path.resolve():
             Err(_) => return
             Ok(resolved) =>
-                mut directory = resolved
+                mut directory = resolved.clone()
                 if not input.is_directory():
                     directory = resolved.parent()
                 while directory.0 not in self.attempted_directories:
@@ -358,12 +395,14 @@ pub model SourceReading:
     pub raw_digest: str
     pub positioned_digest: str
     pub comments: str = ""
+    # Set only by capture after it proves the file's metadata and rechecks it across the read.
+    pub stamp: str = ""
 
 
 pub def source_reading(text: str, raw_digest: str, retain_comments: bool = false) -> SourceReading:
     """Keep the raw and positioned identities and collect comments for a durable request projection."""
     positioned, comments = positioned_source(text, retain_comments)
-    mut digest = raw_digest
+    mut digest = raw_digest.clone()
     if positioned != text:
         digest = hexlify(sha256.digest(positioned.encode("utf-8")))
     return SourceReading(text=text, raw_digest=raw_digest, positioned_digest=digest, comments=comments)
@@ -410,17 +449,18 @@ pub model Ledger:
     files: Dict[str, FileEntry] = {}
     directories: Dict[str, DirectoryEntry] = {}
 
+    pub def settle_publication(mut self, written: list[tuple[Path, FileMetadata]]) -> None:
+        """Put the ledger's read clock past a caller's completed writes before recording their content."""
+        self.clock.settle_publication(written)
+
     pub def digest(mut self, path: Path) -> Result[str, str]:
         """The digest of `path`'s bytes, read only when its metadata differs from the retained observation."""
-        if let Some(readings) = self.readings:
-            captured = readings.as_ref()
-            if path.0 in captured:
-                return Ok(captured[path.0].raw_digest)
+        if let Some(captured) = self.captured_source(path.0):
+            return Ok(captured.digest)
         metadata = observed_metadata(path)?
-        observed = Observation.editable(path, metadata)
         found = match self.captured_digest(path.0, metadata):
             Some(captured) => captured
-            None => self.digest_observed(path, observed, metadata)?
+            None => self.digest_observed(path, metadata)?
         if self.retain_file_digests:
             self.file_digests[path.0] = found
         return Ok(found.digest)
@@ -433,8 +473,9 @@ pub model Ledger:
                 return Some(captured[path])
         return None
 
-    def digest_observed(mut self, path: Path, observed: Observation, metadata: FileMetadata) -> Result[FileDigest, str]:
-        """Reuse matching ledger bytes or hash the exact file selected by the observation."""
+    pub def digest_observed(mut self, path: Path, metadata: FileMetadata) -> Result[FileDigest, str]:
+        """Digest a caller-observed generation using the ledger's clock. The caller rechecks any multi-file proof."""
+        observed = Observation.editable(path, metadata)
         if path.0 in self.files and self.files[path.0].stamp == observed.stamp:
             return Ok(FileDigest(metadata=metadata, digest=self.files[path.0].digest, settled=true))
         trace(f"hashing {path.0}")
@@ -453,10 +494,8 @@ pub model Ledger:
         metadata differs from the retained observation or no code digest was retained. A comment edit that moves no
         code leaves it unchanged.
         """
-        if let Some(readings) = self.readings:
-            captured = readings.as_ref()
-            if path.0 in captured:
-                return Ok(captured[path.0].positioned_digest)
+        if let Some(captured) = self.captured_source(path.0):
+            return Ok(captured.code)
         observed = observe(path)?
         if path.0 in self.files and self.files[path.0].stamp == observed.stamp and self.files[path.0].code != "":
             return Ok(self.files[path.0].code)
@@ -466,7 +505,7 @@ pub model Ledger:
         clock = begin()
         content = hexlify(sha256.digest(raw))
         record(Operation.FileHash, path.0, clock, len(raw))
-        mut code = content
+        mut code = content.clone()
         match raw.decode("utf-8", "strict"):
             Ok(text) => code = source_reading(text, content).positioned_digest
             # Bytes that are not text have no positioned reading; their content digest names them instead.
@@ -474,6 +513,18 @@ pub model Ledger:
         self.hashed += 1
         self.remember_file(path.0, FileEntry(stamp=stamp, digest=content, code=code))
         return Ok(code)
+
+    def captured_source(mut self, path: str) -> Option[FileEntry]:
+        """Carry a proved capture's two digests into the ledger without keeping its source text."""
+        if let Some(readings) = self.readings:
+            captured = readings.as_ref()
+            if path in captured:
+                reading = captured[path]
+                entry = FileEntry(stamp=reading.stamp, digest=reading.raw_digest, code=reading.positioned_digest)
+                if entry.stamp != "":
+                    self.remember_file(path, entry)
+                return Some(entry)
+        return None
 
     def remember_file(mut self, path: str, entry: FileEntry) -> None:
         """Retain new evidence for a file and leave identical observations out of the next write."""
@@ -493,7 +544,7 @@ pub model Ledger:
         mut pending = [root]
         mut index = 0
         while index < len(pending):
-            directory = pending[index]
+            directory = pending[index].clone()
             index += 1
             if index > 1 and not entered(directory):
                 continue
@@ -593,14 +644,14 @@ pub model Ledger:
         mut files: list[Value] = []
         for path in sorted([key for key in self.files.keys()]):
             if Path(path).is_file():
-                file = self.files[path]
+                file = self.files[path].clone()
                 raw = encoding_result(unhexlify(file.digest))?
                 code = encoding_result(unhexlify(file.code))?
                 files.append(Value.Tuple([Value.Text(path), Value.Text(file.stamp), Value.Binary(raw), Value.Binary(code)]))
         mut directories: list[Value] = []
         for path in sorted([key for key in self.directories.keys()]):
             if Path(path).is_dir():
-                directory = self.directories[path]
+                directory = self.directories[path].clone()
                 directories.append(Value.Tuple([Value.Text(path), Value.Text(directory.stamp),
                     Value.List([Value.Text(name) for name in directory.files]), Value.List([Value.Text(name) for name in directory.directories])]))
         return encode_graph_row(OBSERVATION_LEDGER, ledger_description(), [
@@ -701,7 +752,7 @@ pub def observe(path: Path) -> Result[Observation, str]:
     return Ok(Observation.editable(path, info))
 
 
-def observed_metadata(path: Path) -> Result[FileMetadata, str]:
+pub def observed_metadata(path: Path) -> Result[FileMetadata, str]:
     """Read metadata for an existing input and notify the diagnostic watch."""
     found = query_status(path, required=true)?
     if let Some(info) = found:
@@ -757,6 +808,20 @@ model Watched:
     def watching(self) -> bool:
         """Whether a request is watching its inputs."""
         return self.active
+
+    def settle_publication(mut self, path: Path) -> Result[None, str]:
+        """Advance the watch clock before reading a just-written output, preserving every first observation."""
+        if self.active:
+            if let Some(info) = query_status(path, required=true)?:
+                _ = self.clock.settle(path, info)
+        return Ok(None)
+
+    def share_publication(
+        mut self, clock: Borrowed[ObservationClock], written: list[tuple[Path, FileMetadata]],
+    ) -> None:
+        """Carry a source writer's witness onto the watch without resampling or changing any first observation."""
+        if self.active:
+            self.clock.carry_publication(clock, written)
 
     def note(mut self, path: str, info: Option[FileMetadata], marker_only: bool = false) -> None:
         """
@@ -827,6 +892,24 @@ pub def watched_inputs() -> WatchedInputs:
     """End the watch: each path observed since `watch_inputs`, with its first metadata (empty when absent)."""
     return WATCHED.finish()
 
+pub def settle_watched_publication(path: Path) -> Result[None, str]:
+    """Settle a completed writer output while a request is watching, before its ordinary observation."""
+    return WATCHED.settle_publication(path)
+
+
+pub def settle_source_publication(mut clock: BorrowedMut[ObservationClock], receipt: Path) -> Result[None, str]:
+    """
+    Advance intake and its watch past a source admission's final write. The receipt is published after all source
+    members, and its directory includes the final rename. Settle both together without walking the copied tree.
+    """
+    mut written: list[tuple[Path, FileMetadata]] = []
+    for path in [receipt, receipt.parent()]:
+        if let Some(info) = query_status(path, required=true)?:
+            written.append((path, info))
+    clock.settle_publication(written)
+    WATCHED.share_publication(clock, written)
+    return Ok(None)
+
 
 pub def note_directory(path: Path) -> Result[None, str]:
     """Observe a directory whose entries a reading selected, while a watch is on; otherwise do nothing."""
@@ -847,7 +930,7 @@ pub def load_ledger(location: Path, extension: str = ".incn") -> Ledger:
     empty = Ledger(location=location, extension=extension)
     if not location.is_file():
         return empty
-    mut loaded = empty
+    mut loaded = empty.clone()
     match loaded.read():
         Ok(_) => return loaded
         Err(_) => return empty

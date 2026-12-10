@@ -102,6 +102,10 @@ const CALL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
         codec: "legacy",
     },
     ArtifactFieldSchema {
+        name: "membership_operand_checks",
+        codec: "legacy",
+    },
+    ArtifactFieldSchema {
         name: "isinstance_targets",
         codec: "manual",
     },
@@ -159,7 +163,7 @@ const CALL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "5d3272650ef85ee83df173aa9fd25614c00d0acc9c7eac908d301b59375c05fd";
+const GENERATOR_SHA256: &str = "10ea39507062d742f05a8c6fadca81c35a1a1aa77a9e7c84831f2807861a136c";
 
 /// Project every call-artifact collection, in schema order, into its record rows.
 pub(super) fn project(
@@ -405,7 +409,6 @@ fn project_part_1(
         artifact_admission::project_fixed_unpack(value, &mut row)?;
         fields.push(row);
     }
-    artifact_admission::project_isinstance_targets(positions, &calls.isinstance_targets, fields)?;
     Ok(())
 }
 
@@ -477,9 +480,6 @@ fn restore_part_1(
                 return Err(NodeBindingError::MissingNode);
             }
         }
-        "isinstance_targets" => {
-            artifact_admission::restore_isinstance_targets(positions, &mut calls.isinstance_targets, span, values)?;
-        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -491,6 +491,7 @@ fn project_part_2(
     calls: &crate::typechecker::type_info::CallArtifacts,
     fields: &mut Fields,
 ) -> Result<(), NodeBindingError> {
+    artifact_admission::project_isinstance_targets(positions, &calls.isinstance_targets, fields)?;
     for (span, value) in &calls.race_arm_binding_types {
         let mut row = vec![
             "artifact-call".into(),
@@ -555,7 +556,6 @@ fn project_part_2(
             positions.identity(value)?,
         ]);
     }
-    artifact_admission::project_error_message_display_types(positions, &calls.error_message_display_types, fields)?;
     Ok(())
 }
 
@@ -568,6 +568,9 @@ fn restore_part_2(
     values: &mut std::slice::Iter<'_, String>,
 ) -> Result<bool, NodeBindingError> {
     match selector {
+        "isinstance_targets" => {
+            artifact_admission::restore_isinstance_targets(positions, &mut calls.isinstance_targets, span, values)?;
+        }
         "race_arm_binding_types" => {
             if calls.race_arm_binding_types.insert(span, read_type(values)?).is_some() {
                 return Err(NodeBindingError::MissingNode);
@@ -634,14 +637,6 @@ fn restore_part_2(
                 return Err(NodeBindingError::MissingNode);
             }
         }
-        "error_message_display_types" => {
-            artifact_admission::restore_error_message_display_types(
-                positions,
-                &mut calls.error_message_display_types,
-                span,
-                values,
-            )?;
-        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -653,6 +648,7 @@ fn project_part_3(
     calls: &crate::typechecker::type_info::CallArtifacts,
     fields: &mut Fields,
 ) -> Result<(), NodeBindingError> {
+    artifact_admission::project_error_message_display_types(positions, &calls.error_message_display_types, fields)?;
     for (span, value) in &calls.body_ir_generic_newtype_constructors {
         fields.push(vec![
             "artifact-call".into(),
@@ -673,6 +669,14 @@ fn restore_part_3(
     values: &mut std::slice::Iter<'_, String>,
 ) -> Result<bool, NodeBindingError> {
     match selector {
+        "error_message_display_types" => {
+            artifact_admission::restore_error_message_display_types(
+                positions,
+                &mut calls.error_message_display_types,
+                span,
+                values,
+            )?;
+        }
         "body_ir_generic_newtype_constructors" => {
             if calls
                 .body_ir_generic_newtype_constructors
@@ -697,7 +701,7 @@ mod generated_tests {
 
         let source = include_bytes!("../../../../../../../scripts/generate_checker_artifact_codecs.incn");
         assert_eq!(format!("{:x}", Sha256::digest(source)), GENERATOR_SHA256);
-        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 37);
+        assert_eq!(CALL_ARTIFACT_SCHEMA.len(), 38);
     }
 
     #[test]

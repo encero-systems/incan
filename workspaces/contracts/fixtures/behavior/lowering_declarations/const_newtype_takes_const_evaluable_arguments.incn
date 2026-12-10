@@ -1,0 +1,21 @@
+# behavior: Exact-width newtype consts can infer their type and accept a checked constant or a negative argument
+# expect-stdout:
+#   7
+#   8
+#   -128
+
+type Octet = newtype u8
+type Offset = newtype i8
+
+const RAW: u8 = 7
+const FROM_CONST: Octet = Octet(RAW)
+const INFERRED = Octet(8)
+const NEGATIVE: Offset = Offset(-128)
+const OCTETS: FrozenList[Octet] = [FROM_CONST, INFERRED]
+const OFFSETS: FrozenList[Offset] = [NEGATIVE]
+
+def main() -> None:
+    """Read constant newtype payloads from frozen collections."""
+    println(int(OCTETS[0].0))
+    println(int(OCTETS[1].0))
+    println(int(OFFSETS[0].0))

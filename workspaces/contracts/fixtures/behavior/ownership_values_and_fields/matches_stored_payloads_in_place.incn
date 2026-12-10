@@ -1,0 +1,70 @@
+# behavior: Read, move, guard and nested match arms select payloads from their stored place (#1607)
+# expect-stdout:
+#   3
+#   2 8
+#   [4, 5] [8]
+#   [1, 2] 2
+#   3
+
+enum Node:
+    Empty
+    Data(list[int])
+    Text(str)
+    Nested(tuple[int, list[int]])
+
+model Holder:
+    node: Node
+
+def measure(node: Borrowed[Node]) -> int:
+    match node:
+        Node.Empty => return 0
+        Node.Data(values) if len(values) > 0 => return len(values)
+        Node.Data(_) => return 0
+        Node.Text(text) => return len(text)
+        Node.Nested((count, values)) => return count + len(values)
+
+def at(items: list[Node], index: int) -> int:
+    match items[index]:
+        Node.Data(values) if len(values) > 0 => return len(values)
+        Node.Nested((count, values)) => return count + len(values)
+        _ => return 0
+
+def owned(values: Owned[list[int]]) -> list[int]:
+    return values
+
+def mixed(holder: Holder) -> list[int]:
+    match holder.node:
+        Node.Data(values) => return owned(values)
+        Node.Nested((count, values)) => return [count + len(values)]
+        _ => return []
+
+def mixed_at(items: list[Node], index: int) -> list[int]:
+    match items[index]:
+        Node.Data(values) => return owned(values)
+        Node.Nested((count, values)) => return [count + len(values)]
+        _ => return []
+
+
+def replace(mut nodes: list[Node]) -> bool:
+    nodes[0] = Node.Empty
+    return false
+
+
+def guarded_replacement() -> int:
+    mut nodes = [Node.Data([1, 2])]
+    match nodes[0]:
+        Node.Data(values) if replace(nodes) => return len(values)
+        Node.Data(values) => return len(values) + len(nodes)
+        _ => return 0
+
+
+def main() -> None:
+    node = Node.Data([1, 2, 3])
+    println(measure(node))
+    items = [Node.Data([1, 2]), Node.Nested((7, [1]))]
+    println(at(items, 0), at(items, 1))
+    first = Holder(node=Node.Data([4, 5]))
+    second = Holder(node=Node.Nested((7, [1])))
+    println(mixed(first), mixed(second))
+    println(mixed_at(items, 0), at(items, 0))
+    println(guarded_replacement())

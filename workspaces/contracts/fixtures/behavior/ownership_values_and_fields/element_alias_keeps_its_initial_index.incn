@@ -1,0 +1,38 @@
+# behavior: an element alias evaluates its list index or dictionary key at declaration, and disjoint tuple aliases write their own fields (RFC 129).
+# expect-stdout:
+#   [11, 2]
+#   [18, 2] [1]
+#   8 4
+#   11 22
+
+def choose(mut visits: list[int]) -> int:
+    visits.append(1)
+    return 0
+
+
+def main() -> None:
+    mut numbers = [1, 2]
+    mut index = 0
+    mut first = numbers[index]
+    index = 1
+    first += 10
+    println(numbers)
+
+    mut visits: list[int] = []
+    mut selected = numbers[choose(visits)]
+    selected += 7
+    println(f"{numbers} {visits}")
+
+    mut table: dict[str, int] = {"a": 3, "b": 4}
+    mut key = "a"
+    mut chosen = table[key]
+    key = "b"
+    chosen += 5
+    println(f"{table["a"]} {table["b"]}")
+
+    mut pair = (1, 2)
+    mut left = pair.0
+    mut right = pair.1
+    left += 10
+    right += 20
+    println(f"{pair.0} {pair.1}")

@@ -1,6 +1,7 @@
 //! One current-source classification for stored reads, moves, materializations and independent call results.
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
 use super::super::flow::{ResultMapErrUse, ValueUse, ValueUseAccess, ValueUseKind, ValueUseRole};
@@ -10,6 +11,15 @@ use crate::symbols::{CallableParam, TypeInfo};
 
 mod call_results;
 
+/// A checked argument whose inferred value use can be projected from current source.
+#[derive(Clone, Copy)]
+pub(super) enum OrdinaryArgumentKind {
+    /// An ordinary direct declaration can observe or transfer the selected place.
+    Direct,
+    /// A fixed callable slot takes one whole local text value by value.
+    CallbackText,
+}
+
 /// The source context that requests one value classification.
 pub(super) enum ValueUseContext<'a> {
     /// A first unannotated local declaration may own one independently materialized value.
@@ -18,11 +28,11 @@ pub(super) enum ValueUseContext<'a> {
         destination: &'a CanonicalSymbolId,
         source: &'a Path,
     },
-    /// One immutable ordinary parameter observes a value without taking its owner.
-    OrdinaryArgument(&'a CallableParam),
+    /// One immutable ordinary slot observes or transfers its checked value.
+    OrdinaryArgument(&'a CallableParam, OrdinaryArgumentKind),
     /// One exact constructor field stores the classified value.
     ConstructorField(&'a ResolvedType),
-    /// One builtin aggregate element owns an exact fresh call result or field-only stored projection.
+    /// One builtin aggregate element owns a fresh call result or a checked transferable place.
     AggregateElement(&'a ResolvedType),
     /// One selected builtin call observes a direct independent source-call result as its receiver.
     CallReceiver { invocation: Span, arguments: &'a [CallArg] },
@@ -74,12 +84,13 @@ impl Builder<'_> {
                     match_payload: None,
                     result_map_err: None,
                 })),
-            ValueUseContext::OrdinaryArgument(parameter) => {
-                let kind = if self.immutable_projection_read(value, &parameter.ty, true) {
+            ValueUseContext::OrdinaryArgument(parameter, route) => {
+                let direct = matches!(route, OrdinaryArgumentKind::Direct);
+                let kind = if direct && self.immutable_projection_read(value, &parameter.ty, true) {
                     Some(ValueUseKind::Read)
-                } else if self.closed_call_result(value, &parameter.ty) {
+                } else if direct && self.closed_call_result(value, &parameter.ty) {
                     Some(ValueUseKind::CallResult)
-                } else if self.ordinary_move(value, parameter)? {
+                } else if self.ordinary_move(value, parameter, route)? {
                     Some(ValueUseKind::Move)
                 } else {
                     None
@@ -140,8 +151,8 @@ impl Builder<'_> {
                     }),
                 })),
             ValueUseContext::MatchAssignment(arms) => {
-                Ok(self.match_payload(value, arms)?.map(|payload| ValueUsePlan {
-                    kind: ValueUseKind::Move,
+                Ok(self.match_payload(value, arms)?.map(|(payload, copied)| ValueUsePlan {
+                    kind: if copied { ValueUseKind::Read } else { ValueUseKind::Move },
                     call_result: None,
                     independent_local: None,
                     match_payload: Some(payload),
@@ -275,6 +286,8 @@ impl Builder<'_> {
 
     /// Evaluate one classified match extraction and retain its exact subject and payload moves under the outer
     /// expression span. The shared `Move` classification, rather than a second replay classifier, owns both events.
+    /// A subject read through a bare declaration's read-only loan keeps its storage: the `Read` classification owns
+    /// the subject read and the payload copy instead.
     pub(super) fn apply_match_value_use(
         &mut self,
         value: &Spanned<Expr>,
@@ -291,24 +304,27 @@ impl Builder<'_> {
             span: scrutinee.span,
             reason: "match extraction has no stored subject".into(),
         })?;
-        self.constrained.insert(subject.place.root.clone());
+        let (usage, expected) = if plan.kind == ValueUseKind::Read {
+            (super::matches::MatchUse::Copy(&payload), super::Access::Read)
+        } else {
+            self.constrained.insert(subject.place.root.clone());
+            (super::matches::MatchUse::Bind(&payload), super::Access::Move)
+        };
         let first = self.graph.nodes.len();
-        let outgoing = self.match_statement(scrutinee, arms, Some(&payload), incoming)?;
+        let outgoing = self.match_statement(scrutinee, arms, usage, incoming)?;
         let payload_place = super::Place {
-            root: Root::Binding(payload),
+            root: Root::Binding(payload.clone()),
             projection: Vec::new(),
         };
         let mut subject_access = None;
         let mut payload_access = None;
         for (index, node) in self.graph.nodes.iter().enumerate().skip(first) {
-            let super::Event::Access {
-                place,
-                access: super::Access::Move,
-                ..
-            } = &node.event
-            else {
+            let super::Event::Access { place, access, .. } = &node.event else {
                 continue;
             };
+            if *access != expected {
+                continue;
+            }
             if place == &subject.place {
                 subject_access = Some(index);
             } else if place == &payload_place {
@@ -341,7 +357,7 @@ impl Builder<'_> {
                 value.span,
                 ValueUse {
                     value_type,
-                    kind: ValueUseKind::Move,
+                    kind: plan.kind,
                     accesses,
                     result_map_err: None,
                 },
@@ -452,7 +468,10 @@ impl Builder<'_> {
         let Root::Binding(identity) = &path.place.root else {
             return false;
         };
-        if path.through.is_some()
+        let element_loan = path
+            .through
+            .is_some_and(|loan| self.independent_element_loan(loan, &path.place));
+        if (path.through.is_some() && !element_loan)
             || self.borrowed_inputs.contains(&path.place.root)
             || self.graph.local_loans.contains_key(identity)
             || self.graph.dependent_locals.contains_key(identity)
@@ -493,13 +512,55 @@ impl Builder<'_> {
                         .expr_type(value.span)
                         .is_some_and(|actual| self.same_source_value_type(actual, expected))
             }
+            [super::Projection::Element(_), super::Projection::Element(_)] => element_loan,
             _ => false,
         }
     }
 
-    /// Whether one immutable ordinary slot consumes an exact whole owned Parameter once. Borrowed roots, Copy
-    /// values, projections, aliases and previously constrained parameters retain their existing routes.
-    fn ordinary_move(&mut self, value: &Spanned<Expr>, parameter: &CallableParam) -> Result<bool, Unavailable> {
+    /// Whether a loan is the read-only borrow a bare declaration takes of one element of an immutable ordinary list
+    /// parameter (RFC 129). That borrow replaced an independent snapshot of the element, so reading one of its
+    /// elements observes the same value, while the loan keeps the parameter borrowed for the flow analysis.
+    fn independent_element_loan(&self, loan: super::LoanId, place: &super::Place) -> bool {
+        let Some(lent) = self.declared_read_loan(loan) else {
+            return false;
+        };
+        matches!(lent.source.projection.as_slice(), [super::Projection::Element(_)])
+            && place.root == lent.source.root
+            && place.projection.starts_with(&lent.source.projection)
+            && matches!(&lent.source.root,
+                Root::Binding(parameter) if parameter.kind == SemanticSourceTargetKind::Parameter)
+            && !self.borrowed_inputs.contains(&lent.source.root)
+            && !self.constrained.contains(&lent.source.root)
+    }
+
+    /// The read-only loan a bare `name = place` declaration takes of its place (RFC 129), when this is one.
+    fn declared_read_loan(&self, loan: super::LoanId) -> Option<&super::Loan> {
+        let lent = self.graph.loans.get(loan.0)?;
+        let declared = self.graph.local_loans.iter().any(|(local, id)| {
+            *id == loan
+                && self
+                    .checker
+                    .type_info
+                    .protocols
+                    .explicit_local_modes
+                    .get(local)
+                    .is_some_and(|mode| {
+                        mode.mode == OwnershipMode::Borrowed
+                            && !mode.writable
+                            && mode.annotation == local.declaration_span
+                    })
+        });
+        (declared && lent.kind == super::LoanKind::Shared && !lent.writable && lent.parent.is_none()).then_some(lent)
+    }
+
+    /// Classify a whole-value transfer for a direct parameter or a fixed callback text slot. The callback takes
+    /// only independent local storage and shares the constructor's test for a transferable whole local.
+    fn ordinary_move(
+        &mut self,
+        value: &Spanned<Expr>,
+        parameter: &CallableParam,
+        route: OrdinaryArgumentKind,
+    ) -> Result<bool, Unavailable> {
         if parameter.is_mut
             || !self
                 .checker
@@ -522,22 +583,31 @@ impl Builder<'_> {
         {
             return Ok(false);
         }
-        Ok(matches!(&path.place.root, Root::Binding(identity)
-        if identity.kind == SemanticSourceTargetKind::Parameter
-            && self.graph.permissions.get(&path.place.root).is_some_and(|permission| {
-                !permission.exclusive && !permission.writable && permission.transferable
-            })))
+        let Root::Binding(identity) = &path.place.root else {
+            return Ok(false);
+        };
+        Ok(self.graph.permissions.get(&path.place.root).is_some_and(|permission| {
+            permission.transferable
+                && match route {
+                    OrdinaryArgumentKind::Direct => {
+                        identity.kind == SemanticSourceTargetKind::Parameter
+                            && !permission.exclusive
+                            && !permission.writable
+                    }
+                    OrdinaryArgumentKind::CallbackText => self.independent_local(identity, &path.place.root),
+                }
+        }))
     }
 
-    /// Whether one constructor field consumes a whole plain string or enum parameter, or one exact unaliased local.
-    /// Local mutability does not prevent final transfer; the persisted Move constrains the root against later
-    /// reuse.
+    /// Whether the checked field consumes an exact whole non-Copy owner. A Copy field reads its source even
+    /// when that source is independently owned. The retained Move constrains a non-Copy root against later reuse.
     fn constructor_move(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
         if !self
             .checker
             .type_info
             .expr_type(value.span)
             .is_some_and(|actual| self.same_source_value_type(actual, expected))
+            || self.copy_value(expected)
             || self.checker.type_holds_borrow(expected)
             || self.checker.type_holds_native_loan(expected)
         {
@@ -568,18 +638,18 @@ impl Builder<'_> {
                         if matches!(self.checker.lookup_type_info(owner), Some(TypeInfo::Enum(_)))
                             || self.source_nominal_identity(owner)
                                 .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Enum)));
-        let whole_local = identity.kind == SemanticSourceTargetKind::Local
+        let owned_input = self.explicit_owned_input(&path);
+        Ok(transferable && (owned_input || plain_parameter || self.independent_local(identity, &path.place.root)))
+    }
+
+    /// A whole local owns independent storage only while no alias, retained loan, or explicit mode constrains it.
+    fn independent_local(&self, identity: &CanonicalSymbolId, root: &Root) -> bool {
+        identity.kind == SemanticSourceTargetKind::Local
             && !self.aliases.contains_key(identity)
             && !self.graph.local_loans.contains_key(identity)
             && !self.graph.dependent_locals.contains_key(identity)
             && !self.graph.owned_locals.contains_key(identity)
-            && !self.constrained.contains(&path.place.root)
-            && self
-                .graph
-                .permissions
-                .get(&path.place.root)
-                .is_some_and(|permission| permission.transferable);
-        Ok(transferable && (plain_parameter || whole_local))
+            && !self.constrained.contains(root)
     }
 
     /// Whether one constructor field reads a scalar element from an authenticated independent local snapshot.
@@ -590,8 +660,7 @@ impl Builder<'_> {
         Ok(matches!(value.node, Expr::Index(..)))
     }
 
-    /// Whether one aggregate element consumes an exact field-only stored projection. This preserves the existing
-    /// list-element transfer semantics: it is a Move, not an inferred Clone-like read.
+    /// Whether an aggregate element consumes an exact owned input or field-only stored projection.
     fn aggregate_move(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
         if !self
             .checker
@@ -606,6 +675,9 @@ impl Builder<'_> {
         let Some(path) = self.optional_place(value)? else {
             return Ok(false);
         };
+        if self.explicit_owned_input(&path) {
+            return Ok(!self.copy_value(expected));
+        }
         Ok(path.through.is_none()
             && !self.borrowed_inputs.contains(&path.place.root)
             && matches!(&path.place.root,
@@ -623,6 +695,21 @@ impl Builder<'_> {
                 .permissions
                 .get(&path.place.root)
                 .is_some_and(|permission| permission.transferable))
+    }
+
+    /// A declaration-constrained parameter can transfer its non-Copy whole value only under an owned input mode.
+    /// Borrowed parameters and paths through a loan have no transfer permission.
+    fn explicit_owned_input(&self, path: &Path) -> bool {
+        path.through.is_none()
+            && path.place.projection.is_empty()
+            && matches!(&path.place.root, Root::Binding(identity)
+                if identity.kind == SemanticSourceTargetKind::Parameter)
+            && self.declared_constrained_inputs.contains(&path.place.root)
+            && self
+                .graph
+                .permissions
+                .get(&path.place.root)
+                .is_some_and(|permission| permission.transferable)
     }
 
     /// Whether one exact selected call, optionally unwrapped by `?`, has a dependency-free result equal to the
@@ -652,7 +739,7 @@ impl Builder<'_> {
         else {
             return false;
         };
-        let Ok(contract) = self.checker.type_info.selected_input_contract(call) else {
+        let Ok(contract) = self.selected_call_contract(call) else {
             return false;
         };
         matches!(
@@ -684,12 +771,13 @@ impl Builder<'_> {
             && !self.checked_clone_call(call_expression.span)
     }
 
-    /// Select one continuing canonical enum-payload arm; every other arm binds no payload and terminates.
+    /// Select one continuing canonical enum-payload arm; every other arm binds no payload and terminates. The flag
+    /// is set when the subject is read through a bare declaration's read-only loan, so the payload is copied.
     fn match_payload(
         &mut self,
         value: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
-    ) -> Result<Option<CanonicalSymbolId>, Unavailable> {
+    ) -> Result<Option<(CanonicalSymbolId, bool)>, Unavailable> {
         let Expr::Match(scrutinee, _) = &value.node else {
             return Ok(None);
         };
@@ -699,14 +787,24 @@ impl Builder<'_> {
         let Root::Binding(subject) = &path.place.root else {
             return Ok(None);
         };
+        let copied = path.through.is_some();
+        if copied
+            && (path.through.and_then(|loan| self.declared_read_loan(loan)).is_none()
+                || !self
+                    .checker
+                    .type_info
+                    .expr_type(value.span)
+                    .is_some_and(|ty| self.source_can_copy(ty)))
+        {
+            return Ok(None);
+        }
         let enum_subject = matches!(self.checker.type_info.expr_type(scrutinee.span),
             Some(ResolvedType::Named(owner) | ResolvedType::Generic(owner, _))
                 if matches!(self.checker.lookup_type_info(owner), Some(TypeInfo::Enum(_)))
                     || self.checker.type_info.declarations.enum_derives.contains_key(owner)
                     || self.source_nominal_identity(owner)
                         .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Enum));
-        if path.through.is_some()
-            || subject.kind != SemanticSourceTargetKind::Local
+        if subject.kind != SemanticSourceTargetKind::Local
             || self.graph.local_loans.contains_key(subject)
             || self.graph.dependent_locals.contains_key(subject)
             || !enum_subject
@@ -760,6 +858,6 @@ impl Builder<'_> {
                 _ => return Ok(None),
             }
         }
-        Ok(payload)
+        Ok(payload.map(|payload| (payload, copied)))
     }
 }

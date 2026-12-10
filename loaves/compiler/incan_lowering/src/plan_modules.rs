@@ -3,19 +3,21 @@
 mod compact;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use incan_mir_plan_native::{
-    ADMITTED_MODULE_NOTE, AdmittedFunction, AdmittedModule, MAX_PLAN_MODULE_SELECTION_BYTES, PARTIAL_MODULE_NOTE,
-    PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleFunction, PlanModuleSelectionRecord, PlanModuleValue,
-    PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE, WholeModuleAdmission, decode_plan_module,
-    decode_plan_module_selection, encode_module_note, encode_whole_module_admission, write_module_placement,
+    ADMITTED_MODULE_NOTE, AdmittedDefinition, AdmittedFunction, AdmittedModule, MAX_PLAN_MODULE_SELECTION_BYTES,
+    PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleMember, PlanModuleReuse,
+    PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE,
+    WholeModuleAdmission, decode_plan_module, decode_plan_module_selection, encode_module_note,
+    encode_whole_module_admission, read_plan_module_directory, read_plan_module_reuse, write_module_placement,
 };
 
+use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
 use sha2::{Digest, Sha256};
 
 use crate::LoweringError;
@@ -23,7 +25,7 @@ use crate::file_access;
 use crate::plan_indices::recorded_length;
 use crate::resident_products::{ResidentPage, resident_full_page, resident_page};
 
-pub use compact::{AuthenticatedWholeAdmission, read_plan_module_admissions};
+pub use compact::{AuthenticatedWholeAdmission, read_plan_module_admission_notes, read_plan_module_admissions};
 
 /// The file of a staged directory naming every page Oven offers by the immutable store frame that holds it instead of
 /// a copy, one line per page: its file name, the segment file, the value's offset and length, and its content digest,
@@ -178,25 +180,68 @@ pub(crate) fn staged_page_reads(path: &Path) -> u64 {
 
 /// The bytes of the store frame range a frame list names.
 fn framed_bytes(frame: &ListedFrame) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(&frame.segment).ok()?;
-    file.seek(SeekFrom::Start(frame.offset)).ok()?;
-    let mut bytes = vec![0; frame.length];
+    read_range(&mut file, frame.offset, frame.length)
+}
+
+/// Read exactly one bounded frame from the open segment.
+fn read_range(file: &mut std::fs::File, offset: u64, length: usize) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = vec![0; length];
     file.read_exact(&mut bytes).ok()?;
     Some(bytes)
 }
 
+/// Identity of one previously authenticated segment range. The selected digest is carried by the owning page.
+#[derive(PartialEq, Eq)]
+pub(crate) struct SegmentRange {
+    path: PathBuf,
+    offset: u64,
+    length: usize,
+    stamp: [u64; 7],
+}
+
+impl SegmentRange {
+    /// Identify the opened immutable segment, including a change time that also detects restored modification times.
+    #[cfg(unix)]
+    fn observe(frame: &ListedFrame, file: &std::fs::File) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().ok()?;
+        Some(Self {
+            path: frame.segment.clone(),
+            offset: frame.offset,
+            length: frame.length,
+            stamp: [
+                metadata.dev(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.mtime().cast_unsigned(),
+                metadata.mtime_nsec().cast_unsigned(),
+                metadata.ctime().cast_unsigned(),
+                metadata.ctime_nsec().cast_unsigned(),
+            ],
+        })
+    }
+
+    /// Require ordinary authentication where the host does not supply an equivalent segment identity.
+    #[cfg(not(unix))]
+    fn observe(_frame: &ListedFrame, _file: &std::fs::File) -> Option<Self> {
+        None
+    }
+}
 /// An admitted module's final events by native function name, and whether its bodies must be placed at the current
 /// source's node positions.
 pub struct AdmittedPage {
-    pub events: HashMap<String, PlanModuleFunction>,
+    pub events: HashMap<String, PlanModuleMember>,
     pub inspect_placement: bool,
+    /// Effects belonging to this verified page and no other positioned namespace revision.
+    pub(crate) reuse: Option<PlanModuleReuse>,
 }
 
 impl AdmittedPage {
     /// The final event of the body lowered to this native function, when the page holds one. The name carries no
     /// source position, so a body that moved in its file, as under an added comment, still finds its event.
-    pub fn event(&self, function: &str) -> Option<&PlanModuleFunction> {
+    pub fn event(&self, function: &str) -> Option<&PlanModuleMember> {
         self.events.get(function)
     }
 }
@@ -209,10 +254,8 @@ pub struct ModulePage {
     path: PathBuf,
     content: [u8; 32],
     /// This request's page bytes, read at most once and refused when they do not match `content`.
-    encoded: OnceLock<Option<Vec<u8>>>,
+    encoded: OnceLock<Option<MappedView>>,
     module: String,
-    /// This request's page with its event bytes, read on its first restore the worker has not kept.
-    full: OnceLock<Option<AdmittedPage>>,
 }
 
 impl Deref for ModulePage {
@@ -232,7 +275,6 @@ impl ModulePage {
             content: [0; 32],
             encoded: OnceLock::new(),
             module: String::new(),
-            full: OnceLock::new(),
         }
     }
 
@@ -248,33 +290,79 @@ impl ModulePage {
 
     /// Authenticate this request's actual backing before lending a prior positioned function.
     pub(crate) fn current_positioned_bytes(&self) -> bool {
-        self.positioned_content().is_some() && self.bytes().is_some()
+        if self.positioned_content().is_none() {
+            return false;
+        }
+        if let Some(view) = self.encoded.get() {
+            return view.is_some();
+        }
+        if let Some(frame) = listed_frame(&self.path)
+            && frame.content == self.content
+            && !self.path.is_file()
+            && let Ok(mut file) = std::fs::File::open(&frame.segment)
+            && let Some(backing) = SegmentRange::observe(&frame, &file)
+        {
+            if self.resident.authenticated_segment(&backing) {
+                return true;
+            }
+            let view =
+                read_range(&mut file, frame.offset, frame.length).and_then(|bytes| verified_view(bytes, &self.content));
+            let verified = view.is_some();
+            let _ = self.encoded.set(view);
+            if verified && SegmentRange::observe(&frame, &file).as_ref() == Some(&backing) {
+                self.resident.remember_segment(backing);
+            }
+            return verified;
+        }
+        self.view().is_some()
     }
 
-    /// The bytes of the final event of the body lowered to `function`, read from this request's page.
+    /// Require the same owner the authenticated module page names before projecting an event.
+    pub(crate) fn owns_event(&self, module: &str) -> bool {
+        self.module == module
+    }
+
+    /// The bytes of the final event of the body lowered to `function`, for page verification tests.
+    #[cfg(test)]
     pub fn event_bytes(&self, function: &str) -> Option<&[u8]> {
-        let inspect = self.resident.inspect_placement;
-        let page = self
-            .full
-            .get_or_init(|| read_page(self.bytes()?, &self.module, inspect))
-            .as_ref()?;
-        page.event(function).map(|event| event.event.as_slice())
+        let member = self.resident.event(function)?;
+        self.view()?.0.as_bytes().get(member.event.clone())
+    }
+
+    /// Lend the event as a bounded range of the same authenticated page that supplied its directory.
+    pub(crate) fn event_view(&self, function: &str) -> Option<MappedView> {
+        let member = self.resident.event(function)?;
+        let mut view = self.view()?.clone();
+        view.0 = view.0.slice(
+            i64::try_from(member.event.start).ok()?,
+            i64::try_from(member.event.len()).ok()?,
+        )?;
+        Some(view)
     }
 
     /// This request's page bytes, when they match the page's content digest.
-    fn bytes(&self) -> Option<&[u8]> {
-        page_bytes(&self.encoded, &self.path, &self.content)
+    fn view(&self) -> Option<&MappedView> {
+        page_view(&self.encoded, &self.path, &self.content)
     }
 }
 
 /// Read a page's bytes into `cell` once, from its copy or its store frame, keeping them only when their digest is
 /// `content`. A page that cannot be read admits nothing, as [`admitted_page`] describes.
-fn page_bytes<'a>(cell: &'a OnceLock<Option<Vec<u8>>>, path: &Path, content: &[u8; 32]) -> Option<&'a [u8]> {
-    cell.get_or_init(|| {
-        let bytes = staged_bytes(path).ok()?;
-        (<[u8; 32]>::from(Sha256::digest(&bytes)) == *content).then_some(bytes)
-    })
-    .as_deref()
+fn page_view<'a>(cell: &'a OnceLock<Option<MappedView>>, path: &Path, content: &[u8; 32]) -> Option<&'a MappedView> {
+    cell.get_or_init(|| verified_view(staged_bytes(path).ok()?, content))
+        .as_ref()
+}
+
+/// Pass the backing to the range reader only when its full bytes are the selected content.
+fn verified_view(bytes: Vec<u8>, content: &[u8; 32]) -> Option<MappedView> {
+    (<[u8; 32]>::from(Sha256::digest(&bytes)) == *content)
+        .then(|| transferred_view(bytes))
+        .flatten()
+}
+
+/// Transfer the request's encoded allocation to the range reader without copying a page.
+fn transferred_view(mut bytes: Vec<u8>) -> Option<MappedView> {
+    complete_view(&take_mapped_bytes(&mut bytes).ok()?)
 }
 
 /// The content digest Oven named a staged page by: its `.digest` companion's 64 lowercase hexadecimal digits, or the
@@ -402,17 +490,14 @@ pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&s
                 return ModulePage::empty();
             };
             let content = Sha256::digest(&bytes).into();
-            let _ = encoded.set(Some(bytes));
+            let _ = encoded.set(transferred_view(bytes));
             content
         }
     };
-    let full = OnceLock::new();
     let resident = resident_page(&content, module, inspect, || {
-        let bytes = page_bytes(&encoded, &path, &content)?;
-        let page = read_page(bytes, module, inspect)?;
-        let kept = without_event_bytes(&page);
-        let _ = full.set(Some(page));
-        Some((kept, recorded_length(bytes.len())))
+        let view = page_view(&encoded, &path, &content)?;
+        let page = read_page(view, module, inspect)?;
+        Some((page, recorded_length(view.0.as_bytes().len())))
     });
     let Some(resident) = resident else {
         return ModulePage::empty();
@@ -423,7 +508,6 @@ pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&s
         content,
         encoded,
         module: module.to_owned(),
-        full,
     }
 }
 
@@ -432,45 +516,28 @@ fn no_page() -> AdmittedPage {
     AdmittedPage {
         events: HashMap::new(),
         inspect_placement: true,
+        reuse: None,
     }
 }
 
 /// Decode a module page, refusing one that names another module.
-fn read_page(encoded: &[u8], module: &str, inspect: bool) -> Option<AdmittedPage> {
-    let record = decode_plan_module(encoded).ok()?;
-    if record.module != module {
+fn read_page(view: &MappedView, module: &str, inspect: bool) -> Option<AdmittedPage> {
+    let (owner, members) = read_plan_module_directory(view).ok()?;
+    if owner != module {
         return None;
     }
-    let mut page = AdmittedPage {
-        events: HashMap::new(),
+    Some(AdmittedPage {
+        events: members
+            .into_iter()
+            .map(|member| (member.function.clone(), member))
+            .collect(),
         inspect_placement: inspect,
-    };
-    for function in record.functions {
-        page.events.insert(function.function.clone(), function);
-    }
-    Some(page)
-}
-
-/// The page a worker keeps: each event's identity, without its bytes.
-fn without_event_bytes(page: &AdmittedPage) -> AdmittedPage {
-    let events = page
-        .events
-        .iter()
-        .map(|(name, function)| {
-            let kept = PlanModuleFunction {
-                identity: function.identity.clone(),
-                symbol: function.symbol.clone(),
-                function: function.function.clone(),
-                key: function.key.clone(),
-                event: Vec::new(),
-            };
-            (name.clone(), kept)
-        })
-        .collect();
-    AdmittedPage {
-        events,
-        inspect_placement: page.inspect_placement,
-    }
+        reuse: if inspect {
+            None
+        } else {
+            read_plan_module_reuse(view).ok()?
+        },
+    })
 }
 
 /// Distinguish fully admitted modules from modules with individual restored functions.
@@ -511,18 +578,34 @@ impl PlanAdmissions {
 
 /// A module's exact admission note and the native inputs established for its functions, in the same order.
 pub(crate) struct SettledModule {
-    pub note: AdmittedModule,
-    pub products: Vec<AdmittedProduct>,
+    pub members: Arc<SettledMembers>,
     compact: Option<WholeModuleAdmission>,
 }
 
+/// Module evidence independent of the activation's current whole-module note.
+pub(crate) struct SettledMembers {
+    pub note: AdmittedModule,
+    pub products: Vec<AdmittedProduct>,
+}
+
 /// The exact product identity and helper inventory established while admitting one native function.
-#[cfg_attr(test, derive(Clone))]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedProduct {
     pub key: String,
     pub digest: String,
     pub helpers: Vec<String>,
+}
+
+impl AdmittedProduct {
+    /// Project the fingerprint the native reader needs from an already authenticated member.
+    pub(crate) fn definition(&self, function: &AdmittedFunction) -> AdmittedDefinition {
+        AdmittedDefinition {
+            function: function.function.clone(),
+            identity: function.identity.clone(),
+            key: self.key.clone(),
+            digest: self.digest.clone(),
+        }
+    }
 }
 
 /// Publish the Oven note for a restored module and transfer its checked native inputs to this request's publisher.
@@ -537,18 +620,39 @@ pub(crate) fn report_admitted(
     inspected: bool,
     products: Option<&str>,
     positioned: Option<[u8; 32]>,
-) -> Result<(), String> {
+) -> Result<Option<Arc<SettledMembers>>, String> {
     let (Some(report), Some(directory)) = (report, products) else {
-        return Ok(());
+        return Ok(None);
     };
     validate_admitted_products(module, &functions, &evidence)?;
-    let basename = hex::encode(module.as_bytes());
-    let complete = functions.len() == ordinary;
-    let selected = note_suffix(complete);
+    let members = Arc::new(SettledMembers {
+        note: AdmittedModule {
+            module: module.to_owned(),
+            complete: functions.len() == ordinary,
+            functions,
+            inspected,
+        },
+        products: evidence,
+    });
+    settle_members(admissions, report, directory, &members, positioned)?;
+    Ok(Some(members))
+}
+
+/// Bind retained module-member evidence to this request's independently accepted page and publication scope.
+pub(crate) fn settle_members(
+    admissions: &mut PlanAdmissions,
+    report: &str,
+    directory: &str,
+    members: &Arc<SettledMembers>,
+    positioned: Option<[u8; 32]>,
+) -> Result<(), String> {
+    let note = &members.note;
+    let basename = hex::encode(note.module.as_bytes());
+    let selected = note_suffix(note.complete);
     let private = Path::new(directory).join("admissions");
     let root = Path::new(report);
     for suffix in [ADMITTED_MODULE_NOTE, PARTIAL_MODULE_NOTE] {
-        if suffix != selected || functions.is_empty() {
+        if suffix != selected || note.functions.is_empty() {
             let path = private.join(format!("{basename}{suffix}"));
             for stale in [placement_path(&path), path, root.join(format!("{basename}{suffix}"))] {
                 if stale.is_file() {
@@ -557,26 +661,19 @@ pub(crate) fn report_admitted(
             }
         }
     }
-    if functions.is_empty() {
-        admissions.modules.remove(module);
+    if note.functions.is_empty() {
+        admissions.modules.remove(&note.module);
         return Ok(());
     }
     let name = format!("{basename}{selected}");
-    let note = AdmittedModule {
-        module: module.to_owned(),
-        complete,
-        functions,
-        inspected,
-    };
-    let compact = whole_module_candidate(admissions.selection(), &note, positioned);
+    let compact = whole_module_candidate(admissions.selection(), note, positioned);
     if compact.is_none() {
-        write_admitted_note(&private.join(&name), &root.join(&name), &note)?;
+        write_admitted_note(&private.join(&name), &root.join(&name), note)?;
     }
     admissions.modules.insert(
-        module.to_owned(),
+        note.module.clone(),
         SettledModule {
-            note,
-            products: evidence,
+            members: Arc::clone(members),
             compact,
         },
     );
@@ -625,12 +722,13 @@ pub(crate) fn publish_settled_module_note(
     let private = Path::new(directory).join("admissions").join(&basename);
     let diagnostic = report.join(&basename);
     if settled
+        .members
         .note
         .functions
         .iter()
         .any(|function| reported.contains(&function.function))
     {
-        write_admitted_note(&private, &diagnostic, &settled.note)?;
+        write_admitted_note(&private, &diagnostic, &settled.members.note)?;
         return Ok(None);
     }
     let encoded = encode_whole_module_admission(compact)?;

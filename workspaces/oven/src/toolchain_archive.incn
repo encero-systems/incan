@@ -2,6 +2,7 @@
 
 from pub::incan_platform.store import sync_durable
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.rust_std_dispatch import DISPATCH_DIGEST, DISPATCH_LIBRARY
 from archive_decompression import plain_archive
 from bakery_views import FILE_VIEW_SUFFIX
 from rust::std::env::consts import OS
@@ -20,6 +21,8 @@ from home import TOOLCHAIN, home, standard_packages
 from home_paths import qualify_generation
 from pub::incan_platform.toolchain_location import active_generation
 from json_fields import array_value, required_items, required_text, string_value
+from toolchain_types import GRAPH_EXECUTABLE_FIELD
+from compiler_facts import rust_fact_files, rust_fact_members
 from toolchain import (
     NativeCrate,
     TOOLCHAIN_SCHEMA,
@@ -66,6 +69,8 @@ const NATIVE_LIBRARY_SUFFIXES: FrozenList[str] = [".rlib", ".dylib", ".so", ".a"
 const OBSERVATION_CACHES: FrozenList[str] = ["observations.crumb", "portable-observations.crumb", "observations.json", "portable-observations.json"]
 # The profile directories of a standard Loaf an archive keeps.
 const PACKED_PROFILES: FrozenList[str] = ["debug", "release"]
+# Independently authenticated Rust crate facts travel here under the toolchain's Rust ABI selection.
+const PACKED_RUST_FACTS: str = "rust-abi"
 # What a packed Loaf's native document is relative to: its profile directory, three levels below the archive root.
 const FROM_PROFILE: str = "../../../"
 # The producer record of a native document names the builder's bytes; the archive restates that document, so the
@@ -145,8 +150,8 @@ pub def pack_toolchain(output: Path) -> Result[None, str]:
     toolchain = load_toolchain()?
     directory = toolchain_directory()?
     # A target's support ships as that target's installation; the build host's driver seals its records here.
-    mut shipped = toolchain
-    mut sealing = toolchain.driver
+    mut shipped = toolchain.clone()
+    mut sealing = toolchain.driver.clone()
     if cross_target() != "":
         installation = target_installation(toolchain)?
         shipped = installation.shipped
@@ -186,6 +191,8 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     stage_standard_sources(stage)?
     # 4. The description names only paths inside the toolchain, so the archive installs wherever it is unpacked.
     mut description = portable_description(driver, abi, externs, search)
+    if let Some(dispatch) = stage_rust_std_dispatch(directory, stage)?:
+        description = replaced(description, DISPATCH_DIGEST, JsonValue.string(dispatch))?
     installed = read_json(directory.joinpath("toolchain.json"))?
     if let Some(value) = installed.get(LIBRARY_SOURCES):
         description = replaced(description, LIBRARY_SOURCES, value)?
@@ -223,8 +230,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     if toolchain.unit_descriptor_schema != "":
         schema = JsonValue.string(toolchain.unit_descriptor_schema)
         description = replaced(description, "unit_descriptor_schema", schema)?
-    if toolchain.graph_executable_crumb:
-        description = replaced(description, "graph_executable_crumb", JsonValue.bool(true))?
+    description = replaced(description, GRAPH_EXECUTABLE_FIELD, JsonValue.bool(true))?
     if toolchain.compiler_record_export_crumb:
         description = replaced(description, "compiler_record_export_crumb", JsonValue.bool(true))?
     if toolchain.namespace_references:
@@ -248,24 +254,44 @@ def sealed_records(driver: str, stage: Path, manifests: Path, typed: bool) -> Re
     return convert(driver, manifests, stage, typed)
 
 
+def stage_rust_std_dispatch(directory: Path, stage: Path) -> Result[Option[str], str]:
+    """Ship the Darwin library with the digest that distinguishes the selected runtime in the portable manifest."""
+    if cross_target() != "":
+        return Ok(None)
+    source = directory.joinpath(DISPATCH_LIBRARY)
+    if not source.exists() and not source.is_symlink():
+        return Ok(None)
+    if OS != "macos" or source.is_symlink() or not source.is_file():
+        return Err(f"{source.0}: expected a regular macOS Rust standard library")
+    link_file(source, stage.joinpath(DISPATCH_LIBRARY))?
+    return Ok(Some(file_digest(source)?))
+
+
 pub def shipped_manifests(stage: Path, view: Path) -> Result[None, str]:
     """
     Copy the shipped manifests and their executable and facts sidecars as plain files at their staged relative paths.
 
     The compiler exports the records of each manifest below one directory and follows no link. The packing home may
     hold Loaves the archive leaves behind, such as a runtime an earlier compiler built, so the sealed set is exported
-    from what the stage ships, never from the home.
+    from what the stage ships. Standard Rust crate facts stay under the toolchain's separate admitted selection,
+    which already authenticates each record set's files.
     """
     mut pending = [stage]
     mut index = 0
+    rust_facts = stage.joinpath(PACKED_RUST_FACTS)
     while index < len(pending):
         directory = pending[index]
         index += 1
         for entry in directory.iterdir().map_err((error) => f"staged toolchain: cannot {error.message()}")?:
             if entry.is_dir():
-                if not entry.is_symlink():
+                if entry.0 != rust_facts.0 and not entry.is_symlink():
                     pending.append(entry)
-            elif entry.name().endswith(".incnlib") or entry.name().endswith(".incnbody") or entry.name().endswith(".incnfacts"):
+            elif (
+                entry.name().endswith(".incnlib")
+                or entry.name().endswith(".incnbody")
+                or entry.name().endswith(".incnfacts")
+                or entry.name().endswith(".incnrecords")
+            ):
                 copy = view.joinpath(entry.0[len(stage.0) + 1:])
                 make_directory(copy.parent())?
                 contents = entry.read_bytes().map_err((error) => f"staged compiler artifact: cannot {error.message()}")?
@@ -309,12 +335,18 @@ def stage_c_toolchain(toolchain: Toolchain, stage: Path) -> Result[list[Tuple[st
 
 
 def stage_abi_caches(caches: list[str], stage: Path) -> Result[list[str], str]:
-    """Link each Rust ABI cache into the stage's `rust-abi` directory; the toolchain-relative paths."""
+    """Stage complete record sets with sibling crate directories so re-exports keep their definition references."""
     mut relatives: list[str] = []
-    for path in caches:
-        relative = "rust-abi/" + Path(path).name()
-        link_file(Path(path), stage.joinpath(relative))?
-        relatives.append(relative)
+    for cache in caches:
+        marker = Path(cache)
+        mut directory = str(PACKED_RUST_FACTS)
+        if marker.suffix() == ".incnlib":
+            name = marker.parent().name()
+            generation = marker.parent().parent().name()
+            directory = f"{directory}/{generation}/{name}"
+        for member in rust_fact_members(marker):
+            link_file(member, stage.joinpath(f"{directory}/{member.name()}"))?
+        relatives.append(f"{directory}/{marker.name()}")
     return Ok(relatives)
 
 
@@ -931,7 +963,6 @@ def install_staged(
     mut clock = begin()
     stage = selection.stage()
     selection.reclaim_interrupted()?
-    sysroot = retain_install_runtime(rust_root, stage)?
     plain = selection.plain_archive()
     readable = plain_archive(archive, plain)?
     listing = command_text("tar", ["-tf", readable.0]).map_err(
@@ -960,6 +991,10 @@ def install_staged(
     toolchain, _initial_admission = prepare_installation(stage)?
     verify_contents(toolchain)?
     # 5. Link the checked local sysroot and prove the driver was built against it.
+    dispatch: Option[str] = match document.get(DISPATCH_DIGEST):
+        None => None
+        Some(value) => Some(string_value(value)?)
+    sysroot = retain_install_runtime(rust_root, stage, dispatch)?
     sysroot_link = stage.joinpath("sysroot")
     symlink(install_runtime_link(sysroot), sysroot_link.0).map_err(
         (error) => f"cannot link Rust sysroot {sysroot.root()} at {sysroot_link.0}: {error}",
@@ -1006,7 +1041,7 @@ pub def admit_archive_member(path: str) -> Result[None, str]:
 
 def verify_contents(toolchain: Toolchain) -> Result[None, str]:
     """Refuse incomplete archives before invoking the driver or replacing an installed closure."""
-    mut files = [toolchain.driver, toolchain.registry_units] + toolchain.rust_abi
+    mut files = [toolchain.driver, toolchain.registry_units] + rust_fact_files(toolchain.rust_abi)
     if toolchain.registry_lock != "":
         files.append(toolchain.registry_lock)
     if toolchain.c_compiler != "":
@@ -1037,7 +1072,7 @@ def manifest_paths(document: JsonValue) -> Result[list[str], str]:
     for key in ["driver", "registry_units"]:
         paths.append(required_text(document, key)?)
     for key in ["registry_lock", "c_compiler"]:
-        if document.get(key) != None:
+        if document.get(key) is not None:
             paths.append(required_text(document, key)?)
     for key in ["rust_abi", "search"]:
         for value in required_items(document, key)?:

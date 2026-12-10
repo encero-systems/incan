@@ -1,6 +1,5 @@
 //! Lower checked list arguments, list methods and builtins, and indexed list mutation.
 
-use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_mir_plan_native::{
@@ -20,7 +19,6 @@ use crate::calls::instantiated_external_call;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::collections::is_collection;
-use crate::decls::{has_derive, library_item};
 use crate::element_borrows::{borrow_element_mut, shared_element_place};
 use crate::element_places::is_element_place;
 use crate::frame::{
@@ -46,6 +44,7 @@ use crate::sequence_builtins::argument_type;
 use crate::slice_inputs::{
     lower_slice_method, slice_argument, slice_length, slice_view, snapshot_slice_place, viewed_list_shape,
 };
+use crate::static_projections;
 use crate::static_storage::{persist_static_value, read_static};
 
 /// A static receiver's identity and the snapshot a method reads or changes before it is committed.
@@ -315,6 +314,7 @@ fn list_method_signature(
 ) -> Result<(&'static str, bool, PlanType, Vec<PlanType>), String> {
     let element = list_element(leaf, depth);
     Ok(match method {
+        ListMethodId::Clear => ("clear_list", true, PlanType::Unit, Vec::new()),
         ListMethodId::Append => ("append_list", true, PlanType::Unit, vec![element]),
         ListMethodId::Extend => (
             "extend_list",
@@ -335,6 +335,49 @@ fn list_method_signature(
     })
 }
 
+/// Move the selected child out of an owned list at its final read. The checked index keeps ordinary list bounds and
+/// negative-index behavior. No remaining observer can see the order of the unselected children.
+pub fn take_ended_list_item(
+    builder: &mut Builder,
+    storage: Place,
+    index: Operand,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let PlanType::List(leaf, depth) = place_type(&builder.locals, &storage) else {
+        return Err("invalid Body IR ownership of final list selection".into());
+    };
+    let element = list_element(&leaf, depth);
+    let reference = PlanType::ListMutRef(leaf.clone(), depth);
+    let (swap, _, unit, mut swap_types) = list_method_signature(ListMethodId::Swap, &leaf, depth, 3)?;
+    swap_types.insert(0, reference.clone());
+    let swapped = temporary(builder, unit.clone(), span);
+    let loan = list_borrow(builder, storage.clone(), true, span)?;
+    list_call(
+        builder,
+        swap,
+        element.clone(),
+        swap_types,
+        unit,
+        vec![loan, index, literal(Constant::Int(-1), span)],
+        swapped,
+        span,
+    );
+    let (pop, _, result, _) = list_method_signature(ListMethodId::Pop, &leaf, depth, 1)?;
+    let selected = temporary(builder, result.clone(), span);
+    let loan = list_borrow(builder, storage, true, span)?;
+    list_call(
+        builder,
+        pop,
+        element,
+        vec![reference],
+        result,
+        vec![loan],
+        selected.clone(),
+        span,
+    );
+    Ok(read_place(selected, true, span))
+}
+
 /// Lower one checker-selected list operation without interpreting its source or canonical spelling. A lent slice
 /// receiver reads through its slice route (`lower_slice_method`).
 pub fn lower_list_method(
@@ -344,6 +387,17 @@ pub fn lower_list_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if method == ListMethodId::Clone
+        && let [receiver] = arguments
+        && let Some(SourceOperand::Place(read)) = receiver.as_one()
+        && let Some(global) = read.place.global()
+    {
+        let value = read_static(builder, &read.place, global, OwnershipFact::Clone, span)?;
+        let ty = value_type(builder, &value)?;
+        let output = call_destination(builder, destination, ty, span)?;
+        builder.emit(plan_assign(output, RvalueKind::Use(value), span));
+        return Ok(());
+    }
     if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) {
         let exact = method == ListMethodId::ReserveExact;
         return lower_list_reservation(builder, exact, arguments, destination, span);
@@ -377,7 +431,6 @@ pub fn lower_list_method(
             }
         }
     }
-    let (reference, cell) = list_method_receiver(builder, arguments, mutable, span)?;
     let receiver_type = if mutable {
         PlanType::ListMutRef(leaf, depth)
     } else {
@@ -386,6 +439,22 @@ pub fn lower_list_method(
     let output = call_destination(builder, destination, result.clone(), span)?;
     let mut all_parameters = vec![receiver_type];
     all_parameters.extend(parameters);
+    if mutable && let Some(source) = static_projections::mutable_receiver(arguments)? {
+        return static_projections::mutate_collection(
+            builder,
+            source,
+            operands,
+            output,
+            span,
+            |frame, receiver, mut operands, output| {
+                let reference = list_borrow(frame, receiver, true, span)?;
+                operands.insert(0, reference);
+                list_call(frame, name, element, all_parameters, result, operands, output, span);
+                Ok(())
+            },
+        );
+    }
+    let (reference, cell) = list_method_receiver(builder, arguments, mutable, span)?;
     let mut all_operands = vec![reference];
     all_operands.extend(operands);
     list_call(
@@ -427,9 +496,33 @@ fn lower_list_reservation(
         RvalueKind::NumericCast(count, PlanType::Int, PlanType::USize),
         span,
     ));
-    let (reference, cell) = list_method_receiver(builder, arguments, true, span)?;
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
     let method = if exact { "reserve_exact" } else { "reserve" };
+    if let Some(source) = static_projections::mutable_receiver(arguments)? {
+        let operands = vec![read_place(additional, false, span)];
+        return static_projections::mutate_collection(
+            builder,
+            source,
+            operands,
+            output,
+            span,
+            |frame, receiver, mut operands, output| {
+                let reference = list_borrow(frame, receiver, true, span)?;
+                operands.insert(0, reference);
+                instantiated_external_call(
+                    frame,
+                    &format!("alloc::vec::Vec::{method}"),
+                    vec![list_element(&leaf, depth)],
+                    vec![PlanType::ListMutRef(leaf, depth), PlanType::USize],
+                    PlanType::Unit,
+                    operands,
+                    output,
+                    span,
+                )
+            },
+        );
+    }
+    let (reference, cell) = list_method_receiver(builder, arguments, true, span)?;
     instantiated_external_call(
         builder,
         &format!("alloc::vec::Vec::{method}"),
@@ -486,9 +579,6 @@ fn static_place_receiver(
 ) -> Result<StaticReceiver, String> {
     if read.place.global().is_none() {
         return Ok(None);
-    }
-    if !read.place.projection.is_empty() {
-        return Err("unsupported Body IR projected static collection method".into());
     }
     if mutable && read.fact != OwnershipFact::MutBorrow {
         return Err("unsupported Body IR static collection method without mutable borrow fact".into());
@@ -665,7 +755,7 @@ fn list_length(
 
 /// Borrow both operands for native PartialEq, retaining haystack-first order and explicit negation.
 ///
-/// `x in xs`, `x not in xs` and `xs.contains(x)` all lower here, so one admission policy serves every spelling.
+/// `x in xs`, `x not in xs` and `xs.contains(x)` all lower here with the same native element equality as list count.
 pub fn lower_list_helper(
     builder: &mut Builder,
     negated: bool,
@@ -686,7 +776,6 @@ pub fn lower_list_helper(
     };
     let (leaf, depth) = viewed_list_shape(&place_type(&builder.locals, &receiver))
         .ok_or("unsupported Body IR membership on non-list")?;
-    admit_membership_equality(builder, &leaf)?;
     let element = list_element(&leaf, depth);
     let needle_type = match shared_receiver_type(element.clone()) {
         Ok(reference_type) => reference_type,
@@ -725,23 +814,6 @@ pub fn lower_list_helper(
         builder.emit(plan_assign(output, RvalueKind::Unary(UnaryOp::Not, value), span));
     }
     Ok(())
-}
-
-/// Admit elements whose native PartialEq is Incan's structural equality: scalars, text, enums, tuples, lists,
-/// dictionaries, sets, opaque native records and source models with derived equality. A source model with its own
-/// `__eq__` has no native PartialEq to call, and a callable has no equality.
-pub(crate) fn admit_membership_equality(builder: &Builder, leaf: &ListLeaf) -> Result<(), String> {
-    match leaf {
-        ListLeaf::Model(owner, _) => {
-            let declaration = &builder.nominals()[table_position(*owner)];
-            if library_item(declaration).is_empty() && !has_derive(&declaration.derives, DeriveId::PartialEq) {
-                return Err("unsupported Body IR list membership nominal equality".into());
-            }
-            Ok(())
-        }
-        ListLeaf::FunctionPointer(_) => Err("unsupported Body IR list membership callable equality".into()),
-        _ => Ok(()),
-    }
 }
 
 /// Write one checked list element through the legacy mutable indexing helper.

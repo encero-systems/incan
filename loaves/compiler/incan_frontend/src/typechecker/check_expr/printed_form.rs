@@ -153,13 +153,8 @@ impl TypeChecker {
         // Only a type parameter the enclosing declaration binds is judged by its bounds; a callee's type parameter that
         // inference left open is not a value type the program wrote.
         if let Some(type_param) = self.active_type_param_name(ty) {
-            let bounds = self.placeholder_bounds(type_param);
-            let has_display_route = bounds.iter().any(|bound| {
-                self.bound_reaches_trait(bound, TraitId::Display)
-                    || self.bound_reaches_trait(bound, TraitId::Error)
-                    || self.bound_supplies_str(bound)
-            });
-            return (!has_display_route).then_some(UnprintableValue::TypeParameter { name: type_param });
+            return (!self.type_parameter_has_display(type_param))
+                .then_some(UnprintableValue::TypeParameter { name: type_param });
         }
         match ty {
             _ if ty.is_union() => Some(UnprintableValue::Union),
@@ -182,6 +177,17 @@ impl TypeChecker {
             }
             _ => None,
         }
+    }
+
+    /// Identify the selected display capability of an active type parameter.
+    pub(in crate::typechecker) fn type_parameter_has_display(&self, name: &str) -> bool {
+        self.innermost_type_param_bounds(name).is_some_and(|bounds| {
+            bounds.iter().any(|bound| {
+                self.bound_reaches_trait(bound, TraitId::Display)
+                    || self.bound_reaches_trait(bound, TraitId::Error)
+                    || self.bound_supplies_str(bound)
+            })
+        })
     }
 
     /// Classify the first element with no printed form that a structural value holds at any depth, or return `None`.

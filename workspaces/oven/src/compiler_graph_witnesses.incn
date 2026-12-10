@@ -1,0 +1,103 @@
+"""Validate typed receipt witnesses against one pinned graph view."""
+
+from compiler_plan_reads import PlanReads
+from graph_read_demands import note_graph_witness_demand
+from pub::incan_platform.store import Snapshot
+from pub::internal_models import StoreRecordSource
+from pub::internal_models.records import (
+    ReadFault, ReadReceipt, ReadScope, ReadWitness, RecordRead, RecordRequest, encode_record_key,
+)
+
+
+pub def witnesses_validate(
+    selected: Snapshot,
+    receipt_root: str,
+    receipt: ReadReceipt,
+    mut verified: Dict[str, tuple[RecordRequest, str]],
+    outside: Borrowed[set[str]],
+    plan_reads: PlanReads = PlanReads(),
+) -> Result[bool, str]:
+    """
+    Authenticate each exact dependency request in the pinned view and compare its invalidation meaning. A read of a
+    record whose key `outside` holds is left to the transaction that writes that record; a validation outside any
+    transaction passes an empty set. The set is read where it is, never copied, since one transaction validates each
+    of its evaluations against the same set.
+    """
+    scope = ReadScope(snapshot=selected.digest, profile=receipt.scope.profile)
+    mut roots: list[str] = []
+    for witness in receipt.witnesses:
+        roots.append(encode_record_key(witness_request(witness).key)?)
+    source = StoreRecordSource.open(selected, scope, roots)
+    for index in range(len(receipt.witnesses)):
+        witness = receipt.witnesses[index]
+        request = witness_request(witness)
+        key = roots[index]
+        if key in outside:
+            continue
+        if let ReadWitness.Found(expected, _) = witness:
+            if plan_reads.handles_witness(request):
+                if not plan_reads.verifies(selected, key, receipt_root, index, expected.semantic_digest)?:
+                    return Ok(false)
+                continue
+            if key in verified:
+                known = verified[key]
+                if known[0] == request:
+                    if known[1] != expected.semantic_digest:
+                        return Ok(false)
+                    continue
+        note_graph_witness_demand(selected, receipt_root, index, key)
+        current = source.read(scope, request)
+        if let RecordRead.Failed(fault) = current:
+            named = key.replace("\t", " | ")
+            reason = fault_reason(fault)
+            return Err(f"compiler evaluation witness could not be validated: {named} could not be read: {reason}")
+        match witness:
+            ReadWitness.Found(expected, _) =>
+                match current:
+                    RecordRead.Found(found) =>
+                        if found.evidence.semantic_digest != expected.semantic_digest:
+                            return Ok(false)
+                        # The selection retains its one leased snapshot and producer profile for the whole loop.
+                        # Keep no selected bytes, and retry any different range, field or allowance through the owner.
+                        if len(verified) < 8192 and len(key) <= 4096:
+                            verified[key] = (request, found.evidence.semantic_digest)
+                    _ => return Ok(false)
+            ReadWitness.Deleted(_) =>
+                match current:
+                    RecordRead.Deleted(_) | RecordRead.Absent(_) => pass
+                    _ => return Ok(false)
+            ReadWitness.Absent(_) =>
+                match current:
+                    RecordRead.Absent(_) => pass
+                    _ => return Ok(false)
+            ReadWitness.Members(_, _, membership, continuation) =>
+                match current:
+                    RecordRead.Members(found) =>
+                        if found.membership_digest != membership or found.continuation != continuation:
+                            return Ok(false)
+                    _ => return Ok(false)
+    return Ok(true)
+
+
+def fault_reason(fault: ReadFault) -> str:
+    """Why a witness record could not be read, in the words of its closed fault kind."""
+    match fault:
+        ReadFault.DamagedRecord => return "the store found its frame or index damaged, or its segment or index gone"
+        ReadFault.UnreadableStore => return "the store could not open or map its segment or its index"
+        ReadFault.InvalidEvidence => return "the store refused the shape of the read"
+        ReadFault.SnapshotMismatch => return "the read names another snapshot"
+        ReadFault.ProfileMismatch => return "the read names another producer profile"
+        ReadFault.SelectionMismatch => return "the store refused the selection of the read"
+        ReadFault.OutsidePreparation => return "it is outside the records the evaluation may read"
+        ReadFault.UnfinishedSupplier => return "its supplier has not finished"
+        ReadFault.WitnessUnavailable => return "its witness is unavailable"
+        ReadFault.ClosedScope => return "the read scope is closed"
+
+
+pub def witness_request(witness: ReadWitness) -> RecordRequest:
+    """Return the exact request retained by one typed witness."""
+    match witness:
+        ReadWitness.Found(found, _) => return found.request
+        ReadWitness.Deleted(deleted) => return deleted.request
+        ReadWitness.Absent(absent) => return absent.request
+        ReadWitness.Members(_, request, _, _) => return request

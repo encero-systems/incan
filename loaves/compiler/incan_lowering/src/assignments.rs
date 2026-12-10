@@ -345,6 +345,7 @@ fn store_operation(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    crate::iterator_methods::retain_adapter_move(builder, &target, value);
     let ty = place_type(&builder.locals, &target);
     let mut operation = scalar_rvalue(module, builder, value, &ty, span)?;
     if let RvalueKind::Use(operand) = operation {

@@ -122,11 +122,19 @@ impl TypeChecker {
         self.callable_final_record_reuse.insert(owner, fields);
     }
 
-    /// Publish the staged final value only after the matching scalar body is accepted for this activation.
-    pub(in crate::typechecker) fn select_callable_final_record(&mut self, owner: Span) {
-        if let Some(fields) = self.callable_final_record_reuse.remove(&owner) {
-            self.selected_final_records.insert(owner, Arc::new(fields));
-        }
+    /// Activate a scalar body's final value and restore its native call signatures before Body IR is reused.
+    pub(in crate::typechecker) fn select_callable_final_record(
+        &mut self,
+        program: &Program,
+        owner: Span,
+    ) -> Result<(), NodeBindingError> {
+        let fields = self
+            .callable_final_record_reuse
+            .remove(&owner)
+            .ok_or(NodeBindingError::MissingOwner)?;
+        super::rust_artifact_admission::restore_callable_rust_calls(self, program, owner, &fields)?;
+        self.selected_final_records.insert(owner, Arc::new(fields));
+        Ok(())
     }
 
     /// Clone the explicit refusal returned by this activation's direct final producer.
@@ -201,7 +209,7 @@ impl TypeChecker {
         }
         let identity = if self.graph_body_records.ranked_owner().is_some() {
             program
-                .and_then(|program| SemanticNodeBindings::new(self, program, owner).ok())
+                .and_then(|program| SemanticNodeBindings::declaration(self, program, owner).ok())
                 .map(|nodes| nodes.owner().render_compact())
         } else {
             // The regular checker already entered the callable's declared signature. Its stable identity
@@ -224,6 +232,17 @@ impl TypeChecker {
         program: &Program,
         owner: Span,
     ) -> Result<bool, NodeBindingError> {
+        if self.graph_body_records.ranked_owner().is_some() {
+            let Ok(header) = SemanticNodeBindings::declaration(self, program, owner) else {
+                return Ok(false);
+            };
+            if !self
+                .graph_body_records
+                .allows_ranked_summary(&header.owner().render_compact())
+            {
+                return Ok(false);
+            }
+        }
         let nodes = SemanticNodeBindings::new(self, program, owner)?;
         let identity = nodes.owner().render_compact();
         let Some(selected) = self.graph_body_records.get(&identity)? else {

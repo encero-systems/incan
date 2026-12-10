@@ -33,7 +33,7 @@ static ORIGIN: Mutex<Origin> = Mutex::new(Origin {
 impl Origin {
     /// Read host nanoseconds; a failed or out-of-range clock refuses an observation with -1.
     fn now(&mut self) -> i64 {
-        let Some(started) = incan_platform::raw_uptime_ns()
+        let Some(started) = incan_platform_clock::raw_uptime_ns()
             .ok()
             .and_then(|value| i64::try_from(value).ok())
         else {

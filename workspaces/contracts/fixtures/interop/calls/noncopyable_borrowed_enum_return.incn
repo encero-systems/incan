@@ -1,0 +1,12 @@
+# behavior: A Rust enum with neither Copy nor Clone cannot be returned as an owned value from a borrow (#4176)
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::fs import TryLockError
+
+def snapshot(value: Borrowed[TryLockError]) -> TryLockError:
+    """Request an owned error from a borrowed error."""
+    return value
+
+def main() -> None:
+    """Request a snapshot of a borrowed lock error."""
+    snapshot(TryLockError.WouldBlock)

@@ -71,30 +71,51 @@ fn remember_generated_member_owner<'a>(
     Ok(())
 }
 
-/// Recover nonlocal call roots from accepted Body IR when a reused checker record no longer carries the reference
-/// edge that originally selected the body. The canonical target is producer evidence; source spelling is not.
-fn retained_body_call_requirements(
-    modules: &[BodyIrModule],
+/// Recover nonlocal roots from selected call sites or freshly checked statements. A generated member is resolved
+/// through its checked declaring owner before selecting the package root.
+fn retained_body_call_requirements<'a>(
+    modules: impl Iterator<Item = (&'a BodyIrModule, &'a String)>,
     package_identity: &str,
     generated_member_owners: &BTreeMap<CanonicalSymbolId, &CanonicalSymbolId>,
-) -> BTreeSet<CanonicalSymbolId> {
+    selected: &super::namespace_preparation::SelectedNamespaces,
+    rebound: &incan_driver::body_ir::NamespaceRebindings,
+) -> Result<BTreeSet<CanonicalSymbolId>, String> {
     let mut requirements = BTreeSet::new();
     use incan_semantics_core::body_ir::{CallableTarget, Callee};
 
-    for body in modules.iter().flat_map(|module| &module.bodies) {
-        let _ = executable_diagnostics::find_checked_call(&body.block.stmts, &mut |callee, _| {
-            if let Callee::Function(CallableTarget::Named(target)) = callee
-                && let Some(identity) = &target.canonical
-            {
-                let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
-                if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
-                    requirements.insert(requirement.clone());
+    let mut retain = |identity: &CanonicalSymbolId| {
+        let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
+        if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
+            requirements.insert(requirement.clone());
+        }
+    };
+    for (module, file) in modules {
+        let path = std::path::Path::new(file);
+        if let Some(record) = selected.get(path) {
+            let current = rebound.get(path);
+            for site in &record.read_preparation()?.calls {
+                if site.named {
+                    retain(
+                        current
+                            .and_then(|moved| moved.get(&site.target))
+                            .unwrap_or(&site.target),
+                    );
                 }
             }
-            None::<()>
-        });
+        } else {
+            for body in &module.bodies {
+                super::namespace_preparation::find_checked_call(&body.block.stmts, &mut |callee, _| {
+                    if let Callee::Function(CallableTarget::Named(target)) = callee
+                        && let Some(identity) = &target.canonical
+                    {
+                        retain(identity);
+                    }
+                    None::<()>
+                });
+            }
+        }
     }
-    requirements
+    Ok(requirements)
 }
 
 /// Carry checker-selected native nominal identities into governed source bodies before publication drops held layouts.
@@ -189,17 +210,14 @@ pub(super) fn runtime_declarations(
 
 /// Collect a test unit's modules again with each checked file read from `sources`: the test file with its conftests
 /// and its generated case entries (`crate::test_cases`), and in a batch the other modules and hosting conftests. The
-/// test module keeps its logical identity, as ordinary collection gives it; outside the source root, a batch's entry
-/// module is spelled from the batch's frame, as the modules it imports are (`crate::test_batch`).
-fn collect_test_entries(
+/// test module keeps the logical identity ordinary source collection gives it. Generated paths in a batch are
+/// relative to the file, so they resolve in the same project-relative namespace as authored imports.
+pub(crate) fn collect_test_entries(
     path: &Path,
     sources: Vec<(PathBuf, String)>,
-    frame: Option<&Path>,
     session: &CompilationSession,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
-    let segments = incan_frontend::module::logical_module_segments_from_file(&session.source_root, path)
-        .or_else(|| frame.and_then(|frame| incan_frontend::module::logical_module_segments_from_file(frame, path)))
-        .unwrap_or_else(|| vec!["main".to_string()]);
+    let segments = incan_driver::modules::entry_module_segments(session, path);
     let overlay: std::collections::HashMap<PathBuf, String> = sources.into_iter().collect();
     incan_driver::modules::collect_document_modules(path.to_path_buf(), session, segments, &overlay)
 }
@@ -407,7 +425,7 @@ fn retained_namespace_bodies(
     modules: &[ParsedModule],
     authored: &[BodyIrModule],
     restored: &BTreeSet<String>,
-    rebound: &BTreeSet<PathBuf>,
+    rebound: &incan_driver::body_ir::NamespaceRebindings,
     records: &incan_frontend::checker_records::GraphBodyRecords,
     project: &Path,
     entry: usize,
@@ -423,7 +441,7 @@ fn retained_namespace_bodies(
             let callables = start..callable_end;
             let relative = source.file_path.strip_prefix(project).ok()?.to_str()?;
             if !records.retains_namespace(relative)
-                || (restored.contains(relative) && rebound.contains(&source.file_path))
+                || (restored.contains(relative) && rebound.contains_key(&source.file_path))
             {
                 return None;
             }
@@ -781,6 +799,7 @@ mod tests {
         modules[4].loaf_callables = callables;
         let mut program = CheckedProgram {
             body_evaluations: 0,
+            rebound_calls: Default::default(),
             retained_namespaces: vec![
                 RetainedNamespaceBody {
                     source: "src/empty.incn".into(),
@@ -799,6 +818,8 @@ mod tests {
                     rust_layouts: Default::default(),
                 },
             ],
+            namespace_planning: Default::default(),
+            deferred_namespaces: Default::default(),
             authored_callable_start: Some(start),
             modules,
             entry: 4,

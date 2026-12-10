@@ -1,0 +1,181 @@
+"""Link and verify the Darwin Rust standard dylib that dispatches to the executable's allocator."""
+
+from rust::std::env::consts import OS
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.encoding.hex import unhexlify
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
+from check_support import io_result, write
+from release_helpers import command_text, manifest_string, read_json
+from release_support import digest
+
+# These archives are the pinned Rust standard dylib's static closure.
+const STANDARD_ARCHIVES: FrozenList[str] = [
+    "std", "panic_unwind", "std_detect", "hashbrown", "rustc_std_workspace_alloc", "miniz_oxide", "adler2",
+    "unwind", "cfg_if", "libc", "rustc_std_workspace_core", "alloc", "core", "rustc_demangle", "addr2line", "gimli",
+    "object", "memchr", "compiler_builtins",
+]
+const ALLOCATOR_SYMBOLS: FrozenList[tuple[str, str]] = [
+    ("RUST_ALLOC", "___rust_alloc"), ("RUST_DEALLOC", "___rust_dealloc"), ("RUST_REALLOC", "___rust_realloc"),
+    ("RUST_ALLOC_ZEROED", "___rust_alloc_zeroed"), ("RDL_ALLOC", "___rdl_alloc"),
+    ("RDL_DEALLOC", "___rdl_dealloc"), ("RDL_REALLOC", "___rdl_realloc"), ("RDL_ALLOC_ZEROED", "___rdl_alloc_zeroed"),
+    ("RUST_STABLE_SHIM", "___rust_no_alloc_shim_is_unstable_v2"),
+]
+const DISPATCH_SECTION: str = "__incan_alloc"
+const DISPATCH_IDENTITY: str = "incan.rust-std-dispatch/1"
+
+
+pub def build_rust_std_dispatch(repository: Path, toolchain: Path) -> Result[None, str]:
+    """
+    Prepare the shared Rust standard library that macOS releases and relinks ship.
+
+    1. Read the pinned library's install name, exports and Rust metadata.
+    2. Link the original archive closure with the allocation dispatcher and the same public ABI.
+    3. Verify the resulting library before publishing it into the candidate.
+    """
+    if OS != "macos":
+        return Ok(None)
+    # 1. The selected Rust distribution is the authority for symbol names and metadata.
+    stock = selected_std_library(toolchain)?
+    temporary = io_result(TemporaryDirectory.try_new_with(".rust-std-dispatch-", "", Some(toolchain)))?
+    scratch = temporary.path()
+    exports = dylib_exports(stock)?
+    metadata = section_bytes(stock, ".rustc")?
+    install_name = f"@rpath/{stock.name()}"
+    require_install_name(stock, install_name)?
+
+    # 2. Use the same install name so the pinned runtime and every carrier bind to the installed replacement.
+    linker_inputs(scratch, exports, metadata)?
+    output = scratch.joinpath(DISPATCH_LIBRARY)
+    shim = repository.joinpath("scripts/native/darwin_allocator_dispatch.c")
+    build_dylib(stock, scratch, shim, install_name, exports)?
+
+    # 3. The compiled dylib must preserve the metadata, exports and loader identity byte for byte.
+    require_install_name(output, install_name)?
+    if section_bytes(output, ".rustc")? != metadata or dylib_exports(output)? != exports:
+        return Err("the allocator dispatcher changed the pinned Rust standard library ABI")
+    require_dispatch_section(output)?
+    _ = io_result(output.replace(toolchain.joinpath(DISPATCH_LIBRARY)))?
+    return Ok(None)
+
+
+pub def require_rust_std_dispatch(toolchain: Path) -> Result[None, str]:
+    """Refuse a macOS installation unless it selected the exact bundled dispatcher."""
+    if OS != "macos":
+        return Ok(None)
+    shipped = toolchain.joinpath(DISPATCH_LIBRARY)
+    if shipped.is_symlink() or not shipped.is_file():
+        return Err(f"installed toolchain is missing {DISPATCH_LIBRARY}")
+    selected = selected_std_library(toolchain)?
+    if digest(shipped)? != digest(selected)?:
+        return Err("installed Rust standard library differs from the bundled allocator dispatcher")
+    return require_dispatch_section(selected)
+
+
+def selected_std_library(toolchain: Path) -> Result[Path, str]:
+    """Find the pinned dylib in the sysroot that this toolchain selects."""
+    manifest = read_json(toolchain.joinpath("toolchain.json"))?
+    sysroot = toolchain.joinpath(manifest_string(manifest, "sysroot")?)
+    return Ok(sysroot.joinpath(darwin_std_member(sysroot.0)?))
+
+
+def require_dispatch_section(library: Path) -> Result[None, str]:
+    """Check the dispatcher's private Mach-O section without extending libstd's exported ABI."""
+    expected = DISPATCH_IDENTITY.encode("utf-8")
+    if section_bytes(library, DISPATCH_SECTION)? != expected:
+        return Err(f"{library.0}: expected the Rust standard allocator dispatcher")
+    return Ok(None)
+
+
+def linker_inputs(scratch: Path, exports: list[str], metadata: bytes) -> Result[None, str]:
+    """Stage the original metadata and export list, and add an unexported dispatch identity section."""
+    names = [name for name in exports if name.startswith("_rust_metadata_std_")]
+    if len(names) != 1:
+        return Err("the pinned Rust standard dylib must export one Rust metadata symbol")
+    symbol = names[0]
+    mut assembly = ".section __DATA,.rustc\n"
+    assembly += f".globl {symbol}\n{symbol}:\n.incbin \"std.metadata\"\n"
+    assembly += f".section __DATA,{DISPATCH_SECTION},regular,no_dead_strip\n.ascii \"{DISPATCH_IDENTITY}\"\n"
+    write(scratch.joinpath("metadata.s"), assembly)?
+    io_result(scratch.joinpath("std.metadata").write_bytes(metadata))?
+    return write(scratch.joinpath("std.exports"), "\n".join(exports) + "\n")
+
+
+def build_dylib(stock: Path, scratch: Path, shim: Path, install_name: str, exports: list[str]) -> Result[None, str]:
+    """Compile the shim and metadata and link just the pinned archive closure."""
+    mut sdk = get_or("SDKROOT", "")
+    if sdk == "":
+        sdk = command_text("xcrun", ["--sdk", "macosx", "--show-sdk-path"])?.strip()
+    version = manifest_string(read_json(Path(sdk).joinpath("SDKSettings.json"))?, "Version")?
+    clang = command_text("xcrun", ["--find", "clang"])?.strip()
+    ld = command_text("xcrun", ["--find", "ld"])?.strip()
+    compile = ["-target", "arm64-apple-macos11.0", "-isysroot", sdk, "-O2"]
+    mut symbols: list[str] = []
+    for definition, suffix in ALLOCATOR_SYMBOLS:
+        matches = [name for name in exports if name.endswith(suffix)]
+        if len(matches) != 1 or not matches[0].startswith("__R"):
+            return Err(f"the pinned Rust standard dylib must export one {suffix} symbol")
+        symbols.append(f"-D{definition}={matches[0][1:]}")
+    run(clang, compile + symbols + ["-c", shim.0, "-o", "dispatch.o"], scratch)?
+    run(clang, compile + ["-c", "metadata.s", "-o", "metadata.o"], scratch)?
+    mut arguments = [
+        "-dylib", "-arch", "arm64", "-platform_version", "macos", "11.0", version, "-syslibroot", sdk,
+        "-install_name", install_name, "-dead_strip", "-exported_symbols_list", "std.exports", "dispatch.o", "metadata.o",
+    ]
+    for crate_name in STANDARD_ARCHIVES:
+        matches = io_result(stock.parent().glob(f"lib{crate_name}-*.rlib"))?
+        if len(matches) != 1:
+            return Err(f"{stock.parent().0}: expected one pinned Rust {crate_name} archive")
+        arguments.extend(["-force_load", matches[0].0])
+    return run(ld, arguments + ["-lSystem", "-o", DISPATCH_LIBRARY], scratch)
+
+
+def require_install_name(library: Path, expected: str) -> Result[None, str]:
+    """Check the Mach-O install name used by the executable and all of its native carriers."""
+    lines = command_text("xcrun", ["otool", "-D", library.0])?.strip().split("\n")
+    if len(lines) != 2 or lines[1].strip() != expected:
+        return Err(f"{library.0}: expected Mach-O install name {expected}")
+    return Ok(None)
+
+
+def dylib_exports(library: Path) -> Result[list[str], str]:
+    """Read the sorted defined external symbol names from a Mach-O dylib."""
+    output = command_text("xcrun", ["nm", "-gUj", library.0])?
+    return Ok(sorted([line.strip() for line in output.split("\n") if line.strip() != ""]))
+
+
+def section_bytes(library: Path, section: str) -> Result[bytes, str]:
+    """Decode a Mach-O data section. Otool prints little-endian words, then any tail bytes individually."""
+    output = command_text("xcrun", ["otool", "-X", "-s", "__DATA", section, library.0])?
+    mut rows: list[str] = []
+    for line in output.split("\n"):
+        if line.strip() != "":
+            fields = line.split("\t")
+            if len(fields) != 2:
+                return Err(f"{library.0}: invalid hex dump for Mach-O section {section}")
+            for word in fields[1].split(" "):
+                if len(word) == 8:
+                    rows.append(word[6:8] + word[4:6] + word[2:4] + word[0:2])
+                elif len(word) == 2:
+                    rows.append(word)
+                elif word != "":
+                    return Err(f"{library.0}: invalid hex word for Mach-O section {section}")
+    if len(rows) == 0:
+        return Err(f"{library.0}: missing Mach-O section {section}")
+    return unhexlify("".join(rows)).map_err((error) => error.message())
+
+
+def run(executable: str, arguments: list[str], scratch: Path) -> Result[None, str]:
+    """Run a native tool in the private link directory, keeping errors in the enclosing phase log."""
+    mut command = Command.new(executable)
+    command.current_dir(scratch.0)
+    for argument in arguments:
+        command.arg(argument)
+    output = command.output().map_err((error) => f"cannot start {executable}: {error}")?
+    if not output.status.success():
+        detail = RustString.from_utf8_lossy(output.stderr).into_owned()
+        return Err(f"{executable} failed: {detail}")
+    return Ok(None)

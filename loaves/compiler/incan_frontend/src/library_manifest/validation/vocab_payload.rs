@@ -30,8 +30,7 @@ pub(in crate::library_manifest) fn validate_vocabulary(
     }
 
     validate_vocabulary_provenance(vocab, provider)?;
-    validate_scoped_surface_descriptors(vocab)?;
-    validate_scoped_symbol_descriptors(vocab)?;
+    validate_vocabulary_descriptors(&vocab.dsl_surfaces)?;
 
     let Some(desugarer) = &vocab.desugarer_artifact else {
         return Ok(());
@@ -45,10 +44,11 @@ pub(in crate::library_manifest) fn validate_vocabulary(
     sha256_digest("native vocabulary unit identity", &desugarer.unit_identity, false)
         .map_err(LibraryManifestError::Invalid)?;
 
-    if desugarer.abi_version != incan_vocab::VOCAB_SYNTAX_VERSION {
+    if !incan_vocab::supports_vocab_syntax(desugarer.abi_version) {
         return Err(LibraryManifestError::Invalid(format!(
-            "vocabulary syntax version {}; supported version {}; rebuild the Loaf",
+            "vocabulary syntax version {}; supported version {} or {}; rebuild the Loaf",
             desugarer.abi_version,
+            incan_vocab::LEGACY_VOCAB_SYNTAX_VERSION,
             incan_vocab::VOCAB_SYNTAX_VERSION
         )));
     }
@@ -64,6 +64,14 @@ pub(in crate::library_manifest) fn validate_vocabulary(
         ));
     }
     sha256_digest("vocab desugarer_artifact.sha256", &desugarer.sha256, false).map_err(LibraryManifestError::Invalid)
+}
+
+/// Validate parser descriptors shared by prepared native registrations and installed manifests.
+pub(in crate::library_manifest) fn validate_vocabulary_descriptors(
+    surfaces: &[incan_vocab::DslSurface],
+) -> Result<(), LibraryManifestError> {
+    validate_scoped_surface_descriptors(surfaces)?;
+    validate_scoped_symbol_descriptors(surfaces)
 }
 
 /// Check the descriptor-only provenance against the provider already selected by manifest admission.
@@ -99,13 +107,11 @@ fn validate_vocabulary_provenance(
 }
 
 /// Validate RFC 045 scoped-symbol descriptors before they become compiler-facing manifest data.
-fn validate_scoped_symbol_descriptors(
-    vocab: &crate::library_manifest::wire::RawVocabExports,
-) -> Result<(), LibraryManifestError> {
+fn validate_scoped_symbol_descriptors(surfaces: &[incan_vocab::DslSurface]) -> Result<(), LibraryManifestError> {
     let mut seen_descriptor_keys = HashSet::new();
     let mut seen_positive_positions = HashSet::new();
 
-    for surface in &vocab.dsl_surfaces {
+    for surface in surfaces {
         let activation_key = scoped_surface_activation_key(&surface.activation);
         let declarations: HashSet<&str> = surface
             .declarations
@@ -332,13 +338,11 @@ pub(super) fn is_identifier_spelling(symbol: &str) -> bool {
 }
 
 /// Validate RFC 040 scoped-surface descriptors before they become compiler-facing manifest data.
-fn validate_scoped_surface_descriptors(
-    vocab: &crate::library_manifest::wire::RawVocabExports,
-) -> Result<(), LibraryManifestError> {
+fn validate_scoped_surface_descriptors(surfaces: &[incan_vocab::DslSurface]) -> Result<(), LibraryManifestError> {
     let mut seen_descriptor_keys = HashSet::new();
     let mut seen_positive_positions = HashSet::new();
 
-    for surface in &vocab.dsl_surfaces {
+    for surface in surfaces {
         let activation_key = scoped_surface_activation_key(&surface.activation);
         let declarations: HashSet<&str> = surface
             .declarations

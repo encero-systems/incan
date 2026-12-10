@@ -5,7 +5,12 @@ use super::{
     NumericTypeId, ResolvedType, Span, Spanned, SymbolKind, Type, TypeChecker, UnaryOp, const_float, const_int, errors,
     freeze_const_type, integer_bounds, is_mutable_collection_const_annotation,
 };
+use crate::symbols::RustImportBindingKind;
 use crate::typechecker::ResolvedNamespaceMemberKind;
+use incan_lang::interop::{RustItemKind, RustVisibility};
+use incan_semantics_core::{SemanticRegistryValue, SemanticSourceTargetKind};
+
+use super::{NumericTy, numeric_ty_from_resolved};
 
 impl TypeChecker {
     /// Resolve a `const` declaration's written annotation to the frozen type the const will carry, rejecting the one
@@ -102,10 +107,10 @@ impl TypeChecker {
         expected: &ResolvedType,
         expression: &Spanned<Expr>,
     ) -> Option<bool> {
-        let literal = match &expression.node {
-            Expr::Unary(UnaryOp::Neg, inner) => &inner.node,
-            other => other,
-        };
+        let mut literal = &expression.node;
+        while let Expr::Paren(inner) | Expr::Unary(UnaryOp::Neg, inner) = literal {
+            literal = &inner.node;
+        }
         if matches!(result.ty, ResolvedType::Numeric(_))
             || matches!(literal, Expr::Literal(Literal::Int(value)) if value.suffix.is_some())
             || matches!(literal, Expr::Literal(Literal::Float(value)) if value.suffix.is_some())
@@ -229,9 +234,10 @@ impl TypeChecker {
     ) -> Option<ConstEvalResult> {
         match &expr.node {
             Expr::Literal(lit) => self.eval_const_literal(lit, expected, expr.span),
-            Expr::Ident(name) => self.eval_const_ident(name, expected, stack, expr.span),
-            Expr::Field(_, _) => self.eval_const_qualified_name(expr, expected),
-            Expr::Tuple(items) => self.eval_const_tuple(items, stack, decl_span),
+            Expr::Ident(name) if self.const_decls.contains_key(name) => self.eval_const_by_name(name, stack),
+            Expr::Ident(_) | Expr::Field(_, _) => self.eval_const_reference(expr),
+            Expr::Paren(inner) => self.eval_const_expr(inner, expected, stack, decl_span),
+            Expr::Tuple(items) => self.eval_const_tuple(items, expected, stack, decl_span),
             Expr::Unary(op, inner) => self.eval_const_unary(op, inner, expected, stack, decl_span, expr.span),
             Expr::Binary(left, op, right) => self.eval_const_binary(left, op, right, stack, decl_span, expr.span),
             Expr::List(items) => self.eval_const_list(items, expected, stack, decl_span, expr.span),
@@ -264,7 +270,6 @@ impl TypeChecker {
             | Expr::VocabBlock(_)
             | Expr::Embedded(_)
             | Expr::Try(_)
-            | Expr::Paren(_)
             | Expr::BracketCallee(_)
             | Expr::Constructor(_, _)
             | Expr::FString(_) => {
@@ -278,13 +283,13 @@ impl TypeChecker {
         }
     }
 
-    /// Resolve a module-qualified const through the shared namespace authority.
-    fn eval_const_qualified_name(
-        &mut self,
-        expr: &Spanned<Expr>,
-        expected: Option<&ResolvedType>,
-    ) -> Option<ConstEvalResult> {
-        let segments = crate::typechecker::collect::dotted_path_segments(&expr.node)?;
+    /// Resolve imported constants by their canonical declaration, using the type it supplies. Rust imports require
+    /// admitted constant metadata before ordinary expression checking may retain a native value.
+    fn eval_const_reference(&mut self, expr: &Spanned<Expr>) -> Option<ConstEvalResult> {
+        let Some(segments) = crate::typechecker::collect::dotted_path_segments(&expr.node) else {
+            self.errors.push(errors::const_expression_not_allowed(expr.span));
+            return None;
+        };
         let resolved = match self.resolve_qualified_name(&segments) {
             Ok(resolved) => resolved,
             Err(failure) => {
@@ -292,68 +297,72 @@ impl TypeChecker {
                 return None;
             }
         };
-        let identity = resolved.canonical?;
-        if identity.kind != incan_semantics_core::SemanticSourceTargetKind::Const {
-            self.errors
-                .push(errors::const_non_const_name(&segments.join("."), expr.span));
-            return None;
-        }
-        let ty = match resolved.kind {
-            ResolvedNamespaceMemberKind::Symbol(SymbolKind::Variable(info)) => info.ty,
-            ResolvedNamespaceMemberKind::Symbol(SymbolKind::Static(info)) => info.ty,
+        let (ty, value) = match (resolved.kind, resolved.canonical) {
+            (ResolvedNamespaceMemberKind::Symbol(SymbolKind::Variable(info)), Some(identity))
+                if identity.kind == SemanticSourceTargetKind::Const =>
+            {
+                let value = self
+                    .dependency_registry_consts
+                    .get(&identity)
+                    .and_then(|value| value.as_ref().ok())
+                    .and_then(|value| imported_numeric_scalar(&info.ty, value));
+                self.type_info.record_resolved_identity(expr.span, identity);
+                (info.ty, value)
+            }
+            (ResolvedNamespaceMemberKind::Symbol(SymbolKind::RustItem(info)), _)
+                if info.binding == RustImportBindingKind::FromImport =>
+            {
+                let metadata = info.metadata.or_else(|| self.rust_item_metadata_for_path(&info.path));
+                let Some(metadata) = metadata else {
+                    self.errors
+                        .push(errors::const_rust_metadata_unavailable(&info.path, expr.span));
+                    return None;
+                };
+                let RustItemKind::Constant { type_display } = &metadata.kind else {
+                    self.errors
+                        .push(errors::const_rust_item_not_constant(&info.path, expr.span));
+                    return None;
+                };
+                if metadata.visibility == RustVisibility::Restricted {
+                    self.errors
+                        .push(errors::rust_item_not_public(&segments.join("."), &info.path, expr.span));
+                    return None;
+                }
+                (
+                    self.checked_rust_constant(expr.span, info.path.clone(), type_display, &info.path),
+                    None,
+                )
+            }
             _ => {
                 self.errors
                     .push(errors::const_non_const_name(&segments.join("."), expr.span));
                 return None;
             }
         };
-        self.type_info.record_resolved_identity(expr.span, identity);
         Some(ConstEvalResult {
-            ty: expected.cloned().unwrap_or(ty),
+            ty,
             kind: ConstKind::RustNative,
-            value: None,
+            value,
             baked: None,
         })
     }
 
-    /// Resolve an Incan constant or retain an imported Rust constant as an opaque native value.
-    ///
-    /// An enclosing annotation supplies an opaque value's type when available; rustc remains responsible for its
-    /// actual value and type compatibility. Incan declarations keep the existing dependency-cycle stack.
-    pub(super) fn eval_const_ident(
-        &mut self,
-        name: &str,
-        expected: Option<&ResolvedType>,
-        stack: &mut Vec<String>,
-        span: Span,
-    ) -> Option<ConstEvalResult> {
-        if self.const_decls.contains_key(name) {
-            return self.eval_const_by_name(name, stack);
-        }
-        if self.is_rust_namespace_binding(name) {
-            return Some(ConstEvalResult {
-                ty: expected.cloned().unwrap_or(ResolvedType::Unknown),
-                kind: ConstKind::RustNative,
-                value: None,
-                baked: None,
-            });
-        }
-        self.errors.push(errors::const_non_const_name(name, span));
-        None
-    }
-
-    /// Validate tuple members in source order and retain a frozen classification if any member requires it.
+    /// Validate each tuple member at its own destination and keep their evaluated values in source order.
     pub(super) fn eval_const_tuple(
         &mut self,
         items: &[Spanned<Expr>],
+        expected: Option<&ResolvedType>,
         stack: &mut Vec<String>,
         decl_span: Span,
     ) -> Option<ConstEvalResult> {
         let mut types = Vec::with_capacity(items.len());
         let mut baked = Some(Vec::with_capacity(items.len()));
         let mut kind = ConstKind::RustNative;
-        for item in items {
-            let mut result = self.eval_const_expr(item, None, stack, decl_span)?;
+        let expected = expected
+            .and_then(ResolvedType::tuple_elements)
+            .filter(|types| types.len() == items.len());
+        for (index, item) in items.iter().enumerate() {
+            let mut result = self.eval_const_expr(item, expected.map(|types| &types[index]), stack, decl_span)?;
             result.retain_baked(&mut baked);
             types.push(result.ty);
             if result.kind == ConstKind::Frozen {
@@ -366,5 +375,42 @@ impl TypeChecker {
             value: None,
             baked: baked.map(|values| Arc::new(BakedConst::Sequence(values))),
         })
+    }
+}
+
+/// Read a numeric scalar at its checked type. An integer snapshot only preserves its full value in the signed 64-bit
+/// domain. Wider carriers still preserve zero because collecting an out-of-domain integer saturates away from zero.
+fn imported_numeric_scalar(ty: &ResolvedType, value: &SemanticRegistryValue) -> Option<super::ConstValue> {
+    match (numeric_ty_from_resolved(ty)?, value) {
+        (NumericTy::Int, SemanticRegistryValue::Int(value)) => {
+            let bounds = integer_bounds(super::numeric_type_id_for_compat(ty)?)?;
+            let fits_snapshot = match bounds {
+                IntegerBounds::Signed { maximum, .. } => i64::try_from(maximum).is_ok(),
+                IntegerBounds::Unsigned { maximum } => i64::try_from(maximum).is_ok(),
+            };
+            (fits_snapshot || *value == 0).then_some(super::ConstValue::Int(*value))
+        }
+        (NumericTy::Float, value) => {
+            let value = match value {
+                SemanticRegistryValue::Float(value) => value.parse::<f64>().ok()?,
+                SemanticRegistryValue::Int(value) => {
+                    let magnitude = u128::from(value.unsigned_abs());
+                    let rounded = if *ty == ResolvedType::Numeric(NumericTypeId::F32) {
+                        f64::from(crate::numeric_conversions::nearest_f32(magnitude))
+                    } else {
+                        crate::numeric_conversions::nearest_f64(magnitude)
+                    };
+                    if *value < 0 { -rounded } else { rounded }
+                }
+                _ => return None,
+            };
+            let value = if *ty == ResolvedType::Numeric(NumericTypeId::F32) {
+                f64::from(value as f32)
+            } else {
+                value
+            };
+            Some(super::ConstValue::Float(value))
+        }
+        _ => None,
     }
 }

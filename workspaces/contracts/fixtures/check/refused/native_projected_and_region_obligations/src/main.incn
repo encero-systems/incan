@@ -1,0 +1,25 @@
+# behavior: Written bounds and qualified calls distinguish a disproved projection from missing native region evidence (#4177).
+# expect-diagnostic: INCAN-T0001
+
+from rust::native_obligation_facts import Ordered, Projected, independent
+
+
+def admitted[T with Projected[bool]](value: T) -> bool:
+    """Require the concrete trait instantiation whose projected payload is bool."""
+    return true
+
+
+def ordered[T with Ordered](value: Borrowed[T]) -> bool:
+    """Require an outlives relation between the native regions."""
+    return true
+
+
+def main() -> None:
+    """Exercise each obligation at its own call boundary."""
+    left = 5
+    right = 9
+    println(admitted(left))
+    println(Projected.verify(left, true))
+    pair = independent(left, right)
+    println(ordered(pair))
+    println(Ordered.ordered(pair))

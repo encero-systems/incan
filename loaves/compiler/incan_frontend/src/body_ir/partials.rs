@@ -182,7 +182,7 @@ fn partial_parameters(
             };
             let ty = super::input_access::value_type(builder, owner, index, &parameter.ty);
             let native_owned = parameter_types::native_collection_parameter(&parameter.ty, builder.type_info);
-            let local = builder.declare_new_local_with_reads(name.clone(), ty.clone(), scope, span, 1);
+            let local = builder.declare_new_local(name.clone(), ty.clone(), scope, span);
             builder.locals[local.index()].origin = bir::LocalOrigin::Parameter;
             if native_owned {
                 builder.owned_parameters.insert(local);

@@ -1,6 +1,6 @@
 [project]
 name = "incan_benchmarks"
-version = "0.6.0-dev.14"
+version = "0.6.0-dev.15"
 description = "Incan benchmark and development-loop tools"
 
 [project.scripts]

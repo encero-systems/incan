@@ -9,13 +9,15 @@ from std.encoding.hex import hexlify
 from std.hash import file_digest, sha256
 from std.io import BytesIO
 from pub::incan_platform.store.index import (
-    REFERENCE_LENGTH_PART, REFERENCE_OFFSET_PART, Entry, Location, entries_for_keys, pack_path, page_file, read_page,
+    REFERENCE_LENGTH_PART, REFERENCE_OFFSET_PART, Entry, Location, entries_for_keys, entries_with_prefixes,
+    pack_path, page_file, read_page,
 )
 from pub::incan_platform.store.index import write_index, entries as index_entries, pages_written, copied_index_bytes
 from store_path_conversion import collect_layouts, store_path
 from std.fs import Path
 from pub::incan_platform.durability import sync_ordered
 from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
+from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, observe_work
 from pub::incan_platform.store.repair import quarantine_record, repair_current
 from scratch import scratch_directory
@@ -71,11 +73,11 @@ def added_segment(before: Snapshot, after: Snapshot) -> Result[str, str]:
     return Ok(added[0])
 
 
-def error_kind(result: Result[Snapshot, StoreError]) -> str:
-    """The kind of a commit's error, or `ok`."""
+def error_kind(result: Result[Snapshot, StoreError]) -> Option[StoreFailure]:
+    """The kind of a commit's error, or `None` when it succeeded."""
     match result:
-        Ok(_) => return "ok"
-        Err(error) => return error.kind
+        Ok(_) => return None
+        Err(error) => return Some(error.kind)
 
 
 def count_files(directory: Path) -> Result[int, str]:
@@ -193,7 +195,7 @@ pub def test_concurrent_disjoint_writes_both_land_and_conflicting_writes_are_ref
     assert store_result(commit(left))?.generation > 0
     landed = store_result(commit(right))?
     assert text(lookup(landed, "a")) == "one" and text(lookup(landed, "b")) == "two"
-    assert error_kind(commit(rival)) == "conflict"
+    assert error_kind(commit(rival)) == Some(StoreFailure.Conflict)
     segment_files = count_files(root.joinpath("segments"))?
     retained = retained_inventory(root)?
     size_before = retained_bytes(root)?
@@ -227,7 +229,7 @@ pub def test_concurrent_disjoint_writes_both_land_and_conflicting_writes_are_ref
     assert text(lookup(grouped, "group")) == "home" and text(lookup(selected, "group")) == "project"
     assert store_result(commit_group(group))?.generation == grouped.generation
     conflict = [put(begin(grouped), "new", b"hidden"), put(begin(selected), "group", b"wrong", EXPECT_ABSENT)]
-    assert error_kind(commit_group(conflict)) == "conflict"
+    assert error_kind(commit_group(conflict)) == Some(StoreFailure.Conflict)
     assert text(lookup(store_result(snapshot(root))?, "new")) == "<absent>"
     prove_concurrent_writers(scratch.path())?
     return Ok(None)
@@ -247,10 +249,13 @@ pub def test_damage_is_an_error_never_absence_or_an_older_value() -> Result[None
     older = store_result(write_one(root, "a", "old"))?
     assert older.generation > 0
     newer = store_result(write_one(root, "a", "newer"))?
+    before_identical = read_counts()
+    identical = store_result(write_one(root, "a", "newer"))?
+    assert identical.digest == newer.digest and read_counts().records == before_identical.records
     damage_last_byte(root.joinpath("segments").joinpath(f"{added_segment(older, newer)?}.seg"))?
     damaged = store_result(snapshot(root))?
     assert text(lookup(damaged, "a")) == "<integrity>"
-    assert error_kind(write_one(root, "a", "plain")) == "integrity"
+    assert error_kind(write_one(root, "a", "plain")) == Some(StoreFailure.Integrity)
     store_result(quarantine_record(damaged, "a"))?
     assert count_files(root.joinpath("quarantine"))? == 1
     repaired = store_result(write_one(root, "a", "repaired", EXPECT_ABSENT_OR_DAMAGED))?
@@ -260,16 +265,16 @@ pub def test_damage_is_an_error_never_absence_or_an_older_value() -> Result[None
         Ok(_) =>
             assert false, "a malformed CURRENT was read"
         Err(error) =>
-            assert error.kind == "format", error.message()
+            assert error.kind == StoreFailure.Format, error.message()
     restored = store_result(repair_current(repaired))?
     assert text(lookup(restored, "a")) == "repaired"
     io_result(root.joinpath("CURRENT").unlink())?
-    assert error_kind(snapshot(root)) == "integrity"
+    assert error_kind(snapshot(root)) == Some(StoreFailure.Integrity)
     store_result(repair_current(restored))?
     manifest = root.joinpath("snapshots").joinpath(f"{restored.generation}.{restored.digest[:16]}.manifest")
     damage_last_byte(manifest)?
-    assert error_kind(snapshot(root)) == "integrity"
-    assert error_kind(repair_current(restored)) == "integrity"
+    assert error_kind(snapshot(root)) == Some(StoreFailure.Integrity)
+    assert error_kind(repair_current(restored)) == Some(StoreFailure.Integrity)
     return Ok(None)
 
 
@@ -336,7 +341,7 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
         Ok(_) =>
             assert false, "a damaged payload was accepted as stored"
         Err(error) =>
-            assert error.kind == "integrity", error.message()
+            assert error.kind == StoreFailure.Integrity, error.message()
     return Ok(None)
 
 
@@ -387,6 +392,11 @@ pub def test_a_commit_reads_each_index_page_it_changes_once_however_many_keys_it
     store_result(commit(transaction))?
     latest = store_result(snapshot(root))?
     assert store_result(keys(latest))? == sorted(expected)
+    prefixes = ["k-15", "k-10", "k-1500-11", "k-15", "k-missing"]
+    indexed = entries_with_prefixes(latest.root, latest.index, prefixes).map_err((error) => error.detail)?
+    names = [entry.key for entry in indexed]
+    selected = sorted([key for key in expected if key.startswith("k-10") or key.startswith("k-15")])
+    assert names == selected
     assert text(lookup(latest, "k-1007")) == "replaced"
     assert text(lookup(latest, "k-1500-73")) == "concentrated"
     assert text(lookup(latest, "k-1994-spread")) == "spread"
@@ -669,7 +679,7 @@ def prove_view_admission(root: Path, views: int) -> Result[int, str]:
     _ = store_result(collect_layouts(root))?
     match lease(home):
         Ok(_) => return Err("a released view reopened through the retained peer's manifest")
-        Err(error) => assert error.kind == "expired", error.message()
+        Err(error) => assert error.kind == StoreFailure.Expired, error.message()
     assert text(lookup(peer, "key")) == "peer-old"
     peer.pin = None
     _ = store_result(collect_layouts(root))?
@@ -770,12 +780,12 @@ pub def test_a_forked_view_shares_its_source_and_neither_sees_the_other_s_later_
     bytes_before = retained_bytes(root)?
     before_invalid = retained_inventory(root)?
     for invalid in ["", "two words", "line\nbreak"]:
-        assert error_kind(fork(home, invalid)) == "format", f"invalid view {invalid} was accepted"
-        assert error_kind(snapshot(root, invalid)) == "format"
+        assert error_kind(fork(home, invalid)) == Some(StoreFailure.Format), f"invalid view {invalid} was accepted"
+        assert error_kind(snapshot(root, invalid)) == Some(StoreFailure.Format)
         if invalid != "":
             mut invalid_transaction = begin(home)
             invalid_transaction.fork = invalid
-            assert error_kind(commit(invalid_transaction)) == "format"
+            assert error_kind(commit(invalid_transaction)) == Some(StoreFailure.Format)
         assert retained_inventory(root)? == before_invalid, "an invalid fork changed the committed store"
     test_view = store_result(fork(home, "test"))?
     assert test_view.index == home.index
@@ -798,7 +808,7 @@ pub def test_a_forked_view_shares_its_source_and_neither_sees_the_other_s_later_
         Ok(_) =>
             assert false, "an existing view was replaced"
         Err(error) =>
-            assert error.kind == "conflict", error.message()
+            assert error.kind == StoreFailure.Conflict, error.message()
     compacted = store_result(compact(root))?
     assert len(store_result(segments(compacted))?) == 1
     assert text(lookup(store_result(snapshot(root, "test"))?, "only-test")) == "t"
@@ -813,7 +823,7 @@ pub def test_injected_128_bit_locator_collision_resolves_by_full_key() -> Result
     root = scratch.path().joinpath("store")
     base = store_result(snapshot(root))?
     transaction = put(put(begin(base), "left", b"one"), "right", b"two")
-    original = store_result(commit(transaction))?
+    mut original = store_result(commit(transaction))?
     segment = root.joinpath("segments").joinpath(f"{store_result(segments(original))?[0]}.seg")
     buffer = BytesIO(read_bytes(segment)?)
     # Inject the same 128-bit accelerator into both segment-directory slots without changing either full-key frame.
@@ -844,12 +854,11 @@ pub def test_injected_128_bit_locator_collision_resolves_by_full_key() -> Result
                         ),
                     ),
                 )
-    mut collided = original
     staging = store_path(root.joinpath("staging/collision"))
-    collided.index = write_index(store_path(root), staging, entries).map_err((error) => error.detail)?
-    assert text(lookup(collided, "left")) == "one"
-    assert text(lookup(collided, "right")) == "two"
-    assert text(lookup(collided, "neither")) == "<absent>"
+    original.index = write_index(store_path(root), staging, entries).map_err((error) => error.detail)?
+    assert text(lookup(original, "left")) == "one"
+    assert text(lookup(original, "right")) == "two"
+    assert text(lookup(original, "neither")) == "<absent>"
     println("S1 collision: 2 full keys, 1 injected 128-bit locator, 0 aliases")
     return Ok(None)
 
@@ -984,10 +993,10 @@ def prove_first_commit_boundaries(base: Path, boundaries: list[str]) -> Result[N
     lost = base.joinpath("first-lost-at-current-replaced")
     stop_first_commit(lost, "current-replaced")?
     io_result(lost.joinpath("CURRENT").unlink())?
-    assert error_kind(snapshot(lost)) == "integrity"
+    assert error_kind(snapshot(lost)) == Some(StoreFailure.Integrity)
     damaged = base.joinpath("first-current-written")
     io_result(damaged.joinpath("CURRENT").unlink())?
-    assert error_kind(snapshot(damaged)) == "integrity"
+    assert error_kind(snapshot(damaged)) == Some(StoreFailure.Integrity)
     return Ok(None)
 
 
@@ -1016,7 +1025,7 @@ def writer_child() -> Result[None, str]:
     match commit(transaction):
         Ok(_) => return Ok(None)
         Err(error) =>
-            if error.kind == "conflict":
+            if error.kind == StoreFailure.Conflict:
                 native_exit(23)
             return Err(error.message())
 
@@ -1065,15 +1074,15 @@ def prove_snapshot_collection(root: Path) -> Result[None, str]:
     match lease(expired):
         Ok(_) => return Err("an expired snapshot registered after collection")
         Err(error) =>
-            assert error.kind == "expired", error.message()
+            assert error.kind == StoreFailure.Expired, error.message()
     match view_snapshot(expired, expired.view):
         Ok(_) => return Err("view selection reopened an expired descriptor")
         Err(error) =>
-            assert error.kind == "expired", error.message()
+            assert error.kind == StoreFailure.Expired, error.message()
     match repair_current(expired):
         Ok(_) => return Err("repair selected an expired descriptor")
         Err(error) =>
-            assert error.kind == "expired", error.message()
+            assert error.kind == StoreFailure.Expired, error.message()
     prove_expired_repair_preserves_current(root.joinpath("repair"))?
     println(f"collection released snapshot: {reclaimed.files} files, {reclaimed.bytes} bytes")
     return Ok(None)
@@ -1093,7 +1102,7 @@ def prove_expired_repair_preserves_current(root: Path) -> Result[None, str]:
     match repair_current(expired):
         Ok(_) => return Err("repair accepted an expired view through its peer's manifest")
         Err(error) =>
-            assert error.kind == "expired", error.message()
+            assert error.kind == StoreFailure.Expired, error.message()
     assert io_result(pointer.read_text("utf-8", "strict"))? == before
     assert text(lookup(peer, "value")) == "shared"
     assert text(lookup(store_result(snapshot(root))?, "value")) == "shared"
@@ -1164,11 +1173,14 @@ pub def test_publishing_a_view_compares_the_revision_it_read() -> Result[None, s
     read = store_result(snapshot(root, "project"))?
     first = store_result(commit(put(begin_compared(read), "head", b"one")))?
     assert text(lookup(first, "head")) == "one"
-    assert error_kind(commit(put(begin_compared(read), "head", b"two"))) == "conflict", "a stale revision published"
+    stale = commit(put(begin_compared(read), "head", b"two"))
+    assert error_kind(stale) == Some(StoreFailure.Conflict), "a stale revision published"
     already = commit(put(begin_compared(read), "head", b"one"))
-    assert error_kind(already) == "ok", "an already published write was refused"
+    assert error_kind(already) == None, "an already published write was refused"
     strict = commit_strict(put(begin_compared(read), "head", b"one"))
-    assert error_kind(strict) == "conflict", "a strict transaction accepted a stale base with equal bytes"
+    assert error_kind(strict) == Some(StoreFailure.Conflict), (
+        "a strict transaction accepted a stale base with equal bytes"
+    )
     fresh = store_result(snapshot(root, "project"))?
     fresh_write = put(begin_compared(fresh), "head", b"two")
     second = store_result(commit_strict(fresh_write))?

@@ -8,17 +8,17 @@ use incan_frontend::checker_records::{
     ExecutableScopeWitness, GraphNamespaceHeader, GraphNamespaceRecord, RecordAdapterFault,
 };
 use incan_frontend::typechecker::executable_frames::restore_graph_executable_namespace;
-use incan_semantics_core::SymbolOrigin;
 use incan_semantics_core::body_ir::BodyIrModule;
 use internal_models::{GraphNamespaceView, NamespaceReference};
-use internal_models_native::{MappedView, PreparedWireReader, decode_prepared_checked_projection};
+use internal_models_native::namespace_layout_records::NamespacePlanningProjection;
+use internal_models_native::{MappedView, PreparedWireReader};
 use sha2::{Digest, Sha256};
 
 use super::CheckedProgram;
 use super::graph_scope_access::GraphScopeAccess;
-use super::namespace_admission::{FrameAccess, ResidentInterfaces, admit_header};
+use super::namespace_admission::{FrameAccess, PlanningFrames, ResidentInterfaces, admit_header};
 use super::namespace_crumb;
-use super::namespace_layout_pages::{LayoutPages, admit_layouts, reference_for};
+use super::namespace_layout_pages::{LayoutPages, admit_layouts, needs_layouts, reference_for};
 use crate::byte_lengths::recorded_length;
 
 const RETAINED_BODY_BYTES: usize = 128 * 1024 * 1024;
@@ -28,7 +28,6 @@ const RETAINED_NAMESPACES: usize = 512;
 struct ProgramScope {
     bakery: PathBuf,
     project: PathBuf,
-    typed_executable: bool,
 }
 
 /// The graph selected these exact immutable producer bytes. Both values survive a fresh request's staging directory.
@@ -57,12 +56,13 @@ impl NamespaceDigest {
 #[derive(Debug)]
 struct SelectedBody {
     digest: NamespaceDigest,
-    header: Arc<GraphNamespaceHeader>,
+    header: Option<Arc<GraphNamespaceHeader>>,
     interface_digest: Option<namespace_crumb::InterfaceDigest>,
     wire_bytes: usize,
     executable_scopes: Vec<ExecutableScopeWitness>,
     /// Exact authored bytes held only until the backend returns a reusable decoded body.
-    authored: Option<Vec<u8>>,
+    authored: Option<MappedView>,
+    preparation: Option<NamespacePlanningProjection>,
 }
 
 struct ResidentBody {
@@ -74,7 +74,7 @@ struct ResidentBody {
 /// parts of the decoded representation into an invocation-specific context.
 enum ResidentBodyIr {
     Decoded(BodyIrModule),
-    Authored(Vec<u8>),
+    Authored(MappedView),
 }
 
 struct ResidentBodies {
@@ -82,6 +82,7 @@ struct ResidentBodies {
     values: HashMap<String, ResidentBody>,
     wire_bytes: usize,
     installed_interfaces: Arc<ResidentInterfaces>,
+    planning: PlanningFrames,
 }
 
 static RESIDENT: Mutex<Option<ResidentBodies>> = Mutex::new(None);
@@ -92,20 +93,26 @@ pub(super) struct NamespacePages {
     references: Vec<NamespaceReference>,
     /// The header beside each offered frame, sorted like `references`; empty when Oven offers none.
     headers: Vec<NamespaceReference>,
+    interfaces: Vec<NamespaceReference>,
     layouts: Option<LayoutPages>,
     access: Option<FrameAccess>,
     scope: Option<ProgramScope>,
     installed_interfaces: Option<Arc<ResidentInterfaces>>,
+    admissions: Mutex<HashMap<String, Arc<GraphNamespaceHeader>>>,
     checked: Mutex<HashMap<String, SelectedBody>>,
-    pub(super) typed_executable: bool,
-    pub(super) scope_access: GraphScopeAccess,
+    pub(super) scope_access: Arc<GraphScopeAccess>,
 }
 
 /// Prepare one closed graph executable dictionary per installed compiler process.
-static EXECUTABLE_NAMESPACE: LazyLock<Result<PreparedWireReader, String>> =
+pub(super) static EXECUTABLE_NAMESPACE: LazyLock<Result<PreparedWireReader, String>> =
     LazyLock::new(internal_models::prepare_executable_namespace_reader);
 
 impl NamespacePages {
+    /// Whether this request selects and publishes source planning companions.
+    pub(super) fn publishes_planning(&self) -> bool {
+        self.layouts.is_some()
+    }
+
     /// Read the bounded transport once. Older installations write ordinary keyed namespace files.
     pub(super) fn open(
         directory: &Path,
@@ -114,11 +121,12 @@ impl NamespacePages {
         retain_bodies: bool,
     ) -> Result<Self, String> {
         use internal_models_native::{
-            namespace_header_key, namespace_header_reference_filename, namespace_key,
-            namespace_layout_candidate_filename, namespace_layout_key, namespace_layout_reference_filename,
+            namespace_header_key, namespace_header_reference_filename, namespace_interface_key,
+            namespace_interface_reference_filename, namespace_key, namespace_layout_candidate_filename,
+            namespace_layout_key, namespace_layout_reference_filename,
         };
-        let typed_executable = GraphScopeAccess::requested(directory)?;
-        let scope_access = GraphScopeAccess::new(directory, bakery);
+        GraphScopeAccess::validate_format(directory)?;
+        let scope_access = Arc::new(GraphScopeAccess::new(directory, bakery));
         let frames = read_references(
             directory,
             &internal_models::namespace_reference_filename(),
@@ -128,29 +136,32 @@ impl NamespacePages {
         if frames.is_none() && layouts.is_none() {
             return Ok(Self::with_selection(
                 Vec::new(),
-                None,
                 bakery,
                 project,
                 retain_bodies,
-                typed_executable,
                 scope_access,
             ));
         }
         let bakery = bakery
             .and_then(Path::to_str)
             .ok_or("namespace frame references require a UTF-8 Bakery anchor")?;
-        let access = FrameAccess::new(incan_worker_host_native::namespace_frame_reader(bakery));
         let mut selection = Self::with_selection(
             frames.unwrap_or_default(),
-            Some(access.clone()),
             Some(Path::new(bakery)),
             project,
             retain_bodies,
-            typed_executable,
             scope_access,
         );
+        let access = FrameAccess::new(bakery, selection.take_planning());
+        selection.access = Some(access.clone());
         selection.headers = read_references(directory, &namespace_header_reference_filename(), namespace_header_key)?
             .unwrap_or_default();
+        selection.interfaces = read_references(
+            directory,
+            &namespace_interface_reference_filename(),
+            namespace_interface_key,
+        )?
+        .unwrap_or_default();
         if let Some(layouts) = layouts {
             let previous =
                 read_references(directory, &namespace_layout_candidate_filename(), namespace_key)?.unwrap_or_default();
@@ -158,6 +169,8 @@ impl NamespacePages {
                 layouts,
                 previous,
                 access,
+                scopes: Arc::clone(&selection.scope_access),
+                selections: Mutex::default(),
             });
         }
         Ok(selection)
@@ -166,17 +179,14 @@ impl NamespacePages {
     /// Retain decoded Body IR only under the exact addresses selected for this request.
     fn with_selection(
         references: Vec<NamespaceReference>,
-        access: Option<FrameAccess>,
         bakery: Option<&Path>,
         project: &Path,
         retain_bodies: bool,
-        typed_executable: bool,
-        scope_access: GraphScopeAccess,
+        scope_access: Arc<GraphScopeAccess>,
     ) -> Self {
         let scope = bakery.filter(|_| retain_bodies).map(|bakery| ProgramScope {
             bakery: bakery.to_owned(),
             project: project.to_owned(),
-            typed_executable,
         });
         let installed_interfaces = if let Some(scope) = &scope
             && let Ok(mut resident) = RESIDENT.lock()
@@ -186,12 +196,14 @@ impl NamespacePages {
                 values: HashMap::new(),
                 wire_bytes: 0,
                 installed_interfaces: Arc::default(),
+                planning: PlanningFrames::default(),
             });
             if &contents.scope != scope {
                 contents.scope = scope.clone();
                 contents.values.clear();
                 contents.wire_bytes = 0;
                 contents.installed_interfaces = Arc::default();
+                contents.planning = PlanningFrames::default();
             }
             contents.values.retain(|source, cached| {
                 references
@@ -206,12 +218,13 @@ impl NamespacePages {
         Self {
             references,
             headers: Vec::new(),
+            interfaces: Vec::new(),
             layouts: None,
-            access,
+            access: None,
             scope,
             installed_interfaces,
+            admissions: Mutex::default(),
             checked: Mutex::default(),
-            typed_executable,
             scope_access,
         }
     }
@@ -229,6 +242,7 @@ impl NamespacePages {
             return read_legacy_namespace(self, directory, source);
         };
         let reference = &self.references[index];
+        let admitted = self.read_header(source)?;
         if let Some(mut retained) = self.take(source, reference) {
             if retained.selected.digest.frame.is_none() {
                 retained.selected.digest.frame = Some(reference.frame_digest.clone());
@@ -247,25 +261,18 @@ impl NamespacePages {
                 ResidentBodyIr::Authored(bytes) => {
                     let _decode = tracing::trace_span!(
                         target: "incan::invocation", "incan_rustc_driver::decode_resident_namespace_body_ir",
-                        module = source, bytes = bytes.len(),
+                        module = source, bytes = bytes.0.len(),
                     )
                     .entered();
-                    let body = if self.typed_executable {
-                        let reader = EXECUTABLE_NAMESPACE
-                            .as_ref()
-                            .map_err(|error| RecordAdapterFault::InvalidField(error.clone()))?;
-                        let value = decode_prepared_checked_projection(reader, &bytes)
-                            .map_err(RecordAdapterFault::InvalidField)?;
-                        self.restore_typed_body(value, source, &mut retained.selected.executable_scopes)?
-                    } else {
-                        decode_namespace_body(&bytes)?
-                    };
+                    let body = self.decode_body_view(&bytes, source, &mut retained.selected.executable_scopes)?;
                     retained.selected.authored = Some(bytes);
                     body
                 }
             };
             let record = GraphNamespaceRecord {
-                header: Arc::clone(&retained.selected.header),
+                header: admitted.or_else(|| retained.selected.header.clone()).ok_or_else(|| {
+                    RecordAdapterFault::InvalidField("retained namespace body has no selected header".into())
+                })?,
                 body_ir,
             };
             self.note(source, retained.selected);
@@ -314,6 +321,9 @@ impl NamespacePages {
             internal_models::decode_graph_namespace_view(&view).map_err(namespace_codec_error)?
         };
         let mut executable_scopes = Vec::new();
+        if let Some(header) = admitted {
+            return self.read_with_header(source, reference, record, header);
+        }
         let Some((record, interface_digest, wire_bytes)) = admit_namespace(source, record, |body| {
             self.decode_body_view(body, source, &mut executable_scopes)
         })?
@@ -324,14 +334,68 @@ impl NamespacePages {
             source,
             SelectedBody {
                 digest: NamespaceDigest::from_reference(reference),
-                header: Arc::clone(&record.header),
+                header: Some(Arc::clone(&record.header)),
                 interface_digest: Some(interface_digest),
                 wire_bytes,
                 executable_scopes,
                 authored: None,
+                preparation: None,
             },
         );
         Ok(Some(record))
+    }
+
+    /// Decode the executable payload once when its header already supplies the checked inputs.
+    fn read_with_header(
+        &self,
+        source: &str,
+        reference: &NamespaceReference,
+        record: GraphNamespaceView,
+        header: Arc<GraphNamespaceHeader>,
+    ) -> Result<Option<GraphNamespaceRecord>, RecordAdapterFault> {
+        if record.module != source || !record.call_reads_known {
+            return Err(RecordAdapterFault::InvalidField(
+                "selected namespace body disagrees with its admission header".into(),
+            ));
+        }
+        let mut executable_scopes = Vec::new();
+        let wire_bytes = record.body_ir.0.as_bytes().len();
+        let body_ir = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::decode_namespace_body_ir",
+            module = source, bytes = wire_bytes,
+        )
+        .in_scope(|| self.decode_body_view(&record.body_ir, source, &mut executable_scopes))?;
+        if !header.lowering_inputs.is_empty() {
+            let mut owners = HashMap::with_capacity(body_ir.bodies.len());
+            for body in &body_ir.bodies {
+                owners
+                    .entry(&body.direct_call_id)
+                    .and_modify(|unique| *unique = false)
+                    .or_insert(true);
+            }
+            if header
+                .lowering_inputs
+                .iter()
+                .any(|(owner, _)| owners.get(owner) != Some(&true))
+            {
+                return Err(RecordAdapterFault::InvalidField(
+                    "graph namespace lowering witness does not select exactly one Body IR owner".into(),
+                ));
+            }
+        }
+        self.note(
+            source,
+            SelectedBody {
+                digest: NamespaceDigest::from_reference(reference),
+                header: None,
+                interface_digest: None,
+                wire_bytes,
+                executable_scopes,
+                authored: None,
+                preparation: None,
+            },
+        );
+        Ok(Some(GraphNamespaceRecord { header, body_ir }))
     }
 
     /// Decode the selected typed module without copying its immutable input range.
@@ -341,9 +405,6 @@ impl NamespacePages {
         source: &str,
         scopes: &mut Vec<ExecutableScopeWitness>,
     ) -> Result<BodyIrModule, RecordAdapterFault> {
-        if !self.typed_executable {
-            return decode_namespace_body(body.0.as_bytes());
-        }
         let reader = EXECUTABLE_NAMESPACE
             .as_ref()
             .map_err(|error| RecordAdapterFault::InvalidField(error.clone()))?;
@@ -369,12 +430,18 @@ impl NamespacePages {
         .map_err(RecordAdapterFault::InvalidField)
     }
 
-    /// Admit an unchanged namespace by the header Oven offers beside its frame, without opening the frame. `None` when
-    /// the request offers no header for `source`, or no frame beside it; the caller then reads the namespace whole.
+    /// Admit the header and positioned interface of one namespace from the same selection as its Body IR.
     pub(super) fn read_header(
         &self,
         source: &str,
     ) -> Result<Option<incan_frontend::checker_records::GraphNamespaceAdmission>, RecordAdapterFault> {
+        let mut admissions = self
+            .admissions
+            .lock()
+            .map_err(|_| RecordAdapterFault::InvalidField("Bakery namespace admissions are poisoned".into()))?;
+        if let Some(header) = admissions.get(source) {
+            return Ok(Some(Arc::clone(header)));
+        }
         let by_source = |reference: &NamespaceReference| reference.key.identity.as_str().cmp(source);
         let (Ok(header), Ok(frame), Some(access)) = (
             self.headers.binary_search_by(by_source),
@@ -383,14 +450,38 @@ impl NamespacePages {
         ) else {
             return Ok(None);
         };
-        admit_header(
+        let interface = reference_for(&self.interfaces, source).ok_or_else(|| {
+            RecordAdapterFault::InvalidField("selected namespace header has no checked interface".into())
+        })?;
+        if self.headers[header].key.origin != self.references[frame].key.origin
+            || interface.key.origin != self.references[frame].key.origin
+        {
+            return Err(RecordAdapterFault::InvalidField(
+                "selected namespace records belong to different project origins".into(),
+            ));
+        }
+        let planning = self
+            .layouts
+            .as_ref()
+            .map(|pages| pages.select(source, &self.references[frame]))
+            .transpose()
+            .map_err(RecordAdapterFault::InvalidField)?
+            .flatten();
+        if self.layouts.is_some() && planning.is_none() {
+            return Err(RecordAdapterFault::InvalidField(format!(
+                "selected namespace `{source}` has no planning companion"
+            )));
+        }
+        let selected = admit_header(
             access,
             source,
             &self.headers[header],
-            &self.references[frame],
+            interface,
             self.installed_interfaces.clone(),
-        )
-        .map(Some)
+            planning.map(|source| source as Arc<dyn incan_frontend::checker_records::NamespacePlanningSource>),
+        )?;
+        admissions.insert(source.to_owned(), Arc::clone(&selected));
+        Ok(Some(selected))
     }
 
     /// Take the one decoded owner. The cache never keeps a second copy alongside an active compiler.
@@ -406,7 +497,7 @@ impl NamespacePages {
     /// Record the selection made for `source` in this request, for `retain` or `settle` to keep later. Without a
     /// resident scope nothing is recorded.
     fn note(&self, source: &str, selected: SelectedBody) {
-        if self.scope.is_some()
+        if (self.scope.is_some() || selected.preparation.is_some())
             && let Ok(mut checked) = self.checked.lock()
         {
             checked.insert(source.to_owned(), selected);
@@ -418,19 +509,21 @@ impl NamespacePages {
         &self,
         header: Arc<GraphNamespaceHeader>,
         value: String,
-        body_ir: Vec<u8>,
+        body_ir: MappedView,
         executable_scopes: Vec<ExecutableScopeWitness>,
+        preparation: Option<NamespacePlanningProjection>,
     ) {
         let source = header.source.clone();
         self.note(
             &source,
             SelectedBody {
                 digest: NamespaceDigest { frame: None, value },
-                header,
+                header: Some(header),
                 interface_digest: None,
-                wire_bytes: body_ir.len(),
+                wire_bytes: body_ir.0.as_bytes().len(),
                 executable_scopes,
                 authored: Some(body_ir),
+                preparation,
             },
         );
     }
@@ -439,40 +532,72 @@ impl NamespacePages {
     /// may publish a new companion. Admitted modules use the exact value digest of their selected namespace frame.
     pub(super) fn prepare_layouts(
         &self,
-        program: &CheckedProgram,
+        program: &mut CheckedProgram,
         project: &Path,
         output: &Path,
     ) -> Result<Arc<incan_lowering::RecordedLayouts>, String> {
         let Some(layouts) = &self.layouts else {
+            if !program.deferred_namespaces.is_empty() {
+                return Err("selected executable namespaces have no planning companions".into());
+            }
             return Ok(Arc::default());
         };
         let project = project
             .canonicalize()
             .map_err(|error| format!("cannot resolve project directory {}: {error}", project.display()))?;
-        let checked = self
+        let mut checked = self
             .checked
             .lock()
             .map_err(|_| "checked namespace selections are poisoned")?;
         let mut recorded = incan_lowering::RecordedLayouts::default();
-        for (ir, path) in program.modules[program.own..].iter().zip(&program.files[program.own..]) {
-            if ir.nominal_declarations.is_empty() && ir.enum_declarations.is_empty() {
-                continue;
-            }
+        let admitted = program.cacheable_bodies.iter().map(|(owner, _)| owner).collect();
+        let origins = program.files[program.own..].iter().zip(&program.sources[program.own..]);
+        for (ir, (path, text)) in program.modules[program.own..].iter_mut().zip(origins) {
             let Ok(source) = Path::new(path).strip_prefix(&project) else {
                 continue;
             };
             let source = source.to_string_lossy();
-            let Some(current) = checked.get(source.as_ref()) else {
-                continue;
-            };
-            if current.digest.frame.is_none() {
-                layouts.publish(&source, ir, current.digest.value.clone(), output, &mut recorded)?;
-            } else if let Some(namespace) = reference_for(&self.references, &source)
-                && current.digest.matches(namespace)
-                && let Some(layout) = layouts.read(&source, namespace)
+            if let Some(current) = checked.get_mut(source.as_ref())
+                && let Some(preparation) = current.preparation.take()
             {
-                admit_layouts(ir, layout, &mut recorded);
+                layouts.publish(
+                    &source,
+                    (ir, text),
+                    &admitted,
+                    current.digest.value.clone(),
+                    preparation,
+                    output,
+                    &mut recorded,
+                )?;
+                continue;
             }
+            let deferred = program.deferred_namespaces.remove(ir.module_id.path());
+            if let Some(namespace) = reference_for(&self.references, &source)
+                && (deferred.is_some()
+                    || checked
+                        .get(source.as_ref())
+                        .is_some_and(|current| current.digest.matches(namespace)))
+                && let Some(planning) = layouts.select(&source, namespace)?
+            {
+                if needs_layouts(ir) {
+                    admit_layouts(ir, &planning, &mut recorded)?;
+                }
+                let rebound = Arc::new(program.rebound_calls.remove(Path::new(path)).unwrap_or_default());
+                recorded.select_plan_frames(ir.module_id.path(), planning.clone(), Arc::clone(&rebound))?;
+                if let Some(namespace) = deferred {
+                    let executable = super::namespace_preparation::SelectedExecutable {
+                        namespace,
+                        rebindings: rebound,
+                        planning,
+                    };
+                    recorded.select_executable(ir.module_id.path().to_owned(), Arc::new(executable))?;
+                }
+            } else if deferred.is_some() {
+                return Err(format!("selected namespace `{source}` has no authenticated Plan facts"));
+            }
+        }
+        if !program.deferred_namespaces.is_empty() {
+            return Err("selected executable namespaces are outside the current authored sources".into());
         }
         Ok(Arc::new(recorded))
     }
@@ -495,7 +620,9 @@ impl NamespacePages {
             else {
                 return;
             };
-            Arc::make_mut(&mut selected.header).interface = interface;
+            if let Some(header) = &mut selected.header {
+                Arc::make_mut(header).interface = interface;
+            }
         }
         selected.authored = None;
         self.keep(source.to_owned(), selected, || {
@@ -505,6 +632,7 @@ impl NamespacePages {
 
     /// Preserve the available authored bytes under the same bound, after giving decoded bodies first admission.
     pub(super) fn settle(&self) {
+        self.keep_planning();
         let pending = self
             .checked
             .lock()
@@ -517,19 +645,44 @@ impl NamespacePages {
         }
     }
 
+    /// Move the previous planning views into the reader without retaining a second mapping directory.
+    fn take_planning(&self) -> Option<PlanningFrames> {
+        let scope = self.scope.as_ref()?;
+        let mut resident = RESIDENT.lock().ok()?;
+        let held = resident.as_mut().filter(|held| &held.scope == scope)?;
+        Some(std::mem::take(&mut held.planning))
+    }
+
+    /// Settle the verified views used this activation beside the namespace cache for the same program.
+    fn keep_planning(&self) {
+        if let (Some(scope), Some(planning)) = (&self.scope, self.access.as_ref().and_then(FrameAccess::take_planning))
+            && let Ok(mut resident) = RESIDENT.lock()
+            && let Some(held) = resident.as_mut().filter(|held| &held.scope == scope)
+        {
+            held.planning = planning;
+        }
+    }
+
     /// Hold `source`'s body in the resident cache of this program scope unless that would pass the namespace or byte
     /// bound; `body` is built only once it will be kept.
     fn keep(&self, source: String, selected: SelectedBody, body: impl FnOnce() -> ResidentBodyIr) {
         let Some(scope) = &self.scope else { return };
-        let Ok(mut resident) = RESIDENT.lock() else { return };
+        let Ok(mut resident) = RESIDENT.lock() else {
+            return;
+        };
         let Some(held) = resident.as_mut().filter(|held| &held.scope == scope) else {
             return;
         };
-        if held.values.len() >= RETAINED_NAMESPACES || held.wire_bytes + selected.wire_bytes > RETAINED_BODY_BYTES {
+        let previous = held.values.get(&source);
+        let replaced_bytes = previous.map_or(0, |held| held.selected.wire_bytes);
+        let next_bytes = held.wire_bytes - replaced_bytes;
+        if (previous.is_none() && held.values.len() >= RETAINED_NAMESPACES)
+            || selected.wire_bytes > RETAINED_BODY_BYTES.saturating_sub(next_bytes)
+        {
             return;
         }
         let body = body();
-        held.wire_bytes += selected.wire_bytes;
+        held.wire_bytes = next_bytes + selected.wire_bytes;
         match &body {
             ResidentBodyIr::Decoded(_) => tracing::trace!(target: "incan::invocation",
                 module = source.as_str(), wire_bytes = selected.wire_bytes, "kept decoded namespace Body IR"),
@@ -568,12 +721,6 @@ fn read_references(
 /// Report a schema refusal identically for both namespace transports.
 fn namespace_codec_error(error: internal_models::CodecFault) -> RecordAdapterFault {
     RecordAdapterFault::InvalidField(format!("graph namespace page refused: {error:?}"))
-}
-
-/// Decode a namespace's encoded Body IR module, reporting a refusal as an invalid graph namespace field.
-fn decode_namespace_body(bytes: &[u8]) -> Result<BodyIrModule, RecordAdapterFault> {
-    incan_semantics_core::executable_representation::decode_namespace_module(bytes)
-        .map_err(|error| RecordAdapterFault::InvalidField(format!("graph namespace Body IR refused: {error}")))
 }
 
 /// Read a complete namespace page staged by an Oven that did not offer store references.
@@ -667,19 +814,6 @@ fn admit_namespace(
         };
         lowering_inputs.push((id.clone(), witness));
     }
-    let mut package_roots = Vec::with_capacity(record.package_roots.len());
-    for encoded in record.package_roots {
-        let identity = incan_semantics_core::decode_incan_symbol_identity(&encoded)
-            .ok()
-            .flatten()
-            .filter(|identity| matches!(identity.origin, SymbolOrigin::Package { .. }))
-            .ok_or_else(|| {
-                incan_frontend::checker_records::RecordAdapterFault::InvalidField(
-                    "graph namespace has an invalid package declaration root".into(),
-                )
-            })?;
-        package_roots.push(identity);
-    }
     let call_reads = record
         .call_reads
         .into_iter()
@@ -699,8 +833,9 @@ fn admit_namespace(
             record.warnings.as_ref().map_or(&[][..], |bytes| bytes.0.as_bytes()),
         )?,
         interface: checked,
-        package_roots: package_roots.into(),
+        package_roots: super::namespace_admission::checked_package_roots(record.package_roots)?,
         lowering_inputs: lowering_inputs.into(),
+        planning: None,
     });
     Ok(Some((
         GraphNamespaceRecord { header, body_ir },
@@ -732,22 +867,34 @@ pub(super) fn frame_reference(
     }
 }
 
-/// Drop the namespace bodies this worker keeps, as an idle worker does; the next request reads them again.
-pub(crate) fn release_resident() {
-    if let Ok(mut guard) = RESIDENT.lock() {
-        *guard = None;
+/// Release executable bodies and decoded interfaces on the idle turn. Keep the bounded verified planning frame
+/// ranges for the same project so an edit can reopen its companions without reading their unchanged payloads.
+pub(crate) fn release_idle_scratch() {
+    if let Ok(mut guard) = RESIDENT.lock()
+        && let Some(held) = guard.as_mut()
+    {
+        held.values = HashMap::new();
+        held.wire_bytes = 0;
+        held.installed_interfaces = Arc::default();
     }
 }
 
-/// The namespace bodies this worker keeps for its program and the wire bytes they were read from.
-pub(crate) fn resident_inventory() -> (usize, u64) {
-    RESIDENT
+/// Count resident bodies with their wire sizes, and the mapped planning frames with their heap metadata sizes.
+pub(crate) fn resident_inventory() -> [(&'static str, usize, u64); 2] {
+    let ((bodies, body_bytes), (pages, page_bytes)) = RESIDENT
         .lock()
         .ok()
         .and_then(|guard| {
-            guard
-                .as_ref()
-                .map(|bodies| (bodies.values.len(), recorded_length(bodies.wire_bytes)))
+            guard.as_ref().map(|bodies| {
+                (
+                    (bodies.values.len(), recorded_length(bodies.wire_bytes)),
+                    bodies.planning.inventory(),
+                )
+            })
         })
-        .unwrap_or((0, 0))
+        .unwrap_or_default();
+    [
+        ("namespace bodies", bodies, body_bytes),
+        ("namespace planning frame metadata", pages, page_bytes),
+    ]
 }

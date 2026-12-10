@@ -31,9 +31,9 @@ pub(super) fn scanned_operator(operator: BinaryOp) -> Option<OperatorId> {
 }
 
 /// Return the builtin capability that supplies this comparison.
-fn comparison_requirement(operator: OperatorId) -> Option<DeriveId> {
+pub(in crate::typechecker) fn comparison_requirement(operator: OperatorId) -> Option<DeriveId> {
     match operator {
-        OperatorId::EqEq | OperatorId::NotEq => Some(DeriveId::PartialEq),
+        OperatorId::EqEq | OperatorId::NotEq | OperatorId::In => Some(DeriveId::PartialEq),
         OperatorId::Lt | OperatorId::LtEq | OperatorId::Gt | OperatorId::GtEq => Some(DeriveId::PartialOrd),
         _ => None,
     }
@@ -64,6 +64,14 @@ pub(in crate::typechecker) fn operator_requirement_refusal(
     operator: OperatorId,
     span: Span,
 ) -> CompileError {
+    if operator == OperatorId::In {
+        return CompileError::type_error(
+            format!(
+                "Call to `{callee}` requires type argument {argument} to provide `PartialEq` for list membership on `{parameter}`"
+            ),
+            span,
+        );
+    }
     CompileError::type_error(
         format!(
             "Call to `{callee}` requires type argument {argument} to support `{}` for `{parameter}`",
@@ -118,6 +126,9 @@ impl TypeChecker {
             return true;
         }
         if let Some(required) = comparison_requirement(operator) {
+            if operator == OperatorId::In && matches!(ty, ResolvedType::Function(..)) {
+                return false;
+            }
             return !matches!(self.derive_support(ty, required), DeriveSupport::Missing(_));
         }
         match operator {

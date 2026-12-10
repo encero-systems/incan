@@ -1,0 +1,18 @@
+# behavior: a user-defined slice hook does not inherit the access behavior of a builtin slice
+# expect-diagnostic: INCAN-T0123
+
+
+class Shelf with Sliceable[int]:
+    pub values: list[int]
+
+    def __getslice__(self, start: Option[int], end: Option[int], step: Option[int]) -> list[int]:
+        return self.values
+
+
+def count(shelf: Borrowed[Shelf], proof: Owned[int] = 0) -> int:
+    return len(shelf[1:])
+
+
+def main() -> None:
+    shelf = Shelf(values=[1, 2])
+    println(count(shelf))

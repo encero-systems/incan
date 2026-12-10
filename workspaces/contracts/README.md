@@ -34,7 +34,9 @@ workspaces/contracts/
     <name>/loaf.toml         project case: a complete project; the header is in src/main.incn
 ```
 
-Every entry in an area is one of those shapes, and an empty area is refused. A family directory may hold a `README.md`; nothing else but areas. Hidden entries are skipped. Names are lowercase letters, digits and `_`, starting with a letter or `_`. A testing case is one file named `test_<subject>.incn`; it runs from the project's `tests/` directory. A library case is a project.
+Every authored entry in an area is one of those shapes, and an empty area is refused. A family directory may hold a `README.md` and area directories. Discovery skips hidden entries and removed case directories whose only visible child is `target/`. Names are lowercase letters, digits and `_`, starting with a letter or `_`. A testing case is one file named `test_<subject>.incn` and runs from the project's `tests/` directory. A library case is a project.
+
+The ownership project cases declare the shared Loaf at `fixtures/.shared/drop_probe` as a relative path dependency in `loaf.toml`. When a project declares a path dependency outside its own folder, the runner stages the project and the dependency together in the case's scratch directory, preserving their relative layout. The runner names and refuses a declared path that leaves the fixtures tree.
 
 Each case gets its own working directory in scratch: a single-file or module case gets a minimal `loaf.toml` (`[project.scripts] main = "src/main.incn"`), and a project case is copied as it is. Compatible programs in `behavior` and `interop` share compilation in a generated project, with each program in its own module. The unit explicitly selects those modules' checked main identities. Canonical entry lowering handles synchronous, async, integer and Result entries, and rustc's standard `Termination` implementation reports the selected result. Each selected case still runs in a fresh process in its own working directory. The dispatcher emits nothing, and its selector does not appear in the program's arguments. A refused compilation, or one that emits output needing individual attribution, is split recursively; singleton cases use their original compilation path.
 
@@ -64,7 +66,7 @@ The header is the unbroken run of `#` comment lines at the top of the program.
 | --- | --- |
 | `# behavior: <one line>` | What the case proves. Required, once. |
 | `# retires: <path>.rs::<fn>` | The retired test the case replaces. Repeatable. |
-| `# expect-stdout:` | The whole stdout, one indented line per line. Exact; an empty block means nothing is printed. A line may hold one placeholder: `<duration>` matches a printed number of seconds such as `0.00s`, and `<version>` a release version such as `0.6.0-dev.14`, so a case holds for the seed of a release as well as its candidate. |
+| `# expect-stdout:` | The whole stdout, one indented line per line. Exact; an empty block means nothing is printed. A line may hold one placeholder: `<duration>` matches a printed number of seconds such as `0.00s`, and `<version>` a release version such as `0.6.0-dev.15`, so a case holds for the seed of a release as well as its candidate. |
 | `# expect-stdout-contains:` | Lines that must each appear as a whole stdout line, with the same placeholders. Not with `expect-stdout`. |
 | `# expect-stderr:` | The whole stderr, one indented line per line, in order. It uses the same line matcher and placeholders as `expect-stdout`. An empty block means nothing is printed. |
 | `# expect-stderr-contains:` | Substrings that must each appear in stderr. |
@@ -107,5 +109,7 @@ incan run workspaces/contracts/src/main.incn -- INCAN workspaces/contracts/fixtu
 Graph exports are captured to scratch files and decoded one record at a time. The runner retains the declaration identities, generated helper sites, Rust call links, files and optional process observations that its assertions use. A streaming canonical digest covers every record, including discarded payloads, so JSON/JSONL parity and source-edit checks still compare complete exports. The graph cases also reject copied dependency records and exercise chunk boundaries, split UTF-8, escaped delimiters and malformed framing.
 
 For installed verification, pinned release bundles, and the committed PASS-key regression gate, see [Verify an installed release toolchain](release-ci.md).
+
+Use `--plan-operands PRODUCER` to compare the whole and keyed native-interface records for the selected executable cases. Build `src/contract_plan_operands.incn` from the Oven workspace with the installed compiler and supply that executable as `PRODUCER`. Each `PLAN` row records equality, the first differing byte and both digests, or the reason the case cannot be compared. With an explicit `--scratch` directory, both compiler reports remain available for inspection.
 
 Set `CONTRACT_TIMINGS=1` to print elapsed milliseconds for each child invocation, each case comparison and each family. Family timings include discovery, execution and comparison, with the units Oven reported compiling or reusing. A batched case's comparison excludes its earlier execution; invocation timings name the case project or shared compilation project. These observations leave commands, expectations and verdicts unchanged.

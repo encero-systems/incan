@@ -55,6 +55,7 @@ use crate::{
     SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
 };
 
+mod accesses;
 mod bodies;
 mod callable_values;
 mod callees;
@@ -67,6 +68,7 @@ mod patterns_and_formats;
 mod statements;
 mod values;
 
+pub use accesses::{OperandAccess, OperandUse, StorageAccess};
 use bodies::render_runtime_requirement;
 pub use bodies::{
     Body, CheckedInputParameter, CheckedInputProfile, CheckedOwnedInitializer, ExplicitInputBinding, NativeAttribute,
@@ -105,9 +107,9 @@ use nominal_declarations::is_rust_identifier;
 pub use nominal_declarations::{
     ClassInheritance, FieldMetadata, ImplementedTrait, LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX,
     NominalDeclaration, PrimitiveTraitAdapter, TraitAdoption, TraitFieldImplementation, TraitImplementation,
-    TraitTypeArgument, ValidatedConstructor, constructed_rust_field_items, held_rust_items, native_carrier_nominal,
-    native_nominal_item, native_nominal_module, native_opaque_name, native_opaque_nominal, nominal_carrier_key,
-    record_held_rust_items, rust_item_identity,
+    TraitTypeArgument, ValidatedConstructor, constructed_rust_field_items, constructed_rust_items, held_rust_items,
+    native_carrier_nominal, native_nominal_item, native_nominal_module, native_opaque_name, native_opaque_nominal,
+    nominal_carrier_key, record_held_rust_items, resolve_constructed_rust_fields, rust_item_identity,
 };
 use operations::render_type_arguments;
 pub use operations::{

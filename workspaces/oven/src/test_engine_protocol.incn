@@ -86,7 +86,7 @@ pub def test_a_frame_read_waits_when_the_peer_would_block_between_parts() -> Res
 
 def read_split_frame(reader: Connection) -> Result[None, str]:
     """Own an accepted connection on another thread and finish its interrupted frame read there."""
-    mut connection = reader
+    connection = reader
     connection.poll_reads()?
     frame = connection.read_part(64, 64)?
     assert len(frame) == 64 and frame[0] == 97u8 and frame[16] == 97u8
@@ -881,7 +881,7 @@ def check_collection_before_selection() -> Result[None, str]:
             handle,
             root.joinpath("console").0,
             receipts,
-            Some(captured.epoch),
+            captured.epoch,
             "collection-proof",
             Some(captured.selected),
         )?

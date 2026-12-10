@@ -3,19 +3,24 @@
 from pub::incan_platform.directory_retention import (
     RetainedRuntimeReceipt,
     portable_tree_digest,
+    portable_tree_digest_replacing,
     read_retained_runtime_receipt,
     retain_directory,
     retained_runtime,
     root_stamp,
     verify_retained_runtime,
 )
+from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
+from rust::std::env::consts import OS
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.path_components import names_no_entry
 from frozen_inputs import Document
 from home_paths import home
 from json_fields import required_text
-from observation import observe
+from observation import file_digest, observe
 from toolchain_types import InstalledCompiler, InstalledRuntime
 from pub::incan_platform.error_text import io_result
 
@@ -30,31 +35,57 @@ model RuntimeLayout:
 
     source: Path
     digest: str
+    dispatch: Option[tuple[str, Path]] = None
 
 
-pub def retain_install_runtime(source: Path, directory: Path) -> Result[RetainedRuntimeReceipt, str]:
-    """Select an authenticated release handoff or retain the complete configured local distribution."""
+pub def retain_install_runtime(
+    source: Path, directory: Path, dispatch: Option[str],
+) -> Result[RetainedRuntimeReceipt, str]:
+    """Retain the pinned distribution with the bundle's Darwin standard library, when supplied."""
     carrier = home()?
-    if let Some(mut receipt) = read_retained_runtime_receipt(carrier.0, source.0, directory.parent().0)?:
-        # The release claims this home's install root before the installer reserves its private generation.
-        receipt.install_scope = directory.0
-        return Ok(receipt)
-    digest = portable_tree_digest(source.0)?
-    layout = RuntimeLayout(source=source, digest=digest)
+    scope = directory.parent().0
+    asset = directory.joinpath(DISPATCH_LIBRARY)
+    mut layout = RuntimeLayout(source=source, digest="")
+    match dispatch:
+        Some(expected) =>
+            if OS != "macos" or asset.is_symlink() or not asset.is_file():
+                return Err(f"{asset.0}: expected a regular macOS Rust standard library")
+            if file_digest(asset)? != expected:
+                return Err(f"{asset.0}: shared Rust library digest differs from the toolchain manifest")
+            # A release still authenticates the relocated distribution that supplies the other runtime members.
+            _ = read_retained_runtime_receipt(carrier.0, source.0, scope)?
+            member = darwin_std_member(source.0)?
+            layout.digest = portable_tree_digest_replacing(source.0, member, asset.0)?
+            layout.dispatch = Some((member, asset))
+        None =>
+            if asset.exists() or asset.is_symlink():
+                return Err(f"{asset.0}: shared Rust library has no toolchain manifest digest")
+            if let Some(mut receipt) = read_retained_runtime_receipt(carrier.0, source.0, scope)?:
+                # The release claims this home's install root before the installer reserves its private generation.
+                receipt.install_scope = directory.0
+                return Ok(receipt)
+            layout.digest = portable_tree_digest(source.0)?
     generation = retain_directory[RuntimeLayout](
         carrier.joinpath(LOCAL_CACHE).0,
-        digest,
+        layout.digest,
         layout,
         copy_runtime,
         verify_runtime,
     )?
-    return retained_runtime(generation, LOCAL_MEMBER, digest, directory.0)
+    return retained_runtime(generation, LOCAL_MEMBER, layout.digest, directory.0)
 
 
 def copy_runtime(stage: str, layout: Borrowed[RuntimeLayout]) -> Result[None, str]:
     """Prepare the verified distribution under the ordinary retained member name."""
     destination = Path(stage).joinpath(LOCAL_MEMBER)
     _ = io_result(layout.source.copy(destination, true, true))?
+    if let Some((member, asset)) = layout.dispatch:
+        library = destination.joinpath(member)
+        # A release's source runtime is read-only. Only this privately copied directory needs to be writable.
+        directory = library.parent()
+        set_permissions(directory.0, Permissions.from_mode(493)).map_err((error) => f"{directory.0}: {error}")?
+        io_result(library.unlink())?
+        _ = io_result(asset.copy(library, true, true))?
     return Ok(None)
 
 
@@ -127,7 +158,7 @@ pub def installed_runtime(
             None => ""
             Some(value) => value.as_str().unwrap_or("")
         if schema.startswith("incan.installed-rust-runtime/"):
-            if selected != None:
+            if selected is not None:
                 return Err(f"{document.path}: duplicate installed Rust runtime")
             selected = Some(decode_runtime(toolchain, document, schema)?)
     return Ok(selected)

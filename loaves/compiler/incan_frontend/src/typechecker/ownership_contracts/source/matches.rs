@@ -6,12 +6,54 @@ use std::collections::{BTreeMap, BTreeSet};
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
-use super::{Builder, Event, Path, Place, Root, Unavailable};
+use super::retained_results::RetainedResult;
+use super::{Access, Builder, Event, LoanId, Path, Place, Projection, Root, Unavailable};
 use crate::ast::{
     BindingKind, CallArg, Expr, ListEntry, Literal, MatchArm, MatchBody, Pattern, PatternArg, Span, Spanned,
     TupleUnpackStmt,
 };
 use crate::symbols::ResolvedType;
+
+/// Frontiers after a pattern succeeds and fails, plus any aliases scoped to the successful branch.
+pub(super) type ConditionEdges = (Vec<usize>, Vec<usize>, Vec<CanonicalSymbolId>);
+
+/// How a continuing match arm supplies its selected result.
+#[derive(Clone, Copy)]
+pub(super) enum MatchUse<'a> {
+    /// Only the arm's effects are observed.
+    Statement,
+    /// The classified payload is transferred to the destination.
+    Bind(&'a CanonicalSymbolId),
+    /// The classified payload is read through the subject's loan and copied to the destination.
+    Copy(&'a CanonicalSymbolId),
+    /// Each selected result transfers or copies into its checked storage type.
+    Store(&'a ResolvedType),
+}
+
+/// One evaluation of a pattern's subject and the dependencies any selected payload retains.
+struct PatternSource {
+    place: Option<Path>,
+    loans: Vec<LoanId>,
+    in_place: bool,
+}
+
+/// Scoped aliases and moves whose arm has to pass a guard before taking the payload.
+#[derive(Default)]
+struct PatternArm {
+    aliases: Vec<CanonicalSymbolId>,
+    dependents: BTreeMap<CanonicalSymbolId, Vec<LoanId>>,
+    guarded: bool,
+    guarded_reads: Vec<(Span, Path)>,
+}
+
+/// A checked match subject retains exactly one source route for every arm.
+enum MatchSource {
+    Ordinary(PatternSource),
+    View(Path, usize),
+    Aggregate(Path, usize),
+    Native(Vec<LoanId>, usize),
+    Independent,
+}
 
 /// A local still holding a carried call: the payload carrying its view, and how many loops enclose its binding.
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +72,253 @@ pub(super) struct CarrierState {
 }
 
 impl Builder<'_> {
+    /// Evaluate a pattern condition on both paths and initialize bindings only on the successful path.
+    pub(super) fn pattern_condition(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        value: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<ConditionEdges, Unavailable> {
+        if let Some(edges) = self.dictionary_condition(pattern, value, incoming.clone())? {
+            return Ok(edges);
+        }
+        let (unmatched, source) = self.match_source(value, incoming, true)?;
+        if !self.prospective && matches!(&source, MatchSource::Ordinary(source) if source.loans.is_empty()) {
+            self.require_source_profile(Unavailable {
+                span: pattern.span,
+                reason: "pattern condition dependency".into(),
+            })?;
+        }
+        let mut arm = PatternArm::default();
+        let matched = self.match_arm_pattern(pattern, &source, &mut arm, unmatched.clone())?;
+        Ok((matched, unmatched, arm.aliases))
+    }
+
+    /// Existing executable loan proofs may follow a subject whose storage already carries checked dependencies.
+    fn pattern_subject_retains_loans(&mut self, value: &Spanned<Expr>) -> Result<bool, Unavailable> {
+        if self.graph.dependent_locals.is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .optional_place(value)?
+            .is_some_and(|place| !self.graph.stored_dependencies(&place.place).is_empty()))
+    }
+
+    /// Read the checked subject once and preserve the dependencies held by its storage or returned value.
+    fn pattern_source(
+        &mut self,
+        value: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, PatternSource), Unavailable> {
+        let in_place = self.checker.type_info.match_scrutinee_is_changed_in_place(value.span)
+            && self
+                .checker
+                .type_info
+                .expr_type(value.span)
+                .is_some_and(|ty| ty.union_members().is_none());
+        let place = self.optional_place(value)?;
+        let RetainedResult { incoming, loans } = if let Some(place) = &place {
+            let loans = self.graph.stored_dependencies(&place.place).to_vec();
+            let incoming = self.access_place_expression(value, place.clone(), incoming, Access::Read)?;
+            RetainedResult { incoming, loans }
+        } else {
+            self.evaluate_input_value(value, incoming, false)?
+        };
+        Ok((incoming, PatternSource { place, loans, in_place }))
+    }
+
+    /// Use checked pattern shapes to read the selected storage and initialize each name with its source dependencies.
+    /// In-place writes use the checker's recorded scrutinee permission, and record a loan of the selected projection.
+    fn project_pattern(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        source: PatternProjection<'_>,
+        fresh: bool,
+        arm: &mut PatternArm,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        match &pattern.node {
+            Pattern::Wildcard | Pattern::Literal(_) => Ok(incoming),
+            Pattern::Binding(name) | Pattern::MutBinding(name) => {
+                self.project_pattern_binding(pattern, name, &source, fresh, arm, incoming)
+            }
+            Pattern::Group(inner) => self.project_pattern(inner, source, fresh, arm, incoming),
+            Pattern::Tuple(elements) => elements
+                .iter()
+                .enumerate()
+                .try_fold(incoming, |incoming, (index, item)| {
+                    let part = source.projected(Projection::TupleSlot(index));
+                    self.project_pattern(item, part, fresh, arm, incoming)
+                }),
+            Pattern::Constructor(constructor, arguments) => {
+                arguments
+                    .iter()
+                    .enumerate()
+                    .try_fold(incoming, |incoming, (index, argument)| {
+                        let (projection, item) = match argument {
+                            PatternArg::Positional(item) => (Projection::TupleSlot(index), item),
+                            PatternArg::Named(name, item) => {
+                                let field = self
+                                    .checker
+                                    .type_info
+                                    .pattern_field_projection(constructor.span, name)
+                                    .ok_or(Unavailable {
+                                        span: name.span,
+                                        reason: "pattern field lacks checked stored identity".into(),
+                                    })?;
+                                (field, item)
+                            }
+                        };
+                        self.project_pattern(item, source.projected(projection), fresh, arm, incoming)
+                    })
+            }
+            Pattern::Or(items) => {
+                let mut outgoing = Vec::new();
+                let aliases = arm.aliases.len();
+                for item in items {
+                    outgoing.extend(self.project_pattern(item, source.clone(), fresh, arm, incoming.clone())?);
+                    if arm.aliases.len() != aliases {
+                        // Distinct successful alternatives can name different writable places. A scoped alias
+                        // requires one exact place even though the checker gives the alternatives one name.
+                        return Err(Unavailable {
+                            span: pattern.span,
+                            reason: "writable pattern alternatives need an exact shared projection".into(),
+                        });
+                    }
+                }
+                Ok(outgoing)
+            }
+        }
+    }
+
+    /// Register the checked name, read its slot, and retain its inherited dependencies through its last use.
+    fn project_pattern_binding(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        name: &str,
+        source: &PatternProjection<'_>,
+        fresh: bool,
+        arm: &mut PatternArm,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let binding = self
+            .checker
+            .type_info
+            .resolved_write_identity(pattern.span, name)
+            .cloned()
+            .ok_or(Unavailable {
+                span: pattern.span,
+                reason: "missing checked match binding".into(),
+            })?;
+        incoming = self.initialize_pattern_binding(&binding, pattern.span, fresh, incoming)?;
+        let Some(place) = &source.place else {
+            Self::stage_pattern_dependencies(arm, binding, source.loans, pattern.span)?;
+            return Ok(incoming);
+        };
+        let binding_span = binding.declaration_span;
+        incoming = self.event(
+            incoming,
+            Event::Access {
+                place: place.place.clone(),
+                access: Access::Read,
+                through: place.through,
+            },
+            binding_span,
+        );
+        if self.prospective && source.in_place && self.binding_is_writable(pattern.span, name) {
+            let loan = self.call_loan(place.clone(), true, true, pattern.span);
+            let path = Path {
+                place: place.place.clone(),
+                through: Some(loan),
+            };
+            self.view_arm_binding(name, pattern.span, &path)?;
+            arm.aliases.push(binding);
+            return Ok(self.event(incoming, Event::Borrow(loan), pattern.span));
+        }
+        let ty = self.checker.type_info.expr_type(pattern.span).ok_or(Unavailable {
+            span: pattern.span,
+            reason: "pattern binding has no checked type".into(),
+        })?;
+        if !source.in_place && (matches!(ty, ResolvedType::RefMut(_)) || !self.source_can_copy(ty)) {
+            if arm.guarded {
+                arm.guarded_reads.push((binding_span, place.clone()));
+            } else {
+                self.graph.pattern_reads.insert(incoming[0], binding_span);
+            }
+        }
+        let mut loans = source.loans.to_vec();
+        loans.extend(place.through);
+        if source.loans.is_empty() && place.through.is_some() {
+            self.pattern_read_dependencies.insert(binding.clone());
+        }
+        Self::stage_pattern_dependencies(arm, binding, &loans, pattern.span)?;
+        Ok(incoming)
+    }
+
+    /// Alternate writes of one checked binding can carry the same subject loans. Different loans would require a
+    /// path-dependent binding, so the graph leaves that shape unresolved.
+    fn stage_pattern_dependencies(
+        arm: &mut PatternArm,
+        binding: CanonicalSymbolId,
+        loans: &[LoanId],
+        span: Span,
+    ) -> Result<(), Unavailable> {
+        if loans.is_empty() {
+            return Ok(());
+        }
+        if let Some(previous) = arm.dependents.get(&binding) {
+            if previous != loans {
+                return Err(Unavailable {
+                    span,
+                    reason: "pattern binding has incompatible source dependencies".into(),
+                });
+            }
+        } else {
+            arm.dependents.insert(binding, loans.to_vec());
+        }
+        Ok(())
+    }
+
+    /// Give each arm binding its own dependent loans after its alternatives join and before its guard reads it.
+    fn bind_pattern_dependencies(
+        &mut self,
+        arm: &mut PatternArm,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        for (binding, parents) in std::mem::take(&mut arm.dependents) {
+            let result = self.carry_result(parents, binding.declaration_span, incoming)?;
+            self.graph.dependent_locals.insert(binding, result.loans);
+            incoming = result.incoming;
+        }
+        Ok(incoming)
+    }
+
+    /// Keep a move that the settled guarded pattern takes on its successful path only.
+    fn after_pattern_guard(&mut self, arm: &mut PatternArm, mut incoming: Vec<usize>) -> Vec<usize> {
+        for (span, place) in arm.guarded_reads.drain(..) {
+            incoming = self.event(
+                incoming,
+                Event::Access {
+                    place: place.place,
+                    access: Access::Read,
+                    through: place.through,
+                },
+                span,
+            );
+            self.graph.pattern_reads.insert(incoming[0], span);
+        }
+        incoming
+    }
+
+    /// Read the pattern declaration's checked permission rather than deriving access from its syntax.
+    fn binding_is_writable(&self, span: Span, name: &str) -> bool {
+        self.checker
+            .type_info
+            .resolved_write_identity(span, name)
+            .and_then(|identity| self.locals.get(identity))
+            .is_some_and(|permission| permission.writable)
+    }
+
     /// The carrier bookkeeping as it stands, for a branch point.
     pub(super) fn carrier_state(&self) -> CarrierState {
         CarrierState {
@@ -118,53 +407,18 @@ impl Builder<'_> {
         &mut self,
         scrutinee: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
-        assignment_payload: Option<&CanonicalSymbolId>,
+        usage: MatchUse<'_>,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        if let Some(outgoing) = self.dictionary_match(scrutinee, arms, incoming.clone())? {
+        if let Some(outgoing) = self.dictionary_match(scrutinee, arms, usage, incoming.clone())? {
             return Ok(outgoing);
         }
-        let mut native = None;
-        let mut aggregate = None;
-        let relation = self.call_relation(scrutinee)?;
-        let carried = relation.as_ref().and_then(|relation| relation.carried);
-        let aggregate_component = relation
-            .as_ref()
-            .filter(|relation| relation.carried.is_none())
-            .and_then(|relation| relation.component.first().copied());
-        let (evaluated, view) = if let Some(payload) = carried {
-            let relation = relation.ok_or(Unavailable {
-                span: scrutinee.span,
-                reason: "returned view call has no checked relation".into(),
-            })?;
-            let (evaluated, path) = self.evaluate_view_call(scrutinee, relation, incoming)?;
-            (evaluated, Some((path, payload)))
-        } else if let Some(payload) = aggregate_component {
-            let relation = relation.ok_or(Unavailable {
-                span: scrutinee.span,
-                reason: "aggregate view call has no checked relation".into(),
-            })?;
-            let (evaluated, path) = self.evaluate_view_call(scrutinee, relation, incoming)?;
-            aggregate = Some((path, payload));
-            (evaluated, None)
-        } else if let Some((identity, carrier)) = self.bound_carrier(scrutinee) {
-            let (evaluated, path) = self.take_bound_view(scrutinee, identity, incoming)?;
-            if carrier.stores_reference {
-                aggregate = Some((path, carrier.payload));
-                (evaluated, None)
-            } else {
-                (evaluated, Some((path, carrier.payload)))
-            }
-        } else if self.is_taken_carrier(scrutinee) {
-            return Err(super::taken_carrier(scrutinee.span));
-        } else if let Some(relation) = self.native_result_relation(scrutinee)?
-            && let Some(payload) = relation.carried
-        {
-            let (evaluated, loans) = self.evaluate_native_result(scrutinee, &relation, incoming)?;
-            native = Some((loans, payload));
-            (evaluated, None)
+        // A copied payload reads its subject through the declaration's loan, and its one arm reads the payload at
+        // once, so the binding needs no loan of its own.
+        let (evaluated, subject) = if matches!(usage, MatchUse::Copy(_)) {
+            (self.expression(scrutinee, incoming, false)?, MatchSource::Independent)
         } else {
-            (self.owned_match_scrutinee(scrutinee, incoming)?, None)
+            self.match_source(scrutinee, incoming, false)?
         };
         let mut outgoing = Vec::new();
         let mut remaining = evaluated;
@@ -173,55 +427,24 @@ impl Builder<'_> {
         let mut ends = Vec::new();
         for arm in arms {
             self.restore_carrier_state(&entry);
-            let mut arm_input = remaining.clone();
-            let binding = view.as_ref().and_then(|(path, payload)| {
-                super::super::builtins::carried_view_binding(&arm.node.pattern, *payload).map(|binding| (path, binding))
-            });
-            match binding {
-                Some((path, (name, span))) => self.view_arm_binding(name, span, path)?,
-                None => {
-                    let independent = view.is_none() && aggregate.is_none() && native.is_none();
-                    arm_input = self.arm_binding(
-                        &arm.node.pattern,
-                        independent,
-                        independent && !self.loops.is_empty(),
-                        arm_input,
-                    )?;
-                    self.bind_match_payload_references(
-                        &arm.node.pattern,
-                        aggregate.as_ref(),
-                        native.as_ref().map(|(loans, payload)| (loans.as_slice(), *payload)),
-                    )?;
-                }
-            }
-            if let Some(payload) = assignment_payload {
+            let mut pattern_arm = PatternArm {
+                guarded: arm.node.guard.is_some(),
+                ..PatternArm::default()
+            };
+            let arm_input = self.match_arm_pattern(&arm.node.pattern, &subject, &mut pattern_arm, remaining.clone())?;
+            if let MatchUse::Bind(payload) | MatchUse::Copy(payload) = usage {
                 self.constrained.insert(Root::Binding(payload.clone()));
             }
             let arm_input = if let Some(guard) = &arm.node.guard {
                 let guarded = self.expression(guard, arm_input, false)?;
-                remaining = guarded.clone();
+                remaining.extend_from_slice(&guarded);
                 guarded
             } else {
                 arm_input
             };
-            let continuing = match &arm.node.body {
-                MatchBody::Expr(value) => self.expression(
-                    value,
-                    arm_input,
-                    assignment_payload
-                        .is_some_and(|payload| self.checker.type_info.resolved_identity(value.span) == Some(payload)),
-                )?,
-                MatchBody::Block(body) => {
-                    let continuing = self.block(body, arm_input)?;
-                    if assignment_payload.is_some() && !continuing.is_empty() {
-                        return Err(Unavailable {
-                            span: arm.span,
-                            reason: "classified match fallback arm does not terminate".into(),
-                        });
-                    }
-                    continuing
-                }
-            };
+            let arm_input = self.after_pattern_guard(&mut pattern_arm, arm_input);
+            let continuing = self.match_arm_body(arm, usage, arm_input)?;
+            self.leave_pattern_bindings(&pattern_arm.aliases);
             if !continuing.is_empty() {
                 ends.push(self.carrier_state());
             }
@@ -231,28 +454,132 @@ impl Builder<'_> {
         Ok(outgoing)
     }
 
-    /// Bind physical reference payloads to their checked source loans while the corresponding arm is active.
-    fn bind_match_payload_references(
+    /// Project the selected arm into the checked destination, or evaluate only its effects in statement position.
+    pub(super) fn match_arm_body(
+        &mut self,
+        arm: &Spanned<MatchArm>,
+        usage: MatchUse<'_>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        match (&arm.node.body, usage) {
+            (MatchBody::Expr(value), MatchUse::Store(destination)) => self.stored_value(value, destination, incoming),
+            (MatchBody::Expr(value), MatchUse::Bind(payload)) => self.expression(
+                value,
+                incoming,
+                self.checker.type_info.resolved_identity(value.span) == Some(payload),
+            ),
+            (MatchBody::Expr(value), MatchUse::Statement | MatchUse::Copy(_)) => {
+                self.expression(value, incoming, false)
+            }
+            (MatchBody::Block(body), _) => {
+                let continuing = self.block(body, incoming)?;
+                if matches!(usage, MatchUse::Bind(_) | MatchUse::Copy(_)) && !continuing.is_empty() {
+                    return Err(Unavailable {
+                        span: arm.span,
+                        reason: "classified match fallback arm does not terminate".into(),
+                    });
+                }
+                Ok(continuing)
+            }
+        }
+    }
+
+    /// Evaluate the subject and select its checked storage, view, or physical carrier once for all arms.
+    fn match_source(
+        &mut self,
+        scrutinee: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        condition: bool,
+    ) -> Result<(Vec<usize>, MatchSource), Unavailable> {
+        if let Some(relation) = self.call_relation(scrutinee)? {
+            if let Some(payload) = relation.carried {
+                let (evaluated, path) = self.evaluate_view_call(scrutinee, relation, incoming)?;
+                return Ok((evaluated, MatchSource::View(path, payload)));
+            }
+            if let Some(&payload) = relation.component.first() {
+                let (evaluated, path) = self.evaluate_view_call(scrutinee, relation, incoming)?;
+                return Ok((evaluated, MatchSource::Aggregate(path, payload)));
+            }
+        }
+        if let Some((identity, carrier)) = self.bound_carrier(scrutinee) {
+            let (evaluated, path) = self.take_bound_view(scrutinee, identity, incoming)?;
+            let source = if carrier.stores_reference {
+                MatchSource::Aggregate(path, carrier.payload)
+            } else {
+                MatchSource::View(path, carrier.payload)
+            };
+            return Ok((evaluated, source));
+        }
+        if self.is_taken_carrier(scrutinee) {
+            return Err(super::taken_carrier(scrutinee.span));
+        }
+        if let Some(relation) = self.native_result_relation(scrutinee)?
+            && let Some(payload) = relation.carried_payload()
+        {
+            let (evaluated, loans) = self.evaluate_native_result(scrutinee, &relation, incoming)?;
+            return Ok((evaluated, MatchSource::Native(loans, payload)));
+        }
+        if condition || self.prospective || self.pattern_subject_retains_loans(scrutinee)? {
+            let (evaluated, source) = self.pattern_source(scrutinee, incoming)?;
+            return Ok((evaluated, MatchSource::Ordinary(source)));
+        }
+        Ok((
+            self.owned_match_scrutinee(scrutinee, incoming)?,
+            MatchSource::Independent,
+        ))
+    }
+
+    /// Initialize one arm using the subject's checked route. Existing physical references and place aliases share
+    /// the same checked binding identities as newly projected ordinary payloads.
+    fn match_arm_pattern(
         &mut self,
         pattern: &Spanned<Pattern>,
-        aggregate: Option<&(Path, usize)>,
-        native: Option<(&[super::LoanId], usize)>,
-    ) -> Result<(), Unavailable> {
-        if let Some((path, payload)) = aggregate
-            && let Some((name, span)) = super::super::builtins::carried_view_binding(pattern, *payload)
-        {
-            let loan = path.through.ok_or(Unavailable {
-                span,
-                reason: "aggregate match payload has no retained source loan".into(),
-            })?;
-            self.native_arm_binding(name, span, &[loan])?;
+        subject: &MatchSource,
+        arm: &mut PatternArm,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let fresh = !self.loops.is_empty();
+        match subject {
+            MatchSource::Ordinary(source) => {
+                let incoming = self.project_pattern(pattern, source.projection(), fresh, arm, incoming)?;
+                self.bind_pattern_dependencies(arm, incoming)
+            }
+            MatchSource::Independent => self.arm_binding(pattern, true, fresh, incoming),
+            MatchSource::View(path, payload) => {
+                if let Some((name, span)) = super::super::builtins::carried_view_binding(pattern, *payload) {
+                    self.view_arm_binding(name, span, path)?;
+                    if let Some(binding) = self.checker.type_info.resolved_write_identity(span, name) {
+                        arm.aliases.push(binding.clone());
+                    }
+                    Ok(incoming)
+                } else {
+                    self.arm_binding(pattern, false, false, incoming)
+                }
+            }
+            MatchSource::Aggregate(path, payload) => {
+                let loan = path.through.ok_or(Unavailable {
+                    span: pattern.span,
+                    reason: "aggregate match payload has no retained source loan".into(),
+                })?;
+                self.match_reference_pattern(pattern, *payload, &[loan], incoming)
+            }
+            MatchSource::Native(loans, payload) => self.match_reference_pattern(pattern, *payload, loans, incoming),
         }
-        if let Some((loans, payload)) = native
-            && let Some((name, span)) = super::super::builtins::carried_view_binding(pattern, payload)
-        {
+    }
+
+    /// Register an arm of a carrier whose payload physically stores the source references.
+    fn match_reference_pattern(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        payload: usize,
+        loans: &[LoanId],
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let incoming = self.arm_binding(pattern, false, false, incoming)?;
+        if let Some((name, span)) = super::super::builtins::carried_view_binding(pattern, payload) {
             self.native_arm_binding(name, span, loans)?;
         }
-        Ok(())
+        Ok(incoming)
     }
 
     /// A carried view's body returns the variant holding the view (`Ok` or `Some`, or `Err` for a view carried in the
@@ -605,15 +932,36 @@ impl Builder<'_> {
             span: unpack.value.span,
             reason: reason.into(),
         };
-        let relation = self
+        let Some(relation) = self
             .call_relation(&unpack.value)?
-            .filter(|_| self.tuple_carrier(&unpack.value))
-            .ok_or_else(|| unavailable("tuple unpacking needs checked aggregate dependency facts"))?;
-        let aggregate = relation.carried.is_none() && !relation.component.is_empty();
-        let carried = relation
-            .carried
-            .or_else(|| aggregate.then(|| relation.component[0]))
-            .ok_or_else(|| unavailable("tuple unpacking needs checked aggregate dependency facts"))?;
+            .filter(|relation| relation.carried.is_some() || !relation.component.is_empty())
+        else {
+            let source = self.optional_place(&unpack.value)?;
+            if let Some(source) = &source
+                && (self.prospective || !self.graph.stored_dependencies(&source.place).is_empty())
+                && unpack.names.len() == unpack.name_spans.len()
+                && unpack.names.iter().zip(&unpack.name_spans).all(|(name, &span)| {
+                    self.checker
+                        .type_info
+                        .resolved_write_identity(span, name)
+                        .is_some_and(|identity| identity.declaration_span == span)
+                })
+            {
+                return self.unpack_stored_slots(unpack, source, incoming);
+            }
+            return self.write_multiple_names(
+                &unpack.value,
+                &unpack.names,
+                &unpack.name_spans,
+                unpack.binding,
+                incoming,
+            );
+        };
+        if !self.tuple_carrier(&unpack.value) {
+            return Err(unavailable("tuple unpacking needs checked aggregate dependency facts"));
+        }
+        let aggregate = relation.carried.is_none();
+        let carried = relation.carried.unwrap_or_else(|| relation.component[0]);
         if unpack.binding == BindingKind::Reassign || unpack.names.len() != unpack.name_spans.len() {
             return Err(unavailable("unpacking a carried view needs new names"));
         }
@@ -648,6 +996,50 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
+    /// Read the tuple once and project each checked slot to its new binding. A noncopyable slot may transfer only
+    /// when the existing Body IR tuple binding takes it from its owner.
+    fn unpack_stored_slots(
+        &mut self,
+        unpack: &TupleUnpackStmt,
+        source: &Path,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let components = self
+            .checker
+            .type_info
+            .expr_type(unpack.value.span)
+            .and_then(ResolvedType::tuple_elements)
+            .filter(|types| types.len() == unpack.names.len())
+            .ok_or(Unavailable {
+                span: unpack.value.span,
+                reason: "unpacking lacks checked tuple slots".into(),
+            })?;
+        let loans = self.graph.stored_dependencies(&source.place).to_vec();
+        let mut incoming = self.access_place_expression(&unpack.value, source.clone(), incoming, Access::Read)?;
+        for (index, ((name, &span), ty)) in unpack.names.iter().zip(&unpack.name_spans).zip(components).enumerate() {
+            let mut slot = source.place.clone();
+            slot.projection.push(Projection::TupleSlot(index));
+            incoming = self.event(
+                incoming,
+                Event::Access {
+                    place: slot,
+                    access: Access::Read,
+                    through: source.through,
+                },
+                span,
+            );
+            if !self.source_can_copy(ty) {
+                self.graph.pattern_reads.insert(incoming[0], span);
+            }
+            if !loans.is_empty() {
+                let result = self.carry_result(loans.clone(), span, incoming)?;
+                self.native_arm_binding(name, span, &result.loans)?;
+                incoming = result.incoming;
+            }
+        }
+        self.write_names(&unpack.names, &unpack.name_spans, unpack.binding, incoming)
+    }
+
     /// Whether a call's checked result is a tuple, so the payload carrying its view is one of its elements.
     pub(super) fn tuple_carrier(&self, call: &Spanned<Expr>) -> bool {
         self.checker
@@ -674,7 +1066,7 @@ impl Builder<'_> {
                 }
                 Ok(incoming)
             }
-            _ => self.carrier_expression(scrutinee, incoming, !fresh_scrutinee(scrutinee)),
+            _ => self.expression(scrutinee, incoming, !fresh_scrutinee(scrutinee)),
         }
     }
 
@@ -735,23 +1127,7 @@ impl Builder<'_> {
                         span: pattern.span,
                         reason: "missing checked match binding".into(),
                     })?;
-                let place = self.root(&identity, pattern.span)?;
-                if fresh {
-                    // Entering this arm again initializes a new payload. The pattern write, like a for-loop
-                    // binding, is independent of whether the source allows assigning to the name later.
-                    let permission = self.graph.permissions.get_mut(&place.root).ok_or_else(unsupported)?;
-                    permission.writable = true;
-                    incoming = self.event(
-                        incoming,
-                        super::Event::Access {
-                            place,
-                            access: super::Access::Replace,
-                            through: None,
-                        },
-                        pattern.span,
-                    );
-                }
-                Ok(incoming)
+                self.initialize_pattern_binding(&identity, pattern.span, fresh, incoming)
             }
             Pattern::Group(inner) if independent => self.arm_binding(inner, true, fresh, incoming),
             Pattern::Tuple(elements) if independent => {
@@ -793,6 +1169,69 @@ impl Builder<'_> {
                 Ok(incoming)
             }
             _ => Err(unsupported()),
+        }
+    }
+
+    /// Register the binding's checked storage. Reentering an arm in a loop initializes a new payload,
+    /// independently of whether the source allows writing to the binding later.
+    fn initialize_pattern_binding(
+        &mut self,
+        identity: &CanonicalSymbolId,
+        span: Span,
+        fresh: bool,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let place = self.root(identity, span)?;
+        if !fresh {
+            return Ok(incoming);
+        }
+        let permission = self.graph.permissions.get_mut(&place.root).ok_or(Unavailable {
+            span,
+            reason: "pattern binding has no checked place permission".into(),
+        })?;
+        permission.writable = true;
+        Ok(self.event(
+            incoming,
+            Event::Access {
+                place,
+                access: Access::Replace,
+                through: None,
+            },
+            span,
+        ))
+    }
+}
+
+/// A checked path through the subject, borrowing the subject's one inventory of retained loans.
+#[derive(Clone)]
+struct PatternProjection<'a> {
+    place: Option<Path>,
+    loans: &'a [LoanId],
+    in_place: bool,
+}
+
+impl PatternSource {
+    /// Start projecting the subject at its root.
+    fn projection(&self) -> PatternProjection<'_> {
+        PatternProjection {
+            place: self.place.clone(),
+            loans: &self.loans,
+            in_place: self.in_place,
+        }
+    }
+}
+
+impl<'a> PatternProjection<'a> {
+    /// Descend to one component while keeping the parent value's retained dependencies.
+    fn projected(&self, projection: Projection) -> Self {
+        let place = self.place.clone().map(|mut path| {
+            path.place.projection.push(projection);
+            path
+        });
+        Self {
+            place,
+            loans: self.loans,
+            in_place: self.in_place,
         }
     }
 }

@@ -1,0 +1,128 @@
+"""Settle scalar lowering demand and its plan products in the caller's graph transaction."""
+
+from pub::incan_mir_plan import LoweringDemands, LoweringEvent, decode_plan_function_record
+from pub::incan_platform.store import Snapshot, Transaction
+from pub::incan_platform.trace import enter_producer, finish_producer
+from pub::internal_models import CompiledBodyFallback, CompiledNamespaceValue, ProducerRank, ProducerStage
+from pub::internal_models.records import ReadScope, RecordKey, encode_record_key
+from compiler_body_keys import body_key
+from compiler_graph_records import EditCutoff, prepare_evaluation
+from compiler_lowering_order import LoweringOrders
+from compiler_lowering_sources import LoweringBody, lowering_event_source
+from compiler_plan_modules import StagedPlan, staged_plan
+from compiler_plan_reads import PlanReads
+from compiler_plan_values import carried_lowering_demand
+from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
+from unit import UnitDescription
+
+
+pub model StagedScalarLowering:
+    """The scalar products, their module members, and work observed in this transaction."""
+
+    pub keys: list[RecordKey] = []
+    pub plans: list[StagedPlan] = []
+    pub namespace: int = 0
+    pub evaluations: int = 0
+    pub reuses: int = 0
+
+
+pub def stage_scalar_lowering(
+    mut prepared: Transaction,
+    mut source: PreparedBodyRecordSource,
+    mut orders: LoweringOrders,
+    scope: ReadScope,
+    selected: Option[Snapshot],
+    cutoff: EditCutoff,
+    unit: UnitDescription,
+    origin: str,
+    events: list[LoweringEvent],
+    bodies: Dict[str, LoweringBody],
+    rechecked: list[str],
+    fallbacks: list[CompiledBodyFallback],
+    namespaces: list[CompiledNamespaceValue],
+    plan_reads: PlanReads,
+) -> Result[StagedScalarLowering, str]:
+    """Stage scalar suppliers before the entry binding or native interface reads them."""
+    namespace_files = [namespace.module for namespace in namespaces]
+    mut member_inputs: Dict[str, tuple[str, str]] = {}
+    for namespace in namespaces:
+        for witness in namespace.member_witnesses:
+            if len(witness) != 3 or witness[0] in member_inputs:
+                return Err("ambiguous compiled namespace member in the lowering request")
+            member_inputs[witness[0]] = (namespace.module, witness[1])
+    mut demands = LoweringDemands.new()
+    mut staged = StagedScalarLowering()
+    # Scalar demand and plan suppliers settle before the entry-binding contribution reads main's demand.
+    for event in events:
+        if event.role == "entry":
+            continue
+        event_identity = event.identity
+        witness = match lowering_event_source(
+            source,
+            orders,
+            selected,
+            cutoff,
+            unit,
+            origin,
+            event,
+            bodies,
+            rechecked,
+            fallbacks,
+            namespace_files,
+            member_inputs,
+        )?:
+            Some(value) => value
+            None => continue
+
+        key = event.key
+        function = event.function
+        product = event.product
+        identity = witness.identity
+        position = witness.order
+        if position.rank > staged.namespace:
+            staged.namespace = position.rank
+        demand_key = body_key("lowering-demand", origin, identity, function, key)
+        plan_key = body_key("plan-function", origin, identity, "body:" + function, key)
+        mut demand_value: bytes = b""
+        mut expected_digest = ""
+        mut carried: Option[tuple[bytes, str]] = None
+        if event.reused:
+            carried = carried_lowering_demand(selected, plan_key, demand_key, product, plan_reads)?
+        match carried:
+            Some(value) =>
+                demand_value = value[0]
+                expected_digest = value[1]
+                staged.reuses += 1
+            None =>
+                attempt = enter_producer("oven", "lowering-demand", identity, key)
+                record = decode_plan_function_record(product)?
+                demand_value = demands.encode(record.inputs, record.function)?
+                finish_producer(attempt, "produced")
+                staged.evaluations += 1
+        demand_receipt = source.receipt(scope, demand_key, witness.body_reads, position.evidence)?
+        _ = prepare_evaluation(
+            prepared,
+            "lowering-demand-" + identity,
+            ProducerRank(namespace=position.rank, stage=ProducerStage.LoweringDemand, dependency=0),
+            demand_value,
+            demand_receipt,
+            expected_value_digest=expected_digest,
+        )?
+        source.add(encode_record_key(demand_key)?, demand_value)
+        plan_receipt = source.receipt(
+            scope,
+            plan_key,
+            [prepared_product_request(demand_key)] + witness.signature_reads,
+            position.evidence,
+        )?
+        _ = prepare_evaluation(
+            prepared,
+            "plan-function-" + identity,
+            ProducerRank(namespace=position.rank, stage=ProducerStage.PlanFunction, dependency=0),
+            product,
+            plan_receipt,
+        )?
+        source.add(encode_record_key(plan_key)?, product)
+        staged.keys.append(plan_key)
+        staged.plans.append(staged_plan(witness.module, event, identity, event_identity, function, key, plan_key, position)?)
+    return Ok(staged)

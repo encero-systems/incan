@@ -146,6 +146,9 @@ impl TypeChecker {
         while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = base_ty {
             base_ty = *inner;
         }
+        if let Some(settled) = self.settled_empty_collection_receiver(base) {
+            base_ty = settled;
+        }
         let index_ty = self.check_expr(index);
         if let Some(never) = Self::never_after_operands([&base_ty, &index_ty]) {
             return never;
@@ -191,6 +194,17 @@ impl TypeChecker {
             };
         }
 
+        self.checked_index_result(base_ty, index, index_ty, span)
+    }
+
+    /// Check the selected language index hook against the receiver's settled key and element types.
+    fn checked_index_result(
+        &mut self,
+        base_ty: ResolvedType,
+        index: &Spanned<Expr>,
+        index_ty: ResolvedType,
+        span: Span,
+    ) -> ResolvedType {
         match base_ty {
             ResolvedType::Generic(name, args) => match collection_type_id(name.as_str()) {
                 Some(CollectionTypeId::List) if !args.is_empty() => {
@@ -335,6 +349,7 @@ impl TypeChecker {
         span: Span,
     ) -> ResolvedType {
         let base_ty = self.check_expr(base);
+        let base_ty = self.settled_empty_collection_receiver(base).unwrap_or(base_ty);
 
         let start_ty = slice.start.as_ref().map(|s| self.check_expr(s));
         let end_ty = slice.end.as_ref().map(|e| self.check_expr(e));
@@ -378,20 +393,7 @@ impl TypeChecker {
                     ResolvedType::Unknown
                 })
             }
-            ResolvedType::Generic(name, args) => match collection_type_id(name.as_str()) {
-                Some(CollectionTypeId::List) => {
-                    // Validate slice bounds/step for lists as well (indices must be int-like).
-                    self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
-                    self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
-                    self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
-                    ResolvedType::Generic(collection_name(CollectionTypeId::List).to_string(), args)
-                }
-                _ => self.refuse_unsliceable(ResolvedType::Generic(name, args), span),
-            },
-            ty if matches!(ty, ResolvedType::Str | ResolvedType::Bytes)
-                || is_frozen_str(&ty)
-                || is_frozen_bytes(&ty) =>
-            {
+            ty if self.is_builtin_text_slice_base(&ty) || matches!(ty, ResolvedType::Bytes) || is_frozen_bytes(&ty) => {
                 // Reuse the already checked components so their diagnostics retain their original spans.
                 self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
                 self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
@@ -402,10 +404,30 @@ impl TypeChecker {
                     ResolvedType::Str
                 }
             }
+            ResolvedType::Generic(name, args) => match collection_type_id(name.as_str()) {
+                Some(CollectionTypeId::List) => {
+                    // Validate slice bounds/step for lists as well (indices must be int-like).
+                    self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
+                    self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
+                    self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
+                    ResolvedType::Generic(collection_name(CollectionTypeId::List).to_string(), args)
+                }
+                _ => self.refuse_unsliceable(ResolvedType::Generic(name, args), span),
+            },
             // The sliced value's own check left it untyped; that check owns the diagnostic.
             ResolvedType::Unknown => ResolvedType::Unknown,
             ty => self.refuse_unsliceable(ty, span),
         }
+    }
+
+    /// Recognize the checker type of a builtin text slice receiver. An explicit ownership mode changes access to
+    /// text storage, while slicing reads that storage and produces a new runtime string.
+    pub(in crate::typechecker) fn is_builtin_text_slice_base(&self, ty: &ResolvedType) -> bool {
+        if let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+            return matches!(inner.as_ref(), ResolvedType::Str);
+        }
+        let value = self.explicit_ownership_value_type_ref(ty).unwrap_or(ty);
+        matches!(value, ResolvedType::Str) || is_frozen_str(value)
     }
 
     /// Refuse slice syntax on a value whose type defines no slicing (#3885): a dict, a set, a tuple, an `Option`, a

@@ -328,6 +328,7 @@ impl TypeChecker {
         self.source_import_targets.clear();
         self.surface_context = SurfaceContext::from_program(program);
         self.supertrait_closure.clear();
+        self.source_iterator_initializers.clear();
         self.enter_nominal_declaring_module(program);
         if !preserve_dependency_semantics {
             self.clear_nominal_declaring_modules();
@@ -469,13 +470,20 @@ impl TypeChecker {
         if scope.is_none_or(|scope| scope == self.symbols.next_scope_index()) {
             return self.type_info.reused_callable_bodies.contains_key(&span);
         }
+        self.discard_callable_body(span);
+        false
+    }
+
+    /// Drop a refused scalar replay before checking the current body under the validated declaration.
+    pub(in crate::typechecker) fn discard_callable_body(&mut self, span: Span) {
+        self.callable_final_record_reuse.remove(&span);
+        self.selected_local_records.remove(&span);
         self.type_info.reused_callable_scopes.remove(&span);
         if let Some(body) = self.type_info.reused_callable_bodies.remove(&span) {
             self.type_info
                 .reused_callable_contexts
                 .retain(|(_, owner, _)| Some(owner) != body.canonical.as_ref());
         }
-        false
     }
 
     /// Retain layout and trait facts after body checking without publishing a nominal snapshot yet. Native module
@@ -541,7 +549,6 @@ impl TypeChecker {
             self.publish_checked_nominal_scope();
             self.publish_rust_storage_types(program);
             self.type_info.body_ir_newtypes = native_newtype_facts::project(program, &self.type_info);
-            self.publish_body_ir_empty_lists();
             self.checking_nominal_scope.get_mut().take();
             if let Err(error) = self.loaves.validate_demands() {
                 return Err(vec![CompileError::type_error(error.to_string(), Span::default())]);

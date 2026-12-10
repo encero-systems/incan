@@ -309,7 +309,7 @@ fn assert_lookalike_joinpaths_are_refused(
             route,
             &checker,
             "owned_child",
-            "call result needs retained dependency facts",
+            "temporary argument needs retained dependency facts",
         )?;
     }
 
@@ -325,7 +325,7 @@ fn assert_lookalike_joinpaths_are_refused(
             route,
             &checker,
             "owned_child",
-            "call result needs retained dependency facts",
+            "temporary argument needs retained dependency facts",
         )?;
     }
 
@@ -341,7 +341,7 @@ fn assert_lookalike_joinpaths_are_refused(
             route,
             &checker,
             "owned_child",
-            "call result needs retained dependency facts",
+            "temporary argument needs retained dependency facts",
         )?;
     }
     Ok(())
@@ -782,7 +782,7 @@ fn assert_user_map_err_is_refused() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// A `map_err` whose receiver is a returned view has no selected explicit input access facts and stays refused.
+/// A selected `map_err` stays refused when its returned-view receiver has no retained dependency proof.
 fn assert_returned_view_map_err_is_refused() -> Result<(), Box<dyn std::error::Error>> {
     let view_source = "def result_view(value: Borrowed[Result[int, str]], marker: Owned[int] = 0) -> Borrowed[Result[int, str]] from value:\n    return value\n\ndef mapped_view(value: Borrowed[Result[int, str]], proof: Owned[int] = 0) -> Result[int, int]:\n    return result_view(value).map_err((_) => 1)\n";
     let view_program = parsed(view_source)?;
@@ -803,7 +803,7 @@ fn assert_returned_view_map_err_is_refused() -> Result<(), Box<dyn std::error::E
     };
     assert_eq!(
         view_unavailable.reason,
-        "call has no selected explicit input access facts"
+        "selected Result.map_err receiver needs checked retained dependency facts"
     );
     assert_eq!(
         view_source.get(view_unavailable.span.start..view_unavailable.span.end),

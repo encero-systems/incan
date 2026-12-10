@@ -1,5 +1,6 @@
 [dependencies]
 internal_models = { loaf = "internal_models", path = "../internal_models" }
+internal_models_native = { loaf = "internal_models_native", path = "../internal_models_native" }
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../../kernel/incan_loaf_names" }
 postcard = { default-features = false, features = ["use-std"], loaf = "crates-io/postcard", version = "1.1" }
 hex = { loaf = "crates-io/hex", version = "0.4.3" }
@@ -8,7 +9,7 @@ incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 incan_semantics_stdlib = { loaf = "incan_semantics_stdlib", path = "../incan_semantics_stdlib" }
 incan_syntax = { loaf = "incan_syntax", path = "../../kernel/incan_syntax" }
-incan_vocab = { loaf = "incan_vocab", path = "../../kernel/incan_vocab", version = "0.6.0-dev.14" }
+incan_vocab = { loaf = "incan_vocab", path = "../../kernel/incan_vocab", version = "0.6.0-dev.15" }
 snap = { loaf = "crates-io/snap", version = "1.1" }
 quote = { loaf = "crates-io/quote", version = "1.0" }
 semver = { loaf = "crates-io/semver", version = "1.0.27" }
@@ -25,7 +26,7 @@ description = "The Incan compiler frontend: parsed modules, symbols, the typeche
 license = "Apache-2.0"
 name = "incan_frontend"
 private = true
-version = "0.6.0-dev.14"
+version = "0.6.0-dev.15"
 
 [rust]
 edition = "2024"

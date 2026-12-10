@@ -12,7 +12,6 @@ from compiler_body_fallbacks import (
     retained_namespace_event,
 )
 from compiler_body_keys import body_key
-from compiler_executable_metadata import predecessor_owner_metadata
 from compiler_executable_scopes import ExecutableScopeInputs
 from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_key, root
 from compiler_graph_records import EditCutoff
@@ -52,6 +51,7 @@ pub def add_fresh_lowering_witnesses(
     fresh: list[CompiledBodyValue],
     unit: UnitDescription,
     origin: str,
+    project_sources: Borrowed[Dict[str, str]],
     orders: Borrowed[LoweringOrders],
     scopes: Borrowed[ExecutableScopeInputs],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
@@ -75,17 +75,14 @@ pub def add_fresh_lowering_witnesses(
             match dependency_span_key(projections, dependency, editable_packages)?:
                 Some(key) => signatures.append(key)
                 None => pass
-            match dependency_signature_key(projections, unit, origin, dependency, editable_packages)?:
+            match dependency_signature_key(projections, project_sources, dependency)?:
                 Some(key) =>
                     signatures.append(key)
                     signatures.append(signature_scope_key(key))
                 None => pass
-        header = match value.identity in scopes.owners:
-            true => scopes.owners[value.identity]
-            false => predecessor_owner_metadata(value.body_ir)?
-
-        if header.identity != value.identity:
-            return Err("graph-eligible Body IR disagrees with its stable owner")
+        if value.identity not in scopes.owners:
+            return Err("graph-eligible Body IR has no authenticated owner header")
+        header = scopes.owners[value.identity]
         witnesses.append(
             LoweringBody(
                 identity=value.identity,

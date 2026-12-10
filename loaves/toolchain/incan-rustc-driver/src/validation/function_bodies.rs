@@ -9,8 +9,9 @@ use super::{
 };
 
 /// Check the parameter-local convention and all nodes in one function. Exact scalar inputs borrow caller
-/// storage; return types keep their separate lifetime and representation gate. Validated future boxing frames also
-/// admit the exact native inputs whose loans their constructor lifetime retains.
+/// storage, and the native signature query binds erased input loans for the duration of the call. A borrowed
+/// result needs its own retained relationship. Validated future boxing frames also admit the exact native inputs
+/// whose loans their constructor lifetime retains.
 pub(super) fn validate_function(
     plan: &Plan,
     function: &Function,
@@ -21,11 +22,9 @@ pub(super) fn validate_function(
         Some(carrier) => crate::declarations::standard_carrier(carrier).1,
         None => vec![function.return_type.clone()],
     };
-    if outputs
-        .iter()
-        .chain(function.parameters.iter().map(|parameter| &parameter.ty))
-        .any(|ty| borrowed_aliases.type_holds_borrow(plan, ty))
+    if outputs.iter().any(|ty| borrowed_aliases.type_holds_borrow(plan, ty))
         && function.signature_lifetimes.is_empty()
+        && function.generic_loans.is_empty()
     {
         return Err(invalid(
             function,

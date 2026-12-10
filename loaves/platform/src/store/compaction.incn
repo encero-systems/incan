@@ -8,9 +8,11 @@ from crate.store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment,
 from crate.store import sync_pages
 from crate.store.index import Entry, Location, build, entries as index_entries
 from crate.store.index import PageWriter, install_pack, installed_reference, page_directory
-from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, place_synced, remove_tree
-from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Encoded, Write, encoded_frames, leaf_entries
+from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, remove_tree
+from crate.store.failure_kind import StoreFailure
+from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, FrameIndex, Write, encoded_frames, leaf_entries
 from crate.store.path import StorePath as Path
+from crate.store.segment_reads import begin_segment_reads, end_segment_reads
 
 # ---- Compaction ----
 
@@ -23,6 +25,14 @@ pub def compact(root: Path) -> Result[Snapshot, StoreError]:
     The base's bytes and each index root depend only on those contents, so equal contents always give a byte-identical
     base and the same roots.
     """
+    begin_segment_reads()
+    result = compact_scoped(root)
+    end_segment_reads()
+    return result
+
+
+def compact_scoped(root: Path) -> Result[Snapshot, StoreError]:
+    """Publish the rewritten layout while its frame reads share their segment owners."""
     ensure_directory(root.joinpath("locks"))?
     held = root
         .joinpath("locks")
@@ -41,15 +51,14 @@ pub def compact(root: Path) -> Result[Snapshot, StoreError]:
             Vec.push(writes, write)
         per_view[entry.view] = held_writes
     staged = root.joinpath("staging").joinpath(f"compact-{id()}")
-    encoded = encoded_frames(writes)?
+    data, encoded = encoded_frames(writes)?
     base = staged.joinpath("base.seg")
-    place_synced(base, encoded.data)?
-    name = install_segment(root, encoded.data, base)?
+    name = install_segment(root, base, data)?
     ensure_directory(page_directory(root))?
     writer = PageWriter()
     mut built: list[ViewRoot] = []
     for entry in latest.views.as_ref():
-        held_encoded = encoded_frames(per_view[entry.view])?
+        _, held_encoded = encoded_frames(per_view[entry.view])?
         relocated = in_key_order(relocate(leaf_entries(held_encoded, name), encoded))
         built.append(ViewRoot(view=entry.view, root=build(writer, relocated).map_err(index_failure)?))
     pack = install_pack(root, writer, staged.joinpath("pages")).map_err(index_failure)?
@@ -63,16 +72,16 @@ pub def compact(root: Path) -> Result[Snapshot, StoreError]:
 def leaf_write(root: Path, leaf: Entry) -> Result[Write, StoreError]:
     """The write a leaf entry's frame records."""
     match leaf.location:
-        None => return Err(failure("integrity", "index", "inner entry in a leaf"))
+        None => return Err(failure(StoreFailure.Integrity, "index", "inner entry in a leaf"))
         Some(location) =>
             match read_frame(root, leaf.key, location)?:
                 Lookup.Found(value) =>
                     return Ok(Write(key=leaf.key, kind=KIND_VALUE, value=owned(value), expect=EXPECT_ANY))
                 Lookup.Deleted => return Ok(Write(key=leaf.key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY))
-                Lookup.Absent => return Err(failure("integrity", "index", "leaf without a frame"))
+                Lookup.Absent => return Err(failure(StoreFailure.Integrity, "index", "leaf without a frame"))
 
 
-def relocate(entries: list[Entry], base: Encoded) -> list[Entry]:
+def relocate(entries: list[Entry], base: FrameIndex) -> list[Entry]:
     """A view's leaf entries pointed at the frames of the same key and digest in the base segment."""
     mut by_frame: Dict[str, int] = {}
     for position in range(len(base.keys)):

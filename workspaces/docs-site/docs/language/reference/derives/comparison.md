@@ -2,21 +2,23 @@
 
 This page specifies `Eq`, `PartialEq`, `Ord`, `PartialOrd` and `Hash`, and the types a `set` element or `dict` key may have. The derive catalog and the automatic derives are in [Derives and traits](../derives_and_traits.md).
 
-A comparison operator is available on a type through a derive below, an adopted trait, or the operator's own dunder. An operator the type does not provide is refused (`INCAN-T0001`), and so is a derive on a type that does not meet its **Requires** entry.
+A comparison operator is available through a derive below, an adopted trait, or a dunder the left operand's type declares or inherits. A dunder accepts its declared operand type and yields its declared return type. In an inherited method, `Self` names the receiving class in parameters and results. The signatures below apply to trait implementations. An operator the type does not provide is refused (`INCAN-T0001`), and so is a derive on a type that does not meet its **Requires** entry. See [Custom behavior](custom_behavior.md#dunders) for operator signatures.
+
+A type that declares or inherits `__eq__` or `__ne__` cannot derive `Eq`, `PartialEq`, or `Ord` (`INCAN-T0001`). A type that declares or inherits `__lt__`, `__le__`, `__gt__`, or `__ge__` cannot derive `Ord` or `PartialOrd` (`INCAN-T0001`). These rules also apply to `@rust.derive(...)`. A refusal for an inherited dunder names the class that declares it.
 
 ## Eq
 
 - **Provides**: `==` and `!=`. A type that implements `Eq` and `Hash` can be a `set` element or `dict` key.
-- **Provided by**: `@derive(Eq)` or `@derive(Ord)`; `Eq` or `Ord` in `@rust.derive(...)`; adopting `std.derives.comparison.Eq` and defining `__eq__`; adopting `std.derives.comparison.Ord` and defining `__eq__` and `__lt__`; a fieldless or value `enum`, or an `enum` whose payloads have the automatic `Eq` shapes listed under [automatic derives](../derives_and_traits.md#automatic-derives).
-- **Behavior**: two values are equal when every field is equal.
-- **Dunder**: `__eq__(self, other: Self) -> bool` defines `==`, and `__ne__(self, other: Self) -> bool` defines `!=`. Adopting `Eq` supplies `__ne__` as `not self.__eq__(other)`.
-- **Requires**: every field type implements `Eq`. A type does not both define `__eq__` and derive `Eq` (`INCAN-T0001`).
+- **Provided by**: `@derive(Eq)` or `@derive(Ord)`; `Eq` or `Ord` in `@rust.derive(...)`; adopting `std.derives.comparison.Eq` and defining `__eq__`; adopting `std.derives.comparison.Ord` and defining `__eq__` and `__lt__`; a fieldless or value `enum` with automatic equality, or an `enum` whose payloads have the `Eq` shapes listed under [automatic derives](../derives_and_traits.md#automatic-derives). An `enum` with an operator-only `__eq__` does not get automatic equality.
+- **Behavior**: derived equality holds when every field is equal. Authored equality uses `__eq__`.
+- **Dunder**: `__eq__(self, other: Self) -> bool` defines `==`, and `__ne__(self, other: Self) -> bool` defines `!=`. Adopting `Eq` supplies `__ne__` as `not self.__eq__(other)`. With an operator-only `__eq__`, `!=` requires its own `__ne__`.
+- **Requires**: every field type implements `Eq`.
 
 ## PartialEq
 
 - **Provides**: `==` and `!=`.
-- **Provided by**: `@derive(PartialEq)`; `PartialEq` in `@rust.derive(...)`; `Eq` and `Ord`, which imply it; a `__eq__` method; every `enum` whose payload types are numbers, `bool`, `str` or `bytes`, or a `list`, `set`, `dict`, `Option`, `Result` or tuple of those.
-- **Behavior**: two values are equal when every field is equal.
+- **Provided by**: `@derive(PartialEq)`; `PartialEq` in `@rust.derive(...)`; `Eq` and `Ord`, which imply it; a `__eq__(self, other: Self) -> bool` method; an `enum` with automatic equality whose payload types are numbers, `bool`, `str` or `bytes`, or a `list`, `set`, `dict`, `Option`, `Result` or tuple of those.
+- **Behavior**: derived equality holds when every field is equal. Authored equality uses `__eq__`. List membership (`value in values` and `value not in values`) compares each tested stored element against `value`, as `values.count(value)` does. Each comparison supplies the searched value explicitly. When `__eq__` takes ownership of that operand, each comparison receives its own copy. Membership is refused for a searched value that cannot be copied in this case.
 - **Dunder**: as for `Eq`.
 - **Requires**: every field type implements `PartialEq`.
 
@@ -24,18 +26,20 @@ A comparison operator is available on a type through a derive below, an adopted 
 
 - **Provides**: `<`, `<=`, `>` and `>=`, `sorted(values)` of a `list` of the type, and what `Eq` provides.
 - **Provided by**: `@derive(Ord)`; `Ord` in `@rust.derive(...)`; adopting `std.derives.comparison.Ord` and defining `__eq__` and `__lt__`.
-- **Behavior**: values compare field by field, in declaration order.
+- **Behavior**: derived ordering compares fields in declaration order. Authored ordering uses its declared comparison methods.
 - **Dunder**: `__lt__`, `__le__`, `__gt__` and `__ge__`, each `(self, other: Self) -> bool`, define `<`, `<=`, `>` and `>=`. Adopting `Ord` supplies `__le__`, `__gt__` and `__ge__` from `__lt__` and `__eq__`.
-- **Requires**: every field type implements `Ord`. A type does not both define `__lt__` and derive `Ord` (`INCAN-T0001`).
+- **Requires**: every field type implements `Ord`.
 - **Refused**: `sorted(values)` over a `list` whose element type does not implement `Ord` (`INCAN-T0001`).
 
 ## PartialOrd
 
 - **Provides**: `<`, `<=`, `>` and `>=`.
 - **Provided by**: `@derive(PartialEq, PartialOrd)`; `PartialOrd` in `@rust.derive(...)`; `Ord`, which implies it.
-- **Behavior**: values compare field by field, in declaration order.
+- **Behavior**: derived ordering compares fields in declaration order.
 - **Dunder**: as for `Ord`.
-- **Requires**: `PartialEq`, through a derive or `__eq__`; every field type implements `PartialOrd`.
+- **Requires**: `PartialEq`, through a derive or `__eq__(self, other: Self) -> bool`; every field type implements `PartialOrd`.
+
+A comparison dunder with an operand type other than `Self` or a return type other than `bool` supplies only the named operator. Generic comparison bounds and derived comparisons of fields require their standard comparison traits. Membership in a list or frozen collection requires `PartialEq` of the element or key. List `contains(value)`, `count(value)`, and `index(value)` require `PartialEq` of the element.
 
 ## Hash
 
@@ -87,7 +91,7 @@ def unique[T](items: list[T]) -> set[T]:
 def main() -> None:
     labels: set[Label] = {Label.A}        # accepted
     keys: set[UserKey] = {UserKey(id=1)}  # accepted
-    tags: set[Tag] = {Tag.A}              # refused: Tag does not implement Eq and Hash (INCAN-T0114)
+    tags: set[Tag] = {Tag.A}              # refused: Tag does not implement Hash (INCAN-T0114)
     seen = unique([Label.A])              # accepted
     kinds = unique([Tag.A])               # refused: unique uses T as a set element (INCAN-T0114)
 ```

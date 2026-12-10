@@ -22,10 +22,11 @@ pub(super) fn append_local_expressions(target: &mut ExpressionArtifacts, mut loc
 /// Consume all expressions fields into the compatibility view; field additions require an explicit ownership choice.
 pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: ExpressionArtifacts) {
     let ExpressionArtifacts {
+        vocabulary_helper_tokens,
         body_ir_open_calls,
         body_ir_open_values,
         body_ir_open_bindings,
-        body_ir_empty_list_requirements,
+        body_ir_empty_collection_requirements,
         body_ir_callable_name_reads,
         body_ir_expr_types,
         body_ir_binding_types,
@@ -46,12 +47,13 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         source_targets,
         local_partial_method_targets,
     } = local;
+    target.vocabulary_helper_tokens.extend(vocabulary_helper_tokens);
     target.body_ir_open_calls.extend(body_ir_open_calls);
     target.body_ir_open_values.extend(body_ir_open_values);
     target.body_ir_open_bindings.extend(body_ir_open_bindings);
     target
-        .body_ir_empty_list_requirements
-        .extend(body_ir_empty_list_requirements);
+        .body_ir_empty_collection_requirements
+        .extend(body_ir_empty_collection_requirements);
     target.body_ir_callable_name_reads.extend(body_ir_callable_name_reads);
     target.body_ir_expr_types.extend(body_ir_expr_types);
     target.body_ir_binding_types.extend(body_ir_binding_types);
@@ -122,6 +124,7 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         resolved_builtin_method_calls,
         fixed_unpack_plans,
         call_site_monomorph_type_args,
+        membership_operand_checks,
         isinstance_targets,
         call_site_callable_params,
         race_arm_binding_types,
@@ -180,6 +183,7 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
     target
         .call_site_monomorph_type_args
         .extend(call_site_monomorph_type_args);
+    target.membership_operand_checks.extend(membership_operand_checks);
     target.isinstance_targets.extend(isinstance_targets);
     target.call_site_callable_params.extend(call_site_callable_params);
     target.race_arm_binding_types.extend(race_arm_binding_types);
@@ -203,6 +207,7 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
 pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolArtifacts) {
     let ProtocolArtifacts {
         explicit_input_calls,
+        call_input_overlaps,
         native_input_contracts,
         explicit_local_modes,
         explicit_input_flow,
@@ -217,6 +222,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
         loan_free_scrutinees,
     } = local;
     target.explicit_input_calls.extend(explicit_input_calls);
+    target.call_input_overlaps.extend(call_input_overlaps);
     target.native_input_contracts.extend(native_input_contracts);
     target.explicit_local_modes.extend(explicit_local_modes);
     target.explicit_input_flow.extend(explicit_input_flow);

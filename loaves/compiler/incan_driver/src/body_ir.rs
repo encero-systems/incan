@@ -1,17 +1,37 @@
 //! Shared checked source-to-Body-IR construction for compilation, inspection and editor analysis.
 
-use crate::session::{CompilationAnalysis, CompilationSession};
+use crate::session::{CompilationAnalysis, CompilationSession, DeferredNamespace, RetainedNamespace};
 use crate::unit::UnitKind;
-use incan_frontend::body_ir::{ContextModules, DependencyCallTargets, ProviderCatalogError, ProviderOperationCatalog};
+use crate::{diagnostics::CliDiagnosticFailure, error::CliError};
+use incan_frontend::body_ir::{
+    CallRebindings, ContextModules, DependencyCallTargets, ProviderCatalogError, ProviderOperationCatalog,
+    apply_body_call_rebindings,
+};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeCheckInfo;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
+
+mod callable_inputs;
+pub(crate) use callable_inputs::CallableInputChecks;
+
+/// Invocation-local call locator changes by the source file whose retained namespace consumed the locators.
+pub type NamespaceRebindings = BTreeMap<PathBuf, CallRebindings>;
+
+/// Native preparation's selected executable handles and locator updates, separate from its declaration tables.
+#[derive(Default)]
+pub struct CompilationNamespacePlan {
+    /// Invocation-local imported call displacements by source file.
+    pub rebindings: NamespaceRebindings,
+    /// Independently authenticated executable handles by authored module identity.
+    pub executables: BTreeMap<String, DeferredNamespace>,
+}
 
 /// Maximum source components lowered at once inside one compiler invocation.
 ///
@@ -54,12 +74,21 @@ pub enum BodyIrError {
     /// The dependency Loaves cannot supply a requested declaration's executable module.
     #[error("{0}")]
     LoafDeclaration(#[source] incan_frontend::executable_resolution::ExecutableResolutionError),
+    /// A source use requires a callable's input to lend a value that the selected frame cannot lend.
+    #[error("source callable input check refused")]
+    CallableInputs(Box<crate::diagnostics::CliDiagnosticFailure>),
+    /// The selected graph could not supply a namespace's authenticated executable frame.
+    #[error("retained namespace Body IR refused")]
+    NamespaceBody(Box<crate::diagnostics::CliDiagnosticFailure>),
 }
 
 impl From<BodyIrError> for String {
     /// Render a Body IR failure as the message a String-reporting driver stage carries.
     fn from(error: BodyIrError) -> Self {
-        error.to_string()
+        match error {
+            BodyIrError::NamespaceBody(failure) => failure.render_human(),
+            error => error.to_string(),
+        }
     }
 }
 
@@ -81,29 +110,29 @@ pub fn lower_authored_modules(
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
 ) -> Result<(), BodyIrError> {
-    let namespaces = modules
-        .iter()
-        .map(|module| analysis.namespace_body_by_path.get(&module.file_path).cloned())
-        .collect();
+    let namespaces = analysis
+        .read_admitted_namespace_bodies(modules)
+        .map_err(|failure| BodyIrError::NamespaceBody(Box::new(failure)))?;
     lower_with_namespaces(modules, analysis, session, bodies, namespaces).map(|_| ())
 }
 
-/// Lower the active compilation, transferring its admitted namespace bodies into the output.
-/// Other consumers may still inspect the checked facts and lowering witnesses in `analysis`.
+/// Assemble the active compilation. The native plan route uses admitted declaration projections and holds the
+/// executable addresses separately. Inspection still receives complete executable modules.
 pub fn lower_compilation_modules(
     modules: &[ParsedModule],
     analysis: &mut CompilationAnalysis,
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
-) -> Result<BTreeSet<std::path::PathBuf>, BodyIrError> {
-    let retained = std::mem::take(&mut analysis.namespace_body_by_path);
-    let namespaces = modules
-        .iter()
-        .map(|module| retained.get(&module.file_path).cloned())
-        .collect();
-    // A test unit may deliberately name one source twice. Each module keeps a handle, while the ordinary
-    // one-source/one-module case transfers the sole owner into its worker.
-    drop(retained);
+    defer_executables: bool,
+) -> Result<CompilationNamespacePlan, BodyIrError> {
+    let namespaces = if defer_executables {
+        analysis.take_namespace_planning_modules(modules)
+    } else {
+        let namespaces = analysis.read_admitted_namespace_bodies(modules);
+        analysis.release_namespace_bodies();
+        namespaces
+    }
+    .map_err(|failure| BodyIrError::NamespaceBody(Box::new(failure)))?;
     lower_with_namespaces(modules, analysis, session, bodies, namespaces)
 }
 
@@ -114,8 +143,8 @@ fn lower_with_namespaces(
     analysis: &CompilationAnalysis,
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
-    mut namespace_bodies: Vec<Option<Arc<BodyIrModule>>>,
-) -> Result<BTreeSet<std::path::PathBuf>, BodyIrError> {
+    mut namespace_bodies: Vec<Option<RetainedNamespace>>,
+) -> Result<CompilationNamespacePlan, BodyIrError> {
     let authored_start = bodies.len();
     let dependency_calls = DependencyCallTargets::new(bodies);
     let restored = namespace_bodies.iter().map(Option::is_some).collect::<Vec<_>>();
@@ -135,7 +164,7 @@ fn lower_with_namespaces(
     let components = authored_components(imports, cycle_peers);
     let waves = component_waves(&components, modules.len())?;
     let mut authored = (0..modules.len()).map(|_| None).collect::<Vec<Option<BodyIrModule>>>();
-    let mut rebound = BTreeSet::new();
+    let mut plan = CompilationNamespacePlan::default();
     for wave in waves {
         let lowered = lower_component_wave(
             &wave,
@@ -154,11 +183,20 @@ fn lower_with_namespaces(
         for LoweredSource {
             index,
             mut module,
-            changed_calls,
+            rebound_calls,
+            executable,
         } in lowered
         {
-            if changed_calls {
-                rebound.insert(modules[index].file_path.clone());
+            if !rebound_calls.is_empty() {
+                plan.rebindings.insert(modules[index].file_path.clone(), rebound_calls);
+            }
+            if let Some(executable) = executable
+                && plan
+                    .executables
+                    .insert(module.module_id.path().to_owned(), executable)
+                    .is_some()
+            {
+                return Err(BodyIrError::DuplicateModule);
             }
             // The namespace codec has already restored shared nominal scopes. Only newly built bodies require
             // interning.
@@ -182,8 +220,18 @@ fn lower_with_namespaces(
         .flat_map(incan_frontend::body_ir::selected_body_identities)
         .collect::<HashSet<_>>();
     let (context, authored_bodies) = bodies.split_at_mut(authored_start);
-    incan_frontend::body_ir::settle_shared_reads_with_namespaces(authored_bodies, context, &selected, &restored);
-    Ok(rebound)
+    incan_frontend::body_ir::settle_shared_reads_with_namespaces(
+        authored_bodies,
+        context,
+        &selected,
+        &restored,
+        &type_infos,
+    );
+    analysis
+        .callable_inputs
+        .validate(modules, bodies)
+        .map_err(|failure| BodyIrError::CallableInputs(Box::new(failure)))?;
+    Ok(plan)
 }
 
 /// Group source modules into import-cycle components and retain their external dependency closures.
@@ -333,7 +381,8 @@ mod tests {
 struct LoweredSource {
     index: usize,
     module: BodyIrModule,
-    changed_calls: bool,
+    rebound_calls: CallRebindings,
+    executable: Option<DeferredNamespace>,
 }
 
 /// Lower one dependency-ready wave with bounded scoped threads and return results in component order.
@@ -346,7 +395,7 @@ fn lower_component_wave(
     components: &[AuthoredComponent<'_>],
     modules: &[ParsedModule],
     type_infos: &[&TypeCheckInfo],
-    namespace_bodies: &mut [Option<Arc<BodyIrModule>>],
+    namespace_bodies: &mut [Option<RetainedNamespace>],
     cycle_peers: &[Vec<usize>],
     dependency_calls: &DependencyCallTargets<'_>,
     authored: &[Option<BodyIrModule>],
@@ -420,7 +469,7 @@ fn lower_component(
     component: &AuthoredComponent<'_>,
     modules: &[ParsedModule],
     type_infos: &[&TypeCheckInfo],
-    retained: Vec<Option<Arc<BodyIrModule>>>,
+    retained: Vec<Option<RetainedNamespace>>,
     cycle_peers: &[Vec<usize>],
     dependency_calls: &DependencyCallTargets<'_>,
     authored: &[Option<BodyIrModule>],
@@ -434,20 +483,16 @@ fn lower_component(
     let imported = imported_modules(component, authored)?;
     let mut completed: Vec<BodyIrModule> = Vec::with_capacity(component.members.len());
     let mut changed_calls = Vec::with_capacity(component.members.len());
+    let mut executables = Vec::with_capacity(component.members.len());
     for (&index, restored) in component.members.iter().zip(retained) {
         let module = &modules[index];
         if let Some(restored) = restored {
-            let mut restored = Arc::unwrap_or_clone(restored);
             let borrowed = imported.iter().copied().chain(&completed).collect::<Vec<_>>();
-            let changed = tracing::trace_span!(
-                target: "incan::invocation",
-                "incan_driver::refresh_body_ir_dependency_calls",
-                file = %module.file_path.display(),
-                restored = true,
-            )
-            .in_scope(|| dependency_calls.refresh(&mut restored, &borrowed));
+            let (restored_body, changed, executable) =
+                prepare_retained_source(module, restored, dependency_calls, &borrowed);
             changed_calls.push(changed);
-            completed.push(restored);
+            completed.push(restored_body);
+            executables.push(executable);
             continue;
         }
         let peers = cycle_peers[index]
@@ -509,12 +554,13 @@ fn lower_component(
                 restored = false,
             )
             .in_scope(|| {
-                dependency_calls.refresh(&mut lowered, &borrowed);
+                dependency_calls.refresh(&mut lowered, &borrowed, None);
             });
             lowered
         };
         completed.push(lowered);
-        changed_calls.push(false);
+        changed_calls.push(CallRebindings::new());
+        executables.push(None);
     }
     Ok(component
         .members
@@ -522,12 +568,41 @@ fn lower_component(
         .copied()
         .zip(completed)
         .zip(changed_calls)
-        .map(|((index, module), changed_calls)| LoweredSource {
+        .zip(executables)
+        .map(|(((index, module), rebound_calls), executable)| LoweredSource {
             index,
             module,
-            changed_calls,
+            rebound_calls,
+            executable,
         })
         .collect())
+}
+
+/// Resolve the imported declarations before applying locator changes to available code and declaration defaults.
+fn prepare_retained_source(
+    source: &ParsedModule,
+    retained: RetainedNamespace,
+    dependencies: &DependencyCallTargets<'_>,
+    authored: &[&BodyIrModule],
+) -> (BodyIrModule, CallRebindings, Option<DeferredNamespace>) {
+    let mut module = Arc::unwrap_or_clone(retained.body);
+    let _trace = tracing::trace_span!(
+        target: "incan::invocation", "incan_driver::refresh_body_ir_dependency_calls",
+        file = %source.file_path.display(), restored = true,
+    )
+    .entered();
+    let changes = if retained.executable.is_some() {
+        let changes = dependencies.select(authored, retained.call_targets.as_deref().unwrap_or_default());
+        if !changes.is_empty() {
+            for body in &mut module.bodies {
+                apply_body_call_rebindings(body, &changes, false);
+            }
+        }
+        changes
+    } else {
+        dependencies.refresh(&mut module, authored, retained.call_targets.as_deref())
+    };
+    (module, changes, retained.executable)
 }
 
 /// The completed source modules `component` imports, in import order, read where `authored` keeps them.
@@ -555,6 +630,39 @@ pub fn checked_modules(
     Ok(bodies)
 }
 
+/// A diagnostic-only request with unsettled input checks goes through the same source settlement as compilation.
+/// The request ends at this boundary, where the source checks read the settled frames.
+pub(crate) fn check_callable_inputs(
+    modules: &[ParsedModule],
+    analysis: &CompilationAnalysis,
+    session: &CompilationSession,
+) -> Result<(), CliDiagnosticFailure> {
+    let namespaces = analysis.read_admitted_namespace_bodies(modules)?;
+    let result = check_selected_frames(modules, analysis, session, namespaces);
+    let refusal = |error: BodyIrError| match error {
+        BodyIrError::CallableInputs(failure) => *failure,
+        error => CliError::failure(error.to_string()).into(),
+    };
+    result.map_err(refusal)
+}
+
+/// Use the same selected source and published declarations as native compilation.
+fn check_selected_frames(
+    modules: &[ParsedModule],
+    analysis: &CompilationAnalysis,
+    session: &CompilationSession,
+    namespaces: Vec<Option<RetainedNamespace>>,
+) -> Result<(), BodyIrError> {
+    let requested = required_loaf_identities(modules, analysis, &session.unit().package)?;
+    let mut dependencies = incan_frontend::executable_resolution::resolve_loaf_declarations(
+        session.loaves(),
+        &requested,
+        &BTreeSet::new(),
+    )
+    .map_err(BodyIrError::LoafDeclaration)?;
+    lower_with_namespaces(modules, analysis, session, &mut dependencies.modules, namespaces).map(|_| ())
+}
+
 /// Project exact public package requirements reachable from accepted module facts, including private re-export calls.
 /// The current package's declarations compile from this unit and never resolve through a dependency artifact.
 /// Trait-wide default inventories are not execution roots: unused adaptor bodies must not instantiate for every
@@ -566,7 +674,7 @@ pub fn required_loaf_identities(
 ) -> Result<BTreeSet<CanonicalSymbolId>, BodyIrError> {
     let checked = modules
         .iter()
-        .filter(|module| analysis.namespace_body_for_path(&module.file_path).is_none())
+        .filter(|module| !analysis.namespace_admitted(&module.file_path))
         .map(|module| {
             let info = analysis
                 .type_info_for_path(&module.file_path)
@@ -575,6 +683,9 @@ pub fn required_loaf_identities(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut requested = checked_package_roots(&checked, package_identity);
+    requested.extend(analysis.callable_inputs.targets().filter(|identity| {
+        matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity)
+    }).cloned());
     for identity in &analysis.namespace_package_roots {
         if !matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
             return Err(BodyIrError::NonDependencyRoot);

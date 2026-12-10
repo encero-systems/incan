@@ -1,5 +1,6 @@
 //! Source graph builder places, roots, events, branches, blocks and returned views.
 
+use super::super::flow::ReadOnlyIndex;
 use super::{
     Builder, CanonicalSymbolId, Condition, Event, Expr, IfStmt, Node, OwnershipMode, Param, Path, Permission, Place,
     Projection, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned, Statement, Unavailable, taken_carrier,
@@ -73,6 +74,24 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Register the enclosing values carried into the invocation as independent inputs.
+    pub(super) fn captured_inputs(&mut self, span: Span) {
+        for capture in self.checker.closure_captures(span).into_iter().flatten() {
+            if let Some(identity) = &capture.identity {
+                let root = Root::Binding(identity.clone());
+                self.graph.permissions.insert(
+                    root.clone(),
+                    Permission {
+                        exclusive: false,
+                        writable: false,
+                        transferable: true,
+                    },
+                );
+                self.constrained.insert(root);
+            }
+        }
+    }
+
     /// Connect each current predecessor to one evaluated operation, preserving distinct branch paths.
     pub(super) fn event(&mut self, incoming: Vec<usize>, event: Event, span: Span) -> Vec<usize> {
         let next = self.graph.nodes.len();
@@ -92,20 +111,36 @@ impl Builder<'_> {
         }
     }
 
-    /// Register a checked local owner once. Parameters must arrive from the prepared declaration, not this fallback.
+    /// Register a checked local or module static once. Parameters arrive from the prepared declaration.
+    /// Static guards permit reading the storage, never transferring its owner.
     pub(super) fn root(&mut self, identity: &CanonicalSymbolId, span: Span) -> Result<Place, Unavailable> {
         let root = Root::Binding(identity.clone());
         if !self.graph.permissions.contains_key(&root) {
-            if identity.kind != SemanticSourceTargetKind::Local {
-                return Err(Unavailable {
+            let permission = match identity.kind {
+                SemanticSourceTargetKind::Static => {
+                    if !self.prospective {
+                        self.require_source_profile(Unavailable {
+                            span,
+                            reason: "place is not a prepared parameter or checked local".into(),
+                        })?;
+                    }
+                    Permission {
+                        exclusive: false,
+                        writable: false,
+                        transferable: false,
+                    }
+                }
+                SemanticSourceTargetKind::Local => self.locals.get(identity).copied().ok_or(Unavailable {
                     span,
-                    reason: "place is not a prepared parameter or checked local".into(),
-                });
-            }
-            let permission = self.locals.get(identity).copied().ok_or(Unavailable {
-                span,
-                reason: "missing checked local permissions".into(),
-            })?;
+                    reason: "missing checked local permissions".into(),
+                })?,
+                _ => {
+                    return Err(Unavailable {
+                        span,
+                        reason: "place is not a prepared parameter or checked local".into(),
+                    });
+                }
+            };
             self.graph.permissions.insert(root.clone(), permission);
         }
         Ok(Place {
@@ -117,7 +152,9 @@ impl Builder<'_> {
     /// Read only checked storage projections. Properties and native accessors are calls, even when spelled as fields.
     pub(super) fn place(&mut self, expression: &Spanned<Expr>) -> Result<Path, Unavailable> {
         match &expression.node {
-            Expr::Ident(_) | Expr::SelfExpr => {
+            Expr::Ident(_) | Expr::SelfExpr | Expr::Field(..)
+                if !matches!(expression.node, Expr::Field(..)) || self.module_static(expression.span) =>
+            {
                 let identity = self
                     .checker
                     .type_info
@@ -136,13 +173,19 @@ impl Builder<'_> {
                 if self.taken_carriers.contains(&identity) {
                     return Err(taken_carrier(expression.span));
                 }
-                if self.closures.contains_key(&identity) {
-                    return Err(Unavailable {
+                if let Some(captures) = self.closures.get(&identity) {
+                    let stop = Unavailable {
                         span: expression.span,
                         reason: "a closure local that is returned, stored or \
                                  passed"
                             .into(),
-                    });
+                    };
+                    if !captures.borrowed.is_empty() || captures.consumes_environment {
+                        return Err(stop);
+                    }
+                    if !self.prospective {
+                        self.require_source_profile(stop)?;
+                    }
                 }
                 match self.aliases.get(&identity) {
                     Some(path) => Ok(path.clone()),
@@ -154,29 +197,18 @@ impl Builder<'_> {
             }
             Expr::Paren(inner) => self.place(inner),
             Expr::Field(base, _) => {
-                if self
-                    .checker
-                    .type_info
-                    .computed_property_access(expression.span)
-                    .is_some()
-                {
-                    return Err(Unavailable {
-                        span: expression.span,
-                        reason: "computed property access".into(),
-                    });
-                }
-                let identity = super::call_results::stored_projection_identity(&self.checker.type_info, expression)
-                    .ok_or(Unavailable {
-                        span: expression.span,
-                        reason: "field lacks a checked stored identity".into(),
-                    })?
-                    .clone();
+                let projections = self.stored_field_projections(expression)?;
                 let mut place = self.place(base)?;
-                place.place.projection.push(Projection::Field(identity));
+                place.place.projection.extend(projections);
                 Ok(place)
             }
             Expr::Index(base, index) => {
                 let mut place = self.place(base)?;
+                if self.prospective
+                    && let Some(slot) = self.checked_read_only_index(base, index)
+                {
+                    self.graph.place_binding_read_only_indices.insert(index.span, slot);
+                }
                 place.place.projection.push(Projection::Element(index.span));
                 Ok(place)
             }
@@ -196,6 +228,61 @@ impl Builder<'_> {
         }
     }
 
+    /// Resolve a checked structural tuple slot or a nominal field for every storage-path consumer.
+    fn stored_field_projections(&self, expression: &Spanned<Expr>) -> Result<Vec<Projection>, Unavailable> {
+        let facts = &self.checker.type_info;
+        if facts.computed_property_access(expression.span).is_some() {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "computed property access".into(),
+            });
+        }
+        super::call_results::stored_field_projections(facts, expression).ok_or(Unavailable {
+            span: expression.span,
+            reason: "field lacks a checked stored identity".into(),
+        })
+    }
+
+    /// Retain the receiver's immutable slot and, for tuples, its checked ordinal for disjointness.
+    fn checked_read_only_index(&self, base: &Spanned<Expr>, index: &Spanned<Expr>) -> Option<ReadOnlyIndex> {
+        let mut ty = self.checker.type_info.expr_type(base.span)?;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+            ty = inner;
+        }
+        if matches!(ty, ResolvedType::FrozenList(_) | ResolvedType::FrozenDict(..)) {
+            return Some(ReadOnlyIndex::FrozenElement);
+        }
+        let len = ty.tuple_elements()?.len();
+        let index = super::TypeChecker::constant_tuple_index(index)?;
+        let slot = if index < 0 {
+            len.checked_sub(usize::try_from(index.unsigned_abs()).ok()?)
+        } else {
+            usize::try_from(index).ok().filter(|slot| *slot < len)
+        }?;
+        Some(ReadOnlyIndex::TupleSlot(slot))
+    }
+
+    /// Binding the value of a checked list or tuple index keeps the dependencies stored by its owner.
+    pub(super) fn indexed_value_dependencies(&self, value: &Spanned<Expr>, place: &Path) -> Option<Vec<super::LoanId>> {
+        let base = match &super::super::builtins::view_call(value).node {
+            Expr::Index(base, _) => base,
+            Expr::Field(base, _) if matches!(place.place.projection.last(), Some(Projection::TupleSlot(_))) => base,
+            _ => return None,
+        };
+        let mut ty = self.checker.type_info.expr_type(base.span)?;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
+            ty = inner;
+        }
+        let list = matches!(ty, ResolvedType::Generic(name, args) if args.len() == 1
+            && incan_lang::lang::types::collections::from_str(name)
+                == Some(incan_lang::lang::types::collections::CollectionTypeId::List));
+        if !list && ty.tuple_elements().is_none() {
+            return None;
+        }
+        let loans = self.graph.stored_dependencies(&place.place);
+        (!loans.is_empty()).then(|| loans.to_vec())
+    }
+
     /// Index computations run before access, exactly once; projection lookup itself is not another read of the owner.
     pub(super) fn evaluate_place(
         &mut self,
@@ -204,6 +291,7 @@ impl Builder<'_> {
     ) -> Result<Vec<usize>, Unavailable> {
         match &expression.node {
             Expr::Ident(_) | Expr::SelfExpr => Ok(incoming),
+            Expr::Field(..) if self.module_static(expression.span) => Ok(incoming),
             Expr::Paren(base) | Expr::Field(base, _) => self.evaluate_place(base, incoming),
             Expr::Index(base, index) => {
                 let incoming = self.evaluate_place(base, incoming)?;
@@ -225,6 +313,14 @@ impl Builder<'_> {
         }
     }
 
+    /// A qualified static names storage directly. Its qualifier is a namespace, so evaluating it has no effect.
+    fn module_static(&self, span: Span) -> bool {
+        self.checker
+            .type_info
+            .resolved_identity(span)
+            .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Static)
+    }
+
     /// Evaluate a stored projection whose root is a checked returned-view call. The call creates the retained loan;
     /// field and element projections then narrow the access without pretending the call expression is stored.
     pub(super) fn projected_view_place(
@@ -238,24 +334,7 @@ impl Builder<'_> {
                 let Some((incoming, mut path)) = self.projected_view_place(base, incoming)? else {
                     return Ok(None);
                 };
-                if self
-                    .checker
-                    .type_info
-                    .computed_property_access(expression.span)
-                    .is_some()
-                {
-                    return Err(Unavailable {
-                        span: expression.span,
-                        reason: "computed property access".into(),
-                    });
-                }
-                let identity = super::call_results::stored_projection_identity(&self.checker.type_info, expression)
-                    .ok_or(Unavailable {
-                        span: expression.span,
-                        reason: "field lacks a checked stored identity".into(),
-                    })?
-                    .clone();
-                path.place.projection.push(Projection::Field(identity));
+                path.place.projection.extend(self.stored_field_projections(expression)?);
                 Ok(Some((incoming, path)))
             }
             Expr::Index(base, index) => {
@@ -285,20 +364,11 @@ impl Builder<'_> {
     /// A statement `if` evaluates each condition on the path where the previous ones were false, and its branches,
     /// including an absent `else`, join after it. Each branch starts from the carriers as that path left them.
     pub(super) fn if_statement(&mut self, branch: &IfStmt, incoming: Vec<usize>) -> Result<Vec<usize>, Unavailable> {
-        let (then_input, mut remaining, dictionary_bindings) = match &branch.condition {
-            Condition::Let { pattern, value } => match self.dictionary_condition(pattern, value, incoming.clone())? {
-                Some((matched, unmatched, bindings)) => (matched, unmatched, bindings),
-                None => (self.condition(&branch.condition, incoming)?, Vec::new(), Vec::new()),
-            },
-            Condition::Expr(_) => {
-                let evaluated = self.condition(&branch.condition, incoming)?;
-                (evaluated.clone(), evaluated, Vec::new())
-            }
-        };
+        let (then_input, mut remaining, scoped_bindings) = self.condition(&branch.condition, incoming)?;
         let mut fallthrough = self.carrier_state();
         let mut ends = Vec::new();
         let mut outgoing = self.block(&branch.then_body, then_input)?;
-        self.leave_dictionary_bindings(&dictionary_bindings);
+        self.leave_pattern_bindings(&scoped_bindings);
         if !outgoing.is_empty() {
             ends.push(self.carrier_state());
         }
@@ -325,14 +395,18 @@ impl Builder<'_> {
         Ok(outgoing)
     }
 
-    /// Patterns need binding-specific dependency transfer and are unavailable until their checked projection exists.
-    pub(super) fn condition(&mut self, condition: &Condition, incoming: Vec<usize>) -> Result<Vec<usize>, Unavailable> {
+    /// Evaluate the condition once. Only the successful path binds pattern values and retains their source loans.
+    pub(super) fn condition(
+        &mut self,
+        condition: &Condition,
+        incoming: Vec<usize>,
+    ) -> Result<super::matches::ConditionEdges, Unavailable> {
         match condition {
-            Condition::Expr(value) => self.expression(value, incoming, false),
-            Condition::Let { .. } => Err(Unavailable {
-                span: condition.span(),
-                reason: "pattern condition dependency".into(),
-            }),
+            Condition::Expr(value) => {
+                let evaluated = self.expression(value, incoming, false)?;
+                Ok((evaluated.clone(), evaluated, Vec::new()))
+            }
+            Condition::Let { pattern, value } => self.pattern_condition(pattern, value, incoming),
         }
     }
 
@@ -407,10 +481,22 @@ impl Builder<'_> {
         source: &Place,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
-        if let Some(relation) = self.native_result_relation(value)?
-            && !relation.sources.is_empty()
-        {
-            let (incoming, loans) = self.evaluate_native_result(value, &relation, incoming)?;
+        let native = self
+            .native_result_relation(value)?
+            .filter(|relation| !relation.sources.is_empty());
+        let generic = self.generic_result_slot(value);
+        let (incoming, dependencies) = match (native, generic) {
+            (Some(relation), _) => {
+                let (outgoing, loans) = self.evaluate_native_result(value, &relation, incoming)?;
+                (outgoing, Some(loans))
+            }
+            (None, Some(slot)) => {
+                let result = self.evaluate_generic_result(value, slot, incoming)?;
+                (result.incoming, Some(result.loans))
+            }
+            (None, None) => (incoming, None),
+        };
+        if let Some(loans) = dependencies {
             if loans.is_empty()
                 || loans
                     .iter()
@@ -438,19 +524,43 @@ impl Builder<'_> {
 
     /// Distinguish stored sources from fresh computed values without swallowing missing checked projection facts.
     pub(super) fn optional_place(&mut self, expression: &Spanned<Expr>) -> Result<Option<Path>, Unavailable> {
-        if self.checker.type_info.immutable_ownership_value(expression) {
+        if super::call_results::call_result_projection(&self.checker.type_info, expression).is_some() {
             return Ok(None);
         }
-        match &expression.node {
-            Expr::Field(_, _) if self.fresh_newtype_slot(expression).is_some() => Ok(None),
-            Expr::Ident(_) | Expr::SelfExpr | Expr::Field(_, _) | Expr::Index(_, _) => self.place(expression).map(Some),
-            Expr::Paren(inner) => self.optional_place(inner),
-            Expr::MethodCall(..)
-                if super::super::builtins::byte_slice_view(&self.checker.type_info, expression).is_some() =>
-            {
-                self.place(expression).map(Some)
+        let mut root = expression;
+        let mut projected = false;
+        loop {
+            if self.checker.type_info.immutable_ownership_value(root) {
+                return Ok(None);
             }
-            _ => Ok(None),
+            if matches!(root.node, Expr::Field(..)) && self.module_static(root.span) {
+                return self.place(expression).map(Some);
+            }
+            match &root.node {
+                Expr::Field(_, _) if self.fresh_newtype_slot(root).is_some() => return Ok(None),
+                Expr::Paren(base) => root = base,
+                Expr::Field(base, _) | Expr::Index(base, _) => {
+                    projected = true;
+                    root = base;
+                }
+                Expr::Ident(_) | Expr::SelfExpr => return self.place(expression).map(Some),
+                Expr::MethodCall(..) => {
+                    let Some(receiver) = super::super::builtins::byte_slice_view(&self.checker.type_info, root) else {
+                        break;
+                    };
+                    root = receiver;
+                }
+                _ => break,
+            }
         }
+        // Continue evaluating a computed value for place diagnostics when the executable proof cannot yet
+        // authenticate its shape.
+        if projected && !self.prospective {
+            match self.place(expression) {
+                Ok(path) => return Ok(Some(path)),
+                Err(stop) => self.require_source_profile(stop)?,
+            }
+        }
+        Ok(None)
     }
 }

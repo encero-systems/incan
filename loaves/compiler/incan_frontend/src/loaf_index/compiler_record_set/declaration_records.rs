@@ -4,27 +4,66 @@
 use std::path::Path;
 use std::sync::PoisonError;
 
+use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::api_metadata::ApiDeclaration;
+use crate::library_manifest::compiler_records::scoped_record_address;
+
 use super::{
-    LoafIndexError, RecordSet, installed, open_value, read_summary, record_failure, unreadable,
-    validate_payload_directory,
+    LoafIndexError, RecordSet, installed, read_summary, record_failure, unreadable, validate_payload_directory,
 };
-use crate::library_manifest::LibraryManifest;
 
 /// The record families a consumer reads by name: a declaration's own facts, a public namespace, the names an enum
 /// publishes at the package root and a module's type scope. A manifest projection never selects them.
-pub(super) const NAMED_FAMILIES: [&str; 8] = [
-    "declaration-signature",
-    "layout",
-    "default",
+pub(super) const NAMED_FAMILIES: [&str; 6] = [
+    "declaration-source",
     "public-namespace",
     "enum-variant",
     "type-scope",
     "runtime-binding",
     "install-record",
 ];
+
+/// Load one complete authored declaration by its stable key from an installed publication.
+pub(in crate::loaf_index) fn read_scoped(
+    dir: &Path,
+    name: &str,
+    declaration: &LibraryDeclarationKey,
+) -> Result<Option<(ApiDeclaration, String)>, LoafIndexError> {
+    let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
+        return Ok(None);
+    };
+    let profile = dir
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| unreadable(dir, name, "Loaf profile directory is not UTF-8".to_owned()))?;
+    let kind = declaration.kind.name();
+    let leaf = scoped_record_address(declaration);
+    let key = format!("loaf/{profile}/{name}/{leaf}");
+    let prefix = format!("loaf/{profile}/{name}/{kind}/");
+    let hash = format!("{:x}", Sha256::digest(declaration.identity.as_bytes()));
+    let fail = |reason| unreadable(dir, name, record_failure(&key, reason));
+    let rows = set.members(&prefix, Some(&hash), 0).map_err(&fail)?;
+    let Some(entry) = rows.first() else {
+        return Ok(None);
+    };
+    if rows.len() != 1 || entry.key != key {
+        return Err(fail("ambiguous or invalid scoped declaration".into()));
+    }
+    let Some(summary) = read_summary(set, dir, name)? else {
+        return Err(fail("scoped declaration has no library metadata".into()));
+    };
+    if entry.revision != entry.value {
+        return Err(fail("distinct revision and content identities".into()));
+    }
+    validate_payload_directory(&set.root).map_err(&fail)?;
+    let bytes = set.read_record(entry).map_err(&fail)?;
+    let value = crate::library_manifest::fact_value::decode_scoped(declaration, &bytes)
+        .map_err(|error| fail(error.to_string()))?;
+    Ok(Some((value, summary.identity.digest)))
+}
 
 /// Read the `family` records named `declaration` (a declaration, or a public namespace by its path) in one installed
 /// Loaf.
@@ -53,7 +92,7 @@ pub(super) fn read_declaration_in(
     declaration: &str,
 ) -> Result<Option<(Vec<Value>, String)>, LoafIndexError> {
     // Root exports also remain members of the complete manifest projection.
-    if !NAMED_FAMILIES.contains(&family) && !matches!(family, "model" | "class" | "enum" | "newtype" | "trait") {
+    if !NAMED_FAMILIES.contains(&family) && LibraryDeclarationKind::from_name(family).is_none() {
         return Err(unreadable(
             dir,
             name,
@@ -92,12 +131,12 @@ pub(super) fn read_declaration_in(
                 ),
             ));
         }
-        let value = open_value(&set.root, &entry.value)
+        let value = set
+            .read_record(&entry)
             .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
-        set.count_read(&entry.key, value.len());
         bytes += value.len();
         values.push(
-            LibraryManifest::decode_compiler_record_value(&value).map_err(|error| {
+            crate::library_manifest::fact_value::decode_named(family, declaration, &value).map_err(|error| {
                 unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}"))
             })?,
         );

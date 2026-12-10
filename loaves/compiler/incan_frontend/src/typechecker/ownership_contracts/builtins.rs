@@ -4,9 +4,11 @@
 use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::bytes_methods::BytesMethodId;
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
+use incan_lang::lang::surface::dict_methods::DictMethodId;
+use incan_lang::lang::surface::frozen_bytes_methods::FrozenBytesMethodId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
-use incan_lang::lang::surface::set_methods::SetMethodId;
+use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_lang::lang::surface::string_methods::{self, StringMethodId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolOrigin;
@@ -19,6 +21,53 @@ use incan_semantics_core::SurfaceFeatureKey;
 
 use super::flow::{Graph, LoanId};
 
+/// Authenticate the receiver loan produced by the selected exclusive Option payload accessor.
+pub(super) fn selects_mutable_option_payload(facts: &TypeCheckInfo, span: Span) -> bool {
+    facts.resolved_builtin_method_call(span) == Some(BuiltinMethodId::Option(OptionMethodId::AsMut))
+}
+
+/// Whether the checked builtin evaluates its receiver and inputs as reads. These families return independent
+/// storage, except for collection elements whose checked result can retain an existing loan.
+pub(super) fn observes_inputs(operation: BuiltinMethodId, arguments: &[CallArg]) -> bool {
+    matches!(
+        operation,
+        BuiltinMethodId::Str(_)
+            | BuiltinMethodId::FrozenStr(_)
+            | BuiltinMethodId::Bytes(BytesMethodId::Decode)
+            | BuiltinMethodId::FrozenBytes(FrozenBytesMethodId::Decode)
+            | BuiltinMethodId::Float(..)
+            | BuiltinMethodId::IntegerHelper(..)
+            | BuiltinMethodId::NumericResize(..)
+            | BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values | DictMethodId::ContainsKey)
+            | BuiltinMethodId::Result(ResultMethodId::IsOk | ResultMethodId::IsErr)
+            | BuiltinMethodId::Option(OptionMethodId::Copied)
+    ) || (operation == BuiltinMethodId::Dict(DictMethodId::Get) && arguments.len() == 1)
+}
+
+/// Whether the selected Result method consumes its carrier and calls a callback synchronously.
+pub(super) fn transforms_result(operation: BuiltinMethodId) -> bool {
+    matches!(
+        operation,
+        BuiltinMethodId::Result(
+            ResultMethodId::Map
+                | ResultMethodId::MapErr
+                | ResultMethodId::AndThen
+                | ResultMethodId::OrElse
+                | ResultMethodId::Inspect
+                | ResultMethodId::InspectErr
+        )
+    )
+}
+
+/// Whether the selected carrier operation extracts its payload by value.
+pub(super) fn extracts_carrier_payload(operation: BuiltinMethodId) -> bool {
+    matches!(
+        operation,
+        BuiltinMethodId::Option(OptionMethodId::Unwrap | OptionMethodId::UnwrapOr)
+            | BuiltinMethodId::Result(ResultMethodId::Unwrap | ResultMethodId::UnwrapOr)
+    )
+}
+
 /// Return the lazy iterator member authenticated for one checked call span.
 ///
 /// List, opaque-iterator and concrete-generator members are selected only by their typed builtin operation.
@@ -30,6 +79,14 @@ pub(super) fn retained_iterator_method(facts: &TypeCheckInfo, span: Span) -> Opt
     }
 }
 
+/// A checked dictionary cursor of native iterator type lends its dictionary through the iterator's use.
+pub(super) fn retained_dictionary_iterator(facts: &TypeCheckInfo, span: Span) -> bool {
+    matches!(
+        facts.resolved_builtin_method_call(span),
+        Some(BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values))
+    ) && matches!(facts.expr_type(span), Some(ResolvedType::RustPath(_)))
+}
+
 /// Return whether a loan descends from a checked lazy-result dependency. The source expression's canonical builtin
 /// identity authenticates iterator calls; a generator expression is authenticated by its already checked result type.
 pub(super) fn lazy_result_loan(graph: &Graph, facts: &TypeCheckInfo, loan: LoanId) -> bool {
@@ -39,6 +96,7 @@ pub(super) fn lazy_result_loan(graph: &Graph, facts: &TypeCheckInfo, loan: LoanI
             return false;
         };
         if retained_iterator_method(facts, retained.span).is_some()
+            || retained_dictionary_iterator(facts, retained.span)
             || matches!(facts.expr_type(retained.span),
                 Some(ResolvedType::Generic(name, _))
                     if collections::from_str(name) == Some(CollectionTypeId::Generator))
@@ -119,10 +177,9 @@ pub(crate) fn carried_view_binding(pattern: &Spanned<Pattern>, payload: usize) -
 /// builtin. Registry identities, rather than method spellings, keep same-named source methods outside this boundary.
 pub(super) fn builtin_place_method_writes(facts: &TypeCheckInfo, span: Span) -> Option<bool> {
     match facts.resolved_builtin_method_call(span)? {
-        operation @ BuiltinMethodId::List(_) => Some(operation.changes_receiver()),
-        operation @ BuiltinMethodId::Set(SetMethodId::Add | SetMethodId::Contains) => {
-            Some(operation.changes_receiver())
-        }
+        operation @ (BuiltinMethodId::List(_)
+        | BuiltinMethodId::Set(_)
+        | BuiltinMethodId::Dict(DictMethodId::Clear)) => Some(operation.changes_receiver()),
         operation @ BuiltinMethodId::Option(OptionMethodId::IsSome | OptionMethodId::IsNone) => {
             Some(operation.changes_receiver())
         }

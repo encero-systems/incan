@@ -1,0 +1,23 @@
+# behavior: A builtin set add takes independent storage for a cloneable argument (#3531).
+# expect-stdout:
+#   1
+#   true
+#   entry
+# expect-stderr-once:
+#   the owner is changed while this loan is live
+
+model Source:
+    count: int
+
+def report(text: str) -> None:
+    mut source = Source(count=1)
+    let count = source.count.clone()
+    mut items: set[str] = set()
+    items.add(text)
+    source.count = 2
+    println(count)
+    println(items.contains("entry"))
+    println(text)
+
+def main() -> None:
+    report("entry")

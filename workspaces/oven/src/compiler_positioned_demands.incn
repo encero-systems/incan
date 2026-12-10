@@ -1,0 +1,79 @@
+"""Rebind a carried scalar lowering demand to a newly published frame of the same checked body."""
+
+from pub::incan_platform.store import Snapshot, Transaction
+from compiler_plan_reads import PlanReads
+from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models.records import ReadReceipt, ReadScope, ReadWitness, RecordKey, RecordRequest, encode_record_key
+from compiler_body_keys import body_key
+from compiler_graph_records import evaluation_authority, prepare_evaluation
+from compiler_plan_values import LOWERING_PROFILE, lowering_demand_digest
+from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
+
+
+pub def refresh_positioned_demand(
+    mut prepared: Transaction, mut source: PreparedBodyRecordSource, scope: ReadScope, graph: Snapshot,
+    plan: RecordKey, plan_digest: str, plan_reads: PlanReads,
+) -> Result[None, str]:
+    """Keep the plan's immutable demand, changing only the receipt when its same-key Body IR frame moved."""
+    body = match source.positioned_body(plan.identity):
+        Some(key) => key
+        None => return Ok(None)
+    demand = body_key("lowering-demand", plan.origin, plan.identity, plan.facet[5:], plan.context)
+    written = encode_record_key(demand)?
+    if source.holds(written):
+        return Ok(None)
+    selected_plan, plan_receipt = match evaluation_authority(graph, plan, LOWERING_PROFILE, plan_reads)?:
+        Some(value) => value
+        None => return Err("positioned scalar lost its selected plan")
+    if selected_plan.value_digest != plan_digest:
+        return Err("positioned scalar differs from its admitted plan digest")
+    expected = lowering_demand_digest(plan_receipt, demand)?
+    selected, prior = match evaluation_authority(graph, demand, LOWERING_PROFILE, plan_reads)?:
+        Some(value) => value
+        None => return Err("positioned scalar lost its selected lowering demand")
+    if selected.value_digest != expected or selected.namespace != selected_plan.namespace:
+        return Err("positioned demand differs from its plan witness")
+    frame = prepared_product_request(body)
+    mut requests: list[RecordRequest] = []
+    for witness in prior.witnesses:
+        match witness:
+            ReadWitness.Found(found, _) => requests.append(found.request)
+            _ => return Err("positioned demand has an unresolved read")
+    receipt = source.receipt(scope, demand, requests, prior.preparation.rank_certificate)?
+    if not frame_moved(prior, receipt, frame)?:
+        return Ok(None)
+    value = match plan_reads.value(graph, written, "positioned-lowering-demand")?:
+        Some(bytes) => bytes
+        None => return Err("positioned demand lost its selected bytes")
+    _ = prepare_evaluation(
+        prepared, "lowering-demand-" + plan.identity,
+        ProducerRank(namespace=selected.namespace, stage=ProducerStage.LoweringDemand, dependency=0),
+        value, receipt, expected_value_digest=expected,
+    )?
+    source.add(written, value)
+    return Ok(None)
+
+
+def frame_moved(prior: Borrowed[ReadReceipt], current: Borrowed[ReadReceipt], frame: RecordRequest) -> Result[bool, str]:
+    """Prove that the same checked Body frame is the only input whose bytes could change."""
+    if len(prior.witnesses) != len(current.witnesses):
+        return Err("repositioned demand changed its read envelope")
+    mut seen = false
+    mut moved = false
+    for index in range(len(prior.witnesses)):
+        if let ReadWitness.Found(old, _) = prior.witnesses[index]:
+            if let ReadWitness.Found(now, _) = current.witnesses[index]:
+                if old.request != now.request or old.scope != prior.scope or now.scope != current.scope:
+                    return Err("repositioned demand changed its read envelope")
+                if old.request == frame:
+                    if seen:
+                        return Err("positioned demand witnesses its checked Body twice")
+                    seen = true
+                    moved = old.semantic_digest != now.semantic_digest
+                elif old.semantic_digest != now.semantic_digest:
+                    return Err("repositioned demand changed a semantic input")
+                continue
+        return Err("positioned demand has an unresolved read")
+    if not seen:
+        return Err("positioned demand did not witness the same checked body")
+    return Ok(moved)

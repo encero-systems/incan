@@ -29,6 +29,7 @@ impl TypeChecker {
         args: &[CallArg],
         span: Span,
     ) -> ResolvedType {
+        let errors_before = self.errors.len();
         if !type_args.is_empty() {
             self.errors
                 .push(errors::explicit_call_site_type_args_not_supported(span));
@@ -57,6 +58,10 @@ impl TypeChecker {
             }
         }
         self.record_compiler_generated_member_identity(enum_name, "from_value", None, span);
+        if self.errors.len() == errors_before {
+            let selected = self.type_info.resolved_identity(span).cloned();
+            self.record_explicit_input_call(selected.as_ref(), &params, None, None, span);
+        }
         option_ty(ResolvedType::Named(enum_name.to_string()))
     }
 

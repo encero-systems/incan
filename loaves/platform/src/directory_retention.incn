@@ -191,11 +191,25 @@ pub def portable_tree_digest(source: str) -> Result[str, str]:
     A file symlink inside the root contributes its target bytes. Directory links and links outside the root
     are refused before traversal. The root's physical location does not enter the digest.
     """
+    return tree_digest(source, None)
+
+
+pub def portable_tree_digest_replacing(source: str, member: str, replacement: str) -> Result[str, str]:
+    """Compute the portable identity of a tree with one existing file's contents replaced."""
+    return tree_digest(source, Some((member, replacement)))
+
+
+def tree_digest(source: str, replacement: Option[tuple[str, str]]) -> Result[str, str]:
+    """Hash a tree with its original membership and the selected contents for each file."""
     if not Path(value=source).is_directory():
         return Err(f"cannot digest missing tree: {source}")
     root = physical(source)?
     mut members: Dict[str, DirectoryMember] = {}
     collect_members(root, root, "", members)?
+    if let Some((name, path)) = replacement:
+        if name not in members or members[name].directory:
+            return Err(f"{source}: cannot replace missing tree file {name}")
+        members[name] = DirectoryMember(path=path, directory=false)
     mut hasher = sha256.new()
     for name in sorted([name for name in members.keys()]):
         encoded = name.encode("utf-8")

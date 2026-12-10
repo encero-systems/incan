@@ -19,6 +19,9 @@ pub(super) fn restore_local(
     record_identities: &mut BTreeMap<String, CanonicalSymbolId>,
     row: &[String],
 ) -> Result<(), NodeBindingError> {
+    if row[0] == "native-read" {
+        return local.rust_record_reads.restore(row);
+    }
     if restore_delegated_row(positions, local, row)? {
         return Ok(());
     }
@@ -381,15 +384,14 @@ fn restore_constructor_field_requirement(
     Ok(())
 }
 
-/// Restore one signature fact of the call at `span`: its monomorph or Body IR type arguments, or its call-site or
-/// Body IR parameter types.
+/// Restore the call's checked type arguments, membership operand checks or parameter types.
 fn restore_signature(
     local: &mut BodyLocal,
     span: Span,
     subkind: &str,
     values: &mut Values<'_>,
 ) -> Result<(), NodeBindingError> {
-    if matches!(subkind, "monomorphs" | "type-arguments") {
+    if matches!(subkind, "monomorphs" | "type-arguments" | "membership-operands") {
         let count = next(values)?
             .parse::<usize>()
             .map_err(|_| NodeBindingError::MissingNode)?;
@@ -397,10 +399,10 @@ fn restore_signature(
             return Err(NodeBindingError::MissingNode);
         }
         let arguments = (0..count).map(|_| read_type(values)).collect::<Result<Vec<_>, _>>()?;
-        let map = if subkind == "monomorphs" {
-            &mut local.calls.call_site_monomorph_type_args
-        } else {
-            &mut local.calls.body_ir_call_type_arguments
+        let map = match subkind {
+            "monomorphs" => &mut local.calls.call_site_monomorph_type_args,
+            "membership-operands" => &mut local.calls.membership_operand_checks,
+            _ => &mut local.calls.body_ir_call_type_arguments,
         };
         map.insert(span, arguments);
         return Ok(());

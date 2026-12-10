@@ -78,10 +78,10 @@ pub def write_view(directory: Path, selection: ViewSelection) -> Result[None, st
     return publish_binary(directory.joinpath(VIEW_RECORD), data)
 
 
-pub def read_view(directory: Path) -> Result[Option[ViewSelection], str]:
-    """Read the selected generation, including immutable layouts created by previous installations."""
+pub def read_view(directory: Path, observe: bool = false) -> Result[Option[ViewSelection], str]:
+    """Read the selected generation and, when requested, observe present and absent selection files."""
     path = directory.joinpath(VIEW_RECORD)
-    if path.is_file():
+    if view_exists(path, observe)?:
         data = read_bytes(path)?
         fields = decode_graph_row(data, VIEW_ROW, view_description(), 4)?
         legacy = match fields[VIEW_LEGACY_FIELD].value:
@@ -98,17 +98,26 @@ pub def read_view(directory: Path) -> Result[Option[ViewSelection], str]:
         identity = text(fields[VIEW_IDENTITY_FIELD].value)?
         return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, legacy=legacy)))
     previous = directory.joinpath(LEGACY_VIEW)
-    if not previous.is_file():
+    if not view_exists(previous, observe)?:
         return Ok(None)
     document = read_json(previous)?
     identity = required_text(document, "identity")?
-    if document.get("layout") == None:
+    if document.get("layout") is None:
         return Ok(Some(ViewSelection(identity=identity, legacy=true)))
     layout = required_text(document, "layout")?
     if layout == "":
         return Err(f"invalid library layout in {previous.0}")
     snapshot = required_text(document, "fact")?.encode("utf-8")
     return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, legacy=true)))
+
+
+def view_exists(path: Path, observe: bool) -> Result[bool, str]:
+    """Let cached readers witness the exact selector they consult, including a missing selector."""
+    if observe:
+        if let Some(info) = file_metadata(path)?:
+            return Ok(info.is_file())
+        return Ok(false)
+    return Ok(path.is_file())
 
 
 def file_view_path(path: Path) -> Path:

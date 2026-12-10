@@ -11,7 +11,7 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Append a source anchor selected by the authenticated callable's structural binding map.
-fn anchor(positions: &Positions, span: HirSourceSpan) -> Result<String, NodeBindingError> {
+pub(super) fn anchor(positions: &Positions, span: HirSourceSpan) -> Result<String, NodeBindingError> {
     positions
         .nodes
         .anchor(Span {
@@ -40,16 +40,25 @@ fn root(positions: &Positions, value: &Root, fields: &mut Vec<String>) -> Result
     Ok(())
 }
 
-/// Encode the v5 place projections in source order.
-fn place(positions: &Positions, value: &Place, fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
+/// Encode place projections in source order using the owning graph's schema.
+fn place(
+    positions: &Positions,
+    value: &Place,
+    tuple_slots: bool,
+    fields: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
     root(positions, &value.root, fields)?;
     fields.push(value.projection.len().to_string());
     for item in &value.projection {
         match item {
             Projection::Field(identity) => fields.extend(["field".into(), positions.identity(identity)?]),
             Projection::Element(span) => fields.extend(["element".into(), anchor(positions, *span)?]),
-            // A compatible reader must qualify before the checked tuple writer is enabled.
-            Projection::TupleSlot(_) => return Err(NodeBindingError::Unsupported("tuple-slot record emission")),
+            Projection::TupleSlot(slot) if tuple_slots && *slot < 100_000 => {
+                fields.extend(["tuple-slot".into(), slot.to_string()]);
+            }
+            Projection::TupleSlot(_) => {
+                return Err(NodeBindingError::Unsupported("tuple-slot record emission"));
+            }
         }
     }
     Ok(())
@@ -111,13 +120,55 @@ pub(super) fn ordered_key(previous: &mut String, before: &[String], remaining: u
     Ok(())
 }
 
-/// Each closure bound to a local, keyed by its expression: the local, its captures, retained loans and capture reads.
-fn closures(positions: &Positions, graph: &Graph, fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
+/// Ownership graph record layout for closure captures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureLayout {
+    Local,
+    Inline,
+    Snapshots,
+}
+
+impl CaptureLayout {
+    /// Select the smallest layout that retains every checked capture and its potential ownership.
+    pub(super) fn for_graph(graph: &Graph) -> Self {
+        if graph
+            .closures
+            .values()
+            .any(|capture| !capture.snapshot_candidates.is_empty())
+        {
+            Self::Snapshots
+        } else if graph.closures.values().any(|capture| capture.local.is_none()) {
+            Self::Inline
+        } else {
+            Self::Local
+        }
+    }
+}
+
+/// Each closure's captures, retained loans and capture reads. The inline schema distinguishes a local destination
+/// from an invocation-bounded literal, whose captures are retained without a destination.
+fn closures(
+    positions: &Positions,
+    graph: &Graph,
+    capture_layout: CaptureLayout,
+    fields: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
     let mut closures = Vec::new();
     for (span, closure) in &graph.closures {
         let mut row = vec![anchor(positions, *span)?];
         let key = canonical_key(&row);
-        row.push(positions.identity(&closure.local)?);
+        match &closure.local {
+            Some(local) => {
+                if capture_layout != CaptureLayout::Local {
+                    row.push("some".into());
+                }
+                row.push(positions.identity(local)?);
+            }
+            None if capture_layout != CaptureLayout::Local => row.push("none".into()),
+            None => {
+                return Err(NodeBindingError::Unsupported("inline closure capture record"));
+            }
+        }
         row.push(closure.captures.len().to_string());
         for capture in &closure.captures {
             row.push(positions.identity(capture)?);
@@ -130,13 +181,23 @@ fn closures(positions: &Positions, graph: &Graph, fields: &mut Vec<String>) -> R
         for (capture, read) in &closure.reads {
             row.extend([positions.identity(capture)?, read.to_string()]);
         }
+        if capture_layout == CaptureLayout::Snapshots {
+            row.push(closure.snapshot_candidates.len().to_string());
+            row.extend(closure.snapshot_candidates.iter().map(|loan| loan.0.to_string()));
+        }
         closures.push((key, row));
     }
     ordered_fields(closures, fields)
 }
 
 /// Convert the complete graph to bounded record primitives; liveness is recomputed from these exact facts on restore.
-pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
+pub(super) fn project(
+    positions: &Positions,
+    graph: &Graph,
+    tuple_slots: bool,
+    capture_layout: CaptureLayout,
+    fields: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
     fields.extend([positions.identity(&graph.owner)?, graph.entry.to_string()]);
     let mut permissions = Vec::new();
     for (storage, permission) in &graph.permissions {
@@ -153,7 +214,7 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
     ordered_fields(permissions, fields)?;
     fields.push(graph.loans.len().to_string());
     for loan in &graph.loans {
-        place(positions, &loan.source, fields)?;
+        place(positions, &loan.source, tuple_slots, fields)?;
         fields.push(
             match loan.kind {
                 LoanKind::Shared => "shared",
@@ -194,7 +255,7 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
         match &initializer.source {
             Some(source) => {
                 row.push("some".into());
-                place(positions, source, &mut row)?;
+                place(positions, source, tuple_slots, &mut row)?;
             }
             None => row.push("none".into()),
         }
@@ -213,7 +274,7 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
         row.push(operation.operands.len().to_string());
         for operand in &operation.operands {
             row.push(anchor(positions, operand.operand)?);
-            place(positions, &operand.source, &mut row)?;
+            place(positions, &operand.source, tuple_slots, &mut row)?;
             row.push(operand.loan.0.to_string());
             row.push(operand.final_access.to_string());
         }
@@ -224,13 +285,13 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
     for (span, invocation) in &graph.invocations {
         let mut row = vec![anchor(positions, *span)?];
         let key = canonical_key(&row);
-        invocation_fields(positions, invocation, &mut row)?;
+        invocation_fields(positions, invocation, tuple_slots, &mut row)?;
         invocations.push((key, row));
     }
     ordered_fields(invocations, fields)?;
-    closures(positions, graph, fields)?;
+    closures(positions, graph, capture_layout, fields)?;
     fields.push(graph.nodes.len().to_string());
-    node_fields(positions, &graph.nodes, fields)?;
+    node_fields(positions, &graph.nodes, tuple_slots, fields)?;
     Ok(())
 }
 
@@ -238,6 +299,7 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
 fn invocation_fields(
     positions: &Positions,
     invocation: &Invocation,
+    tuple_slots: bool,
     row: &mut Vec<String>,
 ) -> Result<(), NodeBindingError> {
     row.push(positions.identity(&invocation.callee)?);
@@ -253,7 +315,7 @@ fn invocation_fields(
     match &invocation.receiver_source {
         Some(source) => {
             row.push("some".into());
-            place(positions, source, row)?;
+            place(positions, source, tuple_slots, row)?;
         }
         None => row.push("none".into()),
     }
@@ -278,7 +340,7 @@ fn invocation_fields(
         match &argument.source {
             Some(source) => {
                 row.push("some".into());
-                place(positions, source, row)?;
+                place(positions, source, tuple_slots, row)?;
             }
             None => row.push("none".into()),
         }
@@ -299,7 +361,12 @@ fn invocation_fields(
 }
 
 /// Each flow node's event, successors and anchor.
-fn node_fields(positions: &Positions, nodes: &[Node], fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
+fn node_fields(
+    positions: &Positions,
+    nodes: &[Node],
+    tuple_slots: bool,
+    fields: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
     for node in nodes {
         match &node.event {
             Event::Nothing => fields.push("nothing".into()),
@@ -310,7 +377,7 @@ fn node_fields(positions: &Positions, nodes: &[Node], fields: &mut Vec<String>) 
                 through,
             } => {
                 fields.push("access".into());
-                place(positions, source, fields)?;
+                place(positions, source, tuple_slots, fields)?;
                 fields.push(
                     match access {
                         Access::Read => "read",
@@ -385,7 +452,7 @@ impl<'a> Reader<'a> {
         self.positions.span(next(&mut self.values)?)
     }
     /// Convert an anchored current span to the graph's shared semantic span representation.
-    fn semantic_span(&mut self) -> Result<HirSourceSpan, NodeBindingError> {
+    pub(super) fn semantic_span(&mut self) -> Result<HirSourceSpan, NodeBindingError> {
         let span = self.span()?;
         Ok(HirSourceSpan {
             start: span.start,
@@ -418,23 +485,23 @@ impl<'a> Reader<'a> {
         let root = self.root()?;
         let size = self.count()?;
         let mut projection = Vec::new();
-        let tuple_slots = self.graph_schema == 6;
+        let tuple_slots = self.graph_schema >= 6;
         for _ in 0..size {
             projection.push(match self.token()? {
                 "field" => Projection::Field(self.identity()?),
                 "element" => Projection::Element(self.semantic_span()?),
-                "tuple-slot" if tuple_slots => {
-                    let ordinal = self.number()?;
-                    // This token shares the native grammar's five-digit canonical decimal domain.
-                    if ordinal >= 100_000 {
-                        return Err(NodeBindingError::MissingNode);
-                    }
-                    Projection::TupleSlot(ordinal)
-                }
+                "tuple-slot" if tuple_slots => Projection::TupleSlot(self.tuple_ordinal()?),
                 _ => return Err(NodeBindingError::MissingNode),
             });
         }
         Ok(Place { root, projection })
+    }
+    /// Decode the canonical five-digit tuple ordinal used by native input records.
+    pub(super) fn tuple_ordinal(&mut self) -> Result<usize, NodeBindingError> {
+        let ordinal = self.number()?;
+        (ordinal < 100_000)
+            .then_some(ordinal)
+            .ok_or(NodeBindingError::MissingNode)
     }
     /// Restore explicit graph-local links without substituting current analysis or source-span guesses.
     fn input_evaluation(&mut self) -> Result<InputEvaluation, NodeBindingError> {
@@ -455,9 +522,9 @@ impl<'a> Reader<'a> {
     /// Restore the full graph without consulting checked current-state payloads. The caller must run analysis.
     ///
     /// The record holds the graph's sections in this order, each a count-prefixed run its own reader decodes.
-    pub fn graph(&mut self, schema: usize) -> Result<Graph, NodeBindingError> {
+    pub(super) fn graph(&mut self, schema: usize, capture_layout: CaptureLayout) -> Result<Graph, NodeBindingError> {
         self.graph_schema = schema;
-        Ok(Graph {
+        let graph = Graph {
             owner: self.identity()?,
             entry: self.number()?,
             permissions: self.ordered_map(Self::root, Self::permission)?,
@@ -467,6 +534,11 @@ impl<'a> Reader<'a> {
             taking_moves: BTreeMap::new(),
             dictionary_lookups: BTreeMap::new(),
             local_loans: self.ordered_map(Self::identity, |reader| Ok(LoanId(reader.number()?)))?,
+            ordinary_place_aliases: schema >= 9,
+            pending_alias_accesses: Vec::new(),
+            place_binding_read_only_indices: BTreeMap::new(),
+            prospective_store_reads: BTreeSet::new(),
+            pattern_reads: BTreeMap::new(),
             dependent_locals: self.ordered_map(Self::identity, Self::loan_ids)?,
             dependent_values: self.span_set()?,
             owned_locals: self.ordered_map(Self::identity, Self::owned_initialization)?,
@@ -474,10 +546,16 @@ impl<'a> Reader<'a> {
             value_uses: BTreeMap::new(),
             operations: self.ordered_map(Self::semantic_span, Self::operation)?,
             invocations: self.ordered_map(Self::semantic_span, |reader| reader.invocation(schema))?,
-            closures: self.ordered_map(Self::semantic_span, Self::closure)?,
+            closures: self.ordered_map(Self::semantic_span, |reader| reader.closure(capture_layout))?,
             mutation: MutationBody::default(),
             nodes: self.list(Self::node)?,
-        })
+        };
+        if CaptureLayout::for_graph(&graph) != capture_layout {
+            return Err(NodeBindingError::InvalidField(
+                "noncanonical closure capture record layout".into(),
+            ));
+        }
+        Ok(graph)
     }
     /// A count-prefixed map whose keys arrive in strictly increasing canonical order; a repeated key is refused.
     fn ordered_map<K: Ord, V>(
@@ -613,15 +691,26 @@ impl<'a> Reader<'a> {
             source: self.optional(Self::place)?,
             closed_enum_parameter_observer: if schema >= 4 { self.boolean()? } else { false },
             evaluation: self.input_evaluation()?,
+            // The prospective writer emitted these dependencies as invocation-final read events.
+            dependencies: Vec::new(),
         })
     }
-    /// A closure bound to a local: the local, its captures, retained loans and the nodes that read Copy captures.
-    fn closure(&mut self) -> Result<ClosureCaptures, NodeBindingError> {
+    /// Restore a closure's optional destination and exact capture links without reclassifying its access.
+    fn closure(&mut self, capture_layout: CaptureLayout) -> Result<ClosureCaptures, NodeBindingError> {
         Ok(ClosureCaptures {
-            local: self.identity()?,
+            local: if capture_layout != CaptureLayout::Local {
+                self.optional(Self::identity)?
+            } else {
+                Some(self.identity()?)
+            },
             captures: self.list(Self::identity)?,
             loans: self.list(Self::closure_loan)?,
             reads: self.list(Self::closure_read)?,
+            snapshot_candidates: if capture_layout == CaptureLayout::Snapshots {
+                self.loan_ids()?
+            } else {
+                Vec::new()
+            },
         })
     }
     /// A borrowed closure capture's canonical declaration and retained loan.

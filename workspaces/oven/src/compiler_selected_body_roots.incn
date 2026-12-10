@@ -9,7 +9,8 @@ from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord, select_b
 from compiler_graph_records import EditCutoff, OutputSlots, reusable_family_records
 from compiler_owner_records import read_body_frame
 from compiler_lowering_settlement import AdmittedOutcome, selected_admissions
-from compiler_executable_metadata import predecessor_owner_metadata, selected_owner_metadata_reader, typed_owner_metadata
+from compiler_executable_metadata import typed_owner_metadata
+from pub::internal_models.executable_body_wire import prepare_executable_owner_reader
 from compiler_plan_modules import PlanModuleAdmissions
 from compiler_plan_values import AdmittedPlanModule
 from engine_lowering_evidence import BodyRootAuthority, SelectedBodyRoot
@@ -75,7 +76,7 @@ pub model BodyRootSelection:
     pub def select_rescued(
         mut self, selected: Option[Snapshot], origin: str, demanded: list[str], covered: Borrowed[CoveredBodyOwners],
         admitted: Borrowed[list[AdmittedPlanModule]], admissions: Borrowed[PlanModuleAdmissions],
-        retained: Borrowed[list[SelectedBodyRecord]], fresh: Borrowed[set[str]], typed: bool,
+        retained: Borrowed[list[SelectedBodyRecord]], fresh: Borrowed[set[str]],
         cutoff: EditCutoff = EditCutoff(),
     ) -> Result[list[SelectedBodyRecord], str]:
         """Restore individually demanded checked values and report admitted whole-module roots.
@@ -98,7 +99,7 @@ pub model BodyRootSelection:
         # 2. Let real lowering demands supply their own proofs when their values are restored.
         if self.enabled and not self.refused:
             self.select_whole_roots(
-                graph, origin, covered, admitted, admissions, retained, fresh, demand_ids, typed, cutoff,
+                graph, origin, covered, admitted, admissions, retained, fresh, demand_ids, cutoff,
             )?
         # 3. Keep the full checked inventory on the route that uses it.
         if len(demand_ids) == 0:
@@ -109,7 +110,7 @@ pub model BodyRootSelection:
         mut self, graph: Snapshot, origin: str, covered: Borrowed[CoveredBodyOwners],
         admitted: Borrowed[list[AdmittedPlanModule]], admissions: Borrowed[PlanModuleAdmissions],
         retained: Borrowed[list[SelectedBodyRecord]], fresh: Borrowed[set[str]], demanded: Borrowed[set[str]],
-        typed: bool, cutoff: EditCutoff,
+        cutoff: EditCutoff,
     ) -> Result[None, str]:
         """
         Read report-only Bodies only if every admitted product could have a checked root. An admission that cannot
@@ -145,16 +146,16 @@ pub model BodyRootSelection:
                 self.demanded_whole[owner] = owners[owner]
             else:
                 proof_owners[owner] = owners[owner]
-        return self.add_whole_roots(graph, origin, proof_owners, typed, cutoff)
+        return self.add_whole_roots(graph, origin, proof_owners, cutoff)
 
     def add_whole_roots(
         mut self, graph: Snapshot, origin: str, owners: Borrowed[Dict[str, CoveredRoot]],
-        typed: bool, cutoff: EditCutoff,
+        cutoff: EditCutoff,
     ) -> Result[None, str]:
         """Report a whole-module member from its current executable Body and its checked owner header."""
         if len(owners) == 0:
             return Ok(None)
-        reader = selected_owner_metadata_reader(typed)?
+        reader = prepare_executable_owner_reader()?
         identities = [owner for owner in owners.keys()]
         slots = OutputSlots(origin=origin, identity_profile=EXECUTABLE_BODY_PROFILE, included=Some(identities))
         mut present: set[str] = set()
@@ -162,9 +163,7 @@ pub model BodyRootSelection:
             identity = record.key.identity
             root = record.key.context
             frame = read_body_frame(record.key, CHECKER_PROFILE, record.value)?
-            header = match reader:
-                Some(prepared) => typed_owner_metadata(prepared, frame)?
-                None => predecessor_owner_metadata(frame)?
+            header = typed_owner_metadata(reader, frame)?
             owner = owners[identity]
             if header.identity != identity or header.source != owner.source or header.symbol != owner.symbol:
                 self.refused = true

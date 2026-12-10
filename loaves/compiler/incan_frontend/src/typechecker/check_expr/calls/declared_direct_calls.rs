@@ -227,7 +227,8 @@ impl TypeChecker {
         result
     }
 
-    /// Use authoritative Rust signatures or constructible layout metadata before metadata-free fallback.
+    /// Use authoritative Rust signatures or constructible layout metadata before metadata-free fallback. An accepted
+    /// call through metadata retains that import's identity at the authored callee token.
     pub(super) fn check_declared_rust_direct_call(
         &mut self,
         info: &RustItemInfo,
@@ -256,7 +257,18 @@ impl TypeChecker {
             .clone()
             .or_else(|| self.rust_item_metadata_for_path(info.path.as_str()));
         if let Some(meta) = metadata.as_ref() {
-            return Some(self.check_rust_metadata_direct_call(&info.path, &meta.kind, call));
+            self.observe_attached_rust_metadata(&info.path, meta);
+            let errors_before = self.errors.len();
+            let result = self.check_rust_metadata_direct_call(&info.path, &meta.kind, call);
+            if self.errors.len() == errors_before
+                && matches!(meta.kind, RustItemKind::Function(_))
+                && self.type_info.rust.checked_calls.contains_key(&span)
+                && let Some(callee_span) = callee_span
+            {
+                let identity = crate::symbols::rust_item_import_identity(info, &info.path);
+                self.type_info.record_resolved_identity(callee_span, identity);
+            }
+            return Some(result);
         }
         if let Some(sig) = metadata_free_function_signature(info.path.as_str()) {
             return Some(self.validate_and_record_rust_import_function_call(

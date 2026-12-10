@@ -1,7 +1,7 @@
 """Settle one captured program request, select its result and protect the caller's execution roots."""
 
 from std.fs import Path
-from std.environ import get_or
+from request_environment import get_or
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
@@ -27,7 +27,7 @@ from engine_faults import FaultBoundary, fault_at
 from engine_proofs import retain, prepare_report
 from pub::incan_platform.store import (
     Publication, PublicationOrder, SnapshotAdmission, Transaction, begin as begin_selection, commit,
-    read_counts, measure_frame_reads, finish_frame_reads,
+    read_counts, measure_frame_reads, finish_frame_reads, begin_request_reads, end_request_reads,
 )
 from observation import FileDigest, trace
 from jec import begin, record
@@ -97,7 +97,7 @@ pub def finish_request(
     begin_command()
     serve_from(pending.directory)
     collect_reasons()
-    mut action = pending
+    mut action = pending.clone()
     settled = settled_request(store, admission, action, channel, receipts)
     notes = "\n".join(collected_reasons())
     served()
@@ -131,7 +131,7 @@ def settled_request(
     # publication lock; when the other requests stop changing actual inputs there is no further retry.
     console = directory.joinpath(run).0
     while true:
-        mut counters = pending.capture.counters
+        mut counters = pending.capture.counters.clone()
         mut produced = measured_program(
             store, admission, pending, console, channel, receipts, counters, attempts.reruns == 0,
         )?
@@ -164,9 +164,11 @@ def measured_program(
     count_frozen_work([toolchain, standard])
     reading = read_counts()
     begin_graph_demands(pending.proofs)
+    begin_request_reads()
     measure_frame_reads(pending.proofs)
     produced_result = produce_program(store, admission, pending, console, channel, receipts, announce)
     frame_reads = finish_frame_reads()
+    end_request_reads()
     graph_demands = finish_graph_demands()
     frozen = finish_frozen_counting()
     read = read_counts()
@@ -180,8 +182,8 @@ def measured_program(
     produced.store_index_bytes_checked = read.index_bytes_checked - reading.index_bytes_checked
     produced.store_digest_only_payload_bytes = read.digest_only_payload_bytes - reading.digest_only_payload_bytes
     produced.store_digest_only_reads = read.digest_only_reads - reading.digest_only_reads
-    produced.frame_reads = frame_reads
-    produced.graph_demands = graph_demands
+    produced.frame_reads.extend(frame_reads)
+    produced.graph_demands.extend(graph_demands)
     counters.frozen.stats += frozen.stats
     counters.frozen.reads += frozen.reads
     counters.frozen.hashes += frozen.hashes
@@ -231,7 +233,7 @@ def selected_program(
     drop(warning_claim)
     selected = published.snapshot
     # The commit flushed the baked unit's payloads; only now may the executable be viewed.
-    view_sealed(store, produced.sealed)?
+    view_sealed(store, produced.sealed, pending.command == "run")?
     if produced.native_bakes > 0:
         name = Path(unit.binary).name()
         trace(f"bakery {unit.identity[:12]}: baked program {name} (generation {selected.generation})")
@@ -274,7 +276,7 @@ def reconcile_publication(
     mut attempts: BorrowedMut[GraphAttempts],
 ) -> Result[Option[Publication], str]:
     """Reconcile the staged record group and publish while the store's writer lock owns its revision."""
-    mut publishing = group
+    mut publishing = group.clone()
     if let Some(base) = produced.graph_base:
         if graph < 0:
             return Err(f"home graph publication for request {run} has no staged transaction. Report this error.")
@@ -348,9 +350,9 @@ def produce_program(
     if pending.proofs:
         note_graph_demand("capture-mode", pending.capture.snapshot, pending.capture.revision)
     return obtain(
-        store, admission, pending.capture.revision, pending.handle, console, receipts, Some(pending.capture.epoch),
+        store, admission, pending.capture.revision, pending.handle, console, receipts, pending.capture.epoch,
         pending.producer, Some(pending.capture.selected), pending.unit_options, pending.records, pending.origin,
-        pending.capture.readings, prepared, report_lowering=pending.proofs,
+        pending.capture.readings, prepared, report_lowering=pending.proofs, for_execution=pending.command == "run",
     )
 
 
@@ -367,7 +369,7 @@ def prepare_captured_program(mut pending: BorrowedMut[Pending], console: str) ->
         captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
         captured.readings, count_providers=pending.proofs,
     )
-    observations = finish_compiler_observations()
+    mut observations = finish_compiler_observations()
     ready = prepared?
     admit_compiler_inputs(pending.capture, observations)?
     return Ok(Some(ready))
@@ -420,7 +422,7 @@ def settled_library(
 ) -> Result[Ready, str]:
     """A built library selects no native descriptor: publish its capture and complete successfully without a lease."""
     captured = after_projection(pending.capture)?
-    mut snapshot = captured.snapshot.digest
+    mut snapshot = captured.snapshot.digest.clone()
     if let Some(transaction) = captured.transaction:
         snapshot = store_result(commit(transaction))?.digest
     mut observation = ""
@@ -452,6 +454,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
     begin_graph_demands(pending.proofs)
     if pending.proofs:
         note_graph_demand("capture-mode", pending.capture.snapshot, pending.capture.revision)
+    begin_request_reads()
     measure_frame_reads(pending.proofs)
     result = check_program(
         store,
@@ -467,6 +470,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
         pending.origin,
     )
     frame_reads = finish_frame_reads()
+    end_request_reads()
     graph_demands = finish_graph_demands()
     read = read_counts()
     outcome = result?
@@ -486,7 +490,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
             console=outcome.console,
         ))
     captured = after_projection(pending.capture)?
-    mut snapshot = captured.snapshot.digest
+    mut snapshot = captured.snapshot.digest.clone()
     if let Some(transaction) = captured.transaction:
         snapshot = store_result(commit(transaction))?.digest
     mut status = CompletionStatus.Success

@@ -8,6 +8,7 @@ from std.encoding.hex import hexlify
 from std.hash import sha256
 from home_paths import home
 from std.json import JsonValue
+from std.primitives.crumb.values import Metadata, MetadataEntry
 from std.environ import get_or
 from files import json_text, make_directory, parse_json, read, read_bytes, read_json, remove
 from json_fields import required_items, required_text
@@ -36,7 +37,7 @@ from engine_client import service_generation, service_identity
 from engine_endpoint import connect_with
 from engine_messages import Message, Stop
 from engine_wire import zero_id
-from freshness_fixtures import fixture, make_executable, reconcile, unit_key, write
+from freshness_fixtures import fixture, make_executable, publish_manifest, reconcile, unit_key, write
 from dependency_freshness_archive import verify_archive_members
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
@@ -63,16 +64,18 @@ pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     assert rebuilt.key != first.key
     assert rebuilt.hashed == 0
     standard_artifacts = artifact_files(Path(setup.unit.loaves[1].dir), "std")?
-    write(standard_artifacts[1], "{\"fixture\":\"standard package recompiled\"}")?
+    publish_manifest(standard_artifacts[1], "std", "standard package recompiled", Metadata.Null)?
     record_payload(standard_artifacts[1], fingerprint(["rebuilt standard"])?)?
     recompiled = reconcile(scratch.path(), setup)?
     assert recompiled.key != rebuilt.key
     # A manifest that declares a vocabulary worker adds it to the artifact set; rewritten without one, it does not.
     standard = Path(setup.unit.loaves[1].dir)
     manifest = standard.joinpath("std.incnlib")
-    write(manifest, "{\"vocab\": {\"desugarer_artifact\": {\"artifact_kind\": \"NativeWorker\"}}}")?
+    worker = Metadata.Map([MetadataEntry(key="artifact_kind", value=Metadata.Text("NativeWorker"))])
+    vocab = Metadata.Map([MetadataEntry(key="desugarer_artifact", value=worker)])
+    publish_manifest(manifest, "std", "standard package recompiled", vocab)?
     assert "vocab-worker" in [artifact.name() for artifact in artifact_files(standard, "std")?]
-    write(manifest, "{}")?
+    publish_manifest(manifest, "std", "standard package recompiled", Metadata.Null)?
     assert "vocab-worker" not in [artifact.name() for artifact in artifact_files(standard, "std")?]
     write(manifest, "malformed manifest")?
     match artifact_files(standard, "std"):
@@ -803,7 +806,7 @@ def namespace_family_case(edit: SemanticEdit, declarations: list[str], append_st
             "    println(stable())",
         ],
     )
-    mut independent_lines = declarations
+    mut independent_lines = declarations.clone()
     if append_stable:
         independent_lines.extend(["", "", "pub def stable() -> int:", "    return 7"])
     independent = fixture_source(independent_lines)
@@ -930,7 +933,7 @@ def verify_request_artifact_identities(scratch: Path) -> Result[None, str]:
 
 def verify_worker_publication(scratch: Path) -> Result[None, str]:
     """Carried workers keep their baked identity; payload admission stays separate from library identity."""
-    setup = fixture(scratch)?
+    mut setup = fixture(scratch)?
     worker = scratch.joinpath("vocabulary/desugar")
     write(worker, "one native worker")?
     worker_id = fingerprint(["worker producer"])?
@@ -959,7 +962,7 @@ def verify_worker_publication(scratch: Path) -> Result[None, str]:
 
 def verify_requested_loaf_roots(scratch: Path) -> Result[None, str]:
     """Requested native roots keep their offered identity; unrelated published bindings do not become graph anchors."""
-    setup = fixture(scratch)?
+    mut setup = fixture(scratch)?
     mut unit = setup.unit
     unit.loaves = [unit.loaves[0]]
     directory = Path(unit.loaves[0].dir)
@@ -1013,15 +1016,18 @@ def verify_completed_library_abi(scratch: Path) -> Result[None, str]:
     3. Require one compiler invocation and retain the published ABI cache.
     """
     # 1. The optional cache appears only after the first compiler invocation.
-    setup = fixture(scratch)?
+    mut setup = fixture(scratch)?
     attempts = scratch.joinpath("attempts")
     driver = Path(setup.toolchain.driver)
+    # Its manifest is a library header from the compiler's own publication writer.
+    header = scratch.joinpath("published-app.incnlib")
+    publish_manifest(header, "app", "published", Metadata.Null)?
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\nset -eu\n"
     script += "[ \"$1\" = --resident ] && exit 1\n" + f"printf x >> '{attempts.0}'\n"
     script += "directory=${4%/*}\nmkdir -p \"$directory\"\n"
     script += "for name in libapp.rlib app.incnlib app.incnbody app.native.json app.incngraph app.rustabi; do\n"
     script += "printf published > \"$directory/$name\"\ndone\n"
-    script += "printf '{}' > \"$directory/app.incnlib\"\n"
+    script += f"cp '{header.0}' \"$directory/app.incnlib\"\n"
     write(driver, script)?
     make_executable(driver)?
     # 2. The completed stamp must include the cache that publication added.
@@ -1068,7 +1074,8 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
             toolchain.sysroot,
         ), "rust_abi": JsonValue.array([JsonValue.string(path) for path in toolchain.rust_abi]), "externs": JsonValue.array(
             [native.to_json() for native in toolchain.externs],
-        ), "search": JsonValue.array([]), "registry_units": JsonValue.string("registry/closure.json"), "codegraph_on_request": JsonValue.bool(
+        ), "graph_executable_crumb": JsonValue.bool(true),
+        "search": JsonValue.array([]), "registry_units": JsonValue.string("registry/closure.json"), "codegraph_on_request": JsonValue.bool(
             true,
         )},
     )
@@ -1154,7 +1161,7 @@ def verify_closure_readings(path: Path) -> Result[None, str]:
             assert false, "linking fields must exclude unrelated receipt payloads"
         None => pass
     assert json_text(readings.read(path)?)? == json_text(first)?
-    assert first.get("externs") != None
+    assert first.get("externs") is not None
     assert native_bindings(path, readings)? == [("serde", "libserde.rlib")]
     write(path, "{\"externs\":[[\"missing_artifact\"]]}")?
     match native_bindings(path, readings):

@@ -109,15 +109,6 @@ impl TypeChecker {
         }
     }
 
-    /// Return whether a lexical binding is the root of a Rust namespace.
-    pub(super) fn is_rust_namespace_binding(&self, name: &str) -> bool {
-        self.lookup_symbol(name).is_some_and(|symbol| {
-            matches!(&symbol.kind, SymbolKind::RustItem(_))
-                || matches!(&symbol.kind, SymbolKind::Module(info)
-                    if info.path.first().is_some_and(|segment| segment == "rust"))
-        })
-    }
-
     /// Resolve a path through the namespace of its head and return the selected declaration once.
     ///
     /// Module heads use the same checked dependency or Loaf registry as an import by name. Type and value heads use
@@ -311,7 +302,8 @@ impl TypeChecker {
         })
     }
 
-    /// Resolve one member of an already checked module namespace.
+    /// Resolve one member of an already checked module namespace. The binding is the owner, so neither the
+    /// namespace nor a child of it is looked up relative to the consumer again.
     pub(super) fn resolve_module_namespace_member(
         &mut self,
         module_path: &[String],
@@ -336,7 +328,7 @@ impl TypeChecker {
         }
         let mut child_path = module_path.to_vec();
         child_path.push(member.to_string());
-        if let Some(child_path) = self.resolved_source_module_path(&ImportPath::simple(child_path)) {
+        if self.bound_source_submodule(&child_path) {
             return Ok(ResolvedNamespaceMember {
                 kind: ResolvedNamespaceMemberKind::Symbol(SymbolKind::Module(ModuleInfo {
                     path: child_path.clone(),
@@ -351,11 +343,7 @@ impl TypeChecker {
                 surface_rust_item: None,
             });
         }
-        let written_import = ImportPath::simple(module_path.to_vec());
-        let source_module_path = self
-            .resolved_source_module_path(&written_import)
-            .unwrap_or_else(|| module_path.to_vec());
-        let import = ImportPath::simple(source_module_path.clone());
+        let import = ImportPath::absolute(module_path.to_vec());
         if let Some(exports) = self.dependency_module_entry_for_path(&import, &self.dependency_exports)
             && !exports.iter().any(|export| Self::export_names_member(export, member))
         {
@@ -382,7 +370,7 @@ impl TypeChecker {
                 }
                 _ => None,
             })
-            .or(Some(source_module_path));
+            .or_else(|| Some(module_path.to_vec()));
         Ok(ResolvedNamespaceMember {
             kind: ResolvedNamespaceMemberKind::Symbol(kind),
             canonical,

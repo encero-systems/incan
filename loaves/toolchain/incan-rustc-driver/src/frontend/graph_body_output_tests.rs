@@ -1,8 +1,11 @@
 //! Graph body output and provenance fixture controls.
 
-use super::{GraphBodyOutput, canonical_lowering_inputs, fallback_identity};
+use super::{
+    GraphBodyOutput, canonical_lowering_inputs, fallback_identity, library_executable_suffix, publish_rows,
+    ranked_executable_suffix,
+};
 
-/// Explicit sidecar roots resolve aliases and refuse missing roots; an inactive collector needs neither.
+/// Explicit sidecar roots resolve aliases and refuse missing roots. Failed publication removes its incomplete staging.
 #[test]
 fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("incan-graph-root-{}", std::process::id()));
@@ -11,12 +14,10 @@ fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<d
     let alias = root.join("alias");
     std::fs::create_dir(&actual)?;
     std::os::unix::fs::symlink(&actual, &alias)?;
-    let output = Some(root.join("bodies"));
+    let output = Some(root.join(format!("bodies{}", ranked_executable_suffix())));
     let collector = GraphBodyOutput::prepare(output.clone(), alias, false)?;
     assert_eq!(collector.project_root, actual.canonicalize()?);
-    assert!(!collector.namespace_proofs);
-    let current_output = root.join(format!("units{}", internal_models::namespace_proof_output_suffix()));
-    assert!(GraphBodyOutput::prepare(Some(current_output), actual.clone(), false)?.namespace_proofs);
+    assert!(collector.requests_contracts());
     let missing = root.join("missing");
     let refused = match GraphBodyOutput::prepare(output, missing.clone(), false) {
         Ok(_) => return Err("an explicit missing graph body root was accepted".into()),
@@ -24,8 +25,36 @@ fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<d
     };
     assert!(refused.contains("cannot resolve graph body project root"));
     assert!(GraphBodyOutput::prepare(None, missing, false).is_ok());
+    let rows = root.join("rows");
+    let failed = publish_rows(&rows, None, None, Default::default(), None, |staging| {
+        std::fs::write(staging.join("00000000.crumb"), b"first row").map_err(|error| error.to_string())?;
+        Err("second row refused".into())
+    });
+    assert_eq!(failed, Err("second row refused".into()));
+    assert!(!rows.exists());
+    let entries = std::fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(entries.len(), 2, "an incomplete sidecar staging directory was kept");
     std::fs::remove_dir_all(root)?;
     Ok(())
+}
+
+/// A graph output request must name the typed executable sidecar it expects to receive.
+#[test]
+fn untyped_executable_output_name_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir();
+    let path = root.join(format!("bodies{}", internal_models::scope_output_suffix()));
+    let wanted = format!(
+        "graph body output {} requires the typed suffix {}",
+        path.display(),
+        ranked_executable_suffix()
+    );
+    match GraphBodyOutput::prepare(Some(path), root, false) {
+        Ok(_) => Err("an untyped executable graph output was accepted".into()),
+        Err(reason) => {
+            assert_eq!(reason, wanted);
+            Ok(())
+        }
+    }
 }
 
 /// Framing coalesces equal owner evidence and names disagreement before the Incan codec sees it.
@@ -60,7 +89,6 @@ fn fallback_identity_normalizes_empty_presence() {
 fn attached_output(
     source: &str,
     test: &str,
-    typed: bool,
 ) -> Result<(GraphBodyOutput, std::path::PathBuf), Box<dyn std::error::Error>> {
     let scratch = std::env::temp_dir().join(format!("incan-graph-{test}-{}", std::process::id()));
     std::fs::create_dir_all(scratch.join("src"))?;
@@ -92,25 +120,15 @@ fn attached_output(
         ast,
         gated_exports: Vec::new(),
     };
-    let name = if typed {
-        format!(
-            "bodies{}.published{}",
-            internal_models::executable_graph_output_marker(),
-            internal_models::scope_output_suffix()
-        )
-    } else {
-        "bodies".to_owned()
-    };
+    let name = format!("bodies{}", ranked_executable_suffix());
     let mut output = GraphBodyOutput::prepare(Some(root.join(name)), root.clone(), false)?;
-    let provider = typed.then(|| {
-        checker.seal_current_module_dependency_interface(
-            "main",
-            &module.ast,
-            std::sync::Arc::from(incan_frontend::module::exported_symbols(&module.ast)),
-            true,
-        )
-    });
-    output.observe(&module, &checker, provider.as_deref(), &[], "app");
+    let provider = checker.seal_current_module_dependency_interface(
+        "main",
+        &module.ast,
+        std::sync::Arc::from(incan_frontend::module::exported_symbols(&module.ast)),
+        true,
+    );
+    output.observe(&module, &checker, Some(&provider), &[], "app");
     if let Some(error) = output.error.take() {
         return Err(error.into());
     }
@@ -120,6 +138,7 @@ fn attached_output(
         &[],
         &std::collections::BTreeMap::new(),
         None,
+        false,
     )?;
     Ok((output, scratch))
 }
@@ -135,7 +154,7 @@ fn overloads_sharing_one_source_signature_are_one_fallback_owner() -> Result<(),
         "def kind[T with Right]() -> str:\n    return \"right\"\n\n",
         "def main() -> None:\n    println(kind[Right]())\n",
     );
-    let (output, scratch) = attached_output(source, "shared-signature", false)?;
+    let (output, scratch) = attached_output(source, "shared-signature")?;
     let mut identities = std::collections::BTreeSet::new();
     assert!(
         output
@@ -165,7 +184,7 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
         "pub get = partial route(method=\"GET\")\n\n",
         "def main() -> None:\n    println(get(path=\"/\"))\n",
     );
-    let (output, scratch) = attached_output(source, "fallbacks", true)?;
+    let (mut output, scratch) = attached_output(source, "fallbacks")?;
     let fallbacks: Vec<(&str, &str)> = output
         .fallbacks
         .iter()
@@ -205,8 +224,21 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
         assert_eq!(witness.bindings, restored);
     }
     assert!(output.values.iter().any(|value| value.name == "route"));
+    let body_bytes = output.namespaces[0].body_ir.clone();
+    output.namespaces[0].call_contracts = Some(Vec::new());
+    let output_path = scratch
+        .canonicalize()?
+        .join(format!("bodies{}", ranked_executable_suffix()));
+    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default())?;
+    let selected = internal_models_native::compiled_body_rows::published_namespace_view(&super::compiled_row_path(
+        &output_path,
+        0,
+    ))?;
+    let retained = internal_models_native::checker_records::published_namespace_body(&selected)
+        .map_err(|error| format!("{error:?}"))?;
     library_census_preserves_unavailable_owners(&scratch.canonicalize()?)?;
     std::fs::remove_dir_all(&scratch)?;
+    assert_eq!(retained.0.as_bytes(), body_bytes.as_slice());
     Ok(())
 }
 
@@ -223,10 +255,7 @@ fn library_census_preserves_unavailable_owners(root: &std::path::Path) -> Result
         ast: incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?,
         gated_exports: Vec::new(),
     };
-    let output_path = root.join(format!(
-        "library{}",
-        internal_models_native::LIBRARY_OWNER_OUTPUT_SUFFIX
-    ));
+    let output_path = root.join(format!("library{}", library_executable_suffix()));
     let mut output = GraphBodyOutput::prepare(Some(output_path.clone()), root.to_owned(), true)?;
     // Withhold the checker records while keeping the concrete method that must be accounted for.
     let no_records = incan_frontend::typechecker::TypeChecker::new();
