@@ -151,7 +151,7 @@ impl NativeRequirements {
     }
 
     /// Build linkage and injected items from declaration tables and one owner at a time in canonical order.
-    fn from_declarations<'a>(
+    pub(crate) fn from_declarations<'a>(
         declarations: NativeUnitDeclarations<'_>,
         bodies: impl IntoIterator<Item = NativeBodyDeclarations<'a>>,
     ) -> Self {
@@ -177,7 +177,7 @@ impl NativeRequirements {
         let mut shared_symbols = BTreeSet::new();
         for body in bodies {
             let frame = &body.callable;
-            requirements.retain_frame_types(frame, body.locals);
+            requirements.retain_frame_types(&body);
             let mut injected = InjectedBody::default();
             for usage in body.uses {
                 let callee = match usage {
@@ -263,13 +263,14 @@ impl NativeRequirements {
     }
 
     /// Keep a frame's carrier aliases and the exact native roots named by local generators or a deferred callee.
-    fn retain_frame_types(&mut self, function: &CallableDeclaration<'_>, locals: &[incan_mir_plan_native::Local]) {
+    fn retain_frame_types(&mut self, body: &NativeBodyDeclarations<'_>) {
+        let function = &body.callable;
         self.retain_type_aliases(function.return_type);
-        for local in locals {
-            self.retain_type_aliases(&local.ty);
-            crate::cloneable_closures::collect(&local.ty, &mut self.cloned_signatures);
+        body.visit_local_types(|ty| {
+            self.retain_type_aliases(ty);
+            crate::cloneable_closures::collect(ty, &mut self.cloned_signatures);
             if matches!(
-                local.ty,
+                ty,
                 PlanType::Generator(..)
                     | PlanType::GeneratorMutRef(..)
                     | PlanType::GeneratorYield(..)
@@ -278,7 +279,7 @@ impl NativeRequirements {
             {
                 self.roots.insert("incan_std_primitives".into());
             }
-        }
+        });
         for parameter in function.parameters {
             crate::cloneable_closures::collect(&parameter.ty, &mut self.cloned_signatures);
         }

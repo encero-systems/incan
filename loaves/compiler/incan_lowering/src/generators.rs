@@ -218,8 +218,7 @@ pub fn producer_name(name: &str) -> String {
     format!("__incan_generator_producer_{name}")
 }
 
-/// Retain the canonical lazy constructor beside its separately named producer in either entrypoint; the step
-/// `program_refusals::append_generator_constructor` names.
+/// Retain the canonical lazy constructor beside its separately named producer.
 pub fn append_generator_constructor(
     constructors: &ConstructorIndex,
     functions: &mut Vec<FunctionSlot>,
@@ -230,9 +229,25 @@ pub fn append_generator_constructor(
     intrinsics: &[EnumDeclaration],
     generator: bool,
 ) -> Result<(), String> {
-    if !generator {
-        return Ok(());
+    if generator {
+        functions.push(
+            declare_generator_constructor(constructors, module, body, source, file, intrinsics)?
+                .lower()
+                .into(),
+        );
     }
+    Ok(())
+}
+
+/// Declare the lazy wrapper from the checked source result and parameter carriers, without opening either body.
+pub(crate) fn declare_generator_constructor(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    body: &Body,
+    source: &str,
+    file: &str,
+    intrinsics: &[EnumDeclaration],
+) -> Result<GeneratorConstructor, String> {
     let ty = native_source_type(
         constructors,
         &module.nominal_declarations,
@@ -245,75 +260,106 @@ pub fn append_generator_constructor(
     let Some((leaf, depth)) = generator_shape(&ty) else {
         return Err("unsupported Body IR generator return type".into());
     };
-    let parameters = frame_parameters(constructors, module, body, source, file, intrinsics, generator)?;
-    functions.push(
-        generator_constructor(
-            &function_name(module, body),
-            parameters,
-            &leaf,
-            depth,
-            &location(&body.span, source, file),
-        )
-        .into(),
-    );
-    Ok(())
+    let parameters = frame_parameters(constructors, module, body, source, file, intrinsics, true)?;
+    let name = function_name(module, body);
+    let span = location(&body.span, source, file);
+    let spawn = Callee {
+        kind: CalleeKind::SpawnGenerator(producer_name(&name), leaf.clone(), depth),
+        span,
+    };
+    Ok(GeneratorConstructor {
+        name,
+        parameters,
+        result: PlanType::Generator(leaf, depth),
+        spawn,
+    })
 }
 
-/// Construct the lazy runtime wrapper without executing the producer's prefix.
-pub fn generator_constructor(
-    name: &str,
+/// Exact ABI of the lazy constructor and the producer rustc can inject before either executable is available.
+#[derive(serde::Serialize)]
+pub(crate) struct GeneratorConstructor {
+    name: String,
     parameters: Vec<Parameter>,
-    leaf: &ListLeaf,
-    depth: i64,
-    span: &SourceSpan,
-) -> Function {
-    let result = PlanType::Generator(leaf.clone(), depth);
-    let output = plan_place(0, span);
-    let call = Callee {
-        kind: CalleeKind::SpawnGenerator(producer_name(name), leaf.clone(), depth),
-        span: span.clone(),
-    };
-    let mut locals = vec![Local {
-        ty: result.clone(),
-        span: span.clone(),
-    }];
-    let mut captures = Vec::with_capacity(parameters.len());
-    let mut blocks = Vec::new();
-    for (index, parameter_declaration) in parameters.iter().enumerate() {
-        locals.push(Local {
-            ty: parameter_declaration.ty.clone(),
-            span: parameter_declaration.span.clone(),
-        });
-        let parameter = plan_place(plan_index(index) + 1, span);
-        captures.push(read_place(parameter.clone(), true, span));
-        // Legacy validates exact f32 ingress before constructing the deferred producer.
-        if parameter_declaration.ty == PlanType::F32 {
-            let checked = Callee {
-                kind: CalleeKind::External("incan_std_primitives::num::require_finite_f32".into()),
-                span: span.clone(),
-            };
-            let next = plan_index(blocks.len()) + 1;
-            blocks.push(plan_block(
-                Vec::new(),
-                TerminatorKind::Call(
-                    checked,
-                    vec![read_place(parameter.clone(), false, span)],
-                    parameter,
-                    next,
-                    Unwind::Continue,
-                ),
-                span,
-            ));
+    result: PlanType,
+    spawn: Callee,
+}
+
+impl GeneratorConstructor {
+    /// Name the generated frame in the same scope as its checked producer.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Lend the full callable and explicit spawn declarations independently of their executable representation.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.spawn.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            generator_spawn: (!self.parameters.is_empty()).then_some(&self.spawn),
         }
     }
-    let next = plan_index(blocks.len()) + 1;
-    blocks.push(plan_block(
-        Vec::new(),
-        TerminatorKind::Call(call, captures, output, next, Unwind::Continue),
-        span,
-    ));
-    blocks.push(plan_block(Vec::new(), TerminatorKind::Return, span));
-    Function::new(name.to_owned(), parameters, result, locals, blocks, span.clone())
+
+    /// Construct just this lazy runtime wrapper without executing any of the checked producer's statements.
+    pub(crate) fn lower(self) -> Function {
+        let Self {
+            name,
+            parameters,
+            result,
+            spawn,
+        } = self;
+        let span = &spawn.span;
+        let output = plan_place(0, span);
+        let mut locals = vec![Local {
+            ty: result.clone(),
+            span: span.clone(),
+        }];
+        let mut captures = Vec::with_capacity(parameters.len());
+        let mut blocks = Vec::new();
+        for (index, parameter_declaration) in parameters.iter().enumerate() {
+            locals.push(Local {
+                ty: parameter_declaration.ty.clone(),
+                span: parameter_declaration.span.clone(),
+            });
+            let parameter = plan_place(plan_index(index) + 1, span);
+            captures.push(read_place(parameter.clone(), true, span));
+            // Validate f32 ingress before constructing the deferred producer.
+            if parameter_declaration.ty == PlanType::F32 {
+                let checked = Callee {
+                    kind: CalleeKind::External("incan_std_primitives::num::require_finite_f32".into()),
+                    span: span.clone(),
+                };
+                let next = plan_index(blocks.len()) + 1;
+                blocks.push(plan_block(
+                    Vec::new(),
+                    TerminatorKind::Call(
+                        checked,
+                        vec![read_place(parameter.clone(), false, span)],
+                        parameter,
+                        next,
+                        Unwind::Continue,
+                    ),
+                    span,
+                ));
+            }
+        }
+        let span = span.clone();
+        let next = plan_index(blocks.len()) + 1;
+        blocks.push(plan_block(
+            Vec::new(),
+            TerminatorKind::Call(spawn, captures, output, next, Unwind::Continue),
+            &span,
+        ));
+        blocks.push(plan_block(Vec::new(), TerminatorKind::Return, &span));
+        Function::new(name, parameters, result, locals, blocks, span)
+    }
 }
 
 /// Send one owned value through the existing runtime's rendezvous yield handle.

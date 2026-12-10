@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    EnumDeclaration, ExternalFunction, GenericLoan, ModelDeclaration, NativeAttribute, Parameter, PlanType, SourceSpan,
-    fold_function_slots,
+    Callee, EnumDeclaration, ExternalFunction, GenericLoan, ModelDeclaration, NativeAttribute, Parameter, PlanType,
+    SourceSpan, fold_function_slots,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -16,6 +16,7 @@ use crate::async_::evaluator_name;
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::DecoratorFrame;
 use crate::function_frames::{FrameDeclaration, FrameSelection, LoweredFrame};
+use crate::generators::{GeneratorConstructor, declare_generator_constructor};
 use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::plan_indices::plan_index;
@@ -45,6 +46,8 @@ pub struct OrdinaryFrameSignature<'a> {
     pub generic_loans: &'a [GenericLoan],
     /// Input slot whose loan a returned native value preserves.
     pub retained_result_source: i64,
+    /// Generated spawn with a native capture environment, selected before either executable is lowered.
+    pub generator_spawn: Option<&'a Callee>,
 }
 
 /// The native layout and linkage tables settled by ordinary declaration preparation.
@@ -76,7 +79,24 @@ struct PendingFrame {
     name: Arc<str>,
     body: usize,
     source: usize,
-    declaration: Option<Result<FrameDeclaration, FrameRefusal>>,
+    declaration: Option<OrdinaryRecipe>,
+}
+
+/// One selected checked body or an independent wrapper generated entirely from its declaration.
+enum OrdinaryRecipe {
+    Checked(Result<FrameDeclaration, FrameRefusal>),
+    GeneratorConstructor(Result<GeneratorConstructor, String>),
+}
+
+impl PendingFrame {
+    /// Reserve a single executable slot without replacing a previously admitted owner.
+    fn admit(self, names: &mut BTreeSet<Arc<str>>, pending: &mut Vec<Self>) -> Result<(), String> {
+        if !names.insert(Arc::clone(&self.name)) {
+            return Err("ordinary frame roster repeats a native declaration".into());
+        }
+        pending.push(self);
+        Ok(())
+    }
 }
 
 impl PreparedOrdinaryFrames {
@@ -156,15 +176,39 @@ impl PreparedOrdinaryFrames {
                     Ok(declaration) => Arc::from(declaration.native_owner()),
                     Err(_) => Arc::from(evaluator_name(&self.context, selected.body)),
                 };
-                if !names.insert(Arc::clone(&name)) {
-                    return Err("ordinary frame roster repeats a native declaration".into());
-                }
-                pending.push(PendingFrame {
+                let constructor = declaration
+                    .as_ref()
+                    .is_ok_and(FrameDeclaration::has_generator_constructor)
+                    .then(|| {
+                        declare_generator_constructor(
+                            &self.program.constructors,
+                            &self.context,
+                            selected.body,
+                            selected.source,
+                            selected.file,
+                            &self.intrinsics,
+                        )
+                    });
+                PendingFrame {
                     name,
                     body,
                     source,
-                    declaration: Some(declaration),
-                });
+                    declaration: Some(OrdinaryRecipe::Checked(declaration)),
+                }
+                .admit(&mut names, &mut pending)?;
+                if let Some(constructor) = constructor {
+                    let name = match &constructor {
+                        Ok(constructor) => Arc::from(constructor.name()),
+                        Err(_) => Arc::from(crate::classes::function_name(&self.context, selected.body)),
+                    };
+                    PendingFrame {
+                        name,
+                        body,
+                        source,
+                        declaration: Some(OrdinaryRecipe::GeneratorConstructor(constructor)),
+                    }
+                    .admit(&mut names, &mut pending)?;
+                }
             }
         }
         self.pending = pending;
@@ -194,14 +238,16 @@ impl PreparedOrdinaryFrames {
     pub fn signature(&self, position: usize) -> Result<OrdinaryFrameSignature<'_>, LoweringError> {
         let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
         let body = &self.context.bodies[frame.body];
-        frame
-            .declaration
-            .as_ref()
-            .ok_or("ordinary frame was already claimed")?
-            .as_ref()
-            .map_err(|why| why.in_frame(&body.name, &self.files[frame.source]))?
-            .ordinary_signature()
-            .map_err(LoweringError::from)
+        match frame.declaration.as_ref().ok_or("ordinary frame was already claimed")? {
+            OrdinaryRecipe::Checked(declaration) => declaration
+                .as_ref()
+                .map_err(|why| why.in_frame(&body.name, &self.files[frame.source]))?
+                .ordinary_signature()
+                .map_err(LoweringError::from),
+            OrdinaryRecipe::GeneratorConstructor(constructor) => {
+                Ok(constructor.as_ref().map_err(Clone::clone)?.signature())
+            }
+        }
     }
 
     /// Fingerprint the selected checked authority without opening its executable or inspecting its output.
@@ -210,8 +256,19 @@ impl PreparedOrdinaryFrames {
     /// those inputs to the frame supplied under the selected declaration scope.
     pub fn body_input(&self, position: usize) -> Result<Option<String>, String> {
         let selected = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
-        if selected.declaration.is_none() {
-            return Err("ordinary frame was already claimed".into());
+        if let OrdinaryRecipe::GeneratorConstructor(declaration) = selected
+            .declaration
+            .as_ref()
+            .ok_or("ordinary frame was already claimed")?
+        {
+            let constructor = declaration.as_ref().map_err(Clone::clone)?;
+            let digest = semantic_digest(&(
+                "incan.checked-generator-constructor/1",
+                constructor,
+                self.program.overflow_checks,
+            ))
+            .map_err(|why| why.to_string())?;
+            return Ok(Some(digest));
         }
         let frame = self.frame(selected.body, selected.source);
         let Some(identity) = self.program.recorded.executable_identity(frame.body)? else {
@@ -245,6 +302,12 @@ impl PreparedOrdinaryFrames {
         let declaration = declaration
             .take()
             .ok_or_else(|| format!("ordinary frame {name} was already claimed"))?;
+        let declaration = match declaration {
+            OrdinaryRecipe::Checked(declaration) => declaration,
+            OrdinaryRecipe::GeneratorConstructor(constructor) => {
+                return Ok((constructor?.lower(), Vec::new(), Vec::new(), Vec::new()));
+            }
+        };
         let (body, source) = (*body, *source);
         let frame = self.frame(body, source);
         let name = frame.body.name.as_str();

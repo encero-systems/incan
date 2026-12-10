@@ -82,6 +82,8 @@ pub(crate) struct CallableHeader {
     pub(crate) span: SourceSpan,
     /// Exact native boxing target, when a generated constructor declares one.
     pub(crate) future_callee: Option<Callee>,
+    /// Generated producer and capture operation for a lazy constructor.
+    pub(crate) generator_spawn: Option<Callee>,
     /// Checked native attributes in source application order.
     pub(crate) attributes: Vec<NativeAttribute>,
     /// Source reference binders carried by the signature.
@@ -127,6 +129,7 @@ impl TryFrom<(incan_lowering::OrdinaryFrameSignature<'_>, i64)> for CallableHead
             is_async: signature.is_async,
             span: signature.span.clone(),
             future_callee: None,
+            generator_spawn: signature.generator_spawn.cloned(),
             attributes: signature.attributes.to_vec(),
             signature_lifetimes: signature.signature_lifetimes.to_vec(),
             generic_loans,
@@ -267,11 +270,46 @@ pub(crate) enum NativeDeclarationUse<'a> {
 /// The body producer's owned ABI effects and borrowed checked storage for one declaration.
 pub(crate) struct NativeBodyDeclarations<'a> {
     pub(crate) callable: CallableDeclaration<'a>,
-    pub(crate) locals: &'a [Local],
+    locals: DeclaredLocals<'a>,
     pub(crate) uses: Vec<NativeDeclarationUse<'a>>,
 }
 
+/// Locals declared independently of a frame, or lent by an existing positioned product.
+enum DeclaredLocals<'a> {
+    Header(&'a [PlanType]),
+    Positioned(&'a [Local]),
+}
+
 impl<'a> NativeBodyDeclarations<'a> {
+    /// Admit placed ABI and additional locals, including the captured generator's explicit spawn declaration.
+    pub(crate) fn from_header(header: &'a CallableHeader, additional_locals: &'a [PlanType]) -> Self {
+        Self {
+            callable: CallableDeclaration::from(header),
+            locals: DeclaredLocals::Header(additional_locals),
+            uses: header.generator_spawn.iter().map(NativeDeclarationUse::Call).collect(),
+        }
+    }
+
+    /// Lend the local carriers in their declaration order without looking at executable operations.
+    pub(crate) fn visit_local_types(&self, mut visit: impl FnMut(&'a PlanType)) {
+        match self.locals {
+            DeclaredLocals::Header(locals) => {
+                visit(self.callable.return_type);
+                for parameter in self.callable.parameters {
+                    visit(&parameter.ty);
+                }
+                for local in locals {
+                    visit(local);
+                }
+            }
+            DeclaredLocals::Positioned(locals) => {
+                for local in locals {
+                    visit(&local.ty);
+                }
+            }
+        }
+    }
+
     /// Project a retained product's native requirements once. The declaration reader receives only these effects
     /// and never reads the blocks. A generated spawn carries captures exactly when its constructor has parameters.
     pub(crate) fn from_product(function: &'a Function) -> Self {
@@ -296,7 +334,7 @@ impl<'a> NativeBodyDeclarations<'a> {
         }
         Self {
             callable,
-            locals: &function.locals,
+            locals: DeclaredLocals::Positioned(&function.locals),
             uses,
         }
     }

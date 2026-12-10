@@ -2,7 +2,8 @@
 
 use super::super::{COMPILATION, Callbacks, active_plan, compilation_arguments, external_verification};
 use super::{NativeBodySource, NativeQueryOwner, PlanReader};
-use crate::native_declarations::{CallableHeader, DeclarationIndexes};
+use crate::native_declarations::{CallableHeader, DeclarationIndexes, NativeBodyDeclarations, NativeUnitDeclarations};
+use crate::native_requirements::NativeRequirements;
 use incan_driver::unit::UnitKind;
 use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
@@ -12,9 +13,11 @@ use incan_frontend::typechecker::executable_frames::{
 };
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
-    NamespaceBodyDemand, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, UnitBodySpool, namespace_nominal_frames,
+    NamespaceBodyDemand, PlanAdmissions, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, UnitBodySpool,
+    UnitPlanning, namespace_nominal_frames, unit_plan,
 };
 use incan_mir_plan_native::{FunctionSlot, Plan, PositionedFunction, fold_native_frame, source_span};
+use incan_semantics_core::body_ir::BodyIrModule;
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
@@ -72,16 +75,16 @@ impl NativeBodySource for CheckedFrames {
     }
 }
 
-/// Check the fixture once and issue its selected declaration records and checked archive.
-fn issue_fixture(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let tokens = lexer::lex(SOURCE).map_err(|errors| format!("{errors:?}"))?;
+/// Produce the fixture's single checked namespace before either executable reader starts.
+fn check_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let parsed = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let owner = vec!["lease".into()];
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(owner.clone()));
     checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
     let providers = ProviderOperationCatalog::new();
-    let mut module = build_body_ir_module(
+    Ok(build_body_ir_module(
         &parsed,
         &owner,
         checker.type_info(),
@@ -92,7 +95,12 @@ fn issue_fixture(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
             library_package: None,
             include_inline_tests: false,
         },
-    );
+    ))
+}
+
+/// Check the fixture once and issue its selected declaration records and checked archive.
+fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut module = check_fixture(source)?;
     let frames = namespace_nominal_frames(&module);
     let nominal = encode_nominal_frames(&frames)?;
     let scopes = ExecutableScopeRecords::pack("lease", &mut module)?;
@@ -108,7 +116,7 @@ fn issue_fixture(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
         nominal,
         executables,
     };
-    std::fs::write(directory.join("lease.incn"), SOURCE)?;
+    std::fs::write(directory.join("lease.incn"), source)?;
     std::fs::write(directory.join("receipt"), postcard::to_allocvec(&receipt)?)?;
     Ok(())
 }
@@ -144,9 +152,7 @@ fn prepare_frames(
         ..Default::default()
     };
     let (pending, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
-    assert_eq!(tables.source_enums, 1, "checked fixture has no declared enum prefix");
     let mut declarations = Vec::new();
-    assert!(pending.owners().eq(OWNERS));
     for position in 0..pending.owners().len() {
         declarations.push(CallableHeader::try_from((
             pending.signature(position)?,
@@ -232,9 +238,17 @@ fn checked_fixture_archive(
     let identity = crate::identity::verify_loaded_test_sysroot()?;
     let args = compilation_arguments("checked_queries", output, &identity, UnitKind::Library, false, &[]);
     let (plan, declarations, checked) = prepare_frames(directory)?;
+    assert_eq!(checked.source_enums, 1, "fixture has no declared enum prefix");
+    assert!(declarations.iter().map(|header| header.name.as_str()).eq(OWNERS));
     let indexes = DeclarationIndexes::for_names(
         declarations.iter().map(|declaration| declaration.name.as_str()),
         &plan.externals,
+    );
+    let requirements = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&plan),
+        declarations
+            .iter()
+            .map(|header| NativeBodyDeclarations::from_header(header, &[])),
     );
     let mut reader = PlanReader::for_unit(plan, indexes, Default::default(), None, Vec::new(), false)?;
     reader.query_owners = declarations.iter().map(NativeQueryOwner::from).collect();
@@ -256,7 +270,7 @@ fn checked_fixture_archive(
             completed_objects: None,
             partition: false,
             reader: Some(Arc::new(reader)),
-            requirements: Default::default(),
+            requirements,
             plan_report: None,
             external_verification: external_verification::VerifiedExternals::empty(),
         },
@@ -278,7 +292,7 @@ fn native_checked_spool_frames_can_lower_at_mir_built() -> Result<(), Box<dyn st
     }
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
-    issue_fixture(directory)?;
+    issue_fixture(directory, SOURCE)?;
     let output = directory.join("libchecked_queries.rlib");
     let first = checked_fixture_archive(directory, &output, [0, 1])?;
     let reverse = checked_fixture_archive(directory, &output, [1, 0])?;
@@ -305,6 +319,68 @@ fn native_checked_spool_frames_can_lower_at_mir_built() -> Result<(), Box<dyn st
     assert!(
         first == fresh,
         "fresh placement changed the checked fixture's rlib bytes"
+    );
+    Ok(())
+}
+
+/// Compare an independently selected generator wrapper to the eager ABI and byte product before demanding its producer.
+#[test]
+fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def numbers(value: int) -> Generator[int]:\n    yield value\n";
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory)?;
+    let source_file = directory.join("lease.incn");
+    let inputs = SourceInputs {
+        sources: vec![source.to_owned()],
+        files: vec![source_file.to_str().ok_or("invalid checked fixture path")?.to_owned()],
+        ..Default::default()
+    };
+    let UnitPlanning::Complete(Some(eager)) = unit_plan(
+        &[check_fixture(source)?],
+        &inputs,
+        0,
+        "library",
+        &mut Vec::new(),
+        &mut PlanAdmissions::default(),
+    )?
+    else {
+        return Err("eager fixture did not produce a library plan".into());
+    };
+    assert!(
+        headers
+            .iter()
+            .map(|frame| frame.name.as_str())
+            .eq(["__incan_generator_producer_numbers", "numbers"])
+    );
+    let declarations = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&tables),
+        headers
+            .iter()
+            .map(|header| NativeBodyDeclarations::from_header(header, &[])),
+    );
+    let old_declarations = NativeRequirements::from_plan(&eager);
+    let spawn = declarations
+        .injected_bodies
+        .get("numbers")
+        .and_then(|frame| frame.generator.as_ref());
+    let prior = old_declarations
+        .injected_bodies
+        .get("numbers")
+        .and_then(|frame| frame.generator.as_ref());
+    assert!(spawn.is_some() && spawn == prior);
+
+    let wrapper = checked.claim(1)?;
+    assert!(headers[1].matches(&wrapper));
+    assert_eq!(
+        postcard::to_allocvec(&**wrapper)?,
+        postcard::to_allocvec(&*eager.functions[1])?,
+    );
+    assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[1]);
+    assert!(
+        checked.checked_input(0)?.is_some(),
+        "generator producer's checked frame was consumed by its wrapper"
     );
     Ok(())
 }

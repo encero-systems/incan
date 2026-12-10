@@ -284,7 +284,13 @@ impl FrameDeclaration {
             signature_lifetimes: &loans.lifetimes,
             generic_loans: &loans.generic,
             retained_result_source: self.retained_result_source,
+            generator_spawn: None,
         })
+    }
+
+    /// Whether this callable declares a separate producer and lazy wrapper.
+    pub(crate) fn has_generator_constructor(&self) -> bool {
+        self.producer.as_ref().is_ok_and(Option::is_some)
     }
 
     /// Lend the checked location shared by a native frame and the storage it initializes.
