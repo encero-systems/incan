@@ -48,8 +48,8 @@ pub struct OrdinaryFrameSignature<'a> {
     pub generic_loans: &'a [GenericLoan],
     /// Input slot whose loan a returned native value preserves.
     pub retained_result_source: i64,
-    /// Generated spawn with a native capture environment, selected before either executable is lowered.
-    pub generator_spawn: Option<&'a Callee>,
+    /// Generated callback operation, selected before either containing or injected executable is lowered.
+    pub injected_call: Option<&'a Callee>,
     /// Generated callee rustc boxes directly under the constructor ABI.
     pub future_callee: Option<&'a Callee>,
 }

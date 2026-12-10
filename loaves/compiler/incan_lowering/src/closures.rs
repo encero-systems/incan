@@ -422,60 +422,18 @@ pub fn closure_constructor(
     native_sync: bool,
     lending: bool,
 ) -> Function {
-    let signature = signature.to_vec();
-    let count = plan_index(captures.len());
-    let mut object_type = PlanType::Closure(signature.clone());
-    let mut body_call = CalleeKind::ClosureBody(lifted.to_owned(), count);
-    if native_send || native_sync {
-        object_type = PlanType::NativeClosure(signature.clone(), native_send, native_sync);
-    }
-    if lending || captures.iter().any(exclusive_capture) {
-        object_type = PlanType::ExclusiveClosure(signature.clone());
-    } else if captures.iter().any(borrowed_capture) {
-        object_type = PlanType::BorrowingClosure(signature.clone());
-    }
-    if consumes_environment {
-        object_type = PlanType::ClosureOnce(signature);
-        body_call = CalleeKind::ClosureBodyOnce(lifted.to_owned(), count);
-    }
-    let mut locals = vec![Local {
-        ty: object_type.clone(),
-        span: span.clone(),
-    }];
-    let mut parameters = Vec::with_capacity(captures.len());
-    let mut operands = Vec::with_capacity(captures.len());
-    for (index, capture) in captures.iter().enumerate() {
-        locals.push(Local {
-            ty: capture.clone(),
-            span: span.clone(),
-        });
-        parameters.push(Parameter {
-            name: format!("__incan_capture_{index}"),
-            ty: capture.clone(),
-            span: span.clone(),
-        });
-        // Owned captures move into the environment; Copy scalars are copied.
-        let place = plan_place(plan_index(index) + 1, span);
-        let kind = if consumes_environment || owned_capture(capture) || exclusive_capture(capture) {
-            OperandKind::Move(place)
-        } else {
-            OperandKind::Copy(place)
-        };
-        operands.push(Operand {
-            kind,
-            span: span.clone(),
-        });
-    }
-    let callee = Callee {
-        kind: body_call,
-        span: span.clone(),
-    };
-    let call = TerminatorKind::Call(callee, operands, plan_place(0, span), 1, Unwind::Continue);
-    let blocks = vec![
-        plan_block(Vec::new(), call, span),
-        plan_block(Vec::new(), TerminatorKind::Return, span),
-    ];
-    Function::new(name.to_owned(), parameters, object_type, locals, blocks, span.clone())
+    crate::ClosureConstructor::new(
+        name,
+        lifted,
+        captures,
+        signature,
+        consumes_environment,
+        span,
+        native_send,
+        native_sync,
+        lending,
+    )
+    .lower()
 }
 
 /// Read a retained function or callable-object signature; inputs come first and the result is last.

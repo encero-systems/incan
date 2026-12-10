@@ -83,8 +83,8 @@ pub(crate) struct CallableHeader {
     pub(crate) span: SourceSpan,
     /// Exact native boxing target, when a generated constructor declares one.
     pub(crate) future_callee: Option<Callee>,
-    /// Generated producer and capture operation for a lazy constructor.
-    pub(crate) generator_spawn: Option<Callee>,
+    /// Declared callback and capture operation of the generated native environment.
+    pub(crate) injected_call: Option<Callee>,
     /// Checked native attributes in source application order.
     pub(crate) attributes: Vec<NativeAttribute>,
     /// Source reference binders carried by the signature.
@@ -137,7 +137,7 @@ impl TryFrom<(incan_lowering::OrdinaryFrameSignature<'_>, i64)> for CallableHead
             is_async: signature.is_async,
             span: signature.span.clone(),
             future_callee: place_callee(signature.future_callee)?,
-            generator_spawn: place_callee(signature.generator_spawn)?,
+            injected_call: place_callee(signature.injected_call)?,
             attributes: signature.attributes.to_vec(),
             signature_lifetimes: signature.signature_lifetimes.to_vec(),
             generic_loans,
@@ -288,12 +288,12 @@ enum DeclaredLocals<'a> {
 }
 
 impl<'a> NativeBodyDeclarations<'a> {
-    /// Admit placed ABI and additional locals, including the captured generator's explicit spawn declaration.
+    /// Admit placed ABI and additional locals, including a generated native environment's explicit callback.
     pub(crate) fn from_header(header: &'a CallableHeader, declared_locals: Option<&'a [PlanType]>) -> Self {
         Self {
             callable: CallableDeclaration::from(header),
             locals: declared_locals.map_or(DeclaredLocals::Header, DeclaredLocals::Checked),
-            uses: DeclaredUses::Header(header.generator_spawn.as_ref()),
+            uses: DeclaredUses::Header(header.injected_call.as_ref()),
         }
     }
 

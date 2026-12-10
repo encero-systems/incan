@@ -304,7 +304,7 @@ impl GeneratorConstructor {
             signature_lifetimes: &[],
             generic_loans: &[],
             retained_result_source: -1,
-            generator_spawn: (!self.parameters.is_empty()).then_some(&self.spawn),
+            injected_call: (!self.parameters.is_empty()).then_some(&self.spawn),
             future_callee: None,
         }
     }

@@ -41,6 +41,7 @@ mod checked_json_contracts;
 mod checked_values;
 mod class_inheritance;
 mod classes;
+mod closure_constructor;
 mod closure_lifting;
 mod closures;
 mod collections;
@@ -203,6 +204,7 @@ mod validation_errors;
 mod value_enum_methods;
 mod value_enums;
 
+pub use closure_constructor::ClosureConstructor;
 pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use lowering::{

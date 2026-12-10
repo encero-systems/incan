@@ -198,7 +198,7 @@ impl BoxedFutureDeclaration {
             signature_lifetimes: &[],
             generic_loans: &[],
             retained_result_source: -1,
-            generator_spawn: None,
+            injected_call: None,
             future_callee: Some(&self.callee),
         }
     }

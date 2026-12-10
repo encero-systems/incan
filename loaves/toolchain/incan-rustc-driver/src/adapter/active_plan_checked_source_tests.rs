@@ -13,8 +13,8 @@ use incan_frontend::typechecker::executable_frames::{
 };
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
-    NamespaceBodyDemand, PlanAdmissions, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, UnitBodySpool,
-    UnitPlanning, namespace_nominal_frames, unit_plan,
+    ClosureConstructor, NamespaceBodyDemand, PlanAdmissions, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs,
+    UnitBodySpool, UnitPlanning, namespace_nominal_frames, unit_plan,
 };
 use incan_mir_plan_native::{
     FunctionSlot, Plan, PlanType, PositionedFunction, fold_native_frame, fold_native_type, source_span,
@@ -484,6 +484,58 @@ fn integer_entry_wrapper_keeps_its_checked_evaluator_pending() -> Result<(), Box
     assert_eq!(
         postcard::to_allocvec(&evaluator)?,
         postcard::to_allocvec(&*eager.functions[0])?
+    );
+    Ok(())
+}
+
+/// Inject boxed closure callbacks from checked capture declarations without any Plan block input.
+#[test]
+fn declared_closure_constructors_supply_the_native_callback_abi() -> Result<(), Box<dyn std::error::Error>> {
+    let span = source_span("closed.incn", 3, 5);
+    let shared = ClosureConstructor::new(
+        "shared",
+        "shared_body",
+        &[PlanType::Int],
+        &[PlanType::Int],
+        false,
+        &span,
+        false,
+        false,
+        false,
+    );
+    let exclusive = ClosureConstructor::new(
+        "exclusive",
+        "exclusive_body",
+        &[PlanType::ModelMutRef(0, "State".into())],
+        &[PlanType::Unit],
+        false,
+        &span,
+        false,
+        false,
+        true,
+    );
+    let declarations = [
+        CallableHeader::try_from((shared.signature(), 0))?,
+        CallableHeader::try_from((exclusive.signature(), 0))?,
+    ];
+    let plan = Plan::new(
+        Vec::new(),
+        Vec::new(),
+        vec![shared.lower(), exclusive.lower()],
+        Vec::new(),
+        span,
+    );
+    let check = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&plan),
+        declarations
+            .iter()
+            .map(|header| NativeBodyDeclarations::from_header(header, None)),
+    );
+    assert!(check.injected_bodies.values().all(|body| body.closure.is_some()));
+    assert_eq!(check.injected_bodies.len(), declarations.len());
+    assert_eq!(
+        postcard::to_allocvec(&check)?,
+        postcard::to_allocvec(&NativeRequirements::from_plan(&plan))?
     );
     Ok(())
 }

@@ -329,7 +329,7 @@ impl FrameDeclaration {
             signature_lifetimes: &loans.lifetimes,
             generic_loans: &loans.generic,
             retained_result_source: self.retained_result_source,
-            generator_spawn: None,
+            injected_call: None,
             future_callee: None,
         })
     }
