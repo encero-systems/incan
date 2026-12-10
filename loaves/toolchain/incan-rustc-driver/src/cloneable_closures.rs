@@ -14,6 +14,9 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::{Ident, Span, kw, respan};
 use thin_vec::{ThinVec, thin_vec};
 
+/// The object-safe slot shared by the clone trait and both declaration adapters.
+pub(crate) const CLONE_ENVIRONMENT: &str = "__incan_clone_environment";
+
 /// Encode the entire typed signature injectively as an identifier, never as native type-selection authority.
 pub fn alias_name(signature: &[PlanType]) -> String {
     let mut name = String::from("__incan_cloned_callable_");
@@ -25,12 +28,12 @@ pub fn alias_name(signature: &[PlanType]) -> String {
 }
 
 /// Keep the trait and alias namespaces distinct for the same exact signature.
-fn trait_name(signature: &[PlanType]) -> String {
+pub(crate) fn trait_name(signature: &[PlanType]) -> String {
     format!("{}_trait", alias_name(signature))
 }
 
 /// Collect every environment signature from typed declaration storage, including nested callable inputs.
-fn signatures(plan: &Plan) -> Vec<Vec<PlanType>> {
+pub(crate) fn signatures(plan: &Plan) -> Vec<Vec<PlanType>> {
     let mut result = Vec::new();
     for function in &plan.functions {
         for local in &function.locals {
@@ -241,7 +244,7 @@ fn signature_items(signature: &[PlanType], span: Span) -> Vec<Box<ast::Item>> {
     let cloned = method_call(local("self", span), "clone", span);
     let new = call(path(&["std", "boxed", "Box", "new"], span), thin_vec![cloned], span);
     let pointee = method_call(local("self", span), "as_ref", span);
-    let dispatched = method_call(pointee, "__incan_clone_environment", span);
+    let dispatched = method_call(pointee, CLONE_ENVIRONMENT, span);
     vec![
         item(
             ast::ItemKind::Trait(Box::new(ast::Trait {
@@ -256,7 +259,7 @@ fn signature_items(signature: &[PlanType], span: Span) -> Vec<Box<ast::Item>> {
                 ident: ident(&trait_name(signature), span),
                 generics: ast::Generics::default(),
                 bounds: vec![fn_bound(signature, span)],
-                items: thin_vec![method("__incan_clone_environment", boxed.clone(), None, span)],
+                items: thin_vec![method(CLONE_ENVIRONMENT, boxed.clone(), None, span)],
             })),
             span,
         ),
@@ -275,7 +278,7 @@ fn signature_items(signature: &[PlanType], span: Span) -> Vec<Box<ast::Item>> {
             trait_path,
             path_ty(path(&["F"], span), span),
             generics,
-            method("__incan_clone_environment", boxed.clone(), Some(new), span),
+            method(CLONE_ENVIRONMENT, boxed.clone(), Some(new), span),
             span,
         ),
         implementation(
@@ -340,7 +343,7 @@ pub fn clone_method(tcx: TyCtxt<'_>, signature: &[PlanType]) -> Result<DefId, Pl
     tcx.associated_item_def_ids(owner)
         .iter()
         .copied()
-        .find(|def| tcx.item_name(*def).as_str() == "__incan_clone_environment")
+        .find(|def| tcx.item_name(*def).as_str() == CLONE_ENVIRONMENT)
         .ok_or_else(|| PlanError::UnknownCallee("private callable clone slot".into()))
 }
 

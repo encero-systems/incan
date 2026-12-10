@@ -78,7 +78,7 @@ fn callable_header(
     }
     let mut named = HashSet::new();
     let item = item_descriptions::describe(tcx, def, path, &mut named);
-    if !named.is_empty() || !matches!(item.kind, RustItemKind::Function(_)) {
+    if named.iter().any(|definition| definition.is_local()) || !matches!(item.kind, RustItemKind::Function(_)) {
         return Err(format!("Rust header `{path}` requires a named native declaration"));
     }
     let definition = declarations::definition_key(tcx, def)

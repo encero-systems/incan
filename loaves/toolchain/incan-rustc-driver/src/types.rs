@@ -522,7 +522,11 @@ fn bound_callable_inputs<'tcx>(
 
 /// Recover the exact injected dyn alias, including rustc's Fn supertrait and bound-input lifetime lowering.
 pub fn callable_object_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
-    model_type(tcx, &crate::cloneable_closures::alias_name(signature))
+    let name = crate::cloneable_closures::alias_name(signature);
+    if let Some(def) = crate::adapter::mixed_plan_item(&name) {
+        return Ok(tcx.type_of(def).instantiate_identity().skip_normalization());
+    }
+    model_type(tcx, &name)
 }
 
 /// Build the exact dyn FnOnce object whose owned box transfers its environment during invocation.
@@ -554,6 +558,16 @@ pub fn borrowing_callable_object_type<'tcx>(
     exclusive: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
     bounded_callable_object_type(tcx, signature, false, exclusive, false, false, tcx.lifetimes.re_erased)
+}
+
+/// Retain the constructor's shared capture lifetime in its boxed callable result.
+pub(crate) fn lent_callable_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    signature: &[PlanType],
+    region: rustc_middle::ty::Region<'tcx>,
+) -> Result<Ty<'tcx>, PlanError> {
+    let object = bounded_callable_object_type(tcx, signature, false, false, false, false, region)?;
+    Ok(Ty::new_box(tcx, object))
 }
 
 /// Retain the exact auto traits admitted by checking on a native owned callback object.

@@ -335,8 +335,8 @@ fn construct_environment(
     }
     let (native_send, native_sync) = match closure.native_storage {
         Some(storage) => {
-            if borrowing {
-                return Err("unsupported Body IR native callback holding borrowed captures".into());
+            if borrowing && (storage.send || storage.sync) {
+                return Err("unsupported Body IR borrowed native callback requiring thread-safe storage".into());
             }
             if !storage.move_capture {
                 return Err("invalid Body IR native callback without owned capture storage".into());

@@ -6,14 +6,63 @@ use rustc_ast::{BorrowKind, CaptureBy, Mutability};
 use rustc_hir as hir;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::LocalDefId;
+use rustc_middle::ty::{self, Ty, TyCtxt};
 
 /// Return the checked callback signature when the object uses a native Fn-family trait and closed storage.
 pub(super) fn signature(function: &Function) -> Option<&[PlanType]> {
     crate::closures::constructor(function)?;
     match &function.return_type {
-        PlanType::NativeClosure(signature, ..) | PlanType::ClosureOnce(signature) => Some(signature),
+        PlanType::NativeClosure(signature, ..)
+        | PlanType::ClosureOnce(signature)
+        | PlanType::Closure(signature)
+        | PlanType::BorrowingClosure(signature) => Some(signature),
         _ => None,
     }
+}
+
+/// Closed reference carriers that can enter a late constructor or lifted callback.
+pub(super) fn capture_reference(ty: &PlanType) -> bool {
+    match ty {
+        PlanType::StringRef | PlanType::StrRef => true,
+        PlanType::ScalarRef(types) => matches!(types.as_slice(), [ty] if super::late_hir::closed_carrier(ty)),
+        _ => false,
+    }
+}
+
+/// Declare the checked native signature of a boxed callback constructor or a lifted body with reference input.
+/// All shared captures can be reborrowed for the single common lifetime of a borrowing constructor's result.
+pub(super) fn native_signature<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    function: &Function,
+) -> Result<ty::PolyFnSig<'tcx>, crate::error::PlanError> {
+    let inputs = function
+        .parameters
+        .iter()
+        .map(|parameter| crate::types::native_type(tcx, &parameter.ty))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let PlanType::BorrowingClosure(signature) = &function.return_type {
+        let kind = ty::BoundRegionKind::Anon;
+        let region = ty::Region::new_bound(
+            tcx,
+            ty::INNERMOST,
+            ty::BoundRegion {
+                var: ty::BoundVar::from_usize(0),
+                kind,
+            },
+        );
+        let inputs = inputs.into_iter().map(|ty| match ty.kind() {
+            ty::Ref(_, inner, mutability) => Ty::new_ref(tcx, region, *inner, *mutability),
+            _ => ty,
+        });
+        let output = crate::types::lent_callable_type(tcx, signature, region)?;
+        return Ok(ty::Binder::bind_with_vars(
+            tcx.mk_fn_sig_safe_rust_abi(inputs, output),
+            tcx.mk_bound_variable_kinds(&[ty::BoundVariableKind::Region(kind)]),
+        ));
+    }
+    let output = crate::types::native_type(tcx, &function.return_type)?;
+    let signature = ty::Binder::dummy(tcx.mk_fn_sig_safe_rust_abi(inputs, output));
+    Ok(crate::native_loans::signature(tcx, signature))
 }
 
 /// Build the same boxing operation as the ordinary declaration adapter. Rustc owns the environment and
@@ -59,7 +108,7 @@ pub(super) fn construct<'tcx>(
 }
 
 /// Resolve the standard Box constructor from its language item without adding a source name or import.
-fn box_new<'tcx>(owner: &mut OwnerBuilder<'tcx>, parent: hir::ItemLocalId) -> &'tcx hir::Expr<'tcx> {
+pub(super) fn box_new<'tcx>(owner: &mut OwnerBuilder<'tcx>, parent: hir::ItemLocalId) -> &'tcx hir::Expr<'tcx> {
     let tcx = owner.tcx;
     let boxed = tcx
         .lang_items()
@@ -168,7 +217,7 @@ fn environment_body<'tcx>(
 }
 
 /// Install an arena-backed expression at the corresponding HIR identity.
-fn expression<'tcx>(
+pub(super) fn expression<'tcx>(
     owner: &mut OwnerBuilder<'tcx>,
     id: hir::HirId,
     kind: hir::ExprKind<'tcx>,

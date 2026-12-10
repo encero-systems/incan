@@ -204,6 +204,8 @@ where
         crate::cross_target::configure(config);
         config.override_queries = Some(|_, providers| {
             providers.queries.lower_to_hir = late_hir::lower_to_hir;
+            providers.queries.local_trait_impls = super::late_clone_groups::local_trait_impls;
+            providers.queries.analysis = super::late_clone_groups::analysis;
             providers.queries.fn_sig = rustc_queries::native_function_signature;
             providers.queries.mir_built = rustc_queries::mir_built;
         });

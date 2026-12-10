@@ -211,11 +211,11 @@ pub(super) fn native_function_signature<'tcx>(
         Ok(plan) => plan,
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
-    if super::late_hir::closure_constructor(def)
-        && let Some(function) = planned_function(tcx, def, &plan)
+    if let Some(function) = planned_function(tcx, def, &plan)
+        && super::late_hir::native_signature(def, function)
     {
         super::late_hir::track_input(tcx, def);
-        let signature = late_closure_signature(tcx, function).unwrap_or_else(|error| refuse(tcx, error));
+        let signature = super::late_closure::native_signature(tcx, function).unwrap_or_else(|error| refuse(tcx, error));
         return rustc_middle::ty::EarlyBinder::bind(tcx, signature);
     }
     let tracked = track_definition(tcx, def, &plan);
@@ -243,23 +243,6 @@ pub(super) fn native_function_signature<'tcx>(
         }
         native
     })
-}
-
-/// Project the checked result carrier for a late constructor. Rustc independently checks its boxing expression
-/// against this signature and builds the constructor MIR normally.
-fn late_closure_signature<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    function: &crate::plan::Function,
-) -> Result<rustc_middle::ty::PolyFnSig<'tcx>, PlanError> {
-    let inputs = function
-        .parameters
-        .iter()
-        .map(|parameter| types::native_type(tcx, &parameter.ty))
-        .collect::<Result<Vec<_>, _>>()?;
-    let output = types::native_type(tcx, &function.return_type)?;
-    Ok(rustc_middle::ty::Binder::dummy(
-        tcx.mk_fn_sig_safe_rust_abi(inputs, output),
-    ))
 }
 
 /// Observe the already-computed closed main signature and exactly the HIR attribute map the provider read.

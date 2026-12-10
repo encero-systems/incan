@@ -75,6 +75,26 @@ pub def through_rust() -> int:
     return from_rust()
 """
 
+const REUSABLE_INCAN: str = """
+from rust::round_trip_native import twice
+
+
+pub def through_rust() -> int:
+    \"\"\"Pass a reusable capture to a Rust caller that invokes it twice.\"\"\"
+    message = "ten letters"
+    view: Borrowed[str] = message
+    return twice(() => len(view))
+"""
+
+const REUSABLE_RUST: str = """
+pub fn twice<F: Fn() -> i64>(callback: F) -> i64 {
+    let first = callback();
+    let second = callback();
+    println!("{first}");
+    second
+}
+"""
+
 
 pub def test_a_mixed_executable_tracks_body_edits() -> Result[None, str]:
     """Run the edited program and preserve the other language's declaration evidence."""
@@ -98,6 +118,47 @@ pub def test_a_mixed_capturing_closure_runs_through_both_roles() -> Result[None,
     fixture(project, CAPTURING_INCAN + MAIN, "main.incn", RUST)?
     store = project.joinpath("bakery")
     return finish(expected(project, store, ["run", "."], "19\n"), store)
+
+pub def test_a_mixed_reusable_capture_crosses_into_rust_in_both_roles() -> Result[None, str]:
+    """Run both calls in an executable and then through the same library's Incan export."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    store = root.joinpath("bakery")
+    return finish(reusable_results(root, store), store)
+
+
+pub def test_a_mixed_clone_group_is_shared_by_exact_signature() -> Result[None, str]:
+    """Pass two interchangeable captures and exercise a separate callback signature in the same crate."""
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    store = project.joinpath("bakery")
+    incan = """
+from rust::round_trip_native import same_signature, other_signature
+
+
+def main() -> None:
+    first_offset = 10
+    second_offset = 20
+    visible = True
+    first: (int) -> int = (value) => first_offset + value
+    second: (int) -> int = (value) => second_offset + value
+    other: (bool) -> bool = (value) => visible and value
+    again = first
+    println(again(0))
+    println(same_signature(first, second))
+    println(other_signature(other))
+"""
+    native = """
+pub fn same_signature<F: Fn(i64) -> i64>(first: F, second: F) -> i64 {
+    first(1) + first(2) + second(3)
+}
+
+pub fn other_signature<F: Fn(bool) -> bool>(callback: F) -> bool {
+    callback(true) && !callback(false)
+}
+"""
+    fixture(project, incan, "main.incn", native)?
+    return finish(expected(project, store, ["run", "."], "10\n46\ntrue\n"), store)
 
 
 pub def test_a_mixed_cyclic_signature_identifies_the_rust_dependency() -> Result[None, str]:
@@ -159,19 +220,7 @@ def library_result(incan: str) -> Result[None, str]:
     library = root.joinpath("library")
     fixture(library, incan, "lib.incn", RUST)?
     consumer = root.joinpath("consumer")
-    make_directory(consumer.joinpath("src"))?
-    write(consumer.joinpath("loaf.toml"), """
-[project]
-name = "round_trip_consumer"
-version = "0.1.0"
-
-[project.scripts]
-main = "src/main.incn"
-
-[dependencies]
-round_trip = { path = "../library" }
-""")?
-    write(consumer.joinpath("src/main.incn"), """
+    consumer_fixture(consumer, """
 from pub::round_trip import through_rust
 from rust::round_trip import from_rust
 
@@ -186,6 +235,47 @@ def main() -> None:
         (_) => expected(consumer, store, ["run", "."], "19\n19\n"),
     )
     return finish(result, store)
+
+
+def consumer_fixture(consumer: Path, source: str) -> Result[None, str]:
+    """Use the mixed provider through the installed Loaf alias."""
+    make_directory(consumer.joinpath("src"))?
+    write(consumer.joinpath("loaf.toml"), """
+[project]
+name = "round_trip_consumer"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+round_trip = { path = "../library" }
+""")?
+    return write(consumer.joinpath("src/main.incn"), source)
+
+
+def reusable_results(root: Path, store: Path) -> Result[None, str]:
+    """Observe both calls in an executable and across the mixed library's published Incan interface."""
+    program = root.joinpath("program")
+    library = root.joinpath("library")
+    consumer = root.joinpath("consumer")
+    fixture(program, REUSABLE_INCAN + MAIN, "main.incn", REUSABLE_RUST)?
+    fixture(library, REUSABLE_INCAN, "lib.incn", REUSABLE_RUST)?
+    consumer_fixture(consumer, """
+from pub::round_trip import through_rust
+
+
+def main() -> None:
+    println(through_rust())
+""")?
+    expected(program, store, ["run", "."], "11\n11\n")?
+    _ = invoke(library, store, ["build", "."])?
+    expected(consumer, store, ["run", "."], "11\n11\n")?
+    write(program.joinpath("rust/src/lib.rs"), REUSABLE_RUST.replace("F: Fn() -> i64", "F: Fn() -> i64 + 'static"))?
+    match invoke(program, store, ["build", "."]):
+        Ok(_) => return Err("a borrowed callback compiled against a Rust static bound")
+        Err(reason) => assert "call-scoped Rust callable input" in reason, reason
+    return Ok(None)
 
 
 def require_cycle(project: Path, store: Path) -> Result[None, str]:

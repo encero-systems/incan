@@ -12,6 +12,8 @@ use rustc_span::{Ident, Span, Symbol};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use super::late_clone_groups::CloneGroups;
+use super::late_closure;
 use crate::plan::{Function, PlanType};
 
 thread_local! {
@@ -25,6 +27,7 @@ pub(super) struct Bindings {
     pub(super) early: HashMap<String, LocalDefId>,
     generated: HashMap<LocalDefId, Generated>,
     inputs: HashMap<LocalDefId, LocalDefId>,
+    clone_groups: CloneGroups,
 }
 
 /// A helper gets a MIR body or records the checked implementation input of an earlier declaration.
@@ -44,6 +47,7 @@ impl Bindings {
             early,
             generated: HashMap::new(),
             inputs: HashMap::new(),
+            clone_groups: CloneGroups::default(),
         }
     }
 
@@ -60,6 +64,7 @@ impl Bindings {
     /// the companion for an early declaration changes its tracked HIR input without changing its signature.
     pub(super) fn complete(mut self, tcx: TyCtxt<'_>, plan: &super::PlanReader) -> Result<(), String> {
         let mut disambiguator = PerParentDisambiguatorState::new(self.module);
+        self.clone_groups = CloneGroups::declare(tcx, self.module, &mut disambiguator, plan)?;
         for function in &plan.functions {
             let early = self.early.get(&function.name).copied();
             let name = match early {
@@ -146,7 +151,7 @@ pub(crate) fn is_incan(tcx: TyCtxt<'_>, mut def: LocalDefId) -> bool {
 }
 
 /// Let planned-callee lookup resolve an exact mixed-crate owner independently of Rust-owned functions.
-pub(super) fn item(name: &str) -> Option<DefId> {
+pub(crate) fn item(name: &str) -> Option<DefId> {
     MIXED.with_borrow(|slot| {
         let bindings = slot.as_ref()?;
         bindings
@@ -159,6 +164,7 @@ pub(super) fn item(name: &str) -> Option<DefId> {
                     .iter()
                     .find_map(|(def, generated)| (generated.function && generated.name == name).then_some(*def))
             })
+            .or_else(|| bindings.clone_groups.alias(name))
             .map(LocalDefId::to_def_id)
     })
 }
@@ -192,31 +198,41 @@ fn late_function_supported(function: &Function) -> bool {
         && function
             .parameters
             .iter()
-            .all(|parameter| closed_carrier(&parameter.ty))
+            .all(|parameter| closed_carrier(&parameter.ty) || late_closure::capture_reference(&parameter.ty))
         && (closed_carrier(&function.return_type)
             || super::late_closure::signature(function).is_some_and(|signature| signature.iter().all(closed_carrier)))
 }
 
 /// Carriers that need no source-owned item or lifetime during the private HIR projection.
-fn closed_carrier(ty: &PlanType) -> bool {
+pub(super) fn closed_carrier(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::Unit | PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::String
     )
 }
 
-/// Whether the native signature query supplies a late closure constructor's result type.
-pub(super) fn closure_constructor(def: LocalDefId) -> bool {
+/// Whether the checked native signature supplies a late callback's reference inputs or boxed result.
+pub(super) fn native_signature(def: LocalDefId, function: &Function) -> bool {
     MIXED.with_borrow(|slot| {
         slot.as_ref()
             .and_then(|bindings| bindings.generated.get(&def))
-            .is_some_and(|generated| generated.callback.is_some())
+            .is_some_and(|generated| {
+                generated.callback.is_some()
+                    || function
+                        .parameters
+                        .iter()
+                        .any(|parameter| late_closure::capture_reference(&parameter.ty))
+            })
     })
 }
 
 /// Expose the reserved module's complete contents and each helper as ordinary hashed HIR query results.
 pub(super) fn lower_to_hir<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> hir::MaybeOwner<'tcx> {
     let stock = rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.lower_to_hir;
+    let glue = MIXED.with_borrow(|slot| slot.as_ref()?.clone_groups.owner(def));
+    if let Some((group, role)) = glue {
+        return group.lower(tcx, def, role);
+    }
     let generated = MIXED.with_borrow(|slot| slot.as_ref()?.generated.get(&def).cloned());
     if let Some(generated) = generated {
         return function_owner(tcx, def, &generated);
@@ -224,6 +240,7 @@ pub(super) fn lower_to_hir<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> hir::May
     let children = MIXED.with_borrow(|slot| {
         let bindings = slot.as_ref().filter(|bindings| def == bindings.module)?;
         let mut ids = bindings.generated.keys().copied().collect::<Vec<_>>();
+        ids.extend(bindings.clone_groups.items());
         ids.sort_unstable_by_key(|id| id.local_def_index.as_u32());
         Some(ids)
     });
@@ -295,7 +312,13 @@ fn function_owner<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, generated: &Generate
                 &function.return_type
             };
             body.signature(
-                function.parameters.iter().map(|parameter| &parameter.ty),
+                function.parameters.iter().map(|parameter| {
+                    if late_closure::capture_reference(&parameter.ty) {
+                        &PlanType::Unit
+                    } else {
+                        &parameter.ty
+                    }
+                }),
                 result,
                 hir::ItemLocalId::ZERO,
             )
@@ -319,7 +342,7 @@ fn function_owner<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, generated: &Generate
 /// Build the nested HIR of one late function, keeping its parent table and traversal in agreement.
 pub(super) struct OwnerBuilder<'tcx> {
     pub(super) tcx: TyCtxt<'tcx>,
-    owner: hir::OwnerId,
+    pub(super) owner: hir::OwnerId,
     pub(super) span: Span,
     pub(super) nodes: IndexVec<hir::ItemLocalId, hir::ParentedNode<'tcx>>,
     pub(super) bodies: rustc_data_structures::sorted_map::SortedMap<hir::ItemLocalId, &'tcx hir::Body<'tcx>>,
@@ -328,7 +351,7 @@ pub(super) struct OwnerBuilder<'tcx> {
 
 impl<'tcx> OwnerBuilder<'tcx> {
     /// Start with the root slot reserved for the completed item.
-    fn new(tcx: TyCtxt<'tcx>, owner: hir::OwnerId, span: Span) -> Self {
+    pub(super) fn new(tcx: TyCtxt<'tcx>, owner: hir::OwnerId, span: Span) -> Self {
         let nodes = IndexVec::from_raw(vec![hir::ParentedNode {
             parent: hir::ItemLocalId::INVALID,
             node: hir::Node::Crate(tcx.hir_root_module()),
@@ -379,7 +402,7 @@ impl<'tcx> OwnerBuilder<'tcx> {
     }
 
     /// Spell a closed carrier in HIR without asking the crate resolver to process generated source again.
-    fn ty(&mut self, ty: &PlanType, parent: hir::ItemLocalId) -> hir::Ty<'tcx> {
+    pub(super) fn ty(&mut self, ty: &PlanType, parent: hir::ItemLocalId) -> hir::Ty<'tcx> {
         let hir_id = self.reserve(parent);
         let span = self.span;
         if *ty == PlanType::Unit {
@@ -419,13 +442,25 @@ impl<'tcx> OwnerBuilder<'tcx> {
         res: Res,
         infer_args: bool,
     ) -> &'tcx hir::Path<'tcx> {
+        self.generic_path(parent, name, res, infer_args, None)
+    }
+
+    /// Resolve a path segment with the structural arguments required by a generated signature.
+    pub(super) fn generic_path(
+        &mut self,
+        parent: hir::ItemLocalId,
+        name: &str,
+        res: Res,
+        infer_args: bool,
+        args: Option<&'tcx hir::GenericArgs<'tcx>>,
+    ) -> &'tcx hir::Path<'tcx> {
         let span = self.span;
         let segment = self.reserve(parent);
         let segments = self.tcx.arena.alloc_from_iter([hir::PathSegment {
             ident: Ident::from_str_and_span(name, span),
             hir_id: segment,
             res,
-            args: None,
+            args,
             infer_args,
             delegation_child_segment: false,
         }]);
@@ -532,8 +567,20 @@ impl<'tcx> OwnerBuilder<'tcx> {
                 span,
                 comment: Symbol::intern(fingerprint),
             })]);
+        self.finish_item(
+            Default::default(),
+            [(hir::ItemLocalId::ZERO, &*attrs)].into_iter().collect(),
+        )
+    }
+
+    /// Publish an owner and its node, child-owner and attribute tables through the ordinary hashing boundary.
+    pub(super) fn finish_item(
+        self,
+        parenting: rustc_hir::def_id::LocalDefIdMap<hir::ItemLocalId>,
+        attributes: rustc_data_structures::sorted_map::SortedMap<hir::ItemLocalId, &'tcx [hir::Attribute]>,
+    ) -> hir::MaybeOwner<'tcx> {
         finish_owner(
-            tcx,
+            self.tcx,
             hir::OwnerInfo {
                 nodes: hir::OwnerNodes {
                     nodes: self.nodes,
@@ -541,11 +588,11 @@ impl<'tcx> OwnerBuilder<'tcx> {
                     opt_hash: None,
                 },
                 attrs: hir::AttributeMap {
-                    map: [(hir::ItemLocalId::ZERO, &*attrs)].into_iter().collect(),
+                    map: attributes,
                     define_opaque: None,
                     opt_hash: None,
                 },
-                parenting: Default::default(),
+                parenting,
                 trait_map: Default::default(),
                 children: self.children,
                 delayed_lints: Steal::new(Default::default()),
@@ -553,6 +600,32 @@ impl<'tcx> OwnerBuilder<'tcx> {
             },
         )
     }
+}
+
+/// Return the late coherence inputs for one selected trait.
+pub(super) fn clone_trait_impls_for(trait_id: DefId) -> Vec<LocalDefId> {
+    MIXED.with_borrow(|slot| {
+        slot.as_ref().map_or_else(Vec::new, |bindings| {
+            bindings
+                .clone_groups
+                .trait_impls()
+                .filter_map(|(id, implementation)| (id == trait_id).then_some(implementation))
+                .collect()
+        })
+    })
+}
+
+/// Schedule each trait whose implementation inventory changed, in first-definition order.
+pub(super) fn clone_traits() -> Vec<DefId> {
+    MIXED.with_borrow(|slot| {
+        let Some(bindings) = slot else { return Vec::new() };
+        let mut seen = HashSet::new();
+        bindings
+            .clone_groups
+            .trait_impls()
+            .filter_map(|(trait_id, _)| seen.insert(trait_id).then_some(trait_id))
+            .collect()
+    })
 }
 
 /// Record the same stable HIR owner hashes rustc's AST lowerer uses so incremental queries can reuse the owner.

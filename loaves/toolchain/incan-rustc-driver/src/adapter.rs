@@ -24,6 +24,7 @@ mod callbacks;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
+mod late_clone_groups;
 mod late_closure;
 mod late_hir;
 mod library_verification;
@@ -36,6 +37,7 @@ pub(crate) use active_plan::PlanReader;
 pub(crate) use external_verification::VerifiedExternals;
 pub(crate) use late_hir::active as mixed_active;
 pub(crate) use late_hir::is_incan as mixed_incan_definition;
+pub(crate) use late_hir::item as mixed_plan_item;
 use library_verification::{
     add_source_backed_declarations, has_opaque_return_abi, instantiate_generic_externals, native_bridge_items,
     native_static_items, verify_library_argument_profiles, verify_library_enum, verify_library_layouts,
