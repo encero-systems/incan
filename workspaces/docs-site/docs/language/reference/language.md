@@ -310,7 +310,7 @@ User-defined decorators are accepted on top-level `def` and `async def` declarat
 def parse(value: int) -> int:
     return value
 
-def as_int(func: (int) -> str) -> (int) -> int:
+def as_int(func: Callable[(int) -> str]) -> Callable[(int) -> int]:
     return parse
 
 @as_int
@@ -332,7 +332,7 @@ def main() -> None:
 | Refusals | `INCAN-T0001`: a decorator that is not callable, a factory call that does not return a callable, a decorator result that is not callable, a decorated callable of a type the decorator does not accept, a type-valued factory argument such as `@name(int)`, and a user-defined decorator on a class, model, trait, enum, newtype, field, alias or module declaration. |
 
 ```incan
-def registered[F](function_ref: str) -> ((F) -> F):
+def registered[F](function_ref: str) -> (Callable[(F) -> F]):
     return (func) => func
 
 @registered("incql.functions.col")

@@ -136,7 +136,7 @@ pub static package_entry: RegistryEntry[CapabilityId, CapabilitySpec] = capabili
 ## `@describe`
 
 ```incan
-def describe[K, T, F](registry: Registry[K, T], key: K, descriptor: T) -> (F) -> F
+def describe[K, T, F](registry: Registry[K, T], key: K, descriptor: T) -> Callable[(F) -> F]
 ```
 
 ```text

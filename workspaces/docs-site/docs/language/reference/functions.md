@@ -2,7 +2,7 @@
 
 This page defines function signatures, function types, ordinary call binding, rest parameters, call-site unpacking, and collection literal spread.
 
-For a step-by-step introduction, see [Functions](../tutorials/book/03_functions.md). For the ideas behind rest parameters and defaults, see [Functions and calls explained](../explanation/functions_and_calls.md). For the `Callable0`, `Callable1` and `Callable2` traits, see [Callable objects](stdlib_traits/callable.md). For derived callables, see [Symbol aliases](symbol_aliases.md) and [Callable presets](callable_presets.md).
+For a step-by-step introduction, see [Functions](../tutorials/book/03_functions.md). For the ideas behind rest parameters and defaults, see [Functions and calls explained](../explanation/functions_and_calls.md). For the `Callable` trait, see [Callable objects](stdlib_traits/callable.md). For derived callables, see [Symbol aliases](symbol_aliases.md) and [Callable presets](callable_presets.md).
 
 ## Function Signatures
 
@@ -22,18 +22,18 @@ def log(message: str) -> None:
 
 ## Function Types
 
-`(A, B) -> R` is the type of a callable that takes an `A` and a `B` and returns an `R`; `() -> R` takes no arguments. A named `def` function and a closure are values of a function type. With `def double(x: int) -> int`:
+`Callable[(A, B) -> R]` annotates a value that takes an `A` and a `B` and returns an `R`. Use `Callable[() -> R]` for zero arguments. A compatible named function, closure, or explicitly adopting object can fill the annotation. With `def double(x: int) -> int`:
 
 ```incan
-f: (int) -> int = double          # accepted
-g: (int) -> int = (x) => x + 1    # accepted
-h: (str) -> int = double          # refused: INCAN-T0001
+f: Callable[(int) -> int] = double          # accepted
+g: Callable[(int) -> int] = (x) => x + 1    # accepted
+h: Callable[(str) -> int] = double          # refused: INCAN-T0001
 ```
 
 A closure's parameters take their types from the function type the closure is checked against: the annotated type of the binding, field, element or return it is assigned to; the function type of the parameter it is passed to, with the callee's type parameters that the other arguments fix substituted; and the callback of an `Iterator[T]` method, whose parameter is `T`, a `fold` or `reduce` callback also taking the type of the first argument as its accumulator. An operation on a parameter that its type does not provide is refused (`INCAN-T0001`).
 
 ```incan
-def apply_twice[T](f: (T) -> T, value: T) -> T:
+def apply_twice[T](f: Callable[(T) -> T], value: T) -> T:
     return f(f(value))
 
 def main() -> None:
@@ -52,17 +52,11 @@ An inferred slot of type `Never` can appear in a callable signature, binding or 
 
 Writing `Never` in a type annotation reports an unknown symbol.
 
-### `Callable[Params, R]`
+### Callable annotations
 
-`Callable[Params, R]` is another spelling of a function type; the two spellings are the same type.
+Use `Callable[S]` or a transparent alias in value annotations, including parameters, results, fields, and container elements. A bare arrow in a value annotation is refused with `INCAN-T0147`. The diagnostic shows the wrapper with the written signature. For a callable result within a signature, write the inner annotation too, as in `Callable[(int) -> Callable[(int) -> int]]`.
 
-| Sugar                 | Arrow form    |
-| --------------------- | ------------- |
-| `Callable[(), R]`     | `() -> R`     |
-| `Callable[A, R]`      | `(A) -> R`    |
-| `Callable[(A, B), R]` | `(A, B) -> R` |
-
-`Callable[...]` with other than two type arguments, and a bracketed parameter list such as `Callable[[A], R]`, are syntax error `INCAN-P0001`.
+A `Callable` application takes one signature argument. An invalid argument list, including the former `Callable[Params, R]` spelling, is refused with `INCAN-T0146`.
 
 ### Closure captures
 
@@ -79,41 +73,7 @@ def main() -> None:
 
 ### Closures that capture local values
 
-A closure that reads a local of an enclosing function, a parameter or `self`, captures it; a local partial holds its presets. Such a callable, a *capturing callable*, has a type of its own. It is accepted where it is called and where a slot keeps that type; a slot that holds a plain function pointer, which carries no captured values, refuses it with `INCAN-T0001`. A named function and a closure that captures nothing are accepted in every function-typed slot.
-
-These slots call a capturing callable or keep its type:
-
-| Slot | Contract |
-| --- | --- |
-| A new local binding | Accepted, annotated with a function type or not. The local is not reassigned afterwards. |
-| The callee of a call | Accepted. |
-| An argument for a parameter of function type | Accepted when the parameter is declared without `mut` and is not `*args`, and the function or method that declares it only calls it, outside any closure or generator expression, and qualifies (below). |
-| The callback of a `Result` combinator | Accepted: `map`, `map_err`, `and_then`, `or_else`, `inspect` and `inspect_err` call it before they return. |
-| A `return` value | Accepted when the function or method has one `return`, whose value is a closure that reads a parameter or a local of the function and not `self`, or a local partial, and qualifies (below). |
-
-A function qualifies when it is declared in the same module, is neither `pub`, `async`, generic, decorated nor a generator, and is not used as a decorator; its name is only called, never read as a value. A method qualifies when it is declared in a model, class, newtype or enum of the same module, takes `self` or `mut self`, is neither `async`, generic, decorated, overloaded nor a generator, and implements no method of a trait the type adopts; no member read without a call spells its name in the module, and its class neither extends nor is extended by another class.
-
-A function-typed slot that holds a plain function pointer refuses a capturing callable with `INCAN-T0001`, and so does an assignment to a local that holds one.
-
-```incan
-def apply(f: (int) -> int, x: int) -> int:
-    return f(x)
-
-def keep(f: (int) -> int) -> list[(int) -> int]:
-    return [f]
-
-def make_adder(n: int) -> (int) -> int:
-    return (x) => x + n                 # accepted
-
-def main() -> None:
-    n = 5
-    g: (int) -> int = (x) => x + n      # accepted
-    apply(g, 1)                         # accepted
-    r: Result[int, str] = Ok(1)
-    s = r.map((x) => x + n)             # accepted: map calls it
-    keep((x) => x + n)                  # refused: keep stores its parameter (INCAN-T0001)
-    fs: list[(int) -> int] = [g]        # refused: a list element (INCAN-T0001)
-```
+A closure that reads a local or parameter of an enclosing function or reads `self` captures that value. A local partial keeps its presets. The stored callable's receiver and borrow requirements apply to the closure. A closure that holds a loan can be used only while that loan remains valid.
 
 ### `mut` parameters
 
@@ -127,7 +87,7 @@ def main() -> None:
 
 | Rule                | Contract |
 | ------------------- | -------- |
-| Where it is written | On a parameter of an arrow-form function type. In a tuple type, a parenthesized type, or the parameter list of `Callable[...]` it is syntax error `INCAN-P0001`. |
+| Where it is written | On a parameter of the signature inside `Callable[...]`. A tuple or grouped type cannot contain the marker (`INCAN-P0001`). |
 | Copied scalars      | On an `int`, `float` or `bool` parameter of a function type, also through a type alias, the marker is refused with `INCAN-T0001`. |
 | Type identity       | The marker is part of the function type. Two function types match only when they mark the same parameters; a mismatch in either direction is refused with `INCAN-T0001`. |
 | `def` parameters    | A `def` parameter declared `mut` is marked, except a parameter of type `int`, `float` or `bool`, a parameter of a Rust type, and `*args` or `**kwargs`. |
@@ -184,9 +144,9 @@ def main() -> None:
 ```
 
 ```incan
-step: (mut Counter) -> int = grow   # accepted
-step: (Counter) -> int = grow       # refused: the function type does not mark the parameter (INCAN-T0001)
-twice: (mut int) -> int = bump      # refused: `mut` cannot mark the `int` parameter (INCAN-T0001)
+step: Callable[(mut Counter) -> int] = grow   # accepted
+step: Callable[(Counter) -> int] = grow       # refused: the function type does not mark the parameter (INCAN-T0001)
+twice: Callable[(mut int) -> int] = bump      # refused: `mut` cannot mark the `int` parameter (INCAN-T0001)
 ```
 
 A `mut self` method's decorators spell the receiver with this marker; see [Method decorators](language.md#method-decorators). A worked program: [Pass a function that changes its argument](../how-to/decorators.md#task-pass-a-function-that-changes-its-argument). The `mut` parameters of trait methods are in [Derives and traits](derives_and_traits.md#mut-parameters-of-trait-methods).

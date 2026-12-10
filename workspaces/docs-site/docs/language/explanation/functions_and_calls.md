@@ -127,10 +127,10 @@ Writing such a default is still valid; only callers in other packages must pass 
 
 ## Function types and callable traits
 
-`Callable[Params, R]` is sugar for the arrow form: the parser rewrites `Callable[(A, B), R]` to `(A, B) -> R` before anything else reads the type, which is why the two spellings are one type.
+`Callable[(A, B) -> R]` gives a value a callable contract. The arrow signature records how to call it. A generic bound keeps the callable's concrete type so its state and other capabilities remain accessible.
 
 A `mut` marker is part of a function type, so diagnostics and hovers spell it, as in `(mut Counter, int) -> int`. Two function types that differ only in a marker are different types, and the spelled marker shows where they differ.
 
-An `Fn`, `FnMut` or `FnOnce` marker from `std.rust` names only a callable's parameter list. A marker with N parameters is checked as the `CallableN` bound with those parameter types and the return type of the value passed. A call supplies that value, so a marker can bound a function's or method's type parameter; on the type parameter of a model, class or other type declaration no call supplies a return type, and the marker is refused there. The traits themselves are in [Callable objects](../reference/stdlib_traits/callable.md).
+A Rust invocation marker takes its return type from the supplied callable. A function or method has a call site that supplies that value. A model or class type parameter needs a bound with the return type written, such as `Callable[(int) -> str]`. See [Callable objects](../reference/stdlib_traits/callable.md).
 
-`Result` methods can call the corresponding `std.result` helper for a named callback. Callable objects and closures can stay on the direct method path and retain the behavior of `Callable1`. Both paths have the same branch behavior, return type, and borrowing rules for observers. Use method syntax for a chain of calls or import a helper when you need a function value. See [`std.result`](../reference/stdlib/result.md).
+`Result` methods can call the corresponding `std.result` helper for a named callback. Callable objects and closures can stay on the direct method path and retain the matching callable contract. Both paths have the same branch behavior, return type, and borrowing rules for observers. Use method syntax for a chain of calls or import a helper when you need a function value. See [`std.result`](../reference/stdlib/result.md).

@@ -141,8 +141,8 @@ model RetryingPages with FallibleIterator[RemotePage, FetchError]:
     cursor: str
     done: bool
     retry: RetryPolicy
-    fetch: (str) -> Result[RemotePage, FetchError]
-    wait: (int) -> None
+    fetch: Callable[(str) -> Result[RemotePage, FetchError]]
+    wait: Callable[(int) -> None]
 
     def __next__(mut self) -> Result[Option[RemotePage], FetchError]:
         if self.done:

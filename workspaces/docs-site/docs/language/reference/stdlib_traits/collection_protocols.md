@@ -186,7 +186,7 @@ An adapter polls nothing when it is created. It keeps the order of successful it
 
 The mapped item type, the mapped error type, the flattened item type and the fold accumulator type implement `Clone`.
 
-A callback is an ordinary function, a capturing closure, an enum variant constructor with a compatible signature, or a model that adopts the corresponding `Callable1` or `Callable2` trait.
+A callback is an ordinary function, a capturing closure, an enum variant constructor with a compatible signature, or a model that adopts the matching `Callable` contract. For example, `map` takes `Callable[(T) -> U]` and `fold` takes `Callable[(U, T) -> U]`.
 
 ```incan
 from std.derives.collection import FallibleIterator

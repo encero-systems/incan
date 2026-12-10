@@ -357,21 +357,21 @@ In a body with explicit ownership contracts, a closure retains every dependency 
 ```incan
 def total(amount: Borrowed[int], extra: int) -> int:
     base = 10
-    add: (int) -> int = (step) => amount + step + base
+    add: Callable[(int) -> int] = (step) => amount + step + base
     return add(extra) + add(1)
 
 
 def after_last_call(start: int) -> int:
     mut owned = start + 1
     view: Borrowed[int] = owned
-    read: () -> int = () => view + 1
+    read: Callable[() -> int] = () => view + 1
     seen = read()
     owned += 10  # accepted: after the closure's last call
     return seen + owned
 
 
 def label_width(name: Borrowed[str], pad: int) -> int:
-    width: (int) -> int = (extra) => len(name) + pad + extra  # accepted: holds a reference to name
+    width: Callable[(int) -> int] = (extra) => len(name) + pad + extra  # accepted: holds a reference to name
     return width(1) + width(2)
 ```
 

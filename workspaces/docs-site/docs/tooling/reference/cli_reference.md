@@ -264,6 +264,13 @@ Checks the Rust libraries of the Loaf at `PATH`, or of the Loaf at or above the 
 
 `--format json` prints the same entry as one JSON object with `schema_version` `1`, Boolean `found` `true` and `entry`: `code`, `title`, `severity`, `phase`, `summary`, `explanation`, the string arrays `examples`, `common_causes` and `fixes`, and `docs_url`, a string or null. For an unknown code it prints `schema_version` `1`, `found` `false`, `code` as given and `close_matches`, the nearest catalog codes, and exits `1`.
 
+| Callable diagnostic | Condition |
+| --- | --- |
+| `INCAN-T0106` | `Fn`, `FnMut`, or `FnOnce` bounds a type parameter of a nominal declaration or type alias. |
+| `INCAN-T0146` | A removed callable trait name or an invalid `Callable` argument list was written. |
+| `INCAN-T0147` | A callable value annotation uses a bare arrow signature. |
+| `INCAN-T0148` | A closure that captures a value that is not `Send` (or `Sync` for a shared view) is stored as a callable. |
+
 ## `oven test`
 
 `PATH` names a source file containing test functions, a Loaf directory or another directory; without `PATH` it is the current directory. For a Loaf directory, the command runs the Loaf's Rust facet tests when it declares a Rust facet, then every test module below its source root and its `tests` directory; a Loaf with neither is refused. For another directory, it runs every test module below it and prints `No tests collected` when there is none. A test module is a `test_*.incn` or `*_test.incn` file; hidden directories, `target` directories and nested Loaves are not searched. The command compiles the collected tests and executes each in its own process on every invocation; the tests of a file that uses a module- or session-scoped fixture run in one process for that file. The compiled tests of a source file reside under `target/incan/<profile>/tests/<STEM>/<crate>`, where `STEM` is the file's name without `.incn`, so invocations for different files of one project can run at once. Each test prints one line: `FILE::TEST` followed by `PASSED`, `FAILED`, `SKIPPED (REASON)`, `XFAIL (REASON)` or `XPASS (REASON)`, where `FILE` is the source file's name. A failed test's output follows on stderr. A compilation error, a failing test, a test that exceeds `--timeout` or an `XPASS` returns nonzero. Every module is compiled before any test runs.

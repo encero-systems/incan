@@ -7,7 +7,7 @@
 
 from std.traits.callable import Callable
 
-type Signature = (int) -> int
+type Signature = Callable[(int) -> int]
 
 
 model Holder:
@@ -15,7 +15,7 @@ model Holder:
 
 
 model ArrowHolder:
-    callback: (int) -> int
+    callback: Callable[(int) -> int]
 
 
 model Offset with Callable[(int) -> int]:
@@ -26,7 +26,7 @@ model Offset with Callable[(int) -> int]:
 
 
 model DefaultCallback:
-    callback: Callable[Signature] = Offset(amount=2)
+    callback: Signature = Offset(amount=2)
 
 
 def double(value: int) -> int:
@@ -72,12 +72,12 @@ def choose(kind: int, factor: int) -> Callable[(int) -> int]:
 
 
 def check_writes(factor: int) -> None:
-    mut callbacks: list[Callable[Signature]] = []
+    mut callbacks: list[Signature] = []
     callbacks.append(Offset(amount=5))
     callbacks[0] = (value) => value * factor
     callback = callbacks[0]
     assert callback(3) == 6
-    mut mapping: dict[int, Callable[Signature]] = {}
+    mut mapping: dict[int, Signature] = {}
     mapping.insert(0, Offset(amount=4))
     assert mapping[0](3) == 7
     mapping[0] = double
@@ -85,7 +85,7 @@ def check_writes(factor: int) -> None:
 
 
 def main() -> None:
-    arrows: list[(int) -> int] = [double]
+    arrows: list[Callable[(int) -> int]] = [double]
     legacy = ArrowHolder(callback=arrows[0])
     assert legacy.callback(3) == 6
     assert DefaultCallback().callback(3) == 5

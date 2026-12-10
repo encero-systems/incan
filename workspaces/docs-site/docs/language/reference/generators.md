@@ -90,8 +90,8 @@ def explicit() -> None:
 ## Methods
 
 ```incan
-def map[U](self, f: (T) -> U) -> Generator[U]
-def filter(self, f: (T) -> bool) -> Generator[T]
+def map[U](self, f: Callable[(T) -> U]) -> Generator[U]
+def filter(self, f: Callable[(T) -> bool]) -> Generator[T]
 def take(self, n: int) -> Generator[T]
 def collect(self) -> list[T]
 ```

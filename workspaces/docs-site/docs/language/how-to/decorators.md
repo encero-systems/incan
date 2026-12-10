@@ -15,7 +15,7 @@ Registry, catalog, routing, telemetry and validation decorators usually record s
 pub model ColumnExpr:
     pub name: str
 
-def registered[F](function_ref: str) -> ((F) -> F):
+def registered[F](function_ref: str) -> (Callable[(F) -> F]):
     return (func) => func
 
 @registered("incql.functions.col")
@@ -42,7 +42,7 @@ def capture[F](func: F) -> F:
     registry_names.append(func.__name__)
     return func
 
-def registered[F]() -> ((F) -> F):
+def registered[F]() -> (Callable[(F) -> F]):
     return (func) => capture[F](func)
 
 @registered()
@@ -55,7 +55,7 @@ pub def sample(value: int) -> int:
 Spell the shape the decorator accepts and the shape it returns separately:
 
 ```incan
-def as_int(func: (int) -> str) -> (int) -> int:
+def as_int(func: Callable[(int) -> str]) -> Callable[(int) -> int]:
     return parse
 
 def parse(value: int) -> int:
@@ -85,7 +85,7 @@ class Box:
 def parse(box: Box, value: int) -> int:
     return value + 1
 
-def as_int(func: (Box, int) -> str) -> (Box, int) -> int:
+def as_int(func: Callable[(Box, int) -> str]) -> Callable[(Box, int) -> int]:
     return parse
 ```
 
@@ -125,10 +125,10 @@ class Box:
 def parse(box: Borrowed[Box], value: int) -> int:
     return value + 1
 
-def as_int(func: (Borrowed[Box], int) -> str) -> (Borrowed[Box], int) -> int:
+def as_int(func: Callable[(Borrowed[Box], int) -> str]) -> Callable[(Borrowed[Box], int) -> int]:
     return parse
 
-def keep(func: (BorrowedMut[Box], int) -> int) -> (BorrowedMut[Box], int) -> int:
+def keep(func: Callable[(BorrowedMut[Box], int) -> int]) -> Callable[(BorrowedMut[Box], int) -> int]:
     return func
 ```
 
@@ -150,10 +150,10 @@ class Box:
 def parse(box: Box, value: int) -> int:
     return value + 1
 
-def as_int(func: (Box, int) -> str) -> (Box, int) -> int:
+def as_int(func: Callable[(Box, int) -> str]) -> Callable[(Box, int) -> int]:
     return parse
 
-def keep(func: (mut Box, int) -> int) -> (mut Box, int) -> int:
+def keep(func: Callable[(mut Box, int) -> int]) -> Callable[(mut Box, int) -> int]:
     return func
 ```
 
@@ -162,7 +162,7 @@ The migrated program passes the receiver as the former spelling did.
 ## Task: pass a function that changes its argument
 
 1. Declare the changed parameter `mut` in the function you pass: `def grow(mut counter: Counter, by: int) -> int`.
-2. Mark the same parameter in the function type that receives it: `step: (mut Counter, int) -> int`.
+2. Mark the same parameter in the function type that receives it: `step: Callable[(mut Counter, int) -> int]`.
 3. Declare the receiving parameter `mut`, and pass the value from a `mut` binding: the argument rule is in [`mut` parameters](../reference/functions.md#mut-parameters).
 
 ```incan
@@ -173,7 +173,7 @@ def grow(mut counter: Counter, by: int) -> int:
     counter.value += by
     return counter.value
 
-def apply(step: (mut Counter, int) -> int, mut counter: Counter) -> int:
+def apply(step: Callable[(mut Counter, int) -> int], mut counter: Counter) -> int:
     return step(counter, 2)
 
 def main() -> None:
@@ -186,16 +186,16 @@ An `int`, `float` or `bool` parameter is the function's own copy, so leave it un
 
 ## Task: accept a function, a closure or a callable object
 
-Bound a type parameter by `Callable1[A, R]` (or `Callable0`, `Callable2`) instead of writing a function type, and adopt the same trait on a model or class that should be accepted too:
+Give the type parameter a `Callable[(A) -> R]` bound. Adopt the same contract on a model or class whose instances should satisfy the bound.
 
 ```incan
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 
-def apply[M with Callable1[int, str]](mapper: M, value: int) -> str:
+def apply[M with Callable[(int) -> str]](mapper: M, value: int) -> str:
     return mapper(value)
 
 @derive(Clone)
-model Prefixer with Callable1[int, str]:
+model Prefixer with Callable[(int) -> str]:
     prefix: str
 
     def __call__(self, value: int) -> str:
@@ -206,6 +206,6 @@ def main() -> None:
     println(apply(Prefixer(prefix="model"), 4))     # model:4
 ```
 
-Adopt a `CallableN` trait explicitly when a model or class owns callable behavior. A function-typed field or parameter that does not need a named generic capability keeps an arrow type such as `(int) -> str`, or the `Callable[Params, R]` sugar.
+Use `Callable[(int) -> str]` directly when a field or parameter needs the callable contract without a named type parameter.
 
 Import the trait from `std.traits.callable`, as the example does. If a call of `apply` is refused with `INCAN-T0001`, the message names the bound and the type passed: compare the value's parameter and return types with the bound's type arguments.
