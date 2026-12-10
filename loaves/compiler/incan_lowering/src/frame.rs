@@ -577,23 +577,30 @@ pub fn external_call(
     destination: Place,
     span: &SourceSpan,
 ) {
-    builder.externals.push(ExternalFunction {
+    let declaration = ExternalFunction {
         path: name.to_owned(),
         type_arguments: Vec::new(),
         parameters,
-        return_type: result.clone(),
+        return_type: result,
         span: span.clone(),
-    });
+    };
+    emit_declared_external(builder, declaration, arguments, destination, span);
+}
+
+/// Emit a monomorphic call with its already declared ABI and retain any returned text in the drop ledger.
+pub(crate) fn emit_declared_external(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    arguments: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) {
+    let owned = declaration.return_type == PlanType::String;
+    let callee = CalleeKind::External(declaration.path.clone());
     let local = destination.local;
-    terminate_call(
-        builder,
-        CalleeKind::External(name.to_owned()),
-        arguments,
-        destination,
-        span,
-    );
-    // A returned String is a new owner: it is dropped at scope exit or on unwind like any other.
-    if result == PlanType::String {
+    builder.externals.push(declaration);
+    terminate_call(builder, callee, arguments, destination, span);
+    if owned {
         builder.owned.push(local);
     }
 }

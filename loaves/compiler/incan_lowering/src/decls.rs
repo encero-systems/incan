@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use incan_lang::lang::types::ownership::{OwnershipMode, from_str as ownership_mode};
 use incan_mir_plan_native::{
-    EnumDeclaration as PlanEnumDeclaration, FieldLifecycle, FieldMetadata, ModelDeclaration, Parameter, PlanType,
-    source_span,
+    EnumDeclaration as PlanEnumDeclaration, ExternalFunction, FieldLifecycle, FieldMetadata, ModelDeclaration,
+    Parameter, PlanType, SourceSpan, source_span,
 };
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, LifecycleMetadata, NominalDeclaration};
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin};
@@ -782,7 +782,7 @@ pub fn static_slot(
 ///
 /// Literal lists and dictionaries use native guarded cells. The remaining carriers use runtime cells keyed by
 /// compiled unit and local slot.
-pub fn static_accessors(ty: &PlanType) -> Result<(&'static str, &'static str), String> {
+fn static_accessors(ty: &PlanType) -> Result<(&'static str, &'static str), String> {
     match ty {
         PlanType::Set(leaf) => {
             if *leaf == incan_mir_plan_native::ListLeaf::Int {
@@ -810,5 +810,38 @@ pub fn static_accessors(ty: &PlanType) -> Result<(&'static str, &'static str), S
             "incan_native_runtime::write_static_bool_in_unit",
         )),
         _ => Err("unsupported Body IR static carrier".into()),
+    }
+}
+
+/// A runtime scalar storage operation selected by a checked carrier, independent of the slot's lowered operands.
+pub(crate) struct ScalarCellOperation<'a> {
+    entry: &'static str,
+    carrier: &'a PlanType,
+    store: bool,
+}
+
+impl<'a> ScalarCellOperation<'a> {
+    /// Select the admitted runtime entry without allocating its signature. Linked Loaf exports reuse the same
+    /// carrier check and may complete the operation without needing this runtime entry.
+    pub(crate) fn select(carrier: &'a PlanType, store: bool) -> Result<Self, String> {
+        let (read, write) = static_accessors(carrier)?;
+        let entry = if store { write } else { read };
+        Ok(Self { entry, carrier, store })
+    }
+
+    /// Issue the native declaration shared by scalar emission and declaration preflight.
+    pub(crate) fn declare(self, span: &SourceSpan) -> ExternalFunction {
+        let return_type = if self.store {
+            PlanType::Unit
+        } else {
+            self.carrier.clone()
+        };
+        ExternalFunction {
+            path: self.entry.into(),
+            type_arguments: Vec::new(),
+            parameters: vec![PlanType::U64, PlanType::Int, self.carrier.clone()],
+            return_type,
+            span: span.clone(),
+        }
     }
 }

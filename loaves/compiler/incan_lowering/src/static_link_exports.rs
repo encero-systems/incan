@@ -15,7 +15,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
 use crate::collections::{collection_declaration, collection_reference, is_owned_collection};
 use crate::computed_statics::{module_initializer_name, static_owner};
-use crate::decls::static_accessors;
+use crate::decls::ScalarCellOperation;
 use crate::frame::literal;
 use crate::frame_instances::merge_externals;
 use crate::frame_runtime::FrameRuntimeCall;
@@ -179,8 +179,8 @@ impl ScalarAccessor {
     /// Select ABI requirements from the static's checked initializer kind and wrapper signature.
     pub(crate) fn externals(&self, program: &ProgramContext) -> Result<Vec<ExternalFunction>, String> {
         let storage = &program.statics[self.source];
-        let (read, write) = static_accessors(&self.ty)?;
         let store = !self.parameters.is_empty();
+        let operation = ScalarCellOperation::select(&self.ty, store)?;
         let mut externals = Vec::new();
         if store {
             if let Some(initializer) = program.initializers.entry(&static_owner(storage)) {
@@ -212,13 +212,7 @@ impl ScalarAccessor {
                 _ => {}
             }
         }
-        externals.push(ExternalFunction {
-            path: if store { write } else { read }.into(),
-            type_arguments: Vec::new(),
-            parameters: vec![PlanType::U64, PlanType::Int, self.ty.clone()],
-            return_type: self.result.clone(),
-            span: self.span.clone(),
-        });
+        externals.push(operation.declare(&self.span));
         Ok(externals)
     }
 

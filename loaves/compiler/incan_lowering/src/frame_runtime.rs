@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{ExternalFunction, Operand, Place, PlanType, SourceSpan};
 
-use crate::frame::{Builder, external_call};
+use crate::frame::{Builder, emit_declared_external};
 
 pub(crate) const PRINTLN_TEXT: &str = "incan_native_runtime::println_text";
 pub(crate) const REQUIRE_FINITE_F32: &str = "incan_std_primitives::num::require_finite_f32";
@@ -51,15 +51,6 @@ impl FrameRuntimeCall {
 
     /// Materialize the selected runtime call. The declaration is independent of the evaluated arguments.
     pub(crate) fn emit(self, builder: &mut Builder, arguments: Vec<Operand>, destination: Place, span: &SourceSpan) {
-        let (path, parameters, return_type) = self.signature();
-        external_call(
-            builder,
-            path,
-            parameters.to_vec(),
-            return_type,
-            arguments,
-            destination,
-            span,
-        );
+        emit_declared_external(builder, self.declare(span), arguments, destination, span);
     }
 }

@@ -25,11 +25,14 @@ use crate::computed_statics::{
     linked_static, linked_static_item, module_initialization_externals, static_initializer_name, static_owner,
     unit_operand,
 };
-use crate::decls::{static_accessors, static_slot};
+use crate::decls::{ScalarCellOperation, static_slot};
 use crate::decorator_caches::DecoratorFrame;
 use crate::element_borrows::borrow_element_mut;
 use crate::element_places::has_element_steps;
-use crate::frame::{Builder, external_call, forget_owned, literal, place_type, read_place, temporary, terminate_call};
+use crate::frame::{
+    Builder, emit_declared_external, external_call, forget_owned, literal, place_type, read_place, temporary,
+    terminate_call,
+};
 use crate::frame_instances::{FunctionNames, append_synthesized, function_names, merge_externals, named_functions};
 use crate::frozen_plan::frozen_observation_type;
 use crate::function_frames::{lower_frame_body, lower_function, prepare_frame_declaration};
@@ -324,14 +327,12 @@ pub fn read_static(
         );
         target
     } else {
-        let (read_cell, _) = static_accessors(&ty)?;
+        let operation = ScalarCellOperation::select(&ty, false)?;
         let initial = static_initial_operand(builder, &statics[slot].initial, &ty, span)?;
         let target = temporary(builder, ty.clone(), span);
-        external_call(
+        emit_declared_external(
             builder,
-            read_cell,
-            vec![PlanType::U64, PlanType::Int, ty.clone()],
-            ty.clone(),
+            operation.declare(span),
             vec![
                 unit_operand(span),
                 literal(Constant::Int(plan_index(slot)), span),
@@ -1180,17 +1181,15 @@ pub fn persist_static_value(
     if place_type(&builder.locals, &target) != ty {
         return Err("invalid Body IR static replacement carrier".into());
     }
-    let (_, write_cell) = static_accessors(&ty)?;
+    let operation = ScalarCellOperation::select(&ty, true)?;
     let output = temporary(builder, PlanType::Unit, span);
     let moved = ty == PlanType::String || is_owned_collection(&ty);
     if persist_linked_static(builder, slot, &ty, &target, moved, &output, span)? {
         return Ok(());
     }
-    external_call(
+    emit_declared_external(
         builder,
-        write_cell,
-        vec![PlanType::U64, PlanType::Int, ty],
-        PlanType::Unit,
+        operation.declare(span),
         vec![
             unit_operand(span),
             literal(Constant::Int(plan_index(slot)), span),
