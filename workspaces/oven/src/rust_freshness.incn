@@ -1,7 +1,7 @@
 """Validate Rust library reuse against rustc's recorded file and environment dependencies."""
 
 from rust::std::mem import take
-from rust_macro_inputs import declared_macro_inputs, macro_artifacts, macro_source_files
+from rust_macro_inputs import macro_artifacts, macro_source_reach
 pub from rust_macro_inputs import extern_paths
 from macro_policy import MacroMode
 from std.fs import Path
@@ -95,8 +95,7 @@ def observed_library_key(
     macros = macro_artifacts(project, extern_paths(arguments), toolchain)?
     if let Some(selection) = macros:
         if selection.authority.mode == MacroMode.Governed:
-            selected.extend(declared_macro_inputs(project)?)
-            selected.extend(macro_source_files(project, arguments)?)
+            selected.extend(macro_source_reach(project, arguments)?)
     mut key = reconciled_rust_key(
         project,
         directory,

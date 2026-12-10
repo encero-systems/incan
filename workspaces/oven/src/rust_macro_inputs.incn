@@ -106,7 +106,12 @@ def installed_native_edges(registry: Path) -> Result[tuple[Dict[str, str], Dict[
     return Ok((paths, edges))
 
 
-pub def macro_source_files(project: Path, arguments: list[str]) -> Result[list[str], str]:
+pub def macro_source_reach(project: Path, arguments: list[str]) -> Result[list[str], str]:
+    """The governed compiler's authored Rust sources and the consuming Loaf's declared macro inputs."""
+    return Ok(declared_macro_inputs(project)? + macro_source_files(project, arguments)?)
+
+
+def macro_source_files(project: Path, arguments: list[str]) -> Result[list[str], str]:
     """Name the Rust sources in the selected crate's authored reach, refusing aliases outside its owner."""
     mut ledger = load_ledger(Path(""), ".rs")
     root = project.resolve().map_err((error) => error.message())?

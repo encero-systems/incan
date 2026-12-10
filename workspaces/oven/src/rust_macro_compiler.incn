@@ -12,7 +12,7 @@ from files import json_text
 from publication import place
 from pub::incan_platform.error_text import io_result
 from observation import trace
-from rust_macro_inputs import MacroArtifacts, declared_macro_inputs, extern_paths, macro_artifacts, macro_source_files
+from rust_macro_inputs import MacroArtifacts, extern_paths, macro_artifacts, macro_source_reach
 from rust_target import decoded, run_text
 from scratch import scratch_directory
 from toolchain import Toolchain, load_toolchain
@@ -149,8 +149,7 @@ def selected_reads(
     project: Path, arguments: list[str], externs: list[str], environment: Dict[str, str], toolchain: Toolchain,
 ) -> Result[list[str], str]:
     """Collect exact source and native input paths plus the selected compiler's host runtime."""
-    mut reads = [toolchain.sysroot] + externs + declared_macro_inputs(project)?
-    reads.extend(macro_source_files(project, arguments)?)
+    mut reads = [toolchain.sysroot] + externs + macro_source_reach(project, arguments)?
     sdk = selected_sdk(toolchain.sysroot)?
     if sdk != "":
         reads.append(sdk)
