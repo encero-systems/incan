@@ -90,11 +90,11 @@ pub(crate) fn declare_static_accessors(
             }
             continue;
         }
-        let read = ScalarAccessor::declare(program, slot, native_slot, false, &span)?;
+        let read = ScalarAccessor::declare(program, slot, &accessors.load, false, &span)?;
         export(exports, &accessors.load, &read.name);
         visit(read)?;
         if let Some(store) = &accessors.store {
-            let write = ScalarAccessor::declare(program, slot, native_slot, true, &span)?;
+            let write = ScalarAccessor::declare(program, slot, store, true, &span)?;
             export(exports, store, &write.name);
             visit(write)?;
         }
@@ -125,19 +125,18 @@ pub(crate) struct ScalarAccessor {
 }
 
 impl ScalarAccessor {
-    /// Resolve the wrapper signature from the selected static's checked carrier.
+    /// Resolve the wrapper ABI and private name from its checked carrier and stable producer export.
     fn declare(
         program: &ProgramContext,
         source: usize,
-        native_slot: i64,
+        export: &str,
         store: bool,
         span: &SourceSpan,
     ) -> Result<Self, String> {
         let declaration = &program.statics[source];
         let ty = model_type(&program.constructors, &program.nominals, &declaration.ty, "")?;
-        let (operation, result, parameters) = if store {
+        let (result, parameters) = if store {
             (
-                "store",
                 PlanType::Unit,
                 vec![Parameter {
                     name: "value".into(),
@@ -146,10 +145,10 @@ impl ScalarAccessor {
                 }],
             )
         } else {
-            ("load", ty.clone(), Vec::new())
+            (ty.clone(), Vec::new())
         };
         Ok(Self {
-            name: static_accessor_name(native_slot, operation),
+            name: format!("__incan_cell_body_{export}"),
             source,
             span: span.clone(),
             ty,

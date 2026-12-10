@@ -766,9 +766,7 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
     let accessors: Vec<_> = headers
         .iter()
         .enumerate()
-        .filter(|(_, header)| {
-            header.name.starts_with("__incan_static_load_") || header.name.starts_with("__incan_static_store_")
-        })
+        .filter(|(_, header)| header.name.starts_with("__incan_cell_body_"))
         .collect();
     assert_eq!(accessors.len(), 6);
     for (position, header) in accessors.into_iter().rev() {
@@ -783,6 +781,28 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
         assert_eq!(postcard::to_allocvec(&**product)?, postcard::to_allocvec(&**expected)?);
     }
     assert!(checked.spool.scopes.lock().map_err(|why| why.to_string())?.is_empty());
+
+    let moved_source = format!("pub static ADDED: int = 0\n{source}");
+    let moved = tempfile::tempdir()?;
+    let moved_module = check_fixture_for(&moved_source, Some("probe"))?;
+    issue_fixture_module(moved.path(), &moved_source, moved_module)?;
+    let (shifted, shifted_headers, shifted_bodies) = prepare_frames(moved.path(), "library", &[])?;
+    for export in plan
+        .exports
+        .iter()
+        .filter(|export| export.path.starts_with("crate::__incan_cell_body_"))
+    {
+        assert!(shifted.exports.contains(export));
+    }
+    assert!(shifted_headers.len() > headers.len());
+    assert!(
+        shifted_bodies
+            .spool
+            .scopes
+            .lock()
+            .map_err(|why| why.to_string())?
+            .is_empty()
+    );
     Ok(())
 }
 
