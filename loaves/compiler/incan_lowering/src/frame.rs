@@ -40,10 +40,9 @@ pub struct Builder {
     pub parameter_count: i64,
     pub blocks: Vec<BasicBlock>,
     pub current: usize,
-    pub source: String,
     pub file: String,
-    /// Each line's starting byte offset in `source`, read once per frame so each span maps by binary search.
-    pub line_starts: Vec<i64>,
+    /// The checked source's line offsets, shared by the authored frame and its lifted helpers.
+    pub line_starts: Option<std::sync::Arc<[i64]>>,
     /// The innermost refusing statement, in checked source coordinates rather than native plan positions.
     pub refusal_span: Option<HirSourceSpan>,
     pub module_identity: String,

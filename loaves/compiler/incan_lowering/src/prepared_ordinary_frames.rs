@@ -257,7 +257,7 @@ impl PreparedOrdinaryFrames {
                 let mut declaration = selected.declare(&self.intrinsics);
                 let prologue = if let Ok(frame) = &mut declaration {
                     selected.declare_locals(&self.intrinsics, frame)?;
-                    frame.prologue_externals(&self.context, selected.source, selected.file)
+                    frame.prologue_externals(&self.context, selected.file)
                 } else {
                     Vec::new()
                 };

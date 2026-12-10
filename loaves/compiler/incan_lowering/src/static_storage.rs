@@ -197,17 +197,8 @@ fn computed_static_cell(
     let executable = program
         .recorded
         .executable(lowered.body, NamespaceBodyDemand::StaticInitializer)?;
-    let (mut initializer, runtime, pending, synthesized) = lower_frame_body(
-        module,
-        program,
-        &executable,
-        unions,
-        source,
-        file,
-        intrinsics,
-        &[],
-        frame,
-    )?;
+    let (mut initializer, runtime, pending, synthesized) =
+        lower_frame_body(module, program, &executable, unions, file, intrinsics, &[], frame)?;
     drop(executable);
     // Keep an invalid initializer body ahead of the cell's carrier refusal.
     let cell = cell?;

@@ -646,7 +646,6 @@ pub fn lifted_frame(
         parameter_count: count,
         blocks: Vec::new(),
         current: 0,
-        source: builder.source.clone(),
         file: builder.file.clone(),
         line_starts: builder.line_starts.clone(),
         refusal_span: None,

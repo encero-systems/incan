@@ -1,6 +1,7 @@
 //! Lower one function: its body builder, frame parameters, locals, scopes, and entrypoint effects.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use incan_mir_plan_native::{
     Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute, Parameter, PlanType,
@@ -15,7 +16,7 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, I
 use crate::async_::{AsyncEvaluator, evaluator_name, future_type, is_future};
 use crate::attributes::native_attributes;
 use crate::call_arguments::{lacks_exclusive_parameter, owned_collection, stored_parameter_type_for_frame};
-use crate::checked_values::{builder_location, indexed_location, line_starts, location};
+use crate::checked_values::{builder_location, indexed_location, line_starts};
 use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
 use crate::closures::{
     function_pointer_storage, local_representation, parameter_representation, return_representation,
@@ -54,6 +55,7 @@ pub type LoweredFrame = (Function, Vec<ExternalFunction>, Vec<Instance>, Vec<Fun
 
 /// The checked callable's native ABI, source location, and decorator role. It owns no executable storage.
 pub(crate) struct FrameDeclaration {
+    line_starts: Arc<[i64]>,
     parameters: Vec<Parameter>,
     return_type: PlanType,
     producer: Result<Option<ProducerDeclaration>, String>,
@@ -93,6 +95,7 @@ struct FrameSignatureLoans {
 
 /// Inputs moved or borrowed from a declaration to open an executable builder.
 struct FrameStart<'a> {
+    line_starts: Arc<[i64]>,
     parameters: &'a [Parameter],
     return_type: &'a PlanType,
     generator: bool,
@@ -136,7 +139,6 @@ pub fn lower_function(
         program,
         body,
         unions,
-        source,
         file,
         intrinsics,
         type_arguments,
@@ -266,7 +268,6 @@ impl OpenFrame<'_> {
             frame.program,
             &self.executable,
             frame.unions,
-            frame.source,
             frame.file,
             self.prepared.intrinsics,
             frame.type_arguments,
@@ -345,7 +346,7 @@ impl FrameDeclaration {
     }
 
     /// Declare the entry setup and exact float ingress in their frame order, before any body is opened.
-    pub(crate) fn prologue_externals(&self, module: &BodyIrModule, source: &str, file: &str) -> Vec<ExternalFunction> {
+    pub(crate) fn prologue_externals(&self, module: &BodyIrModule, file: &str) -> Vec<ExternalFunction> {
         let mut externals = Vec::new();
         if self.program_entry {
             externals.push(FrameRuntimeCall::InitializePanicHook.declare(&self.span));
@@ -358,10 +359,9 @@ impl FrameDeclaration {
             && !self.has_generator_constructor()
             && !module.entrypoint_effects.is_empty()
         {
-            let starts = line_starts(source);
             for effect in &module.entrypoint_effects {
                 let EntrypointEffect::PrintText { span, .. } = effect;
-                let span = indexed_location(&starts, span, file);
+                let span = indexed_location(&self.line_starts, span, file);
                 externals.push(FrameRuntimeCall::ConcatText.declare(&span));
                 externals.push(FrameRuntimeCall::PrintLine.declare(&span));
             }
@@ -421,7 +421,8 @@ pub(crate) fn prepare_frame_declaration(
     let constructors: &ConstructorIndex = &program.constructors;
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
-    let span = location(&body.span, source, file);
+    let starts: Arc<[i64]> = line_starts(source).into();
+    let span = indexed_location(&starts, &body.span, file);
     let selected_name = frame_name(evaluator_name(module, body), role);
     record_lowering(program.observe_work, body, &selected_name, type_arguments, file);
     let (cached_decorator, initializing_decorator) = frame_decorator_role(module, body, role)?;
@@ -457,10 +458,11 @@ pub(crate) fn prepare_frame_declaration(
     };
     let program_entry = is_program_entry(module, body);
     validate_entry_signature(module, body, &return_type, intrinsics, program_entry)?;
-    let parameters = frame_parameters(constructors, module, body, source, file, intrinsics, generator)?;
+    let parameters = frame_parameters_at(constructors, module, body, &starts, file, intrinsics, generator)?;
     let integer_entry = (program_entry && return_type == PlanType::Int)
         .then(|| IntegerEntry::new(function_name(module, body), selected_name.clone(), span.clone()));
     Ok(FrameDeclaration {
+        line_starts: starts,
         parameters,
         return_type,
         producer,
@@ -503,13 +505,13 @@ pub(crate) fn lower_frame_body(
     program: &ProgramContext,
     body: &Body,
     unions: &[IncanType],
-    source: &str,
     file: &str,
     intrinsics: &[EnumDeclaration],
     type_arguments: &[IncanType],
     declaration: FrameDeclaration,
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
     let FrameDeclaration {
+        line_starts,
         parameters,
         return_type,
         producer,
@@ -528,6 +530,7 @@ pub(crate) fn lower_frame_body(
     // ---- Executable locals and blocks ----
     let generator = !matches!(&producer, Ok(None));
     let start = FrameStart {
+        line_starts,
         parameters: &parameters,
         return_type: &return_type,
         generator,
@@ -536,17 +539,7 @@ pub(crate) fn lower_frame_body(
         initializing_decorator,
         locals,
     };
-    let mut builder = body_builder(
-        module,
-        program,
-        body,
-        unions,
-        source,
-        file,
-        intrinsics,
-        type_arguments,
-        start,
-    )?;
+    let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
     if let Some(access) = direct_view_access(body) {
         if generator {
             return Err("unsupported Body IR returned view in a generator frame".into());
@@ -739,7 +732,6 @@ fn body_builder(
     program: &ProgramContext,
     body: &Body,
     unions: &[IncanType],
-    source: &str,
     file: &str,
     intrinsics: &[EnumDeclaration],
     type_arguments: &[IncanType],
@@ -752,10 +744,9 @@ fn body_builder(
     let mut selected_unions = unions.to_vec();
     retain_body_unions(&mut selected_unions, &program.union_types, body);
     let (scoped_locals, scope_parents) = frame_scopes(body);
-    let line_starts = line_starts(source);
     let place_local = |ty, span: &HirSourceSpan| Local {
         ty,
-        span: indexed_location(&line_starts, span, file),
+        span: indexed_location(&start.line_starts, span, file),
     };
     let (locals, iteration_locals) = if let Some(CheckedFrameLocals { types, iteration }) = start.locals {
         let spans = std::iter::once(&body.span).chain(body.locals.iter().map(|local| &local.span));
@@ -791,9 +782,8 @@ fn body_builder(
         parameter_count: plan_index(start.parameters.len()),
         blocks: Vec::new(),
         current: 0,
-        source: source.to_string(),
         file: file.to_string(),
-        line_starts,
+        line_starts: Some(start.line_starts),
         refusal_span: None,
         module_identity,
         callable_identity: body.canonical.clone(),
@@ -1154,8 +1144,28 @@ pub fn frame_parameters(
     intrinsics: &[EnumDeclaration],
     generator: bool,
 ) -> Result<Vec<Parameter>, String> {
+    frame_parameters_at(
+        constructors,
+        module,
+        body,
+        &line_starts(source),
+        file,
+        intrinsics,
+        generator,
+    )
+}
+
+/// Build parameters and their positions using the checked frame's existing line offsets.
+fn frame_parameters_at(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    body: &Body,
+    starts: &[i64],
+    file: &str,
+    intrinsics: &[EnumDeclaration],
+    generator: bool,
+) -> Result<Vec<Parameter>, String> {
     let mut parameters: Vec<Parameter> = Vec::new();
-    let starts = line_starts(source);
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
     for parameter in &body.params {
@@ -1180,7 +1190,7 @@ pub fn frame_parameters(
         parameters.push(Parameter {
             name,
             ty,
-            span: indexed_location(&starts, &parameter.span, file),
+            span: indexed_location(starts, &parameter.span, file),
         });
     }
     Ok(parameters)

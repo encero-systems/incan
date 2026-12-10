@@ -84,12 +84,9 @@ pub fn indexed_location(starts: &[i64], span: &HirSourceSpan, file: &str) -> Sou
     source_span(file, plan_index(low) + 1, offset - starts[low] + 1)
 }
 
-/// Map a span in the frame's source through its line starts; a frame without them scans its source.
+/// Translate a checked source offset through the frame's shared index or the synthetic empty source.
 pub fn builder_location(builder: &Builder, span: &HirSourceSpan) -> SourceSpan {
-    if builder.line_starts.is_empty() {
-        return location(span, &builder.source, &builder.file);
-    }
-    indexed_location(&builder.line_starts, span, &builder.file)
+    indexed_location(builder.line_starts.as_deref().unwrap_or(&[0, 1]), span, &builder.file)
 }
 
 /// Map a local or proven model field into the native frame, which reserves local zero for return.
