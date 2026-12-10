@@ -69,16 +69,17 @@ def installed_directory(artifacts: Dict[str, list[str]], name: str) -> Option[Pa
     return Some(Path(artifacts[name][0]).parent())
 
 
-def read_source_proof(directory: Path) -> Result[tuple[str, bool], str]:
-    """Read the first source dimension and whether it covered a governed macro grant."""
+def read_source_proof(directory: Path) -> Result[tuple[str, str, bool], str]:
+    """Read dep-info and macro source dimensions, identifying older combined proofs when present."""
     for name in SOURCE_PROOFS:
         proof = directory.joinpath(name)
         if proof.is_file():
             content = read(proof)?
             if let Some(digest) = recorded_sources_part(content):
-                governed = len([line for line in content.split("\n") if line.startswith("macro-authority ")]) > 0
-                return Ok((digest, governed))
-    return Ok(("", false))
+                macro_sources = "".join([line[14:] for line in content.split("\n") if line.startswith("macro-sources ")])
+                combined = macro_sources == "" and "\nmacro-authority " in content
+                return Ok((digest, macro_sources, combined))
+    return Ok(("", "", false))
 
 
 pub def built_from(project: Path, directory: Path, library: str) -> Result[bool, str]:
@@ -90,7 +91,7 @@ pub def built_from(project: Path, directory: Path, library: str) -> Result[bool,
     3. Missing evidence, or a listed file the project lacks, is no proof that it was.
     """
     # 1. A producer without a recorded source dimension was never proved against any sources.
-    recorded, governed = read_source_proof(directory)?
+    recorded, macro_sources, combined = read_source_proof(directory)?
     inventory = directory.joinpath("library.d")
     if recorded == "" or not inventory.is_file():
         return Ok(false)
@@ -100,10 +101,14 @@ pub def built_from(project: Path, directory: Path, library: str) -> Result[bool,
         Err(_) => return Ok(false)
         Ok(selected) =>
             mut reach = selected
-            if governed:
-                reach.extend(macro_source_reach(project, [library])?)
             # The guard reads the same ledger next, so digests taken here are not taken twice.
             mut ledger = load_ledger(directory.joinpath("observations.crumb"))
+            if combined or macro_sources != "":
+                requested = macro_source_reach(project, [library])?
+                if combined:
+                    reach.extend(requested)
+                elif fingerprint(recorded_sources(requested, project, ledger)?)? != macro_sources:
+                    return Ok(false)
             # 3. A file the inventory lists and the project lacks is a different source.
             match recorded_sources(reach, project, ledger):
                 Err(_) => return Ok(false)

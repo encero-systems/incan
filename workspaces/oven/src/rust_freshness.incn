@@ -84,18 +84,20 @@ def observed_library_key(
         return Err(f"{STALE_SCAN}: none is recorded")
     text = read(dependencies)?
     paths, variables = dependency_inputs(text)?
-    mut selected = source_paths(project, dependencies, arguments, paths)?
+    selected = source_paths(project, dependencies, arguments, paths)?
     if source_root != "":
         require_source_root(project, Path(source_root), selected)?
     mut ledger = load_ledger(directory.joinpath("observations.crumb"))
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?
-    # 2. Reconcile the entire authorized native read set through the same unit identity function.
+    # 2. Keep rustc's dependency inventory and the extra macro grant separate in the producer proof.
     macros = macro_artifacts(project, extern_paths(arguments), toolchain)?
+    mut macro_sources = ""
     if let Some(selection) = macros:
         if selection.authority.mode == MacroMode.Governed:
-            selected.extend(macro_source_reach(project, arguments)?)
+            reach = macro_source_reach(project, arguments)?
+            macro_sources = fingerprint(recorded_sources(reach, project, ledger)?)?
     mut key = reconciled_rust_key(
         project,
         directory,
@@ -110,9 +112,11 @@ def observed_library_key(
     )?
     if let Some(macros) = macros:
         if macros.authority.mode == MacroMode.Governed and key.digest != "":
-            boundary = fingerprint(["incan.oven.macro-governed/1", build_host()] + sorted(macros.digests))?
+            boundary = fingerprint(["incan.oven.macro-governed/2", build_host(), macro_sources] + sorted(macros.digests))?
             key.digest = "sha256:" + fingerprint([key.digest, boundary])?
+            key.codegen = "sha256:" + fingerprint([key.codegen, macro_sources])?
             key.parts.append(f"macro-authority {boundary}")
+            key.parts.append(f"macro-sources {macro_sources}")
         elif macros.authority.mode != MacroMode.Governed:
             mode = macros.authority.mode.value()
             key.refusal = f"{RELAXED_MACRO_REFUSAL} ({mode})"
