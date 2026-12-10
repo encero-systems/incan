@@ -26,6 +26,8 @@ use incan_semantics_core::{
     CanonicalSymbolId, HirSourceSpan, ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
 };
 
+mod callable_projection;
+pub(crate) use callable_projection::{callable_slot_projection, projection_changes_layout};
 mod definitions;
 mod lookup;
 mod resolved_types;

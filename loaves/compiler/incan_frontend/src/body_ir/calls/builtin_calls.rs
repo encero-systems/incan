@@ -174,6 +174,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             name: Some(slot.to_string()),
             has_default: false,
             is_partial_preset: false,
+            accepts_position: true,
             kind: IncanCallableParamKind::Normal,
             ty: IncanType::Unknown,
             is_mut: false,

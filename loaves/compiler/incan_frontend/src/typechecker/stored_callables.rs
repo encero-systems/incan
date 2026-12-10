@@ -304,9 +304,8 @@ impl TypeChecker {
         else {
             return None;
         };
-        if supplied.len() != required.len()
-            || supplied.iter().zip(required).any(|(actual, expected)| actual.kind != expected.kind)
-            || supplied.iter().any(|parameter| parameter.kind != crate::ast::ParamKind::Normal)
+        let projection = crate::symbols::callable_slot_projection(supplied, required)?;
+        if crate::symbols::projection_changes_layout(supplied, required, &projection)
             || !self.callable_signature_covers(supplied, result, required, output)
         {
             return None;
@@ -400,6 +399,14 @@ impl TypeChecker {
         };
         if !self.callable_signature_covers(parameters, result, inputs, output) {
             return false;
+        }
+        if let Some(projection) = crate::symbols::callable_slot_projection(parameters, inputs)
+            && crate::symbols::projection_changes_layout(parameters, inputs, &projection)
+        {
+            self.type_info
+                .expressions
+                .value_destination_types
+                .insert(expression.span, expected.clone());
         }
         if matches!(boundary, StoredBoundary::Returned)
             && let Some(origin) = self.native_closure_origin(expression)

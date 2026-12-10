@@ -547,8 +547,12 @@ impl std::fmt::Display for DisplayType<'_> {
                         write!(f, ", ")?;
                     }
                     match p.kind {
-                        ParamKind::Normal if p.is_mut => write!(f, "mut {}", self.nested(&p.ty))?,
-                        ParamKind::Normal => write!(f, "{}", self.nested(&p.ty))?,
+                        ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly if p.is_mut => {
+                            write!(f, "mut {}", self.nested(&p.ty))?
+                        }
+                        ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => {
+                            write!(f, "{}", self.nested(&p.ty))?
+                        }
                         ParamKind::RestPositional => write!(f, "*{}", self.nested(&p.ty))?,
                         ParamKind::RestKeyword => write!(f, "**{}", self.nested(&p.ty))?,
                     }

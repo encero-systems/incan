@@ -2,6 +2,10 @@
 # expect-stdout:
 #   hel
 #   3
+#   two
+#   t
+#   he21
+#   hel
 
 def render(text: str, limit: int = 80) -> str:
     return text[:limit]
@@ -19,6 +23,32 @@ def call_variadic[F with Callable[(*values: int, **options: str) -> int]](mut ca
     return callback(1, 2, key="x")
 
 
+def format_one(text: str, /, *, limit: int = 80) -> str:
+    return text[:limit]
+
+
+def call_restricted[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut callback: F) -> str:
+    return callback("two words", limit=3)
+
+
+model Formatter:
+    render: Callable[(text: str, /, *, limit: int = ...) -> str]
+
+
+def format_many(text: str, /, *offsets: int, limit: int = 2, **options: str) -> str:
+    return text[:limit] + str(len(offsets)) + str(len(options))
+
+
+model View:
+    def render(self, value: str, /, *, limit: int) -> str:
+        return value[:limit]
+
+
 def main() -> None:
     println(render_keyword(render))
     println(call_variadic(count))
+    println(call_restricted(format_one))
+    stored = Formatter(render=format_one)
+    println(stored.render("two", limit=1))
+    println(format_many("hello", 1, 2, letter="a"))
+    println(View().render("hello", limit=3))

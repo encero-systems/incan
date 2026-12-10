@@ -2,6 +2,20 @@
 
 `std.traits.callable` exports `Callable[S]`. The standard prelude also exports it. `S` is one function signature. Write `Callable[() -> R]` for zero arguments and `Callable[(A, B) -> R]` for two arguments. The signature can have any arity and use type parameters in scope.
 
+## Signature parameters
+
+| Spelling | Call surface |
+| --- | --- |
+| `T` | Unnamed positional parameter. |
+| `name: T` | Parameter that accepts a position or the keyword `name`. |
+| `name: T, /` | Positional-only parameter. A slash closes the positional-only group. |
+| `*, name: T` | Keyword-only parameter. A positional rest parameter also opens this group. |
+| `*values: T` | Additional positional arguments of type `T`. |
+| `**options: T` | Additional keyword arguments with values of type `T`. |
+| `name: T = ...` | The signature records that the implementation supplies a default. |
+
+For example, `Callable[(text: str, /, *, limit: int) -> str]` accepts a positional text and a keyword `limit`.
+
 ## Bounds and adoption
 
 A type parameter bounded by `Callable[S]` accepts a compatible named function or closure, a type that adopts a compatible `Callable` contract, or a type parameter whose existing bound proves the contract. Closure parameter types come from the bound. A generic call keeps the supplied concrete type, including its state and other capabilities.

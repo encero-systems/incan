@@ -1,9 +1,9 @@
-pub type Renderer = Callable[(text: str, limit: int = ...) -> str]
+pub type Renderer = Callable[(text: str, /, *, limit: int = ...) -> str]
 
 
 pub model Holder:
     pub render: Renderer
 
 
-pub def render_through[F with Callable[(text: str, limit: int = ...) -> str]](mut renderer: F) -> str:
-    return renderer(limit=3, text="hello")
+pub def render_through[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:
+    return renderer("hello", limit=3)

@@ -93,17 +93,16 @@ impl TypeChecker {
     ) {
         let mut saw_rest_positional = false;
         let mut saw_rest_keyword = false;
-        let mut saw_rest = false;
 
         for (kind, name, omittable, span) in params {
             match kind {
-                ParamKind::Normal => {
+                ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => {
                     if saw_rest_keyword {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "Normal parameters cannot appear after a `**kwargs` rest parameter",
                             span,
                         ));
-                    } else if saw_rest {
+                    } else if saw_rest_positional && kind.accepts_position() {
                         self.errors.push(errors::invalid_rest_parameter_order(
                             "Normal parameters cannot appear after a rest parameter",
                             span,
@@ -124,7 +123,6 @@ impl TypeChecker {
                         self.errors.push(errors::rest_parameter_default_not_allowed(name, span));
                     }
                     saw_rest_positional = true;
-                    saw_rest = true;
                 }
                 ParamKind::RestKeyword => {
                     if saw_rest_keyword {
@@ -134,7 +132,6 @@ impl TypeChecker {
                         self.errors.push(errors::rest_parameter_default_not_allowed(name, span));
                     }
                     saw_rest_keyword = true;
-                    saw_rest = true;
                 }
             }
         }
@@ -621,7 +618,7 @@ impl TypeChecker {
             .current_body_identity()
             .and_then(|identity| self.checked_input_contract(identity, slot))
             .cloned();
-        if param.node.is_mut && param.node.kind == ParamKind::Normal {
+        if param.node.is_mut && param.node.kind.is_fixed() {
             if let Some(contract) = &input {
                 self.type_info.declarations.mut_param_markers.insert(
                     (param.span, param.node.name.clone()),
@@ -718,7 +715,7 @@ impl TypeChecker {
                 let param_ty = self.canonical_borrow_type(param_ty, explicit_borrows);
                 let param_ty = self.callable_value_annotation(param_ty, &annotation.node, param.node.is_mut);
                 self.refuse_trait_type_nested_in_annotation(&param_ty, param.node.ty.span);
-                if param.node.kind != ParamKind::Normal {
+                if !param.node.kind.is_fixed() {
                     return param_ty;
                 }
                 let Some(default) = &param.node.default else {

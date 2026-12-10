@@ -799,7 +799,7 @@ fn declare_function_parameters(
         if index == 0 && shared_replacement {
             ty = IncanType::Ref(Box::new(ty));
         }
-        if param.node.kind != ast::ParamKind::Normal {
+        if !param.node.kind.is_fixed() {
             ty = builder.checked_rest_parameter_type(param);
         }
         let local = builder.declare_new_local(param.node.name.clone(), ty, scope, hir_span(param.span));
@@ -857,7 +857,7 @@ fn lower_method_parameters(
                 )
             })
             .unwrap_or(IncanType::Unknown);
-        let ty = if param.node.kind != ast::ParamKind::Normal {
+        let ty = if !param.node.kind.is_fixed() {
             builder.checked_rest_parameter_type(param)
         } else if class_receiver && ty.contains_self_type() {
             let mut closed = ty.clone();

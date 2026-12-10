@@ -246,8 +246,8 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
 /// capturing step returns. Tuple inputs use the same recursively validated by-value layout as source function
 /// parameters, including captured generator steps over enumerate and zip items. Collection results retain their full
 /// layout and transfer ownership to the caller; borrowed collection results remain outside this signature contract.
-/// Owned model inputs use the same recursively validated layout as ordinary by-value parameters; external metadata
-/// still checks the exact native carrier and trait bounds.
+/// Owned model inputs and variadic packs move through the same validated storage as ordinary by-value parameters.
+/// External metadata still checks the exact native carrier and trait bounds.
 pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
     let Some((result, inputs)) = signature.split_last() else {
         return false;
@@ -268,7 +268,9 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
                 || (shared_reference(ty) && external_signature_type(ty))
                 || matches!(
                     ty,
-                    Scalar::ListRef(_, _)
+                    Scalar::List(_, _)
+                        | Scalar::Dict(_, _)
+                        | Scalar::ListRef(_, _)
                         | Scalar::Model(_)
                         | Scalar::ModelRef(_)
                         | Scalar::SetRef(_)

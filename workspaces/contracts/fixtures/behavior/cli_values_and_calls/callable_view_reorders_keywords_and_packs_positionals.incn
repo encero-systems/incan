@@ -1,0 +1,21 @@
+# behavior: erased callable views bind keyword-only inputs by name and pack remaining positional inputs (#1752)
+# expect-stdout:
+#   27
+#   38
+
+def pair(*, b: int, a: int) -> int:
+    return a * 10 + b
+
+
+def total(*values: int) -> int:
+    mut result = 0
+    for value in values:
+        result = result * 10 + value
+    return result
+
+
+def main() -> None:
+    arranged: Callable[(*, a: int, b: int) -> int] = pair
+    packed: Callable[(int, int) -> int] = total
+    println(arranged(a=2, b=7))
+    println(packed(3, 8))

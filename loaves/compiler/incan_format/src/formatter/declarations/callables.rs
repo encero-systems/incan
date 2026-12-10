@@ -257,12 +257,29 @@ impl Formatter {
             }
             self.writer.newline();
         }
+        let positional_end = params
+            .iter()
+            .rposition(|param| param.node.kind == ParamKind::PositionalOnly);
+        let mut previous = None;
         for (i, param) in params.iter().enumerate() {
+            if param.node.kind.starts_bare_keyword_group(previous) {
+                self.writer.write("*,");
+                self.writer.newline();
+            }
             self.format_param(&param.node);
-            if trailing_commas || i + 1 < params.len() {
+            if trailing_commas || i + 1 < params.len() || positional_end == Some(i) {
                 self.writer.write(",");
             }
             self.writer.newline();
+            if positional_end == Some(i) {
+                self.writer.write(if trailing_commas || i + 1 < params.len() {
+                    "/,"
+                } else {
+                    "/"
+                });
+                self.writer.newline();
+            }
+            previous = Some(param.node.kind);
         }
         self.writer.dedent();
     }
@@ -493,11 +510,22 @@ impl Formatter {
 
     /// Write an inline parameter list, preserving each parameter's default expression spelling.
     pub(in crate::formatter) fn format_params(&mut self, params: &[Spanned<Param>]) {
+        let positional_end = params
+            .iter()
+            .rposition(|param| param.node.kind == ParamKind::PositionalOnly);
+        let mut previous = None;
         for (i, param) in params.iter().enumerate() {
             if i > 0 {
                 self.writer.write(", ");
             }
+            if param.node.kind.starts_bare_keyword_group(previous) {
+                self.writer.write("*, ");
+            }
             self.format_param(&param.node);
+            if positional_end == Some(i) {
+                self.writer.write(", /");
+            }
+            previous = Some(param.node.kind);
         }
     }
 
@@ -507,7 +535,7 @@ impl Formatter {
             self.writer.write("mut ");
         }
         match param.kind {
-            ParamKind::Normal => {}
+            ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => {}
             ParamKind::RestPositional => self.writer.write("*"),
             ParamKind::RestKeyword => self.writer.write("**"),
         }

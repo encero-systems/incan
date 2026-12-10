@@ -609,6 +609,8 @@ sum! { ParamKindExport {
     Normal = 0xa7248eeb45eb,
     RestPositional = 0xede421e168fb,
     RestKeyword = 0xffad05374421,
+    PositionalOnly = 0x2a3cdf89a827,
+    KeywordOnly = 0xb1e22079bb0c,
 } }
 
 model! { PartialPresetExport {

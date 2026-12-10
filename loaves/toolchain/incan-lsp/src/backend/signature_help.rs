@@ -20,13 +20,12 @@ pub(super) fn format_function_signature(func: &incan_syntax::ast::FunctionDecl, 
     sig.push_str(&func.name);
     sig.push('(');
 
-    let params: Vec<String> = func
-        .params
-        .iter()
-        .map(|param| format_local_param(param, source))
-        .collect();
-
-    sig.push_str(&params.join(", "));
+    let params = format_parameter_surface(
+        &func.params,
+        |parameter| parameter.node.kind,
+        |parameter| format_local_param(parameter, source),
+    );
+    sig.push_str(&params);
     sig.push(')');
 
     sig.push_str(" -> ");
@@ -69,11 +68,7 @@ pub(super) fn format_partial_decl_signature(partial: &incan_syntax::ast::Partial
 /// Format one AST parameter with the same local default-expression display used by hover, completion, and signature
 /// help.
 pub(super) fn format_local_param(param: &Spanned<Param>, source: &str) -> String {
-    let prefix = match param.node.kind {
-        ParamKind::Normal => "",
-        ParamKind::RestPositional => "*",
-        ParamKind::RestKeyword => "**",
-    };
+    let prefix = param.node.kind.rest_prefix();
     let mutability = if param.node.is_mut { "mut " } else { "" };
     let default = param
         .node
@@ -572,6 +567,27 @@ pub(super) fn find_property_symbol_info(
     None
 }
 
+/// Include the separators that define where a call can use positional or keyword arguments.
+fn format_parameter_surface<T>(params: &[T], kind: impl Fn(&T) -> ParamKind, render: impl Fn(&T) -> String) -> String {
+    let positional_end = params
+        .iter()
+        .rposition(|parameter| kind(parameter) == ParamKind::PositionalOnly);
+    let mut entries = Vec::with_capacity(params.len());
+    let mut previous = None;
+    for (index, parameter) in params.iter().enumerate() {
+        let role = kind(parameter);
+        if role.starts_bare_keyword_group(previous) {
+            entries.push("*".to_owned());
+        }
+        entries.push(render(parameter));
+        if positional_end == Some(index) {
+            entries.push("/".to_owned());
+        }
+        previous = Some(role);
+    }
+    entries.join(", ")
+}
+
 /// Format a Type for display
 pub(super) fn format_type(ty: &Type) -> String {
     match ty {
@@ -592,8 +608,12 @@ pub(super) fn format_type(ty: &Type) -> String {
             format!("({})", types_str.join(", "))
         }
         Type::Function(params, ret) => {
-            let params_str: Vec<String> = params.iter().map(|p| format_type(&p.node)).collect();
-            format!("({}) -> {}", params_str.join(", "), format_type(&ret.node))
+            let params = format_parameter_surface(
+                params,
+                |parameter| parameter.node.signature_parameter_kind(),
+                |parameter| format_type(&parameter.node),
+            );
+            format!("({params}) -> {}", format_type(&ret.node))
         }
         // RFC 164: a reference reads as `Borrowed[T]` or `BorrowedMut[T]` in every tool.
         Type::Ref(inner) => format!("{}[{}]", OwnershipMode::Borrowed.as_str(), format_type(&inner.node)),

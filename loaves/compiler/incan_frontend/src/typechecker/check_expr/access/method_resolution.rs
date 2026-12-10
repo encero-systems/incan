@@ -599,19 +599,24 @@ impl TypeChecker {
         } else if let Some(expected) = expected_return_ty {
             score += self.type_match_score(&return_type, expected);
         }
-        let normal_params: Vec<&CallableParam> =
-            params.iter().filter(|param| param.kind == ParamKind::Normal).collect();
+        let normal_params: Vec<&CallableParam> = params.iter().filter(|param| param.kind.is_fixed()).collect();
         let rest_positional = params.iter().find(|param| param.kind == ParamKind::RestPositional);
         let rest_keyword = params.iter().find(|param| param.kind == ParamKind::RestKeyword);
+        let positional_slots: Vec<_> = normal_params
+            .iter()
+            .enumerate()
+            .filter_map(|(index, param)| (param.kind.accepts_position() && !param.is_partial_preset).then_some(index))
+            .collect();
         let mut normal_bound = vec![false; normal_params.len()];
         let mut positional_index = 0usize;
         let mut named_seen = std::collections::HashSet::new();
         for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {
             match arg {
                 CallArg::Positional(expression) => {
-                    if let Some(param) = normal_params.get(positional_index) {
+                    if let Some(&slot) = positional_slots.get(positional_index) {
+                        let param = normal_params[slot];
                         score += self.method_argument_match_score(expression, arg_ty, &param.ty)?;
-                        normal_bound[positional_index] = true;
+                        normal_bound[slot] = true;
                         positional_index += 1;
                     } else {
                         let param = rest_positional?;
@@ -625,7 +630,7 @@ impl TypeChecker {
                     if let Some((normal_idx, param)) = normal_params
                         .iter()
                         .enumerate()
-                        .find(|(_, param)| param.name() == Some(name.node.as_str()))
+                        .find(|(_, param)| param.kind.accepts_keyword() && param.name() == Some(name.node.as_str()))
                     {
                         if normal_bound[normal_idx] {
                             return None;

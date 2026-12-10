@@ -4,11 +4,11 @@ use incan_mir_plan_native::{
     Callee, CalleeKind, Function, Local, Operand, OperandKind, Parameter, Place, PlanType, Projection, RvalueKind,
     SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
-use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
     Block, BodyIrModule, CallableParam, CallableParamDefault, GeneratorBody, LocalId, NativeClosureStorage,
     Operand as SourceOperand, OwnershipFact, Statement, StatementKind,
 };
+use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
 
 use crate::builtins::list_call;
 use crate::callable_values::{callable_object, owned_callable_value};
@@ -502,7 +502,7 @@ fn guarded_methods(lifted: &Builder) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-/// Bind each closure parameter from its argument, after the captures; a defaulted one reads its supplied flag first.
+/// Bind closure parameters after captures, preserving rest packs and reading supplied flags before defaulted inputs.
 /// An inferred scalar parameter copies its value through a shared loan that the checked callable supplies.
 fn bind_closure_parameters(
     module: &BodyIrModule,
@@ -521,7 +521,10 @@ fn bind_closure_parameters(
             // A closure checked against a callable type whose input is `mut` takes that input as the borrow too.
             let mutable = parameter.mutable || parameter_storage_type(&declared, true) == arguments[position];
             let mut storage = parameter_storage_type(&declared, mutable);
-            if parameter.native_owned || parameter.input_access != IncanInputAccess::Inferred {
+            if parameter.kind != IncanCallableParamKind::Normal
+                || parameter.native_owned
+                || parameter.input_access != IncanInputAccess::Inferred
+            {
                 storage = packed_input(
                     declared,
                     parameter.kind,

@@ -315,15 +315,23 @@ impl TypeChecker {
             return false;
         }
 
+        if left
+            .params
+            .iter()
+            .chain(&right.params)
+            .any(|parameter| parameter.kind == ParamKind::KeywordOnly && !parameter.has_default)
+        {
+            return false;
+        }
         let left_normal = left
             .params
             .iter()
-            .filter(|param| param.kind == ParamKind::Normal)
+            .filter(|param| param.kind.accepts_position())
             .collect::<Vec<_>>();
         let right_normal = right
             .params
             .iter()
-            .filter(|param| param.kind == ParamKind::Normal)
+            .filter(|param| param.kind.accepts_position())
             .collect::<Vec<_>>();
         let left_required = left_normal.iter().filter(|param| !param.has_default).count();
         let right_required = right_normal.iter().filter(|param| !param.has_default).count();

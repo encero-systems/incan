@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::TypeChecker;
-use crate::ast::{CallArg, DictEntry, Expr, ListEntry, Literal, ParamKind, Span, Spanned, Type, UnaryOp};
+use crate::ast::{CallArg, DictEntry, Expr, ListEntry, Literal, Span, Spanned, Type, UnaryOp};
 use crate::diagnostics::CompileError;
 use crate::diagnostics::errors::{self, TypeArgumentOrigin};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map_call_site};

@@ -322,58 +322,65 @@ impl<'a> Parser<'a> {
     ///
     /// Parameter syntax is retained until an arrow selects a function type; grouped and tuple types refuse it.
     fn parenthesized_type(&mut self, start: usize) -> Result<Spanned<Type>, CompileError> {
-        if self.match_token(&TokenKind::Punctuation(PunctuationId::RParen)) {
-            if self.match_token(&TokenKind::Punctuation(PunctuationId::Arrow)) {
-                let ret = self.type_expr()?;
-                let end = ret.span.end;
-                return Ok(Spanned::new(
-                    Type::Function(vec![], Box::new(ret)),
-                    Span::new(start, end),
-                ));
+        let mut entries = Vec::new();
+        let mut modes = ParameterModes::default();
+        let mut had_comma = false;
+        let mut separator_span = None;
+        self.skip_newlines();
+        while !self.check_punct(PunctuationId::RParen) {
+            let span = self.current_span();
+            if self.parameter_separator(&mut modes, entries.len())? {
+                separator_span.get_or_insert(span);
+            } else {
+                let entry = self.parenthesized_type_entry()?;
+                if let Type::SignatureParameter(parameter) = &entry.node {
+                    modes.note_parameter(parameter.kind, entries.len() + 1);
+                } else if modes.keyword_only_start.is_some() {
+                    return Err(CompileError::syntax(
+                        "A keyword-only parameter must have a name".to_owned(),
+                        entry.span,
+                    ));
+                }
+                entries.push(entry);
             }
-            let end = self.tokens[self.pos - 1].span.end;
-            return Ok(Spanned::new(Type::Unit, Span::new(start, end)));
+            self.skip_newlines();
+            if !self.match_punct(PunctuationId::Comma) {
+                break;
+            }
+            had_comma = true;
+            self.skip_newlines();
         }
-
-        let first = self.parenthesized_type_entry()?;
-        if self.match_token(&TokenKind::Punctuation(PunctuationId::Comma)) {
-            let mut types = vec![first];
-            if !self.check(&TokenKind::Punctuation(PunctuationId::RParen)) {
-                loop {
-                    types.push(self.parenthesized_type_entry()?);
-                    if !self.match_token(&TokenKind::Punctuation(PunctuationId::Comma)) {
-                        break;
-                    }
+        let close_end = self
+            .expect(&TokenKind::Punctuation(PunctuationId::RParen), "Expected ')'")?
+            .span
+            .end;
+        if self.match_punct(PunctuationId::Arrow) {
+            modes.validate()?;
+            for (index, entry) in entries.iter_mut().enumerate() {
+                if let Type::SignatureParameter(parameter) = &mut entry.node {
+                    parameter.kind = modes.kind(index, parameter.kind);
                 }
             }
-            self.expect(
-                &TokenKind::Punctuation(PunctuationId::RParen),
-                "Expected ')' after tuple type",
-            )?;
-            if self.match_token(&TokenKind::Punctuation(PunctuationId::Arrow)) {
-                let ret = self.type_expr()?;
-                let end = ret.span.end;
-                return Ok(Spanned::new(
-                    Type::Function(types, Box::new(ret)),
-                    Span::new(start, end),
-                ));
-            }
-            Self::refuse_signature_parameters_outside_arrow(&types)?;
-            let end = self.tokens[self.pos - 1].span.end;
-            return Ok(Spanned::new(Type::Tuple(types), Span::new(start, end)));
-        }
-
-        self.expect(&TokenKind::Punctuation(PunctuationId::RParen), "Expected ')'")?;
-        if self.match_token(&TokenKind::Punctuation(PunctuationId::Arrow)) {
             let ret = self.type_expr()?;
             let end = ret.span.end;
             return Ok(Spanned::new(
-                Type::Function(vec![first], Box::new(ret)),
+                Type::Function(entries, Box::new(ret)),
                 Span::new(start, end),
             ));
         }
-        Self::refuse_signature_parameters_outside_arrow(std::slice::from_ref(&first))?;
-        Ok(first)
+        if let Some(span) = separator_span {
+            return Err(CompileError::syntax(
+                "Parameter separators belong in a function signature followed by '->'".to_owned(),
+                span,
+            ));
+        }
+        Self::refuse_signature_parameters_outside_arrow(&entries)?;
+        let span = Span::new(start, close_end);
+        if had_comma {
+            Ok(Spanned::new(Type::Tuple(entries), span))
+        } else {
+            Ok(entries.pop().unwrap_or_else(|| Spanned::new(Type::Unit, span)))
+        }
     }
 
     /// Read one possible signature parameter, preserving declaration-style names and rest kinds.

@@ -595,7 +595,7 @@ fn shape_param_export() -> Description {
     )
 }
 
-/// The `checked_namespace.ParamKindExport` enum description: a normal, rest-positional or rest-keyword parameter.
+/// The `checked_namespace.ParamKindExport` enum description for fixed and rest declaration roles.
 fn shape_param_kind_export() -> Description {
     enum_schema(
         b"\x98\xca\x24\x18\x12\xa0\x00",
@@ -604,6 +604,8 @@ fn shape_param_kind_export() -> Description {
             variant_schema(b"\xa7\x24\x8e\xeb\x45\xeb", "Normal", &[]),
             variant_schema(b"\xed\xe4\x21\xe1\x68\xfb", "RestPositional", &[]),
             variant_schema(b"\xff\xad\x05\x37\x44\x21", "RestKeyword", &[]),
+            variant_schema(b"\x2a\x3c\xdf\x89\xa8\x27", "PositionalOnly", &[]),
+            variant_schema(b"\xb1\xe2\x20\x79\xbb\x0c", "KeywordOnly", &[]),
         ],
     )
 }

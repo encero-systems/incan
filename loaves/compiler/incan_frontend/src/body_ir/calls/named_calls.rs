@@ -468,7 +468,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         };
-        let slots: Vec<DeclaredSlot> = params.iter().map(DeclaredSlot::from_semantic_param).collect();
+        let slots: Vec<DeclaredSlot> =
+            super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(span));
 
         // Source evaluation observes the callable before its arguments. Preserve the checked target place and its
         // read candidate so liveness can settle its ownership together with the argument reads.
@@ -896,7 +897,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if call.type_args.is_empty()
             && let IncanType::Function { params, .. } = ty.callable_view_signature()
         {
-            let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect();
+            let slots =
+                super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(call.span));
             return self.call_stored_callable(
                 place,
                 slots,
@@ -942,7 +944,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             let IncanType::Function { params, .. } = ty.callable_view_signature() else {
                 return None;
             };
-            let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect();
+            let slots = super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(span));
             let place = self.lower_expr_to_place(expression, scope, out);
             return Some(self.call_stored_callable(
                 place,
@@ -970,7 +972,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return None;
         }
-        let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect::<Vec<_>>();
+        let slots = super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(span));
         let mut place = self.lower_checked_field_base(base, expression.span, scope, out);
         place
             .projection

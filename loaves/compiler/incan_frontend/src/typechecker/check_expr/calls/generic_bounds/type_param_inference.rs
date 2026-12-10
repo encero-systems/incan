@@ -1,8 +1,8 @@
 //! Type parameter inference from source callables and bounds, written type arguments, and bound errors.
 
 use super::{
-    CallArg, CallableParam, CompileError, ParamKind, ResolvedType, Span, Spanned, TraitId, Type, TypeArgumentOrigin,
-    TypeChecker, builtin_traits, derives, errors, is_hash_key_bound, substitute_resolved_type,
+    CallArg, CallableParam, CompileError, ResolvedType, Span, Spanned, TraitId, Type, TypeArgumentOrigin, TypeChecker,
+    builtin_traits, derives, errors, is_hash_key_bound, substitute_resolved_type,
 };
 use crate::typechecker::hash_key_inference::{comparison_requirement, inferred_operator, operator_requirement_refusal};
 use incan_lang::interop::capabilities::is_rust_callable_capability_bound;
@@ -55,7 +55,7 @@ impl TypeChecker {
         let normal_indexes = params
             .iter()
             .enumerate()
-            .filter_map(|(index, param)| (param.kind == ParamKind::Normal).then_some(index))
+            .filter_map(|(index, param)| (param.kind.accepts_position() && !param.is_partial_preset).then_some(index))
             .collect::<Vec<_>>();
         let mut positional_index = 0usize;
         let mut closure_params = std::collections::HashMap::new();
@@ -73,7 +73,7 @@ impl TypeChecker {
                     if let Some((index, _)) = params
                         .iter()
                         .enumerate()
-                        .find(|(_, param)| param.name() == Some(name.node.as_str()))
+                        .find(|(_, param)| param.kind.accepts_keyword() && param.name() == Some(name.node.as_str()))
                     {
                         closure_params.insert(index, expr.span);
                     }
@@ -94,7 +94,7 @@ impl TypeChecker {
     ) {
         let normal_params = params
             .iter()
-            .filter(|param| param.kind == ParamKind::Normal)
+            .filter(|param| param.kind.accepts_position() && !param.is_partial_preset)
             .collect::<Vec<_>>();
         let mut positional_index = 0usize;
         for (arg, arg_type) in args.iter().zip(arg_types) {
@@ -104,10 +104,9 @@ impl TypeChecker {
                     positional_index += 1;
                     param
                 }
-                CallArg::Named(name, _) => normal_params
+                CallArg::Named(name, _) => params
                     .iter()
-                    .find(|param| param.name() == Some(name.node.as_str()))
-                    .copied(),
+                    .find(|param| param.kind.accepts_keyword() && param.name() == Some(name.node.as_str())),
                 CallArg::PositionalUnpack(_) | CallArg::KeywordUnpack(_) => None,
             };
             let Some(param) = param else {
@@ -243,13 +242,28 @@ impl TypeChecker {
     /// `helpers`, against the caller's `Box[int]`) share that structure even when their names differ.
     /// Native re-exports compare by their shared identity; a source collection expands only when the native template
     /// needs its metadata-defaulted owner slots. Whole type parameters still bind the source argument unchanged, and
-    /// a provisional unresolved seed can be closed by later structural evidence.
+    /// a provisional unresolved seed can be closed by later structural evidence. An erased callable view and its
+    /// supplier bind through the same keyword and positional slots used to check their compatibility.
     pub(in crate::typechecker) fn infer_type_param_bindings(
         &self,
         expected: &ResolvedType,
         actual: &ResolvedType,
         bindings: &mut std::collections::HashMap<String, ResolvedType>,
     ) {
+        let expected_view = expected.stored_callable_signature();
+        let actual_view = actual.stored_callable_signature();
+        if (expected_view.is_some() || actual_view.is_some())
+            && let (ResolvedType::Function(required, result), ResolvedType::Function(supplied, supplied_result)) =
+                (expected_view.unwrap_or(expected), actual_view.unwrap_or(actual))
+        {
+            if let Some(slots) = crate::symbols::callable_slot_projection(supplied, required) {
+                for (parameter, slot) in required.iter().zip(slots) {
+                    self.infer_type_param_bindings(&parameter.ty, &supplied[slot].ty, bindings);
+                }
+                self.infer_type_param_bindings(result, supplied_result, bindings);
+            }
+            return;
+        }
         match expected {
             ResolvedType::TypeVar(name) => {
                 bindings
@@ -500,7 +514,10 @@ impl TypeChecker {
                                     type_param,
                                     &self.type_bound_display(bound, bindings),
                                     self.generic_bound_target(&bound.name),
-                                    &self.diagnostic_type(actual_ty),
+                                    &self.diagnostic_callable_argument(
+                                        actual_ty,
+                                        self.bound_has_callable_parameter_shape(bound),
+                                    ),
                                     actual_origin,
                                     call_span,
                                 )

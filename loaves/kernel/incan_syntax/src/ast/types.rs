@@ -132,6 +132,14 @@ pub struct TypeConstraint {
 }
 
 impl Type {
+    /// Read the explicit role retained by a named signature entry.
+    pub fn signature_parameter_kind(&self) -> ParamKind {
+        match self {
+            Self::SignatureParameter(parameter) => parameter.kind,
+            _ => ParamKind::Normal,
+        }
+    }
+
     /// Return whether this annotation mentions `name` as a bare or applied type name anywhere in its structure.
     ///
     /// This is a purely syntactic query over the annotation: `name` counts when it is the whole type (`T`), the head
@@ -220,12 +228,24 @@ impl fmt::Display for Type {
             }
             Type::IntLiteral(value) => write!(f, "{}", value.repr),
             Type::Function(params, ret) => {
+                let positional_end = params
+                    .iter()
+                    .rposition(|entry| entry.node.signature_parameter_kind() == ParamKind::PositionalOnly);
+                let mut previous = None;
                 write!(f, "(")?;
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
+                    let kind = p.node.signature_parameter_kind();
+                    if kind.starts_bare_keyword_group(previous) {
+                        write!(f, "*, ")?;
+                    }
                     write!(f, "{}", p.node)?;
+                    if positional_end == Some(i) {
+                        write!(f, ", /")?;
+                    }
+                    previous = Some(kind);
                 }
                 write!(f, ") -> {}", ret.node)
             }

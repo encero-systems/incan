@@ -623,6 +623,8 @@ fn params(values: &[ParamExport]) -> Vec<CallableParam> {
             surface_type_name: value.surface_type_name.clone(),
             kind: match value.kind {
                 ParamKindExport::Normal => crate::ast::ParamKind::Normal,
+                ParamKindExport::PositionalOnly => crate::ast::ParamKind::PositionalOnly,
+                ParamKindExport::KeywordOnly => crate::ast::ParamKind::KeywordOnly,
                 ParamKindExport::RestPositional => crate::ast::ParamKind::RestPositional,
                 ParamKindExport::RestKeyword => crate::ast::ParamKind::RestKeyword,
             },

@@ -6,11 +6,11 @@
 from pub::formatters import Holder, render_through
 
 
-def slice(text: str, limit: int = 80) -> str:
+def slice(text: str, /, *, limit: int = 80) -> str:
     return text[:limit]
 
 
 def main() -> None:
     println(render_through(slice))
     holder = Holder(render=slice)
-    println(holder.render(limit=2, text="hello"))
+    println(holder.render("hello", limit=2))

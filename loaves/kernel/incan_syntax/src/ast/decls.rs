@@ -497,13 +497,37 @@ pub enum ParamKind {
     RestPositional,
     /// Keyword rest capture: `**name: T`, bound inside the function as `Dict[str, T]`.
     RestKeyword,
+    /// A fixed parameter supplied by position, before `/`.
+    PositionalOnly,
+    /// A fixed parameter supplied by keyword, after `*` or `*args`.
+    KeywordOnly,
 }
 
 impl ParamKind {
+    /// Fixed slots bind one argument and may have an omission contract.
+    pub fn is_fixed(self) -> bool {
+        matches!(self, Self::Normal | Self::PositionalOnly | Self::KeywordOnly)
+    }
+
+    /// Whether this fixed slot is part of the positional argument sequence.
+    pub fn accepts_position(self) -> bool {
+        matches!(self, Self::Normal | Self::PositionalOnly)
+    }
+
+    /// Whether this fixed slot can be addressed by its declaration name.
+    pub fn accepts_keyword(self) -> bool {
+        matches!(self, Self::Normal | Self::KeywordOnly)
+    }
+
+    /// A named-only group uses a bare star unless a preceding positional rest slot already opened it.
+    pub fn starts_bare_keyword_group(self, previous: Option<Self>) -> bool {
+        self == Self::KeywordOnly && !matches!(previous, Some(Self::KeywordOnly | Self::RestPositional))
+    }
+
     /// Return the written prefix shared by function declarations and function signatures.
     pub fn rest_prefix(self) -> &'static str {
         match self {
-            Self::Normal => "",
+            Self::Normal | Self::PositionalOnly | Self::KeywordOnly => "",
             Self::RestPositional => "*",
             Self::RestKeyword => "**",
         }

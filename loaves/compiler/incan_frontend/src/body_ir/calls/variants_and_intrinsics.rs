@@ -125,6 +125,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                                 name: None,
                                 has_default: false,
                                 is_partial_preset: false,
+                                accepts_position: true,
                                 kind: IncanCallableParamKind::Normal,
                                 ty,
                                 is_mut: false,

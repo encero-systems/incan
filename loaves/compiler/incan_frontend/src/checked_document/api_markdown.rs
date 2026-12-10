@@ -420,13 +420,33 @@ pub fn format_type_bound(bound: &TypeBoundExport) -> String {
 
 /// Format a checked API parameter list.
 pub fn format_params(params: &[ParamExport]) -> String {
-    params.iter().map(format_param).collect::<Vec<_>>().join(", ")
+    let positional_end = params
+        .iter()
+        .rposition(|param| param.kind == ParamKindExport::PositionalOnly);
+    let mut previous = None;
+    let mut entries = Vec::with_capacity(params.len());
+    for (index, param) in params.iter().enumerate() {
+        if param.kind == ParamKindExport::KeywordOnly
+            && !matches!(
+                previous,
+                Some(ParamKindExport::KeywordOnly | ParamKindExport::RestPositional)
+            )
+        {
+            entries.push("*".to_owned());
+        }
+        entries.push(format_param(param));
+        if positional_end == Some(index) {
+            entries.push("/".to_owned());
+        }
+        previous = Some(param.kind);
+    }
+    entries.join(", ")
 }
 
 /// Format one checked API parameter, spelling its `mut` marker when the function type carries one.
 pub fn format_param(param: &ParamExport) -> String {
     let prefix = match param.kind {
-        ParamKindExport::Normal => "",
+        ParamKindExport::Normal | ParamKindExport::PositionalOnly | ParamKindExport::KeywordOnly => "",
         ParamKindExport::RestPositional => "*",
         ParamKindExport::RestKeyword => "**",
     };

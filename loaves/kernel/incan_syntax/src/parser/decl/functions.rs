@@ -1,7 +1,53 @@
 /// Parsed receiver facts and remaining explicit parameters for one method declaration.
 type ParsedReceiverAndParams = (Option<Receiver>, Option<Spanned<Ident>>, Vec<Spanned<Param>>);
 
-/// Function and method parsing (including parameters and receivers).
+/// The separators of one declaration or signature parameter list.
+#[derive(Default)]
+struct ParameterModes {
+    positional_only_end: Option<usize>,
+    keyword_only_start: Option<usize>,
+    bare_star: Option<Span>,
+    has_keyword_only: bool,
+}
+
+impl ParameterModes {
+    /// A variadic positional entry starts the keyword-only group after itself.
+    fn note_parameter(&mut self, kind: ParamKind, next_index: usize) {
+        if kind == ParamKind::RestPositional {
+            self.keyword_only_start.get_or_insert(next_index);
+        } else if kind == ParamKind::Normal && self.keyword_only_start.is_some() {
+            self.has_keyword_only = true;
+        }
+    }
+
+    /// Convert an ordinary parameter's position into its checked role.
+    fn kind(&self, index: usize, written: ParamKind) -> ParamKind {
+        if written != ParamKind::Normal {
+            return written;
+        }
+        if self.positional_only_end.is_some_and(|end| index < end) {
+            ParamKind::PositionalOnly
+        } else if self.keyword_only_start.is_some_and(|start| index >= start) {
+            ParamKind::KeywordOnly
+        } else {
+            ParamKind::Normal
+        }
+    }
+
+    /// A bare star must introduce a named fixed parameter.
+    fn validate(&self) -> Result<(), CompileError> {
+        if let Some(span) = self.bare_star
+            && !self.has_keyword_only
+        {
+            return Err(CompileError::syntax(
+                "Expected a keyword-only parameter after '*'".to_owned(),
+                span,
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Parser<'a> {
     /// Parse a function declaration.
     fn function_decl(
@@ -309,26 +355,59 @@ impl<'a> Parser<'a> {
 
     /// Parse parameters.
     fn params(&mut self) -> Result<Vec<Spanned<Param>>, CompileError> {
-        // Implicit line continuation: skip newlines after (
-        self.skip_newlines();
-
         let mut params = Vec::new();
-        if !self.check(&TokenKind::Punctuation(PunctuationId::RParen)) {
-            loop {
-                // Allow trailing comma before )
-                self.skip_newlines();
-                if self.check(&TokenKind::Punctuation(PunctuationId::RParen)) {
-                    break;
-                }
-
-                params.push(self.param()?);
-                self.skip_newlines();
-                if !self.match_token(&TokenKind::Punctuation(PunctuationId::Comma)) {
-                    break;
-                }
+        let mut modes = ParameterModes::default();
+        self.skip_newlines();
+        while !self.check_punct(PunctuationId::RParen) {
+            if !self.parameter_separator(&mut modes, params.len())? {
+                let param = self.param()?;
+                modes.note_parameter(param.node.kind, params.len() + 1);
+                params.push(param);
             }
+            self.skip_newlines();
+            if !self.match_punct(PunctuationId::Comma) {
+                break;
+            }
+            self.skip_newlines();
+        }
+        modes.validate()?;
+        for (index, parameter) in params.iter_mut().enumerate() {
+            parameter.node.kind = modes.kind(index, parameter.node.kind);
         }
         Ok(params)
+    }
+
+    /// Read a shared positional-only or keyword-only separator before parsing the next parameter.
+    fn parameter_separator(&mut self, modes: &mut ParameterModes, count: usize) -> Result<bool, CompileError> {
+        let span = self.current_span();
+        if self.match_op(OperatorId::Slash) {
+            if count == 0 || modes.positional_only_end.is_some() || modes.keyword_only_start.is_some() {
+                return Err(CompileError::syntax(
+                    "'/' must follow at least one positional parameter and precede the keyword-only group".to_owned(),
+                    span,
+                ));
+            }
+            modes.positional_only_end = Some(count);
+            return Ok(true);
+        }
+        if self.check_op(OperatorId::Star)
+            && matches!(
+                self.peek_next().kind,
+                TokenKind::Punctuation(PunctuationId::Comma | PunctuationId::RParen)
+            )
+        {
+            if modes.keyword_only_start.is_some() {
+                return Err(CompileError::syntax(
+                    "A parameter list can have only one '*' separator".to_owned(),
+                    span,
+                ));
+            }
+            self.advance();
+            modes.keyword_only_start = Some(count);
+            modes.bare_star = Some(span);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Parse a parameter.

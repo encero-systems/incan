@@ -832,20 +832,36 @@ def main() -> None:
 """
 
 
+const STATELESS_OMITTABLE_CALLABLE: str = """model Holder:
+    callback: Callable[(value: int, factor: int = ...) -> int]
+
+
+def scale(value: int, factor: int = 2) -> int:
+    return value * factor
+
+
+def main() -> None:
+    holder = Holder(callback=scale)
+    println(holder.callback(factor=4, value=2))
+"""
+
+
 pub def test_stateless_stored_callables_need_no_environment_allocation() -> Result[None, str]:
     """Named functions and noncapturing closures enter the same view through a zero-capture constructor."""
     shared = plan_report("stateless_stored_callables", STATELESS_STORED_CALLABLES, "10")?
     mutable_view = plan_report("stateless_mutable_callables", STATELESS_MUTABLE_CALLABLES, "10")?
-    assert_stateless_callable_constructors(shared)?
-    assert_stateless_callable_constructors(mutable_view)?
+    omittable = plan_report("stateless_omittable_callable", STATELESS_OMITTABLE_CALLABLE, "8")?
+    assert_stateless_callable_constructors(shared, 2)?
+    assert_stateless_callable_constructors(mutable_view, 2)?
+    assert_stateless_callable_constructors(omittable, 1)?
     return Ok(None)
 
 
-def assert_stateless_callable_constructors(report: str) -> Result[None, str]:
+def assert_stateless_callable_constructors(report: str, expected: int) -> Result[None, str]:
     """Each stateless supplier uses a constructor whose only local is its result."""
     names = plan_function_names(report)
     constructors = [name for name in names if name.startswith("__incan_item_closure_")]
-    assert len(constructors) == 2, "each stateless carrier must use a zero-capture constructor"
+    assert len(constructors) == expected, "each stateless carrier must use a zero-capture constructor"
     for constructor in constructors:
         assert plan_counts(report, constructor, ["locals"])? == 1, "the constructor holds only its result slot"
     pointer_wrappers = [name for name in names if name.startswith("__incan_pointer_closure_")]

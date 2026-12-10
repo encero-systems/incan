@@ -297,7 +297,9 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
     for input in inputs {
         if !closure_value_type(input) && !owned_nominal_input(input) && !borrowed_capture(input) {
             match input {
-                PlanType::ListRef(..)
+                PlanType::List(..)
+                | PlanType::Dict(..)
+                | PlanType::ListRef(..)
                 | PlanType::SetRef(_)
                 | PlanType::DictRef(..)
                 | PlanType::ListMutRef(..)

@@ -62,12 +62,14 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
         let normal_params: Vec<_> = params
             .iter()
             .enumerate()
-            .filter(|(_, param)| param.kind == ParamKind::Normal)
+            .filter(|(_, param)| param.kind.is_fixed())
             .collect();
         let positional_param_indices = normal_params
             .iter()
             .enumerate()
-            .filter_map(|(normal_idx, (_, param))| (!param.is_partial_preset).then_some(normal_idx))
+            .filter_map(|(normal_idx, (_, param))| {
+                (param.kind.accepts_position() && !param.is_partial_preset).then_some(normal_idx)
+            })
             .collect();
         let normal_bound_spans = vec![None; normal_params.len()];
         Self {
@@ -175,7 +177,7 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
             .normal_params
             .iter()
             .enumerate()
-            .find(|(_, (_, param))| param.name() == Some(name))
+            .find(|(_, (_, param))| param.kind.accepts_keyword() && param.name() == Some(name))
         {
             if let Some(first_span) = self.normal_bound_spans[normal_idx] {
                 checker.errors.push(errors::duplicate_call_argument(
@@ -540,12 +542,11 @@ impl TypeChecker {
     /// Return the parameter type each positional or named argument binds to, as
     /// [`Self::check_call_arg_types_for_params`] binds them, or `None` when an argument is unpacked.
     fn call_arg_parameter_slots(args: &[CallArg], params: &[CallableParam]) -> Option<Vec<Option<ResolvedType>>> {
-        let normal_params: Vec<&CallableParam> =
-            params.iter().filter(|param| param.kind == ParamKind::Normal).collect();
+        let normal_params: Vec<&CallableParam> = params.iter().filter(|param| param.kind.is_fixed()).collect();
         let positional_params: Vec<&CallableParam> = normal_params
             .iter()
             .copied()
-            .filter(|param| !param.is_partial_preset)
+            .filter(|param| param.kind.accepts_position() && !param.is_partial_preset)
             .collect();
         let rest_positional = params.iter().find(|param| param.kind == ParamKind::RestPositional);
         let rest_keyword = params.iter().find(|param| param.kind == ParamKind::RestKeyword);
@@ -563,7 +564,7 @@ impl TypeChecker {
                 CallArg::Named(name, _) => Some(
                     normal_params
                         .iter()
-                        .find(|param| param.name() == Some(name.node.as_str()))
+                        .find(|param| param.kind.accepts_keyword() && param.name() == Some(name.node.as_str()))
                         .map(|param| param.ty.clone())
                         .or_else(|| rest_keyword.map(|param| param.ty.clone())),
                 ),
@@ -598,12 +599,11 @@ impl TypeChecker {
         args: &[CallArg],
         params: &[CallableParam],
     ) -> Vec<ResolvedType> {
-        let normal_params: Vec<&CallableParam> =
-            params.iter().filter(|param| param.kind == ParamKind::Normal).collect();
+        let normal_params: Vec<&CallableParam> = params.iter().filter(|param| param.kind.is_fixed()).collect();
         let positional_params: Vec<&CallableParam> = normal_params
             .iter()
             .copied()
-            .filter(|param| !param.is_partial_preset)
+            .filter(|param| param.kind.accepts_position() && !param.is_partial_preset)
             .collect();
         let rest_positional = params.iter().find(|param| param.kind == ParamKind::RestPositional);
         let rest_keyword = params.iter().find(|param| param.kind == ParamKind::RestKeyword);
@@ -625,7 +625,7 @@ impl TypeChecker {
                 CallArg::Named(name, expr) => {
                     let expected = normal_params
                         .iter()
-                        .find(|param| param.name() == Some(name.node.as_str()))
+                        .find(|param| param.kind.accepts_keyword() && param.name() == Some(name.node.as_str()))
                         .map(|param| param.ty.clone())
                         .or_else(|| rest_keyword.map(|param| param.ty.clone()));
                     self.call_argument_depth += 1;
@@ -674,7 +674,7 @@ impl TypeChecker {
                                 .and_then(|name| {
                                     normal_params
                                         .iter()
-                                        .find(|param| param.name() == Some(name))
+                                        .find(|param| param.kind.accepts_keyword() && param.name() == Some(name))
                                         .map(|param| param.ty.clone())
                                 })
                                 .or_else(|| rest_keyword.map(|param| param.ty.clone()));

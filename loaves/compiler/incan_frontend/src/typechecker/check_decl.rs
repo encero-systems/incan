@@ -132,7 +132,7 @@ fn property_infos_identical(a: &PropertyInfo, b: &PropertyInfo) -> bool {
 /// Resolve the local type used for a checked function parameter.
 fn local_type_for_param(kind: ParamKind, ty: ResolvedType) -> ResolvedType {
     match kind {
-        ParamKind::Normal => ty,
+        ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => ty,
         ParamKind::RestPositional => list_ty(ty),
         ParamKind::RestKeyword => dict_ty(ResolvedType::Str, ty),
     }

@@ -577,7 +577,7 @@ pub(in crate::typechecker) fn semantic_callable_param_from_resolved(param: &Call
         name: param.name.clone(),
         ty: semantic_type_from_resolved(&param.ty),
         kind: match param.kind {
-            ParamKind::Normal => IncanCallableParamKind::Normal,
+            ParamKind::Normal | ParamKind::PositionalOnly | ParamKind::KeywordOnly => IncanCallableParamKind::Normal,
             ParamKind::RestPositional => IncanCallableParamKind::RestPositional,
             ParamKind::RestKeyword => IncanCallableParamKind::RestKeyword,
         },

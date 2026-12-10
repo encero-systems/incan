@@ -135,6 +135,10 @@ pub enum ParamKindExport {
     Normal,
     RestPositional,
     RestKeyword,
+    /// A fixed positional slot without a public keyword.
+    PositionalOnly,
+    /// A fixed slot that only accepts its public keyword.
+    KeywordOnly,
 }
 
 /// Exported function signature metadata.

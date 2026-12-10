@@ -21,13 +21,65 @@ impl TypeChecker {
         if bound.type_args.is_empty() {
             return name.to_owned();
         }
+        let show_parameter_shape = self.bound_has_callable_parameter_shape(bound);
         let args = bound
             .type_args
             .iter()
-            .map(|arg| self.diagnostic_type(&substitute_resolved_type(arg, bindings)))
+            .map(|arg| {
+                let argument = substitute_resolved_type(arg, bindings);
+                self.diagnostic_callable_argument(&argument, show_parameter_shape)
+            })
             .collect::<Vec<_>>()
             .join(", ");
         format!("{name}[{args}]")
+    }
+
+    /// Keep range and type mismatches on the ordinary diagnostic path. Named signatures need their binding shape,
+    /// since types alone cannot distinguish a keyword mismatch, a positional restriction, and a missing default.
+    pub(in crate::typechecker) fn bound_has_callable_parameter_shape(&self, bound: &TypeBoundInfo) -> bool {
+        self.is_callable_bound(bound)
+            && matches!(bound.type_args.as_slice(), [ResolvedType::Function(parameters, _)]
+                if parameters.iter().any(|parameter| parameter.name().is_some()))
+    }
+
+    /// Render the caller-visible names and omission contract for a checked callable bound mismatch.
+    pub(in crate::typechecker) fn diagnostic_callable_argument(&self, ty: &ResolvedType, show_shape: bool) -> String {
+        use crate::ast::ParamKind;
+
+        let signature = ty.stored_callable_signature().unwrap_or(ty);
+        let ResolvedType::Function(parameters, result) = signature else {
+            return self.diagnostic_type(ty);
+        };
+        if !show_shape {
+            return self.diagnostic_type(ty);
+        }
+        let positional_end = parameters
+            .iter()
+            .rposition(|slot| slot.kind == ParamKind::PositionalOnly);
+        let mut previous = None;
+        let mut entries = Vec::with_capacity(parameters.len());
+        for (index, slot) in parameters.iter().enumerate() {
+            if slot.kind.starts_bare_keyword_group(previous) {
+                entries.push("*".to_owned());
+            }
+            let prefix = slot.kind.rest_prefix();
+            let mutable = if slot.is_mut { "mut " } else { "" };
+            let name = slot.name().map_or_else(String::new, |name| format!("{name}: "));
+            let ty = self.diagnostic_type(&slot.ty);
+            let default = if slot.has_default { " = ..." } else { "" };
+            entries.push(format!("{mutable}{prefix}{name}{ty}{default}"));
+            if positional_end == Some(index) {
+                entries.push("/".to_owned());
+            }
+            previous = Some(slot.kind);
+        }
+        let argument_list = entries.join(", ");
+        let result = self.diagnostic_type(result);
+        let surface = format!("({argument_list}) -> {result}");
+        if ty.stored_callable_signature().is_some() {
+            return format!("{}[{surface}]", callables::NAME);
+        }
+        surface
     }
 
     /// Classify what a `with` bound names, for the bound relation and the remedy a violation offers (#1373, #1033).
@@ -402,7 +454,9 @@ impl TypeChecker {
         Some(self.callable_signature_covers(params, return_type, &required, &result))
     }
 
-    /// Check the positional calls a function type promises against the implementation's checked signature.
+    /// Compare the argument modes of the required signature with the supplied implementation.
+    /// A named slot must keep its keyword when the required surface exposes it. Unnamed slots promise positions
+    /// only. A supplied parameter can accept more ways of binding, but it cannot require an omittable value.
     pub(in crate::typechecker) fn callable_signature_covers(
         &self,
         supplied: &[crate::symbols::CallableParam],
@@ -410,21 +464,13 @@ impl TypeChecker {
         required: &[crate::symbols::CallableParam],
         required_result: &ResolvedType,
     ) -> bool {
-        use crate::ast::ParamKind;
-
-        let Some((matched, extra)) = supplied.split_at_checked(required.len()) else {
+        let Some(projection) = crate::symbols::callable_slot_projection(supplied, required) else {
             return false;
         };
-        matched.iter().zip(required).all(|(actual, expected)| {
-            actual.kind == expected.kind
-                && actual.is_mut == expected.is_mut
-                && expected.name().is_none_or(|name| actual.name() == Some(name))
-                && (!expected.has_default || actual.has_default)
-                && self.callable_param_types_compatible(&actual.ty, &expected.ty)
-        }) && extra
-            .iter()
-            .all(|param| param.kind == ParamKind::Normal && param.has_default)
-            && self.types_compatible(supplied_result, required_result)
+        projection.into_iter().zip(required).all(|(slot, expected)| {
+            let actual = &supplied[slot];
+            actual.is_mut == expected.is_mut && self.callable_param_types_compatible(&actual.ty, &expected.ty)
+        }) && self.types_compatible(supplied_result, required_result)
     }
 
     /// Match an Incan value against the signature and receiver contract of a callable marker.

@@ -2,13 +2,13 @@
 
 use incan_semantics_core::canonical_module_identity;
 
-use crate::symbols::ResolvedType;
+use crate::symbols::{CallableParam, ResolvedType, callable_slot_projection, projection_changes_layout};
 use crate::typechecker::FunctionBindingInfo;
 
 use super::args::fixed_elements;
 use super::{
-    BodyBuilder, CompilerNodeId, FunctionDefaultSource, HirSourceSpan, IncanType, SemanticSourceTargetKind, ast, bir,
-    hir_span, semantic_type_from_resolved,
+    AbiV0RuntimeRequirement, BodyBuilder, CompilerNodeId, FunctionDefaultSource, HirSourceSpan, IncanType,
+    SemanticSourceTargetKind, ast, bir, hir_span, semantic_type_from_resolved,
 };
 
 /// One checked function or retained constructor, including the complete source parameter surface and its defaults.
@@ -33,6 +33,212 @@ struct PartialClosureFrame {
 }
 
 impl BodyBuilder<'_, '_> {
+    /// Materialize the checked erased layout by forwarding to the exact named supplier. Slot selection uses the
+    /// source-level parameter roles, before Body IR flattens fixed inputs into native slots.
+    pub(super) fn lower_projected_function_item(
+        &mut self,
+        item: &ast::PartialExpr,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<bir::Operand> {
+        let expr_span = item.target.span;
+        let destination = self.type_info.value_destination_type(expr_span)?;
+        let ResolvedType::Function(required, result) = destination.stored_callable_signature().unwrap_or(destination)
+        else {
+            return None;
+        };
+        let ResolvedType::Function(supplied, _) = self.type_info.expr_type(expr_span)? else {
+            return None;
+        };
+        let projection = callable_slot_projection(supplied, required)?;
+        if !projection_changes_layout(supplied, required, &projection) {
+            return None;
+        }
+        let span = hir_span(expr_span);
+        let target = match self.local_partial_target(item, expr_span) {
+            Ok(target) if target.binding.identity.is_some() && target.constructor.is_none() => target,
+            _ => {
+                return Some(self.unsupported_operand(
+                    "callable projection without a checked function declaration".into(),
+                    scope,
+                    span,
+                    out,
+                ));
+            }
+        };
+        let view_type = self.checked_type(destination);
+        let result_type = self.checked_type(result);
+        let required = required.clone();
+        let frame = self.new_scope(Some(scope), span);
+        let parameters = self.projected_callable_parameters(&required, &projection, &target, frame, span);
+        let mut statements = Vec::new();
+        let (arguments, binding) = self.projected_callable_arguments(
+            &target.binding.params,
+            &parameters,
+            &projection,
+            frame,
+            span,
+            &mut statements,
+        );
+        let result = self.push_call_temp(
+            bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
+                name: target.name,
+                direct_call_id: target.direct_call_id,
+                builtin: None,
+                type_args: target.type_args,
+                binding,
+                canonical: target.binding.identity,
+                receiver_type: None,
+                trait_arguments: None,
+            })),
+            arguments,
+            result_type,
+            frame,
+            span,
+            false,
+            &mut statements,
+        );
+        Some(self.push_assign_temp(
+            bir::Rvalue::Closure {
+                params: parameters,
+                captured_operands: Vec::new(),
+                body: Box::new(bir::ClosureBody {
+                    native_storage: None,
+                    function_item: false,
+                    consumes_environment: false,
+                    original_callable: None,
+                    capture_locals: Vec::new(),
+                    stmts: statements,
+                    result,
+                }),
+            },
+            view_type,
+            scope,
+            span,
+            out,
+        ))
+    }
+
+    /// Give the forwarding closure the view's caller-facing slots. A default belongs to the slot's supplier.
+    fn projected_callable_parameters(
+        &mut self,
+        required: &[CallableParam],
+        projection: &[usize],
+        target: &PartialClosureTarget,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+    ) -> Vec<bir::CallableParam> {
+        required
+            .iter()
+            .zip(projection)
+            .map(|(parameter, supplied)| {
+                let ty = super::variadics::parameter_storage_type(self.checked_type(&parameter.ty), parameter.kind);
+                let local = self.new_temp(ty.clone(), scope, span);
+                self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
+                let default = if parameter.has_default {
+                    match target.defaults.as_ref().and_then(|sources| sources.get(*supplied)) {
+                        Some(source) => self.lower_callable_default(source.default.as_ref(), scope),
+                        None => bir::CallableParamDefault::Unsupported {
+                            span,
+                            description: "no retained default for the projected callable slot".into(),
+                        },
+                    }
+                } else {
+                    bir::CallableParamDefault::Required
+                };
+                bir::CallableParam {
+                    local,
+                    name: parameter.name.clone().unwrap_or_default(),
+                    ty,
+                    kind: super::parameter_types::source_parameter_kind(parameter.kind),
+                    span,
+                    default,
+                    mutable: parameter.is_mut,
+                    native_owned: super::parameter_types::native_collection_parameter(&parameter.ty, self.type_info),
+                    input_access: self
+                        .type_info
+                        .checked_function_input(&parameter.ty)
+                        .map_or(incan_semantics_core::IncanInputAccess::Inferred, |(access, _)| access),
+                }
+            })
+            .collect()
+    }
+
+    /// Assemble the selected supplier slots once. Fixed values retain their passing mode and a variadic slot
+    /// receives one owned pack in caller order.
+    fn projected_callable_arguments(
+        &mut self,
+        supplied: &[CallableParam],
+        required: &[bir::CallableParam],
+        projection: &[usize],
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        statements: &mut Vec<bir::Statement>,
+    ) -> (Vec<bir::ArgumentElement>, bir::ArgumentBinding) {
+        let mut slots = vec![Vec::new(); supplied.len()];
+        for (parameter, slot) in required.iter().zip(projection) {
+            slots[*slot].push(parameter);
+        }
+        let mut operands = Vec::with_capacity(supplied.len());
+        let mut arguments = Vec::with_capacity(supplied.len());
+        let mut defaulted_slots = Vec::new();
+        for (slot, (parameter, sources)) in supplied.iter().zip(slots).enumerate() {
+            let value = if parameter.kind.is_fixed() {
+                let Some(source) = sources.first() else {
+                    defaulted_slots.push(slot);
+                    continue;
+                };
+                let value = self.temp_operand(source.local, &source.ty);
+                if source.mutable {
+                    self.borrow_for_mut_parameter(value)
+                } else {
+                    value
+                }
+            } else if let [source] = sources.as_slice()
+                && source.kind == super::parameter_types::source_parameter_kind(parameter.kind)
+            {
+                self.temp_operand(source.local, &source.ty)
+            } else {
+                let ty = super::variadics::parameter_storage_type(self.checked_type(&parameter.ty), parameter.kind);
+                let pack = if parameter.kind == ast::ParamKind::RestPositional {
+                    bir::Rvalue::Aggregate(
+                        bir::AggregateKind::List,
+                        sources
+                            .into_iter()
+                            .map(|source| {
+                                let operand = self.temp_operand(source.local, &source.ty);
+                                if source.kind == incan_semantics_core::IncanCallableParamKind::RestPositional {
+                                    bir::ArgumentElement::Spread(bir::SpreadElement {
+                                        source: operand,
+                                        kind: bir::SpreadKind::Sequence,
+                                    })
+                                } else {
+                                    bir::ArgumentElement::One(operand)
+                                }
+                            })
+                            .collect(),
+                    )
+                } else {
+                    bir::Rvalue::Dict(Vec::new())
+                };
+                self.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
+                self.push_assign_temp(pack, ty, scope, span, statements)
+            };
+            arguments.push(bir::BoundArgument {
+                slot,
+                written_position: operands.len(),
+            });
+            operands.push(bir::ArgumentElement::One(value));
+        }
+        (
+            operands,
+            bir::ArgumentBinding::Resolved {
+                arguments,
+                defaulted_slots,
+            },
+        )
+    }
+
     /// Retain a module member's checked signature and selected function identity without reading the namespace.
     ///
     /// The receiver must be the checker's module binding, and the member must independently select a function.

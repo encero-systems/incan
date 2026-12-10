@@ -401,6 +401,8 @@ pub fn params_from_checked(params: &[CallableParam], defaults: &[Option<CheckedP
 pub(super) fn param_kind_from_ast(kind: crate::ast::ParamKind) -> ParamKindExport {
     match kind {
         crate::ast::ParamKind::Normal => ParamKindExport::Normal,
+        crate::ast::ParamKind::PositionalOnly => ParamKindExport::PositionalOnly,
+        crate::ast::ParamKind::KeywordOnly => ParamKindExport::KeywordOnly,
         crate::ast::ParamKind::RestPositional => ParamKindExport::RestPositional,
         crate::ast::ParamKind::RestKeyword => ParamKindExport::RestKeyword,
     }

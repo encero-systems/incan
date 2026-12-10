@@ -633,7 +633,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         }
-        let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect::<Vec<_>>();
+        let slots = super::super::args::held_slots(params, self.type_info.body_ir_call_site_callable_params(span));
         let planned = match plan_declared_args("callable expression", &slots, args) {
             Ok(planned) => planned,
             Err(description) => return self.unsupported_operand(description, scope, hir_span_value, out),

@@ -212,6 +212,8 @@ pub(super) fn parameter_fields(parameters: &[CallableParam], fields: &mut Vec<St
         fields.push(
             match parameter.kind {
                 ParamKind::Normal => "normal",
+                ParamKind::PositionalOnly => "positional-only",
+                ParamKind::KeywordOnly => "keyword-only",
                 ParamKind::RestPositional => "rest",
                 ParamKind::RestKeyword => "keywords",
             }
@@ -254,6 +256,8 @@ fn read_parameters_at(
         };
         let kind = match next(fields)? {
             "normal" => ParamKind::Normal,
+            "positional-only" => ParamKind::PositionalOnly,
+            "keyword-only" => ParamKind::KeywordOnly,
             "rest" => ParamKind::RestPositional,
             "keywords" => ParamKind::RestKeyword,
             _ => return Err(NodeBindingError::MissingNode),

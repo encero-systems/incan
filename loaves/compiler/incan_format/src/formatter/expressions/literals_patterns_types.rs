@@ -393,12 +393,24 @@ impl Formatter {
                 self.writer.write("]");
             }
             Type::Function(params, return_type) => {
+                let positional_end = params.iter().rposition(|entry| {
+                    entry.node.signature_parameter_kind() == incan_syntax::ast::ParamKind::PositionalOnly
+                });
+                let mut previous = None;
                 self.writer.write("(");
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {
                         self.writer.write(", ");
                     }
+                    let kind = p.node.signature_parameter_kind();
+                    if kind.starts_bare_keyword_group(previous) {
+                        self.writer.write("*, ");
+                    }
                     self.format_type(&p.node);
+                    if positional_end == Some(i) {
+                        self.writer.write(", /");
+                    }
+                    previous = Some(kind);
                 }
                 self.writer.write(") -> ");
                 self.format_type(&return_type.node);
