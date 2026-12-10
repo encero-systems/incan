@@ -8,7 +8,7 @@ from crate.primitives.crumb.description_dictionary import Dictionary
 from crate.primitives.crumb.descriptions import StoredDescription, StoredField
 from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
 from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.encoding_errors import BinaryError
+from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
 from crate.primitives.crumb.encoding_index import CellIndex, RecordIndex, bit, rank, read_index, read_record_index, selected
 from crate.primitives.crumb.errors import CrumbError, CrumbFailure
 from crate.primitives.crumb.framing import frame
@@ -647,8 +647,11 @@ pub class TypedCellSource with Source[CrumbError]:
                     return Err(CrumbError.invalid_input("typed map shape"))
             _ => return Err(CrumbError.invalid_input("typed map kind"))
         mut cursor = EncodingCursor.create(self.view, self.origin).map_err(as_crumb)?
-        self.entries = cursor.length(self.budget).map_err(as_crumb)?
-        self.index = Some(read_index(cursor, self.entries * 2, self.budget).map_err(as_crumb)?)
+        entries = cursor.length(self.budget).map_err(as_crumb)?
+        if entries > cursor.remaining() // 2:
+            return Err(CrumbError.truncated(cursor.absolute() + cursor.remaining()))
+        self.index = Some(read_index(cursor, entries * 2, self.budget).map_err(as_crumb)?)
+        self.entries = entries
         self.position = 0
         return Ok(None)
 
@@ -865,5 +868,14 @@ def restore_child[V with Reconstruct](mut child: TypedCellSource, mut budget: Bu
 
 
 pub def as_crumb(error: BinaryError) -> CrumbError:
-    """Keep one binary refusal in the typed Crumb failure channel."""
-    return CrumbError.invalid_input(error.message())
+    """Preserve framing and budget failures when crossing the typed-codec boundary."""
+    match error.kind:
+        BinaryFailure.LimitExceeded =>
+            if let Some(cause) = error.cause:
+                if cause.kind == CrumbFailure.Limit:
+                    return cause
+            return CrumbError.limit("binary read")
+        BinaryFailure.Truncated => return CrumbError.truncated(error.offset)
+        BinaryFailure.NoncanonicalInteger => return CrumbError.nonminimal(error.offset)
+        BinaryFailure.IntegerOverflow => return CrumbError.overflow(error.offset)
+        _ => return CrumbError.invalid_input(error.message())

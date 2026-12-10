@@ -1,0 +1,41 @@
+# behavior: typed Crumb names exhausted allowances, truncated list indexes and nonminimal envelope lengths
+# expect-stdout-contains:
+#   test_crumb_untrusted.incn::test_typed_read_refuses_invalid_frames PASSED
+
+from std.primitives.crumb import Budget, CrumbError, CrumbFailure, EncodedCrumb
+from std.primitives.crumb.description_dictionary import Dictionary
+from std.primitives.crumb.typed_cells import TypedCellSource
+from std.primitives.crumb.types import ContainerKind, ScalarKind, TypeNode
+from std.primitives.reflection import SequenceKind, Source
+from std.primitives.views import MappedFile
+
+
+def test_typed_read_refuses_invalid_frames() -> Result[None, str]:
+    """Inspect typed refusals before any decoded value is available."""
+    mut small = explain(Budget.create(bytes=1, elements=16, depth=4))?
+    refuses(EncodedCrumb.read(b"CRMB\x01\x01\x00", small), CrumbFailure.Limit)?
+    mut regular = explain(Budget.create(bytes=4096, elements=4096, depth=16))?
+    refuses(EncodedCrumb.read(b"CRMB\x01\x01\x00\x80\x00", regular), CrumbFailure.Nonminimal)?
+
+    owner = MappedFile.owned(b"\x80\x01\x01\x00")?
+    match owner.view(0, owner.len()):
+        Some(view) =>
+            kind = TypeNode.Container(ContainerKind.List, [TypeNode.Scalar(ScalarKind.I64)])
+            mut source = TypedCellSource.create(kind, view, 0, Dictionary(entries=[], slots={}), regular)
+            refuses(source.begin_sequence(SequenceKind.List), CrumbFailure.Truncated)?
+        None => return Err("unavailable list fixture")
+    return Ok(None)
+
+
+def refuses[T](result: Result[T, CrumbError], kind: CrumbFailure) -> Result[None, str]:
+    """Require the documented category instead of parsing a message."""
+    match result:
+        Ok(_) => return Err("unexpected acceptance")
+        Err(error) =>
+            assert error.kind == kind, error.message()
+            return Ok(None)
+
+
+def explain[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Expose any fixture-setup refusal."""
+    return result.map_err((error) => error.message())

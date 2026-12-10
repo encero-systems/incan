@@ -1,5 +1,6 @@
 from std import db
 from std.fs import Path
+from std.primitives.crumb import CrumbError, operation_budget
 
 
 pub model Invoice:
@@ -22,6 +23,7 @@ pub def save(database: db.Database) -> Result[None, db.DbError]:
         db.RecordState.Present(staged) => assert staged.value.amount == 41
         _ => assert false
     pending.abort()
+    check_grants(database, invoices, record)?
     writer.close()
     store.close()
     # --8<-- [end:write]
@@ -29,3 +31,37 @@ pub def save(database: db.Database) -> Result[None, db.DbError]:
         (_) => db.DbError(kind=db.DbFailure.Io, operation="write fixture identity", object="record-id"),
     )?
     return Ok(None)
+
+def check_grants(
+    database: db.Database, invoices: db.Family[Invoice], record: db.RecordId[Invoice],
+) -> Result[None, db.DbError]:
+    """Require independent authority for a claim and refuse a different revision coordinate."""
+    reader = database.read().acquire()?
+    mut budget = operation_budget().map_err(codec_failure)?
+    permit = reader.grant(invoices, record, budget)?
+    encoded = permit.claim_bytes(budget).map_err(codec_failure)?
+    bytes_before, steps_before = budget.codec_allowance()
+    claim = db.read_claim[Invoice](encoded, budget)?
+    bytes_after, steps_after = budget.codec_allowance()
+    assert bytes_after < bytes_before and steps_after < steps_before
+    assert claim.identity() == record.identity()
+    admitted = db.reconstruct_grant(claim, permit, budget)?
+    result = admitted.read(invoices)?
+    assert result.value.amount == 37
+
+    last = len(encoded) - 1
+    mut replacement = b"0"
+    if encoded[last] == 48u8:
+        replacement = b"1"
+    forged = db.read_claim[Invoice](encoded[:last] + replacement, budget)?
+    assert forged.identity() == claim.identity()
+    assert forged.revision_identity() != claim.revision_identity()
+    match db.reconstruct_grant(forged, permit, budget):
+        Err(error) => assert error.kind == db.DbFailure.Access
+        Ok(_) => assert false
+    return Ok(None)
+
+
+def codec_failure(error: CrumbError) -> db.DbError:
+    """Preserve the Crumb error if a reference fixture cannot be prepared."""
+    return db.DbError(kind=db.DbFailure.Codec, operation="reference fixture", object="", cause=Some(error))

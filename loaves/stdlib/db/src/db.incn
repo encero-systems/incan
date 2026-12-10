@@ -5,7 +5,7 @@ from pub::incan_platform.ipc import session_id
 from pub::incan_platform.store import (
     EXPECT_ABSENT, EXPECT_ANY, HOME_VIEW, BindingLookup, Lookup, Snapshot as StoreSnapshot,
     begin_compared, check_format, commit_strict,
-    lookup, lookup_binding, snapshot as snapshot_store, store_identity,
+    lookup, lookup_binding, lookup_binding_metadata, snapshot as snapshot_store, store_identity,
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
 from pub::incan_platform.store.disk import root as disk_root
@@ -15,16 +15,20 @@ from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.store.public_views import ensure_view, fork_snapshot
 from std.fs import Path
-from std.primitives.crumb import CrumbError, operation_budget
+from std.primitives.crumb import Budget, CrumbError, operation_budget
 from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.encoding_buffer import EncodingBuffer
+from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from std.primitives.crumb.typed_cells import as_crumb, model_key
 from std.primitives.crumb.typed_value import decode_view, describe, encode
 from std.primitives.hex import hexlify
-from std.primitives.reflection import Reconstruct
+from std.primitives.reflection import Reconstruct, ShapeInfo
 from std.primitives.views import MappedFile, MappedView
 from crate.schema import check_descriptor, descriptor_bytes
 
 
 const FORMAT_NAME: str = "DB_FORMAT"
+const CLAIM_PREFIX: bytes = b"DBRG\x01"
 const FORMAT_BYTES: bytes = b"incan.std.db/1\n"
 static memory_serial: int = 0
 
@@ -50,6 +54,7 @@ pub enum DbFailure(str):
     Io = "db.io"
     Indeterminate = "db.indeterminate"
     Codec = "db.codec"
+    Access = "db.access"
 
 
 pub model DbError:
@@ -233,6 +238,22 @@ pub class Snapshot:
         key = checked_key(self.identity, family, record, "get")?
         check_family(selected, family)?
         return read_selected(selected, key, record)
+
+    pub def grant[T with Reconstruct](
+        self, family: Family[T], record: RecordId[T], mut budget: Budget,
+    ) -> Result[RevisionRef[T], DbError]:
+        """Retain the exact selected revision as a locally authorized reference."""
+        selected = self.selected("grant")?
+        key = checked_key(self.identity, family, record, "grant")?
+        check_family(selected, family)?
+        account = model_key(ShapeInfo.of[T](), budget).map_err((error) => codec_error("grant", key, error))?
+        found = lookup_binding_metadata(selected, key).map_err((error) => store_error("grant", error))?
+        match found:
+            BindingLookup.Present(binding) =>
+                return Ok(RevisionRef[T](
+                    record=record, revision=binding.revision, selector=account, snapshot=self,
+                ))
+            _ => return Err(failure(DbFailure.Unavailable, "grant", key))
 
     def selected(self, operation: str) -> Result[StoreSnapshot, DbError]:
         """Borrow the retained snapshot selection for a single operation."""
@@ -445,6 +466,98 @@ pub class CommitReceipt:
     pub def snapshot(self) -> Snapshot:
         """Return the published immutable selection and its retained lease."""
         return self.selection
+
+
+pub model ReferenceClaim[T]:
+    """Untrusted coordinates for one typed revision."""
+
+    selector: bytes
+    store: str
+    family: str
+    record: str
+    revision: str
+
+    pub def identity(self) -> str:
+        """Return the record identity claimed by the input."""
+        return self.record
+
+    pub def revision_identity(self) -> str:
+        """Return the revision identity claimed by the input."""
+        return self.revision
+
+
+pub model RevisionRef[T]:
+    """A locally granted reference holding the exact revision's snapshot lease."""
+
+    record: RecordId[T]
+    revision: str
+    selector: bytes
+    snapshot: Snapshot
+
+    pub def read(self, family: Family[T]) -> Result[RecordVersion[T], DbError]:
+        """Read the exact retained revision under the granted snapshot."""
+        match self.snapshot.get(family, self.record)?:
+            RecordState.Present(version) =>
+                if version.revision == self.revision:
+                    return Ok(version)
+            _ => pass
+        return Err(failure(DbFailure.Unavailable, "reference", self.record.key))
+
+    pub def claim_bytes(self, mut budget: Budget) -> Result[bytes, CrumbError]:
+        """Encode the reference's portable coordinates in a canonical claim frame."""
+        mut output = EncodingBuffer.create()
+        output.append(CLAIM_PREFIX, budget)?
+        output.frame(self.selector, budget)?
+        for coordinate in [self.record.store, self.record.family, self.record.key, self.revision]:
+            for _ in range(4):
+                budget.charge_bytes(len(coordinate))?
+            output.frame(coordinate.encode("utf-8"), budget)?
+        return output.finish(budget)
+
+
+pub def read_claim[T with Reconstruct](data: bytes, mut budget: Budget) -> Result[ReferenceClaim[T], DbError]:
+    """Decode one complete canonical claim with the caller's allowance."""
+    budget.charge_bytes(len(data)).map_err((error) => codec_error("read claim", "", error))?
+    view = view_bytes(data, "read claim", "")?
+    return decode_claim[T](view, budget).map_err((error) => codec_error("read claim", "", error))
+
+
+def decode_claim[T with Reconstruct](view: MappedView, mut budget: Budget) -> Result[ReferenceClaim[T], CrumbError]:
+    """Validate the typed model selector and each coordinate without resolving a stored reference."""
+    mut cursor = EncodingCursor.create(view).map_err(as_crumb)?
+    header = cursor.take(len(CLAIM_PREFIX), budget).map_err(as_crumb)?
+    if copied(header, 0, budget).map_err(as_crumb)? != CLAIM_PREFIX:
+        return Err(CrumbError.invalid_input("reference claim profile"))
+    target = cursor.frame(budget).map_err(as_crumb)?
+    selector = copied(target, cursor.absolute() - target.len(), budget).map_err(as_crumb)?
+    if selector != model_key(ShapeInfo.of[T](), budget)?:
+        return Err(CrumbError.invalid_input("reference claim model identity"))
+    store = cursor.text(budget).map_err(as_crumb)?
+    family = cursor.text(budget).map_err(as_crumb)?
+    record = cursor.text(budget).map_err(as_crumb)?
+    revision = cursor.text(budget).map_err(as_crumb)?
+    cursor.finished().map_err(as_crumb)?
+    if store == "" or family == "" or record == "" or revision == "":
+        return Err(CrumbError.invalid_input("empty reference claim coordinate"))
+    return Ok(ReferenceClaim[T](
+        selector=selector, store=store, family=family, record=record, revision=revision,
+    ))
+
+
+pub def reconstruct_grant[T](
+    claim: ReferenceClaim[T], permitted: RevisionRef[T], mut budget: Budget,
+) -> Result[RevisionRef[T], DbError]:
+    """Reconstruct only the exact independently granted reference."""
+    budget.charge_elements(5).map_err((error) => codec_error("reconstruct grant", claim.record, error))?
+    for size in [len(claim.selector), len(claim.store), len(claim.family), len(claim.record), len(claim.revision)]:
+        budget.charge_bytes(size).map_err((error) => codec_error("reconstruct grant", claim.record, error))?
+    if (
+        claim.store != permitted.record.store or claim.family != permitted.record.family
+        or claim.record != permitted.record.key or claim.revision != permitted.revision
+        or claim.selector != permitted.selector
+    ):
+        return Err(failure(DbFailure.Access, "reconstruct grant", claim.record))
+    return Ok(permitted)
 
 
 def open_disk(root: StorePath) -> Result[str, DbError]:

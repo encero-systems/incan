@@ -848,6 +848,7 @@ testing/outcomes/test_option_payloads
 testing/outcomes/test_unexpected_pass
 testing/std/test_bytes_io
 testing/std/test_crumb_model_identity
+testing/std/test_crumb_untrusted
 testing/std/test_file_lock
 testing/std/test_file_mapping
 testing/std/test_reflection_protocol
