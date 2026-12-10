@@ -41,7 +41,7 @@ def main() -> None:
             )
             match Budget.create(1048576, 1048576, 64):
                 Err(error) => assert false, error.message()
-                Ok(budget) =>
+                Ok(mut budget) =>
                     match model_key(shape, budget):
                         Ok(_) => assert false, "an absent shape identity was accepted"
                         Err(error) =>
