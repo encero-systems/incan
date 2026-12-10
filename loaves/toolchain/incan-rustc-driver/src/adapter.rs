@@ -769,7 +769,8 @@ pub def owned(limit: int) -> bool:
                 .any(|external| external.path == "incan_native_runtime::append_list"),
             "missing the native list append"
         );
-        let unit = describe_callable_fixture(&file)?;
+        let description = describe_native_fixture(&file, "release")?;
+        let unit = incan_driver::unit::UnitDescription::parse(&description, &file)?;
         let dependencies = crate::frontend::dependencies(&unit, &[])?;
         let output = directory.path().join("libcallable_lending.rlib");
         let requirements = crate::native_requirements::NativeRequirements::from_plan(&plan);
@@ -991,10 +992,8 @@ pub def owned(limit: int) -> bool:
         Ok(())
     }
 
-    /// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
-    fn describe_callable_fixture(
-        source: &Path,
-    ) -> Result<incan_driver::unit::UnitDescription, Box<dyn std::error::Error>> {
+    /// Find the Oven entry that owns the test's selected installed generation.
+    pub(super) fn native_fixture_oven() -> Result<PathBuf, Box<dyn std::error::Error>> {
         let selected_path = |variable| {
             std::env::var_os(variable)
                 .filter(|path| !path.is_empty())
@@ -1013,10 +1012,16 @@ pub def owned(limit: int) -> bool:
                 .ok_or("no Incan home for the callable fixture")?;
             home.join("bin").join("oven")
         };
+        Ok(oven)
+    }
+
+    /// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
+    pub(super) fn describe_native_fixture(source: &Path, profile: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let oven = native_fixture_oven()?;
         let output = std::process::Command::new(&oven)
             .arg("describe-unit")
             .arg(source)
-            .args(["--unattended", "--profile", "release"])
+            .args(["--unattended", "--profile", profile])
             .output()
             .map_err(|error| format!("cannot run {} for the callable fixture: {error}", oven.display()))?;
         if !output.status.success() {
@@ -1026,7 +1031,7 @@ pub def owned(limit: int) -> bool:
             )
             .into());
         }
-        Ok(incan_driver::unit::UnitDescription::parse(&output.stdout, source)?)
+        Ok(output.stdout)
     }
 
     /// Check the actual native carriers and captures before compiling the fixture.
