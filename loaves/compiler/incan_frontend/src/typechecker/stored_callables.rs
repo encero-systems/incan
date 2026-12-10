@@ -734,12 +734,16 @@ impl TypeChecker {
             let receiver = self
                 .native_closure_origin(expression)
                 .map_or(CallableReceiver::Shared, |origin| {
-                    if self.type_info.closure_transfers(origin).next().is_some() {
+                    // The invocation graph also moves that call's parameters and locals. Only a transfer of an
+                    // outer capture consumes the environment shared by later invocations.
+                    let captures = self.closure_captures(origin).unwrap_or_default();
+                    if self.type_info.closure_transfers(origin).any(|identity| {
+                        captures
+                            .iter()
+                            .any(|capture| capture.identity.as_ref() == Some(identity))
+                    }) {
                         CallableReceiver::Consuming
-                    } else if self
-                        .closure_captures(origin)
-                        .is_some_and(|captures| captures.iter().any(|capture| capture.writes))
-                    {
+                    } else if captures.iter().any(|capture| capture.writes) {
                         CallableReceiver::Mutable
                     } else {
                         CallableReceiver::Shared

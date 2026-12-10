@@ -226,6 +226,8 @@ pub enum GenericLayoutType {
     FunctionPointer(Vec<GenericLayoutType>),
     /// One shared callable input whose referent still contains the provider's layout binders.
     SharedReference(Box<GenericLayoutType>),
+    /// The standard owning callable view with open layout binders and its checked receiver access.
+    CallableView(Vec<GenericLayoutType>, bool),
 }
 
 /// One source field in a generic ADT, in declaration order and with its checked visibility.

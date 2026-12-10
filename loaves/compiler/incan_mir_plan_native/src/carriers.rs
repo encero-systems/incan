@@ -177,6 +177,9 @@ fn fold_layout(ty: &GenericLayoutType, remap: &mut NominalRemap) -> Result<Gener
         GenericLayoutType::SharedReference(referent) => {
             GenericLayoutType::SharedReference(Box::new(fold_layout(referent, remap)?))
         }
+        GenericLayoutType::CallableView(signature, exclusive) => {
+            GenericLayoutType::CallableView(collect(signature, |element| fold_layout(element, remap))?, *exclusive)
+        }
         GenericLayoutType::Parameter(_) => ty.clone(),
     })
 }

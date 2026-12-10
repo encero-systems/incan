@@ -5,7 +5,8 @@ use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collect
 use incan_mir_plan_native::{GenericLayoutField, GenericLayoutType, GenericModelDeclaration, source_span as plan_span};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, NewtypeDeserialize, NominalDeclaration, StaticInitializer};
 use incan_semantics_core::{
-    IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType, SemanticSourceTargetKind,
+    IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType, MUTABLE_CALLABLE_STORAGE,
+    OWNED_CALLABLE_STORAGE, SemanticSourceTargetKind,
 };
 
 use crate::closures::{callable_component, packed_input};
@@ -130,6 +131,18 @@ pub fn generic_field_type(
             }
             Ok(GenericLayoutType::Parameter(name.clone()))
         }
+        IncanType::Generic { base, .. }
+            if matches!(base.as_str(), OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE) =>
+        {
+            let IncanType::Function { params, return_type } = ty.callable_view_signature() else {
+                return Err("invalid Body IR named callable view field".into());
+            };
+            let signature = generic_callable_signature(constructors, module, params, return_type, parameters, true)?;
+            Ok(GenericLayoutType::CallableView(
+                signature,
+                base == MUTABLE_CALLABLE_STORAGE,
+            ))
+        }
         IncanType::Generic { base, args } => {
             let path = generic_layout_path(module, base)?;
             let mut applied = Vec::with_capacity(args.len());
@@ -146,11 +159,7 @@ pub fn generic_field_type(
             Ok(GenericLayoutType::Tuple(fields))
         }
         IncanType::Function { params, return_type } => {
-            let mut signature = Vec::with_capacity(params.len() + 1);
-            for parameter in params {
-                signature.push(generic_callable_input(constructors, module, parameter, parameters)?);
-            }
-            signature.push(generic_field_type(constructors, module, return_type, parameters)?);
+            let signature = generic_callable_signature(constructors, module, params, return_type, parameters, false)?;
             Ok(GenericLayoutType::FunctionPointer(signature))
         }
         _ => Ok(GenericLayoutType::Concrete(native_source_type(
@@ -163,6 +172,32 @@ pub fn generic_field_type(
             "",
         )?)),
     }
+}
+
+/// Keep open parameter and result types in declaration order. An erased argument with a default carries the same
+/// native Option layout as a closed view's presence bit.
+fn generic_callable_signature(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    params: &[IncanCallableParam],
+    result: &IncanType,
+    parameters: &[String],
+    erased: bool,
+) -> Result<Vec<GenericLayoutType>, String> {
+    let mut signature = Vec::with_capacity(params.len() + 1);
+    for parameter in params {
+        let input = if erased && parameter.has_default {
+            GenericLayoutType::Applied(
+                "std::option::Option".into(),
+                vec![generic_field_type(constructors, module, &parameter.ty, parameters)?],
+            )
+        } else {
+            generic_callable_input(constructors, module, parameter, parameters)?
+        };
+        signature.push(input);
+    }
+    signature.push(generic_field_type(constructors, module, result, parameters)?);
+    Ok(signature)
 }
 
 /// Preserve the settled input ABI around the same structural layout in every instantiation. An open binder

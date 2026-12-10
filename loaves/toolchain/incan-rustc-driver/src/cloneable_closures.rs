@@ -9,7 +9,7 @@ use rustc_ast as ast;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Span;
-use thin_vec::thin_vec;
+use thin_vec::{ThinVec, thin_vec};
 
 const NATIVE_MODULE: &str = "callable";
 
@@ -179,13 +179,28 @@ pub(crate) fn sdk_path(name: &str, span: Span) -> ast::Path {
 
 /// Retain the checked signature and receiver in the standard trait, with Rust's input lifetime elision.
 pub(crate) fn object_ty(signature: &[PlanType], exclusive: bool, span: Span) -> Box<ast::Ty> {
+    let arguments = signature.split_last().map(|(result, inputs)| {
+        (
+            inputs.iter().map(|ty| declarations::ty(ty, span)).collect(),
+            declarations::ty(result, span),
+        )
+    });
+    object_ty_from_arguments(arguments, exclusive, span)
+}
+
+/// Build the same standard callable object for concrete signatures and signatures with open ADT field binders.
+pub(crate) fn object_ty_from_arguments(
+    arguments: Option<(ThinVec<Box<ast::Ty>>, Box<ast::Ty>)>,
+    exclusive: bool,
+    span: Span,
+) -> Box<ast::Ty> {
     let mut path = sdk_path(if exclusive { "Mutable" } else { "Shared" }, span);
-    if let (Some(segment), Some((result, inputs))) = (path.segments.last_mut(), signature.split_last()) {
+    if let (Some(segment), Some((inputs, result))) = (path.segments.last_mut(), arguments) {
         segment.args = Some(Box::new(ast::GenericArgs::Parenthesized(ast::ParenthesizedArgs {
             span,
-            inputs: inputs.iter().map(|ty| declarations::ty(ty, span)).collect(),
+            inputs,
             inputs_span: span,
-            output: ast::FnRetTy::Ty(declarations::ty(result, span)),
+            output: ast::FnRetTy::Ty(result),
         })));
     }
     Box::new(ast::Ty {

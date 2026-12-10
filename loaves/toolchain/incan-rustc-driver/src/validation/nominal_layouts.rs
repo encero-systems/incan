@@ -119,7 +119,7 @@ pub(super) fn generic_field_type(ty: &GenericLayoutType, parameters: &BTreeSet<&
         GenericLayoutType::Parameter(name) => parameters.contains(name.as_str()),
         GenericLayoutType::Concrete(ty) => source_signature_type(&scalar(ty)),
         GenericLayoutType::Tuple(elements) => elements.iter().all(|element| generic_field_type(element, parameters)),
-        GenericLayoutType::FunctionPointer(signature) => {
+        GenericLayoutType::FunctionPointer(signature) | GenericLayoutType::CallableView(signature, _) => {
             let Some((result, inputs)) = signature.split_last() else {
                 return false;
             };

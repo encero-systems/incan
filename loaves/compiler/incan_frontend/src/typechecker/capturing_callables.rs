@@ -119,10 +119,11 @@ impl TypeChecker {
         for decl in &program.declarations {
             match &decl.node {
                 Declaration::Function(function) => {
+                    let generic = !function.type_params.is_empty();
                     if function.visibility != Visibility::Private
                         || !function.decorators.is_empty()
                         || function.is_async()
-                        || !function.type_params.is_empty()
+                        || (generic && !self.is_callable_view_annotation(&function.return_type.node))
                         || reads.names.contains(&function.name)
                     {
                         continue;
@@ -138,14 +139,21 @@ impl TypeChecker {
                     else {
                         continue;
                     };
-                    self.plan_closure_holding_callable(&CallableCandidate {
+                    let candidate = CallableCandidate {
                         identity,
                         params: &function.params,
                         resolved_params: &info.params,
                         return_type: &function.return_type,
                         resolved_return: &info.return_type,
                         body: &function.body,
-                    });
+                    };
+                    if generic {
+                        // The written result already selects a callable view in every specialization. Inputs still
+                        // keep their open generic storage until a caller selects the concrete value type.
+                        self.plan_callable_return(&candidate);
+                    } else {
+                        self.plan_closure_holding_callable(&candidate);
+                    }
                 }
                 Declaration::Model(model) => {
                     self.plan_closure_holding_methods(&model.name, &model.traits, &model.methods, &reads);

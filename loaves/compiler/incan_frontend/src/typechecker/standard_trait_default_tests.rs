@@ -19,6 +19,49 @@ fn standard_trait_default_unwraps_a_sibling_default_result() -> Result<(), Box<d
     Ok(())
 }
 
+/// A checked `Callable` imported from the package being built must retain its signature argument before publication.
+#[test]
+fn a_standard_package_owns_its_callable_signature_before_publication() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_lang::lang::{callables, standard_packages::standard_package_namespace_policy};
+    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
+
+    let standard: Vec<_> = callables::MODULE_PATH.iter().copied().map(str::to_owned).collect();
+    let physical = standard[1..].to_vec();
+    let source = CanonicalSymbolId::module_declaration(
+        physical.clone(),
+        callables::NAME,
+        SemanticSourceTargetKind::Trait,
+        HirSourceSpan::new(1, 2),
+    );
+    let mut published = source.clone();
+    published.origin = SymbolOrigin::Package {
+        library: callables::PACKAGE.to_owned(),
+        module_path: physical.clone(),
+    };
+
+    let mut checker = TypeChecker::new();
+    checker.set_own_standard_package(
+        standard_package_namespace_policy(callables::PACKAGE).ok_or("missing package policy")?,
+    );
+    for selected in [&source, &published] {
+        let (owner, name) = checker
+            .canonical_trait_source_target(selected)
+            .ok_or("missing bound owner")?;
+        assert_eq!(owner, standard);
+        assert!(checker.is_callable_trait(&owner, &name));
+    }
+
+    published.origin = SymbolOrigin::Package {
+        library: "outside".to_owned(),
+        module_path: physical,
+    };
+    let (owner, name) = checker
+        .canonical_trait_source_target(&published)
+        .ok_or("missing nonstandard bound owner")?;
+    assert!(!checker.is_callable_trait(&owner, &name));
+    Ok(())
+}
+
 /// Probing an adopted trait for a generated enum member must leave the published nominal map identical to a restored
 /// body that never enters the probe. An actual declared method still resolves through the standard package.
 #[test]

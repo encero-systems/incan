@@ -6,6 +6,8 @@ descriptions from modules that have been loaded by the current process; use `inc
 the complete checked package projection without executing user code.
 """
 
+from std.traits.callable import Callable
+
 
 pub enum SubjectKind:
     """Kinds of source subject that a registry may accept."""
