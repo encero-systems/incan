@@ -82,6 +82,10 @@ pub class TextSource with Source[str]:
     pub failures: list[str] = []
     pub validation_failure: Option[ValidationError] = None
     pub restore_fields: bool = false
+    pub optional_layers: int = -1
+    pub number: Option[i128] = None
+    pub collect_failures: bool = true
+    pub field_reads: list[str] = []
 
     def str(mut self) -> Result[str, str]:
         """Read the test's string and retain a caller-selected failure exactly once."""
@@ -99,8 +103,10 @@ pub class TextSource with Source[str]:
         return Err(self.malformed("unsupported kind"))
 
     def integer(mut self) -> Result[i128, str]:
-        """Refuse a value kind this test format cannot read."""
-        return Err(self.malformed("unsupported kind"))
+        """Read an explicitly supplied integer."""
+        match self.number:
+            Some(value) => return Ok(value)
+            None => return Err(self.malformed("unsupported kind"))
 
     def unsigned(mut self) -> Result[u128, str]:
         """Refuse a value kind this test format cannot read."""
@@ -119,8 +125,13 @@ pub class TextSource with Source[str]:
         return Err(self.malformed("unsupported kind"))
 
     def some[V with Reconstruct](mut self) -> Result[Option[V], str]:
-        """Refuse a value kind this test format cannot read."""
-        return Err(self.malformed("unsupported kind"))
+        """Read each optional layer independently with the same source."""
+        if self.optional_layers < 0:
+            return Err(self.malformed("optional read"))
+        if self.optional_layers == 0:
+            return Ok(None)
+        self.optional_layers -= 1
+        return Ok(Some(V.__reconstruct__(self)?))
 
     def element[V with Reconstruct](mut self) -> Result[Option[V], str]:
         """Refuse a value kind this test format cannot read."""
@@ -156,6 +167,7 @@ pub class TextSource with Source[str]:
 
     def field[V with Reconstruct](mut self, info: FieldInfo) -> Result[Option[V], str]:
         """Decode a present field by its full declared type, or report its absence."""
+        self.field_reads.append(str(info.name))
         if self.restore_fields:
             return Ok(Some(V.__reconstruct__(self)?))
         return Ok(None)
@@ -194,8 +206,8 @@ pub class TextSource with Source[str]:
         return self.malformed("validation")
 
     def collects(self) -> bool:
-        """This source continues independent failures when requested by reconstruction."""
-        return true
+        """Select whether reconstruction continues after an independently located failure."""
+        return self.collect_failures
 
     def collected(self) -> Option[str]:
         """Return all retained failures, or genuine absence of failures."""

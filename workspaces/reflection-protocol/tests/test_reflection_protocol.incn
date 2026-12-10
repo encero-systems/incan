@@ -266,3 +266,76 @@ def test_generated_stored_members() -> Result[None, str]:
     assert source.reads == 4
     assert walker.values == ["hidden", "public", "stored", "stored", "stored", "stored"]
     return Ok(None)
+
+
+model LayeredField:
+    pub value: Option[Option[int]]
+
+
+model IndependentFields:
+    pub x: Option[int]
+    pub z: int
+
+
+@derive(Validate)
+model ValidatedText:
+    pub text: str
+
+    def validate(self) -> Result[ValidatedText, ValidationError]:
+        """Check the final stored text and preserve the original error."""
+        if self.text == "invalid":
+            return Err(ValidationError("invalid stored text"))
+        return Ok(self)
+
+
+def test_generated_optional_layers_and_absence() -> Result[None, str]:
+    """Distinguish all three stored values, absence, and an unavailable decode."""
+    mut absent = TextSource(text="")
+    missing = restore_stored[LayeredField, str, TextSource](absent)?
+    assert missing.value.is_none()
+
+    mut present = TextSource(text="", restore_fields=true, optional_layers=0, number=Some(i128(7)))
+    outer_none = restore_stored[LayeredField, str, TextSource](present)?
+    assert outer_none.value.is_none()
+    present.optional_layers = 1
+    inner_none = restore_stored[LayeredField, str, TextSource](present)?
+    assert inner_none.value == Some(None)
+    present.optional_layers = 2
+    both_present = restore_stored[LayeredField, str, TextSource](present)?
+    assert both_present.value == Some(Some(7))
+
+    present.optional_layers = -1
+    match restore_stored[LayeredField, str, TextSource](present):
+        Ok(_) => return Err("unavailable optional field returned a model")
+        Err(error) => assert error == "input:1: optional read"
+    return Ok(None)
+
+
+def test_generated_collection_policy() -> Result[None, str]:
+    """Each independent failure is retained once, and fail-fast stops at the first."""
+    mut all = TextSource(text="", restore_fields=true)
+    match restore_stored[IndependentFields, str, TextSource](all):
+        Ok(_) => return Err("partial model")
+        Err(error) => assert error == "input:1: optional read; input:1: unsupported kind"
+    assert all.field_reads == ["x", "z"]
+    assert len(all.failures) == 2
+
+    mut first = TextSource(text="", restore_fields=true, collect_failures=false)
+    match restore_stored[IndependentFields, str, TextSource](first):
+        Ok(_) => return Err("partial model")
+        Err(error) => assert error == "input:1: optional read"
+    assert first.field_reads == ["x"]
+    assert len(first.failures) == 1
+    return Ok(None)
+
+
+def test_generated_final_validation() -> Result[None, str]:
+    """The source sees the original final-state ValidationError from generated restoration."""
+    mut source = TextSource(text="invalid", restore_fields=true)
+    match restore_stored[ValidatedText, str, TextSource](source):
+        Ok(_) => return Err("invalid stored state returned")
+        Err(error) => assert error == "input:1: validation"
+    match source.validation_failure:
+        Some(error) => assert str(error) == str(ValidationError("invalid stored text"))
+        None => return Err("missing original ValidationError")
+    return Ok(None)

@@ -424,30 +424,8 @@ impl WalkFrame<'_> {
 
     /// Lend the checked sequence-kind value to the begin event.
     fn begin_sequence(&mut self, builder: &mut Builder, name: &str, length: Place) -> Result<(), String> {
-        let (owner, declaration) = builder
-            .enums()
-            .iter()
-            .enumerate()
-            .find(|(_, declaration)| {
-                declaration.canonical.declaration_name == "SequenceKind"
-                    && primitive_reflection_identity(&declaration.canonical)
-            })
-            .ok_or("stored sequence has no checked SequenceKind")?;
-        let variant = declaration
-            .variants
-            .iter()
-            .position(|variant| variant.name == name)
-            .ok_or("stored sequence has no checked kind")?;
-        let owner = plan_index(owner);
-        let native = PlanType::Enum(owner, declaration.name.clone());
-        let kind = temporary(builder, native, self.span);
-        replace_owned_destination(
-            builder,
-            kind.clone(),
-            RvalueKind::Enum(owner, plan_index(variant), Vec::new()),
-            self.span,
-        );
-        self.step(builder, slots::BEGIN_SEQUENCE, &[], &[kind], true)
+        let kind = sequence_kind(builder, name, self.span)?;
+        self.step(builder, slots::BEGIN_SEQUENCE, &[], &[kind, length], true)
     }
 
     /// Read a frozen table field using its retained place and declaration coordinate.
@@ -495,6 +473,34 @@ impl WalkFrame<'_> {
             builder.owned.push(self.output.local);
         }
     }
+}
+
+/// Construct one exact SequenceKind from the primitive reflection declaration.
+pub(super) fn sequence_kind(builder: &mut Builder, name: &str, span: &SourceSpan) -> Result<Place, String> {
+    let (owner, declaration) = builder
+        .enums()
+        .iter()
+        .enumerate()
+        .find(|(_, declaration)| {
+            declaration.canonical.declaration_name == "SequenceKind"
+                && primitive_reflection_identity(&declaration.canonical)
+        })
+        .ok_or("stored sequence has no checked SequenceKind")?;
+    let variant = declaration
+        .variants
+        .iter()
+        .position(|variant| variant.name == name)
+        .ok_or("stored sequence has no checked kind")?;
+    let owner = plan_index(owner);
+    let native = PlanType::Enum(owner, declaration.name.clone());
+    let kind = temporary(builder, native, span);
+    replace_owned_destination(
+        builder,
+        kind.clone(),
+        RvalueKind::Enum(owner, plan_index(variant), Vec::new()),
+        span,
+    );
+    Ok(kind)
 }
 
 /// Follow a member of an authenticated metadata carrier without copying its frozen contents.

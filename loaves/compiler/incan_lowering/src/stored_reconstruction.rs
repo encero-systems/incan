@@ -23,7 +23,7 @@ use crate::stored_dispatch::{StoredDispatch, native_type};
 use crate::stored_members::{
     closed_receiver, emit_shape, primitive_reflection_identity, selected_shape, selects_generated_member, shape_carrier,
 };
-use crate::stored_walking::{argument_place, frozen_item, metadata_field};
+use crate::stored_walking::{argument_place, frozen_item, metadata_field, sequence_kind};
 
 /// Resolve the closed receiver and preserve written reconstructions before filling a source-owned slot.
 pub(super) fn lower_stored_reconstruction(
@@ -129,6 +129,13 @@ impl Restore<'_> {
                 let result = self.dispatch.call(builder, slots::SOME, args, &[], self.span)?;
                 self.require_success(builder, result)
             }
+            PlanType::List(leaf, depth)
+                if matches!(declared, IncanType::Generic { base, .. }
+                    if collections::from_str(base) == Some(CollectionTypeId::List)) =>
+            {
+                self.list(builder, declared, leaf, *depth, owner.clone())
+            }
+            PlanType::Tuple(_) => self.tuple(builder, declared, owner.clone()),
             _ => self.scalar(builder, declared, owner),
         }
     }
@@ -458,6 +465,107 @@ impl Restore<'_> {
         Ok(())
     }
 
+    /// Read sequence items until the source reports its exact end, consuming each item whole.
+    fn list(
+        &mut self,
+        builder: &mut Builder,
+        declared: &IncanType,
+        leaf: &incan_mir_plan_native::ListLeaf,
+        depth: i64,
+        native: PlanType,
+    ) -> Result<Place, String> {
+        let IncanType::Generic { args, .. } = declared else {
+            return Err("stored list has no checked element type".into());
+        };
+        let [element_type] = args.as_slice() else {
+            return Err("stored list has invalid type arity".into());
+        };
+        self.begin_sequence(builder, "List")?;
+        let body = temporary(builder, native.clone(), self.span);
+        crate::builtins::list_call(
+            builder,
+            "empty_list",
+            crate::lists::list_element(leaf, depth),
+            Vec::new(),
+            native,
+            Vec::new(),
+            body.clone(),
+            self.span,
+        );
+        let read = builder.new_block(self.span);
+        let append = builder.new_block(self.span);
+        let end = builder.new_block(self.span);
+        builder.finish(TerminatorKind::Goto(read), self.span);
+        builder.select(read);
+        let item = self.read_element(builder, element_type)?;
+        let condition = variant_condition(builder, &item, 1, self.span);
+        builder.finish(TerminatorKind::SwitchBool(condition, end, append), self.span);
+        let owners = builder.owned.clone();
+        builder.select(append);
+        let value = self.take_payload(builder, item.clone(), 1)?;
+        crate::list_values::append_list_value(builder, &body, value, leaf, depth, self.span)?;
+        builder.finish(TerminatorKind::Goto(read), self.span);
+        builder.owned = owners;
+        builder.select(end);
+        drop_owned(builder, item.local, self.span);
+        self.end_sequence(builder)?;
+        Ok(body)
+    }
+
+    /// Read the tuple's declared arity and element types, refusing an early or malformed end.
+    fn tuple(&mut self, builder: &mut Builder, declared: &IncanType, native: PlanType) -> Result<Place, String> {
+        let IncanType::Tuple(types) = declared else {
+            return Err("stored tuple has no checked element types".into());
+        };
+        self.begin_sequence(builder, "Tuple")?;
+        let mut elements = Vec::with_capacity(types.len());
+        for ty in types {
+            let item = self.read_element(builder, ty)?;
+            let present = builder.new_block(self.span);
+            let short = builder.new_block(self.span);
+            let condition = variant_condition(builder, &item, 1, self.span);
+            builder.finish(TerminatorKind::SwitchBool(condition, short, present), self.span);
+            let owners = builder.owned.clone();
+            builder.select(short);
+            self.malformed(builder, "stored tuple has fewer values than its checked type")?;
+            builder.owned = owners;
+            builder.select(present);
+            // Give each already read value an owned slot in case a later element fails.
+            let element_type = payload_type(builder, &item, 1)?;
+            let destination = temporary(builder, element_type, self.span);
+            let value = self.take_payload(builder, item, 1)?;
+            replace_owned_destination(builder, destination.clone(), RvalueKind::Use(value), self.span);
+            elements.push(read_place(destination, true, self.span));
+        }
+        self.end_sequence(builder)?;
+        self.construct(builder, native, RvalueKind::Tuple(elements))
+    }
+
+    /// Begin the library-owned sequence and pass through any structural failure.
+    fn begin_sequence(&mut self, builder: &mut Builder, kind: &str) -> Result<(), String> {
+        let kind = sequence_kind(builder, kind, self.span)?;
+        let begin = self
+            .dispatch
+            .call(builder, slots::BEGIN_SEQUENCE, &[], &[kind], self.span)?;
+        self.require_success(builder, begin)?;
+        Ok(())
+    }
+
+    /// Read the next element at its full type, preserving an absent end marker separately from errors.
+    fn read_element(&mut self, builder: &mut Builder, ty: &IncanType) -> Result<Place, String> {
+        let item = self
+            .dispatch
+            .call(builder, slots::ELEMENT, std::slice::from_ref(ty), &[], self.span)?;
+        self.require_success(builder, item)
+    }
+
+    /// End the library-owned sequence so the format can validate exact consumption.
+    fn end_sequence(&mut self, builder: &mut Builder) -> Result<(), String> {
+        let end = self.dispatch.call(builder, slots::END_SEQUENCE, &[], &[], self.span)?;
+        self.require_success(builder, end)?;
+        Ok(())
+    }
+
     /// Read primitives via the source's documented scalar methods, preserving the original failure.
     fn scalar(&mut self, builder: &mut Builder, ty: &IncanType, native: &PlanType) -> Result<Place, String> {
         let slot = match native {
@@ -465,9 +573,19 @@ impl Restore<'_> {
             PlanType::Bool => slots::BOOL,
             PlanType::String => slots::STR,
             PlanType::List(incan_mir_plan_native::ListLeaf::U8, 1) => slots::BYTES,
-            PlanType::I128 | PlanType::Int => slots::INTEGER,
+            PlanType::I128
+            | PlanType::Int
+            | PlanType::I8
+            | PlanType::I16
+            | PlanType::I32
+            | PlanType::U8
+            | PlanType::U16
+            | PlanType::U32
+            | PlanType::U64
+            | PlanType::ISize
+            | PlanType::USize => slots::INTEGER,
             PlanType::U128 => slots::UNSIGNED,
-            PlanType::Float | PlanType::F64 => slots::FLOAT,
+            PlanType::Float | PlanType::F64 | PlanType::F32 => slots::FLOAT,
             _ => return Err(format!("stored scalar reconstruction is unavailable for {ty}")),
         };
         let value = self.dispatch.call(builder, slot, &[], &[], self.span)?;
