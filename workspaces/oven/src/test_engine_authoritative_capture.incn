@@ -10,7 +10,7 @@ from pub::incan_platform.store import Lookup, Snapshot, begin, commit, keys_with
 from engine_capture import BuildEpoch
 from engine_channel import Channel
 from engine_client import service_generation, service_identity
-from engine_environment import EnvironmentReply
+from engine_environment import EnvironmentReply, encode_entries
 from engine_epoch_records import read_epoch, read_head
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Submit
 from engine_programs import program_handle, selected_program
@@ -20,6 +20,7 @@ from engine_wire import RefusalKind, joined, scalar
 from files import make_directory, parse_json, read, write
 from git_fixtures import GitFixture, route
 from project_lock import LockCommand, lock_project
+from request_environment import oven_environment
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from store_path_conversion import snapshot
@@ -173,6 +174,7 @@ def submitted(mut channel: Channel, source: Path, turn: int) -> Result[bytes, st
             Submit(
                 command="run", view=VIEW, input_selection="debug", requested_roots=source.0,
                 directory=source.parent().parent().0, options="", observation_policy="",
+                runtime_environment=encode_entries(oven_environment()),
             ),
         ),
     ).map_err(detail)?
@@ -352,8 +354,7 @@ pub def test_a_git_dependency_runs_and_reruns_through_the_engine(mut env: TestEn
     make_directory(store)?
     mut identity = service_identity(store)?
     identity.service_generation = service_generation(binary)?
-    mut routing = {"GIT_CONFIG_GLOBAL": config.0, "GIT_CONFIG_NOSYSTEM": "1"}
-    mut child = launch_service(binary, store, identity, routing)?
+    mut child = launch_service(binary, store, identity)?
     mut channel = await_service(store, identity)?
     channel.transport.wait_at_most(600)
     result = git_runs(channel, store, source, repository, root.joinpath("gone"), locked)

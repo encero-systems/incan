@@ -18,6 +18,7 @@ from home_paths import bakery
 from json_fields import required_text
 from observation import ObservationClock, settle_source_publication, trace
 from publication import publish
+from request_environment import GIT_CONFIG_INPUTS, environment_value
 from source_archive_codec import TarEntry, archive_digest, read_archive
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.error_text import io_result
@@ -543,6 +544,10 @@ def git(arguments: list[str], doing: str) -> Result[bytes, str]:
     """
     mut command = Command.new("git")
     command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio.null())
+    for setting in GIT_CONFIG_INPUTS:
+        match environment_value(setting)?:
+            Some(value) => command.env(setting, value)
+            None => command.env_remove(setting)
     for argument in arguments:
         command.arg(argument)
     output = command.output().map_err((error) => f"{doing}: cannot run git: {error}")?
