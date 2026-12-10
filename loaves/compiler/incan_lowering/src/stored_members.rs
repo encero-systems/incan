@@ -54,6 +54,14 @@ pub(super) fn lower_stored_shape(
     if !arguments.is_empty() || !target.type_args.is_empty() {
         return Err("invalid generated stored shape arguments".into());
     }
+    let output = shape_carrier(builder)?;
+    let destination = call_destination(builder, destination, output.clone(), span)?;
+    emit_shape(module, builder, &receiver, destination, output, span)?;
+    Ok(true)
+}
+
+/// Find the exact primitive carrier, which checking retains even if the caller uses a facade or an alias.
+pub(super) fn shape_carrier(builder: &Builder) -> Result<PlanType, String> {
     let Some((index, info)) = builder.nominals().iter().enumerate().find(|(_, info)| {
         let identity = &info.canonical;
         identity.kind == SemanticSourceTargetKind::Model
@@ -62,18 +70,30 @@ pub(super) fn lower_stored_shape(
     }) else {
         return Err("generated stored shape lacks its checked primitive carrier".into());
     };
-    let output = PlanType::Model(plan_index(index), info.name.clone());
-    let data = selected_shape(module, builder, &receiver)?;
+    Ok(PlanType::Model(plan_index(index), info.name.clone()))
+}
+
+/// Call the demand-selected shape constant through its immutable accessor.
+pub(super) fn emit_shape(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    receiver: &IncanType,
+    destination: incan_mir_plan_native::Place,
+    output: PlanType,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let PlanType::Model(index, _) = &output else {
+        return Err("invalid generated stored shape carrier".into());
+    };
+    let data = selected_shape(module, builder, receiver)?;
     let key = hex::encode(Sha256::digest(format!("{receiver:?}").as_bytes()));
     let name = format!("{}{key}", stdlib::STORED_SHAPE_ACCESSOR_PREFIX);
-    let destination = call_destination(builder, destination, output.clone(), span)?;
-    let callee = CalleeKind::ShapeMetadata(name, plan_index(index), data);
-    lower_callable_result(builder, callee, Vec::new(), destination, output, span)?;
-    Ok(true)
+    let callee = CalleeKind::ShapeMetadata(name, *index, data);
+    lower_callable_result(builder, callee, Vec::new(), destination, output, span)
 }
 
 /// Close a checked associated receiver with its enclosing trait and callable arguments.
-fn closed_receiver(builder: &Builder, receiver: &IncanType) -> Result<IncanType, String> {
+pub(super) fn closed_receiver(builder: &Builder, receiver: &IncanType) -> Result<IncanType, String> {
     let retained = match &builder.trait_environment {
         Some(frame) => instantiate_type(receiver, &frame.receiver_type, &frame.arguments),
         None => receiver.clone(),
@@ -82,7 +102,7 @@ fn closed_receiver(builder: &Builder, receiver: &IncanType) -> Result<IncanType,
 }
 
 /// A source method has its own declaration coordinates. A trait slot may select an authored body on its adopter.
-fn selects_generated_member(
+pub(super) fn selects_generated_member(
     module: &BodyIrModule,
     owner: &PlanType,
     identity: &CanonicalSymbolId,
@@ -119,13 +139,13 @@ fn selects_generated_member(
 }
 
 /// Only the primitive Loaf's checked declarations can select this structural protocol.
-fn primitive_reflection_identity(identity: &CanonicalSymbolId) -> bool {
+pub(super) fn primitive_reflection_identity(identity: &CanonicalSymbolId) -> bool {
     matches!(&identity.origin, SymbolOrigin::Package { library, module_path }
         if library == stdlib::STDLIB_PRIMITIVES_LOAF && module_path.as_slice() == stdlib::PRIMITIVE_REFLECTION_MODULE)
 }
 
 /// Keep one immutable shape per checked concrete type in this lowering request.
-fn selected_shape(module: &BodyIrModule, builder: &Builder, ty: &IncanType) -> Result<SharedShape, String> {
+pub(super) fn selected_shape(module: &BodyIrModule, builder: &Builder, ty: &IncanType) -> Result<SharedShape, String> {
     let mut shapes = builder
         .program
         .stored_shapes

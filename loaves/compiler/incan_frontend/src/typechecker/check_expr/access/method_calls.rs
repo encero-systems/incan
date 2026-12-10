@@ -772,6 +772,10 @@ impl TypeChecker {
             return result;
         }
 
+        if let Some(result) = self.resolve_generated_stored_method(call, &base_ty, receiver_surface) {
+            return result;
+        }
+
         // ---- Arguments and native method resolution ----
         let argument_context = self.prepare_method_argument_context(call, &base_ty);
         let arg_types = self.check_method_argument_types(call, &base_ty, &argument_context);

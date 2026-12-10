@@ -272,6 +272,41 @@ impl TypeChecker {
         Some(result)
     }
 
+    /// Resolve a generated method against the primitive trait's actual checked signature.
+    pub(super) fn resolve_generated_stored_method(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        receiver_ty: &ResolvedType,
+        receiver_surface: MemberBindingSurface,
+    ) -> Option<ResolvedType> {
+        use incan_lang::lang::{magic_methods, stdlib};
+        use magic_methods::MagicMethodId;
+
+        let protocol = match (magic_methods::from_str(call.method)?, receiver_surface) {
+            (MagicMethodId::Walk, MemberBindingSurface::Instance) => stdlib::WALK_TRAIT,
+            (MagicMethodId::Reconstruct, MemberBindingSurface::Type) => stdlib::RECONSTRUCT_TRAIT,
+            _ => return None,
+        };
+        let (receiver, shared_receiver) = match receiver_ty {
+            ResolvedType::Ref(inner) => (inner.as_ref(), true),
+            ResolvedType::RefMut(inner) => (inner.as_ref(), false),
+            _ => (receiver_ty, false),
+        };
+        self.generated_stored_owner(receiver, protocol)?;
+        let adoption = Self::generated_stored_bound(protocol);
+        let prepass = SourceMethodPrepass {
+            method: call.method,
+            receiver_surface,
+            type_args: call.type_args,
+            args: call.args,
+            span: call.span,
+            receiver_ty: receiver,
+            expected_return_ty: call.expected_return_ty,
+            shared_receiver,
+        };
+        self.resolve_unambiguous_adopted_trait_method_without_arg_prepass(&[adoption], &prepass)
+    }
+
     /// Apply established builtin receiver policies in order after native, trait-Self and enum dispatch declined.
     pub(super) fn check_builtin_receiver_method_call(
         &mut self,

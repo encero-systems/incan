@@ -64,6 +64,47 @@ pub const SHAPE_INFO: &str = "ShapeInfo";
 /// Native accessor prefix for one closed, immutable stored shape.
 pub const STORED_SHAPE_ACCESSOR_PREFIX: &str = "__incan_stored_shape_";
 
+/// Standard facade that exports RFC 103 secret types.
+pub const STDLIB_SECRETS: &str = "secrets";
+
+/// Standard secret string and byte declarations that never participate in stored-value protocols.
+pub const NEVER_WALKABLE_SECRET_TYPES: &[&str] = &["SecretStr", "SecretBytes"];
+
+/// Primitive-owned stored-value codec slots used by generated bodies.
+pub mod stored_value {
+    pub const WALKER: &str = "Walker";
+    pub const SOURCE: &str = "Source";
+
+    pub const BEGIN_MODEL: &str = "begin_model";
+    pub const END_MODEL: &str = "end_model";
+    pub const FIELD: &str = "field";
+    pub const BEGIN_VARIANT: &str = "begin_variant";
+    pub const END_VARIANT: &str = "end_variant";
+    pub const BOOL: &str = "bool";
+    pub const STR: &str = "str";
+    pub const BYTES: &str = "bytes";
+    pub const INTEGER: &str = "integer";
+    pub const UNSIGNED: &str = "unsigned";
+    pub const FLOAT: &str = "float";
+    pub const DECIMAL: &str = "decimal";
+    pub const NONE: &str = "none";
+    pub const SOME: &str = "some";
+    pub const BEGIN_SEQUENCE: &str = "begin_sequence";
+    pub const END_SEQUENCE: &str = "end_sequence";
+    pub const ELEMENT: &str = "element";
+    pub const BEGIN_DICT: &str = "begin_dict";
+    pub const END_DICT: &str = "end_dict";
+    pub const ENTRY: &str = "entry";
+    pub const MEMBER: &str = "member";
+    pub const MISSING: &str = "missing";
+    pub const TAKES_DEFAULT: &str = "takes_default";
+    pub const INVALID: &str = "invalid";
+    pub const COLLECTS: &str = "collects";
+    pub const COLLECTED: &str = "collected";
+    pub const MALFORMED: &str = "malformed";
+    pub const NUMERIC_RANGE: &str = "numeric_range";
+}
+
 /// `std::this` module name (`import this`).
 pub const STDLIB_THIS: &str = "this";
 

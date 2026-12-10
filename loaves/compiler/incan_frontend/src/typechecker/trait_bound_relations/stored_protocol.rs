@@ -59,7 +59,7 @@ impl TypeChecker {
             return error;
         };
         match self.visit_stored_protocol(ty, bound) {
-            Err(failure) if failure.declaration.is_some() => failure.explain(error, name),
+            Err(failure) if failure.declaration.is_some() || failure.forbids_disclosure => failure.explain(error, name),
             _ => error,
         }
     }
@@ -79,7 +79,9 @@ impl TypeChecker {
         };
         let bound = Self::generated_stored_bound(name);
         let failure = self.visit_stored_protocol(ty, &bound).err()?;
-        failure.declaration.as_ref()?;
+        if failure.declaration.is_none() && !failure.forbids_disclosure {
+            return None;
+        }
         let error = CompileError::type_error(
             format!("Cannot call '{method}' through the stored-value contract"),
             span,
@@ -149,6 +151,7 @@ struct StoredProtocolFailure {
     ty: String,
     declaration: Option<CanonicalSymbolId>,
     authored_trait_possible: bool,
+    forbids_disclosure: bool,
 }
 
 impl StoredProtocolFailure {
@@ -161,7 +164,9 @@ impl StoredProtocolFailure {
         if let Some(declaration) = self.declaration {
             error = error.with_related_declaration(declaration, "Stored field is declared here");
         }
-        if self.authored_trait_possible {
+        if self.forbids_disclosure {
+            error = error.with_note("The secret value's non-disclosure contract prohibits walking and reconstruction");
+        } else if self.authored_trait_possible {
             error = error.with_hint(format!(
                 "The author of '{}' can supply the '{trait_name}' members",
                 self.ty,
@@ -247,6 +252,11 @@ impl<'checker> StoredProtocolVisit<'checker> {
         if self.proven.contains(ty) {
             return Ok(());
         }
+        if self.is_secret(name) {
+            let mut failure = self.failure(ty, false);
+            failure.forbids_disclosure = true;
+            return Err(failure);
+        }
         let declaration = self.checker.lookup_semantic_type_info(name);
         if declaration.is_some_and(|info| self.has_authored_adoption(info)) {
             return Ok(());
@@ -268,6 +278,10 @@ impl<'checker> StoredProtocolVisit<'checker> {
                 self.visit_enum(enumeration, &subst)
             }
             Some(TypeInfo::Newtype(newtype)) if !newtype.is_rusttype && !writes_stored_protocol(&newtype.methods) => {
+                if Self::requires_checked_newtype_ingress(newtype, self.bound) {
+                    self.active.remove(name);
+                    return Err(self.failure(ty, true));
+                }
                 let subst = type_param_subst_map(&newtype.type_params, args);
                 self.visit_type(&concrete_type(&newtype.underlying, &subst))
             }
@@ -279,6 +293,35 @@ impl<'checker> StoredProtocolVisit<'checker> {
         self.visit_elements(args, "")?;
         self.proven.insert(ty.clone());
         Ok(())
+    }
+
+    /// A declaration that validates or transforms inputs needs a distinct checked final-state hook.
+    fn requires_checked_newtype_ingress(newtype: &crate::symbols::NewtypeInfo, bound: &TypeBoundInfo) -> bool {
+        TypeChecker::type_bound_source_name(bound) == stdlib::RECONSTRUCT_TRAIT
+            && (!newtype.constraints.is_empty()
+                || newtype
+                    .methods
+                    .contains_key(incan_lang::lang::conventions::NEWTYPE_FROM_UNDERLYING_METHOD))
+    }
+
+    /// The published standard facade must select this exact declaration. Ordinary types can use the same name.
+    fn is_secret(&self, name: &str) -> bool {
+        let identity = self.checker.type_info.checked_nominal_identity(name).or_else(|| {
+            self.checker
+                .symbols
+                .lookup(name)
+                .and_then(|id| self.checker.symbols.identity_of(id))
+        });
+        let Some(identity) = identity
+            .filter(|identity| stdlib::NEVER_WALKABLE_SECRET_TYPES.contains(&identity.declaration_name.as_str()))
+        else {
+            return false;
+        };
+        let path = vec![STDLIB_ROOT.to_owned(), stdlib::STDLIB_SECRETS.to_owned()];
+        self.checker
+            .loaf_member_identity(&path, &identity.declaration_name)
+            .as_ref()
+            == Some(identity)
     }
 
     /// Honor the checked adoption identities, including authored implementations of a subtrait.
@@ -359,6 +402,7 @@ impl<'checker> StoredProtocolVisit<'checker> {
             ty: self.checker.diagnostic_type(ty),
             declaration: self.declaration.cloned(),
             authored_trait_possible,
+            forbids_disclosure: false,
         }
     }
 }

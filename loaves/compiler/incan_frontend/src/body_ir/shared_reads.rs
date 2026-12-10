@@ -21,6 +21,7 @@ mod loop_reads;
 pub(super) mod match_reads;
 mod place_reads;
 mod published_reads;
+mod stored_walker;
 mod string_parameter_reads;
 
 use derived_reads::{derived_temporaries_are_read_only, retain_shared_temporaries, temporary_is_read_only};
@@ -255,11 +256,13 @@ pub(super) fn retain_modules_with_namespaces(
 
     // Every callable follows the never-consumed rule; a published one also keeps each input the base's read-only rule
     // lends under the base's own hypothesis, so no published input that was shared before becomes owned.
+    let walker = stored_walker::borrowed_parameters(modules, context, selected, restored);
     let base = candidate_parameters(modules, selected, restored, InputRule::Base);
-    let published = published_reads::read_only_parameters(modules, &signatures, &field_types, base)
+    let mut published = published_reads::read_only_parameters(modules, &signatures, &field_types, base)
         .into_iter()
         .filter(|&(module_index, body_index, _)| published_body(modules, module_index, body_index))
         .collect::<HashSet<_>>();
+    published.extend(walker);
     let mut candidates = candidate_parameters(modules, selected, restored, InputRule::NeverConsumed);
     candidates.extend(published.iter().copied());
     consumed_reads::refuse_consumed_parameters(modules, &signatures, &field_types, &published, &mut candidates);
