@@ -153,30 +153,61 @@ mod unit_key_tests {
     }
 }
 
-/// Call the declaring unit's module initializer. Seed-era storage records without a producer binding still use
-/// the local initializer during the transition.
-pub fn initialize_module_statics(builder: &mut Builder, owner: &str, span: &SourceSpan) {
-    let initializer = builder.program.statics.iter().find_map(|declaration| {
+/// A checked module enters its own initializer or the one published by its declaring Loaf.
+pub(crate) enum ModuleInitializationCall {
+    Local(String),
+    Linked(String),
+}
+
+impl ModuleInitializationCall {
+    /// Lend the linked initializer's ABI before any body that enters it opens.
+    pub(crate) fn external(&self, span: &SourceSpan) -> Option<ExternalFunction> {
+        let Self::Linked(path) = self else { return None };
+        Some(ExternalFunction {
+            path: path.clone(),
+            type_arguments: Vec::new(),
+            parameters: Vec::new(),
+            return_type: PlanType::Unit,
+            span: span.clone(),
+        })
+    }
+
+    /// Invoke the already selected initializer once at this entry or guarded storage operation.
+    pub(crate) fn emit(self, builder: &mut Builder, span: &SourceSpan) {
+        let output = temporary(builder, PlanType::Unit, span);
+        match self {
+            Self::Local(name) => terminate_call(builder, CalleeKind::Planned(name), Vec::new(), output, span),
+            Self::Linked(path) => {
+                external_call(builder, &path, Vec::new(), PlanType::Unit, Vec::new(), output, span);
+            }
+        }
+    }
+}
+
+/// Select the first declaration in this module that authorizes entry to its initializer.
+pub(crate) fn module_initialization_call(
+    statics: &[StaticDeclaration],
+    owner: &str,
+) -> Option<ModuleInitializationCall> {
+    statics.iter().find_map(|declaration| {
         if !is_computed_static(declaration) || static_owner(declaration) != owner {
             return None;
         }
         match &declaration.initial {
-            StaticInitializer::Computed(_) => Some(CalleeKind::Planned(module_initializer_name(owner))),
+            StaticInitializer::Computed(_) => Some(ModuleInitializationCall::Local(module_initializer_name(owner))),
             StaticInitializer::Linked(accessors) => {
                 let path = accessors.initialize_module.as_deref()?;
-                linked_static_item(declaration, path).map(CalleeKind::External)
+                linked_static_item(declaration, path).map(ModuleInitializationCall::Linked)
             }
             _ => None,
         }
-    });
-    let Some(initializer) = initializer else {
-        return;
-    };
-    let output = temporary(builder, PlanType::Unit, span);
-    if let CalleeKind::External(path) = initializer {
-        external_call(builder, &path, Vec::new(), PlanType::Unit, Vec::new(), output, span);
-    } else {
-        terminate_call(builder, initializer, Vec::new(), output, span);
+    })
+}
+
+/// Enter the declaring module's initialization before accessing its guarded statics.
+pub fn initialize_module_statics(builder: &mut Builder, owner: &str, span: &SourceSpan) {
+    if let Some(initializer) = module_initialization_call(&builder.program.statics, owner) {
+        initializer.emit(builder, span);
     }
 }
 

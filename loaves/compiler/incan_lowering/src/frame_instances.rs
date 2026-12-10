@@ -275,12 +275,11 @@ fn lower_instance_frame(
         program,
         body: frame.body,
         unions,
-        source: frame.source,
         file: frame.file,
         type_arguments: frame.storage_arguments,
         role: frame.role,
     }
-    .prepare(intrinsics)
+    .prepare(frame.source, intrinsics)
     .open(NamespaceBodyDemand::GenericInstance)?;
     let (function, runtime, pending, synthesized) = executable.lower().map_err(|refusal| {
         if frame.source.is_empty()

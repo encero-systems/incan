@@ -22,7 +22,7 @@ use crate::closures::{
     function_pointer_storage, local_representation, parameter_representation, return_representation,
     validate_callable_representation,
 };
-use crate::computed_statics::{enters_module_initialization, initialize_module_statics};
+use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization, module_initialization_call};
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
 use crate::entry_frames::IntegerEntry;
 use crate::explicit_arguments::direct_view_access;
@@ -56,6 +56,8 @@ pub type LoweredFrame = (Function, Vec<ExternalFunction>, Vec<Instance>, Vec<Fun
 /// The checked callable's native ABI, source location, and decorator role. It owns no executable storage.
 pub(crate) struct FrameDeclaration {
     line_starts: Arc<[i64]>,
+    module_identity: Result<String, String>,
+    module_initializer: Option<ModuleInitializationCall>,
     parameters: Vec<Parameter>,
     return_type: PlanType,
     producer: Result<Option<ProducerDeclaration>, String>,
@@ -96,6 +98,7 @@ struct FrameSignatureLoans {
 /// Inputs moved or borrowed from a declaration to open an executable builder.
 struct FrameStart<'a> {
     line_starts: Arc<[i64]>,
+    module_identity: Result<String, String>,
     parameters: &'a [Parameter],
     return_type: &'a PlanType,
     generator: bool,
@@ -128,12 +131,11 @@ pub fn lower_function(
             program,
             body,
             unions,
-            source,
             file,
             type_arguments,
             role,
         }
-        .prepare(intrinsics)
+        .prepare(source, intrinsics)
         .open(NamespaceBodyDemand::GenericInstance)?
         .lower();
     }
@@ -167,7 +169,6 @@ pub(crate) struct FrameSelection<'a> {
     pub(crate) program: &'a ProgramContext,
     pub(crate) body: &'a Body,
     pub(crate) unions: &'a [IncanType],
-    pub(crate) source: &'a str,
     pub(crate) file: &'a str,
     pub(crate) type_arguments: &'a [IncanType],
     pub(crate) role: DecoratorFrame,
@@ -188,14 +189,15 @@ pub(crate) struct OpenFrame<'a> {
 
 impl<'a> FrameSelection<'a> {
     /// Prepare the declaration from the checked roster and leave the body lease untouched.
-    pub(crate) fn prepare(self, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
-        let declaration = self.declare(intrinsics);
+    pub(crate) fn prepare(self, source: &str, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
+        let declaration = self.declare(source, intrinsics);
         self.with_declaration(intrinsics, declaration)
     }
 
     /// Determine the declaration inputs independently of the executable reader.
     pub(crate) fn declare(
         &self,
+        source: &str,
         intrinsics: &[EnumDeclaration],
     ) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
         prepare_selected_frame_declaration(
@@ -203,7 +205,7 @@ impl<'a> FrameSelection<'a> {
             self.program,
             self.body,
             self.unions,
-            self.source,
+            source,
             self.file,
             intrinsics,
             self.type_arguments,
@@ -364,6 +366,13 @@ impl FrameDeclaration {
     /// Declare the entry setup and exact float ingress in their frame order, before any body is opened.
     pub(crate) fn prologue_externals(&self, module: &BodyIrModule, file: &str) -> Vec<ExternalFunction> {
         let mut externals = Vec::new();
+        if let Some(external) = self
+            .module_initializer
+            .as_ref()
+            .and_then(|call| call.external(&self.span))
+        {
+            externals.push(external);
+        }
         if self.program_entry {
             externals.push(FrameRuntimeCall::InitializePanicHook.declare(&self.span));
         }
@@ -477,8 +486,19 @@ pub(crate) fn prepare_frame_declaration(
     let parameters = frame_parameters_at(constructors, module, body, &starts, file, intrinsics, generator)?;
     let integer_entry = (program_entry && return_type == PlanType::Int)
         .then(|| IntegerEntry::new(function_name(module, body), selected_name.clone(), span.clone()));
+    let module_identity = body_module_identity(body);
+    let module_initializer = if enters_module_initialization(body) {
+        module_identity
+            .as_ref()
+            .ok()
+            .and_then(|owner| module_initialization_call(&program.statics, owner))
+    } else {
+        None
+    };
     Ok(FrameDeclaration {
         line_starts: starts,
+        module_identity,
+        module_initializer,
         parameters,
         return_type,
         producer,
@@ -528,6 +548,8 @@ pub(crate) fn lower_frame_body(
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
     let FrameDeclaration {
         line_starts,
+        module_identity,
+        module_initializer,
         parameters,
         return_type,
         producer,
@@ -547,6 +569,7 @@ pub(crate) fn lower_frame_body(
     let generator = !matches!(&producer, Ok(None));
     let start = FrameStart {
         line_starts,
+        module_identity,
         parameters: &parameters,
         return_type: &return_type,
         generator,
@@ -575,7 +598,7 @@ pub(crate) fn lower_frame_body(
         &mut builder,
         &parameters,
         producer.as_ref(),
-        program_entry,
+        (module_initializer, program_entry),
         &span,
     )?;
     lower_frame_block(module, &mut builder, body)?;
@@ -789,7 +812,7 @@ fn body_builder(
         )?;
         (locals, storage.polls)
     };
-    let module_identity = body_module_identity(body)?;
+    let module_identity = start.module_identity?;
     let reference_values = reference_value_storage(body, &names, &bindings)?;
     let callable_name_dynamic_profile = callable_name_profile(module, &module_identity)?;
     Ok(Builder {
@@ -866,7 +889,7 @@ fn initialize_body_frame(
     builder: &mut Builder,
     parameters: &[Parameter],
     producer: Option<&ProducerDeclaration>,
-    program_entry: bool,
+    (module_initializer, program_entry): (Option<ModuleInitializationCall>, bool),
     span: &SourceSpan,
 ) -> Result<(), String> {
     builder.new_block(span);
@@ -887,8 +910,8 @@ fn initialize_body_frame(
         }
     }
     // Computed statics initialize on module entry (RFC 052), before a program entry installs the panic hook.
-    if enters_module_initialization(body) {
-        initialize_module_statics(builder, &body_module_identity(body)?, span);
+    if let Some(initializer) = module_initializer {
+        initializer.emit(builder, span);
     }
     // Only the checked program entry requests panic initialization; other functions named main remain ordinary calls.
     if program_entry {

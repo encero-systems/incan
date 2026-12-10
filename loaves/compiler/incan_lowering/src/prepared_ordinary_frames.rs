@@ -83,7 +83,6 @@ pub struct PreparedOrdinaryFrames {
     program: ProgramContext,
     intrinsics: Vec<EnumDeclaration>,
     unions: Vec<IncanType>,
-    sources: Vec<String>,
     files: Vec<String>,
     checked_witnesses: BTreeMap<CompilerNodeId, String>,
     pending: Vec<PendingFrame>,
@@ -213,12 +212,18 @@ impl PreparedOrdinaryFrames {
             program,
             intrinsics,
             unions,
-            sources: inputs.sources,
             files: inputs.files,
             checked_witnesses: inputs.scalar_bodies.into_iter().collect(),
             pending: Vec::new(),
         };
-        let mut statics = prepared.declare(&owners, entry, kind, &inputs.tests, &mut inventories.externals, roots)?;
+        let mut statics = prepared.declare(
+            (&owners, &inputs.sources),
+            entry,
+            kind,
+            &inputs.tests,
+            &mut inventories.externals,
+            roots,
+        )?;
         for cell in &mut statics {
             cell.ty = fold_native_type(&cell.ty, source_enums)?;
         }
@@ -265,7 +270,7 @@ impl PreparedOrdinaryFrames {
     /// Bind an ordinary owner once using its canonical module order and checked native frame name.
     fn declare(
         &mut self,
-        owners: &[String],
+        (owners, sources): (&[String], &[String]),
         entry_source: usize,
         kind: &str,
         tests: &[String],
@@ -294,7 +299,7 @@ impl PreparedOrdinaryFrames {
                 if !ordinary_body(&self.context, selected.body, &emitted, kind) {
                     continue;
                 }
-                let mut declaration = selected.declare(&self.intrinsics);
+                let mut declaration = selected.declare(&sources[source], &self.intrinsics);
                 let prologue = if let Ok(frame) = &mut declaration {
                     selected.declare_locals(&self.intrinsics, frame)?;
                     frame.prologue_externals(&self.context, selected.file)
@@ -313,7 +318,7 @@ impl PreparedOrdinaryFrames {
                             &self.program.constructors,
                             &self.context,
                             selected.body,
-                            selected.source,
+                            &sources[source],
                             selected.file,
                             &self.intrinsics,
                         )
@@ -388,7 +393,7 @@ impl PreparedOrdinaryFrames {
                 }
             }
         }
-        let statics = self.declare_computed_statics(owners, externals, &mut names, &mut pending)?;
+        let statics = self.declare_computed_statics(owners, sources, externals, &mut names, &mut pending)?;
         self.pending = pending;
         Ok(statics)
     }
@@ -397,6 +402,7 @@ impl PreparedOrdinaryFrames {
     fn declare_computed_statics(
         &self,
         owners: &[String],
+        sources: &[String],
         externals: &mut Vec<ExternalFunction>,
         names: &mut BTreeSet<Arc<str>>,
         pending: &mut Vec<PendingFrame>,
@@ -420,7 +426,7 @@ impl PreparedOrdinaryFrames {
                 selected.program,
                 selected.body,
                 selected.unions,
-                selected.source,
+                &sources[source],
                 selected.file,
                 &self.intrinsics,
                 &[],
@@ -474,7 +480,6 @@ impl PreparedOrdinaryFrames {
             program: &self.program,
             body: body.body(&self.context)?,
             unions: &self.unions,
-            source: &self.sources[source],
             file: &self.files[source],
             type_arguments: &[],
             role: DecoratorFrame::Normal,

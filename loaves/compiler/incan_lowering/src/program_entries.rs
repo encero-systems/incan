@@ -654,12 +654,11 @@ fn lower_fresh_ordinary_frame(
         program,
         body,
         unions,
-        source: frame.source,
         file: frame.file,
         type_arguments: &[],
         role: crate::decorator_caches::DecoratorFrame::Normal,
     }
-    .prepare(intrinsics);
+    .prepare(frame.source, intrinsics);
     let wrapper_declarations = prepared
         .async_evaluator()
         .map(|evaluator| wrappers.prepare(evaluator, intrinsics));

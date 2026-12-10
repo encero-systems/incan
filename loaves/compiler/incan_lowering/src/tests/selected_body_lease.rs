@@ -115,12 +115,11 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
             program: &program,
             body,
             unions: &[],
-            source: "def first(): pass\ndef second(): pass\n",
             file: "app.incn",
             type_arguments: &[],
             role: DecoratorFrame::Normal,
         }
-        .prepare(&[])
+        .prepare("def first(): pass\ndef second(): pass\n", &[])
     };
     let first = prepare(&module.bodies[0]);
     let second = prepare(&module.bodies[1]);
