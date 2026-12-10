@@ -85,6 +85,8 @@ pub(crate) struct CallableHeader {
     pub(crate) future_callee: Option<Callee>,
     /// Declared callback and capture operation of the generated native environment.
     pub(crate) injected_call: Option<Callee>,
+    /// Foreign targets selected before the frame grants any executable access.
+    pub(crate) foreign_calls: Vec<Callee>,
     /// Checked native attributes in source application order.
     pub(crate) attributes: Vec<NativeAttribute>,
     /// Source reference binders carried by the signature.
@@ -138,6 +140,15 @@ impl TryFrom<(incan_lowering::OrdinaryFrameSignature<'_>, i64)> for CallableHead
             span: signature.span.clone(),
             future_callee: place_callee(signature.future_callee)?,
             injected_call: place_callee(signature.injected_call)?,
+            foreign_calls: signature
+                .foreign_calls
+                .iter()
+                .map(|callee| {
+                    let mut callee = callee.clone();
+                    fold_native_callee(&mut callee, source_enums)?;
+                    Ok(callee)
+                })
+                .collect::<Result<_, String>>()?,
             attributes: signature.attributes.to_vec(),
             signature_lifetimes: signature.signature_lifetimes.to_vec(),
             generic_loans,
@@ -284,7 +295,7 @@ pub(crate) struct NativeBodyDeclarations<'a> {
 
 /// Effects issued by the source declaration or indexed on its immutable placed product.
 enum DeclaredUses<'a> {
-    Header(Option<&'a Callee>),
+    Header(&'a CallableHeader),
     Positioned(&'a FunctionSlot),
 }
 
@@ -301,7 +312,7 @@ impl<'a> NativeBodyDeclarations<'a> {
         Self {
             callable: CallableDeclaration::from(header),
             locals: declared_locals.map_or(DeclaredLocals::Header, DeclaredLocals::Checked),
-            uses: DeclaredUses::Header(header.injected_call.as_ref()),
+            uses: DeclaredUses::Header(header),
         }
     }
 
@@ -330,8 +341,11 @@ impl<'a> NativeBodyDeclarations<'a> {
     /// Visit the exact declaration effects in their established order without assembling a new collection.
     pub(crate) fn visit_uses(&self, mut visit: impl FnMut(NativeBodyUse<'a>)) {
         match self.uses {
-            DeclaredUses::Header(Some(callee)) => visit(NativeBodyUse::Call(callee)),
-            DeclaredUses::Header(None) => {}
+            DeclaredUses::Header(header) => {
+                for callee in header.injected_call.iter().chain(&header.foreign_calls) {
+                    visit(NativeBodyUse::Call(callee));
+                }
+            }
             DeclaredUses::Positioned(function) => function.native_uses().for_each(visit),
         }
     }

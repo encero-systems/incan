@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Body, BodyIrModule, Callee, Constant, DecoratedBinding, DecoratedInitialization, LocalOrigin,
-    MethodTarget, Operand, StaticInitializer,
+    ArgumentElement, Block, Body, BodyIrModule, Callee, Constant, DecoratedBinding, DecoratedInitialization,
+    LocalOrigin, MethodTarget, Operand, StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
@@ -121,25 +121,42 @@ pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize
     });
 }
 
+/// Visit directly selected foreign targets of an authored checked frame.
+pub(crate) fn visit_foreign_calls(
+    body: &Body,
+    mut visit: impl FnMut(&incan_semantics_core::body_ir::CheckedForeignCall, usize),
+) {
+    visit_declared_calls(body, |callee, _, span| {
+        if let Callee::CheckedForeign(target) = callee {
+            visit(target, span.start);
+        }
+    });
+}
+
 /// Visit checked calls along the frame's statically selected prefix.
 fn visit_declared_calls(
     body: &Body,
     mut visit: impl FnMut(&Callee, &[ArgumentElement], &incan_semantics_core::HirSourceSpan),
 ) {
-    visit_prefix(body, &body.block.stmts, &mut visit);
+    visit_prefix(body, &body.block, false, &mut visit);
 }
 
 /// Continue through literal branches and authorized unsafe regions. Dynamic control flow and deferred executables
 /// end the prefix, so they cannot grant native authority to a statement outside the declared route.
 fn visit_prefix(
     frame: &Body,
-    statements: &[incan_semantics_core::body_ir::Statement],
+    block: &Block,
+    inside_unsafe: bool,
     visit: &mut impl FnMut(&Callee, &[ArgumentElement], &incan_semantics_core::HirSourceSpan),
 ) -> bool {
     use incan_semantics_core::body_ir::{Rvalue, StatementKind};
 
-    for statement in statements {
+    for statement in &block.stmts {
         match &statement.kind {
+            StatementKind::Call {
+                callee: Callee::CheckedForeign(_),
+                ..
+            } if !inside_unsafe => return false,
             StatementKind::Call { callee, args, .. } => visit(callee, args, &statement.span),
             StatementKind::If {
                 cond: Operand::Constant(Constant::Bool(taken)),
@@ -147,7 +164,7 @@ fn visit_prefix(
                 else_block,
             } => {
                 let selected = if *taken { Some(then_block) } else { else_block.as_ref() };
-                if selected.is_some_and(|block| !visit_prefix(frame, &block.stmts, visit)) {
+                if selected.is_some_and(|body| !visit_prefix(frame, body, inside_unsafe, visit)) {
                     return false;
                 }
             }
@@ -155,8 +172,9 @@ fn visit_prefix(
                 let Ok(owner) = crate::classes::body_module_identity(frame) else {
                     return false;
                 };
-                if !acknowledgment.matches_region(&owner, &statement.span, body.scope)
-                    || !visit_prefix(frame, &body.stmts, visit)
+                if body.scope != block.scope
+                    || !acknowledgment.matches_region(&owner, &statement.span, block.scope)
+                    || !visit_prefix(frame, body, true, visit)
                 {
                     return false;
                 }
@@ -190,8 +208,16 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut generic_calls = Vec::new();
             let mut member_reads = Vec::new();
             let mut runtime_calls = Vec::new();
+            let mut foreign_calls = Vec::new();
             let mut storage = FrameStorageProjection::default();
-            visit_runtime_calls(body, |path, start| runtime_calls.push((path.to_owned(), start)));
+            visit_declared_calls(body, |callee, args, span| {
+                if let Callee::CheckedForeign(target) = callee {
+                    foreign_calls.push(((**target).clone(), span.start));
+                }
+                for &path in crate::runtime_calls::checked_call_facades(callee, args) {
+                    runtime_calls.push((path.to_owned(), span.start));
+                }
+            });
             let _: Result<(), Infallible> = visit_frame_statements(&body.block.stmts, &mut |statement| {
                 storage.observe(body, &statement.kind);
                 if let incan_semantics_core::body_ir::StatementKind::Call { callee, args, .. } = &statement.kind {
@@ -216,6 +242,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     carriers: crate::carrier_reads::record_carrier_reads(body, &storage.taking),
                     members: member_reads,
                     runtime_calls,
+                    foreign_calls,
                     storage,
                 },
             })

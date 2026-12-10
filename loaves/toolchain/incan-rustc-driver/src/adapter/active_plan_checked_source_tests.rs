@@ -714,6 +714,119 @@ fn callback_symbols_use_checked_sites_instead_of_local_slots() -> Result<(), Box
     Ok(())
 }
 
+/// Recover an exact verified foreign declaration from the checked prefix before opening the executable.
+#[test]
+fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::IncanPrimitiveType;
+    use incan_semantics_core::body_ir::{
+        ArgumentElement, Block, Callee, CheckedForeignCall, Constant, Operand, Statement, StatementKind,
+        UnsafeAcknowledgment,
+    };
+    use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanType, SemanticSourceTargetKind};
+
+    let source = "def answer() -> None:\n    return None\n";
+    let checked = || -> Result<BodyIrModule, Box<dyn std::error::Error>> {
+        let mut module = check_fixture_for(source, Some("probe"))?;
+        let body = module
+            .bodies
+            .first_mut()
+            .ok_or("missing checked foreign fixture callable")?;
+        let owner = body
+            .canonical
+            .as_ref()
+            .and_then(incan_semantics_core::canonical_module_identity)
+            .ok_or("missing checked foreign fixture module owner")?;
+        let ty = IncanType::Primitive(IncanPrimitiveType::Float);
+        let scope = body.block.scope;
+        let call = |member: &str, position| Statement {
+            kind: StatementKind::Call {
+                callee: Callee::CheckedForeign(Box::new(CheckedForeignCall {
+                    binding: CanonicalSymbolId::module_declaration(
+                        vec!["lease".into()],
+                        "Arithmetic",
+                        SemanticSourceTargetKind::Function,
+                        HirSourceSpan::new(0, 3),
+                    ),
+                    member: member.into(),
+                    symbol: member.into(),
+                    library: "m".into(),
+                    configuration: String::new(),
+                    clove: String::new(),
+                    framework: false,
+                    header: "math.h".into(),
+                    parameters: vec![ty.clone()],
+                    return_type: ty.clone(),
+                })),
+                args: vec![ArgumentElement::One(Operand::Constant(Constant::Float("3.0".into())))],
+                destination: None,
+                may_panic: false,
+            },
+            span: HirSourceSpan::new(position, position + 1),
+        };
+        let span = HirSourceSpan::new(6, 18);
+        let branch = Statement {
+            kind: StatementKind::If {
+                cond: Operand::Constant(Constant::Bool(false)),
+                then_block: Block {
+                    scope,
+                    stmts: vec![call("ceil", 10)],
+                },
+                else_block: Some(Block {
+                    scope,
+                    stmts: vec![call("fabs", 15)],
+                }),
+            },
+            span,
+        };
+        body.block.stmts.insert(
+            0,
+            Statement {
+                kind: StatementKind::UnsafeRegion {
+                    acknowledgment: UnsafeAcknowledgment {
+                        receipt: CompilerNodeId::statement_at(&owner, span),
+                        span,
+                        scope,
+                    },
+                    body: Block {
+                        scope,
+                        stmts: vec![branch],
+                    },
+                },
+                span,
+            },
+        );
+        Ok(module)
+    };
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture_module(directory, source, checked()?)?;
+    let (plan, headers, checked_frames) = prepare_frames(directory, "library", &[])?;
+    assert!(
+        checked_frames
+            .spool
+            .scopes
+            .lock()
+            .map_err(|why| why.to_string())?
+            .is_empty()
+    );
+    let requirements = NativeRequirements::from_declarations(
+        NativeUnitDeclarations::from(&plan),
+        headers
+            .iter()
+            .map(|header| NativeBodyDeclarations::from_header(header, None)),
+    );
+    let [foreign] = requirements.foreign.as_slice() else {
+        return Err("preflight did not retain the single selected foreign call".into());
+    };
+    assert_eq!(foreign.declaration.symbol, "fabs");
+    let eager = eager_fixture_plan_for(directory, source, "library", &[], checked()?)?;
+    assert_eq!(
+        postcard::to_allocvec(&requirements)?,
+        postcard::to_allocvec(&NativeRequirements::from_plan(&eager))?
+    );
+    Ok(())
+}
+
 /// Compare the checked handoff with the current eager unit contract using the same physical source.
 fn eager_fixture_plan(
     directory: &Path,

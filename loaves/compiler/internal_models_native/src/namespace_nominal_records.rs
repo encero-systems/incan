@@ -2,6 +2,7 @@
 
 use std::sync::LazyLock;
 
+use incan_semantics_core::body_ir::CheckedForeignCall;
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 use internal_models_bindings::Description;
 
@@ -11,6 +12,8 @@ use crate::namespace_schema::executable_type_descriptions;
 use crate::plan_wire_rows::PreparedWireReader;
 
 const ROOT: &[u8] = b"nstype\x00";
+const FOREIGN_FRAME_VERSION: &[u8] = b"NSNT\x05";
+const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +65,8 @@ pub struct FrameDemandFacts {
     pub members: Vec<FrameMemberRead>,
     /// Primitive facades selected directly by checked calls, with their original byte offsets.
     pub runtime_calls: Vec<(String, usize)>,
+    /// Verified foreign declarations selected by the checked prefix and their source byte offsets.
+    pub foreign_calls: Vec<(CheckedForeignCall, usize)>,
     /// Which checked locals need the cursor representation of this exact frame.
     pub storage: FrameStorageFacts,
 }
@@ -115,37 +120,72 @@ pub enum FrameCarrierRead {
     MatchBinding(usize),
 }
 
-/// The same checked type description used by the source and executable namespaces.
-static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
+/// Keep the same checked type dictionary while admitting versioned frame-demand tuples.
+fn descriptions(foreign: bool) -> Vec<Description> {
     let mut descriptions = executable_type_descriptions(false);
+    let common = concat!(
+        "list<tuple<string,string,u64,",
+        "list<tuple<option<string>,option<enum@b0e0f36c4c22>,list<enum@b0e0f36c4c22>,boolean>>,",
+        "tuple<boolean,list<tuple<u64,u64>>,",
+        "list<tuple<i64,option<string>,list<enum@b0e0f36c4c22>,option<u64>,boolean>>,",
+        "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>,",
+        "list<tuple<string,u64>>,tuple<list<i64>,list<i64>,list<i64>>",
+    );
+    let (version, tail) = if foreign {
+        (
+            "incan.compiler.namespace-nominal-frames/5",
+            concat!(
+                ",list<tuple<string,string,string,string,string,string,boolean,string,",
+                "list<enum@b0e0f36c4c22>,enum@b0e0f36c4c22,u64>>>>>",
+            ),
+        )
+    } else {
+        ("incan.compiler.namespace-nominal-frames/4", ">>>")
+    };
     descriptions.push(model_description(
         ROOT,
-        "incan.compiler.namespace-nominal-frames/4",
-        &[ModelField::new(
-            b"frames",
-            "frames",
-            concat!(
-                "list<tuple<string,string,u64,",
-                "list<tuple<option<string>,option<enum@b0e0f36c4c22>,list<enum@b0e0f36c4c22>,boolean>>,",
-                "tuple<boolean,list<tuple<u64,u64>>,",
-                "list<tuple<i64,option<string>,list<enum@b0e0f36c4c22>,option<u64>,boolean>>,",
-                "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>,",
-                "list<tuple<string,u64>>,tuple<list<i64>,list<i64>,list<i64>>>>>",
-            ),
-        )],
+        version,
+        &[ModelField::new(b"frames", "frames", &format!("{common}{tail}"))],
     ));
     descriptions
-});
-
-static READER: LazyLock<Result<PreparedWireReader, String>> =
-    LazyLock::new(|| PreparedWireReader::create(ROOT, &DESCRIPTIONS, "namespace nominal frames"));
-
-/// Write the typed frame facts under their independent planning description.
-pub fn encode_nominal_frame_atoms(value: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    encode_checked_projection(ROOT, &DESCRIPTIONS, value)
 }
 
-/// Read positioned facts while lending the process's immutable checked-type dictionary.
-pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<NamespaceAtom, String> {
-    decode_prepared_checked_projection(READER.as_ref().map_err(Clone::clone)?, encoded)
+static LEGACY_DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| descriptions(false));
+static FOREIGN_DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| descriptions(true));
+
+static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
+    LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
+static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+    PreparedWireReader::create(
+        ROOT,
+        &FOREIGN_DESCRIPTIONS,
+        "namespace nominal frames with foreign uses",
+    )
+});
+
+/// Write typed frame facts. A record without retained foreign uses keeps the original Crumb representation.
+pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, foreign: bool) -> Result<Vec<u8>, String> {
+    if !foreign {
+        return encode_checked_projection(ROOT, &LEGACY_DESCRIPTIONS, value);
+    }
+    let row = encode_checked_projection(ROOT, &FOREIGN_DESCRIPTIONS, value)?;
+    let mut encoded = Vec::with_capacity(FOREIGN_FRAME_VERSION.len() + row.len());
+    encoded.extend_from_slice(FOREIGN_FRAME_VERSION);
+    encoded.extend(row);
+    Ok(encoded)
+}
+
+/// Select the exact description before admitting the row, preserving earlier nominal records.
+pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, bool), String> {
+    let (reader, row, foreign) = if let Some(row) = encoded.strip_prefix(FOREIGN_FRAME_VERSION) {
+        (&*FOREIGN_READER, row, true)
+    } else if encoded.starts_with(LEGACY_FRAME_MAGIC) {
+        (&*LEGACY_READER, encoded, false)
+    } else {
+        return Err("unsupported namespace nominal frame version".into());
+    };
+    Ok((
+        decode_prepared_checked_projection(reader.as_ref().map_err(Clone::clone)?, row)?,
+        foreign,
+    ))
 }

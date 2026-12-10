@@ -81,6 +81,7 @@ impl ClosureConstructor {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: Some(&self.callback),
+            foreign_calls: &[],
             future_callee: None,
         }
     }

@@ -4,13 +4,14 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute, Parameter, PlanType,
-    RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
+    Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute,
+    Parameter, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, CallableParam, EntrypointEffect, EnumDeclaration as SourceEnumDeclaration, LocalDecl,
-    NominalDeclaration,
+    Body, BodyIrModule, CallableParam, CheckedForeignCall, EntrypointEffect, EnumDeclaration as SourceEnumDeclaration,
+    LocalDecl, NominalDeclaration,
 };
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
 
 use crate::async_::{AsyncEvaluator, evaluator_name, future_type, is_future};
@@ -26,6 +27,7 @@ use crate::computed_statics::{ModuleInitializationCall, enters_module_initializa
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
 use crate::entry_frames::IntegerEntry;
 use crate::explicit_arguments::direct_view_access;
+use crate::foreign_calls::checked_foreign_declaration;
 use crate::frame::{Builder, drop_all_owned, literal, read_place, temporary};
 use crate::frame_instances::entry_result;
 use crate::frame_runtime::FrameRuntimeCall;
@@ -36,6 +38,7 @@ use crate::list_iteration::frozen_list_snapshot_type;
 use crate::lists::list_parameter_type;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
+use crate::nominal_frames::visit_foreign_calls;
 use crate::pair_generators::pair_generator_type;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
@@ -72,6 +75,7 @@ pub(crate) struct FrameDeclaration {
     retained_result_source: i64,
     signature_loans: Result<FrameSignatureLoans, String>,
     locals: Option<CheckedFrameLocals>,
+    foreign_calls: Vec<Callee>,
 }
 
 /// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
@@ -213,26 +217,34 @@ impl<'a> FrameSelection<'a> {
         )
     }
 
-    /// Settle preflight's local carriers when a selected ordinary frame already has checked storage facts.
-    /// A refusal remains at the body storage boundary so its source explanation can use the selected executable.
-    pub(crate) fn declare_locals(
+    /// Settle checked storage and native call obligations for the selected executable role.
+    /// A storage refusal stays with the body so it can quote the exact checked input.
+    pub(crate) fn declare_inputs(
         &self,
         intrinsics: &[EnumDeclaration],
+        role: CheckedBodyRole,
         declaration: &mut FrameDeclaration,
     ) -> Result<(), String> {
         if !self.body.nominal_instantiation.is_empty() || self.body.trait_default_instantiation.is_some() {
             return Ok(());
         }
-        let recorded = if self.role == DecoratorFrame::Normal {
+        let recorded = if role == CheckedBodyRole::Callable {
             self.program.recorded.namespace_frame(self.body)?
         } else {
-            self.program
-                .recorded
-                .namespace_role(self.body, self.role.checked_role())?
+            self.program.recorded.namespace_role(self.body, role)?
         };
         let Some(recorded) = recorded else {
-            return Ok(());
+            let mut selected = Ok(());
+            visit_foreign_calls(self.body, |target, start| {
+                if selected.is_ok() {
+                    selected = self.add_foreign_call(intrinsics, declaration, target, start);
+                }
+            });
+            return selected;
         };
+        for (target, start) in &recorded.facts.demands.foreign_calls {
+            self.add_foreign_call(intrinsics, declaration, target, *start)?;
+        }
         let storage = &recorded.facts.demands.storage;
         if let Ok(types) = frame_local_storage(
             &self.program.constructors,
@@ -250,6 +262,33 @@ impl<'a> FrameSelection<'a> {
                 iteration: storage.polls.clone(),
             });
         }
+        Ok(())
+    }
+
+    /// Project the same exact ABI for native preflight and the body that will invoke it.
+    fn add_foreign_call(
+        &self,
+        intrinsics: &[EnumDeclaration],
+        frame: &mut FrameDeclaration,
+        target: &CheckedForeignCall,
+        start: usize,
+    ) -> Result<(), String> {
+        let declaration = checked_foreign_declaration(target, |ty| {
+            native_source_type(
+                &self.program.constructors,
+                &self.module.nominal_declarations,
+                &self.module.enum_declarations,
+                self.unions,
+                ty,
+                intrinsics,
+                "",
+            )
+        })?;
+        let span = indexed_location(&frame.line_starts, &HirSourceSpan::new(start, start), self.file);
+        frame.foreign_calls.push(Callee {
+            kind: CalleeKind::Foreign(declaration),
+            span,
+        });
         Ok(())
     }
 
@@ -364,6 +403,7 @@ impl FrameDeclaration {
             generic_loans: &loans.generic,
             retained_result_source: self.retained_result_source,
             injected_call: None,
+            foreign_calls: &self.foreign_calls,
             future_callee: None,
         })
     }
@@ -528,6 +568,7 @@ pub(crate) fn prepare_frame_declaration(
         retained_result_source: retained_result_source(body),
         signature_loans: prepare_signature_loans(body, program, module, unions, intrinsics, file, type_arguments),
         locals: None,
+        foreign_calls: Vec::new(),
     })
 }
 
@@ -579,6 +620,7 @@ pub(crate) fn lower_frame_body(
         retained_result_source,
         signature_loans,
         locals,
+        foreign_calls: _,
     } = declaration;
     // ---- Executable locals and blocks ----
     let generator = !matches!(&producer, Ok(None));

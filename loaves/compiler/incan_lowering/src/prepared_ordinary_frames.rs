@@ -57,6 +57,8 @@ pub struct OrdinaryFrameSignature<'a> {
     pub retained_result_source: i64,
     /// Generated callback operation, selected before either containing or injected executable is lowered.
     pub injected_call: Option<&'a Callee>,
+    /// Checked foreign declarations selected by this owner before its executable opens.
+    pub foreign_calls: &'a [Callee],
     /// Generated callee rustc boxes directly under the constructor ABI.
     pub future_callee: Option<&'a Callee>,
 }
@@ -352,7 +354,7 @@ impl PreparedOrdinaryFrames {
                 }
                 let mut declaration = selected.declare(&sources[source], &self.intrinsics);
                 let prologue = if let Ok(frame) = &mut declaration {
-                    selected.declare_locals(&self.intrinsics, frame)?;
+                    selected.declare_inputs(&self.intrinsics, body.role(), frame)?;
                     frame.prologue_externals(&self.context, selected.file)
                 } else {
                     Vec::new()
@@ -524,7 +526,7 @@ impl PreparedOrdinaryFrames {
             }
             let address = FrameAddress::StaticInitializer(slot);
             let selected = self.frame(address, source)?;
-            let declaration = crate::function_frames::prepare_frame_declaration(
+            let mut declaration = crate::function_frames::prepare_frame_declaration(
                 selected.module,
                 selected.program,
                 selected.body,
@@ -537,6 +539,7 @@ impl PreparedOrdinaryFrames {
                 false,
             )
             .map_err(String::from)?;
+            selected.declare_inputs(&self.intrinsics, address.role(), &mut declaration)?;
             let key = module_static_key(&self.program.statics, &owner);
             let cell = declare_computed_cell(
                 &self.context,
@@ -584,7 +587,7 @@ impl PreparedOrdinaryFrames {
         let mut declaration = selected.declare(text, &self.intrinsics);
         let base = match &mut declaration {
             Ok(frame) => {
-                selected.declare_locals(&self.intrinsics, frame)?;
+                selected.declare_inputs(&self.intrinsics, address.role(), frame)?;
                 merge_externals(externals, frame.prologue_externals(&self.context, selected.file))?;
                 frame.native_owner().to_owned()
             }

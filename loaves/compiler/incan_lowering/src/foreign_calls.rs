@@ -23,7 +23,7 @@ pub fn lower_foreign_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     // 1. Physical names and carriers come only from the accepting frontend.
-    let declared = checked_foreign_declaration(builder, target)?;
+    let declared = checked_foreign_declaration(target, |ty| builder_native_type(builder, ty))?;
     // 2. Source evaluation order was retained in Body IR; no foreign argument is reclassified here.
     let operands = foreign_arguments(builder, arguments, &declared.parameters, span)?;
     let output = declared.return_type.clone();
@@ -36,12 +36,15 @@ pub fn lower_foreign_call(
 }
 
 /// Project the verified symbol and its ABI using checked types and declaration tables alone.
-fn checked_foreign_declaration(builder: &Builder, target: &CheckedForeignCall) -> Result<ForeignFunction, String> {
+pub(crate) fn checked_foreign_declaration(
+    target: &CheckedForeignCall,
+    mut native_type: impl FnMut(&IncanType) -> Result<PlanType, String>,
+) -> Result<ForeignFunction, String> {
     let mut parameters = Vec::with_capacity(target.parameters.len());
     for parameter in &target.parameters {
-        parameters.push(builder_native_type(builder, parameter)?);
+        parameters.push(native_type(parameter)?);
     }
-    let return_type = builder_native_type(builder, &target.return_type)?;
+    let return_type = native_type(&target.return_type)?;
     Ok(ForeignFunction {
         name: format!("{}__c_{}", encode_incan_symbol_identity(&target.binding), target.member),
         symbol: target.symbol.clone(),
