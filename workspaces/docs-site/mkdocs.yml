@@ -62,6 +62,7 @@ markdown_extensions:
       check_paths: true
       base_path:
         - docs
+        - ../contracts/fixtures
   - pymdownx.superfences:
       custom_fences:
         - name: mermaid
@@ -202,6 +203,7 @@ nav:
               - std.datetime: language/reference/stdlib/datetime.md
               - std.encoding: language/reference/stdlib/encoding.md
               - std.environ: language/reference/stdlib/environ.md
+              - std.db: language/reference/stdlib/db.md
               - std.fs: language/reference/stdlib/fs.md
               - std.graph: language/reference/stdlib/graph.md
               - std.hash: language/reference/stdlib/hash.md

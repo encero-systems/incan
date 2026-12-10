@@ -1,0 +1,118 @@
+# std.db
+
+`std.db` exposes typed families, records, snapshots and publication scopes for embedded stores.
+
+## Database handles
+
+| Signature | Contract |
+| --- | --- |
+| `open(path: Path) -> Database` | Describe a disk database at a `std.fs.Path`. |
+| `memory() -> Database` | Create an isolated memory placement. Copies of the descriptor identify that same placement. |
+| `Database.acquire(self) -> Result[Store, DbError]` | Open the store. A missing disk directory is provisioned. An existing directory must identify a supported database format. |
+| `Database.read(self, view: str = "home") -> ReadScope` | Describe an immutable snapshot acquisition for the named view. |
+| `Database.write(self, view: str = "home") -> WriteScope` | Describe a writer acquisition for the named view. |
+| `Database.transaction(self, view: str = "home") -> TransactionScope` | Describe acquisition of one read/write transaction for the named view. |
+| `ReadScope.acquire(self) -> Result[Snapshot, DbError]` | Acquire the store and pin the selected view. |
+| `WriteScope.acquire(self) -> Result[Writer, DbError]` | Acquire the store and select a view for independent writes. |
+| `TransactionScope.acquire(self) -> Result[Transaction, DbError]` | Acquire the store and begin a transaction against its selected view. |
+
+`Placement` has `Disk = "disk"` and `Memory = "memory"`. Disk retains committed data across process restarts. Memory retains data for the lifetime of the placement in the invoking process.
+
+| Signature | Contract |
+| --- | --- |
+| `Store.format(self) -> str` | Return `"incan.std.db/1"`. |
+| `Store.storage(self) -> Placement` | Return the selected placement. |
+| `Store.close(mut self) -> None` | Release this handle. Existing snapshots retain their selections. |
+| `Store.family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]` | Bind `T` to a nonempty family name in this store. Family publication is explicit. |
+| `Store.view(self, name: str) -> Result[View, DbError]` | Open a named view, registering an empty view if the name is absent. |
+| `Store.fork(self, source: Snapshot, name: str) -> Result[View, DbError]` | Register a new view with the exact contents selected by `source`. An existing name returns `db.conflict`. |
+| `View.snapshot(self) -> Result[Snapshot, DbError]` | Pin the published selection at acquisition. |
+| `View.begin(self) -> Result[Transaction, DbError]` | Begin a transaction from the published selection. |
+
+View names are nonempty. ASCII whitespace and controls and leading or trailing Unicode whitespace are refused.
+
+## Families and point reads
+
+`Family[T]` binds a model and its stored field types to a name within a store. `T` must provide `Reconstruct` and a closed persistent record selector. A compatible description can rename a field using its earliest name, reorder fields, and add an optional field. A missing required field or incompatible written field type returns `db.schema` during family admission. Model and field identities follow the [stored-type selector contract](reflection.md#stored-type-selectors).
+
+`RecordId[T].identity(self) -> str` returns the opaque identifier within its family. Two insertions create independent identities. A record handle is scoped to its originating store and family.
+
+| Signature | Contract |
+| --- | --- |
+| `Snapshot.family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]` | Check the named family's committed descriptor. |
+| `Snapshot.record_id[T](self, family: Family[T], identity: str) -> Result[RecordId[T], DbError]` | Bind a nonempty identity to a family in this store. |
+| `Snapshot.get[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the scoped identity from the pinned selection. |
+| `Snapshot.close(mut self) -> None` | Release this reader's selection. |
+
+`RecordState[T]` is `Present(RecordVersion[T])`, `Deleted(Tombstone)`, or `Absent`. `RecordVersion[T]` has `record: RecordId[T]`, `revision: str`, and `value: T`. `Tombstone` has `revision: str`. Revisions in staged read results use the empty string.
+
+## Publication
+
+A successful modifying operation on `Writer` publishes independently. `Transaction` groups operations against one base selection, including reads of its own staged values and tombstones. A changed base view returns `db.conflict` at commit. A commit attempt ends the transaction. An unfinished transaction releases its unpublished changes on abort or scope exit.
+
+The methods below use `T with Reconstruct`.
+
+| Signature | Writer result | Transaction result |
+| --- | --- | --- |
+| `declare[T](family: Family[T])` | `Result[CommitReceipt, DbError]` | `Result[None, DbError]` |
+| `insert[T](family: Family[T], value: T)` | `Result[RecordId[T], DbError]` | `Result[RecordId[T], DbError]` |
+| `put[T](family: Family[T], record: RecordId[T], value: T)` | `Result[CommitReceipt, DbError]` | `Result[None, DbError]` |
+| `delete[T](family: Family[T], record: RecordId[T])` | `Result[CommitReceipt, DbError]` | `Result[None, DbError]` |
+
+| Signature | Contract |
+| --- | --- |
+| `Writer.close(mut self) -> None` | Release the independent writer's view handle. |
+| `Transaction.family[T with Reconstruct](self, name: str) -> Result[Family[T], DbError]` | Construct a handle for the named family in the transaction's store. |
+| `Transaction.get[T with Reconstruct](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]` | Read the latest staged state, then the base selection. |
+| `Transaction.commit(mut self) -> Result[CommitReceipt, DbError]` | Publish the staged descriptor and record changes together. |
+| `Transaction.abort(mut self) -> None` | Release unpublished changes and the base snapshot. |
+| `CommitReceipt.snapshot(self) -> Snapshot` | Return a handle to the published selection. |
+
+`CommitReceipt` exposes `transaction: str`, `base_generation: int`, `generation: int`, and `placement: Placement`.
+
+## Typed reference claims
+
+| Signature | Contract |
+| --- | --- |
+| `Snapshot.grant[T with Reconstruct](self, family: Family[T], record: RecordId[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Grant a reference to the exact live revision in the pinned selection. |
+| `RevisionRef[T].read(self, family: Family[T]) -> Result[RecordVersion[T], DbError]` | Read the exact revision under the reference's retained selection. |
+| `RevisionRef[T].claim_bytes(self, mut budget: Budget) -> Result[bytes, CrumbError]` | Encode the typed coordinates as one complete claim frame. |
+| `read_claim[T with Reconstruct](data: bytes, mut budget: Budget) -> Result[ReferenceClaim[T], DbError]` | Parse the claim and check its model selector and canonical framing without following any reference. |
+| `ReferenceClaim[T].identity(self) -> str` | Return the claimed record identity. |
+| `ReferenceClaim[T].revision_identity(self) -> str` | Return the claimed revision. |
+| `reconstruct_grant[T](claim: ReferenceClaim[T], permitted: RevisionRef[T], mut budget: Budget) -> Result[RevisionRef[T], DbError]` | Require the claim's store, family, model, record and revision to match the supplied live grant. A mismatch returns `db.access`. |
+
+Claim reads and grant reconstruction charge the supplied [Crumb budget](crumb.md#request-budget).
+
+## Errors
+
+`OperationError` is an alias of `DbError`. `DbError` has `kind: DbFailure`, `operation: str`, `object: str`, and `cause: Option[CrumbError] = None`.
+
+| Kind | Code | Condition |
+| --- | --- | --- |
+| `Closed` | `db.closed` | The requested handle has been released. |
+| `Scope` | `db.scope` | Empty required identifier or a foreign store or family. |
+| `Schema` | `db.schema` | An absent or incompatible family descriptor. |
+| `Format` | `db.format` | The opened directory or selected format is unsupported. |
+| `Conflict` | `db.conflict` | Publication lost its base or a view name already exists. |
+| `Busy` | `db.busy` | Store coordination deferred the operation. |
+| `Corruption` | `db.corruption` | Required stored data failed integrity checks. |
+| `Unavailable` | `db.unavailable` | The selected revision is unavailable. |
+| `Io` | `db.io` | A host operation failed. |
+| `Indeterminate` | `db.indeterminate` | Publication encountered an I/O failure and its outcome may be unknown. The error carries the transaction identity. |
+| `Codec` | `db.codec` | Crumb refused encoding, decoding or request work. The error retains the typed cause. |
+| `Access` | `db.access` | A parsed claim fails to match the supplied grant. |
+
+## Examples
+
+With `database: Database` and a scoped `Invoice` model with `customer: str` and `amount: int`, these operations publish one invoice with `amount == 37`.
+
+```incan
+--8<-- "project/storage/typed_db_reopen/src/writer.incn:write"
+```
+
+With the same database, its written identity, and a compatible `Invoice` model declaring `buyer [renamed_from="customer"]: str` and `memo: Option[str]`, the read returns `buyer == "Ada"` and `memo is None`.
+
+```incan
+--8<-- "project/storage/typed_db_reopen/src/reader.incn:read"
+```

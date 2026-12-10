@@ -74,15 +74,15 @@ A nested model or enum uses its declaring package's persistent identity and clos
 
 Model and class values expose `__field_value__(name: str) -> Option[T]` and `__field_items__() -> list[tuple[str, T]]` directly; no `std.reflection` import is required. `T` is the common field type when all exposed fields share one type, otherwise a union of the exposed field types. These views are read-only and use the same field ordering as `__fields__()`.
 
-## Handwritten typed-value protocols
+## Typed-value protocols
 
-`std.primitives.reflection` and `std.reflection` expose the same declarations. These protocols require explicit adoption and handwritten traversal, reconstruction and shape members.
+`std.primitives.reflection` and `std.reflection` expose the same declarations. Models, enums and newtypes provide automatic traversal, shape and reconstruction when their complete stored types meet the corresponding trait bounds. A class provides its stored representation by adopting the corresponding traits and writing the members.
 
 ### `Walk` and `Reconstruct`
 
 `Walk.__walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]` visits the adopter's stored representation. Its static `__shape__() -> ShapeInfo` supplies the corresponding description without constructing a value. `Reconstruct` extends `Walk` and requires static `__reconstruct__[E, S with Source[E]](mut source: S) -> Result[Self, E]`.
 
-A handwritten reconstruction must restore complete valid state and retain the source's error context. It must not replay constructor input normalization. Handwritten reconstruction owns its validation calls.
+Reconstruction restores complete stored state and keeps the source's error context. A constrained newtype checks its restored value against its declared predicates. A newtype declaring `from_underlying` supplies a written `__reconstruct__` to provide reconstruction.
 
 ### `Walker[E]`
 
@@ -90,7 +90,7 @@ All members return `Result[None, E]` and take `mut self`. Scalar and begin/end d
 
 | Method | Parameters | Default behavior |
 | --- | --- | --- |
-| `bool`, `str`, `bytes` | `value: bool`, `value: str`, `value: bytes`, respectively | No observation |
+| `bool`, `str`, `bytes` | `value: bool`, `value: TextView`, `value: ByteView`, respectively | No observation |
 | `integer`, `unsigned`, `float` | `value: i128`, `value: u128`, `value: f64`, respectively | No observation |
 | `decimal` | `value: DecimalValue` | No observation |
 | `none` | None | No observation |
@@ -104,6 +104,8 @@ All members return `Result[None, E]` and take `mut self`. Scalar and begin/end d
 | `begin_variant` | `info: VariantInfo` | No observation |
 | `member` | `spelling: FrozenStr` | No observation |
 | `reference` | `kind: FrozenStr, identity: FrozenBytes` | No observation; never fetch the referenced value |
+
+`text_view(value: Borrowed[str]) -> Owned[TextView] from value` lends UTF-8 text. `byte_view(value: Borrowed[bytes]) -> Owned[ByteView] from value` lends bytes. `TextView.as_str()` and `ByteView.as_slice()` lend the view's remaining contents. Walker callbacks for owned and baked scalars receive these same view types.
 
 `SequenceKind` has `List`, `Set` and `Tuple` and derives `Eq`. Frozen collections use their corresponding collection kind. A reference identity is format/type-owned data; it is not constrained to the six-byte field identity width.
 
