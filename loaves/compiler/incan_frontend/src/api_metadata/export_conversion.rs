@@ -55,6 +55,7 @@ pub fn method_export_from_api(method: &ApiMethod) -> MethodExport {
         visibility: method.visibility,
         alias_of: method.alias_of.clone(),
         type_params: method.type_params.clone(),
+        owner_type_param_bounds: method.owner_type_param_bounds.clone(),
         receiver: method.receiver.clone(),
         params: method.params.clone(),
         return_type: method.return_type.clone(),

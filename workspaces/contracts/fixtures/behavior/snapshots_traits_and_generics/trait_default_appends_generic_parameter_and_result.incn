@@ -2,6 +2,7 @@
 # expect-stdout:
 #   ["input", "input"]
 #   ["result", "result"]
+#   ["result", "result"]
 #   [1, 1]
 
 trait Source[T]:
@@ -18,6 +19,15 @@ trait Source[T]:
         value = self.make()
         items.append(value)
         items.append(value)
+        return items
+
+    def made_if(self, include: bool) -> list[T]:
+        """Append a produced value twice inside one branch."""
+        mut items: list[T] = []
+        value = self.make()
+        if include:
+            items.append(value)
+            items.append(value)
         return items
 
 
@@ -39,4 +49,5 @@ def main() -> None:
     words = Words(value="result")
     println(words.put("input"))
     println(words.made())
+    println(words.made_if(true))
     println(put_free(1))

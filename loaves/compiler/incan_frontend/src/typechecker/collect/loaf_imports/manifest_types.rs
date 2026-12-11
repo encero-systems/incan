@@ -624,47 +624,17 @@ impl TypeChecker {
         method: &MethodExport,
         owner: Option<&str>,
     ) -> MethodInfo {
+        let mut type_param_bounds = self.type_param_bounds_from_manifest(&method.type_params);
+        type_param_bounds.extend(self.type_param_bounds_from_manifest(&method.owner_type_param_bounds));
+        let mut type_param_bound_details = self.type_param_bound_details_from_manifest(&method.type_params);
+        type_param_bound_details.extend(self.type_param_bound_details_from_manifest(&method.owner_type_param_bounds));
         MethodInfo {
             identity: method.canonical.as_ref().and_then(|identity| identity.hydrate()),
             scope: MethodScope::written(method.visibility.into(), true),
             owner: owner.map(str::to_string),
             type_params: method.type_params.iter().map(|tp| tp.name.clone()).collect(),
-            type_param_bounds: method
-                .type_params
-                .iter()
-                .map(|tp| {
-                    (
-                        tp.name.clone(),
-                        tp.bounds.iter().map(|bound| bound.name.clone()).collect(),
-                    )
-                })
-                .collect(),
-            type_param_bound_details: method
-                .type_params
-                .iter()
-                .map(|tp| {
-                    (
-                        tp.name.clone(),
-                        tp.bounds
-                            .iter()
-                            .map(|bound| TypeBoundInfo {
-                                name: bound.name.clone(),
-                                source_name: bound.source_name.clone(),
-                                type_args: bound
-                                    .type_args
-                                    .iter()
-                                    .map(resolved_type_from_manifest_type_ref)
-                                    .collect(),
-                                module_path: bound.module_path.clone(),
-                                implementation_type_params: Self::implementation_type_params_from_manifest(
-                                    &bound.implementation_type_params,
-                                ),
-                                inferred: bound.inferred,
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
+            type_param_bounds,
+            type_param_bound_details,
             trait_target: None,
             receiver: self.receiver_from_manifest(method.receiver.as_ref()),
             params: self.params_from_manifest(&method.params),

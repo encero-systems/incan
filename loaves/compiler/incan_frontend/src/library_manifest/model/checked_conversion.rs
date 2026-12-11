@@ -429,6 +429,11 @@ pub(super) fn method_from_checked(package_name: &str, method: &crate::library_ex
         visibility: method.visibility.into(),
         alias_of: method.alias_of.clone(),
         type_params: method.type_params.iter().map(type_param_from_checked).collect(),
+        owner_type_param_bounds: method
+            .owner_type_param_bounds
+            .iter()
+            .map(type_param_from_checked)
+            .collect(),
         receiver: receiver_from_checked(method.receiver),
         params: params_from_checked(&method.params, &method.param_defaults),
         return_type: type_ref_from_resolved(&method.return_type),

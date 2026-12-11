@@ -366,6 +366,11 @@ fn shape_api_method() -> Description {
             ),
             ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
             ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
+            ModelField::new(
+                b"\xd7\x3a\xe8\xbf\xc3\x9e",
+                "owner_type_param_bounds",
+                "list<record@80549e0eb490>",
+            ),
             ModelField::new(b"\x81\xba\xe8\x76\xb7\x05", "receiver", "option<enum@01e4c4811dd1>"),
             ModelField::new(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<record@5e91aed5a32f>"),
             ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),

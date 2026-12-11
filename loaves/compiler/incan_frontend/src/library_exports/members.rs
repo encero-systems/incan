@@ -1,10 +1,10 @@
 //! Checked fields, properties, methods and method defaults, and manifest-qualified defaults.
 
+use super::declaration_exports::map_type_bound_infos;
 use super::{
     CheckedField, CheckedMethod, CheckedParamDefault, CheckedParamDefaultArg, CheckedParamDefaultCallSignature,
-    CheckedProperty, CheckedTypeBound, CheckedTypeParam, DefaultPathContext, Expr, FieldInfo, HashMap, MethodInfo,
-    PropertyInfo, SemanticSourceTargetKind, Spanned, SymbolOrigin, TypeChecker, Visibility, checked_param_default,
-    resolve_type,
+    CheckedProperty, CheckedTypeParam, DefaultPathContext, Expr, FieldInfo, HashMap, MethodInfo, PropertyInfo,
+    SemanticSourceTargetKind, Spanned, SymbolOrigin, TypeChecker, Visibility, checked_param_default, resolve_type,
 };
 
 /// Map checked field metadata into manifest order, preserving source declaration order when it is available.
@@ -293,34 +293,27 @@ pub(super) fn is_registry_description_method(info: &MethodInfo) -> bool {
 
 /// Convert one semantic method entry into the checked export shape.
 pub(super) fn checked_method_from_info(name: &str, info: &MethodInfo) -> CheckedMethod {
+    let parameter = |name: &String| CheckedTypeParam {
+        name: name.clone(),
+        bounds: info
+            .type_param_bound_details
+            .get(name)
+            .map_or_else(Vec::new, |bounds| map_type_bound_infos(bounds)),
+    };
+    let mut owner_binders = info
+        .type_param_bound_details
+        .keys()
+        .filter(|name| !info.type_params.contains(name))
+        .collect::<Vec<_>>();
+    owner_binders.sort_unstable();
     CheckedMethod {
         ownership: None,
         name: name.to_string(),
         canonical: info.identity.clone(),
         visibility: info.scope.published_visibility(),
         alias_of: info.alias_of.clone(),
-        type_params: info
-            .type_params
-            .iter()
-            .map(|type_param| CheckedTypeParam {
-                name: type_param.clone(),
-                bounds: info
-                    .type_param_bound_details
-                    .get(type_param)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|bound| CheckedTypeBound {
-                        name: bound.name,
-                        source_name: bound.source_name,
-                        type_args: bound.type_args,
-                        module_path: bound.module_path,
-                        implementation_type_params: bound.implementation_type_params,
-                        inferred: bound.inferred,
-                    })
-                    .collect(),
-            })
-            .collect(),
+        type_params: info.type_params.iter().map(parameter).collect(),
+        owner_type_param_bounds: owner_binders.into_iter().map(parameter).collect(),
         receiver: info.receiver,
         params: info.params.clone(),
         param_defaults: vec![None; info.params.len()],

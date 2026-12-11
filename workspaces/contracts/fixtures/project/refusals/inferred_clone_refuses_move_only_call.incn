@@ -1,0 +1,23 @@
+# behavior: A generic function that appends the same value twice requires Clone at check time (#3920).
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   put_free
+#   Clone
+#   Mutex
+
+from rust::std::sync import Mutex
+
+
+def put_free[T](value: T) -> list[T]:
+    """Append a value twice, copying it on its first use."""
+    mut items: list[T] = []
+    items.append(value)
+    items.append(value)
+    return items
+
+
+def main() -> None:
+    """Attempt to copy a value belonging to a move-only Rust type."""
+    println(len(put_free(Mutex.new(1))))

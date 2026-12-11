@@ -432,6 +432,9 @@ pub struct ApiMethod {
     pub docstring_sections: Option<ApiDocstring>,
     pub decorators: Vec<DecoratorMetadata>,
     pub type_params: Vec<TypeParamExport>,
+    /// Callable-local default requirements on the enclosing trait's binders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_type_param_bounds: Vec<TypeParamExport>,
     pub receiver: Option<ReceiverExport>,
     pub params: Vec<ParamExport>,
     pub return_type: TypeRef,

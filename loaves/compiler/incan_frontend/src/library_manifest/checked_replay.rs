@@ -766,6 +766,7 @@ fn methods(values: &[MethodExport]) -> Result<Vec<CheckedMethod>, LibraryManifes
                 visibility: value.visibility.into(),
                 alias_of: value.alias_of.clone(),
                 type_params: type_params(&value.type_params),
+                owner_type_param_bounds: type_params(&value.owner_type_param_bounds),
                 receiver: value.receiver.as_ref().map(|receiver| match receiver {
                     ReceiverExport::Immutable => crate::ast::Receiver::Immutable,
                     ReceiverExport::Mutable => crate::ast::Receiver::Mutable,

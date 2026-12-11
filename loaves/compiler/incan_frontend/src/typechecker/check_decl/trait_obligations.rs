@@ -4,9 +4,9 @@ use incan_lang::lang::surface::methods::clone_methods::{self, CloneMethodId};
 
 use super::{
     BindingRegistration, FieldDecl, HashMap, HashSet, MemberBindingSurface, MethodDecl, MethodInfo, MethodPartialDecl,
-    PropertyInfo, ResolvedTraitAdoption, ResolvedType, Span, Spanned, TraitId, TraitInfo, TypeChecker, TypeInfo,
-    builtin_traits, errors, method_infos_identical, property_infos_identical, register_binding, substitute_method_info,
-    substitute_property_info, type_param_subst_map,
+    PropertyInfo, ResolvedTraitAdoption, ResolvedType, Span, Spanned, TraitId, TraitInfo, TraitMethodEntry,
+    TypeChecker, TypeInfo, builtin_traits, errors, method_infos_identical, property_infos_identical, register_binding,
+    substitute_method_info, substitute_property_info, type_param_subst_map,
 };
 
 impl TypeChecker {
@@ -367,7 +367,7 @@ impl TypeChecker {
         }
     }
 
-    /// If a concrete type overrides a trait default method, the override must remain signature-compatible.
+    /// Validate each default selected by an adoption, or check its replacement's signature.
     pub(super) fn enforce_trait_default_method_overrides(
         &mut self,
         type_name: &str,
@@ -391,6 +391,7 @@ impl TypeChecker {
                 continue;
             }
             let Some(found_group) = concrete_method_overloads.get(&entry.method_name) else {
+                self.enforce_selected_default_bounds(&adoption, &entry);
                 continue;
             };
             let expected = self.concretize_trait_method_requirement(&entry.info, &self_ty);
@@ -413,6 +414,48 @@ impl TypeChecker {
                 ));
             }
         }
+    }
+
+    /// Discharge the bounds that a selected default puts on enclosing trait arguments. The method's own generic
+    /// arguments are still checked at calls, and an override skips the default's body requirements.
+    fn enforce_selected_default_bounds(&mut self, adoption: &ResolvedTraitAdoption, entry: &TraitMethodEntry) {
+        if entry.info.type_param_bound_details.is_empty() {
+            return;
+        }
+        let trait_info = if entry.origin_trait == adoption.name {
+            Some(&adoption.info)
+        } else {
+            self.lookup_semantic_trait_info(&entry.origin_trait)
+        };
+        let Some(trait_info) = trait_info else {
+            return;
+        };
+        let mut refusals = Vec::new();
+        for (binder, actual) in trait_info.type_params.iter().zip(&entry.origin_type_args) {
+            if entry.info.type_params.contains(binder) {
+                continue;
+            }
+            let needs_clone = entry.info.type_param_bound_details.get(binder).is_some_and(|bounds| {
+                bounds
+                    .iter()
+                    .any(|bound| bound.inferred && self.bound_is_builtin_trait(bound, TraitId::Clone))
+            });
+            if needs_clone
+                && !self.generic_placeholder_name(actual).map_or_else(
+                    || self.is_clone_type(actual),
+                    |name| self.active_type_param_satisfies_builtin_bound(name, TraitId::Clone),
+                )
+            {
+                refusals.push(errors::trait_default_requires_clone(
+                    &entry.origin_trait,
+                    &entry.method_name,
+                    binder,
+                    &self.diagnostic_type(actual),
+                    adoption.span,
+                ));
+            }
+        }
+        self.errors.extend(refusals);
     }
 
     /// If a trait method partial explicitly overrides an inherited trait method, its projected signature must remain

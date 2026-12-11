@@ -610,6 +610,7 @@ pub class Writer:
             visibility: crate::ast::Visibility::Public,
             alias_of: None,
             type_params: Vec::new(),
+            owner_type_param_bounds: Vec::new(),
             receiver: Some(crate::ast::Receiver::Immutable),
             params: vec![
                 crate::symbols::CallableParam::named(
@@ -636,6 +637,7 @@ pub class Writer:
             visibility: crate::ast::Visibility::Public,
             alias_of: None,
             type_params: Vec::new(),
+            owner_type_param_bounds: Vec::new(),
             receiver: Some(crate::ast::Receiver::Immutable),
             params: vec![crate::symbols::CallableParam::named(
                 "data",
@@ -739,6 +741,7 @@ pub class Parser:
             visibility: crate::ast::Visibility::Public,
             alias_of: None,
             type_params: Vec::new(),
+            owner_type_param_bounds: Vec::new(),
             receiver: Some(crate::ast::Receiver::Immutable),
             params: vec![crate::symbols::CallableParam::named(
                 "value",
@@ -758,6 +761,7 @@ pub class Parser:
             visibility: crate::ast::Visibility::Public,
             alias_of: None,
             type_params: Vec::new(),
+            owner_type_param_bounds: Vec::new(),
             receiver: Some(crate::ast::Receiver::Immutable),
             params: vec![crate::symbols::CallableParam::named(
                 "value",

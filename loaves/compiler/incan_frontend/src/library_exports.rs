@@ -303,6 +303,8 @@ pub struct CheckedMethod {
     pub visibility: crate::ast::Visibility,
     pub alias_of: Option<String>,
     pub type_params: Vec<CheckedTypeParam>,
+    /// Bounds required by this default on the enclosing trait's binders.
+    pub owner_type_param_bounds: Vec<CheckedTypeParam>,
     pub receiver: Option<crate::ast::Receiver>,
     pub params: Vec<CallableParam>,
     pub param_defaults: Vec<Option<CheckedParamDefault>>,

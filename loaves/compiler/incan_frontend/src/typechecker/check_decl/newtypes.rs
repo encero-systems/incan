@@ -341,6 +341,14 @@ impl TypeChecker {
                 adoption_span,
                 &info.method_overloads,
             );
+            self.enforce_trait_default_method_overrides(
+                &nt.name,
+                trait_name,
+                &trait_info,
+                trait_args,
+                adoption_span,
+                &info.method_overloads,
+            );
             self.enforce_trait_abstract_properties(
                 &nt.name,
                 trait_name,

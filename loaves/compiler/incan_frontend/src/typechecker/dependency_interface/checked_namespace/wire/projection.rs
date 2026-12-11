@@ -134,6 +134,7 @@ model! { ApiMethod {
     docstring_sections: 0xf7ea2f6addd6,
     decorators: 0x4cc3599f825d,
     type_params: 0x75e7e9dead7e,
+    owner_type_param_bounds: 0xd73ae8bfc39e,
     receiver: 0x81bae876b705,
     params: 0xa20b52fae57c,
     return_type: 0x407ddf95ec74,

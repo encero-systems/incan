@@ -52,10 +52,22 @@ pub(in crate::typechecker) enum HashKeyCallable {
 struct ScanTarget<'a> {
     callable: HashKeyCallable,
     generic_params: &'a [TypeParam],
+    trait_params: &'a [TypeParam],
     type_params: Vec<String>,
     params: Vec<(String, ParamKind, ResolvedType)>,
     return_type: ResolvedType,
     body: &'a [Spanned<Statement>],
+}
+
+impl ScanTarget<'_> {
+    /// Visit callable binders first so an explicitly declared method binder shadows its enclosing trait binder.
+    fn body_binders(&self) -> impl Iterator<Item = &TypeParam> {
+        self.generic_params.iter().chain(
+            self.trait_params
+                .iter()
+                .filter(|owner| !self.generic_params.iter().any(|parameter| parameter.name == owner.name)),
+        )
+    }
 }
 
 /// One source body's restricted inference result. These are transfer facts, not a checked body or durable record key.
@@ -191,19 +203,22 @@ impl TypeChecker {
                     targets.push(ScanTarget {
                         callable: HashKeyCallable::Function(function.name.clone()),
                         generic_params: &function.type_params,
+                        trait_params: &[],
                         type_params: self.hash_key_candidate_type_params(&function.type_params),
                         params: self.hash_key_scan_params(&function.params),
                         return_type: resolve_type(&function.return_type.node, &self.symbols),
                         body: &function.body,
                     });
                 }
-                Declaration::Model(model) => self.push_method_targets(&model.name, &model.methods, &mut targets),
-                Declaration::Class(class) => self.push_method_targets(&class.name, &class.methods, &mut targets),
-                Declaration::Enum(en) => self.push_method_targets(&en.name, &en.methods, &mut targets),
+                Declaration::Model(model) => self.push_method_targets(&model.name, &model.methods, &[], &mut targets),
+                Declaration::Class(class) => self.push_method_targets(&class.name, &class.methods, &[], &mut targets),
+                Declaration::Enum(en) => self.push_method_targets(&en.name, &en.methods, &[], &mut targets),
                 Declaration::Newtype(newtype) => {
-                    self.push_method_targets(&newtype.name, &newtype.methods, &mut targets);
+                    self.push_method_targets(&newtype.name, &newtype.methods, &[], &mut targets);
                 }
-                Declaration::Trait(trait_) => self.push_method_targets(&trait_.name, &trait_.methods, &mut targets),
+                Declaration::Trait(trait_) => {
+                    self.push_method_targets(&trait_.name, &trait_.methods, &trait_.type_params, &mut targets);
+                }
                 _ => {}
             }
         }
@@ -215,18 +230,23 @@ impl TypeChecker {
         &self,
         owner: &str,
         methods: &'a [Spanned<MethodDecl>],
+        trait_params: &'a [TypeParam],
         targets: &mut Vec<ScanTarget<'a>>,
     ) {
         for method in methods {
-            let (false, Some(body)) = (method.node.type_params.is_empty(), method.node.body.as_ref()) else {
+            let Some(body) = method.node.body.as_ref() else {
                 continue;
             };
+            if method.node.type_params.is_empty() && trait_params.is_empty() {
+                continue;
+            }
             targets.push(ScanTarget {
                 callable: HashKeyCallable::Method {
                     owner: owner.to_string(),
                     method: method.node.name.clone(),
                 },
                 generic_params: &method.node.type_params,
+                trait_params,
                 type_params: if self.lookup_semantic_trait_info(owner).is_some() {
                     Vec::new()
                 } else {
@@ -316,6 +336,7 @@ impl TypeChecker {
             .map(|(name, _, ty)| (name.clone(), ty.clone()))
             .collect::<HashMap<_, _>>();
         self.bind_statement_locals(target.body, &mut env);
+        body_bounds.observe_append_copies();
         let mut hashed = Vec::new();
         let mut forwards = Vec::new();
 

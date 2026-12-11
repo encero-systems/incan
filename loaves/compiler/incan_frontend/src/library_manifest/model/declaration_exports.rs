@@ -22,6 +22,9 @@ pub struct MethodExport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_of: Option<String>,
     pub type_params: Vec<TypeParamExport>,
+    /// Callable-local default requirements on the enclosing trait's binders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_type_param_bounds: Vec<TypeParamExport>,
     /// Receiver requirement when the method is invoked on a type instance.
     pub receiver: Option<ReceiverExport>,
     pub params: Vec<ParamExport>,

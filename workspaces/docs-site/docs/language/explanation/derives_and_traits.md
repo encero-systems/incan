@@ -133,6 +133,8 @@ def first[U](held: Holder[U]) -> U:
 
 Reading an element works the same way. A generic function or method that reads an element of a `list[T]` by index or of a `dict[K, T]` by key, or slices a `list[T]`, produces a value of its own, so the compiler gives the generated function the `Clone` capability on `T` that the copy needs. Most Incan types have it; a type that cannot be copied, such as a task handle (`JoinHandle`) or a `Generator`, does not.
 
+A default in `trait Source[T]` that appends the same value to a list twice needs `Clone` on `T` to keep the value available after the first append. An adopter that uses the default supplies a cloneable argument even when the trait comes from a compiled library. A method that appends an owned value once can transfer it. An adopter can also supply its own implementation for the slot when it cannot copy the argument.
+
 A compiled library (`.incnlib`) publishes the bounds its functions declare together with the bounds the compiler inferred for them. A generic caller in another package does not take on an inferred bound the way a caller in the same project does: it declares the bound itself, and a call that forwards its type parameter without the bound is refused. With a library function `def first[K](items: list[K]) -> K: return items[0]`, a caller in another package writes `def head[T with Clone](items: list[T]) -> T: return first(items)`.
 
 For the rationale behind explicit call-site generics (`f[T](...)` / `obj.m[T](...)`), see:

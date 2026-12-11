@@ -1,0 +1,9 @@
+[project]
+name = "trait_default_requires_clone"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+source = { path = "deps/source" }

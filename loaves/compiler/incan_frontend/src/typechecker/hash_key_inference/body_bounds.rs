@@ -15,6 +15,8 @@ use crate::symbols::{FunctionInfo, ResolvedType, SymbolKind, TypeBoundInfo, reso
 use crate::typechecker::nominal_type_param_bounds::builtin_bound;
 use crate::typechecker::signature_bounds::SignatureBounds;
 
+mod append_copies;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Capability {
     Clone,
@@ -97,7 +99,7 @@ impl BodyBounds {
                 .entry(target.callable.clone())
                 .and_modify(|candidate| *candidate = None)
                 .or_insert(Some(index));
-            for (position, parameter) in target.generic_params.iter().enumerate() {
+            for (position, parameter) in target.body_binders().enumerate() {
                 for bound in &parameter.bounds {
                     let is_binder = |argument: &Spanned<Type>| matches!(&argument.node, Type::Simple(name) if name == &parameter.name);
                     let homogeneous = match bound.type_args.as_slice() {
@@ -204,7 +206,12 @@ impl BodyBounds {
             let Some(identity) = checker.hash_key_callable_identity(&target.callable) else {
                 continue;
             };
-            let parameter = &target.generic_params[position].name;
+            let Some(parameter) = target.body_binders().nth(position).map(|param| &param.name) else {
+                continue;
+            };
+            if position >= target.generic_params.len() && capability != Capability::Clone {
+                continue;
+            }
             let bound = capability.bound(parameter, &self.arithmetic);
             if checker
                 .callable_signature_bounds
@@ -304,7 +311,9 @@ impl BodyScan<'_, '_> {
         if let Some(binder) = operand_binder(left)
             && Some(binder) == operand_binder(right)
         {
-            let parameter = &self.targets[self.index].generic_params[binder.1];
+            let Some(parameter) = self.targets[self.index].generic_params.get(binder.1) else {
+                return;
+            };
             if !self.checker.operator_has_declared_bound(parameter, op, operator) {
                 self.bounds
                     .direct
@@ -405,8 +414,7 @@ impl BodyScan<'_, '_> {
             return None;
         };
         self.targets[self.index]
-            .generic_params
-            .iter()
+            .body_binders()
             .position(|param| &param.name == name)
             .map(|position| (self.index, position))
     }

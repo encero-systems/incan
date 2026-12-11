@@ -389,6 +389,22 @@ pub fn missing_trait_method(trait_name: &str, method: &str, span: Span) -> Compi
     .with_note("All required trait methods must be implemented")
 }
 
+/// Report a trait default that copies an enclosing argument the adopter cannot clone.
+pub fn trait_default_requires_clone(
+    trait_name: &str,
+    method: &str,
+    parameter: &str,
+    actual: &str,
+    span: Span,
+) -> CompileError {
+    let clone_trait = incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Clone);
+    CompileError::type_error(
+        format!("Default method '{trait_name}.{method}' requires {clone_trait} on '{parameter}' to copy a value, but '{actual}' does not implement {clone_trait}"),
+        span,
+    )
+    .with_hint(format!("Override '{method}' to use this trait argument"))
+}
+
 /// Report a model, class, enum or newtype adopting `Awaitable[T]`: the wrapper form of RFC 039 has no realization.
 ///
 /// `Awaitable[T]` is realized only as a generic bound (`F with Awaitable[T]`), where every future-like value
