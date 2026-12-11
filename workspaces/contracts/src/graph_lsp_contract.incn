@@ -268,6 +268,7 @@ def observe_editor(
     observed.append(matching_mirrors(root, previous, relative, source)?)
     # 2. Checked imports and navigation share public metadata and declaration relationships.
     check_standard_completions(peer, uri, source)?
+    check_pattern_completions_and_hover(peer, uri, source)?
     at_helper = cursor(uri, source, "println(helper())", "helper")?
     definition = peer.request(2, "textDocument/definition", at_helper)?
     if "/src/provider.incn" not in json_text(definition)?:
@@ -730,6 +731,31 @@ def cursor(uri: str, source: str, line_fragment: str, name: str) -> Result[JsonV
                     ),
                 )
     return Err(f"fixture has no {line_fragment}")
+
+
+def check_pattern_completions_and_hover(mut peer: Peer, uri: str, source: str) -> Result[None, str]:
+    """The editor exposes checked pattern bindings only in the body of the branch that binds them."""
+    positions: list[tuple[int, str, str, list[str]]] = [
+        (31, "println(primary_code)", "primary_code", ["primary_code"]),
+        (32, "elif let Some(backup_code)", "= backup", []),
+        (33, "println(backup_code)", "backup_code", ["backup_code"]),
+        (34, "branch fallback", "branch fallback", []),
+    ]
+    for request, line, token, expected in positions:
+        position = cursor(uri, source, line, token)?
+        completions = peer.request(request, "textDocument/completion", position)?
+        mut bindings: list[str] = []
+        for item in json_result(completions.expect_array())?:
+            label = required_text(item, "label")?
+            if label == "primary_code" or label == "backup_code":
+                bindings.append(label)
+        if bindings != expected:
+            return Err(f"LSP pattern completions at {line} were {bindings}, expected {expected}")
+    binding = cursor(uri, source, "println(backup_code)", "backup_code")?
+    hover = peer.request(35, "textDocument/hover", binding)?
+    if "Canonical declaration:" not in json_text(hover)? or "backup_code" not in json_text(hover)?:
+        return Err("LSP hover lost the checked elif let binding")
+    return Ok(None)
 
 
 def check_standard_completions(mut peer: Peer, uri: str, source: str) -> Result[None, str]:

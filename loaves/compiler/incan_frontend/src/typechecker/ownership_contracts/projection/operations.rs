@@ -153,6 +153,9 @@ impl CheckedInputBody<'_> {
                     let mut reaches =
                         self.visit_operation_statements(&branch.then_body, parameters, execution, seen)?;
                     for (condition, body) in &branch.elif_branches {
+                        let Condition::Expr(condition) = condition else {
+                            return Err("operation coverage requires a checked expression condition");
+                        };
                         self.visit_operation_expression(condition, parameters, execution, seen)?;
                         reaches |= self.visit_operation_statements(body, parameters, execution, seen)?;
                     }

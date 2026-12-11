@@ -381,6 +381,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         body: &[ast::Spanned<ast::Statement>],
         span: HirSourceSpan,
     ) -> bir::MatchArm {
+        let enclosing_bindings = self.bindings.clone();
         let arm_scope = self.new_scope(Some(scope), span);
         let mut seen: HashMap<String, bir::LocalId> = HashMap::new();
         let mut saved_bindings: Vec<(String, Option<bir::LocalId>)> = Vec::new();
@@ -404,7 +405,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.conditional_scopes.pop();
         self.insert_scope_drops(&mut body_stmts, arm_scope);
 
-        self.restore_local_bindings(saved_bindings);
+        self.bindings = enclosing_bindings;
 
         bir::MatchArm {
             pattern: lowered_pattern,

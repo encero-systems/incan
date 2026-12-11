@@ -287,7 +287,7 @@ impl TypeChecker {
             }
             Some(_) => ResolvedType::Unknown,
             None => {
-                self.errors.push(errors::unknown_symbol(name, span));
+                self.report_unknown_value(name, span);
                 ResolvedType::Unknown
             }
         }

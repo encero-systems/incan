@@ -22,7 +22,10 @@
 #       if let Some(mut items) = found:
 #           items.append(1)
 #           return len(items)
-#       return 0
+#       elif let None = found:
+#           return 0
+#       else:
+#           return -1
 
 def grow(found: Result[list[int], str]) -> int:
     """Change the payload a `mut` binding owns."""
@@ -44,4 +47,7 @@ def keep(found: Option[list[int]]) -> int:
     if let Some(mut  items) = found:
         items.append(1)
         return len(items)
-    return 0
+    elif let  None=found:
+        return 0
+    else:
+        return -1

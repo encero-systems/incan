@@ -209,7 +209,7 @@ impl TypeChecker {
             if arm.node.guard.is_none()
                 && let Some(remaining) = remaining_union_members.as_mut()
             {
-                self.remove_covered_union_members(remaining, &arm.node.pattern, &subject_ty);
+                self.remove_covered_union_members(remaining, &arm.node.pattern, &subject_ty, true);
             }
         }
         self.check_match_exhaustiveness(&subject_ty, arms, _span);
@@ -340,11 +340,12 @@ impl TypeChecker {
     }
 
     /// Remove the union members covered by a pattern from the remaining-arm accumulator.
-    pub(super) fn remove_covered_union_members(
+    fn remove_covered_union_members(
         &self,
         remaining: &mut Vec<ResolvedType>,
         pattern: &Spanned<Pattern>,
         subject_ty: &ResolvedType,
+        assume_unverified_coverage: bool,
     ) {
         match &pattern.node {
             Pattern::Constructor(name, sub_patterns) => {
@@ -356,23 +357,33 @@ impl TypeChecker {
                         remaining.retain(|member| {
                             !target_members.iter().any(|target| {
                                 self.match_union_member_matches(member, target)
-                                    && self.union_type_pattern_payload_is_exhaustive(sub_patterns, target)
+                                    && self.union_type_pattern_payload_is_exhaustive(
+                                        sub_patterns,
+                                        target,
+                                        assume_unverified_coverage,
+                                    )
                             })
                         });
                     } else {
                         remaining.retain(|member| {
                             !self.match_union_member_matches(member, &member_ty)
-                                || !self.union_type_pattern_payload_is_exhaustive(sub_patterns, &member_ty)
+                                || !self.union_type_pattern_payload_is_exhaustive(
+                                    sub_patterns,
+                                    &member_ty,
+                                    assume_unverified_coverage,
+                                )
                         });
                     }
                 }
             }
             Pattern::Or(alternatives) => {
                 for alternative in alternatives {
-                    self.remove_covered_union_members(remaining, alternative, subject_ty);
+                    self.remove_covered_union_members(remaining, alternative, subject_ty, assume_unverified_coverage);
                 }
             }
-            Pattern::Group(inner) => self.remove_covered_union_members(remaining, inner, subject_ty),
+            Pattern::Group(inner) => {
+                self.remove_covered_union_members(remaining, inner, subject_ty, assume_unverified_coverage)
+            }
             Pattern::Wildcard | Pattern::Binding(_) | Pattern::MutBinding(_) => remaining.clear(),
             _ => {}
         }
@@ -383,10 +394,11 @@ impl TypeChecker {
     /// `int(n)` covers the `int` member, while `int(0)` leaves every other integer uncovered. The nested pattern is
     /// the payload stored by the generated union wrapper, so it is judged by the same pattern-matrix walk used for an
     /// enum variant payload rather than treating the outer type name as proof of complete coverage (#1876).
-    pub(super) fn union_type_pattern_payload_is_exhaustive(
+    fn union_type_pattern_payload_is_exhaustive(
         &self,
         sub_patterns: &[PatternArg],
         member_ty: &ResolvedType,
+        assume_unverified_coverage: bool,
     ) -> bool {
         let rows = sub_patterns
             .iter()
@@ -395,7 +407,12 @@ impl TypeChecker {
                 PatternArg::Named(_, _) => None,
             })
             .unwrap_or_default();
-        self.coverage_rows_exhaustive(rows, std::slice::from_ref(member_ty), 0)
+        let columns = std::slice::from_ref(member_ty);
+        if assume_unverified_coverage {
+            self.coverage_rows_exhaustive(rows, columns, 0)
+        } else {
+            self.coverage_rows_proven(rows, columns)
+        }
     }
 
     /// Check the one positional payload accepted by `Some`, `Ok`, and `Err` patterns.
@@ -448,7 +465,7 @@ impl TypeChecker {
             let mut option_variants = HashSet::new();
             let mut has_wildcard = false;
             for arm in arms.iter().filter(|arm| arm.node.guard.is_none()) {
-                self.remove_covered_union_members(&mut remaining, &arm.node.pattern, subject_ty);
+                self.remove_covered_union_members(&mut remaining, &arm.node.pattern, subject_ty, true);
                 if subject_ty.is_option() {
                     self.collect_pattern_coverage(
                         &arm.node.pattern.node,
@@ -499,6 +516,31 @@ impl TypeChecker {
         if !missing.is_empty() {
             self.errors.push(errors::non_exhaustive_match(&missing, span));
         }
+    }
+
+    /// Prove that this one checked pattern covers its subject. Unlike accepting a match, warning that
+    /// later code is unreachable requires a positive coverage result rather than an unknown constructor set.
+    pub(in crate::typechecker) fn pattern_covers_subject(
+        &self,
+        pattern: &Spanned<Pattern>,
+        subject_ty: &ResolvedType,
+    ) -> bool {
+        let (subject_ty, _) = super::borrowed_pattern_subject(subject_ty);
+        if let Some(members) = Self::expected_union_members(subject_ty) {
+            let mut remaining = members.to_vec();
+            self.remove_covered_union_members(&mut remaining, pattern, subject_ty, false);
+            if !remaining.is_empty() {
+                return false;
+            }
+            if subject_ty.is_option() {
+                let mut covered = HashSet::new();
+                let mut has_wildcard = false;
+                self.collect_pattern_coverage(&pattern.node, subject_ty, &mut covered, &mut has_wildcard);
+                return has_wildcard || covered.contains(constructors::as_str(ConstructorId::None));
+            }
+            return true;
+        }
+        self.coverage_rows_proven(vec![vec![Some(&pattern.node)]], std::slice::from_ref(subject_ty))
     }
 
     /// Add the variants covered by a pattern to the match-exhaustiveness accumulator.

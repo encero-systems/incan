@@ -1117,6 +1117,9 @@ impl SourceAccesses<'_, '_> {
         self.expression(condition, false)?;
         let mut reaches = self.block(&branch.then_body)?;
         for (condition, body) in &branch.elif_branches {
+            let Condition::Expr(condition) = condition else {
+                return Err("source access requires expression conditions");
+            };
             self.expression(condition, false)?;
             reaches |= self.block(body)?;
         }

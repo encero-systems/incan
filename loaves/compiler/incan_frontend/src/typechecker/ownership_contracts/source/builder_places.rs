@@ -370,9 +370,11 @@ impl Builder<'_> {
         }
         for (condition, body) in &branch.elif_branches {
             self.restore_carrier_state(&fallthrough);
-            remaining = self.expression(condition, remaining, false)?;
+            let (then_input, next, scoped_bindings) = self.condition(condition, remaining)?;
+            remaining = next;
             fallthrough = self.carrier_state();
-            let continuing = self.block(body, remaining.clone())?;
+            let continuing = self.block(body, then_input)?;
+            self.leave_pattern_bindings(&scoped_bindings);
             if !continuing.is_empty() {
                 ends.push(self.carrier_state());
             }

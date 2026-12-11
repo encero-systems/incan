@@ -253,10 +253,19 @@ impl<'a> Parser<'a> {
                 "Expected '=' after let pattern in control-flow condition",
             )?;
             let value = self.expression()?;
+            if allow_pattern_alternation && self.check_keyword(KeywordId::If) {
+                return Err(Self::combined_let_condition(self.current_span()));
+            }
             Ok(Condition::Let { pattern, value })
         } else {
             Ok(Condition::Expr(self.expression()?))
         }
+    }
+
+    /// Explain how to attach another condition to a pattern test.
+    fn combined_let_condition(span: Span) -> CompileError {
+        CompileError::syntax("`let` must be the whole condition of a branch".to_string(), span)
+            .with_hint("Put the extra condition in a nested `if`, or use a `match` arm with a guard")
     }
 
     /// Return whether a parsed pattern contains an alternation at any nested level.
@@ -286,24 +295,9 @@ impl<'a> Parser<'a> {
         let then_body = self.block()?;
         self.expect(&TokenKind::Dedent, "Expected dedent after if body")?;
 
-        if matches!(condition, Condition::Let { .. })
-            && (self.check_keyword(KeywordId::Elif) || self.check_keyword(KeywordId::Else))
-        {
-            let branch = if self.check_keyword(KeywordId::Elif) {
-                "`elif`"
-            } else {
-                "`else`"
-            };
-            return Err(CompileError::syntax(
-                format!("`if let` does not support {branch} branches"),
-                self.current_span(),
-            )
-            .with_hint("Use `match` when the non-match case matters"));
-        }
-
         let mut elif_branches = vec![];
         while self.match_token(&TokenKind::Keyword(KeywordId::Elif)) {
-            let elif_condition = self.expression()?;
+            let elif_condition = self.control_flow_condition(true)?;
             self.expect(
                 &TokenKind::Punctuation(PunctuationId::Colon),
                 "Expected ':' after elif condition",

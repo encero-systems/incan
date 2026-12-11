@@ -1,0 +1,29 @@
+# behavior: Each branch after one covering pattern is warned about, and refutable or terminal patterns do not warn (#1243)
+# cli-commands:
+#   check src/main.incn
+# expect-stderr-contains:
+#   INCAN-T0101
+
+def covered(value: Option[int], flag: bool) -> None:
+    if flag:
+        pass
+    elif let Some(_) | None = value:
+        pass
+    elif flag:
+        pass
+    else:
+        pass
+
+
+def refutable(value: Option[int]) -> None:
+    if let Some(0) = value:
+        pass
+    elif let None = value:
+        pass
+    else:
+        pass
+
+
+def terminal(value: int) -> None:
+    if let _ = value:
+        pass

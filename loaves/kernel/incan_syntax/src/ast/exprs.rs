@@ -775,6 +775,28 @@ pub enum Pattern {
     Or(Vec<Spanned<Pattern>>),
 }
 
+impl Spanned<Pattern> {
+    /// Visit each written name binding, including bindings inside destructuring and alternatives.
+    pub fn visit_bindings(&self, visit: &mut impl FnMut(&str, Span)) {
+        match &self.node {
+            Pattern::Binding(name) | Pattern::MutBinding(name) => visit(name, self.span),
+            Pattern::Constructor(_, args) => {
+                for arg in args {
+                    let (PatternArg::Positional(inner) | PatternArg::Named(_, inner)) = arg;
+                    inner.visit_bindings(visit);
+                }
+            }
+            Pattern::Tuple(items) | Pattern::Or(items) => {
+                for item in items {
+                    item.visit_bindings(visit);
+                }
+            }
+            Pattern::Group(inner) => inner.visit_bindings(visit),
+            Pattern::Wildcard | Pattern::Literal(_) => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct IfExpr {
     /// Condition that decides whether the `then` body executes.

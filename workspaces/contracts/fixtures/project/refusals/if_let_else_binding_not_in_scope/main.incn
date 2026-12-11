@@ -1,0 +1,20 @@
+# behavior: A pattern binding is refused outside its branch, with a related location at the pattern (#1243)
+# cli-commands:
+#   check src/main.incn
+#   check src/later_branch.incn
+#   check src/after_chain.incn
+#   check src/compound.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Unknown symbol 'branch_value'
+#   exists only in this branch's body
+# expect-stderr-once:
+#   type error:
+
+def choose(value: Option[int]) -> None:
+    if false:
+        pass
+    elif let Some(branch_value) = value:
+        println(branch_value)
+    else:
+        println(branch_value)

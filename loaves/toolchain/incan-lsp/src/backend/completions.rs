@@ -7,7 +7,7 @@ use super::{
     collect_import_aliases, collection_helpers, collections, constructors, declaration_active_for_lsp, decorators,
     enum_completion_detail, enum_variant_completion_detail, enum_variant_completion_label, format_function_signature,
     format_partial_decl_signature, format_property_signature, format_type, keywords, loaves, position_to_offset,
-    resolve_decorator_path, rust_item_kind_label, scoped_symbol_completion_detail,
+    resolve_decorator_path, rust_item_kind_label, scoped_symbol_completion_detail, scoped_symbol_context_at_offset,
 };
 use crate::diagnostics::source_index;
 
@@ -334,7 +334,32 @@ pub(super) fn push_contextual_completions(
         );
     }
     if let Some(offset) = position_to_offset(&doc.source, position) {
-        for symbol in active_scoped_symbol_completions(ast, &doc.library_imported_dsl_surfaces, offset) {
+        let context = scoped_symbol_context_at_offset(ast, offset);
+        let occurrences = &doc.checked_identities.occurrences;
+        for pattern in context.branch_patterns.iter().rev() {
+            let first = occurrences.partition_point(|occurrence| occurrence.span.start < pattern.start);
+            for occurrence in occurrences[first..]
+                .iter()
+                .take_while(|occurrence| occurrence.span.start < pattern.end)
+            {
+                let identity = &occurrence.identity;
+                let declaration = identity.declaration_span;
+                if identity.kind == incan_semantics_core::SemanticSourceTargetKind::Local
+                    && pattern.start <= declaration.start
+                    && declaration.end <= pattern.end
+                {
+                    push_completion(
+                        items,
+                        seen,
+                        &identity.declaration_name,
+                        CompletionItemKind::VARIABLE,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        for symbol in active_scoped_symbol_completions(ast, &doc.library_imported_dsl_surfaces, offset, &context) {
             push_completion(
                 items,
                 seen,

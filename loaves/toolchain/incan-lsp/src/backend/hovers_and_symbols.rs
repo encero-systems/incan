@@ -226,7 +226,7 @@ pub(super) fn resolved_value_hover(
         });
     }
     if let Some((ident, span)) = &identifier
-        && let Some(markdown) = unchecked_lookup_hover(&doc.source, &doc.value_types, ident, *span)
+        && let Some(markdown) = unchecked_lookup_hover(&doc.source, doc, ident, *span)
     {
         return Some(ResolvedValueHover::Ready(source_markdown_hover(
             &doc.source,
