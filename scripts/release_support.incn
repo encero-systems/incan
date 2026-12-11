@@ -756,17 +756,17 @@ pub def run_reserved_steps(
     jobs: int,
     memory: int,
     timings: Path,
-) -> Result[list[int], str]:
+) -> Result[list[str], str]:
     """
-    Run every child within count and memory budgets, retain each wall duration, and return failed positions.
+    Run every child within count and memory budgets and retain each wall duration and any failure.
 
     A reservation larger than the available memory still runs when it is the only active child. Unknown memory, encoded
-    as zero, leaves the positive job count as the bound. Every child keeps its own file-backed output through `Step`.
+    as zero, leaves the positive job count as the bound. Failures name each cause and log in the original plan order.
     """
     reservations = [item.reservation for item in planned]
     mut waiting = [index for index in range(len(planned))]
     mut active: list[RunningStep] = []
-    mut failed: list[int] = []
+    mut failed: Dict[int, str] = {}
     while len(waiting) > 0 or len(active) > 0:
         chosen = reserved_admitted(reservations, waiting, [item.reservation for item in active], jobs, memory)
         for index in chosen:
@@ -793,7 +793,9 @@ pub def run_reserved_steps(
                     finish_step_trace(item.trace, item.span)?
                     append_timing(timings, item.name, item.started.elapsed().as_secs_f64())?
                     if not status.success():
-                        failed.append(item.position)
+                        failed[item.position] = reserved_failure(
+                            f"{item.name} failed with status {status_code(status)}", planned[item.position].child.log,
+                        )
                 None =>
                     if item.timeout_seconds > 0 and item.started.elapsed().as_secs() >= item.timeout_seconds:
                         termination = terminate_release_process_tree(int(item.child.borrow().id()))
@@ -804,13 +806,23 @@ pub def run_reserved_steps(
                         require_release_termination(termination, reap_error)?
                         finish_step_trace(item.trace, item.span)?
                         append_timing(timings, item.name, item.started.elapsed().as_secs_f64())?
-                        failed.append(item.position)
+                        failed[item.position] = reserved_failure(
+                            f"{item.name} timed out after {item.timeout_seconds}s", planned[item.position].child.log,
+                        )
                     else:
                         running.append(item)
         if len(running) == len(active):
             sleep(Duration.from_millis(20))
         active = running
-    return Ok(sorted(failed))
+    return Ok([failed[position] for position in sorted([position for position in failed.keys()])])
+
+
+def reserved_failure(reason: str, log: Path) -> str:
+    """Keep the observed reason even if the child produced no output."""
+    tail = log_tail(log)
+    if tail == "":
+        return f"{reason}; log: {log.0}"
+    return f"{reason}; log: {log.0}\n{tail}"
 
 
 pub def reserved_admitted(

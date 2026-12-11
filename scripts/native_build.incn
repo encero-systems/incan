@@ -925,12 +925,7 @@ def require_reserved_success(context: NativeContext, planned: list[ReservedStep]
     failed = run_reserved_steps(planned, context.jobs, context.memory, context.timings)?
     if len(failed) == 0:
         return Ok(None)
-    mut details: list[str] = []
-    for index in failed:
-        details.append(
-            f"{planned[index].child.name}: {planned[index].child.log.0}\n{log_tail(planned[index].child.log)}",
-        )
-    return Err("native build failures:\n" + "\n".join(details))
+    return Err("native build failures:\n" + "\n".join(failed))
 
 
 def complete_build_plan(plan: NativeBuildPlan) -> Result[Path, str]:

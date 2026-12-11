@@ -16,7 +16,9 @@ from native_build import (
     tool_build_plan,
 )
 
-from release_support import STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReleaseTrace
+from release_support import (
+    STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReleaseTrace, ReservedStep, Step, run_reserved_steps,
+)
 from check_support import io_result, json_result, make_directory, read, required_text, write
 
 const GIB: int = 1073741824
@@ -53,6 +55,33 @@ else
   end
 end
 """
+
+
+def test_reserved_release_steps_report_deadlines_and_exit_statuses() -> Result[None, str]:
+    """Keep a silent child's deadline distinct from an ordinary failure, in plan order (#3751)."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = directory.path()
+    timeout_log = root.joinpath("timeout.log")
+    exit_log = root.joinpath("exit.log")
+    timed_out = Step(
+        name="support-tool-build", executable="/bin/sleep", arguments=["5"], environment={},
+        remove_environment=[], directory=None, log=timeout_log, timeout_seconds=1,
+    )
+    exited = Step(
+        name="other-build", executable="/bin/sh", arguments=["-c", "echo diagnostic >&2; exit 7"], environment={},
+        remove_environment=[], directory=None, log=exit_log, timeout_seconds=30,
+    )
+    failures = run_reserved_steps(
+        [ReservedStep(child=timed_out, reservation=1), ReservedStep(child=exited, reservation=1)],
+        2, 0, root.joinpath("timings.tsv"),
+    )?
+    details = "\n".join(failures)
+    assert len(failures) == 2, details
+    assert failures[0] == f"support-tool-build timed out after 1s; log: {timeout_log.0}", details
+    assert failures[1].startswith(f"other-build failed with status 7; log: {exit_log.0}"), details
+    assert "diagnostic" in failures[1], details
+    return Ok(None)
+
 
 
 def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_read() -> Result[None, str]:

@@ -643,7 +643,6 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
     output = installation.run.joinpath("rust-tests")
     make_directory(output)?
     mut planned: list[ReservedStep] = []
-    mut projects: list[str] = []
     environment = builder_environment(installation, release_builder_bakery())
     manifests = sorted(
         [path.0 for path in io_result(installation.root.joinpath("loaves").rglob("loaf.toml"))?],
@@ -656,7 +655,6 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         project = manifest.parent()
         relative = project.0[len(installation.root.0) + 1:]
         label = relative.replace("/", "-")
-        projects.append(relative)
         planned.append(
             ReservedStep(
                 child=Step(
@@ -681,8 +679,8 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         installation.run.joinpath("rust-facet-timings.tsv"),
     )?
     if len(failed) > 0:
-        return Err("Rust facet test failures: " + ", ".join([projects[index] for index in failed]))
-    return Ok(len(projects))
+        return Err("Rust facet test failures:\n" + "\n".join(failed))
+    return Ok(len(planned))
 
 
 def run_driver_integration(installation: Installation) -> Result[None, str]:
