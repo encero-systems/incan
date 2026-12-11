@@ -101,6 +101,12 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         }
         return Ok(call);
     }
+    if call.uses_callable_parameter() {
+        if !version.has_callable_inputs() {
+            return Err("callable parameter operands require the callable input record".into());
+        }
+        return Ok(call);
+    }
     if call.uses_associated_operands() {
         if !version.has_aggregate_operands() {
             return Err("associated callable operands require the typed boundary record".into());

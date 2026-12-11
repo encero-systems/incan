@@ -108,6 +108,19 @@ impl NativeCallFacts {
             && self.defaults.is_empty()
     }
 
+    /// Whether a checked call supplies arguments through a function-valued parameter's own storage.
+    pub fn uses_callable_parameter(&self) -> bool {
+        self.target.kind == SemanticSourceTargetKind::Parameter
+            && matches!(
+                self.target.origin,
+                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
+            )
+            && self.arguments.is_empty()
+            && self.receiver.is_some()
+            && !self.operands.is_empty()
+            && self.defaults.is_empty()
+    }
+
     /// Determine whether the checked selector uses source operands beyond the original Rust-item format.
     pub fn uses_source_boundary(&self) -> bool {
         (!self.operands.is_empty() || !self.defaults.is_empty())
@@ -128,7 +141,9 @@ impl NativeCallFacts {
 
     /// The projected receiver, when the checked method named one before its ordinary arguments.
     pub fn receiver_operand(&self) -> Option<&NativeOperandFacts> {
-        self.receiver
+        (self.target.kind == SemanticSourceTargetKind::Method)
+            .then_some(self.receiver)
+            .flatten()
             .and_then(|_| self.operands.first().filter(|operand| operand.parameter == 0))
     }
 

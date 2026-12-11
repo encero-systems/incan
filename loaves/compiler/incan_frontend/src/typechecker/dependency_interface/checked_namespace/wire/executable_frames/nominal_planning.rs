@@ -3,10 +3,10 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, CloneReceiverStep, ClosureFrameFacts,
-    CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts,
-    GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
-    encode_nominal_frame_atoms,
+    CallableArgumentFacts, CallableArgumentSource, CheckedSequenceRead, CheckedTextInput, CloneCallFacts,
+    CloneReceiverStep, ClosureFrameFacts, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead,
+    FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
+    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -46,6 +46,19 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .native_calls
+            .iter()
+            .any(NativeCallFacts::uses_callable_parameter)
+            || frame
+                .demands
+                .callable_arguments
+                .iter()
+                .any(|argument| matches!(argument.source, CallableArgumentSource::Local(_)))
+    }) {
+        NominalFrameVersion::CallableInputs
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .native_calls
@@ -569,13 +582,11 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             .callable_arguments
             .windows(2)
             .any(|pair| pair[0].statement > pair[1].statement)
-        || demands.callable_arguments.iter().any(|argument| {
-            argument.source >= argument.statement
-                || demands
-                    .closures
-                    .binary_search_by_key(&argument.source, ClosureFrameFacts::root_statement)
-                    .ok()
-                    .is_none_or(|position| !demands.closures[position].branches.is_empty())
+        || demands.callable_arguments.iter().any(|argument| match argument.source {
+            CallableArgumentSource::Local(slot) => invalid(slot),
+            CallableArgumentSource::Closure(source) => source >= argument.statement
+                || demands.closures.binary_search_by_key(&source, ClosureFrameFacts::root_statement)
+                    .ok().is_none_or(|position| !demands.closures[position].branches.is_empty()),
         })
         || demands
             .storage
@@ -720,12 +731,15 @@ fn project_callable_argument(argument: &CallableArgumentFacts) -> Cell {
         argument.start.project(),
         encode_incan_symbol_identity(&argument.target).project(),
         argument.slot.project(),
-        argument.source.project(),
+        match argument.source {
+            CallableArgumentSource::Closure(position) => position.project(),
+            CallableArgumentSource::Local(slot) => Cell::Some(Box::new(slot.project())),
+        },
     ])
 }
 
 /// Restore the exact callable site and checked target used to select its argument ABI.
-fn restore_callable_argument(value: Cell) -> Result<CallableArgumentFacts, String> {
+fn restore_callable_argument(value: Cell, version: NominalFrameVersion) -> Result<CallableArgumentFacts, String> {
     let Cell::Tuple(fields) = value else {
         return Err("invalid namespace callable argument".into());
     };
@@ -737,7 +751,10 @@ fn restore_callable_argument(value: Cell) -> Result<CallableArgumentFacts, Strin
         start: usize::restore(start)?,
         target: restore_identity(&String::restore(target)?)?,
         slot: usize::restore(slot)?,
-        source: usize::restore(source)?,
+        source: match source {
+            Cell::Some(slot) if version.has_callable_inputs() => CallableArgumentSource::Local(usize::restore(*slot)?),
+            other => CallableArgumentSource::Closure(usize::restore(other)?),
+        },
     })
 }
 
@@ -978,7 +995,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
                 .collect::<Result<_, _>>()?,
             arguments
                 .into_iter()
-                .map(restore_callable_argument)
+                .map(|argument| restore_callable_argument(argument, version))
                 .collect::<Result<_, _>>()?,
         )
     } else {

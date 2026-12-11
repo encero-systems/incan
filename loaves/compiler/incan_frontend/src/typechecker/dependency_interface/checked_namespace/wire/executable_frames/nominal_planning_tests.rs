@@ -122,7 +122,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         start: 19,
         target: canonical,
         slot: 2,
-        source: 2,
+        source: super::CallableArgumentSource::Closure(2),
     });
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(encoded.starts_with(b"NSNT\x07"));

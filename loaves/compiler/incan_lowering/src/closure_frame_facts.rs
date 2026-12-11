@@ -7,7 +7,8 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts,
+    CallableArgumentFacts, CallableArgumentSource, ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource,
+    ClosureFrameFacts,
 };
 
 use crate::call_arguments::has_defaulted_slots;
@@ -57,8 +58,7 @@ impl Projection {
                 args,
                 ..
             } => {
-                if !self.live.is_empty()
-                    && let Callee::Function(CallableTarget::Named(target)) = callee
+                if let Callee::Function(CallableTarget::Named(target)) = callee
                     && target.builtin.is_none()
                     && let Some(identity) = &target.canonical
                     && !has_defaulted_slots(&target.binding)
@@ -72,7 +72,7 @@ impl Projection {
                                 if let Some(Operand::Place(read)) = element.as_one()
                                     && read.place.projection.is_empty()
                                     && let Some(local) = read.place.local_id()
-                                    && let Some(&source) = self.live.get(&local.index())
+                                    && let Some(source) = self.argument_source(owner, local.index(), rust)
                                 {
                                     self.arguments.push(CallableArgumentFacts {
                                         statement: position,
@@ -96,6 +96,27 @@ impl Projection {
             StatementKind::Expr { .. } => {}
             _ => self.live.clear(),
         }
+    }
+
+    /// Lend a live closure source or a checked whole local with an independent function-pointer representation.
+    fn argument_source(&self, owner: &Body, local: usize, rust: bool) -> Option<CallableArgumentSource> {
+        if let Some(&source) = self.live.get(&local) {
+            return Some(CallableArgumentSource::Closure(source));
+        }
+        let binding = owner.locals.get(local)?;
+        if !matches!(binding.ty, IncanType::Function { .. })
+            || owner
+                .callable_representation
+                .as_ref()
+                .is_some_and(|representation| representation.closure_holding_locals.contains(&binding.id))
+        {
+            return None;
+        }
+        if rust && binding.origin == LocalOrigin::Temporary {
+            // A temporary from a native expression is not automatically a concrete function pointer.
+            return None;
+        }
+        Some(CallableArgumentSource::Local(local))
     }
 }
 

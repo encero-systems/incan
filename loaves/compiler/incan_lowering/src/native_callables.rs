@@ -3,7 +3,7 @@
 use incan_mir_plan_native::{EnumDeclaration, PlanType};
 use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, BoundArgument, LoafCallable};
 
-use internal_models_native::namespace_nominal_records::{FrameDemandFacts, NativeCallFacts};
+use internal_models_native::namespace_nominal_records::{CallableArgumentSource, FrameDemandFacts, NativeCallFacts};
 
 use crate::frame::Builder;
 use crate::frame_collection_uses::selected_field_type;
@@ -69,29 +69,22 @@ pub(crate) fn declares_pointer_callbacks(
         let Some(argument) = argument else {
             return Ok(false);
         };
-        let site = facts
-            .closures
-            .iter()
-            .find(|site| site.branches.is_empty() && site.statement == argument.source);
-        let Some(site) = site else {
-            return Ok(false);
+        let source = match argument.source {
+            CallableArgumentSource::Local(local) => selected_field_type(frame, local, &[], intrinsics)?,
+            CallableArgumentSource::Closure(statement) => {
+                let site = facts
+                    .closures
+                    .iter()
+                    .find(|site| site.branches.is_empty() && site.statement == statement);
+                let Some(site) = site else {
+                    return Ok(false);
+                };
+                if !site.captures.is_empty() || site.requires_owned_environment() {
+                    return Ok(false);
+                }
+                selected_field_type(frame, site.destination, &[], intrinsics)?
+            }
         };
-        if !site.captures.is_empty()
-            || site.requires_owned_environment()
-            || frame
-                .body
-                .callable_representation
-                .as_ref()
-                .is_some_and(|representation| {
-                    representation
-                        .closure_holding_locals
-                        .iter()
-                        .any(|local| local.index() == site.destination)
-                })
-        {
-            return Ok(false);
-        }
-        let source = selected_field_type(frame, site.destination, &[], intrinsics)?;
         let Some(destination @ PlanType::FunctionPointer(signature)) = parameters.get(parameter) else {
             return Ok(false);
         };

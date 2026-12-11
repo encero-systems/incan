@@ -2,7 +2,9 @@
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type};
 use incan_semantics_core::SemanticSourceTargetKind;
-use incan_semantics_core::body_ir::{AggregateKind, ArgumentBinding, Body, Rvalue, Statement, StatementKind};
+use incan_semantics_core::body_ir::{
+    AggregateKind, ArgumentBinding, ArgumentElement, Body, LocalCallableTarget, Place, Rvalue, Statement, StatementKind,
+};
 use internal_models_native::namespace_nominal_records::{
     CheckedTextInput, CollectionCallFacts, CollectionCallKind, NativeCallFacts, NativeOperandFacts,
 };
@@ -239,6 +241,74 @@ pub(crate) fn declare_projected_return(
         declare_retained_operand(frame, input, &result, intrinsics, span, externals, effects)?;
     }
     Ok(())
+}
+
+/// Record a call on an exact checked function-valued parameter and its written operand slots.
+pub(crate) fn checked_callable_input(
+    body: &Body,
+    call: &LocalCallableTarget,
+    elements: &[ArgumentElement],
+    destination: Option<&Place>,
+    start: usize,
+) -> Option<NativeCallFacts> {
+    let receiver = whole_slot(&call.operand.place)?;
+    let local = body.locals.get(receiver)?;
+    if !matches!(local.ty, incan_semantics_core::IncanType::Function { .. })
+        || !body.params.iter().any(|parameter| parameter.local == local.id)
+        || crate::call_arguments::has_defaulted_slots(&call.binding)
+    {
+        return None;
+    }
+    let identity = local.identity.as_deref()?;
+    let operands = crate::frame_native_operands::checked_native_operands(body, &call.binding, elements);
+    if operands.is_empty() {
+        return None;
+    }
+    Some(NativeCallFacts {
+        target: identity.clone(),
+        arguments: Vec::new(),
+        receiver: Some(receiver),
+        result: destination.and_then(whole_slot),
+        operands,
+        defaults: Vec::new(),
+        start,
+    })
+}
+
+/// Prepare arguments of a function-valued parameter through its full checked input signature.
+pub(crate) fn declare_callable_input(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let slot = call.receiver.ok_or("checked callable input lost its parameter")?;
+    let local = frame
+        .body
+        .locals
+        .get(slot)
+        .ok_or("checked callable input lost its local")?;
+    if local.identity.as_deref() != Some(&call.target)
+        || !frame.body.params.iter().any(|parameter| parameter.local == local.id)
+    {
+        return Err("invalid checked callable input identity".into());
+    }
+    let carrier = selected_field_type(frame, slot, &[], intrinsics)?;
+    let signature = crate::closures::callable_signature(&carrier)?;
+    let (_, inputs) = signature
+        .split_last()
+        .ok_or("invalid checked callable input signature")?;
+    crate::frame_native_operands::declare_native_operands(
+        frame,
+        &call.operands,
+        inputs,
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )
 }
 
 /// Whether the selector denotes source constructor fields rather than callable parameters.

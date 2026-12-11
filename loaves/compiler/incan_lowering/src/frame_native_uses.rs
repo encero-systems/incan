@@ -6,15 +6,15 @@ use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, ExternalFunctio
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, ExternalUseOrder, FrameDemandFacts, FrameStorageFacts, NativeCallFacts, RuntimeCallFacts,
-    StaticFieldWriteFacts,
+    CallableArgumentFacts, CallableArgumentSource, ExternalUseOrder, FrameDemandFacts, FrameStorageFacts,
+    NativeCallFacts, RuntimeCallFacts, StaticFieldWriteFacts,
 };
 
 use super::{CheckedFrameLocals, FrameDeclaration, FrameSelection, frame_local_storage};
 use crate::call_arguments::declare_call_parameter_type;
 use crate::callable_values::CallableView;
 use crate::checked_values::indexed_location;
-use crate::closure_evaluator::{BorrowedArgumentFrame, LiftedDeclaration};
+use crate::closure_evaluator::{BorrowedArgumentFrame, LiftedDeclaration, PointerCallableFrame};
 use crate::closures::{callable_signature, function_pointer_storage};
 use crate::foreign_calls::checked_foreign_declaration;
 use crate::frame_collection_uses::declare_collection_call;
@@ -97,7 +97,7 @@ impl FrameSelection<'_> {
         let callable_arguments = demands.map_or(native.authored_callables.arguments.as_slice(), |facts| {
             facts.callable_arguments.as_slice()
         });
-        if demands.is_none() && sites.is_empty() {
+        if demands.is_none() && sites.is_empty() && callable_arguments.is_empty() {
             declaration.authored_storage = authored_storage;
             return Ok(externals);
         }
@@ -167,15 +167,11 @@ impl FrameSelection<'_> {
                         .is_none_or(|next| argument.statement < next.root_statement())
                 }) {
                     let Some(argument) = arguments.next() else { break };
-                    let source = sites
-                        .binary_search_by_key(&argument.source, |source| source.root_statement())
-                        .ok()
-                        .and_then(|position| sites.get(position))
-                        .filter(|source| source.branches.is_empty());
-                    if let Some(carrier) = source.and_then(|source| final_carriers.get(&(source.destination + 1))) {
-                        self.declare_callable_argument(declaration, argument, carrier, intrinsics)?;
-                    }
+                    self.declare_selected_callable_argument(declaration, argument, sites, &final_carriers, intrinsics)?;
                 }
+            }
+            for argument in arguments {
+                self.declare_selected_callable_argument(declaration, argument, sites, &final_carriers, intrinsics)?;
             }
             declaration.locals = Some(CheckedFrameLocals {
                 types,
@@ -185,6 +181,36 @@ impl FrameSelection<'_> {
         }
         declaration.authored_storage = authored_storage;
         Ok(externals)
+    }
+
+    /// Lend the argument's actual evaluator carrier or its checked independent pointer storage.
+    fn declare_selected_callable_argument(
+        &self,
+        declaration: &mut FrameDeclaration,
+        argument: &CallableArgumentFacts,
+        sites: &[internal_models_native::namespace_nominal_records::ClosureFrameFacts],
+        carriers: &BTreeMap<usize, PlanType>,
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<(), String> {
+        match argument.source {
+            CallableArgumentSource::Local(slot) => {
+                let carrier = crate::frame_collection_uses::selected_field_type(self, slot, &[], intrinsics)?;
+                if crate::closures::callable_copy_type(&carrier) {
+                    self.declare_callable_argument(declaration, argument, &carrier, intrinsics)?;
+                }
+            }
+            CallableArgumentSource::Closure(source) => {
+                let site = sites
+                    .binary_search_by_key(&source, |site| site.root_statement())
+                    .ok()
+                    .and_then(|position| sites.get(position))
+                    .filter(|site| site.branches.is_empty());
+                if let Some(carrier) = site.and_then(|site| carriers.get(&(site.destination + 1))) {
+                    self.declare_callable_argument(declaration, argument, carrier, intrinsics)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Declare the borrowed envelope only when the exact checked target requires a call-owned callable input.
@@ -216,14 +242,16 @@ impl FrameSelection<'_> {
         let PlanType::ExclusiveClosure(signature) = expected else {
             return Ok(());
         };
-        if !matches!(
-            carrier,
-            PlanType::Closure(_) | PlanType::ExclusiveClosure(_) | PlanType::BorrowingClosure(_)
-        ) || callable_signature(carrier)? != signature
+        let pointer = crate::closures::callable_copy_type(carrier);
+        if !(pointer
+            || matches!(
+                carrier,
+                PlanType::Closure(_) | PlanType::ExclusiveClosure(_) | PlanType::BorrowingClosure(_)
+            ))
+            || callable_signature(carrier)? != signature
         {
             return Ok(());
         }
-        let view = CallableView::declare(carrier.clone(), &signature)?;
         let span = indexed_location(
             &declaration.line_starts,
             &HirSourceSpan::new(argument.start, argument.start),
@@ -234,6 +262,16 @@ impl FrameSelection<'_> {
             HelperSite::Statement(argument.statement).suffix(),
             HelperSite::Input(argument.slot).suffix(),
         );
+        let view = if pointer {
+            let frame = PointerCallableFrame::declare(declaration.native_owner(), &site, &signature, &span)?;
+            declaration.helpers.extend([
+                LiftedDeclaration::PointerForwarder(frame.evaluator),
+                LiftedDeclaration::Constructor(frame.constructor),
+            ]);
+            CallableView::declare(PlanType::Closure(signature.clone()), &signature)?
+        } else {
+            CallableView::declare(carrier.clone(), &signature)?
+        };
         let borrowed = BorrowedArgumentFrame::declare(
             declaration.native_owner(),
             &site,
@@ -657,6 +695,16 @@ impl FrameSelection<'_> {
         facts: Option<&FrameDemandFacts>,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
+        if call.uses_callable_parameter() {
+            return crate::frame_source_operands::declare_callable_input(
+                self,
+                call,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            );
+        }
         if call.uses_variant_operands() {
             return crate::frame_source_operands::declare_variant_operands(
                 self,
@@ -805,7 +853,10 @@ impl FrameSelection<'_> {
             return Ok(None);
         };
         // These ABIs require additional selections at the call's checked operand or trait boundary.
-        if !declaration.type_parameters.is_empty() || declaration.declaration_frame().is_some() {
+        if !declaration.type_parameters.is_empty()
+            || declaration.declaration_frame().is_some()
+            || !declaration.native_callable_parameters.is_empty() && facts.is_none()
+        {
             return Ok(None);
         }
         let resolve = |ty: &IncanType| {

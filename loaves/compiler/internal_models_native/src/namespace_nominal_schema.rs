@@ -208,7 +208,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::StaticCollectionReads
         | NominalFrameVersion::ConstructorDefaults
         | NominalFrameVersion::CheckedPayloads
-        | NominalFrameVersion::OwnedBoundaries => (
+        | NominalFrameVersion::OwnedBoundaries
+        | NominalFrameVersion::CallableInputs => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -217,6 +218,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::ConstructorDefaults => "incan.compiler.namespace-nominal-frames/41",
                 NominalFrameVersion::CheckedPayloads => "incan.compiler.namespace-nominal-frames/42",
                 NominalFrameVersion::OwnedBoundaries => "incan.compiler.namespace-nominal-frames/43",
+                NominalFrameVersion::CallableInputs => "incan.compiler.namespace-nominal-frames/44",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

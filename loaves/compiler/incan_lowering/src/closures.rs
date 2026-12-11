@@ -512,63 +512,102 @@ fn forwarded_input(ty: &PlanType, local: i64, span: &SourceSpan) -> Operand {
     }
 }
 
-/// Forward a copied function pointer and its inputs through a closure's lifted body.
-pub fn pointer_forwarder(name: &str, signature: &[PlanType], span: &SourceSpan) -> Function {
-    let pointer = PlanType::FunctionPointer(signature.to_vec());
-    let result = signature[signature.len() - 1].clone();
-    let mut locals = vec![
-        Local {
-            ty: result.clone(),
-            span: span.clone(),
-        },
-        Local {
-            ty: pointer.clone(),
-            span: span.clone(),
-        },
-    ];
-    let mut parameters = vec![Parameter {
-        name: "__incan_pointer".into(),
-        ty: pointer,
-        span: span.clone(),
-    }];
-    let mut operands = Vec::with_capacity(signature.len() - 1);
-    for (index, ty) in signature[..signature.len() - 1].iter().enumerate() {
-        locals.push(Local {
-            ty: ty.clone(),
+/// Declaration of a boxed callable evaluator that forwards through a copied function pointer.
+pub(crate) struct PointerForwarder {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    callee: Callee,
+}
+
+impl PointerForwarder {
+    /// Select the pointer ABI and the packed inputs without emitting a body.
+    pub(crate) fn declare(name: String, signature: &[PlanType], span: &SourceSpan) -> Result<Self, String> {
+        let (result, inputs) = signature
+            .split_last()
+            .ok_or("invalid pointer callback without result")?;
+        let mut parameters = Vec::with_capacity(signature.len());
+        parameters.push(Parameter {
+            name: "__incan_pointer".into(),
+            ty: PlanType::FunctionPointer(signature.to_vec()),
             span: span.clone(),
         });
-        parameters.push(Parameter {
+        parameters.extend(inputs.iter().enumerate().map(|(index, ty)| Parameter {
             name: format!("__incan_argument_{index}"),
             ty: ty.clone(),
             span: span.clone(),
-        });
-        operands.push(forwarded_input(ty, plan_index(index) + 2, span));
-    }
-    let pointer_value = Operand {
-        kind: OperandKind::Copy(plan_place(1, span)),
-        span: span.clone(),
-    };
-    let call = TerminatorKind::Call(
-        Callee {
-            kind: CalleeKind::Value(pointer_value),
+        }));
+        let callee = Callee {
+            kind: CalleeKind::Value(Operand {
+                kind: OperandKind::Copy(plan_place(1, span)),
+                span: span.clone(),
+            }),
             span: span.clone(),
-        },
-        operands,
-        plan_place(0, span),
-        1,
-        Unwind::Continue,
-    );
-    Function::new(
-        name.to_string(),
-        parameters,
-        result,
-        locals,
-        vec![
-            plan_block(Vec::new(), call, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
+        };
+        Ok(Self {
+            name,
+            parameters,
+            result: result.clone(),
+            callee,
+        })
+    }
+
+    /// Lend the pointer evaluator’s native parameters and result before the function value is lowered.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.callee.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: &[],
+            rust_items: &[],
+            future_callee: None,
+        }
+    }
+
+    /// Emit the forwarding evaluator when the owning checked body reaches its callable argument.
+    pub(crate) fn lower(self) -> Function {
+        let Self {
+            name,
+            parameters,
+            result,
+            callee,
+        } = self;
+        let span = callee.span.clone();
+        let mut locals = Vec::with_capacity(parameters.len() + 1);
+        locals.push(Local {
+            ty: result.clone(),
+            span: span.clone(),
+        });
+        locals.extend(parameters.iter().map(|parameter| Local {
+            ty: parameter.ty.clone(),
+            span: span.clone(),
+        }));
+        let operands = parameters[1..]
+            .iter()
+            .enumerate()
+            .map(|(index, parameter)| forwarded_input(&parameter.ty, plan_index(index) + 2, &span))
+            .collect();
+        let call = TerminatorKind::Call(callee, operands, plan_place(0, &span), 1, Unwind::Continue);
+        Function::new(
+            name,
+            parameters,
+            result,
+            locals,
+            vec![
+                plan_block(Vec::new(), call, &span),
+                plan_block(Vec::new(), TerminatorKind::Return, &span),
+            ],
+            span,
+        )
+    }
 }
 
 /// The synchronous evaluator of a call-owned envelope that lends a checked callable input.

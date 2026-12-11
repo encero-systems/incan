@@ -8,7 +8,7 @@ use crate::OrdinaryFrameSignature;
 use crate::checked_values::indexed_location;
 use crate::closure_constructor::ClosureConstructor;
 use crate::closure_lifting::lifted_closure_name;
-use crate::closures::{BorrowedCallableForwarder, callable_signature, closure_arguments};
+use crate::closures::{BorrowedCallableForwarder, PointerForwarder, callable_signature, closure_arguments};
 use crate::helper_sites::HelperSite;
 use crate::partial_callables::with_supplied_flags;
 use crate::statements::is_owned_callable;
@@ -21,6 +21,7 @@ pub(crate) enum LiftedDeclaration {
     Evaluator(ClosureEvaluator),
     Constructor(ClosureConstructor),
     BorrowedArgument(BorrowedCallableForwarder),
+    PointerForwarder(PointerForwarder),
     StaticProjection(StaticProjectionForwarder),
     StaticFieldWriter(StaticFieldWriter),
     StaticCollectionRead(GuardedCollectionSignature),
@@ -84,10 +85,39 @@ impl LiftedDeclaration {
             Self::Evaluator(value) => value.signature(),
             Self::Constructor(value) => value.signature(),
             Self::BorrowedArgument(value) => value.signature(),
+            Self::PointerForwarder(value) => value.signature(),
             Self::StaticProjection(value) => value.signature(),
             Self::StaticFieldWriter(value) => value.signature(),
             Self::StaticCollectionRead(value) => value.signature(),
         }
+    }
+}
+
+/// A copied function pointer's exact evaluator and owning constructor.
+pub(crate) struct PointerCallableFrame {
+    pub(crate) evaluator: PointerForwarder,
+    pub(crate) constructor: ClosureConstructor,
+}
+
+impl PointerCallableFrame {
+    /// Declare the site-bound forwarding pair with the ordinary owned callable ABI.
+    pub(crate) fn declare(owner: &str, site: &str, signature: &[PlanType], span: &SourceSpan) -> Result<Self, String> {
+        closure_arguments(signature)?;
+        let name = format!("__incan_pointer_closure_{owner}{site}");
+        let captures = [PlanType::FunctionPointer(signature.to_vec())];
+        let constructor = ClosureConstructor::new(
+            &format!("{name}_new"),
+            &name,
+            &captures,
+            signature,
+            false,
+            span,
+            false,
+            false,
+            false,
+        );
+        let evaluator = PointerForwarder::declare(name, signature, span)?;
+        Ok(Self { evaluator, constructor })
     }
 }
 

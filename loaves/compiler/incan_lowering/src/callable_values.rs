@@ -12,11 +12,9 @@ use incan_semantics_core::body_ir::{
 use crate::call_arguments::{SlotPolicy, ordered_slot_operands};
 use crate::callable_calls::lower_callable_result;
 use crate::checked_values::{partial_flags, place_read, scalar_place};
-use crate::closure_evaluator::BorrowedArgumentFrame;
+use crate::closure_evaluator::{BorrowedArgumentFrame, PointerCallableFrame};
 use crate::closure_lifting::synthesize;
-use crate::closures::{
-    callable_copy_type, callable_signature, closure_arguments, closure_constructor, pointer_forwarder,
-};
+use crate::closures::{callable_copy_type, callable_signature, closure_arguments};
 use crate::computed_statics::unit_operand;
 use crate::frame::{
     Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, retain_invocation_loan,
@@ -490,30 +488,12 @@ fn pointer_callable_owner(
     signature: &[PlanType],
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    closure_arguments(signature)?;
-    let name = format!(
-        "__incan_pointer_closure_{}{}",
-        builder.name,
-        builder.helper_site_suffix()
-    );
-    synthesize(builder, pointer_forwarder(&name, signature, span));
-    let constructor = format!("{name}_new");
-    let captures = [PlanType::FunctionPointer(signature.to_vec())];
-    synthesize(
-        builder,
-        closure_constructor(
-            &constructor,
-            &name,
-            &captures,
-            signature,
-            false,
-            span,
-            false,
-            false,
-            false,
-        ),
-    );
-    let boxed = temporary(builder, PlanType::Closure(signature.to_vec()), span);
+    let frame = PointerCallableFrame::declare(&builder.name, &builder.helper_site_suffix(), signature, span)?;
+    synthesize(builder, frame.evaluator.lower());
+    let environment = frame.constructor.lower();
+    let constructor = environment.name.clone();
+    let boxed = temporary(builder, environment.return_type.clone(), span);
+    synthesize(builder, environment);
     terminate_call(
         builder,
         CalleeKind::Planned(constructor),
