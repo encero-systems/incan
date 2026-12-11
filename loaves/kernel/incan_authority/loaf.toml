@@ -1,0 +1,16 @@
+[project]
+name = "incan_authority"
+version = "0.6.0-dev.15"
+license = "Apache-2.0"
+description = "Canonical declarations and authority decisions shared by the compiler and native runtime"
+private = true
+
+[rust]
+name = "incan_authority"
+type = "lib"
+edition = "2024"
+
+[dependencies]
+hex = { loaf = "crates-io/hex", version = "0.4.3" }
+serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }
+sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }

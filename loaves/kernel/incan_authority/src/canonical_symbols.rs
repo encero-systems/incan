@@ -111,6 +111,23 @@ impl fmt::Display for CanonicalStableDeclarationContext {
 }
 
 impl CanonicalSymbolId {
+    /// Render the declaration's dotted source path, for resolving user policy and displaying diagnostics.
+    ///
+    /// Distinct declarations can have the same spelling. A resolver must report ambiguity and retain the resolved ID.
+    pub fn declaration_path(&self) -> String {
+        let (package, modules) = match &self.origin {
+            SymbolOrigin::Module(path) | SymbolOrigin::RustCrate(path) => (None, path.as_slice()),
+            SymbolOrigin::Package { library, module_path } => (Some(library.as_str()), module_path.as_slice()),
+            SymbolOrigin::Builtin => (None, &[][..]),
+        };
+        package
+            .into_iter()
+            .chain(modules.iter().map(String::as_str))
+            .chain(std::iter::once(self.declaration_name.as_str()))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
     /// Build the identity of a module-level declaration in a project source module.
     ///
     /// Module-level declarations are unique within their origin, so this deliberately takes no scope discriminant.

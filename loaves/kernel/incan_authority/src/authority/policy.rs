@@ -1,0 +1,203 @@
+//! Resolve invocation grant spellings and concrete scope values against checked declarations.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+
+use crate::{CanonicalSymbolId, SemanticSourceTargetKind};
+
+use super::{AuthorityGrantSet, ScopeConstraint, ScopeMatch, ScopedGrant};
+
+/// How a checked scope dimension validates and normalizes a command line or manifest value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeValueKind {
+    /// Literal text matched against the publisher's normalized attribute.
+    Text,
+    /// An exact signed integer, normalized to decimal.
+    Integer,
+    /// The literals `true` and `false`.
+    Boolean,
+    /// A physical filesystem root. The publisher supplies a resolved path underneath it.
+    PhysicalPath,
+}
+
+/// One compiler-checked capability and its publisher's accepted scope dimensions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityGrantDeclaration {
+    /// The compiler's exact declaration identity.
+    pub identity: CanonicalSymbolId,
+    /// Scope keys and their corresponding value rules, derived from the checked declaration.
+    pub scope: BTreeMap<String, ScopeValueKind>,
+}
+
+/// A checked grant declaration or a conflict that prevents it from being named by policy.
+#[derive(Debug, Default)]
+pub struct GrantCatalog(BTreeMap<String, Option<CapabilityGrantDeclaration>>);
+
+/// A policy entry could not be resolved to a complete checked grant.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GrantPolicyError {
+    /// The policy expression has no capability or no named value after a scope separator.
+    InvalidGrant,
+    /// A policy names a capability absent from the selected executable's declarations.
+    UnknownCapability(String),
+    /// Two distinct declarations share this spelling in the selected executable.
+    AmbiguousCapability(String),
+    /// An input to the catalog was not a capability declaration.
+    InvalidDeclaration(String),
+    /// The selected declaration does not define this dimension.
+    UnknownDimension { capability: String, dimension: String },
+    /// The same constraint was supplied more than once for this grant.
+    RepeatedDimension { capability: String, dimension: String },
+    /// A recognized scope value could not be validated or physically resolved.
+    InvalidValue { capability: String, dimension: String },
+}
+
+impl GrantCatalog {
+    /// Index the checked declaration path. Re-exports of the same declaration do not make a spelling ambiguous.
+    pub fn insert(&mut self, declaration: CapabilityGrantDeclaration) -> Result<(), GrantPolicyError> {
+        let path = declaration.identity.declaration_path();
+        if declaration.identity.kind != SemanticSourceTargetKind::Capability {
+            return Err(GrantPolicyError::InvalidDeclaration(path));
+        }
+        match self.0.entry(path) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(Some(declaration));
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if slot.get().as_ref() != Some(&declaration) {
+                    slot.insert(None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve separate policy values. A value may contain comma-separated grants or further dimensions.
+    ///
+    /// Filesystem scope is relative to the supplying policy's directory. Resolve CLI and manifest sources with
+    /// their own directories before constructing the invocation's grant set.
+    pub fn resolve(&self, value: &str, directory: &Path) -> Result<Vec<ScopedGrant>, GrantPolicyError> {
+        let mut terms = value.split(',').map(str::trim_start).peekable();
+        let mut grants = Vec::new();
+        while let Some(term) = terms.next() {
+            let (path, first_scope) = term
+                .split_once(':')
+                .map_or((term, None), |(path, scope)| (path, Some(scope)));
+            if path.is_empty() || path.contains('=') {
+                return Err(GrantPolicyError::InvalidGrant);
+            }
+            let declaration = self.lookup(path)?;
+            let mut dimensions = BTreeSet::new();
+            let mut scope = Vec::new();
+            if let Some(first) = first_scope {
+                scope.push(checked_scope(path, declaration, first, directory, &mut dimensions)?);
+                while terms.peek().is_some_and(|next| scope_continuation(next)) {
+                    if let Some(next) = terms.next() {
+                        scope.push(checked_scope(path, declaration, next, directory, &mut dimensions)?);
+                    }
+                }
+            }
+            grants.push(ScopedGrant {
+                capability: declaration.identity.clone(),
+                scope,
+            });
+        }
+        Ok(grants)
+    }
+
+    /// Resolve a manifest or CLI value set with one physical base directory.
+    pub fn resolve_set(&self, values: &[String], directory: &Path) -> Result<AuthorityGrantSet, GrantPolicyError> {
+        let mut grants = Vec::new();
+        for value in values {
+            grants.extend(self.resolve(value, directory)?);
+        }
+        Ok(grants.into_iter().collect())
+    }
+
+    /// Select exactly one declaration from the retained executable scope.
+    fn lookup(&self, path: &str) -> Result<&CapabilityGrantDeclaration, GrantPolicyError> {
+        match self.0.get(path) {
+            Some(Some(declaration)) => Ok(declaration),
+            Some(None) => Err(GrantPolicyError::AmbiguousCapability(path.to_owned())),
+            None => Err(GrantPolicyError::UnknownCapability(path.to_owned())),
+        }
+    }
+}
+
+/// Distinguish `key=value` continuing a scope from `capability:key=value` starting a grant.
+fn scope_continuation(term: &str) -> bool {
+    term.split_once('=').is_some_and(|(key, _)| !key.contains(':'))
+}
+
+/// Validate a named constraint against its declaration. Policy errors avoid echoing the supplied value.
+fn checked_scope(
+    path: &str,
+    declaration: &CapabilityGrantDeclaration,
+    term: &str,
+    directory: &Path,
+    seen: &mut BTreeSet<String>,
+) -> Result<ScopeConstraint, GrantPolicyError> {
+    let (key, value) = term.split_once('=').ok_or(GrantPolicyError::InvalidGrant)?;
+    let (dimension, kind) = declaration
+        .scope
+        .get_key_value(key)
+        .ok_or_else(|| GrantPolicyError::UnknownDimension {
+            capability: path.to_owned(),
+            dimension: key.to_owned(),
+        })?;
+    if !seen.insert(dimension.clone()) {
+        return Err(GrantPolicyError::RepeatedDimension {
+            capability: path.to_owned(),
+            dimension: dimension.clone(),
+        });
+    }
+    let matcher = scope_value(*kind, value, directory).ok_or_else(|| GrantPolicyError::InvalidValue {
+        capability: path.to_owned(),
+        dimension: dimension.clone(),
+    })?;
+    Ok(ScopeConstraint {
+        dimension: dimension.clone(),
+        matcher,
+    })
+}
+
+/// Convert an authored value to the same representation used to match the publisher's operation.
+fn scope_value(kind: ScopeValueKind, value: &str, directory: &Path) -> Option<ScopeMatch> {
+    match kind {
+        ScopeValueKind::Text => Some(ScopeMatch::Exact(value.to_owned())),
+        ScopeValueKind::Integer => Some(ScopeMatch::Exact(value.parse::<i64>().ok()?.to_string())),
+        ScopeValueKind::Boolean => Some(ScopeMatch::Exact(value.parse::<bool>().ok()?.to_string())),
+        ScopeValueKind::PhysicalPath if value.is_empty() => None,
+        ScopeValueKind::PhysicalPath => {
+            let physical = directory.join(value).canonicalize().ok()?;
+            physical.to_str()?;
+            Some(ScopeMatch::PathWithin(physical))
+        }
+    }
+}
+
+impl fmt::Display for GrantPolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidGrant => f.write_str("expected a capability grant with optional name=value scope"),
+            Self::UnknownCapability(path) => write!(f, "unknown capability `{path}`"),
+            Self::AmbiguousCapability(path) => write!(f, "ambiguous capability `{path}`"),
+            Self::InvalidDeclaration(path) => write!(f, "`{path}` is not a capability declaration"),
+            Self::UnknownDimension { capability, dimension } => {
+                write!(f, "capability `{capability}` has no `{dimension}` scope")
+            }
+            Self::RepeatedDimension { capability, dimension } => {
+                write!(f, "capability `{capability}` repeats the `{dimension}` scope")
+            }
+            Self::InvalidValue { capability, dimension } => {
+                write!(f, "invalid `{dimension}` scope for capability `{capability}`")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GrantPolicyError {}
+
+#[cfg(test)]
+mod tests;

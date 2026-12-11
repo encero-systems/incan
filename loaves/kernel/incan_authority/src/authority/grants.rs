@@ -26,6 +26,26 @@ impl ScopeMatch {
             }
         }
     }
+
+    /// Find a single matcher that accepts exactly the values both of these matchers accept.
+    fn intersect<'a>(&'a self, other: &'a Self) -> Option<&'a Self> {
+        match (self, other) {
+            (Self::Exact(value), _) => other.allows(value).then_some(self),
+            (_, Self::Exact(value)) => self.allows(value).then_some(other),
+            (Self::PathWithin(left), Self::PathWithin(right)) => {
+                if !physical_path(left) || !physical_path(right) {
+                    return None;
+                }
+                if left.starts_with(right) {
+                    Some(self)
+                } else if right.starts_with(left) {
+                    Some(other)
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// Refuse relative paths and unresolved parent components at the decision boundary.
@@ -109,6 +129,48 @@ impl AuthorityGrantSet {
                 .any(|scope| scope.iter().all(|constraint| constraint.allows(request)))
         })
     }
+
+    /// Expand alternatives shared by both sources, retaining every dimension required by either side.
+    pub(super) fn intersect<'a>(&'a self, ceiling: Option<&'a Self>) -> impl Iterator<Item = ScopedGrant> + 'a {
+        self.scopes.iter().flat_map(move |(capability, requested)| {
+            let cap: &[Vec<ScopeConstraint>] = match ceiling {
+                None => &UNSCOPED,
+                Some(ceiling) => ceiling.scopes.get(capability).map_or(&[], Vec::as_slice),
+            };
+            requested.iter().flat_map(move |scope| {
+                cap.iter().filter_map(move |limit| {
+                    Some(ScopedGrant {
+                        scope: intersect_scopes(scope, limit)?,
+                        capability: capability.clone(),
+                    })
+                })
+            })
+        })
+    }
+}
+
+static UNSCOPED: [Vec<ScopeConstraint>; 1] = [Vec::new()];
+
+/// Conjoin two alternative scopes. A contradictory dimension makes the whole alternative unreachable.
+fn intersect_scopes(left: &[ScopeConstraint], right: &[ScopeConstraint]) -> Option<Vec<ScopeConstraint>> {
+    let mut matched = BTreeMap::<&str, &ScopeMatch>::new();
+    for constraint in left.iter().chain(right) {
+        let dimension = constraint.dimension.as_str();
+        let matcher = match matched.get(dimension) {
+            Some(prior) => prior.intersect(&constraint.matcher)?,
+            None => &constraint.matcher,
+        };
+        matched.insert(dimension, matcher);
+    }
+    Some(
+        matched
+            .into_iter()
+            .map(|(dimension, matcher)| ScopeConstraint {
+                dimension: dimension.to_owned(),
+                matcher: matcher.clone(),
+            })
+            .collect(),
+    )
 }
 
 /// An immutable chain of authority reductions inherited by a spawned task.

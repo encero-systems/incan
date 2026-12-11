@@ -5,6 +5,8 @@ use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::authority::{active_restrictions, inherit, inherit_blocking};
+
 /// The Rust realization of the RFC 039 `Awaitable[T]` protocol: a value that `await` turns into `T`.
 ///
 /// A generic bound `F with Awaitable[T]` lowers to `F: Awaitable<T>`, and the `IntoFuture<Output = T>` supertrait is
@@ -123,7 +125,11 @@ where
     TaskFuture: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    JoinHandle(tokio::spawn(task))
+    let task = match active_restrictions() {
+        Some(restrictions) => tokio::spawn(inherit(restrictions, task)),
+        None => tokio::spawn(task),
+    };
+    JoinHandle(task)
 }
 
 /// Schedule blocking work on Tokio's blocking pool.
@@ -132,7 +138,11 @@ where
     TaskFn: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    JoinHandle(tokio::task::spawn_blocking(task))
+    let task = match active_restrictions() {
+        Some(restrictions) => tokio::task::spawn_blocking(move || inherit_blocking(restrictions, task)),
+        None => tokio::task::spawn_blocking(task),
+    };
+    JoinHandle(task)
 }
 
 /// Yield execution back to the scheduler.
