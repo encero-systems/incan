@@ -55,7 +55,8 @@ pub use records::function::{
 };
 pub use records::interface_parts::{
     INTERFACE_PART_SUFFIX, INTERFACE_PARTS, InterfaceParts, decode_interface_module, encode_interface_module,
-    interface_module_id, interface_modules, valid_interface_digest,
+    encode_interface_module_from, interface_module_id, interface_module_positions, interface_modules,
+    valid_interface_digest,
 };
 pub use records::layout::{
     decode_enums, decode_instance_request, decode_models, decode_zip_carriers, encode_checked_layout, encode_enums,

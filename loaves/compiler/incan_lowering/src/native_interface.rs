@@ -7,14 +7,15 @@ use std::time::Instant;
 
 use incan_mir_plan_native::{
     FunctionSlot, INTERFACE_PART_SUFFIX, INTERFACE_PARTS, INTERFACE_REPORT, InterfaceParts, NativeInterface, Plan,
-    UnitTable, decode_interface_module, encode_interface_module, encode_native_interface, interface_module_id,
-    interface_modules, valid_interface_digest,
+    UnitTable, decode_interface_module, encode_interface_module_from, encode_native_interface, interface_module_id,
+    interface_module_positions, valid_interface_digest,
 };
 use sha2::{Digest, Sha256};
 
 use crate::file_access;
 use crate::plan_modules::staged_page;
 use crate::producer_trace::{enter_producer, finish_producer};
+use crate::record_plan_outputs::PublicationBodies;
 use crate::scalar_store::report_scalar_refusal;
 
 pub(crate) const INTERFACE_IDENTITY: &str = "native-interface";
@@ -40,12 +41,35 @@ pub fn publish_whole_plan_record(plan: &Plan, report: &Path) -> Result<(), Strin
     publish_interface_record(plan, report, None).map(|_| ())
 }
 
+/// Create the standalone report directory and publish the interface from declarations and ordered body leases.
+pub fn publish_whole_plan_record_from(
+    tables: &Plan,
+    bodies: &(impl PublicationBodies + ?Sized),
+    report: &Path,
+) -> Result<(), String> {
+    if !tables.functions.is_empty() {
+        return Err("native publication tables contain executable products".into());
+    }
+    file_access::create_dir(report)?;
+    publish_interface_record_from(tables, bodies, report, None).map(|_| ())
+}
+
 /// Publish only changed parts of the completed Plan and always bind their exact contents and joined order.
 pub(crate) fn publish_interface_record(plan: &Plan, report: &Path, products: Option<&Path>) -> Result<bool, String> {
+    publish_interface_record_from(plan, &plan.functions[..], report, products)
+}
+
+/// Publish the declaration tables and ordered module contributions through their immutable product reader.
+pub(crate) fn publish_interface_record_from(
+    plan: &Plan,
+    bodies: &(impl PublicationBodies + ?Sized),
+    report: &Path,
+    products: Option<&Path>,
+) -> Result<bool, String> {
     let report_text = report.to_string_lossy();
     let attempt = enter_producer("compiler", INTERFACE_IDENTITY, &report_text, "encode");
     let mut publication = InterfacePublication::new(report, products)?;
-    let directory = match publication.prepare(plan) {
+    let directory = match publication.prepare(plan, bodies) {
         Ok(directory) => directory,
         Err(PartError::Codec(refusal)) => {
             finish_producer(attempt, "refused");
@@ -111,18 +135,22 @@ impl<'a> InterfacePublication<'a> {
     }
 
     /// Build the part bindings from the positioned module contributions and retain the joined order separately.
-    fn prepare(&mut self, plan: &Plan) -> Result<InterfaceParts, PartError> {
+    fn prepare(
+        &mut self,
+        plan: &Plan,
+        bodies: &(impl PublicationBodies + ?Sized),
+    ) -> Result<InterfaceParts, PartError> {
         let mut parts = self.unit(plan)?;
-        let mut order = vec![0; plan.functions.len()];
-        for (source, members) in interface_modules(plan) {
+        let mut order = vec![0; bodies.len()];
+        for (source, members) in interface_module_positions(bodies.len(), |position| bodies.file_at(position)) {
             let id = interface_module_id(source).map_err(PartError::Codec)?;
-            let digest = self.module(&id, &members)?;
-            for &(position, _) in &members {
+            let digest = self.module(&id, &members, bodies)?;
+            for position in members {
                 order[position] = parts.len();
             }
             parts.push((id, digest));
         }
-        if plan.functions.len() > MAX_KEPT_FUNCTIONS {
+        if bodies.len() > MAX_KEPT_FUNCTIONS {
             self.kept = KeptParts::default();
         }
         Ok(InterfaceParts { parts, order })
@@ -161,22 +189,29 @@ impl<'a> InterfacePublication<'a> {
     }
 
     /// Lend the previous positioned module when its final functions are equal, without encoding its payload.
-    fn module(&mut self, part: &str, members: &[(usize, &FunctionSlot)]) -> Result<String, PartError> {
+    fn module(
+        &mut self,
+        part: &str,
+        members: &[usize],
+        bodies: &(impl PublicationBodies + ?Sized),
+    ) -> Result<String, PartError> {
         let previous = self.previous.get(part).cloned();
         if let Some(digest) = previous {
             let previous = match self.prior_kept.modules.remove(part) {
                 Some((kept, members)) if kept == digest => members,
                 _ => decode_interface_module(&self.selected(part)?).map_err(PartError::Io)?,
             };
-            if previous.iter().eq(members.iter().map(|(_, function)| *function)) {
+            if same_members(&previous, members, bodies)? {
                 self.kept.modules.insert(part.to_owned(), (digest.clone(), previous));
                 return Ok(digest);
             }
         }
-        let encoded = encode_interface_module(members).map_err(PartError::Codec)?;
+        let encoded = encode_interface_module_from(members.iter().map(|&position| bodies.open(position)))
+            .map_err(PartError::Codec)?;
         let digest = self.publish_part(part, &encoded)?;
-        if self.products.is_some() {
-            let slots = members.iter().map(|(_, slot)| (*slot).clone()).collect();
+        if self.products.is_some()
+            && let Some(slots) = bodies.retained_slots(members)
+        {
             self.kept.modules.insert(part.to_owned(), (digest.clone(), slots));
         }
         Ok(digest)
@@ -238,6 +273,23 @@ impl<'a> InterfacePublication<'a> {
         self.bytes += bytes.len();
         Ok(())
     }
+}
+
+/// Compare existing placed products against the exact roster order before retaining their module binding.
+fn same_members(
+    previous: &[FunctionSlot],
+    current: &[usize],
+    bodies: &(impl PublicationBodies + ?Sized),
+) -> Result<bool, PartError> {
+    if previous.len() != current.len() {
+        return Ok(false);
+    }
+    for (retained, &position) in previous.iter().zip(current) {
+        if !bodies.matches_retained(position, retained).map_err(PartError::Io)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Read a complete report produced without a predecessor, for local comparisons and compiler tests.

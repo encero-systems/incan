@@ -1,13 +1,14 @@
 //! Canonical native interface roots bind independent module values and the exact joined function order.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Deref;
 
 use sha2::{Digest, Sha256};
 
 use super::module_codec;
 use super::module_schema::Profile;
 use super::unit_interface::UnitTable;
-use crate::plan::{FunctionSlot, Plan};
+use crate::plan::{Function, FunctionSlot, Plan};
 use crate::types::source_span;
 use crate::wire::{
     MAX_RECORD_BYTES, Schema, Shape, ShapeBody, Wire, field, list, number, read_list, read_wire, required, text,
@@ -157,12 +158,23 @@ pub fn valid_interface_digest(value: &str) -> bool {
 
 /// Partition the assembled slots by source module. Restored slots come from the selected positioned module pages.
 pub fn interface_modules(plan: &Plan) -> BTreeMap<&str, Vec<(usize, &FunctionSlot)>> {
-    let mut modules: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    for (position, function) in plan.functions.iter().enumerate() {
-        modules
-            .entry(function.span.file.as_str())
-            .or_default()
-            .push((position, function));
+    interface_module_positions(plan.functions.len(), |position| plan.functions[position].span.file.as_str())
+        .into_iter()
+        .map(|(source, positions)| {
+            let members = positions.into_iter().map(|position| (position, &plan.functions[position])).collect();
+            (source, members)
+        })
+        .collect()
+}
+
+/// Index module contributions from declaration-owned source files before opening any member product.
+pub fn interface_module_positions<'a>(
+    count: usize,
+    file_at: impl Fn(usize) -> &'a str,
+) -> BTreeMap<&'a str, Vec<usize>> {
+    let mut modules: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for position in 0..count {
+        modules.entry(file_at(position)).or_default().push(position);
     }
     modules
 }
@@ -170,16 +182,18 @@ pub fn interface_modules(plan: &Plan) -> BTreeMap<&str, Vec<(usize, &FunctionSlo
 /// Encode final positioned functions using the product codec. A module uses the joined slots directly so an
 /// unrelated table edit cannot change its bytes. The separately bound unit tables give those slots their meaning.
 pub fn encode_interface_module(members: &[(usize, &FunctionSlot)]) -> Result<Vec<u8>, String> {
-    let row = module_codec::encode(members)?;
+    encode_interface_module_from(members.iter().map(|(_, function)| Ok(&***function)))
+}
+
+/// Encode and verify one positioned module by leasing each member only for its next codec operation.
+pub fn encode_interface_module_from<Body: Deref<Target = Function>>(
+    bodies: impl ExactSizeIterator<Item = Result<Body, String>> + Clone,
+) -> Result<Vec<u8>, String> {
+    let row = module_codec::encode(bodies.clone())?;
     if i64::try_from(row.len()).map_or(true, |length| length > MAX_RECORD_BYTES) {
         return Err("native interface module exceeds its decompressed byte limit".into());
     }
-    if !module_codec::decode(&row)?
-        .iter()
-        .eq(members.iter().map(|(_, function)| *function))
-    {
-        return Err("native interface codec changed a positioned module".into());
-    }
+    module_codec::verify(&row, bodies)?;
     let bound = snap::raw::max_compress_len(row.len());
     let mut stored = vec![0; MODULE_STORAGE.len() + bound];
     stored[..MODULE_STORAGE.len()].copy_from_slice(MODULE_STORAGE);

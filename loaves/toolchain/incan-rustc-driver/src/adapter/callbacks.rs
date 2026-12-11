@@ -345,7 +345,9 @@ impl rustc_driver::Callbacks for Callbacks {
         }
         tracing::trace!(target: "incan::invocation", reused, fresh = plan.externals.len() - reused, "native external verification");
         drop(externals);
-        self.plan_report = crate::native_plan_report::PlanReport::capture(&plan, plan.preflight_products());
+        if !plan.has_checked_bodies() {
+            self.plan_report = crate::native_plan_report::PlanReport::capture(&plan, plan.preflight_products());
+        }
         if let Err(error) = super::rustc_queries::release_preflight_bodies(plan) {
             tcx.dcx().fatal(error.to_string());
         }
@@ -360,6 +362,9 @@ impl rustc_driver::Callbacks for Callbacks {
         if let Some(report) = self.plan_report.take()
             && let Err(error) = report.and_then(|report| report.write(tcx))
         {
+            tcx.dcx().fatal(error);
+        }
+        if let Err(error) = plan.observe_checked_report(tcx) {
             tcx.dcx().fatal(error);
         }
         if let Err(error) = super::query_report::write(tcx, &plan) {

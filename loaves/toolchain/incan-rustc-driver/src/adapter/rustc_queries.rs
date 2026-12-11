@@ -77,6 +77,7 @@ pub(super) fn release_preflight_bodies(reader: Arc<PlanReader>) -> Result<(), Dr
 pub(super) fn retire_active_plan() -> Result<(), DriverError> {
     REQUEST_PLAN.with(|slot| {
         let reader = slot.borrow_mut().take().ok_or(DriverError::State)?;
+        reader.finish_checked_report()?;
         drop(reader);
         Ok(())
     })

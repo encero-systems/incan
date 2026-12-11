@@ -26,6 +26,8 @@ fn checked_session(directory: &Path, output: &Path) -> Result<Vec<u8>, Box<dyn s
     let identity = crate::identity::verify_loaded_test_sysroot()?;
     let (plan, headers, checked) = prepare_frames(directory, "library", &[])?;
     let roster = CheckedNativeRoster::new(plan, headers, &checked.local_types)?;
+    let report = output.with_extension("interface");
+    std::fs::create_dir(&report)?;
     CompilationSession {
         crate_name: "checked_session",
         output,
@@ -39,7 +41,7 @@ fn checked_session(directory: &Path, output: &Path) -> Result<Vec<u8>, Box<dyn s
         kind: UnitKind::Library,
         overflow_checks: false,
         library_facades: Vec::new(),
-        plan_record_report: None,
+        plan_record_report: Some(&report),
         previous_link_locator: None,
         captured_sources: None,
         captured_texts: BTreeMap::new(),
@@ -47,7 +49,7 @@ fn checked_session(directory: &Path, output: &Path) -> Result<Vec<u8>, Box<dyn s
     .compile_checked(roster, checked.clone())?;
     let mut requested = checked.requested.lock().map_err(|why| why.to_string())?.clone();
     requested.sort_unstable();
-    assert_eq!(requested, [0, 1, 2, 4, 6]);
+    assert_eq!(requested, [0, 1, 2, 3, 4, 5, 6]);
     assert!(
         checked
             .spool
@@ -65,6 +67,9 @@ fn positioned_session(directory: &Path, output: &Path) -> Result<Vec<u8>, Box<dy
     let identity = crate::identity::verify_loaded_test_sysroot()?;
     let module = check_fixture_for(SOURCE, Some("proof"))?;
     let plan = eager_fixture_plan_for(directory, SOURCE, "library", &[], module)?;
+    let report = directory.join("positioned-interface");
+    std::fs::create_dir(&report)?;
+    incan_lowering::publish_whole_plan_record(&plan, &report)?;
     let requirements = NativeRequirements::from_plan(&plan);
     crate::adapter::compile(
         plan,
@@ -111,6 +116,8 @@ fn native_session_compiles_the_same_checked_receipt_in_either_process() -> Resul
         checked == positioned,
         "checked and positioned native sessions emitted different library bytes"
     );
+    let report = output.with_extension("interface");
+    compare_interface_bytes(&report, &directory.join("positioned-interface"))?;
     let child = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
@@ -129,5 +136,21 @@ fn native_session_compiles_the_same_checked_receipt_in_either_process() -> Resul
         String::from_utf8_lossy(&child.stderr),
     );
     assert!(checked == std::fs::read(directory.join("fresh").join(LIBRARY))?);
+    compare_interface_bytes(&report, &directory.join("fresh").join(LIBRARY).with_extension("interface"))?;
+    Ok(())
+}
+
+/// Compare canonical interface tables, module parts, and bindings without including write accounting.
+fn compare_interface_bytes(first: &Path, second: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let index = incan_mir_plan_native::INTERFACE_PARTS;
+    let directory = std::fs::read_to_string(first.join(index))?;
+    assert_eq!(directory, std::fs::read_to_string(second.join(index))?);
+    let root = incan_mir_plan_native::INTERFACE_REPORT;
+    assert_eq!(std::fs::read(first.join(root))?, std::fs::read(second.join(root))?);
+    for row in directory.lines() {
+        let (part, _) = row.split_once('\t').ok_or("invalid interface part binding")?;
+        let name = format!("{part}{}", incan_mir_plan_native::INTERFACE_PART_SUFFIX);
+        assert_eq!(std::fs::read(first.join(&name))?, std::fs::read(second.join(name))?);
+    }
     Ok(())
 }
