@@ -1,26 +1,27 @@
-//! Select a plain checked list's native constructors and loans before executable demand.
+//! Select a checked list's native constructors and loans before executable demand.
 
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    AggregateKind, Body, Callee, Constant, HelperOp, IterProtocol, Operand, OwnershipFact, Rvalue, Statement,
-    StatementKind,
+    AggregateKind, Body, BuiltinFnId, CallableTarget, Callee, Constant, HelperOp, IterProtocol, Operand, OwnershipFact,
+    PlaceElem, Rvalue, Statement, StatementKind,
 };
-use internal_models_native::namespace_nominal_records::{ListCallFacts, ListCallKind};
+use internal_models_native::namespace_nominal_records::{FrameFieldRead, ListCallFacts, ListCallKind};
 
 use crate::builtins::{APPEND_LIST, EMPTY_LIST, list_declaration};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::layout_types::native_source_type;
-use crate::list_methods::list_contains_declaration;
-use crate::lists::list_element;
+use crate::list_methods::{list_contains_declaration, list_length_declaration};
+use crate::lists::{list_element, list_shape};
+use crate::models::{PlaceTables, field_step_type};
 use crate::nominal_frames::whole_slot;
 use crate::operand_borrows::list_slice_declaration;
 use crate::owned_lists::{list_iterator_next, list_iterator_start};
 use crate::plan_indices::plan_index;
 use crate::type_parameters::substitute;
 
-/// Select operations whose native carriers are determined by a whole checked storage slot.
+/// Retain the checked storage slot and any canonical field selections that determine the native list operation.
 pub(crate) fn checked_list_call(body: &Body, statement: &Statement, taking: &[i64]) -> Option<ListCallFacts> {
     let (local, kind, text_literal) = match &statement.kind {
         StatementKind::Assign {
@@ -53,6 +54,38 @@ pub(crate) fn checked_list_call(body: &Body, statement: &Statement, taking: &[i6
                 return None;
             };
             (whole_slot(&read.place)?, ListCallKind::Contains, literal.then_some(1))
+        }
+        StatementKind::Call {
+            callee: Callee::Function(CallableTarget::Named(target)),
+            args,
+            ..
+        } if target.builtin == Some(BuiltinFnId::Len) => {
+            let [value] = args.as_slice() else {
+                return None;
+            };
+            let Operand::Place(read) = value.as_one()? else {
+                return None;
+            };
+            if read.place.projection.is_empty() {
+                return None;
+            }
+            let fields = read
+                .place
+                .projection
+                .iter()
+                .map(|projection| match projection {
+                    PlaceElem::Field {
+                        name,
+                        canonical: Some(identity),
+                        structural: false,
+                    } => Some(FrameFieldRead {
+                        name: name.clone(),
+                        identity: identity.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (read.place.local_id()?.index(), ListCallKind::Length(fields), None)
         }
         StatementKind::Assign {
             place,
@@ -108,6 +141,23 @@ pub(crate) fn declare_list_call(
         intrinsics,
         frame.file,
     )?;
+    if let ListCallKind::Length(fields) = &call.kind {
+        let tables = PlaceTables {
+            constructors: &frame.program.constructors,
+            declarations: &frame.module.nominal_declarations,
+            enums: &frame.module.enum_declarations,
+            unions: frame.unions,
+            intrinsics,
+        };
+        let selected = fields.iter().try_fold(native, |owner, field| {
+            let projection = PlaceElem::field(field.name.clone(), Some(field.identity.clone()));
+            field_step_type(tables, &owner, &projection)
+        })?;
+        if let Some((leaf, depth)) = list_shape(&selected) {
+            externals.push(list_length_declaration(leaf, depth, span));
+        }
+        return Ok(());
+    }
     let PlanType::List(leaf, depth) = &native else {
         return Ok(());
     };

@@ -4,8 +4,9 @@ use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, T
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, CloneCallFacts, ClosureFrameFacts, ExternalUseOrder, FrameCarrierRead, FrameDemandFacts,
-    FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, ListCallFacts, ListCallKind,
-    NativeCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    FrameFieldRead, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, ListCallFacts,
+    ListCallKind, NativeCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
+    encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -15,7 +16,15 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames
+    let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .list_calls
+            .iter()
+            .any(|call| matches!(call.kind, ListCallKind::Length(_)))
+    }) {
+        NominalFrameVersion::ListField
+    } else if frames
         .iter()
         .any(|frame| frame.demands.list_calls.iter().any(|call| call.kind.uses_iterator()))
     {
@@ -241,7 +250,13 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
         ));
     }
     if version.has_list_calls() {
-        fields.push(Cell::List(demands.list_calls.iter().map(project_list_call).collect()));
+        fields.push(Cell::List(
+            demands
+                .list_calls
+                .iter()
+                .map(|call| project_list_call(call, version))
+                .collect(),
+        ));
         fields.push(Cell::List(
             demands.external_order.iter().map(project_external_order).collect(),
         ));
@@ -307,26 +322,56 @@ fn restore_external_order(tag: Cell) -> Result<ExternalUseOrder, String> {
 }
 
 /// Place a typed collection effect at the same slot and byte offset as its checked producer.
-fn project_list_call(call: &ListCallFacts) -> Cell {
+fn project_list_call(call: &ListCallFacts, version: NominalFrameVersion) -> Cell {
     let tag = match call.kind {
         ListCallKind::Empty => 0usize,
         ListCallKind::Elements => 1,
         ListCallKind::Contains => 2,
         ListCallKind::IteratorStart => 3,
         ListCallKind::IteratorNext => 4,
+        ListCallKind::Length(_) => 5,
     };
-    Cell::Tuple(vec![
+    let mut row = vec![
         tag.project(),
         call.local.project(),
         call.start.project(),
         call.text_literal.project(),
-    ])
+    ];
+    if version.has_list_fields() {
+        let fields = match &call.kind {
+            ListCallKind::Length(fields) => fields.as_slice(),
+            _ => &[],
+        };
+        row.push(Cell::List(
+            fields
+                .iter()
+                .map(|field| {
+                    Cell::Tuple(vec![
+                        field.name.project(),
+                        encode_incan_symbol_identity(&field.identity).project(),
+                    ])
+                })
+                .collect(),
+        ));
+    }
+    Cell::Tuple(row)
 }
 
 /// Restore the checked list operation before placing its type and runtime signature.
 fn restore_list_call(value: Cell, version: NominalFrameVersion) -> Result<ListCallFacts, String> {
-    let Cell::Tuple(fields) = value else {
+    let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
+    };
+    let mut selectors = if version.has_list_fields() {
+        let Some(Cell::List(selectors)) = fields.pop() else {
+            return Err("invalid namespace list field selections".into());
+        };
+        selectors
+            .into_iter()
+            .map(restore_list_field)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
     };
     let [tag, local, start, text_literal] = fields
         .try_into()
@@ -337,9 +382,16 @@ fn restore_list_call(value: Cell, version: NominalFrameVersion) -> Result<ListCa
         2 => ListCallKind::Contains,
         3 if version.has_list_iterators() => ListCallKind::IteratorStart,
         4 if version.has_list_iterators() => ListCallKind::IteratorNext,
+        5 if version.has_list_fields() && !selectors.is_empty() => ListCallKind::Length(std::mem::take(&mut selectors)),
         _ => return Err("unknown namespace list operation".into()),
     };
+    if !matches!(kind, ListCallKind::Length(_)) && !selectors.is_empty() {
+        return Err("unexpected namespace list field selections".into());
+    }
     let text_literal = Option::<usize>::restore(text_literal)?;
+    if matches!(kind, ListCallKind::Length(_)) && text_literal.is_some() {
+        return Err("list length operation names a text literal".into());
+    }
     if kind.uses_iterator() && text_literal.is_some() {
         return Err("consuming list iterator operation names a text literal".into());
     }
@@ -349,6 +401,20 @@ fn restore_list_call(value: Cell, version: NominalFrameVersion) -> Result<ListCa
         start: usize::restore(start)?,
         text_literal,
     })
+}
+
+/// Restore one exact nonstructural field selector without admitting an unproven source spelling.
+fn restore_list_field(value: Cell) -> Result<FrameFieldRead, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace list field".into());
+    };
+    let [name, identity] = fields.try_into().map_err(|_| "invalid namespace list field tuple")?;
+    let name = String::restore(name)?;
+    let identity = restore_identity(&String::restore(identity)?)?;
+    if name.is_empty() || identity.kind != incan_semantics_core::SemanticSourceTargetKind::Field {
+        return Err("invalid namespace list field authority".into());
+    }
+    Ok(FrameFieldRead { name, identity })
 }
 
 /// Retain all checked inputs that select a metadata-derived native callable without opening its body.
@@ -985,6 +1051,25 @@ mod tests {
         frame.demands.external_order.push(super::ExternalUseOrder::List);
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x0d"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.list_calls.push(super::ListCallFacts {
+            kind: super::ListCallKind::Length(vec![super::FrameFieldRead {
+                name: "items".into(),
+                identity: CanonicalSymbolId {
+                    kind: SemanticSourceTargetKind::Field,
+                    ..frame.canonical.clone()
+                },
+            }]),
+            local: 1,
+            start: 20,
+            text_literal: None,
+        });
+        frame.demands.external_order.push(super::ExternalUseOrder::List);
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x0e"));
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
