@@ -57,6 +57,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "@derive(Clone, PartialEq)\npub model Snapshot:\n    pub values: List[int]\n\n",
         "pub def sum_items(items: List[int]) -> int:\n",
         "    mut total = 0\n    for item in items:\n        total += item\n    return total\n\n",
+        "pub def retain_snapshot(items: List[Snapshot]) -> Snapshot:\n",
+        "    for owned_snapshot in items:\n        return owned_snapshot\n    return Snapshot(values=[])\n\n",
         "pub def set_item(mut items: Dict[str, int], key: str, value: int) -> None:\n",
         "    items[key] = value\n\n",
         "pub def new_items(key: str) -> Dict[str, int]:\n",
@@ -217,7 +219,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             "checked declaration omitted a callback helper"
         );
     }
-    for call in ["own_generic(value)", "choose_snapshot(value)"] {
+    for call in [
+        "own_generic(value)",
+        "choose_snapshot(value)",
+        "for owned_snapshot in items",
+    ] {
         let line = SOURCE
             .lines()
             .position(|line| line.contains(call))

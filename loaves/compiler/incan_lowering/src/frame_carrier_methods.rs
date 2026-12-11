@@ -99,7 +99,11 @@ pub(crate) fn declare_carrier_read(
 }
 
 /// Declare Rust's payload Clone or the ordered native operations for tuple fields.
-fn declare_payload_copy(ty: &PlanType, span: &SourceSpan, externals: &mut Vec<ExternalFunction>) -> Result<(), String> {
+pub(crate) fn declare_payload_copy(
+    ty: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
     if let PlanType::Tuple(fields) = ty {
         for field in fields {
             let field = tuple_element_type(field);

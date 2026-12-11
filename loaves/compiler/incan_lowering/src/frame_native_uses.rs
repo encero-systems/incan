@@ -306,6 +306,7 @@ impl FrameSelection<'_> {
                             intrinsics,
                             &location(start),
                             &mut dependencies.externals,
+                            &mut dependencies.calls,
                         ),
                         DeclaredFrameInput::Clone(call) => {
                             retain(FrameNativeUse::Clone(&call), call.start, &mut dependencies)
@@ -391,6 +392,7 @@ impl FrameSelection<'_> {
                         intrinsics,
                         &location(call.start),
                         &mut dependencies.externals,
+                        &mut dependencies.calls,
                     )?;
                 }
                 ExternalUseOrder::OwnedClone => {

@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::types::collections::CollectionTypeId;
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     AggregateKind, Body, BuiltinFnId, CallableTarget, Callee, Constant, DictEntry, HelperOp, Operand, OwnershipFact,
     Place, PlaceElem, Rvalue, Statement, StatementKind,
 };
 use internal_models_native::namespace_nominal_records::{
-    CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
+    CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead, OwnedCloneKind,
 };
 
 use crate::builtins::{APPEND_LIST, EMPTY_LIST, list_declaration};
@@ -329,6 +329,7 @@ pub(crate) fn declare_collection_call(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     match &call.kind {
         CollectionCallKind::Compare { right, comparison } => {
@@ -392,12 +393,12 @@ pub(crate) fn declare_collection_call(
     }
     let native = selected_local_type(frame, call.local, intrinsics)?;
     if let CollectionCallKind::SliceCursor { item } = call.kind {
-        return declare_slice_cursor(frame, call.local, item, native, intrinsics, span, externals);
+        return declare_slice_cursor(frame, call.local, item, native, intrinsics, span, externals, effects);
     }
     if let CollectionCallKind::BorrowedCursor { ref fields, item } = call.kind {
         let stored = selected_storage_type(frame, call.local, native)?;
         let storage = close_field_path(frame, stored, fields, intrinsics)?;
-        return declare_borrowed_cursor(frame, storage, item, intrinsics, span, externals);
+        return declare_borrowed_cursor(frame, storage, item, intrinsics, span, externals, effects);
     }
     if let CollectionCallKind::Length(fields)
     | CollectionCallKind::DictionaryDefault(fields)
@@ -549,6 +550,7 @@ fn declare_slice_cursor(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     let parameter = frame
         .body
@@ -565,7 +567,7 @@ fn declare_slice_cursor(
         return Ok(());
     };
     let item_type = selected_local_type(frame, item, intrinsics)?;
-    declare_slice_poll(element, &item_type, span, externals)
+    declare_slice_poll(frame, element, &item_type, span, externals, effects)
 }
 
 /// Declare the loan or owned item that the cursor actually reads from its selected storage.
@@ -576,6 +578,7 @@ fn declare_borrowed_cursor(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     if matches!(storage, PlanType::String | PlanType::StringRef) {
         let characters = PlanType::List(incan_mir_plan_native::ListLeaf::Str, 1);
@@ -588,7 +591,7 @@ fn declare_borrowed_cursor(
     }
     if let Some(element) = slice_element(&storage) {
         let item_type = selected_local_type(frame, item, intrinsics)?;
-        return declare_slice_poll(element, &item_type, span, externals);
+        return declare_slice_poll(frame, element, &item_type, span, externals, effects);
     }
     let shape = list_shape(&storage);
     let element = match &shape {
@@ -617,17 +620,34 @@ fn declare_borrowed_cursor(
     Ok(())
 }
 
-/// Declare the bounds check and the item boundary of a checked slice poll.
+/// Declare the bounds check and the copy a slice poll takes only when its item owns the element.
 fn declare_slice_poll(
+    frame: &FrameSelection<'_>,
     element: PlanType,
     item: &PlanType,
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     externals.push(slice_length_declaration(&element, span));
     externals.push(slice_element_declaration(&element, span)?);
-    if element == PlanType::String && *item == PlanType::String {
-        externals.push(FrameRuntimeCall::CloneText.declare(span));
+    if &element != item {
+        return Ok(());
+    }
+    if matches!(element, PlanType::Tuple(_)) {
+        return crate::frame_carrier_methods::declare_payload_copy(&element, span, externals);
+    }
+    if crate::lists::is_owned_list(&element) || crate::collections::is_owned_collection(&element) {
+        externals.extend(declare_collection_copy(&element, span)?);
+        return Ok(());
+    }
+    if let Some(kind) =
+        crate::frame_clone_uses::declare_copy_carrier(frame, element, OwnedCloneKind::Value, span, externals)
+    {
+        effects.push(NativeCallee {
+            kind,
+            span: span.clone(),
+        });
     }
     Ok(())
 }
