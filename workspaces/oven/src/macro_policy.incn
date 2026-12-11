@@ -7,6 +7,9 @@ from rust_fact_values import fact_digest
 from authority_config import organization_config, refuse_project_config, user_config
 
 
+pub const RELAXED_MACRO_REFUSAL: str = "unit identity refused: procedural macro mode has unobserved inputs"
+
+
 pub enum MacroMode(str):
     """The authority applied to a whole compiler process."""
 

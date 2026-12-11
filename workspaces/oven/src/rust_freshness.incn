@@ -4,6 +4,7 @@ from rust::std::mem import take
 from rust_macro_inputs import macro_artifacts, macro_source_reach
 pub from rust_macro_inputs import extern_paths
 from macro_policy import MacroMode
+pub from macro_policy import RELAXED_MACRO_REFUSAL
 from std.fs import Path
 pub from pub::incan_platform.native_source_evidence import dependency_inputs
 from files import read, write
@@ -26,7 +27,6 @@ from target_selection import build_host
 const STALE_SCAN: str = "unit identity refused: no current dependency scan"
 const CODEGEN_DOMAIN: str = "incan.oven.rust-codegen/2"
 const LIBRARY_CODEGEN_DOMAIN: str = "incan.oven.rust-library-codegen/1"
-pub const RELAXED_MACRO_REFUSAL: str = "unit identity refused: procedural macro mode has unobserved inputs"
 
 
 pub def has_macro_grant(key: Key) -> bool:
