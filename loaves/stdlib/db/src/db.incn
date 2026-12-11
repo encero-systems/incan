@@ -9,7 +9,8 @@ from pub::incan_platform.store import (
     lookup, lookup_binding, lookup_binding_metadata, snapshot as snapshot_store, store_identity,
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
-from pub::incan_platform.store.collection import HistoryHolder, collect_layouts, inspect_history
+from pub::incan_platform.store.collection import collect_layouts, inspect_history
+pub from pub::incan_platform.store.collection import HistoryHolder, ReclaimedRevision
 from pub::incan_platform.store.compaction import COMPACTION_BYTES, compact_bounded
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.failure_kind import StoreFailure
@@ -101,6 +102,8 @@ pub model CompactionReport:
     pub peak_working_bytes: int
     pub frames: int
     pub segments: int
+    pub revisions: list[ReclaimedRevision]
+    pub holders: list[HistoryHolder]
 
 
 model FamilyState[M]:
@@ -148,7 +151,6 @@ pub model Family[T]:
     pub def descriptor(self) -> Description:
         """Return the checked model description associated with this family handle."""
         return self.model_descriptor
-
 
     pub def shape(self) -> ShapeInfo:
         """Return the checked model shape used to plan reconstruction for this family."""
@@ -308,7 +310,8 @@ pub model Store:
         """Open a named view, initially empty when it has published nothing."""
         root = self.open_root("view")?
         selected = snapshot_store(root, name).map_err((error) => store_error("view", error))?
-        ensure_view(selected).map_err((error) => store_error("view", error))?
+        policy = default_policy(self.placement == Placement.Memory)
+        ensure_view(selected, Some(policy)).map_err((error) => store_error("view", error))?
         return Ok(View.capture(ViewState(root=root, identity=self.identity, placement=self.placement, name=name)))
 
     pub def snapshot(self, name: str = HOME_VIEW) -> Result[Snapshot, DbError]:
@@ -323,7 +326,7 @@ pub model Store:
         return Ok(CompactionReport(
             files_reclaimed=reclaimed.files, bytes_reclaimed=reclaimed.bytes,
             working_bytes=rewrite.working_bytes, peak_working_bytes=rewrite.peak_working_bytes,
-            frames=rewrite.frames, segments=rewrite.segments,
+            frames=rewrite.frames, segments=rewrite.segments, revisions=reclaimed.revisions, holders=reclaimed.holders,
         ))
 
     pub def fork(self, source: Snapshot, name: str) -> Result[View, DbError]:
@@ -399,7 +402,9 @@ pub model View:
         selected = snapshot_store(self.root, self.name).map_err((error) => store_error("table", error))?
         check_family(selected, family)?
         mut budget = operation_budget().map_err((error) => codec_error("table", family.name(), error))?
-        shape = descriptor_hash(family.descriptor(), budget).map_err((error) => codec_error("table", family.name(), error))?
+        shape = descriptor_hash(family.descriptor(), budget).map_err(
+            (error) => codec_error("table", family.name(), error),
+        )?
         source = self.identity + ":" + hexlify(self.name.encode("utf-8")) + ":" + family.namespace() + ":" + shape
         return Ok(Table.bind(
             self.root, self.name, record_prefix(family.namespace()), source,
@@ -497,7 +502,9 @@ pub model Snapshot:
     pub def fork_into(self, store_identity: str, name: str) -> Result[None, DbError]:
         """Create a new named view from this retained snapshot within its originating store."""
         check_store(self.identity, store_identity, "fork", name)?
-        return fork_snapshot(self.selected("fork")?, name).map_err((error) => store_error("fork", error))
+        selected = self.selected("fork")?
+        policy = default_policy(selected.root.placement.startswith("memory:"))
+        return fork_snapshot(selected, name, Some(policy)).map_err((error) => store_error("fork", error))
 
     def admit_family[T](self, selected: StoreSnapshot, family: Family[T]) -> Result[None, DbError]:
         """Admit an exact family descriptor once for this immutable selection."""
@@ -1093,7 +1100,9 @@ def read_selected[T with (Reconstruct, Walk)](
     match state:
         BindingLookup.Absent(_) => return Ok(RecordState.Absent)
         BindingLookup.Deleted(tombstone) => return Ok(RecordState.Deleted(Tombstone(revision=tombstone.revision)))
-        BindingLookup.Present(found) => return Ok(RecordState.Present(decode_binding(found, key, record, compatibility)?))
+        BindingLookup.Present(found) =>
+            decoded = decode_binding(found, key, record, compatibility)?
+            return Ok(RecordState.Present(decoded))
 
 
 def decode_binding[T with (Reconstruct, Walk)](

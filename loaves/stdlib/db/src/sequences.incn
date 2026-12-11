@@ -137,6 +137,7 @@ pub class Table[T with (Reconstruct, Walk)]:
             delivered,
         )
 
+
 pub class ChangeState[T with (Reconstruct, Walk)] with RecordSource[ChangeEvent[str, T]]:
     """Retain the left and right revision until their ordered difference has been consumed."""
 

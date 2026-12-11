@@ -36,7 +36,7 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 `Family[T]` binds a model and its stored field types to a name within a store. `T` must provide `Reconstruct` and `Walk` and a closed persistent record selector. A compatible description can rename a field using its earliest name, reorder fields, and add an optional field. A missing required field or incompatible written field type returns `db.schema` during family admission. Model and field identities follow the [stored-type selector contract](reflection.md#stored-type-selectors).
 
-`Family[T].name(self) -> str` returns the declared name, `store_identity(self) -> str` the store identity, `namespace(self) -> str` the family scope, and `descriptor(self) -> Description` the checked Crumb model descriptor.
+`Family[T].name(self) -> str` returns the declared name, `store_identity(self) -> str` the store identity, `namespace(self) -> str` the family scope, `descriptor(self) -> Description` the checked Crumb model descriptor, and `shape(self) -> ShapeInfo` the checked stored model shape.
 
 `RecordId[T].identity(self) -> str` returns the opaque identifier within its family. `store_identity(self) -> str` and `family_identity(self) -> str` return its originating scope. Two insertions create independent identities. A record handle is scoped to its originating store and family.
 
@@ -62,9 +62,9 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 `HistoryPolicy` has `expire_after: Option[std.datetime.runtime.Duration] = Some(Duration.days(1))` and `keep_last: int = 0`. A superseded revision is readable while its age since replacement is below `expire_after` or it is among the `keep_last` most recently superseded revisions. `expire_after=None` keeps revisions regardless of age. The current revision is always readable. Disk views default to `HistoryPolicy()`. Memory views default to `HistoryPolicy(expire_after=Some(Duration.seconds(0)))`. A fork uses the store's default.
 
-`HistoryReport` has `policy: HistoryPolicy`, `oldest_revision: int`, `oldest_expires_in: Option[Duration]`, `readable_revisions: int`, `bytes: int`, and `holders: list[HistoryHolder]`. The expiry is the remaining age allowance of the oldest readable revision if that revision can expire by age. Each holder has `revision: int` and `lease: str`. `bytes` counts layout bytes held exclusively by this view's historical selections relative to the store's current roots.
+`HistoryReport` has `policy: HistoryPolicy`, `oldest_revision: int`, `oldest_expires_in: Option[Duration]`, `readable_revisions: int`, `bytes: int`, and `holders: list[HistoryHolder]`. The expiry is the remaining age allowance of the oldest readable revision if that revision can expire by age. Each holder has `view: str`, `revision: int`, and `lease: str`. `bytes` counts layout bytes held exclusively by this view's historical selections relative to the store's current roots.
 
-`CompactionReport` has `files_reclaimed: int`, `bytes_reclaimed: int`, `working_bytes: int`, `peak_working_bytes: int`, `frames: int`, and `segments: int`. The peak reports the rewrite's accounted batch scratch. The frame and segment counts describe the rewrite.
+`CompactionReport` has `files_reclaimed: int`, `bytes_reclaimed: int`, `working_bytes: int`, `peak_working_bytes: int`, `frames: int`, `segments: int`, `revisions: list[ReclaimedRevision]`, and `holders: list[HistoryHolder]`. Each reclaimed revision has `view: str` and `revision: int`. The peak reports the rewrite's accounted batch scratch. The frame and segment counts describe the rewrite.
 
 ## Record sets and streams
 

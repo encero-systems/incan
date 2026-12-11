@@ -1,14 +1,16 @@
 """Create empty views and fork exact retained selections under the shared publication order."""
 
-from crate.store import Snapshot, ViewRoot, begin, snapshot, switch
+from rust::std::rc import Rc
+from crate.store import Snapshot, ViewRoot, begin, snapshot, switch, switch_history
 from crate.store.failure_kind import StoreFailure
 from crate.store.files import StoreError, ensure_directory, failure, io_failure
+from crate.store.history_state import HistoryPolicy, ViewHistory, check_policy
 from crate.store.manifest import check_view_key
 
 
-pub def ensure_view(selected: Snapshot) -> Result[None, StoreError]:
-    """Register a named empty view. Concurrent creation of the same view succeeds once."""
-    if contains_view(selected, selected.view):
+pub def ensure_view(selected: Snapshot, policy: Option[HistoryPolicy] = None) -> Result[None, StoreError]:
+    """Register a named view and its default policy in one publication."""
+    if registered(selected, policy):
         return Ok(None)
     locks = selected.root.joinpath("locks")
     ensure_directory(locks)?
@@ -16,13 +18,13 @@ pub def ensure_view(selected: Snapshot) -> Result[None, StoreError]:
         (error) => io_failure(locks, error),
     )?
     current = snapshot(selected.root, selected.view)?
-    if contains_view(current, current.view):
+    if registered(current, policy):
         return Ok(None)
-    _ = publish_view(current, current.view, "")?
+    _ = publish_view(current, current.view, current.index, policy)?
     return Ok(None)
 
 
-pub def fork_snapshot(source: Snapshot, name: str) -> Result[None, StoreError]:
+pub def fork_snapshot(source: Snapshot, name: str, policy: Option[HistoryPolicy] = None) -> Result[None, StoreError]:
     """Share the exact source's leased root even after the source view has advanced."""
     check_view_key(name)?
     if source.index != "" and source.pin is None:
@@ -35,7 +37,7 @@ pub def fork_snapshot(source: Snapshot, name: str) -> Result[None, StoreError]:
     current = snapshot(source.root, source.view)?
     if contains_view(current, name):
         return Err(failure(StoreFailure.Conflict, name, "a view of this name already exists"))
-    _ = publish_view(current, name, source.index)?
+    _ = publish_view(current, name, source.index, policy)?
     return Ok(None)
 
 
@@ -47,9 +49,28 @@ def contains_view(selected: Snapshot, name: str) -> bool:
     return false
 
 
-def publish_view(current: Snapshot, name: str, index: str) -> Result[Snapshot, StoreError]:
+def registered(selected: Snapshot, policy: Option[HistoryPolicy]) -> bool:
+    """Require both the name and its policy when opening a managed view."""
+    return contains_view(selected, selected.view) and (
+        policy is None or selected.view in selected.histories.as_ref()
+    )
+
+
+def publish_view(
+    current: Snapshot, name: str, index: str, policy: Option[HistoryPolicy],
+) -> Result[Snapshot, StoreError]:
     """Add one root to an already authenticated inventory without rewriting any stored records."""
     mut views = {entry.view: entry.root for entry in current.views.as_ref()}
     views[name] = index
     roots = [ViewRoot(view=key, root=views[key]) for key in sorted([key for key in views.keys()])]
-    return switch(current.root, current, roots, begin(current).id)
+    transaction = begin(current).id
+    if let Some(default) = policy:
+        check_policy(default)?
+        mut remembered = current.histories.as_ref().clone()
+        if name not in remembered:
+            mut revision = current.generation + 1
+            if contains_view(current, name):
+                revision = current.generation
+            remembered[name] = ViewHistory(head=revision, policy=default)
+        return switch_history(current, roots, transaction, Rc.new(remembered))
+    return switch(current.root, current, roots, transaction)

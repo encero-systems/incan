@@ -72,17 +72,28 @@ def check_history(
     assert view.history()?.readable_revisions == 2
     mut extra = view.snapshot_at(revision)?
     extra.close()
+    middle = view.snapshot()?.revision()?
+    mut next = view.begin()?
+    next.put(invoices, record, Invoice(customer="Ada", amount=103))?
+    _ = next.commit()?
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)), keep_last=1))?
+    assert view.history()?.oldest_revision == middle
+    assert view.history()?.readable_revisions == 2
+    assert_unavailable(view, revision)?
 
     view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0))))?
     assert view.history()?.readable_revisions == 1
     assert len(view.history()?.holders) > 0
     assert_unavailable(view, revision)?
-    _ = store.compact()?
+    held = store.compact()?
+    assert revision in [holder.revision for holder in held.holders if holder.view == "history"]
     match first.get(invoices, record)?:
         db.RecordState.Present(old) => assert old.value.amount == 37
         _ => assert false
     first.close()
-    _ = store.compact()?
+    reclaimed = store.compact()?
+    assert reclaimed.bytes_reclaimed > 0
+    assert revision in [item.revision for item in reclaimed.revisions if item.view == "history"]
     assert_unavailable(view, revision)?
     view.set_history(db.HistoryPolicy(expire_after=None))?
     assert_unavailable(view, revision)?
