@@ -174,7 +174,7 @@ pub(crate) struct PositionedModule {
 
 /// A module's independent runtime and instance contributions, in first demand order.
 #[derive(Default)]
-pub(super) struct ModuleEffects {
+pub(crate) struct ModuleEffects {
     externals: Vec<ExternalFunction>,
     signatures: ExternalIndex,
     requests: Vec<Vec<u8>>,

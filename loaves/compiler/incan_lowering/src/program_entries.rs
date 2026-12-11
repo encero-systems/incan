@@ -673,7 +673,11 @@ fn lower_fresh_ordinary_frame(
         body,
         &lowered,
         intrinsics,
-        keyed,
+        ProductWriter {
+            directory: keyed.directory,
+            report: keyed.report,
+            nominals: &mut keyed.nominals,
+        },
         owner,
         inputs,
         (context, program),
@@ -684,11 +688,11 @@ fn lower_fresh_ordinary_frame(
 }
 
 /// Retain the keyed product of a fresh ordinary frame and report its disposition.
-fn record_lowered_ordinary(
+pub(crate) fn record_lowered_ordinary(
     body: &Body,
     lowered: &LoweredFrame,
     intrinsics: &[EnumDeclaration],
-    keyed: &mut KeyedProducts<'_>,
+    writer: ProductWriter<'_>,
     owner: &RecordOwner,
     inputs: Option<&ProductInputs<'_>>,
     (context, program): (&BodyIrModule, &ProgramContext),
@@ -698,10 +702,10 @@ fn record_lowered_ordinary(
     let mut kept = false;
     match encode_requests(pending, context, program) {
         Ok(requests) => {
-            if let (Some(directory), Some(inputs)) = (keyed.directory, inputs) {
+            if let (Some(directory), Some(inputs)) = (writer.directory, inputs) {
                 let witness = &inputs.key;
                 let positions = &inputs.positions;
-                sync_carriers(&mut keyed.nominals, intrinsics);
+                sync_carriers(writer.nominals, intrinsics);
                 // The ordinary compiler already has its complete lowered function. Record the optional product's
                 // refusal without changing that ordinary verdict.
                 match retain_named_scalar(
@@ -709,7 +713,7 @@ fn record_lowered_ordinary(
                     witness,
                     function,
                     runtime,
-                    &keyed.nominals,
+                    writer.nominals,
                     positions,
                     synthesized,
                     &requests,
@@ -730,10 +734,10 @@ fn record_lowered_ordinary(
                             &references,
                             positions,
                         );
-                        report_scalar(keyed.report, &event)?;
+                        report_scalar(writer.report, &event)?;
                     }
                     Err(reason) => report_evaluated_scalar_refusal(
-                        keyed.report,
+                        writer.report,
                         &owner.identity,
                         &function.name,
                         &reason,
@@ -744,7 +748,7 @@ fn record_lowered_ordinary(
         }
         Err(reason) => {
             if let Some(inputs) = inputs {
-                report_evaluated_scalar_refusal(keyed.report, &owner.identity, &function.name, &reason, &inputs.key)?;
+                report_evaluated_scalar_refusal(writer.report, &owner.identity, &function.name, &reason, &inputs.key)?;
             }
         }
     }
@@ -754,16 +758,28 @@ fn record_lowered_ordinary(
     Ok(())
 }
 
+/// Exact named table and output request shared by the positioned and checked native product producers.
+pub(crate) struct ProductWriter<'a> {
+    pub(crate) directory: Option<&'a str>,
+    pub(crate) report: Option<&'a str>,
+    pub(crate) nominals: &'a mut UnitNominals,
+}
+
 /// The owner a records request reports an ordinary frame's event under: its stable declaration identity and declaring
 /// module, so Bakery can fold a module's events into one record. Without a records request both stay empty.
-struct RecordOwner {
+pub(crate) struct RecordOwner {
     identity: String,
     module: String,
 }
 
 impl RecordOwner {
     /// Name the frame's owner, reporting a body without a stable identity or without a complete checker witness.
-    fn of(context: &BodyIrModule, body: &Body, report: Option<&str>, witnessed: bool) -> Result<Self, String> {
+    pub(crate) fn of(
+        context: &BodyIrModule,
+        body: &Body,
+        report: Option<&str>,
+        witnessed: bool,
+    ) -> Result<Self, String> {
         let mut owner = RecordOwner {
             identity: String::new(),
             module: String::new(),
@@ -796,7 +812,7 @@ impl RecordOwner {
 
     /// The event of one keyed product of this owner.
     #[allow(clippy::too_many_arguments)]
-    fn event<'a>(
+    pub(crate) fn event<'a>(
         &'a self,
         products: &'a str,
         inputs: &'a [String],

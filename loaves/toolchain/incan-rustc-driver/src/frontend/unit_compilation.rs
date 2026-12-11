@@ -12,6 +12,8 @@ use incan_semantics_core::executable_representation::CompiledSurfaceBodies;
 
 use super::checked_unit_spool::CheckedUnitSpool;
 
+#[path = "native_publication_receipt.rs"]
+mod native_publication_receipt;
 #[path = "native_trial_receipt.rs"]
 mod native_trial_receipt;
 #[path = "native_unit_trial.rs"]

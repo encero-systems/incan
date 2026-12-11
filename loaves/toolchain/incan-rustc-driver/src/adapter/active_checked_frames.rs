@@ -138,6 +138,15 @@ impl CheckedNativeCompilation {
     pub(crate) fn compile(self, session: CompilationSession<'_>) -> Result<(), DriverError> {
         session.compile_checked(self.roster, self.bodies)
     }
+
+    /// Run either placement with the same exact consumer of ordered native product rows.
+    pub(crate) fn compile_products(
+        self,
+        session: CompilationSession<'_>,
+        products: Option<&std::path::Path>,
+    ) -> Result<(), DriverError> {
+        session.compile_checked_products(self.roster, self.bodies, products)
+    }
 }
 
 /// Each checked frame keeps its executable unopened until its native definition claims it.
