@@ -45,7 +45,23 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| has_payload_steps(&frame.demands)) {
+    let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .native_calls
+            .iter()
+            .any(|call| call.uses_variant_operands() || call.uses_associated_operands())
+            || frame.demands.collection_calls.iter().any(|call| {
+                matches!(
+                    call.kind,
+                    CollectionCallKind::TupleOperand(_)
+                        | CollectionCallKind::BytesAsSlice(_)
+                        | CollectionCallKind::ProjectedReturn(_)
+                )
+            })
+    }) {
+        NominalFrameVersion::OwnedBoundaries
+    } else if frames.iter().any(|frame| has_payload_steps(&frame.demands)) {
         NominalFrameVersion::CheckedPayloads
     } else if frames.iter().any(|frame| {
         frame
@@ -517,7 +533,12 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(&call.kind, CollectionCallKind::IndexedFieldValue { source, .. }
                     if invalid_operand(source))
                 || matches!(&call.kind, CollectionCallKind::Enumerate { source } if invalid_operand(source))
-                || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. } | CollectionCallKind::Repeat(Some(payload)) if invalid_operand(payload))
+                || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. }
+                    | CollectionCallKind::Repeat(Some(payload))
+                    | CollectionCallKind::TupleOperand(payload)
+                    | CollectionCallKind::BytesAsSlice(payload)
+                    | CollectionCallKind::ProjectedReturn(payload)
+                    if invalid_operand(payload))
                 || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
                     matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot)))
         })

@@ -75,6 +75,18 @@ pub(crate) fn checked_collection_call<'a>(
             (slot, kind, None)
         }
         StatementKind::Call {
+            callee: Callee::Method(target),
+            args,
+            destination: Some(destination),
+            ..
+        } if target.has_valid_builtin_selection()
+            && target.builtin_bytes() == Some(incan_lang::lang::surface::bytes_methods::BytesMethodId::AsSlice) =>
+        {
+            let [source] = args.as_slice() else { return None };
+            let input = crate::frame_native_operands::checked_operand(0, source.as_one()?)?;
+            (whole_slot(destination)?, CollectionCallKind::BytesAsSlice(input), None)
+        }
+        StatementKind::Call {
             callee: Callee::Helper(HelperOp::ListContains | HelperOp::ListNotContains),
             args,
             ..
@@ -391,6 +403,27 @@ pub(crate) fn declare_collection_call(
     effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     match &call.kind {
+        CollectionCallKind::TupleOperand(input) => {
+            return crate::frame_source_operands::declare_tuple_operand(
+                frame, call.local, input, intrinsics, span, externals, effects,
+            );
+        }
+        CollectionCallKind::ProjectedReturn(input) => {
+            return crate::frame_source_operands::declare_projected_return(
+                frame, input, intrinsics, span, externals, effects,
+            );
+        }
+        CollectionCallKind::BytesAsSlice(input) => {
+            return crate::frame_native_operands::declare_retained_operand(
+                frame,
+                input,
+                &PlanType::SliceRef(vec![PlanType::U8]),
+                intrinsics,
+                span,
+                externals,
+                effects,
+            );
+        }
         CollectionCallKind::Compare { right, comparison } => {
             return crate::frame_comparisons::declare_comparison(
                 frame,
@@ -715,6 +748,7 @@ fn declare_borrowed_cursor(
         let item_type = selected_local_type(frame, item, intrinsics)?;
         return declare_slice_poll(frame, element, &item_type, span, externals, effects);
     }
+    let item_type = selected_local_type(frame, item, intrinsics)?;
     let shape = list_shape(&storage);
     let element = match &shape {
         Some((leaf, depth)) => list_element(leaf, *depth),
@@ -727,7 +761,7 @@ fn declare_borrowed_cursor(
     };
     externals.push(CollectionPoll::Length.declare(&storage, span)?);
     if let Some((leaf, depth)) = shape
-        && crate::list_iteration::is_shared_item(&selected_local_type(frame, item, intrinsics)?, &element)
+        && crate::list_iteration::is_shared_item(&item_type, &element)
     {
         externals.push(list_slice_declaration(
             PlanType::ListRef(leaf, depth),
@@ -737,7 +771,10 @@ fn declare_borrowed_cursor(
         )?);
         externals.push(slice_element_declaration(&element, span)?);
     } else {
-        externals.push(CollectionPoll::Item(element).declare(&storage, span)?);
+        externals.push(CollectionPoll::Item(element.clone()).declare(&storage, span)?);
+        if element != item_type && crate::frozen_plan::frozen_read_type(&element) == item_type {
+            crate::frozen_plan::declare_frozen_read(&element, &item_type, span, externals, effects);
+        }
     }
     Ok(())
 }

@@ -81,6 +81,33 @@ impl NativeCallFacts {
             .then_some((policy, source))
     }
 
+    /// Whether this boundary selects the typed payload of a checked source variant.
+    pub fn uses_variant_operands(&self) -> bool {
+        self.target.kind == SemanticSourceTargetKind::Variant
+            && matches!(
+                self.target.origin,
+                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
+            )
+            && self.arguments.is_empty()
+            && self.receiver.is_none()
+            && self.result.is_some()
+            && self.defaults.is_empty()
+            && !self.operands.is_empty()
+    }
+
+    /// Whether a checked named call supplies operands to an associated declaration with no value receiver.
+    pub fn uses_associated_operands(&self) -> bool {
+        self.target.kind == SemanticSourceTargetKind::Method
+            && matches!(
+                self.target.origin,
+                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
+            )
+            && self.arguments.is_empty()
+            && self.receiver.is_none()
+            && !self.operands.is_empty()
+            && self.defaults.is_empty()
+    }
+
     /// Determine whether the checked selector uses source operands beyond the original Rust-item format.
     pub fn uses_source_boundary(&self) -> bool {
         (!self.operands.is_empty() || !self.defaults.is_empty())

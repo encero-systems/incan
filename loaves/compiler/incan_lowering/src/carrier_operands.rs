@@ -12,7 +12,6 @@ use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 use crate::builtin_calls::{clone_enum_reference, clone_model_reference, coerce_numeric_operand};
 use crate::callable_calls::carrier_callable_operand;
 use crate::callable_values::owned_callable_value;
-use crate::calls::instantiated_external_call;
 use crate::checked_values::{reference_read_fact, scalar_place};
 use crate::closures::function_assignment;
 use crate::compiler_record_adapters::semantic_key_matches_native;
@@ -127,15 +126,11 @@ pub fn boundary_plan_operand(
     }
     if source == PlanType::StaticBytes && *target == PlanType::List(ListLeaf::U8, 1) {
         let output = temporary(builder, target.clone(), span);
-        instantiated_external_call(
+        crate::calls::emit_instantiated_external(
             builder,
-            "incan_native_runtime::own_static_bytes",
-            vec![source.clone()],
-            vec![source],
-            target.clone(),
+            crate::frozen_plan::own_static_bytes_declaration(span),
             vec![value],
             output.clone(),
-            span,
         )?;
         builder.owned.push(output.local);
         return Ok(read_place(output, true, span));

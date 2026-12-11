@@ -101,6 +101,23 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         }
         return Ok(call);
     }
+    if call.uses_associated_operands() {
+        if !version.has_aggregate_operands() {
+            return Err("associated callable operands require the typed boundary record".into());
+        }
+        return Ok(call);
+    }
+    if call.uses_variant_operands() {
+        if !version.has_aggregate_operands()
+            || !call
+                .operands
+                .windows(2)
+                .all(|pair| pair[0].parameter < pair[1].parameter)
+        {
+            return Err("invalid namespace checked variant operands".into());
+        }
+        return Ok(call);
+    }
     if version.has_source_boundaries() && call.uses_source_boundary() {
         return Ok(call);
     }

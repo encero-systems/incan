@@ -37,6 +37,8 @@ pub use static_records::{
 mod schema;
 use schema::descriptions;
 
+const OWNED_BOUNDARY_FRAME_VERSION: &[u8] = b"NSNT\x2b";
+
 const ROOT: &[u8] = b"nstype\x00";
 const FOREIGN_FRAME_VERSION: &[u8] = b"NSNT\x05";
 const METADATA_FRAME_VERSION: &[u8] = b"NSNT\x06";
@@ -259,6 +261,12 @@ pub struct FrameFieldRead {
 /// A collection operation with a native signature derived from its checked carrier.
 #[derive(Debug, PartialEq)]
 pub enum CollectionCallKind {
+    /// Prepare one checked operand against its typed tuple element.
+    TupleOperand(NativeOperandFacts),
+    /// Prepare a projected operand for the callable's owned return carrier.
+    ProjectedReturn(NativeOperandFacts),
+    /// Lend a checked byte vector as a shared native slice.
+    BytesAsSlice(NativeOperandFacts),
     /// Construct a list without append calls.
     Empty,
     /// Construct a list and append its plain elements.
@@ -651,6 +659,8 @@ pub enum NominalFrameVersion {
     ConstructorDefaults,
     /// A native operand retains its checked union and Option narrowing.
     CheckedPayloads,
+    /// Typed constructed fields and byte slice loans.
+    OwnedBoundaries,
 }
 
 impl NominalFrameVersion {
@@ -842,6 +852,11 @@ impl NominalFrameVersion {
         self >= Self::CheckedPayloads
     }
 
+    /// Does this record retain exact tuple elements, enum operands and byte slice loans?
+    pub fn has_aggregate_operands(self) -> bool {
+        self >= Self::OwnedBoundaries
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -977,6 +992,12 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::OwnedBoundaries => {
+                prepared_schema!(
+                    OwnedBoundaries,
+                    "namespace nominal frames with typed aggregate and slice boundaries"
+                )
+            }
             Self::CheckedPayloads => {
                 prepared_schema!(
                     CheckedPayloads,
@@ -1028,6 +1049,7 @@ impl NominalFrameVersion {
             Self::StaticCollectionReads => STATIC_COLLECTION_READ_FRAME_VERSION,
             Self::ConstructorDefaults => CONSTRUCTOR_DEFAULT_FRAME_VERSION,
             Self::CheckedPayloads => CHECKED_PAYLOAD_FRAME_VERSION,
+            Self::OwnedBoundaries => OWNED_BOUNDARY_FRAME_VERSION,
         }
     }
 }
@@ -1048,7 +1070,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(CHECKED_PAYLOAD_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(OWNED_BOUNDARY_FRAME_VERSION) {
+        (NominalFrameVersion::OwnedBoundaries, row)
+    } else if let Some(row) = encoded.strip_prefix(CHECKED_PAYLOAD_FRAME_VERSION) {
         (NominalFrameVersion::CheckedPayloads, row)
     } else if let Some(row) = encoded.strip_prefix(CONSTRUCTOR_DEFAULT_FRAME_VERSION) {
         (NominalFrameVersion::ConstructorDefaults, row)

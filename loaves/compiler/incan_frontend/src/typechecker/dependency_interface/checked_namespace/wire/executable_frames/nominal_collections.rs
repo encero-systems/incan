@@ -56,6 +56,9 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::HashLiteral { .. } => 10,
         CollectionCallKind::SpreadLiteral { .. } => 38,
         CollectionCallKind::Repeat(_) => 50,
+        CollectionCallKind::TupleOperand(_) => 51,
+        CollectionCallKind::BytesAsSlice(_) => 52,
+        CollectionCallKind::ProjectedReturn(_) => 53,
         CollectionCallKind::Enumerate { .. } => 39,
         CollectionCallKind::IndexedFieldValue { returned: false, .. } => 40,
         CollectionCallKind::IndexedFieldValue { returned: true, .. } => 41,
@@ -184,6 +187,9 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     if version.has_carrier_write() {
         let payload = match &call.kind {
             CollectionCallKind::Repeat(Some(payload))
+            | CollectionCallKind::TupleOperand(payload)
+            | CollectionCallKind::BytesAsSlice(payload)
+            | CollectionCallKind::ProjectedReturn(payload)
             | CollectionCallKind::IndexedFieldValue { source: payload, .. }
             | CollectionCallKind::Enumerate { source: payload }
             | CollectionCallKind::CarrierWrite { payload, .. } => {
@@ -509,6 +515,26 @@ pub(super) fn restore_collection_call(
             }
             CollectionCallKind::Repeat(payload.take())
         }
+        51 if version.has_aggregate_operands() => {
+            CollectionCallKind::TupleOperand(payload.take().ok_or("missing namespace tuple operand")?)
+        }
+        52 if version.has_aggregate_operands() => {
+            let input = payload.take().ok_or("missing namespace byte slice source")?;
+            if input.parameter != 0 {
+                return Err("invalid namespace byte slice source".into());
+            }
+            CollectionCallKind::BytesAsSlice(input)
+        }
+        53 if version.has_aggregate_operands() => {
+            let input = payload.take().ok_or("missing namespace projected return source")?;
+            if input.parameter != 0
+                || !matches!(input.value, CheckedTextInput::Local { .. })
+                || input.fields.is_empty() && input.payload_steps.is_empty()
+            {
+                return Err("invalid namespace projected return source".into());
+            }
+            CollectionCallKind::ProjectedReturn(input)
+        }
         _ => return Err("unknown namespace list operation".into()),
     };
     if comparison_fields.is_some() {
@@ -569,6 +595,9 @@ pub(super) fn restore_collection_call(
             | CollectionCallKind::Read { .. }
             | CollectionCallKind::Concatenate { .. }
             | CollectionCallKind::Repeat(_)
+            | CollectionCallKind::TupleOperand(_)
+            | CollectionCallKind::BytesAsSlice(_)
+            | CollectionCallKind::ProjectedReturn(_)
             | CollectionCallKind::CarrierRead(_)
             | CollectionCallKind::CarrierWrite { .. }
             | CollectionCallKind::SpreadLiteral { .. }

@@ -1,15 +1,17 @@
 //! Declare operand effects at checked source calls and model construction.
 
-use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type};
 use incan_semantics_core::SemanticSourceTargetKind;
-use incan_semantics_core::body_ir::{AggregateKind, ArgumentBinding, Rvalue, Statement, StatementKind};
-use internal_models_native::namespace_nominal_records::NativeCallFacts;
+use incan_semantics_core::body_ir::{AggregateKind, ArgumentBinding, Body, Rvalue, Statement, StatementKind};
+use internal_models_native::namespace_nominal_records::{
+    CheckedTextInput, CollectionCallFacts, CollectionCallKind, NativeCallFacts, NativeOperandFacts,
+};
 
 use crate::call_arguments::declare_call_parameter_type;
 use crate::frame_collection_uses::selected_field_type;
 use crate::frame_native_operands::{checked_operand, declare_retained_operand};
 use crate::function_frames::FrameSelection;
-use crate::layout_types::stored_field_type;
+use crate::layout_types::{native_source_type, stored_field_type};
 use crate::nominal_frames::whole_slot;
 
 /// Record supplied model fields in the checked aggregate's declared field order.
@@ -64,6 +66,181 @@ pub(crate) fn checked_constructor_inputs(statement: &Statement) -> Option<Native
     })
 }
 
+/// Record a source enum constructor's written payload operands in its checked native order.
+pub(crate) fn checked_variant_inputs(statement: &Statement) -> Option<NativeCallFacts> {
+    let StatementKind::Assign {
+        place,
+        rvalue: Rvalue::Aggregate(AggregateKind::EnumVariant(variant), elements),
+    } = &statement.kind
+    else {
+        return None;
+    };
+    if variant.enum_canonical.is_none() || crate::enums::validate_binding(&variant.binding, elements.len()).is_err() {
+        return None;
+    }
+    let operands = elements
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, element)| checked_operand(slot, element.as_one()?))
+        .collect::<Vec<_>>();
+    if operands.is_empty() {
+        return None;
+    }
+    Some(NativeCallFacts {
+        target: variant.variant_canonical.clone(),
+        arguments: Vec::new(),
+        receiver: None,
+        result: Some(whole_slot(place)?),
+        operands,
+        defaults: Vec::new(),
+        start: statement.span.start,
+    })
+}
+
+/// Declare each effect that constructs a checked variant's typed payload.
+pub(crate) fn declare_variant_operands(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let slot = call.result.ok_or("checked variant lost its result slot")?;
+    let expected = selected_field_type(frame, slot, &[], intrinsics)?;
+    let enums = &frame.module.enum_declarations;
+    let (owner, variant) = crate::enums::selected_variant(enums, &call.target, &expected)?;
+    let fields = &enums[owner].variants[variant].fields;
+    for input in &call.operands {
+        let field = fields
+            .get(input.parameter)
+            .ok_or("checked variant lost its selected payload slot")?;
+        let expected = native_source_type(
+            &frame.program.constructors,
+            &frame.module.nominal_declarations,
+            enums,
+            frame.unions,
+            field,
+            intrinsics,
+            frame.file,
+        )?;
+        declare_retained_operand(frame, input, &expected, intrinsics, span, externals, effects)?;
+    }
+    Ok(())
+}
+
+/// Retain the checked storage of tuple elements that require carrier preparation.
+pub(crate) fn visit_tuple_inputs(body: &Body, statement: &Statement, mut retain: impl FnMut(CollectionCallFacts)) {
+    let StatementKind::Assign {
+        place,
+        rvalue: Rvalue::Aggregate(AggregateKind::Tuple, elements),
+    } = &statement.kind
+    else {
+        return;
+    };
+    let Some(local) = whole_slot(place) else { return };
+    let Some(incan_semantics_core::IncanType::Tuple(fields)) = body.locals.get(local).map(|local| &local.ty) else {
+        return;
+    };
+    for (slot, (element, ty)) in elements.iter().zip(fields).enumerate() {
+        if !matches!(
+            ty,
+            incan_semantics_core::IncanType::Primitive(
+                incan_semantics_core::IncanPrimitiveType::Unit
+                    | incan_semantics_core::IncanPrimitiveType::Bool
+                    | incan_semantics_core::IncanPrimitiveType::Int
+                    | incan_semantics_core::IncanPrimitiveType::Float
+                    | incan_semantics_core::IncanPrimitiveType::Numeric(_)
+            )
+        ) && let Some(input) = element.as_one().and_then(|input| checked_operand(slot, input))
+        {
+            retain(CollectionCallFacts {
+                local,
+                kind: CollectionCallKind::TupleOperand(input),
+                start: statement.span.start,
+                text_literal: None,
+            });
+        }
+    }
+}
+
+/// Prepare a tuple element using the same concrete carrier selected by aggregate lowering.
+pub(crate) fn declare_tuple_operand(
+    frame: &FrameSelection<'_>,
+    destination: usize,
+    input: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let PlanType::Tuple(fields) = selected_field_type(frame, destination, &[], intrinsics)? else {
+        return Ok(());
+    };
+    let field = fields
+        .get(input.parameter)
+        .ok_or("checked tuple lost its selected operand slot")?;
+    let expected = tuple_element_type(field);
+    if crate::tuples::carrier_element(field) || expected == PlanType::String {
+        declare_retained_operand(frame, input, &expected, intrinsics, span, externals, effects)?;
+    }
+    Ok(())
+}
+
+/// Record a checked projection returned as an owned result.
+pub(crate) fn checked_projected_return(body: &Body, statement: &Statement) -> Option<CollectionCallFacts> {
+    let StatementKind::Return { value: Some(operand) } = &statement.kind else {
+        return None;
+    };
+    if body.returned_view.is_some() {
+        return None;
+    }
+    let input = checked_operand(0, operand)?;
+    let CheckedTextInput::Local { slot, .. } = input.value else {
+        return None;
+    };
+    if input.fields.is_empty() && input.payload_steps.is_empty() {
+        return None;
+    }
+    Some(CollectionCallFacts {
+        local: slot,
+        kind: CollectionCallKind::ProjectedReturn(input),
+        start: statement.span.start,
+        text_literal: None,
+    })
+}
+
+/// Declare the argument effects shared by a projected return and the ordinary owned carrier boundary.
+pub(crate) fn declare_projected_return(
+    frame: &FrameSelection<'_>,
+    input: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let ty = crate::type_parameters::substitute(
+        &frame.body.return_type,
+        &frame.body.type_parameters,
+        frame.type_arguments,
+    )?;
+    let result = native_source_type(
+        &frame.program.constructors,
+        &frame.module.nominal_declarations,
+        &frame.module.enum_declarations,
+        frame.unions,
+        &ty,
+        intrinsics,
+        frame.file,
+    )?;
+    if matches!(result, PlanType::Model(..) | PlanType::Enum(..) | PlanType::String)
+        || crate::call_arguments::owned_collection(&result)
+    {
+        declare_retained_operand(frame, input, &result, intrinsics, span, externals, effects)?;
+    }
+    Ok(())
+}
+
 /// Whether the selector denotes source constructor fields rather than callable parameters.
 pub(crate) fn constructor_kind(kind: &SemanticSourceTargetKind) -> bool {
     matches!(
@@ -94,6 +271,11 @@ pub(crate) fn declare_source_operands(
     else {
         return Ok(false);
     };
+    if call.uses_associated_operands()
+        && (callee.declaring_receiver_type().is_some() || !callee.type_parameters.is_empty())
+    {
+        return Ok(false);
+    }
     if !callee.type_parameters.is_empty() {
         crate::frame_generic_arguments::declare_generic_source_operands(
             frame, callee, call, intrinsics, span, externals, effects,

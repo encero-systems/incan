@@ -640,6 +640,16 @@ impl FrameSelection<'_> {
         native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
+        if call.uses_variant_operands() {
+            return crate::frame_source_operands::declare_variant_operands(
+                self,
+                call,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            );
+        }
         if crate::frame_source_operands::constructor_kind(&call.target.kind) {
             let model = crate::frame_source_operands::declare_constructor_operands(
                 self,

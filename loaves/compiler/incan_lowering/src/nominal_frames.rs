@@ -300,7 +300,15 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             {
                 visit(DeclaredFrameInput::Collection(call), start);
             }
-            if let Some(constructor) = crate::frame_source_operands::checked_constructor_inputs(statement) {
+            if let Some(input) = crate::frame_source_operands::checked_projected_return(body, statement) {
+                visit(DeclaredFrameInput::Collection(input), start);
+            }
+            crate::frame_source_operands::visit_tuple_inputs(body, statement, |input| {
+                visit(DeclaredFrameInput::Collection(input), start);
+            });
+            if let Some(constructor) = crate::frame_source_operands::checked_constructor_inputs(statement)
+                .or_else(|| crate::frame_source_operands::checked_variant_inputs(statement))
+            {
                 visit(DeclaredFrameInput::SelectedCall(constructor), start);
             }
             if let Some(list) = crate::frame_collection_uses::checked_collection_call(
@@ -528,10 +536,15 @@ fn selected_native_call<'a>(
 /// Lend an ordinary source call's written slot selections, including calls with omitted inputs.
 fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTarget) -> bool {
     call.canonical.as_ref().is_some_and(|identity| {
-        matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
-            && identity.kind == SemanticSourceTargetKind::Function
+        if !matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }) {
+            return false;
+        }
+        match identity.kind {
+            SemanticSourceTargetKind::Function => call.receiver_type.is_none(),
+            SemanticSourceTargetKind::Method => call.type_args.is_empty() && call.trait_arguments.is_none(),
+            _ => false,
+        }
     }) && call.builtin.is_none()
-        && call.receiver_type.is_none()
         && call.binding.slot_arguments().is_some()
 }
 
