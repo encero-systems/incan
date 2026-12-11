@@ -1,0 +1,337 @@
+//! Traverse reached checked statements, retaining the native helper's original lexical path.
+
+use incan_semantics_core::IncanPrimitiveType;
+use incan_semantics_core::IncanType;
+use incan_semantics_core::body_ir::{Block, Body, Callee, Constant, Operand, ScopeId, Statement};
+use internal_models_native::namespace_nominal_records::{ClosureBranch, ClosureRegion};
+
+use super::selected_native_call;
+
+/// A checked source visitor whose conditional path lends helper identity without retaining the block.
+pub(super) type StatementSites<'body, 'visit> = dyn FnMut(usize, &'body Statement, &[ClosureBranch]) + 'visit;
+
+/// The conditional path shared by reached statements in one checked callable.
+pub(super) struct ReachedSites<'body, 'visit> {
+    pub(super) branches: Vec<ClosureBranch>,
+    pub(super) visit: &'visit mut StatementSites<'body, 'visit>,
+}
+
+/// Project literal branches, runtime branches and authorized unsafe regions before opening another executable.
+/// A stopped branch contributes no following statements. A region whose lowering is not yet projected stops here.
+pub(super) fn visit_block<'a>(
+    frame: &Body,
+    statements: &'a [Statement],
+    scope: Option<ScopeId>,
+    inside_unsafe: bool,
+    loop_exit: &mut bool,
+    visit: &mut dyn FnMut(&'a Statement, bool),
+    mut reached: Option<&mut ReachedSites<'a, '_>>,
+) -> bool {
+    use incan_semantics_core::body_ir::{AssertionKind, Rvalue, StatementKind, TryErrorRouting};
+
+    for (position, statement) in statements.iter().enumerate() {
+        if let Some(sites) = reached.as_deref_mut() {
+            (sites.visit)(position, statement, &sites.branches);
+        }
+        match &statement.kind {
+            StatementKind::Call {
+                callee: Callee::CheckedForeign(_),
+                ..
+            } if !inside_unsafe => return false,
+            StatementKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                if !visit_conditional(
+                    frame,
+                    cond,
+                    then_block,
+                    else_block.as_ref(),
+                    position,
+                    inside_unsafe,
+                    loop_exit,
+                    visit,
+                    reached.as_deref_mut(),
+                ) {
+                    return false;
+                }
+            }
+            StatementKind::UnsafeRegion { acknowledgment, body } => {
+                let Ok(owner) = crate::classes::body_module_identity(frame) else {
+                    return false;
+                };
+                if Some(body.scope) != scope
+                    || !acknowledgment.matches_region(&owner, &statement.span, body.scope)
+                    || !visit_branch(
+                        frame,
+                        body,
+                        true,
+                        loop_exit,
+                        visit,
+                        reached.as_deref_mut(),
+                        ClosureBranch {
+                            statement: position,
+                            region: ClosureRegion::Block,
+                        },
+                    )
+                {
+                    return false;
+                }
+            }
+            StatementKind::Loop { body } => {
+                let mut exits = false;
+                visit_branch(
+                    frame,
+                    body,
+                    inside_unsafe,
+                    &mut exits,
+                    visit,
+                    reached.as_deref_mut(),
+                    ClosureBranch {
+                        statement: position,
+                        region: ClosureRegion::Block,
+                    },
+                );
+                if !exits {
+                    return false;
+                }
+            }
+            StatementKind::Break { value: None } => {
+                *loop_exit = true;
+                return false;
+            }
+            StatementKind::IterNext { .. } => {
+                // Polling falls through on a value and selects the enclosing loop's exit on exhaustion.
+                *loop_exit = true;
+                visit(statement, false);
+            }
+            StatementKind::Assign {
+                rvalue: Rvalue::Closure { body, .. },
+                ..
+            } => {
+                visit_evaluator_inputs(frame, &body.stmts, visit);
+            }
+            StatementKind::Assign {
+                rvalue: Rvalue::Match { arms, .. },
+                ..
+            } => {
+                visit(statement, false);
+                if !visit_match_arms(
+                    frame,
+                    arms,
+                    position,
+                    scope,
+                    inside_unsafe,
+                    loop_exit,
+                    visit,
+                    reached.as_deref_mut(),
+                ) {
+                    return false;
+                }
+            }
+            StatementKind::Assign {
+                rvalue: Rvalue::Generator { .. },
+                ..
+            } => return false,
+            StatementKind::Call { .. }
+            | StatementKind::Assign { .. }
+            | StatementKind::Drop { .. }
+            | StatementKind::Expr { .. } => visit(statement, false),
+            StatementKind::TryPropagate {
+                error_routing:
+                    TryErrorRouting::SameType { .. }
+                    | TryErrorRouting::ConversionRequired {
+                        source_error_type: IncanType::Primitive(IncanPrimitiveType::FrozenStr),
+                        destination_error_type: IncanType::Primitive(IncanPrimitiveType::Str),
+                    },
+                ..
+            } => {
+                visit(statement, false);
+            }
+            StatementKind::Assert {
+                kind: AssertionKind::Condition { cond },
+                ..
+            } => {
+                visit(statement, false);
+                if matches!(cond, Operand::Constant(Constant::Bool(false))) {
+                    return false;
+                }
+            }
+            StatementKind::Return { .. } => {
+                visit(statement, false);
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Visit only the selected literal arm, or both possible runtime arms in their source order.
+fn visit_conditional<'a>(
+    frame: &Body,
+    condition: &Operand,
+    then_block: &'a Block,
+    else_block: Option<&'a Block>,
+    position: usize,
+    inside_unsafe: bool,
+    loop_exit: &mut bool,
+    visit: &mut dyn FnMut(&'a Statement, bool),
+    mut reached: Option<&mut ReachedSites<'a, '_>>,
+) -> bool {
+    let mut visit_arm = |block, region| {
+        visit_branch(
+            frame,
+            block,
+            inside_unsafe,
+            loop_exit,
+            visit,
+            reached.as_deref_mut(),
+            ClosureBranch {
+                statement: position,
+                region,
+            },
+        )
+    };
+    match condition {
+        Operand::Constant(Constant::Bool(true)) => visit_arm(then_block, ClosureRegion::Then),
+        Operand::Constant(Constant::Bool(false)) => {
+            else_block.is_none_or(|block| visit_arm(block, ClosureRegion::Else))
+        }
+        _ => {
+            let reaches = visit_arm(then_block, ClosureRegion::Then);
+            let other_reaches = else_block.is_none_or(|block| visit_arm(block, ClosureRegion::Else));
+            reaches || other_reaches
+        }
+    }
+}
+
+/// A lifted evaluator owns its control flow and keeps the containing frame's checked local IDs.
+fn visit_evaluator_inputs<'a>(frame: &Body, statements: &'a [Statement], visit: &mut dyn FnMut(&'a Statement, bool)) {
+    use incan_semantics_core::body_ir::{Rvalue, StatementKind};
+
+    visit_block(
+        frame,
+        statements,
+        None,
+        false,
+        &mut false,
+        &mut |statement, _| match &statement.kind {
+            StatementKind::Call { callee, args, .. }
+                if selected_native_call(callee, args).is_some()
+                    || crate::strings::CheckedTextHelper::for_call(callee, args).is_some() =>
+            {
+                visit(statement, true);
+            }
+            StatementKind::Assign {
+                rvalue: Rvalue::Format(_) | Rvalue::Use(_),
+                ..
+            } => visit(statement, true),
+            _ => {}
+        },
+        None,
+    );
+}
+
+/// Visit each emitted arm's guard before its body and continue only if an arm reaches the join.
+fn visit_match_arms<'a>(
+    frame: &Body,
+    arms: &'a [incan_semantics_core::body_ir::MatchArm],
+    position: usize,
+    scope: Option<ScopeId>,
+    inside_unsafe: bool,
+    loop_exit: &mut bool,
+    visit: &mut dyn FnMut(&'a Statement, bool),
+    mut reached: Option<&mut ReachedSites<'a, '_>>,
+) -> bool {
+    use incan_semantics_core::body_ir::Pattern;
+    let mut reaches_join = false;
+    for (arm_position, arm) in arms.iter().enumerate() {
+        let branch = |body| ClosureBranch {
+            statement: position,
+            region: ClosureRegion::Match {
+                arm: arm_position,
+                body,
+            },
+        };
+        if arm.guard.is_some()
+            && !visit_nested_region(
+                frame,
+                &arm.guard_stmts,
+                scope,
+                inside_unsafe,
+                loop_exit,
+                visit,
+                reached.as_deref_mut(),
+                branch(false),
+            )
+        {
+            return false;
+        }
+        reaches_join |= visit_nested_region(
+            frame,
+            &arm.body_stmts,
+            scope,
+            inside_unsafe,
+            loop_exit,
+            visit,
+            reached.as_deref_mut(),
+            branch(true),
+        );
+        if arm.guard.is_none() && matches!(arm.pattern, Pattern::Wildcard | Pattern::Var(_)) {
+            break;
+        }
+    }
+    reaches_join
+}
+
+/// Carry the checked conditional arm and scope into its nested statement declarations.
+fn visit_branch<'a>(
+    frame: &Body,
+    block: &'a Block,
+    inside_unsafe: bool,
+    loop_exit: &mut bool,
+    visit: &mut dyn FnMut(&'a Statement, bool),
+    reached: Option<&mut ReachedSites<'a, '_>>,
+    branch: ClosureBranch,
+) -> bool {
+    visit_nested_region(
+        frame,
+        &block.stmts,
+        Some(block.scope),
+        inside_unsafe,
+        loop_exit,
+        visit,
+        reached,
+        branch,
+    )
+}
+
+/// Enter and leave the exact lexical site regardless of whether the region falls through.
+fn visit_nested_region<'a>(
+    frame: &Body,
+    statements: &'a [Statement],
+    scope: Option<ScopeId>,
+    inside_unsafe: bool,
+    loop_exit: &mut bool,
+    visit: &mut dyn FnMut(&'a Statement, bool),
+    reached: Option<&mut ReachedSites<'a, '_>>,
+    branch: ClosureBranch,
+) -> bool {
+    let Some(sites) = reached else {
+        return visit_block(frame, statements, scope, inside_unsafe, loop_exit, visit, None);
+    };
+    sites.branches.push(branch);
+    let falls_through = visit_block(
+        frame,
+        statements,
+        scope,
+        inside_unsafe,
+        loop_exit,
+        visit,
+        Some(&mut *sites),
+    );
+    sites.branches.pop();
+    falls_through
+}

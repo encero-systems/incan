@@ -73,6 +73,7 @@ mod foreign_calls;
 mod formatting;
 mod frame;
 mod frame_argument_reads;
+mod frame_capture_inputs;
 mod frame_carrier_methods;
 mod frame_clone_uses;
 mod frame_collection_methods;

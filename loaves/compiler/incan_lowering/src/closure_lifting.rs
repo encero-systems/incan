@@ -17,11 +17,11 @@ use crate::closure_constructor::ClosureConstructor;
 use crate::closure_evaluator::ClosureEvaluator;
 use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
-    exclusive_capture, function_assignment, packed_input, reference_capture,
+    exclusive_capture, function_assignment, packed_input,
 };
-use crate::collections::{collection_owned, is_collection, is_owned_collection};
+use crate::collections::is_owned_collection;
 use crate::element_places::is_element_place;
-use crate::explicit_arguments::{explicit_place_argument, reference_contract};
+use crate::explicit_arguments::explicit_place_argument;
 use crate::frame::{
     Builder, drop_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves, value_type,
 };
@@ -32,7 +32,6 @@ use crate::generator_expressions::{
 };
 use crate::generators::{generator_element, generator_shape};
 use crate::hashed_collections::cloned_collection;
-use crate::layout_types::shared_receiver_type;
 use crate::list_iteration::frozen_list_snapshot;
 use crate::list_methods::borrowed_list_generator_call;
 use crate::list_values::{list_borrow, value_operand};
@@ -40,7 +39,7 @@ use crate::lists::{is_exclusive_borrow, is_owned_list, list_element, list_shape,
 use crate::partial_callables::{bind_defaulted_parameter, default_flags, record_partial, with_supplied_flags};
 use crate::plan_indices::{plan_index, table_position};
 use crate::shared_callables::{record_scalar_closure, scalar_capture};
-use crate::slice_inputs::{require_viewed_list_shape, vector_input_item};
+use crate::slice_inputs::vector_input_item;
 use crate::statements::{finish_return, is_nominal_type, is_owned_callable, lower_statement, return_operand};
 use crate::text_plan::clone_text;
 use crate::tuple_iterators::clone_zip;
@@ -407,19 +406,13 @@ fn capture_operand(
             let carrier = view.carrier().clone();
             return Ok((view.emit(builder, source, span), carrier));
         }
-        if read.fact == OwnershipFact::MutBorrow {
-            let expected = if reference_contract(&ty).is_ok() {
-                ty
+        if let Some(expected) = crate::frame_capture_inputs::capture_loan(&ty, read.fact)? {
+            let access = if read.fact == OwnershipFact::MutBorrow {
+                IncanInputAccess::Exclusive
             } else {
-                crate::layout_types::mutable_receiver_type(ty)?
+                IncanInputAccess::Shared
             };
-            let loan =
-                explicit_place_argument(builder, source, read.fact, &expected, IncanInputAccess::Exclusive, span)?;
-            return Ok((loan, expected));
-        }
-        if !reference_capture(&ty) {
-            let expected = shared_receiver_type(ty)?;
-            let loan = explicit_place_argument(builder, source, read.fact, &expected, IncanInputAccess::Shared, span)?;
+            let loan = explicit_place_argument(builder, source, read.fact, &expected, access, span)?;
             return Ok((loan, expected));
         }
     }
@@ -449,23 +442,12 @@ fn captured_value_carrier(builder: &Builder, capture: &SourceOperand, binding: L
         .get(table_position(source))
         .ok_or("invalid Body IR capture source")?
         .ty;
-    if builder.reference_values.contains(&source) {
-        return Ok(storage.clone());
-    }
-    match storage {
-        PlanType::StringRef => Ok(PlanType::String),
-        PlanType::SliceRef(_) | PlanType::ListRef(..) | PlanType::ListMutRef(..) => {
-            let (leaf, depth) = require_viewed_list_shape(storage, "unsupported Body IR capture list carrier")?;
-            Ok(PlanType::List(leaf, depth))
-        }
-        PlanType::ModelRef(owner, name) if matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) => {
-            Ok(PlanType::Model(*owner, name.clone()))
-        }
-        PlanType::EnumRef(owner, name) if read.fact == OwnershipFact::Clone => Ok(PlanType::Enum(*owner, name.clone())),
-        PlanType::ScalarRef(_) | PlanType::ScalarMutRef(_) => Ok(checked.ty.clone()),
-        ty if is_collection(ty) => Ok(collection_owned(ty)),
-        ty => Ok(ty.clone()),
-    }
+    crate::frame_capture_inputs::value_capture_carrier(
+        storage,
+        &checked.ty,
+        builder.reference_values.contains(&source),
+        read.fact,
+    )
 }
 
 /// Build a closure body as a planned function taking its captures, then its inputs, by value.

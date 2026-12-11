@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Block, Body, BodyIrModule, CallableTarget, Callee, Constant, DecoratedBinding,
-    DecoratedInitialization, LocalOrigin, MethodTarget, Operand, Place, ScopeId, Statement, StaticInitializer,
+    ArgumentElement, Body, BodyIrModule, CallableTarget, Callee, Constant, DecoratedBinding, DecoratedInitialization,
+    LocalOrigin, MethodTarget, Operand, Place, Statement, StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
-use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
     CheckedTextInput, CloneCallFacts, ClosureBranch, CollectionCallFacts, ExternalUseOrder, FrameFormatFacts,
@@ -26,8 +26,12 @@ use crate::type_parameters::{
 mod calls;
 use calls::{GenericCall, visit_nominal_calls};
 
+#[path = "nominal_frame_walk.rs"]
+mod frame_walk;
+use frame_walk::{ReachedSites, StatementSites, visit_block};
+
 #[path = "closure_frame_facts.rs"]
-mod closure_frames;
+pub(crate) mod closure_frames;
 
 /// The storage and selected-member inputs of a nominal frame. Closing a generic's types does not copy its statements.
 pub enum NominalFrame<'a> {
@@ -189,15 +193,6 @@ pub(crate) enum DeclaredFrameInput<'a> {
     RustItem(&'a str),
 }
 
-/// A checked source visitor whose conditional path lends helper identity without retaining the block.
-type StatementSites<'body, 'visit> = dyn FnMut(usize, &'body Statement, &[ClosureBranch]) + 'visit;
-
-/// The conditional path shared by reached statements in one checked callable.
-struct ReachedSites<'body, 'visit> {
-    branches: Vec<ClosureBranch>,
-    visit: &'visit mut StatementSites<'body, 'visit>,
-}
-
 /// Project the native dependencies selected by checked statements, including their operand preparation.
 pub(crate) fn visit_declared_inputs<'a, 'visit>(
     declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
@@ -356,252 +351,6 @@ pub(crate) fn closure_format_uses(owner: &Body, statements: &[Statement]) -> Vec
         None,
     );
     formats
-}
-
-/// Project literal branches, runtime branches and authorized unsafe regions before opening another executable.
-/// A stopped branch contributes no following statements. A region whose lowering is not yet projected stops here.
-fn visit_block<'a>(
-    frame: &Body,
-    statements: &'a [Statement],
-    scope: Option<ScopeId>,
-    inside_unsafe: bool,
-    loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement, bool),
-    mut reached: Option<&mut ReachedSites<'a, '_>>,
-) -> bool {
-    use incan_semantics_core::body_ir::{AssertionKind, Rvalue, StatementKind, TryErrorRouting};
-
-    for (position, statement) in statements.iter().enumerate() {
-        if let Some(sites) = reached.as_deref_mut() {
-            (sites.visit)(position, statement, &sites.branches);
-        }
-        match &statement.kind {
-            StatementKind::Call {
-                callee: Callee::CheckedForeign(_),
-                ..
-            } if !inside_unsafe => return false,
-            StatementKind::If {
-                cond: Operand::Constant(Constant::Bool(taken)),
-                then_block,
-                else_block,
-            } => {
-                let selected = if *taken { Some(then_block) } else { else_block.as_ref() };
-                let branch = ClosureBranch {
-                    statement: position,
-                    is_else: !*taken,
-                };
-                if selected.is_some_and(|body| {
-                    !visit_conditional_branch(
-                        frame,
-                        body,
-                        inside_unsafe,
-                        loop_exit,
-                        visit,
-                        reached.as_deref_mut(),
-                        branch,
-                    )
-                }) {
-                    return false;
-                }
-            }
-            StatementKind::If {
-                then_block, else_block, ..
-            } => {
-                let then_falls_through = visit_conditional_branch(
-                    frame,
-                    then_block,
-                    inside_unsafe,
-                    loop_exit,
-                    visit,
-                    reached.as_deref_mut(),
-                    ClosureBranch {
-                        statement: position,
-                        is_else: false,
-                    },
-                );
-                let else_falls_through = else_block.as_ref().is_none_or(|body| {
-                    visit_conditional_branch(
-                        frame,
-                        body,
-                        inside_unsafe,
-                        loop_exit,
-                        visit,
-                        reached.as_deref_mut(),
-                        ClosureBranch {
-                            statement: position,
-                            is_else: true,
-                        },
-                    )
-                });
-                if !then_falls_through && !else_falls_through {
-                    return false;
-                }
-            }
-            StatementKind::UnsafeRegion { acknowledgment, body } => {
-                let Ok(owner) = crate::classes::body_module_identity(frame) else {
-                    return false;
-                };
-                if Some(body.scope) != scope
-                    || !acknowledgment.matches_region(&owner, &statement.span, body.scope)
-                    || !visit_region(frame, body, true, loop_exit, visit)
-                {
-                    return false;
-                }
-            }
-            StatementKind::Loop { body } => {
-                let mut exits = false;
-                visit_region(frame, body, inside_unsafe, &mut exits, visit);
-                if !exits {
-                    return false;
-                }
-            }
-            StatementKind::Break { value: None } => {
-                *loop_exit = true;
-                return false;
-            }
-            StatementKind::IterNext { .. } => {
-                // Polling falls through on a value and selects the enclosing loop's exit on exhaustion.
-                *loop_exit = true;
-                visit(statement, false);
-            }
-            StatementKind::Assign {
-                rvalue: Rvalue::Closure { body, .. },
-                ..
-            } => {
-                // A lifted closure owns its control flow and keeps the containing frame's checked local IDs.
-                // Its direct native selections must be declared before the lifted evaluator is opened.
-                visit_block(
-                    frame,
-                    &body.stmts,
-                    None,
-                    false,
-                    &mut false,
-                    &mut |statement, _| match &statement.kind {
-                        StatementKind::Call { callee, args, .. }
-                            if selected_native_call(callee, args).is_some()
-                                || crate::strings::CheckedTextHelper::for_call(callee, args).is_some() =>
-                        {
-                            visit(statement, true);
-                        }
-                        StatementKind::Assign {
-                            rvalue: Rvalue::Format(_) | Rvalue::Use(_),
-                            ..
-                        } => visit(statement, true),
-                        _ => {}
-                    },
-                    None,
-                );
-            }
-            StatementKind::Assign {
-                rvalue: Rvalue::Match { arms, .. },
-                ..
-            } => {
-                visit(statement, false);
-                if !visit_match_arms(frame, arms, scope, inside_unsafe, loop_exit, visit) {
-                    return false;
-                }
-            }
-            StatementKind::Assign {
-                rvalue: Rvalue::Generator { .. },
-                ..
-            } => return false,
-            StatementKind::Call { .. }
-            | StatementKind::Assign { .. }
-            | StatementKind::Drop { .. }
-            | StatementKind::Expr { .. } => visit(statement, false),
-            StatementKind::TryPropagate {
-                error_routing:
-                    TryErrorRouting::SameType { .. }
-                    | TryErrorRouting::ConversionRequired {
-                        source_error_type: IncanType::Primitive(IncanPrimitiveType::FrozenStr),
-                        destination_error_type: IncanType::Primitive(IncanPrimitiveType::Str),
-                    },
-                ..
-            } => {
-                visit(statement, false);
-            }
-            StatementKind::Assert {
-                kind: AssertionKind::Condition { cond },
-                ..
-            } => {
-                visit(statement, false);
-                if matches!(cond, Operand::Constant(Constant::Bool(false))) {
-                    return false;
-                }
-            }
-            StatementKind::Return { .. } => {
-                visit(statement, false);
-                return false;
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// Visit each emitted arm's guard before its body and continue only if an arm reaches the join.
-fn visit_match_arms<'a>(
-    frame: &Body,
-    arms: &'a [incan_semantics_core::body_ir::MatchArm],
-    scope: Option<ScopeId>,
-    inside_unsafe: bool,
-    loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement, bool),
-) -> bool {
-    let mut reaches_join = false;
-    for arm in arms {
-        if arm.guard.is_some() && !visit_block(frame, &arm.guard_stmts, scope, inside_unsafe, loop_exit, visit, None) {
-            return false;
-        }
-        reaches_join |= visit_block(frame, &arm.body_stmts, scope, inside_unsafe, loop_exit, visit, None);
-    }
-    reaches_join
-}
-
-/// Carry the declaring statement and arm through a branch in the same order used to emit its bodies.
-fn visit_conditional_branch<'a>(
-    frame: &Body,
-    block: &'a Block,
-    inside_unsafe: bool,
-    loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement, bool),
-    reached: Option<&mut ReachedSites<'a, '_>>,
-    branch: ClosureBranch,
-) -> bool {
-    let Some(sites) = reached else {
-        return visit_region(frame, block, inside_unsafe, loop_exit, visit);
-    };
-    sites.branches.push(branch);
-    let falls_through = visit_block(
-        frame,
-        &block.stmts,
-        Some(block.scope),
-        inside_unsafe,
-        loop_exit,
-        visit,
-        Some(&mut *sites),
-    );
-    sites.branches.pop();
-    falls_through
-}
-
-/// Lend each normalized branch or authorized region its own checked lexical scope.
-fn visit_region<'a>(
-    frame: &Body,
-    block: &'a Block,
-    inside_unsafe: bool,
-    loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement, bool),
-) -> bool {
-    visit_block(
-        frame,
-        &block.stmts,
-        Some(block.scope),
-        inside_unsafe,
-        loop_exit,
-        visit,
-        None,
-    )
 }
 
 /// Select the checked native dependency independently of its executable operands.

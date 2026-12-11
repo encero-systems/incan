@@ -3,7 +3,7 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, ClosureBranch, ClosureFrameFacts,
+    CallableArgumentFacts, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, ClosureFrameFacts,
     CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts,
     GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
     encode_nominal_frame_atoms,
@@ -11,6 +11,10 @@ use internal_models_native::namespace_nominal_records::{
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
 use super::field;
+
+#[path = "nominal_closure_sites.rs"]
+mod closure_sites;
+use closure_sites::{project_closure, restore_closure};
 
 #[path = "nominal_collections.rs"]
 mod collections;
@@ -29,6 +33,14 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .closures
+            .iter()
+            .any(ClosureFrameFacts::uses_capture_sources)
+    }) {
+        NominalFrameVersion::ClosureCaptures
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .native_calls
@@ -316,7 +328,11 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
         || demands
             .closures
             .iter()
-            .any(|closure| invalid(closure.destination) || closure.captures.iter().copied().any(invalid))
+            .any(|closure| {
+                invalid(closure.destination)
+                    || closure.captures.iter().copied().any(invalid)
+                    || closure.capture_sources.iter().any(|source| invalid(source.source))
+            })
         || demands.closures.windows(2).any(|pair| {
             pair[0].lexical_address().cmp(pair[1].lexical_address()) != std::cmp::Ordering::Less
                 || pair[0].root_statement() == pair[1].root_statement()
@@ -496,106 +512,6 @@ fn restore_callable_argument(value: Cell) -> Result<CallableArgumentFacts, Strin
         target: restore_identity(&String::restore(target)?)?,
         slot: usize::restore(slot)?,
         source: usize::restore(source)?,
-    })
-}
-
-/// Bind the closure's helper site and ABI slots without retaining an executable statement.
-fn project_closure(closure: &ClosureFrameFacts, version: NominalFrameVersion) -> Cell {
-    let mut fields = vec![
-        closure.statement.project(),
-        closure.start.project(),
-        closure.destination.project(),
-        usize::project_list(&closure.captures),
-        bool::project_list(&closure.defaults),
-        closure.consumes.project(),
-        closure.send.project(),
-        closure.sync.project(),
-    ];
-    if version.has_shared_closures() {
-        fields.push(usize::project_list(&closure.shared_text));
-    }
-    if version.has_closure_branches() {
-        fields.push(Cell::List(
-            closure
-                .branches
-                .iter()
-                .map(|branch| Cell::Tuple(vec![branch.statement.project(), branch.is_else.project()]))
-                .collect(),
-        ));
-    }
-    if version.has_selected_effects() {
-        fields.push(collections::project_formats(&closure.formats));
-    }
-    Cell::Tuple(fields)
-}
-
-/// Restore the exact declaration of a closure's checked storage independently of its enclosing frame.
-fn restore_closure(value: Cell, version: NominalFrameVersion) -> Result<ClosureFrameFacts, String> {
-    let Cell::Tuple(mut fields) = value else {
-        return Err("invalid namespace closure site".into());
-    };
-    let formats = if version.has_selected_effects() {
-        collections::restore_formats(fields.pop().ok_or("missing namespace closure format use list")?)?
-    } else {
-        Vec::new()
-    };
-    let branches = if version.has_closure_branches() {
-        let Some(Cell::List(branches)) = fields.pop() else {
-            return Err("invalid namespace closure branch list".into());
-        };
-        branches
-            .into_iter()
-            .map(restore_closure_branch)
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
-    };
-    let shared_text = if version.has_shared_closures() {
-        let field = fields.pop().ok_or("missing namespace closure capture loans")?;
-        usize::restore_list(field)?
-    } else {
-        Vec::new()
-    };
-    let [statement, start, destination, captures, defaults, consumes, send, sync] = fields
-        .try_into()
-        .map_err(|_| "invalid namespace closure declaration fields")?;
-    let closure = ClosureFrameFacts {
-        branches,
-        statement: usize::restore(statement)?,
-        start: usize::restore(start)?,
-        destination: usize::restore(destination)?,
-        captures: usize::restore_list(captures)?,
-        shared_text,
-        defaults: bool::restore_list(defaults)?,
-        consumes: bool::restore(consumes)?,
-        send: bool::restore(send)?,
-        sync: bool::restore(sync)?,
-        formats,
-    };
-    if !closure.shared_text.is_empty()
-        && (closure.requires_owned_environment()
-            || closure
-                .shared_text
-                .iter()
-                .any(|&ordinal| ordinal >= closure.captures.len())
-            || closure.shared_text.windows(2).any(|pair| pair[0] >= pair[1]))
-    {
-        return Err("invalid namespace closure capture loans".into());
-    }
-    Ok(closure)
-}
-
-/// Restore one checked statement and arm without opening the conditional's block.
-fn restore_closure_branch(value: Cell) -> Result<ClosureBranch, String> {
-    let Cell::Tuple(fields) = value else {
-        return Err("invalid namespace closure branch".into());
-    };
-    let [statement, is_else] = fields
-        .try_into()
-        .map_err(|_| "invalid namespace closure branch fields")?;
-    Ok(ClosureBranch {
-        statement: usize::restore(statement)?,
-        is_else: bool::restore(is_else)?,
     })
 }
 
@@ -1057,6 +973,7 @@ mod tests {
             destination: 1,
             captures: vec![0],
             shared_text: Vec::new(),
+            capture_sources: Vec::new(),
             defaults: vec![false],
             consumes: false,
             send: true,

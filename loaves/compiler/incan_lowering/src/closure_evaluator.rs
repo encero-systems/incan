@@ -10,9 +10,7 @@ use crate::closure_constructor::ClosureConstructor;
 use crate::closure_lifting::lifted_closure_name;
 use crate::closures::{BorrowedCallableForwarder, callable_signature, closure_arguments};
 use crate::helper_sites::HelperSite;
-use crate::layout_types::shared_receiver_type;
 use crate::partial_callables::with_supplied_flags;
-use crate::shared_callables::scalar_capture;
 use crate::statements::is_owned_callable;
 
 /// A checked helper header whose executable is produced with its enclosing frame.
@@ -26,38 +24,19 @@ impl LiftedDeclaration {
     /// Declare the evaluator and any boxed constructor in emission order, together with the binding's final carrier.
     pub(crate) fn for_site(
         owner: &str,
-        locals: &[PlanType],
+        target: &PlanType,
+        captures: &[PlanType],
         site: &ClosureFrameFacts,
         pointer_storage: bool,
         file: &str,
         line_starts: &[i64],
         native_effects: Vec<Callee>,
     ) -> Result<(Vec<Self>, PlanType), String> {
-        let carrier = |position: usize| {
-            locals
-                .get(position + 1)
-                .ok_or("checked closure site has no local carrier")
-        };
-        let target = carrier(site.destination)?;
-        let captures = site
-            .captures
-            .iter()
-            .enumerate()
-            .map(|(ordinal, &position)| {
-                let storage = carrier(position)?;
-                if site.shared_text.binary_search(&ordinal).is_ok() {
-                    if *storage != PlanType::String || site.requires_owned_environment() {
-                        return Err("checked closure site has an unresolved shared text carrier".into());
-                    }
-                    shared_receiver_type(storage.clone())
-                } else if scalar_capture(storage) {
-                    Ok(storage.clone())
-                } else {
-                    Err("checked closure site has an unresolved capture carrier".into())
-                }
-            })
-            .collect::<Result<Vec<_>, String>>()?;
         let mut signature = callable_signature(target)?;
+        let borrowing = captures.iter().any(crate::closures::borrowed_capture);
+        if borrowing && site.requires_owned_environment() {
+            return Err("unsupported Body IR closure holding borrowed captures in an owned environment".into());
+        }
         if site.defaults.contains(&true) {
             if captures.is_empty() {
                 return Err("unsupported Body IR partial without presets".into());
@@ -66,7 +45,7 @@ impl LiftedDeclaration {
         }
         let name = lifted_closure_name(owner, &HelperSite::closure_suffix(&site.branches, site.statement));
         let span = indexed_location(line_starts, &HirSourceSpan::new(site.start, site.start), file);
-        let mut evaluator = ClosureEvaluator::checked(&name, &captures, &signature, &site.defaults, &span)?;
+        let mut evaluator = ClosureEvaluator::checked(&name, captures, &signature, &site.defaults, &span)?;
         evaluator.native_effects = native_effects;
         let mut declarations = vec![Self::Evaluator(evaluator)];
         let carrier = if !captures.is_empty() || is_owned_callable(target) {
@@ -74,7 +53,7 @@ impl LiftedDeclaration {
             let constructor = ClosureConstructor::new(
                 &format!("{name}_new"),
                 &name,
-                &captures,
+                captures,
                 &signature,
                 site.consumes,
                 &span,

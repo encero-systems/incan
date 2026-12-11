@@ -1,0 +1,213 @@
+//! Wire rows for checked closure sites and their independently retained capture storage.
+
+use internal_models_native::namespace_nominal_records::{
+    ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts, ClosureRegion, NominalFrameVersion,
+};
+
+use super::{Cell, Project, collections};
+
+/// Bind the closure's helper site and ABI slots without retaining an executable statement.
+pub(super) fn project_closure(closure: &ClosureFrameFacts, version: NominalFrameVersion) -> Cell {
+    let mut fields = vec![
+        closure.statement.project(),
+        closure.start.project(),
+        closure.destination.project(),
+        usize::project_list(&closure.captures),
+        bool::project_list(&closure.defaults),
+        closure.consumes.project(),
+        closure.send.project(),
+        closure.sync.project(),
+    ];
+    if version.has_shared_closures() {
+        fields.push(usize::project_list(&closure.shared_text));
+    }
+    if version.has_closure_branches() {
+        fields.push(Cell::List(
+            closure
+                .branches
+                .iter()
+                .map(|branch| project_closure_branch(branch, version))
+                .collect(),
+        ));
+    }
+    if version.has_selected_effects() {
+        fields.push(collections::project_formats(&closure.formats));
+    }
+    if version.has_capture_sources() {
+        fields.push(Cell::List(
+            closure.capture_sources.iter().map(project_capture_source).collect(),
+        ));
+    }
+    Cell::Tuple(fields)
+}
+
+/// Restore the exact declaration of a closure's checked storage independently of its enclosing frame.
+pub(super) fn restore_closure(value: Cell, version: NominalFrameVersion) -> Result<ClosureFrameFacts, String> {
+    let Cell::Tuple(mut fields) = value else {
+        return Err("invalid namespace closure site".into());
+    };
+    let capture_sources = if version.has_capture_sources() {
+        let Some(Cell::List(sources)) = fields.pop() else {
+            return Err("invalid namespace closure capture sources".into());
+        };
+        sources
+            .into_iter()
+            .map(restore_capture_source)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    let formats = if version.has_selected_effects() {
+        collections::restore_formats(fields.pop().ok_or("missing namespace closure format use list")?)?
+    } else {
+        Vec::new()
+    };
+    let branches = if version.has_closure_branches() {
+        let Some(Cell::List(branches)) = fields.pop() else {
+            return Err("invalid namespace closure branch list".into());
+        };
+        branches
+            .into_iter()
+            .map(|branch| restore_closure_branch(branch, version))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+    let shared_text = if version.has_shared_closures() {
+        let field = fields.pop().ok_or("missing namespace closure capture loans")?;
+        usize::restore_list(field)?
+    } else {
+        Vec::new()
+    };
+    let [statement, start, destination, captures, defaults, consumes, send, sync] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace closure declaration fields")?;
+    let closure = ClosureFrameFacts {
+        branches,
+        statement: usize::restore(statement)?,
+        start: usize::restore(start)?,
+        destination: usize::restore(destination)?,
+        captures: usize::restore_list(captures)?,
+        shared_text,
+        capture_sources,
+        defaults: bool::restore_list(defaults)?,
+        consumes: bool::restore(consumes)?,
+        send: bool::restore(send)?,
+        sync: bool::restore(sync)?,
+        formats,
+    };
+    if !closure.shared_text.is_empty()
+        && (closure.requires_owned_environment()
+            || closure
+                .shared_text
+                .iter()
+                .any(|&ordinal| ordinal >= closure.captures.len())
+            || closure.shared_text.windows(2).any(|pair| pair[0] >= pair[1]))
+    {
+        return Err("invalid namespace closure capture loans".into());
+    }
+    if closure
+        .capture_sources
+        .windows(2)
+        .any(|pair| pair[0].position >= pair[1].position)
+        || closure.capture_sources.iter().any(|source| {
+            source.position >= closure.captures.len() || closure.shared_text.binary_search(&source.position).is_ok()
+        })
+    {
+        return Err("invalid namespace closure source captures".into());
+    }
+    Ok(closure)
+}
+
+/// Retain the checked role and match-arm position, with the older boolean conditional encoding unchanged.
+fn project_closure_branch(branch: &ClosureBranch, version: NominalFrameVersion) -> Cell {
+    let mut fields = vec![branch.statement.project()];
+    if version.has_capture_sources() {
+        let (tag, arm) = match branch.region {
+            ClosureRegion::Then => (0usize, None),
+            ClosureRegion::Else => (1, None),
+            ClosureRegion::Block => (2, None),
+            ClosureRegion::Match { arm, body: false } => (3, Some(arm)),
+            ClosureRegion::Match { arm, body: true } => (4, Some(arm)),
+        };
+        fields.extend([tag.project(), arm.project()]);
+    } else {
+        fields.push((branch.region == ClosureRegion::Else).project());
+    }
+    Cell::Tuple(fields)
+}
+
+/// Restore one nested source position without opening its executable branch.
+fn restore_closure_branch(value: Cell, version: NominalFrameVersion) -> Result<ClosureBranch, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace closure branch".into());
+    };
+    let (statement, region) = if version.has_capture_sources() {
+        let [statement, tag, arm] = fields
+            .try_into()
+            .map_err(|_| "invalid namespace closure region fields")?;
+        let arm = Option::<usize>::restore(arm)?;
+        let region = match (usize::restore(tag)?, arm) {
+            (0, None) => ClosureRegion::Then,
+            (1, None) => ClosureRegion::Else,
+            (2, None) => ClosureRegion::Block,
+            (3, Some(arm)) => ClosureRegion::Match { arm, body: false },
+            (4, Some(arm)) => ClosureRegion::Match { arm, body: true },
+            _ => return Err("invalid namespace closure region selector".into()),
+        };
+        (statement, region)
+    } else {
+        let [statement, is_else] = fields
+            .try_into()
+            .map_err(|_| "invalid namespace closure conditional fields")?;
+        let region = if bool::restore(is_else)? {
+            ClosureRegion::Else
+        } else {
+            ClosureRegion::Then
+        };
+        (statement, region)
+    };
+    Ok(ClosureBranch {
+        statement: usize::restore(statement)?,
+        region,
+    })
+}
+
+/// Preserve the capture's source and checked access independently of the evaluator's binding.
+fn project_capture_source(source: &ClosureCaptureSource) -> Cell {
+    let access = match source.access {
+        ClosureCaptureAccess::Copy => 0usize,
+        ClosureCaptureAccess::Move => 1,
+        ClosureCaptureAccess::Clone => 2,
+        ClosureCaptureAccess::Shared => 3,
+        ClosureCaptureAccess::Exclusive => 4,
+    };
+    Cell::Tuple(vec![
+        source.position.project(),
+        source.source.project(),
+        access.project(),
+    ])
+}
+
+/// Restore a checked capture source before selecting its native storage.
+fn restore_capture_source(value: Cell) -> Result<ClosureCaptureSource, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace closure capture source".into());
+    };
+    let [position, source, access] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace closure capture source fields")?;
+    let access = match usize::restore(access)? {
+        0 => ClosureCaptureAccess::Copy,
+        1 => ClosureCaptureAccess::Move,
+        2 => ClosureCaptureAccess::Clone,
+        3 => ClosureCaptureAccess::Shared,
+        4 => ClosureCaptureAccess::Exclusive,
+        _ => return Err("invalid namespace closure capture access".into()),
+    };
+    Ok(ClosureCaptureSource {
+        position: usize::restore(position)?,
+        source: usize::restore(source)?,
+        access,
+    })
+}

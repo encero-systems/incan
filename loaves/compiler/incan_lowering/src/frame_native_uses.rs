@@ -22,7 +22,7 @@ use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::helper_sites::HelperSite;
 use crate::layout_types::native_source_type;
 use crate::nominal_frames::{
-    DeclaredFrameInput, FrameNativeUse, checked_native_use, native_call, visit_declared_inputs,
+    DeclaredFrameInput, FrameNativeUse, checked_native_use, closure_frames, native_call, visit_declared_inputs,
 };
 use crate::plan_indices::plan_index;
 use crate::reflection::field_metadata_carrier;
@@ -38,6 +38,7 @@ struct FrameDependencies {
     externals: Vec<ExternalFunction>,
     rust_items: Vec<String>,
     required_methods: Vec<usize>,
+    authored_callables: closure_frames::Projection,
 }
 
 impl FrameSelection<'_> {
@@ -73,16 +74,22 @@ impl FrameSelection<'_> {
             .map(|facts| &facts.storage)
             .or(authored_storage.as_ref())
             .ok_or("checked frame has no storage declaration")?;
-        let native = self.declared_native_inputs(intrinsics, &declaration.line_starts, demands, storage)?;
-        declaration.authored_storage = authored_storage;
+        let generator = !matches!(&declaration.producer, Ok(None));
+        let native = self.declared_native_inputs(intrinsics, &declaration.line_starts, demands, storage, generator)?;
         declaration.native_effects = native.calls;
         declaration.rust_items = native.rust_items;
         declaration.required_methods = native.required_methods;
-        let externals = native.externals;
-        let Some(recorded) = recorded else {
+        let mut externals = native.externals;
+        let sites = demands.map_or(native.authored_callables.closures.as_slice(), |facts| {
+            facts.closures.as_slice()
+        });
+        let callable_arguments = demands.map_or(native.authored_callables.arguments.as_slice(), |facts| {
+            facts.callable_arguments.as_slice()
+        });
+        if demands.is_none() && sites.is_empty() {
+            declaration.authored_storage = authored_storage;
             return Ok(externals);
-        };
-        let storage = &recorded.facts.demands.storage;
+        }
         if let Ok(types) = frame_local_storage(
             &self.program.constructors,
             self.module,
@@ -90,14 +97,12 @@ impl FrameSelection<'_> {
             &declaration.return_type,
             self.file,
             intrinsics,
-            !matches!(&declaration.producer, Ok(None)),
+            generator,
             storage,
             |ty, _| ty,
         ) {
             let mut final_carriers = BTreeMap::new();
-            let demands = &recorded.facts.demands;
-            let sites = &demands.closures;
-            let mut arguments = demands.callable_arguments.iter().peekable();
+            let mut arguments = callable_arguments.iter().peekable();
             let pointer_storage = if sites.is_empty() {
                 Vec::new()
             } else {
@@ -118,9 +123,25 @@ impl FrameSelection<'_> {
                         });
                     }
                 }
+                let span = indexed_location(
+                    &declaration.line_starts,
+                    &HirSourceSpan::new(site.start, site.start),
+                    self.file,
+                );
+                let captures = crate::frame_capture_inputs::declare_capture_storage(
+                    self,
+                    &types,
+                    &final_carriers,
+                    site,
+                    &span,
+                    &mut externals,
+                    &mut declaration.native_effects,
+                )?;
+                let target = types.get(slot).ok_or("checked closure destination has no carrier")?;
                 let (helpers, carrier) = LiftedDeclaration::for_site(
                     declaration.native_owner(),
-                    &types,
+                    target,
+                    &captures,
                     site,
                     pointer_storage.contains(&plan_index(slot)),
                     self.file,
@@ -151,6 +172,7 @@ impl FrameSelection<'_> {
                 iteration: storage.polls.clone(),
             });
         }
+        declaration.authored_storage = authored_storage;
         Ok(externals)
     }
 
@@ -222,6 +244,7 @@ impl FrameSelection<'_> {
         line_starts: &[i64],
         facts: Option<&FrameDemandFacts>,
         storage: &FrameStorageFacts,
+        generator: bool,
     ) -> Result<FrameDependencies, String> {
         let mut dependencies = FrameDependencies::default();
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
@@ -252,6 +275,12 @@ impl FrameSelection<'_> {
             self.declare_recorded_external_inputs(facts, intrinsics, location, &mut retain, &mut dependencies)?;
         } else {
             let mut selected = Ok(());
+            let mut callables = closure_frames::Projection::default();
+            let mut helper_site = |position, statement: &incan_semantics_core::body_ir::Statement, branches: &[_]| {
+                if !generator && !self.body.is_async {
+                    callables.observe(self.body, statement, position, branches);
+                }
+            };
             visit_declared_inputs(
                 |identity| {
                     self.program
@@ -260,7 +289,7 @@ impl FrameSelection<'_> {
                         .and_then(|index| self.module.bodies.get(index))
                 },
                 self.body,
-                None,
+                Some(generator),
                 storage,
                 |input, start| {
                     if selected.is_err() {
@@ -310,9 +339,10 @@ impl FrameSelection<'_> {
                         }
                     };
                 },
-                None,
+                Some(&mut helper_site),
             );
             selected?;
+            dependencies.authored_callables = callables;
         }
         Ok(dependencies)
     }

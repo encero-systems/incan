@@ -6,7 +6,9 @@ use incan_semantics_core::body_ir::{
     Body, CallableTarget, Callee, LocalOrigin, Operand, OwnershipFact, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
-use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, ClosureBranch, ClosureFrameFacts};
+use internal_models_native::namespace_nominal_records::{
+    CallableArgumentFacts, ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts,
+};
 
 use crate::call_arguments::has_defaulted_slots;
 use crate::nominal_frames::whole_slot;
@@ -16,15 +18,15 @@ use crate::types::primitive_type;
 
 /// Literal callable and argument selections at reached top-level statements.
 #[derive(Default)]
-pub(super) struct Projection {
+pub(crate) struct Projection {
     live: BTreeMap<usize, usize>,
-    pub(super) closures: Vec<ClosureFrameFacts>,
-    pub(super) arguments: Vec<CallableArgumentFacts>,
+    pub(crate) closures: Vec<ClosureFrameFacts>,
+    pub(crate) arguments: Vec<CallableArgumentFacts>,
 }
 
 impl Projection {
     /// Keep a callable locally available until its checked destination changes or its value is dropped.
-    pub(super) fn observe(&mut self, owner: &Body, statement: &Statement, position: usize, branches: &[ClosureBranch]) {
+    pub(crate) fn observe(&mut self, owner: &Body, statement: &Statement, position: usize, branches: &[ClosureBranch]) {
         if !branches.is_empty() {
             if let Some(closure) = project(owner, statement, position, branches) {
                 self.closures.push(closure);
@@ -126,40 +128,28 @@ fn project(
     {
         return None;
     }
-    let mut shared_text = Vec::new();
-    for (ordinal, (operand, local)) in captured_operands.iter().zip(&body.capture_locals).enumerate() {
+    let mut capture_sources = Vec::new();
+    for (position, (operand, local)) in captured_operands.iter().zip(&body.capture_locals).enumerate() {
         let binding = owner.locals.get(local.index())?;
-        let IncanType::Primitive(ty) = &binding.ty else {
+        let scalar = match &binding.ty {
+            IncanType::Primitive(ty) if *ty != IncanPrimitiveType::Str => scalar_capture(&primitive_type(ty).ok()?),
+            _ => false,
+        };
+        let Operand::Place(read) = operand else {
+            // A literal already has the binding's value carrier.
+            if scalar || binding.ty == IncanType::Primitive(IncanPrimitiveType::Str) {
+                continue;
+            }
             return None;
         };
-        if let Operand::Place(read) = operand
-            && read.fact == OwnershipFact::Borrow
-            && *ty == IncanPrimitiveType::Str
-            && !body.consumes_environment
-            && body.native_storage.is_none()
-            && let Some(source) = whole_slot(&read.place).and_then(|slot| owner.locals.get(slot))
-            && source.origin == LocalOrigin::UserBinding
-            && source.ty == binding.ty
-        {
-            shared_text.push(ordinal);
-            continue;
-        }
-        if !scalar_capture(&primitive_type(ty).ok()?) {
-            return None;
-        }
-        if let Operand::Place(read) = operand {
-            if !read.place.projection.is_empty()
-                || !matches!(
-                    read.fact,
-                    OwnershipFact::Copy | OwnershipFact::Move | OwnershipFact::Clone
-                )
-            {
-                return None;
-            }
-            let source = owner.locals.get(read.place.local_id()?.index())?;
-            if source.ty != binding.ty {
-                return None;
-            }
+        let source = whole_slot(&read.place)?;
+        let access = ClosureCaptureAccess::from_ownership(read.fact)?;
+        if !scalar || !matches!(access, ClosureCaptureAccess::Copy | ClosureCaptureAccess::Move) {
+            capture_sources.push(ClosureCaptureSource {
+                position,
+                source,
+                access,
+            });
         }
     }
     let closure = ClosureFrameFacts {
@@ -168,12 +158,13 @@ fn project(
         start: statement.span.start,
         destination,
         captures: body.capture_locals.iter().map(|local| local.index()).collect(),
-        shared_text,
+        shared_text: Vec::new(),
+        capture_sources,
         defaults: default_flags(params),
         consumes: body.consumes_environment,
         send: body.native_storage.as_ref().is_some_and(|storage| storage.send),
         sync: body.native_storage.as_ref().is_some_and(|storage| storage.sync),
         formats: crate::nominal_frames::closure_format_uses(owner, &body.stmts),
     };
-    (!closure.requires_owned_environment() || closure.shared_text.is_empty()).then_some(closure)
+    Some(closure)
 }

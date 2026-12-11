@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use internal_models_native::namespace_nominal_records::ClosureBranch;
+use internal_models_native::namespace_nominal_records::{ClosureBranch, ClosureRegion};
 
 use crate::computed_statics::static_binding_suffix;
 use crate::frame::Builder;
@@ -38,13 +38,22 @@ impl HelperSite {
         };
     }
 
-    /// Name a checked literal closure through the same conditional path used by native emission.
+    /// Name a checked literal closure through the same lexical path used by native emission.
     pub(crate) fn closure_suffix(branches: &[ClosureBranch], position: usize) -> String {
         let mut suffix = String::new();
         for branch in branches {
             Self::Statement(branch.statement).append(&mut suffix);
-            let arm = if branch.is_else { Self::Else } else { Self::Then };
-            arm.append(&mut suffix);
+            match branch.region {
+                ClosureRegion::Then => Self::Then.append(&mut suffix),
+                ClosureRegion::Else => Self::Else.append(&mut suffix),
+                ClosureRegion::Block => {}
+                ClosureRegion::Match { arm, body } => {
+                    Self::MatchArm(arm).append(&mut suffix);
+                    if !body {
+                        Self::MatchGuard.append(&mut suffix);
+                    }
+                }
+            }
         }
         Self::Statement(position).append(&mut suffix);
         suffix

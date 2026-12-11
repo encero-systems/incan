@@ -95,6 +95,13 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "\npub def copy_snapshot(value: Snapshot) -> Snapshot:\n    result = own_generic(value)\n",
         "    assert len(value.values) >= 0\n    return result\n",
         "\npub def sum_nested(items: List[List[int]], index: int) -> int:\n    return sum_items(items[index])\n",
+        "\n@derive(Clone)\npub model Label:\n    pub value: str\n",
+        "\npub def label_error(result: Result[int, str], label: Label) -> Result[int, str]:\n",
+        "    return result.map_err((error) => f\"{label.value}/{error}\")\n",
+        "\npub def label_nested(result: Result[int, str], label: Label) -> Result[int, str]:\n",
+        "    for item in [0]:\n        if item == 0:\n",
+        "            return result.map_err((error) => f\"{label.value}/{error}\")\n",
+        "    return result\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
@@ -157,6 +164,18 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     let signatures = (0..checked.owners().len())
         .map(|position| checked.signature(position))
         .collect::<Result<Vec<_>, _>>()?;
+    let helpers = placed
+        .functions
+        .iter()
+        .filter(|function| function.name.starts_with("__incan_closure_"))
+        .collect::<Vec<_>>();
+    assert_eq!(helpers.len(), 4, "expected two checked evaluator and constructor pairs");
+    for helper in helpers {
+        assert!(
+            checked.owners().any(|owner| owner == helper.name),
+            "checked declaration omitted a callback helper"
+        );
+    }
     let copy_line = SOURCE
         .lines()
         .position(|line| line.contains("result = own_generic(value)"))

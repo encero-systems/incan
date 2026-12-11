@@ -14,6 +14,12 @@ use crate::namespace_rows::{NamespaceAtom, decode_prepared_checked_projection, e
 use crate::namespace_schema::executable_type_descriptions;
 use crate::plan_wire_rows::PreparedWireReader;
 
+#[path = "namespace_closure_records.rs"]
+mod closure_records;
+pub use closure_records::{
+    ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts, ClosureRegion,
+};
+
 const ROOT: &[u8] = b"nstype\x00";
 const FOREIGN_FRAME_VERSION: &[u8] = b"NSNT\x05";
 const METADATA_FRAME_VERSION: &[u8] = b"NSNT\x06";
@@ -37,6 +43,7 @@ const STATIC_METHODS_FRAME_VERSION: &[u8] = b"NSNT\x17";
 const OPERAND_READS_FRAME_VERSION: &[u8] = b"NSNT\x18";
 const SEQUENCE_OPERATIONS_FRAME_VERSION: &[u8] = b"NSNT\x19";
 const OPERAND_PROJECTIONS_FRAME_VERSION: &[u8] = b"NSNT\x1a";
+const CLOSURE_CAPTURES_FRAME_VERSION: &[u8] = b"NSNT\x1b";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -512,62 +519,6 @@ pub enum ExternalUseOrder {
     OwnedClone,
 }
 
-/// One checked conditional enclosing a literal closure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClosureBranch {
-    /// Position of the conditional statement within its own block.
-    pub statement: usize,
-    /// Selects the else arm when set and the then arm otherwise.
-    pub is_else: bool,
-}
-
-/// A checked closure's source site and storage roles, independent of the executable it shares with its owner.
-#[derive(Debug, PartialEq)]
-pub struct ClosureFrameFacts {
-    /// Checked conditional arms enclosing the site, in order from the callable root.
-    pub branches: Vec<ClosureBranch>,
-    /// Statement position within the final block.
-    pub statement: usize,
-    /// Byte offset of the checked source location.
-    pub start: usize,
-    /// Local that receives the closure value.
-    pub destination: usize,
-    /// Checked capture-binding locals in the same order as their supplied values.
-    pub captures: Vec<usize>,
-    /// Capture ordinals whose checked source lends an owned string to this callback.
-    pub shared_text: Vec<usize>,
-    /// A supplied flag precedes the value of each partially bound parameter marked here.
-    pub defaults: Vec<bool>,
-    /// Whether the callback takes its captured values by ownership.
-    pub consumes: bool,
-    /// The environment is checked to be safe to send to another thread.
-    pub send: bool,
-    /// The environment is checked to be safe to share across threads.
-    pub sync: bool,
-    /// Operations whose exact native formatting helpers belong to the lifted evaluator.
-    pub formats: Vec<FrameFormatFacts>,
-}
-
-impl ClosureFrameFacts {
-    /// Order this site relative to other statements in the callable owner's root block.
-    pub fn root_statement(&self) -> usize {
-        self.branches.first().map_or(self.statement, |branch| branch.statement)
-    }
-
-    /// Compare complete checked positions in the lowering traversal's lexical and arm order.
-    pub fn lexical_address(&self) -> impl Iterator<Item = (usize, Option<bool>)> + '_ {
-        self.branches
-            .iter()
-            .map(|branch| (branch.statement, Some(branch.is_else)))
-            .chain(std::iter::once((self.statement, None)))
-    }
-
-    /// Whether a checked callback must store an environment independently of the borrowed text.
-    pub fn requires_owned_environment(&self) -> bool {
-        self.consumes || self.send || self.sync || self.defaults.contains(&true)
-    }
-}
-
 /// A checked argument and the earlier closure site that supplies its callable carrier.
 #[derive(Debug, PartialEq)]
 pub struct CallableArgumentFacts {
@@ -681,6 +632,8 @@ pub enum NominalFrameVersion {
     SequenceOperations,
     /// Additionally admits typed generic source and projected argument effects.
     OperandProjections,
+    /// Additionally admits wider closure captures in their checked nested regions.
+    ClosureCaptures,
 }
 
 impl NominalFrameVersion {
@@ -787,6 +740,11 @@ impl NominalFrameVersion {
         self >= Self::OperandProjections
     }
 
+    /// Whether this row admits retained capture sources and all supported nested closure roles.
+    pub fn has_capture_sources(self) -> bool {
+        self >= Self::ClosureCaptures
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -841,9 +799,15 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let format_uses = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
     let static_methods = "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64>>";
     let owned_clones = "list<tuple<u64,u64,boolean,list<tuple<string,string>>>>";
-    let formatted_closure = format!(
-        "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,boolean>>,{format_uses}>>"
-    );
+    let formatted_closure = if selected.has_capture_sources() {
+        format!(
+            "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,u64,option<u64>>>,{format_uses},list<tuple<u64,u64,u64>>>>"
+        )
+    } else {
+        format!(
+            "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,boolean>>,{format_uses}>>"
+        )
+    };
     let clones = "list<tuple<u64,option<string>,boolean,u64>>";
     let (version, tail) = match selected {
         NominalFrameVersion::Storage => ("incan.compiler.namespace-nominal-frames/4", String::new()),
@@ -920,8 +884,10 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::StaticMethods
         | NominalFrameVersion::OperandReads
         | NominalFrameVersion::SequenceOperations
-        | NominalFrameVersion::OperandProjections => (
+        | NominalFrameVersion::OperandProjections
+        | NominalFrameVersion::ClosureCaptures => (
             match selected {
+                NominalFrameVersion::ClosureCaptures => "incan.compiler.namespace-nominal-frames/27",
                 NominalFrameVersion::OperandProjections => "incan.compiler.namespace-nominal-frames/26",
                 NominalFrameVersion::SequenceOperations => "incan.compiler.namespace-nominal-frames/25",
                 NominalFrameVersion::OperandReads => "incan.compiler.namespace-nominal-frames/24",
@@ -1012,6 +978,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::SequenceOperations));
         static OPERAND_PROJECTIONS_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::OperandProjections));
+        static CLOSURE_CAPTURES_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::ClosureCaptures));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -1160,6 +1128,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked operand projections",
             )
         });
+        static CLOSURE_CAPTURES_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &CLOSURE_CAPTURES_DESCRIPTIONS,
+                "namespace nominal frames with checked closure captures",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1184,6 +1159,7 @@ impl NominalFrameVersion {
             Self::OperandReads => (&OPERAND_READS_DESCRIPTIONS, &OPERAND_READS_READER),
             Self::SequenceOperations => (&SEQUENCE_OPERATIONS_DESCRIPTIONS, &SEQUENCE_OPERATIONS_READER),
             Self::OperandProjections => (&OPERAND_PROJECTIONS_DESCRIPTIONS, &OPERAND_PROJECTIONS_READER),
+            Self::ClosureCaptures => (&CLOSURE_CAPTURES_DESCRIPTIONS, &CLOSURE_CAPTURES_READER),
         }
     }
 
@@ -1213,6 +1189,7 @@ impl NominalFrameVersion {
             Self::OperandReads => OPERAND_READS_FRAME_VERSION,
             Self::SequenceOperations => SEQUENCE_OPERATIONS_FRAME_VERSION,
             Self::OperandProjections => OPERAND_PROJECTIONS_FRAME_VERSION,
+            Self::ClosureCaptures => CLOSURE_CAPTURES_FRAME_VERSION,
         }
     }
 }
@@ -1233,7 +1210,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(OPERAND_PROJECTIONS_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(CLOSURE_CAPTURES_FRAME_VERSION) {
+        (NominalFrameVersion::ClosureCaptures, row)
+    } else if let Some(row) = encoded.strip_prefix(OPERAND_PROJECTIONS_FRAME_VERSION) {
         (NominalFrameVersion::OperandProjections, row)
     } else if let Some(row) = encoded.strip_prefix(SEQUENCE_OPERATIONS_FRAME_VERSION) {
         (NominalFrameVersion::SequenceOperations, row)
