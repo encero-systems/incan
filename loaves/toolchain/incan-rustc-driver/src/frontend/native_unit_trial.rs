@@ -1,0 +1,186 @@
+//! Development trial of the ordinary unit entering rustc from checked declaration and body leases.
+
+use std::sync::Arc;
+
+use incan_lowering::{CheckedDeclarationAttempt, PreparedOrdinaryFrames, RuntimeInputs, SourceInputs};
+use incan_mir_plan_native::source_span;
+use incan_semantics_core::executable_representation::CompiledSurfaceBodies;
+
+use super::{CheckedUnit, PlanDependencies, StagedCheckedBodies, library_publication};
+use crate::adapter::{CheckedNativeInputs, CompilationSession};
+use crate::frontend::{
+    LoafNativeClosure, UnitCompiled, UnitKind, apply_runtime_requirements, checked_program, macro_externs,
+    prepare_native_executable_surface, prepare_runtime_layouts, prepare_runtime_requirements, publication_sources,
+    reached_names, report_uncovered_declarations,
+};
+use crate::library_exports::{FacadeDeclarations, resolve_facades};
+use crate::native_declarations::CallableDeclarations;
+
+impl CheckedUnit<'_> {
+    /// Drive the current checked source and runtime selections through the native declaration route.
+    pub(super) fn compile_native_trial(
+        mut self,
+        arguments: &[String],
+    ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
+        let program = &mut self.program;
+        let mut recorded = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
+            (Some(pages), Some(output)) => pages.prepare_layouts(program, &self.project_root, output)?,
+            _ => Arc::default(),
+        };
+        if self.native_products.is_some() {
+            Arc::make_mut(&mut recorded).select_dependencies(Arc::new(PlanDependencies {
+                loaves: Arc::clone(&program.dependencies.loaves),
+                generations: Default::default(),
+            }));
+        }
+        let file = program
+            .files
+            .get(program.entry)
+            .ok_or("selected Body IR entry source is missing")?
+            .clone();
+        let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file.clone());
+        prepare_runtime_layouts(program, layouts)?;
+        let mut fragments = prepare_native_executable_surface(program)?;
+        let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
+            Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
+        });
+        let spool = StagedCheckedBodies::issue(
+            self.output,
+            Arc::make_mut(&mut recorded),
+            program.modules[program.own..].iter_mut(),
+        )?;
+        let kind = self.kind.as_str();
+        let selected = SourceInputs {
+            sources: program.sources.clone(),
+            files: program.files.clone(),
+            tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
+            package_versions: program.dependencies.package_versions.clone(),
+            overflow_checks: self.overflow_checks,
+            scalar_products: self.native_products.take(),
+            scalar_bodies: std::mem::take(&mut program.cacheable_bodies),
+            member_owners: Arc::new(std::mem::take(&mut program.member_owners)),
+            record_report: self
+                .dependencies
+                .plan_record_report
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            linked_static_exports,
+            recorded_layouts: recorded,
+            dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
+        };
+        let mut attempt =
+            PreparedOrdinaryFrames::start(&program.modules, selected, i64::try_from(program.entry)?, kind)?;
+        let (frames, tables) = loop {
+            match attempt {
+                CheckedDeclarationAttempt::Ready(ready) => break *ready,
+                CheckedDeclarationAttempt::NeedsRuntime(continuation, requests) => {
+                    let prepared = prepare_runtime_requirements(program, &program.dependencies.loaves, &requests)?;
+                    let selected = apply_runtime_requirements(program, &requests, prepared)?;
+                    attempt = continuation.resume(&RuntimeInputs {
+                        modules: &program.modules,
+                        sources: &program.sources,
+                        files: &program.files,
+                        selected: Some(&selected),
+                        entry: program.entry,
+                        kind,
+                        package_versions: &program.dependencies.package_versions,
+                        dependency_diagnostics: &program.dependencies.diagnostics,
+                    })?;
+                }
+            }
+        };
+        let native = CheckedNativeInputs::prepare(frames, tables, source_span(&file, 1, 1))?
+            .ok_or("checked source has no program entry")?
+            .into_compilation()?;
+        let (declarations, callables, requirements) = native.declarations();
+        let surface = fragments
+            .zip(program.manifest.as_ref())
+            .map(|(surface, manifest)| {
+                let sources = publication_sources(program, &self.project_root);
+                let native_export = |identity: &incan_semantics_core::CanonicalSymbolId| {
+                    let name = incan_semantics_core::encode_incan_symbol_identity(identity);
+                    declarations.exports.iter().any(|export| export.name == name)
+                };
+                let surface = surface
+                    .encode(
+                        manifest,
+                        true,
+                        native_export,
+                        &sources,
+                        CompiledSurfaceBodies {
+                            modules: &program.modules[program.own..],
+                            archived: &|body| match &spool {
+                                Some(spool) => spool.reader.encoded_callable(body),
+                                None => Ok(None),
+                            },
+                        },
+                    )
+                    .map_err(|why| why.to_string())?;
+                report_uncovered_declarations(manifest, &surface, &sources);
+                Ok::<_, String>(surface)
+            })
+            .transpose()?;
+        let native_facades = FacadeDeclarations::new(
+            declarations.into(),
+            CallableDeclarations::Headers(callables),
+            &declarations.exports,
+        );
+        let library_facades = resolve_facades(&native_facades, program.manifest.as_ref())?;
+        let dependencies = self.dependencies;
+        let externs = crate::native_crates::link_externs(
+            requirements,
+            &library_facades,
+            &dependencies.externs,
+            &self.loaves,
+            &reached_names(program),
+            &dependencies.anchors,
+        )?;
+        let closure = |manifest: &crate::frontend::LibraryManifest| LoafNativeClosure {
+            externs: externs.clone(),
+            search: std::mem::take(&mut self.published_search),
+            macro_externs: macro_externs(manifest, &dependencies.externs, &self.loaf_links),
+        };
+        let publication = library_publication(
+            program,
+            Vec::new(),
+            self.output,
+            surface,
+            &dependencies.anchors,
+            closure,
+        )?;
+        let tests = (self.kind == UnitKind::Test)
+            .then(|| crate::test_unit::report(&program.tests, &declarations.tests))
+            .transpose()?;
+        let captured_texts = checked_program::take_captured_texts(program);
+        let mut rustc_args = dependencies.rustc_args;
+        rustc_args.extend(crate::foreign::clove_link_arguments(
+            &requirements.foreign,
+            &self.cloves,
+        )?);
+        native.compile(CompilationSession {
+            crate_name: &arguments[1],
+            output: self.output,
+            identity: &self.identity,
+            externs: &externs,
+            dependency_search_paths: &dependencies.directories,
+            rustc_args: &rustc_args,
+            access: &self.access,
+            shared_store: dependencies.shared_native.as_deref(),
+            installed: &dependencies.installed_native,
+            kind: self.kind,
+            overflow_checks: self.overflow_checks,
+            library_facades,
+            plan_record_report: dependencies.plan_record_report.as_deref(),
+            previous_link_locator: None,
+            captured_sources: self.captured_sources,
+            captured_texts,
+        })?;
+        if let Some(tests) = tests {
+            std::fs::write(self.output.with_extension("tests.json"), serde_json::to_vec(&tests)?)?;
+        }
+        if let Some((directory, publication)) = publication {
+            publication.write(&directory)?;
+        }
+        Ok(UnitCompiled::InProcess)
+    }
+}

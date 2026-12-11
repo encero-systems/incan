@@ -35,6 +35,7 @@ mod rustc_queries;
 pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
+pub(crate) use active_plan::checked_frames::CheckedNativeInputs;
 pub(crate) use compilation_session::CompilationSession;
 pub(crate) use external_verification::VerifiedExternals;
 use library_verification::{

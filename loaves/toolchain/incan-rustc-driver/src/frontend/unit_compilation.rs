@@ -12,6 +12,9 @@ use incan_semantics_core::executable_representation::CompiledSurfaceBodies;
 
 use super::checked_unit_spool::CheckedUnitSpool;
 
+#[path = "native_unit_trial.rs"]
+mod native_unit_trial;
+
 /// Compile one unit with the invocation's immutable-input retention policy; source checking and native execution
 /// remain fresh for both short-lived and resident callers. A leading `--certify PATH` option names where a refusal
 /// that unchanged inputs reproduce writes its receipt. Checking, lowering and native compilation retain their
@@ -44,12 +47,9 @@ pub(super) fn compile_unit(
         installed_reads.finish()?;
         return Ok(UnitCompiled::InProcess);
     }
-    let receipt = checked.receipt.clone();
-    let lowered = receipt.checked_warnings(|| checked.lower())?;
     installed_reads.finish()?;
-    checked
-        .prepare_native(lowered, arguments)?
-        .compile(arguments, hands_off)
+    let _ = hands_off;
+    checked.compile_native_trial(arguments)
 }
 
 /// One unit checked for native compilation: the native inputs its description grants, its dependencies, and its

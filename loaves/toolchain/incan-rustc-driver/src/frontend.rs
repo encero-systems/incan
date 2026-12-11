@@ -47,6 +47,7 @@ mod namespace_admission;
 mod namespace_crumb;
 mod namespace_executable;
 mod namespace_layout_pages;
+mod namespace_lease;
 pub(crate) mod namespace_pages;
 mod namespace_preparation;
 mod runtime_plan_records;

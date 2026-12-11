@@ -58,6 +58,30 @@ impl std::fmt::Debug for SelectedPlanning {
 }
 
 impl SelectedPlanning {
+    /// Bind one companion to its exact executable namespace without opening either record.
+    pub(super) fn select(
+        reference: NamespaceReference,
+        namespace: &NamespaceReference,
+        access: FrameAccess,
+        scopes: Arc<GraphScopeAccess>,
+    ) -> Self {
+        Self {
+            reference,
+            namespace: namespace.value_digest.clone(),
+            access,
+            scopes,
+            opened: OnceLock::new(),
+            layouts: OnceLock::new(),
+            preparation: OnceLock::new(),
+            defaults: OnceLock::new(),
+        }
+    }
+
+    /// Lend the pinned address for another compiler process that will own the request's native reads.
+    pub(super) fn address(&self) -> &NamespaceReference {
+        &self.reference
+    }
+
     /// Decode the compact roster, with graph binding reads attributed to each exact consumer.
     fn plan_roster(&self, demand: Option<&str>) -> Result<BodyIrModule, String> {
         let declarations = self.read()?.declarations()?;
@@ -224,16 +248,12 @@ impl LayoutPages {
         let selected = selections
             .entry((source.to_owned(), namespace.value_digest.clone()))
             .or_insert_with(|| {
-                Arc::new(SelectedPlanning {
-                    reference: reference.clone(),
-                    namespace: namespace.value_digest.clone(),
-                    access: self.access.clone(),
-                    scopes: Arc::clone(&self.scopes),
-                    opened: OnceLock::new(),
-                    layouts: OnceLock::new(),
-                    preparation: OnceLock::new(),
-                    defaults: OnceLock::new(),
-                })
+                Arc::new(SelectedPlanning::select(
+                    reference.clone(),
+                    namespace,
+                    self.access.clone(),
+                    Arc::clone(&self.scopes),
+                ))
             });
         Ok(Some(Arc::clone(selected)))
     }

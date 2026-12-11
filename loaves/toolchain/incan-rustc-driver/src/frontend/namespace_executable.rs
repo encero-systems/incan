@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use incan_frontend::checker_records::GraphNamespaceHeader;
 use incan_frontend::typechecker::executable_frames::GraphExecutableBodyRows;
 use incan_lowering::{BodyExecution, NamespaceBodyDemand};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
@@ -39,6 +38,13 @@ pub(super) struct NamespaceExecutableFrames {
     rows: OnceLock<Result<GraphExecutableBodyRows, String>>,
 }
 
+/// A checked executable directory's authenticated witnesses and original scope inventory.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ExecutableNamespaceRoster {
+    pub(super) scopes: usize,
+    pub(super) witnesses: Vec<(CompilerNodeId, String)>,
+}
+
 impl std::fmt::Debug for NamespaceExecutableFrames {
     /// Name the lease without traversing its executable payload.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,7 +62,7 @@ impl NamespaceExecutableFrames {
         reference: NamespaceReference,
         access: FrameAccess,
         scopes: Arc<GraphScopeAccess>,
-        header: &GraphNamespaceHeader,
+        witnesses: Arc<[(CompilerNodeId, String)]>,
         roster: &BodyIrModule,
         scope_count: usize,
     ) -> Result<Self, String> {
@@ -88,7 +94,7 @@ impl NamespaceExecutableFrames {
                 );
             }
         }
-        admit_witnesses(&mut owners, &mut specialized, &header.lowering_inputs)?;
+        admit_witnesses(&mut owners, &mut specialized, &witnesses)?;
         Ok(Self {
             reference,
             access,
@@ -98,9 +104,17 @@ impl NamespaceExecutableFrames {
             scope_count,
             owners,
             specialized,
-            witnesses: Arc::clone(&header.lowering_inputs),
+            witnesses,
             rows: OnceLock::new(),
         })
+    }
+
+    /// Issue only the declaration-side evidence that must accompany the leased executable address.
+    pub(super) fn roster(&self) -> ExecutableNamespaceRoster {
+        ExecutableNamespaceRoster {
+            scopes: self.scope_count,
+            witnesses: self.witnesses.to_vec(),
+        }
     }
 
     /// Resolve the selected frame with both its direct-call and canonical declaration identities.
