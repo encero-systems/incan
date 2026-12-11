@@ -3,9 +3,9 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CloneCallFacts, ClosureFrameFacts, ExternalUseOrder, FrameCarrierRead, FrameDemandFacts,
-    FrameFieldRead, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, ListCallFacts,
-    ListCallKind, NativeCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
+    CallableArgumentFacts, CloneCallFacts, ClosureBranch, ClosureFrameFacts, ExternalUseOrder, FrameCarrierRead,
+    FrameDemandFacts, FrameFieldRead, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts,
+    ListCallFacts, ListCallKind, NativeCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
     encode_nominal_frame_atoms,
 };
 
@@ -17,6 +17,14 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .closures
+            .iter()
+            .any(|closure| !closure.branches.is_empty())
+    }) {
+        NominalFrameVersion::ConditionalClosure
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .closures
@@ -177,10 +185,11 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             .closures
             .iter()
             .any(|closure| invalid(closure.destination) || closure.captures.iter().copied().any(invalid))
-        || demands
-            .closures
-            .windows(2)
-            .any(|pair| pair[0].statement >= pair[1].statement)
+        || demands.closures.windows(2).any(|pair| {
+            pair[0].lexical_address().cmp(pair[1].lexical_address()) != std::cmp::Ordering::Less
+                || pair[0].root_statement() == pair[1].root_statement()
+                    && (pair[0].branches.is_empty() || pair[1].branches.is_empty())
+        })
         || demands
             .callable_arguments
             .windows(2)
@@ -189,8 +198,9 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             argument.source >= argument.statement
                 || demands
                     .closures
-                    .binary_search_by_key(&argument.source, |closure| closure.statement)
-                    .is_err()
+                    .binary_search_by_key(&argument.source, ClosureFrameFacts::root_statement)
+                    .ok()
+                    .is_none_or(|position| !demands.closures[position].branches.is_empty())
         })
         || demands
             .storage
@@ -517,6 +527,15 @@ fn project_closure(closure: &ClosureFrameFacts, version: NominalFrameVersion) ->
     if version.has_shared_closures() {
         fields.push(usize::project_list(&closure.shared_text));
     }
+    if version.has_closure_branches() {
+        fields.push(Cell::List(
+            closure
+                .branches
+                .iter()
+                .map(|branch| Cell::Tuple(vec![branch.statement.project(), branch.is_else.project()]))
+                .collect(),
+        ));
+    }
     Cell::Tuple(fields)
 }
 
@@ -524,6 +543,17 @@ fn project_closure(closure: &ClosureFrameFacts, version: NominalFrameVersion) ->
 fn restore_closure(value: Cell, version: NominalFrameVersion) -> Result<ClosureFrameFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace closure site".into());
+    };
+    let branches = if version.has_closure_branches() {
+        let Some(Cell::List(branches)) = fields.pop() else {
+            return Err("invalid namespace closure branch list".into());
+        };
+        branches
+            .into_iter()
+            .map(restore_closure_branch)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
     };
     let shared_text = if version.has_shared_closures() {
         let field = fields.pop().ok_or("missing namespace closure capture loans")?;
@@ -535,6 +565,7 @@ fn restore_closure(value: Cell, version: NominalFrameVersion) -> Result<ClosureF
         .try_into()
         .map_err(|_| "invalid namespace closure declaration fields")?;
     let closure = ClosureFrameFacts {
+        branches,
         statement: usize::restore(statement)?,
         start: usize::restore(start)?,
         destination: usize::restore(destination)?,
@@ -556,6 +587,20 @@ fn restore_closure(value: Cell, version: NominalFrameVersion) -> Result<ClosureF
         return Err("invalid namespace closure capture loans".into());
     }
     Ok(closure)
+}
+
+/// Restore one checked statement and arm without opening the conditional's block.
+fn restore_closure_branch(value: Cell) -> Result<ClosureBranch, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace closure branch".into());
+    };
+    let [statement, is_else] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace closure branch fields")?;
+    Ok(ClosureBranch {
+        statement: usize::restore(statement)?,
+        is_else: bool::restore(is_else)?,
+    })
 }
 
 /// Store the selected field-table target. The wire row implies the operation, so other metadata operations
@@ -969,6 +1014,7 @@ mod tests {
             std::slice::from_ref(&frame)
         );
         frame.demands.closures.push(super::ClosureFrameFacts {
+            branches: Vec::new(),
             statement: 2,
             start: 17,
             destination: 1,
@@ -1128,6 +1174,17 @@ mod tests {
             Some("invalid namespace closure capture loans")
         );
         frame.demands.closures[0].shared_text.pop();
+        frame.demands.callable_arguments.clear();
+        frame.demands.closures[0].branches.push(super::ClosureBranch {
+            statement: 1,
+            is_else: false,
+        });
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x10"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
         frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
         assert_eq!(
             encode_nominal_frames(&[frame]).err().as_deref(),

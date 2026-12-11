@@ -23,6 +23,7 @@ const CLONE_FRAME_VERSION: &[u8] = b"NSNT\x0c";
 const LIST_ITERATOR_FRAME_VERSION: &[u8] = b"NSNT\x0d";
 const LIST_FIELD_FRAME_VERSION: &[u8] = b"NSNT\x0e";
 const SHARED_CLOSURE_FRAME_VERSION: &[u8] = b"NSNT\x0f";
+const CONDITIONAL_CLOSURE_FRAME_VERSION: &[u8] = b"NSNT\x10";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -180,10 +181,21 @@ pub enum ExternalUseOrder {
     List,
 }
 
+/// One checked conditional enclosing a literal closure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosureBranch {
+    /// Position of the conditional statement within its own block.
+    pub statement: usize,
+    /// Selects the else arm when set and the then arm otherwise.
+    pub is_else: bool,
+}
+
 /// A checked closure's source site and storage roles, independent of the executable it shares with its owner.
 #[derive(Debug, PartialEq)]
 pub struct ClosureFrameFacts {
-    /// Statement position within the enclosing frame.
+    /// Checked conditional arms enclosing the site, in order from the callable root.
+    pub branches: Vec<ClosureBranch>,
+    /// Statement position within the final block.
     pub statement: usize,
     /// Byte offset of the checked source location.
     pub start: usize,
@@ -204,6 +216,19 @@ pub struct ClosureFrameFacts {
 }
 
 impl ClosureFrameFacts {
+    /// Order this site relative to other statements in the callable owner's root block.
+    pub fn root_statement(&self) -> usize {
+        self.branches.first().map_or(self.statement, |branch| branch.statement)
+    }
+
+    /// Compare complete checked positions in the lowering traversal's lexical and arm order.
+    pub fn lexical_address(&self) -> impl Iterator<Item = (usize, Option<bool>)> + '_ {
+        self.branches
+            .iter()
+            .map(|branch| (branch.statement, Some(branch.is_else)))
+            .chain(std::iter::once((self.statement, None)))
+    }
+
     /// Whether a checked callback must store an environment independently of the borrowed text.
     pub fn requires_owned_environment(&self) -> bool {
         self.consumes || self.send || self.sync || self.defaults.contains(&true)
@@ -301,6 +326,8 @@ pub enum NominalFrameVersion {
     ListField,
     /// Additionally admits shared owned-string captures for local callbacks.
     SharedClosure,
+    /// Additionally admits literal closures at checked conditional statement paths.
+    ConditionalClosure,
 }
 
 impl NominalFrameVersion {
@@ -331,6 +358,7 @@ impl NominalFrameVersion {
                 | Self::ListIterator
                 | Self::ListField
                 | Self::SharedClosure
+                | Self::ConditionalClosure
         )
     }
 
@@ -345,6 +373,7 @@ impl NominalFrameVersion {
                 | Self::ListIterator
                 | Self::ListField
                 | Self::SharedClosure
+                | Self::ConditionalClosure
         )
     }
 
@@ -358,6 +387,7 @@ impl NominalFrameVersion {
                 | Self::ListIterator
                 | Self::ListField
                 | Self::SharedClosure
+                | Self::ConditionalClosure
         )
     }
 
@@ -365,7 +395,12 @@ impl NominalFrameVersion {
     pub fn has_list_calls(self) -> bool {
         matches!(
             self,
-            Self::List | Self::Clone | Self::ListIterator | Self::ListField | Self::SharedClosure
+            Self::List
+                | Self::Clone
+                | Self::ListIterator
+                | Self::ListField
+                | Self::SharedClosure
+                | Self::ConditionalClosure
         )
     }
 
@@ -373,22 +408,29 @@ impl NominalFrameVersion {
     pub fn has_clone_calls(self) -> bool {
         matches!(
             self,
-            Self::Clone | Self::ListIterator | Self::ListField | Self::SharedClosure
+            Self::Clone | Self::ListIterator | Self::ListField | Self::SharedClosure | Self::ConditionalClosure
         )
     }
 
     /// Whether this leaf admits the explicit consuming iterator operation tags.
     pub fn has_list_iterators(self) -> bool {
-        matches!(self, Self::ListIterator | Self::ListField | Self::SharedClosure)
+        matches!(
+            self,
+            Self::ListIterator | Self::ListField | Self::SharedClosure | Self::ConditionalClosure
+        )
     }
 
     /// Whether a list row names the exact checked fields that determine its receiver layout.
     pub fn has_list_fields(self) -> bool {
-        matches!(self, Self::ListField | Self::SharedClosure)
+        matches!(self, Self::ListField | Self::SharedClosure | Self::ConditionalClosure)
     }
     /// Whether this row lends the ordinals of checked shared text captures.
     pub fn has_shared_closures(self) -> bool {
-        matches!(self, Self::SharedClosure)
+        matches!(self, Self::SharedClosure | Self::ConditionalClosure)
+    }
+    /// Whether closure declarations retain their checked enclosing branches.
+    pub fn has_closure_branches(self) -> bool {
+        matches!(self, Self::ConditionalClosure)
     }
 }
 
@@ -410,6 +452,8 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let field_table = "list<tuple<string,string,enum@b0e0f36c4c22,u64>>";
     let closure = "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean>>";
     let shared_closure = "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>>>";
+    let conditional_closure =
+        "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,boolean>>>>";
     let callback = "list<tuple<u64,u64,string,u64,u64>>";
     let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
     let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
@@ -461,6 +505,12 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 "{foreign},{field_table},{shared_closure},{callback},{compiled_method},{list_field_effects},{clones}"
             ),
         ),
+        NominalFrameVersion::ConditionalClosure => (
+            "incan.compiler.namespace-nominal-frames/16",
+            format!(
+                "{foreign},{field_table},{conditional_closure},{callback},{compiled_method},{list_field_effects},{clones}"
+            ),
+        ),
     };
     descriptions.push(model_description(
         ROOT,
@@ -502,6 +552,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::ListField));
         static SHARED_CLOSURE_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::SharedClosure));
+        static CONDITIONAL_CLOSURE_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::ConditionalClosure));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -573,6 +625,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with shared closure captures",
             )
         });
+        static CONDITIONAL_CLOSURE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &CONDITIONAL_CLOSURE_DESCRIPTIONS,
+                "namespace nominal frames with conditional closure paths",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -586,6 +645,7 @@ impl NominalFrameVersion {
             Self::ListIterator => (&LIST_ITERATOR_DESCRIPTIONS, &LIST_ITERATOR_READER),
             Self::ListField => (&LIST_FIELD_DESCRIPTIONS, &LIST_FIELD_READER),
             Self::SharedClosure => (&SHARED_CLOSURE_DESCRIPTIONS, &SHARED_CLOSURE_READER),
+            Self::ConditionalClosure => (&CONDITIONAL_CLOSURE_DESCRIPTIONS, &CONDITIONAL_CLOSURE_READER),
         }
     }
 
@@ -604,6 +664,7 @@ impl NominalFrameVersion {
             Self::ListIterator => LIST_ITERATOR_FRAME_VERSION,
             Self::ListField => LIST_FIELD_FRAME_VERSION,
             Self::SharedClosure => SHARED_CLOSURE_FRAME_VERSION,
+            Self::ConditionalClosure => CONDITIONAL_CLOSURE_FRAME_VERSION,
         }
     }
 }
@@ -624,7 +685,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(SHARED_CLOSURE_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(CONDITIONAL_CLOSURE_FRAME_VERSION) {
+        (NominalFrameVersion::ConditionalClosure, row)
+    } else if let Some(row) = encoded.strip_prefix(SHARED_CLOSURE_FRAME_VERSION) {
         (NominalFrameVersion::SharedClosure, row)
     } else if let Some(row) = encoded.strip_prefix(LIST_FIELD_FRAME_VERSION) {
         (NominalFrameVersion::ListField, row)

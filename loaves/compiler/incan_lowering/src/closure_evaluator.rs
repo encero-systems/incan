@@ -63,7 +63,7 @@ impl LiftedDeclaration {
             }
             signature = with_supplied_flags(&signature, &site.defaults)?;
         }
-        let name = lifted_closure_name(owner, &HelperSite::Statement(site.statement).suffix());
+        let name = lifted_closure_name(owner, &HelperSite::closure_suffix(&site.branches, site.statement));
         let span = indexed_location(line_starts, &HirSourceSpan::new(site.start, site.start), file);
         let evaluator = ClosureEvaluator::checked(&name, &captures, &signature, &site.defaults, &span)?;
         let mut declarations = vec![Self::Evaluator(evaluator)];

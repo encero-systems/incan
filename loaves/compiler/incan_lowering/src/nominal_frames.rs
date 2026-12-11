@@ -11,8 +11,8 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
-    CloneCallFacts, ExternalUseOrder, FrameMemberRead, FrameMemberReceiver, ListCallFacts, NativeCallFacts,
-    NominalFrameFacts,
+    CloneCallFacts, ClosureBranch, ExternalUseOrder, FrameMemberRead, FrameMemberReceiver, ListCallFacts,
+    NativeCallFacts, NominalFrameFacts,
 };
 
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
@@ -166,13 +166,26 @@ pub(crate) enum DeclaredFrameInput<'a> {
     Clone(CloneCallFacts),
 }
 
+/// A checked source visitor whose conditional path lends helper identity without retaining the block.
+type StatementSites<'body, 'visit> = dyn FnMut(usize, &'body Statement, &[ClosureBranch]) + 'visit;
+
+/// The conditional path shared by reached statements in one checked callable.
+struct ReachedSites<'body, 'visit> {
+    branches: Vec<ClosureBranch>,
+    visit: &'visit mut StatementSites<'body, 'visit>,
+}
+
 /// Project the native dependencies selected by checked statements, including their operand preparation.
-pub(crate) fn visit_declared_inputs<'a>(
+pub(crate) fn visit_declared_inputs<'a, 'visit>(
     body: &'a Body,
     taking: &[i64],
     mut visit: impl FnMut(DeclaredFrameInput<'a>, usize),
-    top_level: Option<&mut dyn FnMut(usize, &'a Statement)>,
+    reached: Option<&'visit mut StatementSites<'a, 'visit>>,
 ) {
+    let mut reached = reached.map(|visit| ReachedSites {
+        branches: Vec::new(),
+        visit,
+    });
     visit_block(
         body,
         &body.block.stmts,
@@ -204,7 +217,7 @@ pub(crate) fn visit_declared_inputs<'a>(
                 });
             }
         },
-        top_level,
+        reached.as_mut(),
     );
 }
 
@@ -217,13 +230,13 @@ fn visit_block<'a>(
     inside_unsafe: bool,
     loop_exit: &mut bool,
     visit: &mut dyn FnMut(&'a Statement),
-    mut top_level: Option<&mut dyn FnMut(usize, &'a Statement)>,
+    mut reached: Option<&mut ReachedSites<'a, '_>>,
 ) -> bool {
     use incan_semantics_core::body_ir::{AssertionKind, Rvalue, StatementKind, TryErrorRouting};
 
     for (position, statement) in statements.iter().enumerate() {
-        if let Some(reached) = top_level.as_mut() {
-            reached(position, statement);
+        if let Some(sites) = reached.as_deref_mut() {
+            (sites.visit)(position, statement, &sites.branches);
         }
         match &statement.kind {
             StatementKind::Call {
@@ -236,17 +249,53 @@ fn visit_block<'a>(
                 else_block,
             } => {
                 let selected = if *taken { Some(then_block) } else { else_block.as_ref() };
-                if selected.is_some_and(|body| !visit_region(frame, body, inside_unsafe, loop_exit, visit)) {
+                let branch = ClosureBranch {
+                    statement: position,
+                    is_else: !*taken,
+                };
+                if selected.is_some_and(|body| {
+                    !visit_conditional_branch(
+                        frame,
+                        body,
+                        inside_unsafe,
+                        loop_exit,
+                        visit,
+                        reached.as_deref_mut(),
+                        branch,
+                    )
+                }) {
                     return false;
                 }
             }
             StatementKind::If {
                 then_block, else_block, ..
             } => {
-                let then_falls_through = visit_region(frame, then_block, inside_unsafe, loop_exit, visit);
-                let else_falls_through = else_block
-                    .as_ref()
-                    .is_none_or(|body| visit_region(frame, body, inside_unsafe, loop_exit, visit));
+                let then_falls_through = visit_conditional_branch(
+                    frame,
+                    then_block,
+                    inside_unsafe,
+                    loop_exit,
+                    visit,
+                    reached.as_deref_mut(),
+                    ClosureBranch {
+                        statement: position,
+                        is_else: false,
+                    },
+                );
+                let else_falls_through = else_block.as_ref().is_none_or(|body| {
+                    visit_conditional_branch(
+                        frame,
+                        body,
+                        inside_unsafe,
+                        loop_exit,
+                        visit,
+                        reached.as_deref_mut(),
+                        ClosureBranch {
+                            statement: position,
+                            is_else: true,
+                        },
+                    )
+                });
                 if !then_falls_through && !else_falls_through {
                     return false;
                 }
@@ -337,6 +386,33 @@ fn visit_block<'a>(
         }
     }
     true
+}
+
+/// Carry the declaring statement and arm through a branch in the same order used to emit its bodies.
+fn visit_conditional_branch<'a>(
+    frame: &Body,
+    block: &'a Block,
+    inside_unsafe: bool,
+    loop_exit: &mut bool,
+    visit: &mut dyn FnMut(&'a Statement),
+    reached: Option<&mut ReachedSites<'a, '_>>,
+    branch: ClosureBranch,
+) -> bool {
+    let Some(sites) = reached else {
+        return visit_region(frame, block, inside_unsafe, loop_exit, visit);
+    };
+    sites.branches.push(branch);
+    let falls_through = visit_block(
+        frame,
+        &block.stmts,
+        Some(block.scope),
+        inside_unsafe,
+        loop_exit,
+        visit,
+        Some(&mut *sites),
+    );
+    sites.branches.pop();
+    falls_through
 }
 
 /// Lend each normalized branch or authorized region its own checked lexical scope.
@@ -475,9 +551,9 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             };
             let _ = visit_frame_statements(&body.block.stmts, &mut project_statement);
             let storage = storage.finish();
-            let mut visit_statement = |position, statement: &Statement| {
+            let mut visit_statement = |position, statement: &Statement, branches: &[ClosureBranch]| {
                 if !generator && !body.is_async {
-                    callables.observe(body, statement, position);
+                    callables.observe(body, statement, position, branches);
                 }
             };
             visit_declared_inputs(

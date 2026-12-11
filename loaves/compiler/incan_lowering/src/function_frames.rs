@@ -299,13 +299,14 @@ impl<'a> FrameSelection<'a> {
                 while arguments.peek().is_some_and(|argument| {
                     sites
                         .get(position + 1)
-                        .is_none_or(|next| argument.statement < next.statement)
+                        .is_none_or(|next| argument.statement < next.root_statement())
                 }) {
                     let Some(argument) = arguments.next() else { break };
                     let source = sites
-                        .binary_search_by_key(&argument.source, |source| source.statement)
+                        .binary_search_by_key(&argument.source, |source| source.root_statement())
                         .ok()
-                        .and_then(|position| sites.get(position));
+                        .and_then(|position| sites.get(position))
+                        .filter(|source| source.branches.is_empty());
                     if let Some(carrier) = source.and_then(|source| final_carriers.get(&(source.destination + 1))) {
                         self.declare_callable_argument(declaration, argument, carrier, intrinsics)?;
                     }
