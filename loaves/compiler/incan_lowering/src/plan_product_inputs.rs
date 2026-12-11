@@ -53,7 +53,7 @@ impl<'a> ProductInputs<'a> {
 }
 
 /// A pre-report scalar product uses the exact serialized body and its declaration's physical location.
-#[derive(Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AuthoredScalarInput {
     exact: String,
     line: i64,

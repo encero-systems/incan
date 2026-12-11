@@ -10,7 +10,7 @@ use incan_driver::session::CompilationSession;
 use incan_frontend::executable_resolution::PublishedCallableFiles;
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
-use incan_lowering::RecordedLayouts;
+use incan_lowering::{AuthoredProductInputs, RecordedLayouts};
 use incan_semantics_core::executable_representation::{
     CompiledSurfaceBodies, CoverageReason, ExecutableDiagnosticFacts, PublishedSource,
 };
@@ -23,7 +23,7 @@ use super::native_unit_trial::NativeSurface;
 use super::{CheckedUnit, UnitDescription, UnitKind, callable_products, native_crate_name, parse_dependencies};
 use crate::dependency_report::RootOrigin;
 use crate::frontend::checked_declaration_archive::CheckedDeclarationArchive;
-use crate::frontend::checked_unit_spool::CheckedUnitSpool;
+use crate::frontend::checked_unit_spool::{CheckedSpoolProducts, CheckedUnitSpool};
 use crate::frontend::namespace_lease::NamespaceLeases;
 use crate::frontend::{
     CheckedProgram, LoafSurfaceFragments, RefusalReceipt, RuntimeDependencyContext, UnitCompiled,
@@ -37,7 +37,7 @@ mod source_receipts;
 use loaf_receipts::NativeLoafReceipt;
 use source_receipts::NativeSourceReceipt;
 
-const MAGIC: &[u8] = b"incan.checked-native-handoff/3\n";
+const MAGIC: &[u8] = b"incan.checked-native-handoff/4\n";
 
 /// A checked program's exact input handles and the metadata needed to restore its declaration scope.
 #[derive(Serialize, Deserialize)]
@@ -47,6 +47,7 @@ struct NativeTrialReceipt {
     staging: PathBuf,
     modules: Vec<(CheckedDeclarationArchive, Option<NativeLoafReceipt>)>,
     spool: Option<CheckedUnitSpool>,
+    authored_products: AuthoredProductInputs,
     namespaces: Option<NamespaceLeases>,
     publication: Option<NativePublicationReceipt>,
     tests: Vec<crate::test_unit::CollectedTest>,
@@ -146,11 +147,20 @@ impl CheckedUnit<'_> {
             .unwrap_or_else(|| Path::new("."));
         let staging = tempfile::Builder::new().prefix("checked-unit-").tempdir_in(parent)?;
         let fragments = prepare_native_executable_surface(program)?;
-        let spool = CheckedUnitSpool::issue(
+        let products = CheckedSpoolProducts::selected(
+            &program.cacheable_bodies,
+            self.native_products.as_deref(),
+            self.dependencies.plan_record_report.is_some(),
+        );
+        let spool = CheckedUnitSpool::issue_selected(
             staging.path(),
             Arc::make_mut(&mut recorded),
-            program.modules[program.own..].iter_mut(),
+            program.modules[program.own..]
+                .iter_mut()
+                .zip(program.sources[program.own..].iter().map(String::as_str)),
+            products,
         )?;
+        let authored_products = Arc::make_mut(&mut recorded).take_authored_products()?;
         let publication = fragments
             .map(|fragments| stage_publication(program, &self.project_root, staging.path(), fragments, spool.as_ref()))
             .transpose()?;
@@ -184,6 +194,7 @@ impl CheckedUnit<'_> {
             staging: staging.path().to_owned(),
             modules,
             spool,
+            authored_products,
             namespaces,
             publication,
             tests: std::mem::take(&mut program.tests),
@@ -260,6 +271,7 @@ impl NativeTrialReceipt {
             .and_then(|session| session.with_rust_facts(&dependencies.rust_facts()))
             .map_err(|why| why.message)?;
         let mut recorded = RecordedLayouts::default();
+        recorded.install_authored_products(std::mem::take(&mut self.authored_products));
         let modules = self.read_modules(session.loaves(), &mut recorded)?;
         if let Some(namespaces) = self.namespaces.take() {
             namespaces.install(&modules, &mut recorded)?;

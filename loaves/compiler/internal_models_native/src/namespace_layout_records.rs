@@ -71,7 +71,7 @@ pub struct NamespaceReceiverCall {
 }
 
 /// Exact input to a free callable's Plan key, with the positions of that revision stored beside its meaning.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanFrameWitness {
     /// The checked Body IR owner id in the selected namespace revision.
     pub owner: String,

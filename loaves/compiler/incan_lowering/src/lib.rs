@@ -223,7 +223,7 @@ pub use namespace_executable::{
     UnitBodySpool, UnitBodySpoolInputs,
 };
 pub use nominal_frames::namespace_nominal_frames;
-pub use nominal_records::{PlanDependencySource, PlanFrameSource, RecordedLayouts};
+pub use nominal_records::{AuthoredProductInputs, PlanDependencySource, PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
 pub use plan_product_inputs::namespace_plan_frames;
 pub use record_plan_outputs::{PublicationBodies, PublishedPlanAdmissions, read_native_definition_event};

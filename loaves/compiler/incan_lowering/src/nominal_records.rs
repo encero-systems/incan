@@ -80,12 +80,18 @@ pub struct RecordedLayouts {
     models: HashMap<CanonicalSymbolId, (String, String)>,
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
-    authored_positions: HashMap<String, Arc<[PlanFrameWitness]>>,
-    authored_scalars: HashMap<CompilerNodeId, Arc<crate::plan_product_inputs::AuthoredScalarInput>>,
+    authored_products: Arc<AuthoredProductInputs>,
     dependency_frames: HashMap<String, Arc<RecordedPlanFrames>>,
     pub(crate) executables: HashMap<String, crate::namespace_executable::NamespaceExecutableSources>,
     pub(crate) spool_installed: bool,
     dependencies: Option<Arc<dyn PlanDependencySource>>,
+}
+
+/// Product key inputs captured while the native unit still owns its authored checked executable fields.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct AuthoredProductInputs {
+    positions: BTreeMap<String, Vec<PlanFrameWitness>>,
+    scalars: BTreeMap<CompilerNodeId, crate::plan_product_inputs::AuthoredScalarInput>,
 }
 
 /// Authenticated provider generations selected by the current compilation's dependency bindings.
@@ -233,7 +239,9 @@ impl RecordedLayouts {
                 .collect();
             let frames = crate::namespace_plan_frames(module, source, &needed);
             if !frames.is_empty() {
-                self.authored_positions.insert(owner.to_owned(), frames.into());
+                Arc::make_mut(&mut self.authored_products)
+                    .positions
+                    .insert(owner.to_owned(), frames);
             }
         } else {
             let mut lines = None;
@@ -241,8 +249,9 @@ impl RecordedLayouts {
                 if admitted.contains(&body.direct_call_id) {
                     let starts = lines.get_or_insert_with(|| crate::checked_values::line_starts(source));
                     if let Some(input) = crate::plan_product_inputs::AuthoredScalarInput::capture(body, starts) {
-                        self.authored_scalars
-                            .insert(body.direct_call_id.clone(), Arc::new(input));
+                        Arc::make_mut(&mut self.authored_products)
+                            .scalars
+                            .insert(body.direct_call_id.clone(), input);
                     }
                 }
             }
@@ -255,7 +264,18 @@ impl RecordedLayouts {
         &self,
         id: &CompilerNodeId,
     ) -> Option<&crate::plan_product_inputs::AuthoredScalarInput> {
-        self.authored_scalars.get(id).map(Arc::as_ref)
+        self.authored_products.scalars.get(id)
+    }
+
+    /// Move the invocation's captured product inputs into the checked handoff before the compiler worker retires.
+    pub fn take_authored_products(&mut self) -> Result<AuthoredProductInputs, String> {
+        Arc::try_unwrap(std::mem::take(&mut self.authored_products))
+            .map_err(|_| "checked handoff product inputs still have another reader".into())
+    }
+
+    /// Attach the same product inputs in the rustc process without reopening the checked executable.
+    pub fn install_authored_products(&mut self, inputs: AuthoredProductInputs) {
+        self.authored_products = Arc::new(inputs);
     }
 
     /// Lend the exact declaration facts already produced for a module that has no selected graph companion.
@@ -393,7 +413,12 @@ impl RecordedLayouts {
     pub(crate) fn positioned_plan_frames(&self, module: &str) -> Result<PositionedPlanFrames<'_>, String> {
         Ok(PositionedPlanFrames {
             selected: self.selected_plan_frames(module)?,
-            authored: self.authored_positions.get(module).map(Arc::as_ref).unwrap_or_default(),
+            authored: self
+                .authored_products
+                .positions
+                .get(module)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
         })
     }
 

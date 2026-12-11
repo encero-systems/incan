@@ -25,6 +25,20 @@ pub(super) struct CheckedSpoolProducts<'a> {
     pub(super) positioned: bool,
 }
 
+impl<'a> CheckedSpoolProducts<'a> {
+    /// Select only the authored owners already admitted by the current product request.
+    pub(super) fn selected(
+        eligible: &'a [(CompilerNodeId, String)],
+        products: Option<&str>,
+        positioned: bool,
+    ) -> Option<Self> {
+        (products.is_some() && !eligible.is_empty()).then(|| Self {
+            admitted: eligible.iter().map(|(owner, _)| owner).collect(),
+            positioned,
+        })
+    }
+}
+
 /// Bind an archive name to its request-owned staging directory without following directory components.
 pub(super) fn staged_path(staging: &Path, name: &str) -> Result<PathBuf, String> {
     let path = Path::new(name);

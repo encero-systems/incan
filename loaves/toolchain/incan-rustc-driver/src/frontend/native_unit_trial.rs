@@ -8,7 +8,7 @@ use incan_lowering::{
 use incan_mir_plan_native::source_span;
 use incan_semantics_core::executable_representation::{CompiledSurfaceBodies, PreparedSurface};
 
-use super::{CheckedUnit, PlanDependencies, StagedCheckedBodies, library_publication};
+use super::{CheckedSpoolProducts, CheckedUnit, PlanDependencies, StagedCheckedBodies, library_publication};
 use crate::adapter::{CheckedNativeInputs, CompilationSession};
 use crate::frontend::{
     LoafNativeClosure, LoafSurfaceFragments, UnitCompiled, UnitKind, apply_runtime_requirements, checked_program,
@@ -66,9 +66,20 @@ impl CheckedUnit<'_> {
             .peekable();
         let outgoing = program.modules[program.own..]
             .iter_mut()
+            .zip(&program.sources[program.own..])
             .enumerate()
-            .filter_map(|(offset, module)| retained.next_if_eq(&offset).is_none().then_some(module));
-        let spool = StagedCheckedBodies::issue(self.output, Arc::make_mut(&mut recorded), outgoing)?;
+            .filter_map(|(offset, (module, source))| {
+                retained
+                    .next_if_eq(&offset)
+                    .is_none()
+                    .then_some((module, source.as_str()))
+            });
+        let products = CheckedSpoolProducts::selected(
+            &program.cacheable_bodies,
+            self.native_products.as_deref(),
+            self.dependencies.plan_record_report.is_some(),
+        );
+        let spool = StagedCheckedBodies::issue(self.output, Arc::make_mut(&mut recorded), outgoing, products)?;
         self.compile_leased_native_trial(
             arguments,
             recorded,
