@@ -53,14 +53,31 @@ pub fn lower_discarded_operand(builder: &mut Builder, value: &SourceOperand, spa
     Ok(())
 }
 
-/// Pass literal slice text directly or borrow owned text through String's own as_str method.
+/// Pass baked text and existing slices directly, or borrow an owned string through its native view.
 pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Operand, String> {
     match value {
-        SourceOperand::Constant(SourceConstant::Str(text)) => return Ok(text_literal(text, span)),
-        SourceOperand::Place(read) => {
+        SourceOperand::Constant(SourceConstant::Str(text) | SourceConstant::FrozenStr(text)) => {
+            return Ok(text_literal(text, span));
+        }
+        SourceOperand::Place(read) if read.place.global().is_none() && !is_element_place(builder, &read.place)? => {
             let place = scalar_place(builder, &read.place, span)?;
-            if place_type(&builder.locals, &place) == PlanType::StrRef {
-                return Ok(read_place(place, false, span));
+            match place_type(&builder.locals, &place) {
+                PlanType::StrRef => return Ok(read_place(place, false, span)),
+                PlanType::FrozenStr => {
+                    let reference = crate::static_observations::borrow_observed_place(builder, place, span)?;
+                    let output = temporary(builder, PlanType::StrRef, span);
+                    external_call(
+                        builder,
+                        "incan_std_primitives::frozen::FrozenStr::as_str",
+                        vec![PlanType::ScalarRef(vec![PlanType::FrozenStr])],
+                        PlanType::StrRef,
+                        vec![reference],
+                        output.clone(),
+                        span,
+                    );
+                    return Ok(read_place(output, false, span));
+                }
+                _ => {}
             }
         }
         _ => {}

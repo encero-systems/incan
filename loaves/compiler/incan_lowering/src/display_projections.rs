@@ -337,10 +337,12 @@ fn dictionary_element(
     let reference = shared_receiver_type(value.clone())?;
     let output = temporary(builder, reference.clone(), span);
     let (path, receiver) = if frozen {
-        (
-            "incan_native_runtime::borrow_frozen_dict",
-            borrow_frozen_receiver(builder, container, span)?,
-        )
+        let path = if incan_mir_plan_native::frozen_keys::key_is_indexed(&key) {
+            "incan_native_runtime::borrow_indexed_frozen_dict"
+        } else {
+            "incan_native_runtime::borrow_frozen_dict"
+        };
+        (path, borrow_frozen_receiver(builder, container, span)?)
     } else {
         (
             "incan_std_primitives::collections::dict_get",

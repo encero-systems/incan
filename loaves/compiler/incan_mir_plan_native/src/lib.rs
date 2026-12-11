@@ -11,6 +11,8 @@ mod debug;
 
 pub mod body;
 pub mod carriers;
+/// Select frozen key layouts that support a baked equality index.
+pub mod frozen_keys;
 pub mod nominal;
 pub mod plan;
 pub mod positions;

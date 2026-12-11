@@ -19,6 +19,8 @@
 use core::borrow::Borrow;
 use core::fmt;
 
+use incan_frozen_index::{Fingerprint, FrozenKey, candidates};
+
 /// Represent an immutable string baked into the binary.
 ///
 /// The carrier borrows a program-lifetime string and is suitable for module-level constant initializers.
@@ -72,11 +74,25 @@ impl Borrow<str> for FrozenStr {
     }
 }
 
+impl FrozenKey for FrozenStr {
+    /// Match the fingerprint of the baked UTF-8 bytes.
+    fn fingerprint_into(&self, state: &mut Fingerprint) {
+        self.0.fingerprint_into(state);
+    }
+}
+
 /// Represent immutable bytes baked into the binary.
 ///
 /// The carrier borrows program-lifetime bytes and is suitable for module-level constant initializers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FrozenBytes(&'static [u8]);
+
+impl FrozenKey for FrozenBytes {
+    /// Match the fingerprint of the baked byte slice.
+    fn fingerprint_into(&self, state: &mut Fingerprint) {
+        self.0.fingerprint_into(state);
+    }
+}
 
 impl FrozenBytes {
     /// Construct frozen bytes from a program-lifetime byte slice.
@@ -278,6 +294,10 @@ impl<T: 'static> IntoIterator for FrozenList<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use incan_frozen_index::{Fingerprint, FrozenKey, bake_buckets, candidates};
+
     use super::{FrozenDict, FrozenList, FrozenSet, FrozenStr};
     use crate::collections::__private::{list_max_copy, list_min_copy};
 
@@ -311,6 +331,70 @@ mod tests {
         assert!(CODES.contains_key(&FrozenStr::new("a")));
     }
 
+    /// Count work performed on the probe even when the candidate belongs to a different fingerprint.
+    struct Probe {
+        key: i64,
+        hashes: Cell<usize>,
+        comparisons: Cell<usize>,
+    }
+
+    impl FrozenKey for Probe {
+        /// Count complete probe fingerprints while delegating the key encoding.
+        fn fingerprint_into(&self, state: &mut Fingerprint) {
+            self.hashes.set(self.hashes.get() + 1);
+            self.key.fingerprint_into(state);
+        }
+    }
+
+    impl PartialEq for Probe {
+        /// Count comparisons on the supplied needle, which is the right operand.
+        fn eq(&self, needle: &Self) -> bool {
+            needle.comparisons.set(needle.comparisons.get() + 1);
+            self.key == needle.key
+        }
+    }
+
+    impl Probe {
+        /// Start with zero measured work for a baked key or a runtime needle.
+        fn new(key: i64) -> Self {
+            Self {
+                key,
+                hashes: Cell::new(0),
+                comparisons: Cell::new(0),
+            }
+        }
+    }
+
+    /// Indexed set and dictionary misses hash once and compare exactly their bucket, even with 2,049 keys.
+    #[test]
+    fn indexed_probes_compare_only_candidates() {
+        let keys = (0..2049).map(Probe::new).collect::<Vec<_>>().leak();
+        let rows = (0..2049).map(|key| (Probe::new(key), key)).collect::<Vec<_>>().leak();
+        let hashes: Vec<_> = (0_i64..2049).map(|key| key.fingerprint()).collect();
+        let index = bake_buckets(&hashes).leak();
+        let set = FrozenSet { data: keys, index };
+        let dict = FrozenDict { data: rows, index };
+
+        let missing = (2049_i64..4098).find(|key| !candidates(index, keys.len(), key.fingerprint()).is_empty());
+        assert!(missing.is_some());
+        if let Some(key) = missing {
+            let expected = candidates(index, keys.len(), key.fingerprint()).len();
+            assert!(expected < 10);
+            let needle = Probe::new(key);
+            assert!(!set.contains_indexed(&needle));
+            assert_eq!(needle.hashes.get(), 1);
+            assert_eq!(needle.comparisons.get(), expected);
+            let needle = Probe::new(key);
+            assert_eq!(dict.get_indexed(&needle), None);
+            assert_eq!(needle.hashes.get(), 1);
+            assert_eq!(needle.comparisons.get(), expected);
+        }
+        let needle = Probe::new(2048);
+        assert!(set.contains_indexed(&needle));
+        assert_eq!(dict.get_indexed(&needle), Some(&2048));
+        assert_eq!(needle.hashes.get(), 2);
+    }
+
     #[test]
     fn frozen_values_match_mutable_display_shapes_issue1838() {
         assert_eq!(format!("{:?}", FrozenStr::new("x")), "\"x\"");
@@ -325,8 +409,7 @@ mod tests {
 /// Represent an immutable set backed by a baked `'static` slice.
 ///
 /// ## Notes
-/// - Membership checks are **linear-time** (`O(n)`) by design (no hashing at runtime).
-/// - This is intended for small, baked sets.
+/// - A compiler-baked index narrows probes to their bucket where the key has a portable fingerprint.
 ///
 /// ## Examples
 /// ```rust
@@ -336,10 +419,19 @@ mod tests {
 /// const S: FrozenSet<i64> = FrozenSet::new(&DATA);
 /// assert!(S.contains(&3));
 /// ```
-#[derive(PartialEq, Eq)]
 pub struct FrozenSet<T: 'static> {
     data: &'static [T],
+    index: &'static [usize],
 }
+
+impl<T: PartialEq> PartialEq for FrozenSet<T> {
+    /// Compare the stored elements in order. An index is derived storage and does not participate in equality.
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+
+impl<T: Eq> Eq for FrozenSet<T> {}
 
 // Copying a frozen handle copies only the reference to its immutable slice.
 impl<T: 'static> Copy for FrozenSet<T> {}
@@ -354,7 +446,7 @@ impl<T: 'static> Clone for FrozenSet<T> {
 impl<T: 'static> FrozenSet<T> {
     /// Construct a frozen set from a baked `'static` slice.
     pub const fn new(data: &'static [T]) -> Self {
-        Self { data }
+        Self { data, index: &[] }
     }
 
     /// Return the number of elements.
@@ -372,12 +464,25 @@ impl<T: 'static> FrozenSet<T> {
         self.data.iter()
     }
 
-    /// Return true if the set contains `item` (linear scan).
+    /// Return true if the set contains an element equal to `item`.
     pub fn contains(&self, item: &T) -> bool
     where
         T: PartialEq,
     {
-        self.data.contains(item)
+        self.contains_by(None, |stored| stored == item)
+    }
+
+    /// Test candidates for a borrowed probe. A fingerprint narrows the search when the set owns a baked index.
+    pub fn contains_by(&self, fingerprint: Option<u64>, matches: impl FnMut(&T) -> bool) -> bool {
+        find(self.data, self.index, fingerprint, matches).is_some()
+    }
+
+    /// Hash the probe once and compare it with the candidates in its bucket.
+    pub fn contains_indexed(&self, item: &T) -> bool
+    where
+        T: FrozenKey + PartialEq,
+    {
+        self.contains_by(Some(item.fingerprint()), |stored| stored == item)
     }
 
     /// Return the underlying slice.
@@ -403,8 +508,7 @@ impl<T: fmt::Debug> fmt::Display for FrozenSet<T> {
 /// Represent an immutable dictionary backed by baked `'static` key-value pairs.
 ///
 /// ## Notes
-/// - Lookups are **linear-time** (`O(n)`) by design (no hashing at runtime).
-/// - This is intended for small, baked dictionaries.
+/// - A compiler-baked index narrows probes to their bucket where the key has a portable fingerprint.
 ///
 /// ## Examples
 /// ```rust
@@ -414,10 +518,19 @@ impl<T: fmt::Debug> fmt::Display for FrozenSet<T> {
 /// const D: FrozenDict<FrozenStr, i64> = FrozenDict::new(&DATA);
 /// assert_eq!(D.get(&FrozenStr::new("b")), Some(&2));
 /// ```
-#[derive(PartialEq, Eq)]
 pub struct FrozenDict<K: 'static, V: 'static> {
     data: &'static [(K, V)],
+    index: &'static [usize],
 }
+
+impl<K: PartialEq, V: PartialEq> PartialEq for FrozenDict<K, V> {
+    /// Compare stored entries in order, independently of the derived index.
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+
+impl<K: Eq, V: Eq> Eq for FrozenDict<K, V> {}
 
 // A frozen dictionary never copies an entry unless an owned read requests it.
 impl<K: 'static, V: 'static> Copy for FrozenDict<K, V> {}
@@ -432,7 +545,7 @@ impl<K: 'static, V: 'static> Clone for FrozenDict<K, V> {
 impl<K: 'static, V: 'static> FrozenDict<K, V> {
     /// Construct a frozen dict from baked key-value pairs.
     pub const fn new(data: &'static [(K, V)]) -> Self {
-        Self { data }
+        Self { data, index: &[] }
     }
 
     /// Return the number of entries.
@@ -450,7 +563,7 @@ impl<K: 'static, V: 'static> FrozenDict<K, V> {
         self.data.iter()
     }
 
-    /// Return the value for `key`, if present (linear scan).
+    /// Return the first value for `key`, if present.
     ///
     /// Like `HashMap::get`, the probe may be any form the stored key type borrows as, so a `&'static str`- or
     /// `FrozenStr`-keyed dict answers a borrowed `str` probe that is not itself `'static`.
@@ -459,9 +572,7 @@ impl<K: 'static, V: 'static> FrozenDict<K, V> {
         K: Borrow<Q>,
         Q: PartialEq + ?Sized,
     {
-        self.data
-            .iter()
-            .find_map(|(k, v)| if k.borrow() == key { Some(v) } else { None })
+        self.get_by(None, |stored| stored.borrow() == key)
     }
 
     /// Return true if `key` exists; the probe follows the same borrowing rule as [`Self::get`].
@@ -473,10 +584,41 @@ impl<K: 'static, V: 'static> FrozenDict<K, V> {
         self.get(key).is_some()
     }
 
+    /// Return the first value matching the probe, visiting only its bucket when the probe and index share a
+    /// fingerprint.
+    pub fn get_by(&self, fingerprint: Option<u64>, mut matches: impl FnMut(&K) -> bool) -> Option<&'static V> {
+        find(self.data, self.index, fingerprint, |(key, _)| matches(key)).map(|(_, value)| value)
+    }
+
+    /// Hash a borrowed probe once and select the first equal row from its bucket.
+    pub fn get_indexed<Q>(&self, key: &Q) -> Option<&'static V>
+    where
+        K: Borrow<Q>,
+        Q: FrozenKey + PartialEq + ?Sized,
+    {
+        self.get_by(Some(key.fingerprint()), |stored| stored.borrow() == key)
+    }
+
     /// Return the underlying slice of entries.
     pub fn as_slice(&self) -> &'static [(K, V)] {
         self.data
     }
+}
+
+/// Visit candidate rows in declaration order. Without a portable fingerprint all rows are candidates.
+fn find<T>(
+    storage: &'static [T],
+    index: &[usize],
+    fingerprint: Option<u64>,
+    mut matches: impl FnMut(&T) -> bool,
+) -> Option<&'static T> {
+    if let Some(hash) = fingerprint.filter(|_| !index.is_empty()) {
+        return candidates(index, storage.len(), hash)
+            .iter()
+            .map(|&row| &storage[row])
+            .find(|row| matches(row));
+    }
+    storage.iter().find(|row| matches(row))
 }
 
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for FrozenDict<K, V> {
@@ -497,17 +639,27 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Display for FrozenDict<K, V> {
 
 /// Return whether any element of a frozen list has `needle`'s text, comparing each static element in place: no
 /// element is copied or formatted (#2944).
-///
-/// Native lowering lends an Incan `str` as `&String`, so the needle keeps that type.
 #[must_use]
-#[allow(clippy::ptr_arg)]
-pub fn frozen_list_contains_text<T: Borrow<str> + 'static>(value: FrozenList<T>, needle: &String) -> bool {
-    value.as_slice().iter().any(|item| item.borrow() == needle.as_str())
+pub fn frozen_list_contains_str<T: Borrow<str> + 'static>(value: FrozenList<T>, needle: &str) -> bool {
+    value.as_slice().iter().any(|item| item.borrow() == needle)
 }
 
-/// Return whether any element of a frozen set has `needle`'s text, scanning its baked slice in place (#2944).
+/// Check a frozen set for borrowed text using its baked bucket.
 #[must_use]
-#[allow(clippy::ptr_arg)]
+pub fn frozen_set_contains_str<T: Borrow<str> + 'static>(value: FrozenSet<T>, needle: &str) -> bool {
+    value.contains_by(Some(needle.fingerprint()), |stored| stored.borrow() == needle)
+}
+
+/// Check baked list text from a caller lending an owned string.
+#[must_use]
+#[allow(clippy::ptr_arg)] // Preserve the compiler-facing ABI for a seed that lends a String.
+pub fn frozen_list_contains_text<T: Borrow<str> + 'static>(value: FrozenList<T>, needle: &String) -> bool {
+    frozen_list_contains_str(value, needle.as_str())
+}
+
+/// Check baked set text from a caller lending an owned string.
+#[must_use]
+#[allow(clippy::ptr_arg)] // Preserve the compiler-facing ABI for a seed that lends a String.
 pub fn frozen_set_contains_text<T: Borrow<str> + 'static>(value: FrozenSet<T>, needle: &String) -> bool {
-    value.as_slice().iter().any(|item| item.borrow() == needle.as_str())
+    frozen_set_contains_str(value, needle.as_str())
 }
