@@ -28,7 +28,11 @@ use crate::frontend::{
     prepare_native_executable_surface, prepare_runtime_layouts, publication_sources, report_uncovered_declarations,
 };
 
-const MAGIC: &[u8] = b"incan.checked-native-handoff/1\n";
+#[path = "native_source_receipt.rs"]
+mod source_receipts;
+use source_receipts::NativeSourceReceipt;
+
+const MAGIC: &[u8] = b"incan.checked-native-handoff/2\n";
 
 /// A checked program's exact input handles and the metadata needed to restore its declaration scope.
 #[derive(Serialize, Deserialize)]
@@ -41,7 +45,7 @@ struct NativeTrialReceipt {
     namespaces: Option<NamespaceLeases>,
     publication: Option<NativePublicationReceipt>,
     tests: Vec<crate::test_unit::CollectedTest>,
-    sources: Vec<String>,
+    sources: Vec<NativeSourceReceipt>,
     files: Vec<String>,
     captured_source_paths: BTreeSet<String>,
     entry: usize,
@@ -159,6 +163,13 @@ impl CheckedUnit<'_> {
                 CheckedDeclarationArchive::stage(staging.path(), source, module, &encoded)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let sources = NativeSourceReceipt::stage(
+            staging.path(),
+            &program.files,
+            std::mem::take(&mut program.sources),
+            &program.captured_source_paths,
+            self.captured_sources.is_some() && self.kind != UnitKind::Test,
+        )?;
         let receipt = NativeTrialReceipt {
             arguments: arguments.to_vec(),
             description: Sha256::digest(description).into(),
@@ -168,7 +179,7 @@ impl CheckedUnit<'_> {
             namespaces,
             publication,
             tests: std::mem::take(&mut program.tests),
-            sources: std::mem::take(&mut program.sources),
+            sources,
             files: std::mem::take(&mut program.files),
             captured_source_paths: std::mem::take(&mut program.captured_source_paths),
             entry: program.entry,
@@ -247,7 +258,13 @@ impl NativeTrialReceipt {
             .take()
             .map(|value| value.open(&self.staging))
             .transpose()?;
-        let mut program = self.program(modules, Arc::clone(session.loaves()), &unit.package);
+        let sources = std::mem::take(&mut self.sources)
+            .into_iter()
+            .zip(&self.files)
+            .enumerate()
+            .map(|(slot, (source, file))| source.open(&self.staging, captured_sources, slot, file))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut program = self.program(modules, sources, Arc::clone(session.loaves()), &unit.package);
         let surface = publication.map(
             |NativePublication {
                  manifest,
@@ -319,6 +336,7 @@ impl NativeTrialReceipt {
     fn program(
         self,
         modules: Vec<incan_semantics_core::body_ir::BodyIrModule>,
+        sources: Vec<String>,
         loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
         package: &str,
     ) -> CheckedProgram {
@@ -333,7 +351,7 @@ impl NativeTrialReceipt {
             authored_callable_start: self.authored_callable_start,
             dependencies: self.dependencies.reopen(loaves, package),
             modules,
-            sources: self.sources,
+            sources,
             files: self.files,
             captured_source_paths: self.captured_source_paths,
             entry: self.entry,
