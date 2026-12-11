@@ -117,6 +117,7 @@ fn native_facts() -> crate::loaf_index::LoafIndex {
         })
     };
     let index = |self_type: &str, type_params: &[&str], argument: &str, output: &str| RustImplementedTrait {
+        definition: None,
         predicate_evidence: None,
         path: "std::ops::Index".into(),
         mutable_reference: false,
@@ -150,6 +151,7 @@ fn native_facts() -> crate::loaf_index::LoafIndex {
     };
     let position = RustTypeInfo {
         implemented_traits: vec![RustImplementedTrait {
+            definition: None,
             predicate_evidence: None,
             path: "demo::Pick".into(),
             mutable_reference: false,

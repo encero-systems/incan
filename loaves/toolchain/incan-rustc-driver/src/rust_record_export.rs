@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,25 +15,24 @@ use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
-use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
+use incan_frontend::rust_abi_cache::{NativeFacts, NativeLookup, encode_native_facts};
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc, RustVisibility, rust_thread_safety_key};
-use internal_models_native::library_declaration_rows::{LibraryDeclarationRow, encode_library_declaration};
 use serde::Serialize;
 
+use crate::native_plan_report::PlanDigest;
 use crate::rust_facts::{RustcFacts, TypeRouteDemand};
 
-/// One selected slot and its signature-side record, with the provenance of the winning lookup.
-#[derive(Serialize)]
+/// One selected lookup and its graph witnesses. The native cache or its linked Loaf owns the record bytes.
+#[derive(Default, Serialize)]
 struct SelectedSlot<'a> {
     path: &'a str,
-    item: Option<&'a incan_lang::interop::RustItemMetadata>,
+    item_digest: Option<String>,
     kind: Option<&'a str>,
     identity: Option<&'a str>,
     alias: Option<&'a str>,
     defining_library: Option<&'a str>,
-    exporting_library: Option<&'a str>,
-    declaration_record: Option<String>,
-    alias_record: Option<String>,
+    definition_digest: Option<String>,
+    alias_digest: Option<String>,
 }
 
 /// Extract uncovered Rust imports once, then export projection slots through the same winning resolver as checking.
@@ -319,45 +319,25 @@ pub(crate) fn demand(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Keep native body digests out of the selected checking slots, including generic items and visible aliases.
+/// Publish freshness witnesses for the selected lookups without persisting their declaration bytes again.
 fn write_slots(
     index: &LoafIndex,
     paths: &BTreeSet<String>,
     directory: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut file = std::io::BufWriter::new(std::fs::File::create(directory.join("slots.jsonl"))?);
-    use std::io::Write;
+    let mut file = io::BufWriter::new(std::fs::File::create(directory.join("selectors.jsonl"))?);
     for path in paths {
         // The installed compiler binds these frozen namespaces through the same ABI reader.
         if matches!(path.split("::").next(), Some("std" | "core" | "alloc")) {
             continue;
         }
         let lookup = index.rust_abi_record(path);
-        let item = lookup.as_ref().map(|lookup| &lookup.item);
-        let selected = lookup.as_ref().and_then(|lookup| lookup.declaration.as_ref());
-        let slot = SelectedSlot {
-            path,
-            item,
-            kind: selected.map(|record| record.definition.kind.name()),
-            identity: selected.map(|record| record.definition.identity.as_str()),
-            alias: selected
-                .and_then(|record| record.alias.as_ref())
-                .map(|key| key.identity.as_str()),
-            defining_library: selected.map(|record| record.defining_library.as_str()),
-            exporting_library: selected.and_then(|record| record.exporting_library.as_deref()),
-            declaration_record: match (lookup.as_ref(), selected) {
-                (Some(lookup), Some(record))
-                    if incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none() =>
-                {
-                    lookup
-                        .signature_row()?
-                        .map(|row| encode_library_declaration(&record.definition, row))
-                        .transpose()?
-                        .map(hex::encode)
-                }
-                _ => None,
+        let slot = match lookup.as_ref() {
+            Some(lookup) => selected_slot(path, lookup)?,
+            None => SelectedSlot {
+                path,
+                ..SelectedSlot::default()
             },
-            alias_record: selected.map(alias_record).transpose()?.flatten(),
         };
         serde_json::to_writer(&mut file, &slot)?;
         file.write_all(b"\n")?;
@@ -367,24 +347,41 @@ fn write_slots(
     Ok(())
 }
 
-/// Publish the alias under its own key, with the definition it selects as its only reference.
-fn alias_record(record: &incan_frontend::rust_abi_cache::NativeDeclaration) -> Result<Option<String>, String> {
-    let Some(alias) = &record.alias else {
-        return Ok(None);
-    };
-    let library = record
-        .exporting_library
-        .clone()
-        .ok_or("Rust alias lacks its exporting library")?;
-    let row = LibraryDeclarationRow {
-        language: "rust".into(),
-        library,
-        exported: true,
-        signature: Vec::new(),
-        references: vec![record.definition.clone()],
-        storage: None,
-        body_digest: None,
-        signature_positions: None,
-    };
-    encode_library_declaration(alias, row).map(hex::encode).map(Some)
+/// Bind the projected item and original signature independently so public name selection and interface edits remain
+/// observable to the checker. Body changes do not affect either witness.
+fn selected_slot<'a>(path: &'a str, lookup: &'a NativeLookup) -> Result<SelectedSlot<'a>, serde_json::Error> {
+    let selected = lookup.declaration.as_ref();
+    let definition_digest = selected
+        .filter(|_| incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none())
+        .map(|record| {
+            signature_digest(&(
+                &record.definition,
+                &record.defining_library,
+                lookup.item.visibility,
+                lookup.defining_signature(),
+            ))
+        })
+        .transpose()?;
+    let alias = selected.and_then(|record| record.alias.as_ref());
+    let alias_digest = selected
+        .zip(alias)
+        .map(|(record, alias)| signature_digest(&(alias, &record.exporting_library, &record.definition)))
+        .transpose()?;
+    Ok(SelectedSlot {
+        path,
+        item_digest: Some(signature_digest(&lookup.item)?),
+        kind: selected.map(|record| record.definition.kind.name()),
+        identity: selected.map(|record| record.definition.identity.as_str()),
+        alias: alias.map(|key| key.identity.as_str()),
+        defining_library: selected.map(|record| record.defining_library.as_str()),
+        definition_digest,
+        alias_digest,
+    })
+}
+
+/// Fingerprint the complete projected value without materializing another serialization of the Rust item.
+fn signature_digest(value: &impl Serialize) -> Result<String, serde_json::Error> {
+    let mut writer = PlanDigest::new(io::sink());
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(hex::encode(writer.finish().1))
 }
