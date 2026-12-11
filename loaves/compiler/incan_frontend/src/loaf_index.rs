@@ -31,6 +31,8 @@ mod published_artifact;
 pub(crate) use published_artifact::read_fact_manifest;
 mod retained;
 mod rust_facts;
+mod rust_witnesses;
+pub use rust_witnesses::RustLookupWitness;
 
 use lazy_entry::IndexedLoaf;
 pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
@@ -410,6 +412,10 @@ pub struct LoafIndex {
     /// Items already resolved through the lookup order, decoded once and shared: the checker asks for the same
     /// items many times, and a trait's metadata carries every implementation it has.
     resolved_rust_items: Arc<Mutex<HashMap<String, rust_facts::ResolvedRustFact>>>,
+    /// Scoped re-exports borrow the item held by their checked binding.
+    indexed_rust_items: Arc<Mutex<HashMap<String, rust_facts::IndexedRustFact>>>,
+    /// Witnesses belong to one explicitly requested checking or validation activation.
+    rust_witnesses: Option<Arc<Mutex<rust_witnesses::RustLookupWitnesses>>>,
     /// The first Rust ABI cache read that failed during a lookup, which `validate_demands` reports: a cache that
     /// cannot answer refuses the compilation instead of looking like a missing item.
     rust_abi_failure: Arc<OnceLock<LoafIndexError>>,
@@ -460,6 +466,8 @@ impl LoafIndex {
             absent_rust_paths: BTreeSet::new(),
             unadmitted_rust: BTreeMap::new(),
             resolved_rust_items: Arc::default(),
+            indexed_rust_items: Arc::default(),
+            rust_witnesses: None,
             rust_abi_failure: Arc::default(),
         })
     }
@@ -921,6 +929,7 @@ impl LoafIndex {
     /// store instead of clearing one that a clone shares.
     fn forget_resolved_rust_items(&mut self) {
         self.resolved_rust_items = Arc::default();
+        self.indexed_rust_items = Arc::default();
     }
 
     /// The entry for one dependency, read from its artifact directory.
@@ -1059,7 +1068,13 @@ impl LoafIndex {
                 return None;
             }
         };
-        self.cache_fact(cache.get(path), || entry.dir.clone()).map(Arc::new)
+        if self.rust_witnesses.is_none() {
+            return self.cache_fact(cache.get(path), || entry.dir.clone()).map(Arc::new);
+        }
+        let selector = incan_lang::interop::metadata::rust_reexport_key(key, path);
+        self.memo_rust_reexport(selector, || {
+            self.cache_fact(cache.get_with_origin(path), || entry.dir.clone())
+        })
     }
 
     /// Select the exact unambiguous package-root Rust re-export and its published identity from the path Loaf.
@@ -1079,6 +1094,9 @@ impl LoafIndex {
     /// outweigh the checked program; a later lookup decodes its item again through the same lookup order.
     pub fn release_resolved_rust_items(&self) {
         if let Ok(mut items) = self.resolved_rust_items.lock() {
+            *items = HashMap::new();
+        }
+        if let Ok(mut items) = self.indexed_rust_items.lock() {
             *items = HashMap::new();
         }
     }

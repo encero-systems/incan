@@ -1,0 +1,161 @@
+//! Compact witnesses of Rust lookups. The selected native archive retains the declaration bytes.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::sync::Arc;
+
+use incan_lang::interop::metadata::rust_thread_safety_owner;
+use incan_lang::interop::{RustItemKind, RustItemMetadata};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::rust_abi_cache::{LibraryDeclarationKey, NativeDeclaration, RustTypeAliasLookup};
+
+/// Shared compact results for the current native selection, or the exact refusal from encoding a winner.
+pub(super) type RustLookupWitnesses = BTreeMap<String, Result<Arc<RustLookupWitness>, String>>;
+
+/// One lookup's semantic value and the independently addressed declaration and alias that supply it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RustLookupWitness {
+    /// Digest of the checked projection. Absence is an explicit result with no digest.
+    pub item_digest: Option<String>,
+    /// The defining declaration family, if the projection has a native definition.
+    pub kind: Option<String>,
+    /// The address of the authenticated signature selected for this definition.
+    pub identity: Option<String>,
+    /// The address of the authenticated public alias, when the defining spelling differs.
+    pub alias: Option<String>,
+    /// The crate that owns the definition.
+    pub defining_library: Option<String>,
+    /// The unprojected signature's digest. Storage lookups attest their own projection instead.
+    pub definition_digest: Option<String>,
+    /// The public binding's digest, independent of the defining signature.
+    pub alias_digest: Option<String>,
+}
+
+impl RustLookupWitness {
+    /// Fingerprint the winner and its native authority without a second resolution or encoded item copy.
+    pub(super) fn item(
+        path: &str,
+        item: &RustItemMetadata,
+        declaration: Option<&NativeDeclaration>,
+        defining_kind: &RustItemKind,
+    ) -> Result<Self, serde_json::Error> {
+        let definition = declaration.filter(|_| rust_thread_safety_owner(path).is_none());
+        let alias = definition.and_then(|record| record.alias.as_ref());
+        let definition_digest = definition
+            .map(|record| signature_digest(&(&record.definition, &record.defining_library, defining_kind)))
+            .transpose()?;
+        let alias_digest = definition
+            .zip(alias)
+            .map(|(record, alias)| signature_digest(&(alias, &record.exporting_library, &record.definition)))
+            .transpose()?;
+        Ok(Self {
+            item_digest: Some(signature_digest(item)?),
+            kind: definition.map(|record| record.definition.kind.name().to_owned()),
+            identity: definition
+                .zip(definition_digest.as_deref())
+                .map(|(record, digest)| witness_address(&record.definition, digest)),
+            alias: alias
+                .zip(alias_digest.as_deref())
+                .map(|(key, digest)| witness_address(key, digest)),
+            defining_library: declaration.map(|record| record.defining_library.clone()),
+            definition_digest,
+            alias_digest,
+        })
+    }
+
+    /// Witness just the alias query result, whose reader does not open the full declaration.
+    pub(super) fn alias(alias: Option<&RustTypeAliasLookup>) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            item_digest: alias.map(signature_digest).transpose()?,
+            ..Self::default()
+        })
+    }
+}
+
+/// Distinct admitted projections can have the same native identity. Equal signatures share an address, while a
+/// changed signature retires the exact graph input read by its previous consumers.
+fn witness_address(key: &LibraryDeclarationKey, digest: &str) -> String {
+    format!("{}::[rust-value:{digest}]", key.identity)
+}
+
+/// Hash one canonical semantic projection without allocating a temporary serialization.
+fn signature_digest(value: &impl Serialize) -> Result<String, serde_json::Error> {
+    struct DigestWriter(Sha256);
+
+    impl Write for DigestWriter {
+        /// Feed the serializer's exact bytes into the digest.
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        /// A digest holds no pending writes.
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = DigestWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(hex::encode(writer.0.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RustLookupWitness;
+    use crate::rust_abi_cache::{LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration};
+    use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTraitAssoc, RustTraitInfo, RustVisibility};
+
+    #[test]
+    /// Different spellings of the same proof share a slot. A different proof of the same definition has its own slot.
+    fn a_rust_witness_addresses_the_selected_signature() -> Result<(), serde_json::Error> {
+        let declaration = NativeDeclaration {
+            definition: LibraryDeclarationKey {
+                kind: LibraryDeclarationKind::Trait,
+                identity: "provider::Trait".into(),
+            },
+            defining_library: "provider".into(),
+            exporting_library: None,
+            alias: None,
+            body_digest: None,
+            references: Vec::new(),
+            fields: Vec::new(),
+        };
+        let mut trait_info = RustTraitInfo {
+            is_in_prelude: false,
+            is_auto_trait: Some(false),
+            compiler_provided: false,
+            implementation_templates_complete: true,
+            type_params: Vec::new(),
+            bounds: Vec::new(),
+            items: Vec::new(),
+            implementations: Vec::new(),
+            derive_macro: None,
+        };
+        let observe = |path: &str, info| {
+            let item = RustItemMetadata {
+                canonical_path: path.into(),
+                definition_path: None,
+                visibility: RustVisibility::Public,
+                kind: RustItemKind::Trait(info),
+            };
+            RustLookupWitness::item(&item.canonical_path, &item, Some(&declaration), &item.kind)
+        };
+        let original = observe("provider::Trait", trait_info.clone())?;
+        let alias = observe("facade::Trait", trait_info.clone())?;
+        assert_eq!(original.identity, alias.identity);
+        assert_ne!(original.item_digest, alias.item_digest);
+        trait_info.implementation_templates_complete = false;
+        let partial = observe("provider::reexport::Trait", trait_info.clone())?;
+        assert_ne!(original.identity, partial.identity);
+        trait_info.items.push(RustTraitAssoc::Constant {
+            name: "VALUE".into(),
+            type_display: "i64".into(),
+        });
+        let changed = observe("facade::Trait", trait_info)?;
+        assert_ne!(partial.identity, changed.identity);
+        Ok(())
+    }
+}

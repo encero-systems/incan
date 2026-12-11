@@ -180,7 +180,7 @@ pub(crate) struct RustTypeAlias {
 }
 
 /// Whether one addressed Rust item is a type alias, retaining its small projection only when it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) enum RustTypeAliasLookup {
     /// The path exists but does not name a type alias.
     NotAlias,
