@@ -131,6 +131,8 @@ impl FrameRuntimeCall {
     pub(crate) fn for_checked_call(path: &str) -> &'static [Self] {
         match path {
             PRINTLN_TEXT => &[Self::FormatText, Self::PrintLine],
+            CONCAT_TEXT => &[Self::ConcatText],
+            FORMAT_TEXT => &[Self::FormatText],
             VALIDATE_RANGE => &[Self::ValidateRange],
             VALIDATE_NEWTYPE_CONSTRAINT => &[Self::ValidateNewtype],
             MAKE_VALIDATION_ERROR => &[Self::ValidationError { coded: false }],
