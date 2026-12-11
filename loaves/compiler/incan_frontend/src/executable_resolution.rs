@@ -31,6 +31,9 @@ use crate::library_manifest::executable_surface::ExecutableSurface;
 use crate::loaf_index::{LoafIdentity, LoafIndex, LoafIndexError};
 
 mod inheritance;
+mod published_callable;
+
+pub use published_callable::{PublishedCallableFiles, PublishedCallableLease, PublishedCallableRanges};
 
 use incan_semantics_core::executable_representation::PublishedBodyRange;
 
@@ -142,6 +145,8 @@ pub struct ResolvedExecutableModules {
     pub entries: BTreeMap<String, Vec<Vec<CanonicalSymbolId>>>,
     /// New authenticated frame buffers this resolution read and can transfer to the checked request.
     pub layout_admissions: LinkedLayoutAdmissions,
+    /// Implementation ranges selected independently of the dependency's declaration surface.
+    pub checked_callables: PublishedCallableRanges,
 }
 
 /// The exact provider generation and canonical declarations already admitted in this compiler request.
@@ -743,6 +748,12 @@ impl OpenSurface {
             fragment = read_callable(&mut self.checked, package, identity, range)?;
             resolved.payload_bytes_read += range.length;
             resolved.content_bytes_verified += range.length;
+            if matches!(
+                fragment.declaration,
+                ExecutableDeclaration::Body(_) | ExecutableDeclaration::NativeBody { .. }
+            ) {
+                resolved.checked_callables.record(package, identity, range);
+            }
         }
         let PublishedDeclaration { declaration, source } = fragment;
         if matches!(
@@ -1058,23 +1069,42 @@ impl CheckedArchive {
         member: &CanonicalSymbolId,
         range: PublishedBodyRange,
     ) -> Result<PublishedDeclaration, ExecutableResolutionError> {
-        if range
-            .offset
-            .checked_add(range.length)
-            .is_none_or(|end| end > self.length)
-        {
-            return Err(artifact.unusable(malformed("checked body range exceeds its archive")));
-        }
-        let length = usize::try_from(range.length).map_err(|error| artifact.unusable(malformed(error.to_string())))?;
-        self.file
-            .seek(SeekFrom::Start(range.offset))
-            .map_err(|error| artifact.unreadable(self.path.clone(), error))?;
-        let mut bytes = vec![0; length];
-        self.file
-            .read_exact(&mut bytes)
-            .map_err(|error| artifact.unreadable(self.path.clone(), error))?;
-        range.decode(member, &bytes).map_err(|error| artifact.unusable(error))
+        read_checked_range(&mut self.file, self.length, member, range).map_err(|error| match error {
+            CheckedRangeError::Read(reason) => artifact.unreadable(self.path.clone(), reason),
+            CheckedRangeError::Decode(reason) => artifact.unusable(reason),
+        })
     }
+}
+
+/// Keep archive I/O failures distinct from refused checked contents.
+enum CheckedRangeError {
+    Read(std::io::Error),
+    Decode(ExecutableRepresentationError),
+}
+
+/// Read and authenticate one selected Loaf frame by the range authorized by its declaration.
+fn read_checked_range(
+    file: &mut File,
+    archive_len: u64,
+    member: &CanonicalSymbolId,
+    range: PublishedBodyRange,
+) -> Result<PublishedDeclaration, CheckedRangeError> {
+    if range
+        .offset
+        .checked_add(range.length)
+        .is_none_or(|end| end > archive_len)
+    {
+        return Err(CheckedRangeError::Decode(malformed(
+            "checked body range exceeds its archive",
+        )));
+    }
+    let length =
+        usize::try_from(range.length).map_err(|error| CheckedRangeError::Decode(malformed(error.to_string())))?;
+    file.seek(SeekFrom::Start(range.offset))
+        .map_err(CheckedRangeError::Read)?;
+    let mut bytes = vec![0; length];
+    file.read_exact(&mut bytes).map_err(CheckedRangeError::Read)?;
+    range.decode(member, &bytes).map_err(CheckedRangeError::Decode)
 }
 
 /// Open the archive only on the first authorized body request, then reuse the same handle for later requests.

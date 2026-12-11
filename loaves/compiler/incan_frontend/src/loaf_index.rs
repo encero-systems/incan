@@ -559,6 +559,16 @@ impl LoafIndex {
         Ok(Some((indexed.execution_manifest()?, indexed.bodies_path())))
     }
 
+    /// Locate the implementation storage for an already admitted catalog entry.
+    pub(crate) fn checked_body_archive_path(&self, key: &str) -> Option<PathBuf> {
+        Some(
+            self.entries
+                .get(key)?
+                .bodies_path()
+                .with_extension(CHECKED_BODY_ARCHIVE_EXTENSION),
+        )
+    }
+
     /// Select the installed range head bound to this inventory or the original whole-surface reader for older
     /// publications.
     pub(crate) fn executable_surface_artifact(

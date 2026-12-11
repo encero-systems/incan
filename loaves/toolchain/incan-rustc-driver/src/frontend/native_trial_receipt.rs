@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use incan_driver::session::CompilationSession;
+use incan_frontend::executable_resolution::PublishedCallableFiles;
+use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
 use incan_lowering::RecordedLayouts;
 use incan_semantics_core::executable_representation::{
@@ -28,11 +30,14 @@ use crate::frontend::{
     prepare_native_executable_surface, prepare_runtime_layouts, publication_sources, report_uncovered_declarations,
 };
 
+#[path = "native_loaf_receipt.rs"]
+mod loaf_receipts;
 #[path = "native_source_receipt.rs"]
 mod source_receipts;
+use loaf_receipts::NativeLoafReceipt;
 use source_receipts::NativeSourceReceipt;
 
-const MAGIC: &[u8] = b"incan.checked-native-handoff/2\n";
+const MAGIC: &[u8] = b"incan.checked-native-handoff/3\n";
 
 /// A checked program's exact input handles and the metadata needed to restore its declaration scope.
 #[derive(Serialize, Deserialize)]
@@ -40,7 +45,7 @@ struct NativeTrialReceipt {
     arguments: Vec<String>,
     description: [u8; 32],
     staging: PathBuf,
-    modules: Vec<CheckedDeclarationArchive>,
+    modules: Vec<(CheckedDeclarationArchive, Option<NativeLoafReceipt>)>,
     spool: Option<CheckedUnitSpool>,
     namespaces: Option<NamespaceLeases>,
     publication: Option<NativePublicationReceipt>,
@@ -101,6 +106,7 @@ impl SelectedDependencyReceipt {
                 uncovered: self.uncovered,
             }),
             layout_admissions: Default::default(),
+            checked_callables: Default::default(),
             package: package.to_owned(),
             layout_modules: Vec::new(),
         }
@@ -133,12 +139,6 @@ impl CheckedUnit<'_> {
             .clone();
         let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file);
         prepare_runtime_layouts(program, layouts)?;
-        if program.modules[..program.own]
-            .iter()
-            .any(|module| module.executable_roles().next().is_some())
-        {
-            return Err("checked native handoff still requires an executable lease for dependency owners".into());
-        }
         let parent = self
             .output
             .parent()
@@ -157,10 +157,18 @@ impl CheckedUnit<'_> {
         let modules = std::mem::take(&mut program.modules)
             .into_iter()
             .zip(&program.files)
-            .map(|(module, source)| {
-                let facts = recorded.authored_nominals(module.module_id.path()).unwrap_or_default();
-                let encoded = encode_nominal_frames(facts)?;
-                CheckedDeclarationArchive::stage(staging.path(), source, module, &encoded)
+            .enumerate()
+            .map(|(position, (mut module, source))| {
+                let (encoded, dependency) = if position < program.own && module.executable_roles().next().is_some() {
+                    let nominals = incan_lowering::namespace_nominal_frames(&module);
+                    let dependency = NativeLoafReceipt::take(&mut module, &mut program.dependencies.checked_callables)?;
+                    (encode_nominal_frames(&nominals)?, dependency)
+                } else {
+                    let facts = recorded.authored_nominals(module.module_id.path()).unwrap_or_default();
+                    (encode_nominal_frames(facts)?, None)
+                };
+                let receipt = CheckedDeclarationArchive::stage(staging.path(), source, module, &encoded)?;
+                Ok::<_, String>((receipt, dependency))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let sources = NativeSourceReceipt::stage(
@@ -240,7 +248,7 @@ impl NativeTrialReceipt {
             .and_then(|session| session.with_rust_facts(&dependencies.rust_facts()))
             .map_err(|why| why.message)?;
         let mut recorded = RecordedLayouts::default();
-        let modules = self.read_modules(&mut recorded)?;
+        let modules = self.read_modules(session.loaves(), &mut recorded)?;
         if let Some(namespaces) = self.namespaces.take() {
             namespaces.install(&modules, &mut recorded)?;
         }
@@ -302,7 +310,8 @@ impl NativeTrialReceipt {
 
     /// Reopen checked storage with its exact module order before attaching any executable lease.
     fn read_modules(
-        &self,
+        &mut self,
+        loaves: &Arc<LoafIndex>,
         recorded: &mut RecordedLayouts,
     ) -> Result<Vec<incan_semantics_core::body_ir::BodyIrModule>, String> {
         let count = self.modules.len();
@@ -314,12 +323,18 @@ impl NativeTrialReceipt {
         {
             return Err("checked native handoff has an invalid module roster".into());
         }
-        self.modules
-            .iter()
+        let files = Arc::new(Mutex::new(PublishedCallableFiles::default()));
+        std::mem::take(&mut self.modules)
+            .into_iter()
             .enumerate()
-            .map(|(position, receipt)| {
+            .map(|(position, (receipt, dependency))| {
                 let (module, facts) = receipt.open(&self.staging)?;
-                if position >= self.own
+                if let Some(dependency) = dependency {
+                    if position >= self.own {
+                        return Err("authored module selected a published dependency implementation".into());
+                    }
+                    dependency.install(&module, facts, loaves, &files, recorded)?;
+                } else if position >= self.own
                     && self
                         .namespaces
                         .as_ref()
