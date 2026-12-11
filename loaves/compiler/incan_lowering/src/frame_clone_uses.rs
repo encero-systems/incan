@@ -79,6 +79,21 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
                 visit_payload_copies(body, &arm.pattern, start, &mut retain);
             }
         }
+        StatementKind::Assign {
+            rvalue: Rvalue::Format(parts),
+            ..
+        } => {
+            use incan_semantics_core::body_ir::{FormatPart, FormatStyle};
+            for part in parts {
+                if let FormatPart::Expr { operand, style } = part
+                    && *style != FormatStyle::Debug
+                    && let Operand::Place(read) = operand.as_ref()
+                    && read.place.projection.is_empty()
+                {
+                    visit(operand, OwnedCloneKind::DisplayText);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -145,6 +160,10 @@ pub(crate) fn declare_owned_clone(
 ) -> Result<Option<CalleeKind>, String> {
     let storage = selected_field_type(frame, clone.local, &clone.fields, intrinsics)?;
     if clone.kind == OwnedCloneKind::Pattern && declare_pattern_copy(&storage, span, externals)? {
+        return Ok(None);
+    }
+    if clone.kind == OwnedCloneKind::DisplayText && crate::call_arguments::owned_collection(&storage) {
+        externals.extend(declare_collection_copy(&storage, span)?);
         return Ok(None);
     }
     Ok(declare_copy_carrier(frame, storage, clone.kind, span, externals))

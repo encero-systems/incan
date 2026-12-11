@@ -358,17 +358,24 @@ fn display_structured_place(
             let argument = borrow_observed_place(builder, source.clone(), span)?;
             debug_plan_operand(builder, argument, span)?
         }
-        _ if whole.is_none() && (is_list(ty) || is_collection(ty)) => {
-            let argument = if is_owned_list(ty) || is_owned_collection(ty) {
+        _ => {
+            let Some(borrow) = projected_collection_display(ty, whole.is_none()) else {
+                return Ok(None);
+            };
+            let argument = if borrow {
                 borrow_observed_place(builder, source.clone(), span)?
             } else {
                 read_place(source.clone(), false, span)
             };
             debug_plan_operand(builder, argument, span)?
         }
-        _ => return Ok(None),
     };
     Ok(Some(text))
+}
+
+/// Projected collections use native Debug on their existing loan or a new shared loan of an owned field.
+pub(crate) fn projected_collection_display(ty: &PlanType, projected: bool) -> Option<bool> {
+    (projected && (is_list(ty) || is_collection(ty))).then(|| is_owned_list(ty) || is_owned_collection(ty))
 }
 
 /// Retain the enum's selected derived, native, declared-value or intrinsic-carrier display contract.

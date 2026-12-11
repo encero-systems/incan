@@ -81,6 +81,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    return IndexedEntry(label=items[code].name)\n\n",
         "pub def indexed_local_field(items: Dict[int, IndexedEntry], code: int) -> str:\n",
         "    label = items[code].label\n    return label\n\n",
+        "pub model DiagnosticFields:\n    pub keys: List[str]\n\n",
+        "pub def format_diagnostic_fields(value: DiagnosticFields) -> str:\n    return f\"missing {value.keys}\"\n\n",
+        "pub def format_whole_values(values: List[int]) -> str:\n    return f\"{values}\"\n\n",
         "pub def match_map(result: Result[Dict[int, str], bool]) -> int:\n    mut count = 0\n",
         "    match result:\n        Ok(entries) =>\n            count = len(entries)\n        Err(_) => pass\n",
         "    if result.is_ok():\n        return count\n    return 0\n\n",
@@ -360,6 +363,44 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     let signatures = (0..checked.owners().len())
         .map(|position| checked.signature(position))
         .collect::<Result<Vec<_>, _>>()?;
+    let field_display = incan_mir_plan_native::CalleeKind::FormatValue(
+        incan_mir_plan_native::PlanType::ListRef(incan_mir_plan_native::ListLeaf::Str, 1),
+        true,
+    );
+    assert!(
+        placed
+            .functions
+            .iter()
+            .flat_map(|function| function.native_uses())
+            .any(|used| {
+                matches!(used, incan_mir_plan_native::NativeBodyUse::Call(callee) if callee.kind == field_display)
+            })
+    );
+    assert!(signatures.iter().any(|signature| {
+        signature
+            .native_effects
+            .iter()
+            .any(|declared| declared.kind == field_display)
+    }));
+    let value_display = incan_mir_plan_native::CalleeKind::FormatValue(
+        incan_mir_plan_native::PlanType::List(incan_mir_plan_native::ListLeaf::Int, 1),
+        true,
+    );
+    assert!(
+        placed
+            .functions
+            .iter()
+            .flat_map(|function| function.native_uses())
+            .any(|used| {
+                matches!(used, incan_mir_plan_native::NativeBodyUse::Call(callee) if callee.kind == value_display)
+            })
+    );
+    assert!(signatures.iter().any(|signature| {
+        signature
+            .native_effects
+            .iter()
+            .any(|declared| declared.kind == value_display)
+    }));
     let snapshot_line = SOURCE
         .lines()
         .position(|line| line.contains("return selected_settings(SETTINGS)"))

@@ -87,6 +87,20 @@ pub(crate) fn declare_format_use(
 ) -> Result<Option<CalleeKind>, String> {
     let ty = selected_field_type(frame, usage.local, &usage.fields, intrinsics)?;
     let debug = usage.style == FormatStyle::Debug;
+    if !debug && let Some(borrow) = crate::formatting::projected_collection_display(&ty, !usage.fields.is_empty()) {
+        let carrier = if borrow { shared_receiver_type(ty)? } else { ty };
+        return Ok(Some(CalleeKind::FormatValue(carrier, true)));
+    }
+    if !debug && usage.fields.is_empty() {
+        if crate::call_arguments::owned_collection(&ty) {
+            return Ok(Some(CalleeKind::FormatValue(ty, true)));
+        }
+        if let Some(copy) = crate::frame_collection_uses::declare_collection_copy(&ty, span)? {
+            let carrier = copy.return_type.clone();
+            externals.push(copy);
+            return Ok(Some(CalleeKind::FormatValue(carrier, true)));
+        }
+    }
     let native = match &ty {
         PlanType::ValidationError | PlanType::ValidationErrorRef if debug => Some(PlanType::ValidationErrorRef),
         PlanType::ValidationError | PlanType::ValidationErrorRef => {
