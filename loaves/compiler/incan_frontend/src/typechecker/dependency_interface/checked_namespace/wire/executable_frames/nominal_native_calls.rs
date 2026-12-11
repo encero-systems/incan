@@ -2,7 +2,8 @@
 
 use incan_semantics_core::{IncanType, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CheckedOperandAccess, CheckedTextInput, NativeCallFacts, NativeOperandFacts, NominalFrameVersion,
+    CheckedOperandAccess, CheckedPayloadStep, CheckedTextInput, NativeCallFacts, NativeOperandFacts,
+    NominalFrameVersion,
 };
 
 use super::{Cell, Project, clone_calls, collections, restore_identity};
@@ -83,7 +84,19 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         return Ok(call);
     }
     if call.uses_method_arguments() {
-        if !version.has_method_arguments() || call.operands.iter().any(|operand| operand.parameter == 0) {
+        let invalid_receiver = call.receiver_operand().is_some_and(|operand| {
+            !version.has_checked_payloads()
+                || !matches!(operand.value, CheckedTextInput::Local { slot, .. } if Some(slot) == call.receiver)
+                || !matches!(
+                    operand.access,
+                    CheckedOperandAccess::Direct | CheckedOperandAccess::Payload
+                )
+                || (operand.fields.is_empty() && operand.payload_steps.is_empty())
+        });
+        if !version.has_method_arguments()
+            || invalid_receiver
+            || call.ordinary_operands().iter().any(|operand| operand.parameter == 0)
+        {
             return Err("invalid namespace checked method operand boundary".into());
         }
         return Ok(call);
@@ -120,12 +133,18 @@ pub(super) fn project_native_operand(operand: &NativeOperandFacts, version: Nomi
             CheckedOperandAccess::Slice => (2, None, false),
             CheckedOperandAccess::BytesLiteral { nonempty } => (3, None, nonempty),
             CheckedOperandAccess::IndexedField { borrowed } => (4, None, borrowed),
+            CheckedOperandAccess::Payload => (5, None, false),
         };
         let key = key.map_or(Cell::None, |key| Cell::Some(Box::new(key)));
         fields.push(Cell::Tuple(vec![tag.project(), key, flag.project()]));
     }
     if version.has_indexed_fields() {
         fields.push(clone_calls::project_place_steps(&operand.indexed_field));
+    }
+    if version.has_checked_payloads() {
+        fields.push(Cell::List(
+            operand.payload_steps.iter().map(project_payload_step).collect(),
+        ));
     }
     Cell::Tuple(fields)
 }
@@ -134,6 +153,17 @@ pub(super) fn project_native_operand(operand: &NativeOperandFacts, version: Nomi
 pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) -> Result<NativeOperandFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native operand".into());
+    };
+    let payload_steps = if version.has_checked_payloads() {
+        let Some(Cell::List(steps)) = fields.pop() else {
+            return Err("invalid namespace checked payload path".into());
+        };
+        steps
+            .into_iter()
+            .map(restore_payload_step)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
     };
     let indexed_field = if version.has_indexed_fields() {
         clone_calls::restore_place_steps(fields.pop().ok_or("missing namespace indexed field selection")?)?
@@ -176,12 +206,17 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
     } else if !indexed_field.is_empty() {
         return Err("unexpected namespace indexed field projection".into());
     }
+    if (access == CheckedOperandAccess::Payload) != !payload_steps.is_empty() || !payload_steps.is_empty() && !is_local
+    {
+        return Err("invalid namespace checked payload operand".into());
+    }
     Ok(NativeOperandFacts {
         parameter: usize::restore(parameter)?,
         value,
         fields,
         access,
         indexed_field,
+        payload_steps,
     })
 }
 
@@ -205,6 +240,39 @@ fn restore_operand_access(value: Cell, version: NominalFrameVersion) -> Result<C
         (2, None, false) => Ok(CheckedOperandAccess::Slice),
         (3, None, nonempty) => Ok(CheckedOperandAccess::BytesLiteral { nonempty }),
         (4, None, borrowed) if version.has_indexed_fields() => Ok(CheckedOperandAccess::IndexedField { borrowed }),
+        (5, None, false) if version.has_checked_payloads() => Ok(CheckedOperandAccess::Payload),
         _ => Err("invalid namespace operand selection tag".into()),
     }
+}
+
+/// Retain the checked member type, with the original carrier present only for Some payloads.
+fn project_payload_step(step: &CheckedPayloadStep) -> Cell {
+    let (payload, option) = match step {
+        CheckedPayloadStep::Union(ty) => (ty, None),
+        CheckedPayloadStep::Option {
+            option_type,
+            payload_type,
+        } => (payload_type, Some(option_type)),
+    };
+    let option = option.map_or(Cell::None, |ty| Cell::Some(Box::new(ty.project())));
+    Cell::Tuple(vec![payload.project(), option])
+}
+
+/// Restore the checked payload types before the frame verifies their concrete layout.
+fn restore_payload_step(value: Cell) -> Result<CheckedPayloadStep, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace checked payload step".into());
+    };
+    let [payload, option] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace checked payload field count")?;
+    let payload_type = IncanType::restore(payload)?;
+    Ok(match option {
+        Cell::None => CheckedPayloadStep::Union(payload_type),
+        Cell::Some(option) => CheckedPayloadStep::Option {
+            option_type: IncanType::restore(*option)?,
+            payload_type,
+        },
+        _ => return Err("invalid namespace checked Option payload".into()),
+    })
 }

@@ -53,6 +53,7 @@ fn checked_body_operand(body: &Body, parameter: usize, input: &Operand) -> Optio
             fields: Vec::new(),
             access: CheckedOperandAccess::Direct,
             indexed_field: Vec::new(),
+            payload_steps: Vec::new(),
         });
     }
     checked_operand(parameter, input)
@@ -67,6 +68,11 @@ pub(crate) fn checked_operand(parameter: usize, argument: &Operand) -> Option<Na
             }
             let slot = read.place.local_id()?.index();
             let clone = matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow);
+            if let Some(payload) =
+                crate::frame_payload_reads::checked_payload_operand(parameter, &read.place, read.fact)
+            {
+                return Some(payload);
+            }
             if read.fact != OwnershipFact::MutBorrow
                 && let Some(indexed_field) = crate::frame_indexed_fields::checked_indexed_field(argument)
             {
@@ -78,6 +84,7 @@ pub(crate) fn checked_operand(parameter: usize, argument: &Operand) -> Option<Na
                         borrowed: read.fact == OwnershipFact::Borrow,
                     },
                     indexed_field,
+                    payload_steps: Vec::new(),
                 });
             }
             let (prefix, access) = match read.place.projection.split_last() {
@@ -119,6 +126,7 @@ pub(crate) fn checked_operand(parameter: usize, argument: &Operand) -> Option<Na
         fields,
         access,
         indexed_field: Vec::new(),
+        payload_steps: Vec::new(),
     })
 }
 
@@ -167,6 +175,12 @@ pub(crate) fn declare_retained_operand(
             declare_literal_operand(frame, input.value, expected, intrinsics, span, externals)
         }
         CheckedTextInput::Local { slot, clone } => {
+            if input.access == CheckedOperandAccess::Payload {
+                let source = crate::frame_payload_reads::selected_payload_type(frame, slot, input, intrinsics)?;
+                return declare_direct_operand(
+                    frame, source, clone, input, expected, intrinsics, span, externals, effects,
+                );
+            }
             if let CheckedOperandAccess::IndexedField { borrowed } = input.access {
                 let Some(source) = crate::frame_indexed_fields::declare_indexed_field(
                     frame, slot, input, expected, borrowed, intrinsics, span, externals, effects,
@@ -213,46 +227,63 @@ pub(crate) fn declare_retained_operand(
                 return Ok(());
             }
             let source = selected_field_type(frame, slot, &input.fields, intrinsics)?;
-            if *expected == PlanType::String
-                && matches!(
-                    source,
-                    PlanType::Model(..) | PlanType::ModelRef(..) | PlanType::Enum(..) | PlanType::EnumRef(..)
-                )
-            {
-                if let Some(kind) = crate::frame_format_uses::declare_format_carrier(
-                    frame,
-                    source,
-                    !input.fields.is_empty(),
-                    incan_semantics_core::body_ir::FormatStyle::Display,
-                    span,
-                    externals,
-                )? {
-                    effects.push(Callee {
-                        kind,
-                        span: span.clone(),
-                    });
-                }
-                return Ok(());
-            }
-            let payload = boundary_payload_type(&source, expected, intrinsics);
-            let expected = payload.as_ref().unwrap_or(expected);
-            if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
-                && ((clone && source == *expected)
-                    || crate::layout_types::shared_receiver_type(expected.clone()).is_ok_and(|loan| loan == source))
-            {
-                if let Some(kind) =
-                    crate::frame_clone_uses::declare_copy_carrier(frame, source, OwnedCloneKind::Value, span, externals)
-                {
-                    effects.push(Callee {
-                        kind,
-                        span: span.clone(),
-                    });
-                }
-                return Ok(());
-            }
-            declare_stored_operand(clone, &source, expected, span, externals)
+            declare_direct_operand(
+                frame, source, clone, input, expected, intrinsics, span, externals, effects,
+            )
         }
     }
+}
+
+/// Prepare a closed place at its exact checked ownership and passing boundary.
+fn declare_direct_operand(
+    frame: &FrameSelection<'_>,
+    source: PlanType,
+    clone: bool,
+    input: &NativeOperandFacts,
+    expected: &PlanType,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    if *expected == PlanType::String
+        && matches!(
+            source,
+            PlanType::Model(..) | PlanType::ModelRef(..) | PlanType::Enum(..) | PlanType::EnumRef(..)
+        )
+    {
+        if let Some(kind) = crate::frame_format_uses::declare_format_carrier(
+            frame,
+            source,
+            !input.fields.is_empty(),
+            incan_semantics_core::body_ir::FormatStyle::Display,
+            span,
+            externals,
+        )? {
+            effects.push(Callee {
+                kind,
+                span: span.clone(),
+            });
+        }
+        return Ok(());
+    }
+    let payload = boundary_payload_type(&source, expected, intrinsics);
+    let expected = payload.as_ref().unwrap_or(expected);
+    if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
+        && ((clone && source == *expected)
+            || crate::layout_types::shared_receiver_type(expected.clone()).is_ok_and(|loan| loan == source))
+    {
+        if let Some(kind) =
+            crate::frame_clone_uses::declare_copy_carrier(frame, source, OwnedCloneKind::Value, span, externals)
+        {
+            effects.push(Callee {
+                kind,
+                span: span.clone(),
+            });
+        }
+        return Ok(());
+    }
+    declare_stored_operand(clone, &source, expected, span, externals)
 }
 
 /// Select the allocation or loan that the checked literal's exact parameter boundary performs.

@@ -23,6 +23,14 @@ pub(crate) fn boundary_payload_type(
     target: &PlanType,
     intrinsics: &[EnumDeclaration],
 ) -> Option<PlanType> {
+    if matches!(target, PlanType::Enum(owner, _) if is_carrier_index(*owner))
+        && let Some((_, option)) = crate::options::retained_carrier_layout(0, intrinsics, target)
+        && option.carrier == Carrier::Option
+        && let Some(some) = option.variants.get(1)
+        && some.fields.as_slice() == std::slice::from_ref(source)
+    {
+        return Some(source.clone());
+    }
     let union = declared_union(target, intrinsics)?;
     // A reference can itself be the checked member. Only materialize a referent if the union holds that referent.
     if has_member(union, source) {

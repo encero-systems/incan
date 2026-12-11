@@ -671,7 +671,7 @@ impl FrameSelection<'_> {
         };
         crate::frame_native_operands::declare_native_operands(
             self,
-            &call.operands,
+            call.ordinary_operands(),
             &declaration.parameters,
             intrinsics,
             &declaration.span,
@@ -850,14 +850,17 @@ impl FrameSelection<'_> {
         };
         let mut parameters = Vec::with_capacity(frame.params.len());
         if let Some(receiver) = call.receiver {
-            let expected = frame.declaring_receiver_type();
-            let observed = self
-                .body
-                .locals
-                .get(receiver)
-                .ok_or("compiled call lost its checked receiver")?;
-            let observed = substitute(&observed.ty, &self.body.type_parameters, self.type_arguments)?;
-            if expected != Some(&observed) {
+            let Some(expected) = frame.declaring_receiver_type() else {
+                return Ok(None);
+            };
+            let expected = native_type(expected)?;
+            let observed = crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics)?;
+            let observed = match observed {
+                PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(owner, name),
+                PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => PlanType::Enum(owner, name),
+                other => other,
+            };
+            if expected != observed {
                 return Ok(None);
             }
             let declared = declaration
@@ -866,7 +869,7 @@ impl FrameSelection<'_> {
                 .ok_or("compiled method has no declared receiver loan")?;
             parameters.push(crate::library_methods::library_receiver_parameter_type(
                 declared,
-                native_type(&observed)?,
+                observed,
                 &self.body.name,
                 &span,
             )?);

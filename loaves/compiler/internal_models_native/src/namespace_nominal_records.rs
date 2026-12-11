@@ -6,7 +6,7 @@ use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_lang::lang::surface::set_methods::SetMethodId;
 use incan_semantics_core::body_ir::{CheckedForeignCall, FormatStyle, TypeMetadataTarget};
-use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, IncanType};
 use internal_models_bindings::Description;
 
 use crate::namespace_rows::{NamespaceAtom, decode_prepared_checked_projection, encode_checked_projection};
@@ -17,6 +17,10 @@ mod closure_records;
 pub use closure_records::{
     ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts, ClosureRegion,
 };
+
+#[path = "namespace_native_call_records.rs"]
+mod native_call_records;
+pub use native_call_records::{CheckedOperandAccess, CheckedPayloadStep, NativeCallFacts, NativeOperandFacts};
 
 #[path = "namespace_sequence_records.rs"]
 mod sequence_records;
@@ -71,6 +75,7 @@ const PROJECTED_COMPARE_FRAME_VERSION: &[u8] = b"NSNT\x26";
 const SCALAR_SELECTION_FRAME_VERSION: &[u8] = b"NSNT\x27";
 const STATIC_COLLECTION_READ_FRAME_VERSION: &[u8] = b"NSNT\x28";
 const CONSTRUCTOR_DEFAULT_FRAME_VERSION: &[u8] = b"NSNT\x29";
+const CHECKED_PAYLOAD_FRAME_VERSION: &[u8] = b"NSNT\x2a";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -203,162 +208,6 @@ pub struct FrameFormatFacts {
     pub style: FormatStyle,
     /// Byte offset of the operation in the checked source.
     pub start: usize,
-}
-
-/// A checked native call's declaration selector, with its source site and plain result slot.
-#[derive(Debug, PartialEq)]
-pub struct NativeCallFacts {
-    /// Canonical Rust item or compiled Loaf callable selected by the checker.
-    pub target: CanonicalSymbolId,
-    /// The call's native type arguments in checked declaration order.
-    pub arguments: Vec<IncanType>,
-    /// The whole checked receiver local when a source or compiled method selects the signature.
-    pub receiver: Option<usize>,
-    /// The whole checked destination local, when the call directly initializes one.
-    pub result: Option<usize>,
-    /// Written operands that can require boundary effects once the selected ABI is available.
-    pub operands: Vec<NativeOperandFacts>,
-    /// Omitted constructor slots that select declaration-owned computations in order.
-    pub defaults: Vec<usize>,
-    /// Source byte offset for the selected native declaration.
-    pub start: usize,
-}
-
-impl NativeCallFacts {
-    /// Whether the call selects omissions on a bound model or class constructor.
-    pub fn uses_constructor_defaults(&self) -> bool {
-        !self.defaults.is_empty()
-            && matches!(
-                self.target.kind,
-                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class
-            )
-            && matches!(
-                self.target.origin,
-                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
-            )
-            && self.arguments.is_empty()
-            && self.receiver.is_none()
-            && self.result.is_some()
-    }
-
-    /// Validate the builtin identity and exact scalar source of a native numeric resize.
-    pub fn numeric_resize(
-        &self,
-    ) -> Option<(
-        incan_lang::lang::types::numerics::NumericResizeMethodId,
-        &incan_semantics_core::IncanPrimitiveType,
-    )> {
-        use incan_lang::lang::builtins::{BuiltinMethodId, method_from_parts};
-        use incan_lang::lang::types::numerics::{NumericResizeMethodId, NumericTypeId};
-        use incan_semantics_core::{HirSourceSpan, IncanPrimitiveType, SymbolNamespace};
-
-        let target = &self.target;
-        if target.origin != SymbolOrigin::Builtin
-            || target.namespace != SymbolNamespace::Member
-            || target.kind != SemanticSourceTargetKind::Method
-            || target.scope_discriminant.is_some()
-            || target.declaration_span != HirSourceSpan::new(0, 0)
-            || self.receiver.is_some()
-            || self.result.is_none()
-            || self.operands.iter().any(|operand| operand.parameter != 0)
-            || self.operands.len() > 1
-        {
-            return None;
-        }
-        let (owner, member) = target.declaration_name.split_once('.')?;
-        let BuiltinMethodId::NumericResize(number, policy) = method_from_parts(owner, member)? else {
-            return None;
-        };
-        let [IncanType::Primitive(source)] = self.arguments.as_slice() else {
-            return None;
-        };
-        let source_matches = match source {
-            IncanPrimitiveType::Int => number == NumericTypeId::I64,
-            IncanPrimitiveType::Float => number == NumericTypeId::F64,
-            IncanPrimitiveType::Numeric(kind) => *kind == number && number != NumericTypeId::Bool,
-            _ => false,
-        };
-        (source_matches && matches!(policy, NumericResizeMethodId::Try | NumericResizeMethodId::Saturating))
-            .then_some((policy, source))
-    }
-
-    /// Determine whether the checked selector uses source operands beyond the original Rust-item format.
-    pub fn uses_source_boundary(&self) -> bool {
-        (!self.operands.is_empty() || !self.defaults.is_empty())
-            && self.receiver.is_none()
-            && matches!(
-                self.target.origin,
-                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
-            )
-            && (self.target.kind == SemanticSourceTargetKind::Function
-                || matches!(
-                    self.target.kind,
-                    SemanticSourceTargetKind::Model
-                        | SemanticSourceTargetKind::Class
-                        | SemanticSourceTargetKind::Newtype
-                ) && self.arguments.is_empty()
-                    && self.result.is_some())
-    }
-
-    /// Whether this boundary retains the ordinary arguments of a selected source instance method.
-    pub fn uses_method_arguments(&self) -> bool {
-        !self.operands.is_empty()
-            && self.receiver.is_some()
-            && self.arguments.is_empty()
-            && self.target.kind == SemanticSourceTargetKind::Method
-            && matches!(
-                self.target.origin,
-                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
-            )
-    }
-
-    /// Whether this boundary uses an exact generic application or a projected native operand.
-    pub fn uses_operand_projection(&self) -> bool {
-        self.uses_source_boundary() && !self.arguments.is_empty()
-            || self
-                .operands
-                .iter()
-                .any(|operand| operand.access != CheckedOperandAccess::Direct)
-    }
-}
-
-/// A checked argument's declared slot and source storage, without its executable expression.
-#[derive(Debug, PartialEq)]
-pub struct NativeOperandFacts {
-    /// Declared parameter slot, retaining the checker's binding.
-    pub parameter: usize,
-    /// Source local or literal and the checked ownership decision.
-    pub value: CheckedTextInput,
-    /// Canonical field path from the source local to the stored argument.
-    pub fields: Vec<FrameFieldRead>,
-    /// How the checked source selects its stored argument or materializes an exact literal.
-    pub access: CheckedOperandAccess,
-    /// Complete indexed field selection in checked source order, or empty for a direct, indexed, or sliced operand.
-    pub indexed_field: Vec<CloneReceiverStep>,
-}
-
-/// The selection from a canonical operand prefix needed by a typed call boundary.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CheckedOperandAccess {
-    /// Pass the retained place or text literal directly through its parameter boundary.
-    #[default]
-    Direct,
-    /// Read one retained sequence element or dictionary key.
-    Index {
-        /// Checked source of key or index, when it needs native materialization.
-        key: CheckedTextInput,
-        /// The checked source can lend this element to a shared argument slot.
-        borrowed: bool,
-    },
-    /// Borrow intermediate elements and select a field from the final loan.
-    IndexedField {
-        /// The checked source may lend the selected field to a matching reference input.
-        borrowed: bool,
-    },
-    /// Materialize a new vector for the checked bounds of a slice.
-    Slice,
-    /// Materialize a byte vector, with writes only when the literal supplies bytes.
-    BytesLiteral { nonempty: bool },
 }
 
 /// One checked clone call, independent of the executable operand it borrows.
@@ -800,6 +649,8 @@ pub enum NominalFrameVersion {
     StaticCollectionReads,
     /// A constructor retains the slots selecting declaration-owned defaults.
     ConstructorDefaults,
+    /// A native operand retains its checked union and Option narrowing.
+    CheckedPayloads,
 }
 
 impl NominalFrameVersion {
@@ -986,6 +837,11 @@ impl NominalFrameVersion {
         self >= Self::ConstructorDefaults
     }
 
+    /// Whether a checked operand can keep its exact narrowed payload path.
+    pub fn has_checked_payloads(self) -> bool {
+        self >= Self::CheckedPayloads
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -1121,6 +977,12 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::CheckedPayloads => {
+                prepared_schema!(
+                    CheckedPayloads,
+                    "namespace nominal frames with checked payload operands"
+                )
+            }
         }
     }
 
@@ -1165,6 +1027,7 @@ impl NominalFrameVersion {
             Self::ScalarSelections => SCALAR_SELECTION_FRAME_VERSION,
             Self::StaticCollectionReads => STATIC_COLLECTION_READ_FRAME_VERSION,
             Self::ConstructorDefaults => CONSTRUCTOR_DEFAULT_FRAME_VERSION,
+            Self::CheckedPayloads => CHECKED_PAYLOAD_FRAME_VERSION,
         }
     }
 }
@@ -1185,7 +1048,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(CONSTRUCTOR_DEFAULT_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(CHECKED_PAYLOAD_FRAME_VERSION) {
+        (NominalFrameVersion::CheckedPayloads, row)
+    } else if let Some(row) = encoded.strip_prefix(CONSTRUCTOR_DEFAULT_FRAME_VERSION) {
         (NominalFrameVersion::ConstructorDefaults, row)
     } else if let Some(row) = encoded.strip_prefix(STATIC_COLLECTION_READ_FRAME_VERSION) {
         (NominalFrameVersion::StaticCollectionReads, row)

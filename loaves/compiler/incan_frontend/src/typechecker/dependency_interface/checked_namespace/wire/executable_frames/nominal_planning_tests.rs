@@ -324,6 +324,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
             value: super::CheckedTextInput::Local { slot: 1, clone: true },
             access: Default::default(),
             indexed_field: Vec::new(),
+            payload_steps: Vec::new(),
             fields: vec![super::FrameFieldRead {
                 name: "items".into(),
                 identity: CanonicalSymbolId {

@@ -448,7 +448,7 @@ pub(crate) fn native_call(
     start: usize,
 ) -> Option<NativeCallFacts> {
     let (target, arguments, receiver) = selected_native_call(callee, args)?;
-    let operands = match callee {
+    let mut operands = match callee {
         Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
             crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
         }
@@ -479,6 +479,11 @@ pub(crate) fn native_call(
         }
         _ => Vec::new(),
     };
+    if let Callee::Method(_) = callee
+        && let Some(input) = checked_receiver_operand(args)
+    {
+        operands.insert(0, input);
+    }
     if matches!(target.origin, SymbolOrigin::Module(_)) && operands.is_empty() {
         return None;
     }
@@ -545,7 +550,23 @@ fn source_method_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Opti
     let Operand::Place(read) = args.first()?.as_one()? else {
         return None;
     };
-    whole_slot(&read.place)
+    whole_slot(&read.place).or_else(|| {
+        checked_receiver_operand(args)?;
+        read.place.local_id().map(|local| local.index())
+    })
+}
+
+/// Retain canonical fields or narrowed payloads of a checked scalar method receiver.
+fn checked_receiver_operand(
+    args: &[ArgumentElement],
+) -> Option<internal_models_native::namespace_nominal_records::NativeOperandFacts> {
+    use internal_models_native::namespace_nominal_records::CheckedOperandAccess;
+    let input = crate::frame_native_operands::checked_operand(0, args.first()?.as_one()?)?;
+    (matches!(
+        input.access,
+        CheckedOperandAccess::Direct | CheckedOperandAccess::Payload
+    ) && (!input.fields.is_empty() || !input.payload_steps.is_empty()))
+    .then_some(input)
 }
 
 /// Retain written ordinary arguments only when the exact checked method and its slot binding are available.

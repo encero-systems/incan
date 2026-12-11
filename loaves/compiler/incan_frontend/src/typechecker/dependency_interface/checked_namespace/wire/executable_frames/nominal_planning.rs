@@ -45,7 +45,9 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| {
+    let version = if frames.iter().any(|frame| has_payload_steps(&frame.demands)) {
+        NominalFrameVersion::CheckedPayloads
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .native_calls
@@ -366,6 +368,44 @@ fn has_indexed_fields(demands: &FrameDemandFacts) -> bool {
                 .flat_map(|entry| entry.operands())
                 .any(|operand| !operand.indexed_field.is_empty()),
             CollectionCallKind::CarrierWrite { payload, .. } => !payload.indexed_field.is_empty(),
+            _ => false,
+        })
+}
+
+/// Whether a typed argument, guarded operation or carrier construction needs its narrowed source.
+fn has_payload_steps(demands: &FrameDemandFacts) -> bool {
+    let uses_steps =
+        |input: &internal_models_native::namespace_nominal_records::NativeOperandFacts| !input.payload_steps.is_empty();
+    if demands
+        .native_calls
+        .iter()
+        .any(|call| call.receiver_operand().is_some())
+    {
+        return true;
+    }
+    demands
+        .native_calls
+        .iter()
+        .flat_map(|call| &call.operands)
+        .any(uses_steps)
+        || demands
+            .static_writes
+            .iter()
+            .filter_map(|write| write.operand.as_ref())
+            .any(uses_steps)
+        || demands
+            .static_collections
+            .iter()
+            .flat_map(|read| &read.operands)
+            .any(uses_steps)
+        || demands.collection_calls.iter().any(|call| match &call.kind {
+            CollectionCallKind::CarrierWrite { payload, .. }
+            | CollectionCallKind::Enumerate { source: payload }
+            | CollectionCallKind::Repeat(Some(payload))
+            | CollectionCallKind::IndexedFieldValue { source: payload, .. } => uses_steps(payload),
+            CollectionCallKind::SpreadLiteral { entries, .. } => {
+                entries.iter().flat_map(|entry| entry.operands()).any(uses_steps)
+            }
             _ => false,
         })
 }

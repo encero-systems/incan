@@ -91,6 +91,7 @@ mod frame_instances;
 mod frame_literal_spreads;
 mod frame_method_arguments;
 mod frame_native_operands;
+mod frame_payload_reads;
 mod frame_projected_aliases;
 mod frame_resize;
 mod frame_runtime;

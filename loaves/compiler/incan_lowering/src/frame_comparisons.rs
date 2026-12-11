@@ -34,7 +34,8 @@ pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<C
         !body.locals.get(slot).is_some_and(|local| {
             matches!(
                 &local.ty,
-                IncanType::Named(_)
+                IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Bytes)
+                    | IncanType::Named(_)
                     | IncanType::Generic { .. }
                     | IncanType::TypeVar(_)
                     | IncanType::SelfType

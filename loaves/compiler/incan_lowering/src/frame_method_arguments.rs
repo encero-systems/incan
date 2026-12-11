@@ -1,6 +1,6 @@
 //! Declare ordinary operands using the same concrete source method as native emission.
 
-use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, SourceSpan};
+use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use internal_models_native::namespace_nominal_records::NativeCallFacts;
 
 use crate::call_arguments::declare_call_parameter_type;
@@ -20,7 +20,7 @@ pub(crate) fn declare_method_operands(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<bool, String> {
-    let source = selected_field_type(frame, receiver, &[], intrinsics)?;
+    let source = selected_method_receiver(frame, call, receiver, intrinsics)?;
     let Some(owner) = nominal_owner(frame.module, &source) else {
         return Ok(false);
     };
@@ -38,7 +38,7 @@ pub(crate) fn declare_method_operands(
     if !method.type_parameters.is_empty() || selected.adoption.is_some() {
         return Ok(false);
     }
-    for input in &call.operands {
+    for input in call.ordinary_operands() {
         let parameter = method
             .params
             .get(input.parameter)
@@ -54,4 +54,21 @@ pub(crate) fn declare_method_operands(
         declare_retained_operand(frame, input, &expected, intrinsics, span, externals, effects)?;
     }
     Ok(true)
+}
+
+/// Read the concrete receiver carrier from its retained whole slot or canonical checked projection.
+pub(crate) fn selected_method_receiver(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    receiver: usize,
+    intrinsics: &[EnumDeclaration],
+) -> Result<PlanType, String> {
+    use internal_models_native::namespace_nominal_records::CheckedOperandAccess;
+    match call.receiver_operand() {
+        Some(operand) if operand.access == CheckedOperandAccess::Payload => {
+            crate::frame_payload_reads::selected_payload_type(frame, receiver, operand, intrinsics)
+        }
+        Some(operand) => selected_field_type(frame, receiver, &operand.fields, intrinsics),
+        None => selected_field_type(frame, receiver, &[], intrinsics),
+    }
 }

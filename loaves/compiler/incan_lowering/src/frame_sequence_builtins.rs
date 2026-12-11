@@ -80,11 +80,15 @@ pub(crate) fn checked_enumeration(statement: &Statement) -> Option<CollectionCal
             fields: checked_collection_fields(&read.place)?,
             access: CheckedOperandAccess::Direct,
             indexed_field: Vec::new(),
+            payload_steps: Vec::new(),
         })
     })?;
     if matches!(
         source.access,
-        CheckedOperandAccess::Index { .. } | CheckedOperandAccess::Slice | CheckedOperandAccess::IndexedField { .. }
+        CheckedOperandAccess::Index { .. }
+            | CheckedOperandAccess::Slice
+            | CheckedOperandAccess::IndexedField { .. }
+            | CheckedOperandAccess::Payload
     ) {
         return None;
     }
