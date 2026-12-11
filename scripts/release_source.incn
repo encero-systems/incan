@@ -203,10 +203,6 @@ def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
     context = native_context(run, run.seed_oven, run.seed_home)
     seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
     writer = archive_writer_plan(run.paths.source, seed_toolchain, run.target)?
-    if run.options.seed_source == "":
-        if writer is not None:
-            return Err("a seed whose registry closure lacks the archive writer's Loaves needs --seed-source")
-        return Ok(context)
     source = seed_tool_source(run)?
     if writer is not None:
         project_writerless_launcher(source)?
