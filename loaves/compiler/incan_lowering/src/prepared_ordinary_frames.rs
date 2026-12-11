@@ -56,6 +56,10 @@ use closed_instances::{ClosedInstanceFrame, DeclaredInstances};
 mod helpers;
 use helpers::LiftedProducts;
 
+#[path = "prepared_ordinary_products.rs"]
+mod products;
+use products::OrdinaryProducts;
+
 /// A checked frame's declaration inputs, lent without granting executable reads.
 pub struct OrdinaryFrameSignature<'a> {
     /// Symbol of the evaluator or generator producer.
@@ -226,6 +230,7 @@ pub struct PreparedOrdinaryFrames {
     lifted: LiftedProducts,
     runtime: RuntimeRedirects,
     pending: Vec<PendingFrame>,
+    products: Option<OrdinaryProducts>,
 }
 
 /// Placement lookups needed to settle root declarations before releasing the roster builder.
@@ -346,6 +351,18 @@ impl PendingFrame {
 }
 
 impl PreparedOrdinaryFrames {
+    /// Collect the emitted union layouts that the checked library's manifest publishes.
+    pub fn published_unions(&self) -> Result<Vec<incan_semantics_core::body_ir::NativeUnionDeclaration>, String> {
+        let mut published = Vec::new();
+        crate::unions::publish_unions(
+            &self.program.constructors,
+            &self.context,
+            &self.intrinsics,
+            &mut published,
+        )?;
+        Ok(published)
+    }
+
     /// Prepare held ordinary declarations against the same checked layout authority as normal lowering.
     ///
     /// The caller can lend declaration projections with already leased executable sources. This stage never opens
@@ -478,6 +495,7 @@ impl PreparedOrdinaryFrames {
             lifted: LiftedProducts::default(),
             runtime: RuntimeRedirects::default(),
             pending: Vec::new(),
+            products: None,
         };
         let DeclaredFrames {
             positions,
@@ -571,6 +589,7 @@ impl PreparedOrdinaryFrames {
             tests: entries.tests,
             programs: entries.programs,
         };
+        prepared.products = OrdinaryProducts::select(&mut prepared, inputs.scalar_products, inputs.record_report);
         Ok((prepared, declarations))
     }
 
@@ -1070,7 +1089,13 @@ impl PreparedOrdinaryFrames {
             return Ok(function);
         }
         let owner = self.executable_owner(position);
-        let mut product = self.lower_owner(owner, demand)?;
+        let mut products = self.products.take();
+        let product = match products.as_mut() {
+            Some(products) => self.lower_keyed_owner(owner, demand, products),
+            None => self.lower_owner(owner, demand),
+        };
+        self.products = products;
+        let mut product = product?;
         self.bind_runtime_product(owner, &mut product)?;
         self.lifted.partition(owner, position, product).map_err(Into::into)
     }

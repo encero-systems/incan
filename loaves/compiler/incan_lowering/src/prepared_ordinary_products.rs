@@ -1,0 +1,168 @@
+//! Read and retain the same keyed ordinary products while the native driver owns executable demand.
+
+use std::collections::BTreeSet;
+
+use incan_mir_plan_native::UnitNominals;
+use incan_semantics_core::body_ir::Body;
+
+use super::{FrameAddress, OrdinaryRecipe, PreparedOrdinaryFrames};
+use crate::LoweringError;
+use crate::function_frames::LoweredFrame;
+use crate::instance_products::restore_requests;
+use crate::namespace_executable::NamespaceBodyDemand;
+use crate::nominal_records::{product_nominal_table, sync_carriers};
+use crate::plan_product_inputs::{
+    ProductInputs, linked_crates, ordinary_product_inputs, producer_generation, recorded_frame,
+};
+use crate::program_entries::{ProductWriter, RecordOwner, record_lowered_ordinary};
+use crate::scalar_store::{report_scalar, retained_scalar};
+
+impl PreparedOrdinaryFrames {
+    /// Reuse a positioned ordinary product before requesting its executable, or publish the new product once.
+    pub(super) fn lower_keyed_owner(
+        &mut self,
+        position: usize,
+        demand: NamespaceBodyDemand,
+        products: &mut OrdinaryProducts,
+    ) -> Result<LoweredFrame, LoweringError> {
+        let pending = self.pending.get(position).ok_or("missing keyed ordinary owner")?;
+        let Some(OrdinaryRecipe::Checked(address @ FrameAddress::Callable(_), Ok(_))) = pending.declaration.as_ref()
+        else {
+            return self.lower_owner(position, demand);
+        };
+        let address = *address;
+        let source = pending.source;
+        let frame = self.frame(address, source)?;
+        // The shared lease keeps the admitted positions alive without copying them across the executable request.
+        let recorded = std::sync::Arc::clone(&self.program.recorded);
+        if recorded_frame(&recorded, frame.body)?.is_none() {
+            return self.lower_owner(position, demand);
+        }
+        let (directory, report, generation) = products.request();
+        let inputs = ordinary_product_inputs(
+            &self.context,
+            frame.body,
+            "",
+            frame.file,
+            self.program.overflow_checks,
+            Some(directory),
+            &self.checked_witnesses,
+            true,
+            Some(generation),
+            None,
+            &recorded,
+        )?;
+        let owner = RecordOwner::of(&self.context, frame.body, Some(report), inputs.is_some())?;
+        if let Some(inputs) = &inputs
+            && let Some(product) = products.restore(self, &owner, inputs)?
+        {
+            self.pending[position].declaration.take();
+            return Ok(product);
+        }
+        let product = self.lower_owner(position, demand)?;
+        let frame = self.frame(address, source)?;
+        products.retain(self, frame.body, &owner, &product, inputs.as_ref())?;
+        Ok(product)
+    }
+}
+
+/// One native compilation's authenticated product generation and named declaration lookup.
+pub(super) struct OrdinaryProducts {
+    directory: String,
+    report: String,
+    generation: String,
+    linked: BTreeSet<String>,
+    nominals: UnitNominals,
+}
+
+impl OrdinaryProducts {
+    /// Begin the keyed route only when a caller selected both the producer profile and its report.
+    pub(super) fn select(
+        prepared: &mut PreparedOrdinaryFrames,
+        directory: Option<String>,
+        report: Option<String>,
+    ) -> Option<Self> {
+        let directory = directory?;
+        let report = report?;
+        let generation = producer_generation(Some(&directory))?;
+        let nominals = product_nominal_table(&mut prepared.program, &prepared.intrinsics, Some(&directory));
+        Some(Self {
+            directory,
+            report,
+            generation,
+            linked: linked_crates(&prepared.context),
+            nominals,
+        })
+    }
+
+    /// Lend the immutable producer context used to project a per-body key.
+    pub(super) fn request(&self) -> (&str, &str, &str) {
+        (&self.directory, &self.report, &self.generation)
+    }
+
+    /// Reopen the ordinary product under its exact checked, positioned and declaration inputs.
+    pub(super) fn restore(
+        &mut self,
+        prepared: &PreparedOrdinaryFrames,
+        owner: &RecordOwner,
+        inputs: &ProductInputs<'_>,
+    ) -> Result<Option<LoweredFrame>, String> {
+        sync_carriers(&mut self.nominals, &prepared.intrinsics);
+        let Some((function, runtime, references, helpers, encoded)) = retained_scalar(
+            &self.directory,
+            &inputs.key,
+            &self.nominals,
+            &self.linked,
+            Some(&prepared.context),
+            Some(&inputs.span),
+            &inputs.positions,
+        ) else {
+            return Ok(None);
+        };
+        let Some(instances) = restore_requests(&encoded, &prepared.context, Some(&prepared.program)) else {
+            return Ok(None);
+        };
+        if !prepared.admits_instances(&instances) {
+            return Ok(None);
+        }
+        report_scalar(
+            Some(&self.report),
+            &owner.event(
+                &self.directory,
+                &inputs.key,
+                &function.name,
+                true,
+                runtime.len(),
+                &references,
+                &inputs.positions,
+            ),
+        )?;
+        Ok(Some((function, runtime, instances, helpers)))
+    }
+
+    /// Report a newly evaluated keyed function through the ordinary product publisher.
+    pub(super) fn retain(
+        &mut self,
+        prepared: &PreparedOrdinaryFrames,
+        body: &Body,
+        owner: &RecordOwner,
+        product: &LoweredFrame,
+        inputs: Option<&ProductInputs<'_>>,
+    ) -> Result<(), String> {
+        let writer = ProductWriter {
+            directory: Some(&self.directory),
+            report: Some(&self.report),
+            nominals: &mut self.nominals,
+        };
+        record_lowered_ordinary(
+            body,
+            product,
+            &prepared.intrinsics,
+            writer,
+            owner,
+            inputs,
+            (&prepared.context, &prepared.program),
+            None,
+        )
+    }
+}

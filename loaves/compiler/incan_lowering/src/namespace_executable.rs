@@ -318,6 +318,11 @@ impl UnitBodySpoolInputs<'_> {
 }
 
 impl UnitBodySpool {
+    /// Lend the original checked encoding to the library publisher before the native process admits its lease.
+    pub fn publication_reader<R: Read + Seek>(&self, backing: R) -> Result<SpooledExecutables<R>, String> {
+        SpooledExecutables::open(backing, self.lease.clone())
+    }
+
     /// Open the exact checked spool while retaining its independent module admission.
     fn open<R: Read + Seek>(self, backing: R) -> Result<(BTreeSet<String>, SpooledExecutables<R>), String> {
         Ok((self.modules, SpooledExecutables::open(backing, self.lease)?))

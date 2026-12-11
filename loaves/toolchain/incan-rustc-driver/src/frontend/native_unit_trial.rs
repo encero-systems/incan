@@ -6,7 +6,7 @@ use incan_lowering::{
     CheckedDeclarationAttempt, PreparedOrdinaryFrames, RecordedLayouts, RuntimeInputs, SourceInputs, SpooledExecutables,
 };
 use incan_mir_plan_native::source_span;
-use incan_semantics_core::executable_representation::CompiledSurfaceBodies;
+use incan_semantics_core::executable_representation::{CompiledSurfaceBodies, PreparedSurface};
 
 use super::{CheckedUnit, PlanDependencies, StagedCheckedBodies, library_publication};
 use crate::adapter::{CheckedNativeInputs, CompilationSession};
@@ -17,6 +17,27 @@ use crate::frontend::{
 };
 use crate::library_exports::{FacadeDeclarations, resolve_facades};
 use crate::native_declarations::CallableDeclarations;
+
+/// Checked source fragments or the exact library artifacts prepared before the checking process retired.
+pub(super) enum NativeSurface {
+    Fragments(LoafSurfaceFragments),
+    Staged(PreparedSurface),
+}
+
+impl NativeSurface {
+    /// Move the linked static declarations to the same native roster regardless of process placement.
+    fn take_statics(
+        &mut self,
+    ) -> std::collections::BTreeMap<
+        incan_semantics_core::CanonicalSymbolId,
+        incan_semantics_core::body_ir::LinkedStaticAccessors,
+    > {
+        match self {
+            Self::Fragments(surface) => std::mem::take(&mut surface.fragments.linked_statics),
+            Self::Staged(surface) => std::mem::take(&mut surface.linked_statics),
+        }
+    }
+}
 
 impl CheckedUnit<'_> {
     /// Drive the current checked source and runtime selections through the native declaration route.
@@ -46,7 +67,7 @@ impl CheckedUnit<'_> {
             arguments,
             recorded,
             spool.as_ref().map(|spool| spool.reader.as_ref()),
-            fragments,
+            fragments.map(NativeSurface::Fragments),
         )
     }
 
@@ -56,7 +77,7 @@ impl CheckedUnit<'_> {
         arguments: &[String],
         mut recorded: Arc<RecordedLayouts>,
         spool: Option<&SpooledExecutables<std::fs::File>>,
-        mut fragments: Option<LoafSurfaceFragments>,
+        mut publication_surface: Option<NativeSurface>,
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
         let program = &mut self.program;
         if self.native_products.is_some() {
@@ -70,9 +91,9 @@ impl CheckedUnit<'_> {
             .get(program.entry)
             .ok_or("selected Body IR entry source is missing")?
             .clone();
-        let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
-            Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
-        });
+        let linked_static_exports = publication_surface
+            .as_mut()
+            .map_or_else(Arc::default, |surface| Arc::new(surface.take_statics()));
         let kind = self.kind.as_str();
         let selected = SourceInputs {
             sources: program.sources.clone(),
@@ -113,13 +134,22 @@ impl CheckedUnit<'_> {
                 }
             }
         };
+        let published_unions = if program.manifest.is_some() {
+            frames.published_unions()?
+        } else {
+            Vec::new()
+        };
         let native = CheckedNativeInputs::prepare(frames, tables, source_span(&file, 1, 1))?
             .ok_or("checked source has no program entry")?
             .into_compilation()?;
         let (declarations, callables, requirements) = native.declarations();
-        let surface = fragments
+        let surface = publication_surface
             .zip(program.manifest.as_ref())
             .map(|(surface, manifest)| {
+                let surface = match surface {
+                    NativeSurface::Fragments(fragments) => fragments,
+                    NativeSurface::Staged(surface) => return Ok(surface),
+                };
                 let sources = publication_sources(program, &self.project_root);
                 let native_export = |identity: &incan_semantics_core::CanonicalSymbolId| {
                     let name = incan_semantics_core::encode_incan_symbol_identity(identity);
@@ -166,7 +196,7 @@ impl CheckedUnit<'_> {
         };
         let publication = library_publication(
             program,
-            Vec::new(),
+            published_unions,
             self.output,
             surface,
             &dependencies.anchors,
@@ -181,24 +211,32 @@ impl CheckedUnit<'_> {
             &requirements.foreign,
             &self.cloves,
         )?);
-        native.compile(CompilationSession {
-            crate_name: &arguments[1],
-            output: self.output,
-            identity: &self.identity,
-            externs: &externs,
-            dependency_search_paths: &dependencies.directories,
-            rustc_args: &rustc_args,
-            access: &self.access,
-            shared_store: dependencies.shared_native.as_deref(),
-            installed: &dependencies.installed_native,
-            kind: self.kind,
-            overflow_checks: self.overflow_checks,
-            library_facades,
-            plan_record_report: dependencies.plan_record_report.as_deref(),
-            previous_link_locator: None,
-            captured_sources: self.captured_sources,
-            captured_texts,
-        })?;
+        let products = dependencies
+            .plan_record_products
+            .as_ref()
+            .map(|records| records.root.as_path());
+        let predecessor = products.map(|directory| directory.join(crate::adapter::PREDECESSOR_LOCATOR));
+        native.compile_products(
+            CompilationSession {
+                crate_name: &arguments[1],
+                output: self.output,
+                identity: &self.identity,
+                externs: &externs,
+                dependency_search_paths: &dependencies.directories,
+                rustc_args: &rustc_args,
+                access: &self.access,
+                shared_store: dependencies.shared_native.as_deref(),
+                installed: &dependencies.installed_native,
+                kind: self.kind,
+                overflow_checks: self.overflow_checks,
+                library_facades,
+                plan_record_report: dependencies.plan_record_report.as_deref(),
+                previous_link_locator: predecessor.as_deref(),
+                captured_sources: self.captured_sources,
+                captured_texts,
+            },
+            products,
+        )?;
         if let Some(tests) = tests {
             std::fs::write(self.output.with_extension("tests.json"), serde_json::to_vec(&tests)?)?;
         }

@@ -39,6 +39,12 @@ pub(super) fn staged_path(staging: &Path, name: &str) -> Result<PathBuf, String>
 }
 
 impl CheckedUnitSpool {
+    /// Open the exact checked encoding for library publication before handing the lease to the native process.
+    pub(super) fn publication_reader(&self, staging: &Path) -> Result<SpooledExecutables<File>, String> {
+        let backing = File::open(staged_path(staging, &self.file_name)?).map_err(|why| why.to_string())?;
+        self.authority.publication_reader(backing)
+    }
+
     /// Reserve a source for every authored role before releasing its executable fields.
     ///
     /// Published roles keep their existing authority. Any other role joins one immutable archive, and a failed

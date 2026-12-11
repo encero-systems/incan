@@ -9,18 +9,23 @@ use std::sync::Arc;
 use incan_driver::session::CompilationSession;
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
 use incan_lowering::RecordedLayouts;
-use incan_semantics_core::executable_representation::{CoverageReason, ExecutableDiagnosticFacts, PublishedSource};
+use incan_semantics_core::executable_representation::{
+    CompiledSurfaceBodies, CoverageReason, ExecutableDiagnosticFacts, PublishedSource,
+};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::native_publication_receipt::{NativePublication, NativePublicationReceipt};
+use super::native_unit_trial::NativeSurface;
 use super::{CheckedUnit, UnitDescription, UnitKind, callable_products, native_crate_name, parse_dependencies};
 use crate::dependency_report::RootOrigin;
 use crate::frontend::checked_declaration_archive::CheckedDeclarationArchive;
 use crate::frontend::checked_unit_spool::CheckedUnitSpool;
 use crate::frontend::namespace_lease::NamespaceLeases;
 use crate::frontend::{
-    CheckedProgram, RefusalReceipt, RuntimeDependencyContext, UnitCompiled, prepare_runtime_layouts,
+    CheckedProgram, LoafSurfaceFragments, RefusalReceipt, RuntimeDependencyContext, UnitCompiled,
+    prepare_native_executable_surface, prepare_runtime_layouts, publication_sources, report_uncovered_declarations,
 };
 
 const MAGIC: &[u8] = b"incan.checked-native-handoff/1\n";
@@ -34,6 +39,8 @@ struct NativeTrialReceipt {
     modules: Vec<CheckedDeclarationArchive>,
     spool: Option<CheckedUnitSpool>,
     namespaces: Option<NamespaceLeases>,
+    publication: Option<NativePublicationReceipt>,
+    tests: Vec<crate::test_unit::CollectedTest>,
     sources: Vec<String>,
     files: Vec<String>,
     captured_source_paths: BTreeSet<String>,
@@ -121,9 +128,6 @@ impl CheckedUnit<'_> {
             .clone();
         let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file);
         prepare_runtime_layouts(program, layouts)?;
-        if self.kind != UnitKind::Program || program.manifest.is_some() || !program.tests.is_empty() {
-            return Err("checked native handoff still requires the library or test publication receipt".into());
-        }
         if program.modules[..program.own]
             .iter()
             .any(|module| module.executable_roles().next().is_some())
@@ -136,11 +140,15 @@ impl CheckedUnit<'_> {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let staging = tempfile::Builder::new().prefix("checked-unit-").tempdir_in(parent)?;
+        let fragments = prepare_native_executable_surface(program)?;
         let spool = CheckedUnitSpool::issue(
             staging.path(),
             Arc::make_mut(&mut recorded),
             program.modules[program.own..].iter_mut(),
         )?;
+        let publication = fragments
+            .map(|fragments| stage_publication(program, &self.project_root, staging.path(), fragments, spool.as_ref()))
+            .transpose()?;
         let modules = std::mem::take(&mut program.modules)
             .into_iter()
             .zip(&program.files)
@@ -157,6 +165,8 @@ impl CheckedUnit<'_> {
             modules,
             spool,
             namespaces,
+            publication,
+            tests: std::mem::take(&mut program.tests),
             sources: std::mem::take(&mut program.sources),
             files: std::mem::take(&mut program.files),
             captured_source_paths: std::mem::take(&mut program.captured_source_paths),
@@ -199,11 +209,14 @@ impl NativeTrialReceipt {
         if observed != self.description {
             return Err("checked native handoff changed its selected unit description".into());
         }
-        let unit = UnitDescription::parse(&bytes, origin).map_err(|why| why.message)?;
+        let mut unit = UnitDescription::parse(&bytes, origin).map_err(|why| why.message)?;
         let identity = crate::identity::verify(Path::new(sysroot))?;
         let (certificate, options) = crate::certified_options(options);
         let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
         let dependencies = parse_dependencies(&unit, options, false, true)?;
+        if dependencies.library {
+            unit.kind = UnitKind::Library;
+        }
         let session = CompilationSession::for_native_program(&unit)
             .and_then(|session| session.with_rust_facts(&dependencies.rust_facts()))
             .map_err(|why| why.message)?;
@@ -221,7 +234,23 @@ impl NativeTrialReceipt {
             .plan_products()
             .map(|path| path.to_string_lossy().into_owned())
             .or_else(|| callable_products::native_directory(&unit));
-        let program = self.program(modules, Arc::clone(session.loaves()), &unit.package);
+        let publication = self
+            .publication
+            .take()
+            .map(|value| value.open(&self.staging))
+            .transpose()?;
+        let mut program = self.program(modules, Arc::clone(session.loaves()), &unit.package);
+        let surface = publication.map(
+            |NativePublication {
+                 manifest,
+                 surface,
+                 graph,
+             }| {
+                program.manifest = Some(manifest);
+                program.graph = graph;
+                NativeSurface::Staged(surface)
+            },
+        );
         let checked = CheckedUnit {
             timing: crate::native_timing::Timing::requested(),
             source_path: unit.source,
@@ -230,7 +259,7 @@ impl NativeTrialReceipt {
             receipt: RefusalReceipt(certificate.map(Path::to_owned)),
             dependencies,
             selection: None,
-            kind: UnitKind::Program,
+            kind: unit.kind,
             project_root: unit.project_root,
             overflow_checks: unit.profile != "release",
             published_search: unit.own_search,
@@ -242,7 +271,7 @@ impl NativeTrialReceipt {
             captured_sources: captured_sources.map(Path::to_path_buf),
             program,
         };
-        checked.compile_leased_native_trial(&arguments, Arc::new(recorded), spool.as_deref(), None)?;
+        checked.compile_leased_native_trial(&arguments, Arc::new(recorded), spool.as_deref(), surface)?;
         Ok(())
     }
 
@@ -305,9 +334,51 @@ impl NativeTrialReceipt {
             reached_loaves: self.reached_loaves,
             manifest: None,
             graph: None,
-            tests: Vec::new(),
+            tests: self.tests,
         }
     }
+}
+
+/// Issue the library's checked publication while the source diagnostics and exact archive extents remain available.
+fn stage_publication(
+    program: &mut CheckedProgram,
+    project_root: &Path,
+    staging: &Path,
+    fragments: LoafSurfaceFragments,
+    spool: Option<&CheckedUnitSpool>,
+) -> Result<NativePublicationReceipt, Box<dyn std::error::Error>> {
+    let manifest = program
+        .manifest
+        .as_ref()
+        .ok_or("checked library publication omitted its manifest")?;
+    if manifest
+        .exports
+        .newtypes
+        .iter()
+        .any(|newtype| !newtype.type_params.is_empty())
+    {
+        return Err("checked library publication still requires its generic newtype layout roster".into());
+    }
+    let spool = spool.map(|lease| lease.publication_reader(staging)).transpose()?;
+    let sources = publication_sources(program, project_root);
+    let surface = fragments
+        .encode(
+            manifest,
+            true,
+            |_| false,
+            &sources,
+            CompiledSurfaceBodies {
+                modules: &program.modules[program.own..],
+                archived: &|body| {
+                    spool
+                        .as_ref()
+                        .map_or_else(|| Ok(None), |opened| opened.encoded_callable(body))
+                },
+            },
+        )
+        .map_err(|why| why.to_string())?;
+    report_uncovered_declarations(manifest, &surface, &sources);
+    NativePublicationReceipt::stage(staging, manifest, surface, program.graph.take())
 }
 
 /// Recognize a checked handoff and retire its request-owned files after the native reader completes.

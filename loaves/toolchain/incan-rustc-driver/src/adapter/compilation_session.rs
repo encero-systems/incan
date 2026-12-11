@@ -46,6 +46,16 @@ impl CompilationSession<'_> {
         roster: CheckedNativeRoster,
         bodies: Arc<dyn NativeBodySource>,
     ) -> Result<(), DriverError> {
+        self.compile_checked_products(roster, bodies, None)
+    }
+
+    /// Run the checked session and commit the explicitly selected keyed products in declaration order.
+    pub(super) fn compile_checked_products(
+        self,
+        roster: CheckedNativeRoster,
+        bodies: Arc<dyn NativeBodySource>,
+        products: Option<&Path>,
+    ) -> Result<(), DriverError> {
         ensure_no_active_plan()?;
         force_plan_failure_once()?;
         let features = declared_features(self.access)?;
@@ -54,7 +64,15 @@ impl CompilationSession<'_> {
         let interface_report = self.plan_record_report;
         let (declarations, callables, requirements) = roster.into_declarations();
         self.compile(requirements, features, Timing::requested(), |injected| {
-            PlanReader::for_checked_unit(declarations, callables, bodies, injected, kind, interface_report)
+            PlanReader::for_checked_unit(
+                declarations,
+                callables,
+                bodies,
+                injected,
+                kind,
+                interface_report,
+                products,
+            )
         })
     }
 

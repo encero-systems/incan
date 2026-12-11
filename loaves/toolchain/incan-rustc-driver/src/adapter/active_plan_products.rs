@@ -172,6 +172,7 @@ impl PlanReader {
 pub(super) struct CheckedPlanReport {
     diagnostic: Option<PathBuf>,
     interface: Option<PathBuf>,
+    products: Option<PathBuf>,
     spool: File,
     positions: Vec<Option<(u64, u64)>>,
     analysis: String,
@@ -179,7 +180,11 @@ pub(super) struct CheckedPlanReport {
 
 impl CheckedPlanReport {
     /// Keep a private extent store only when a report or the native interface needs its products.
-    pub(super) fn requested(count: usize, interface: Option<&Path>) -> Result<Option<Self>, String> {
+    pub(super) fn requested(
+        count: usize,
+        interface: Option<&Path>,
+        products: Option<&Path>,
+    ) -> Result<Option<Self>, String> {
         let diagnostic = incan_driver::invocation_inputs::setting("INCAN_NATIVE_PLAN_REPORT").map(PathBuf::from);
         if diagnostic.is_none() && interface.is_none() {
             return Ok(None);
@@ -189,6 +194,7 @@ impl CheckedPlanReport {
         Ok(Some(Self {
             diagnostic,
             interface: interface.map(Path::to_path_buf),
+            products: products.map(Path::to_path_buf),
             spool,
             positions: vec![None; count],
             analysis: String::new(),
@@ -225,6 +231,7 @@ impl CheckedPlanReport {
         };
         let diagnostic = self.diagnostic.take();
         let interface = self.interface.take();
+        let directory = self.products.take();
         let analysis = std::mem::take(&mut self.analysis);
         let products = NativePublicationBodies {
             plan,
@@ -233,7 +240,18 @@ impl CheckedPlanReport {
             retain_unread: interface.is_some(),
         };
         if let Some(path) = interface {
-            incan_lowering::publish_whole_plan_record_from(plan, &products, &path)?;
+            if let Some(directory) = directory {
+                incan_lowering::publish_plan_records_from(
+                    &plan.plan,
+                    &products,
+                    &directory.to_string_lossy(),
+                    &path.to_string_lossy(),
+                    &incan_lowering::PlanAdmissions::default(),
+                )
+                .map_err(String::from)?;
+            } else {
+                incan_lowering::publish_whole_plan_record_from(plan, &products, &path)?;
+            }
         }
         if let Some(path) = diagnostic {
             let report = PlanReport::capture_from(

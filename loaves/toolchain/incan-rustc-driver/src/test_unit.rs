@@ -13,6 +13,7 @@ use rustc_span::Span;
 
 /// One collected test case's report name, native entry, parameters, outcome markers and selection markers, resolved
 /// once by the session collector.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct CollectedTest {
     pub(crate) name: String,
     // The zero-argument function the native harness registers: the test itself, or its generated case entry.

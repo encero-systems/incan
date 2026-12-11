@@ -303,6 +303,7 @@ impl PlanReader {
         injected_bodies: BTreeMap<String, InjectedBody>,
         kind: crate::adapter::UnitKind,
         interface_report: Option<&Path>,
+        product_records: Option<&Path>,
     ) -> Result<Self, DriverError> {
         if !plan.functions.is_empty() {
             return Err(DriverError::Invocation(
@@ -315,7 +316,7 @@ impl PlanReader {
         let validation = BodyValidation::prepare(&declarations, library)?;
         let query_owners = headers.iter().map(NativeQueryOwner::from).collect();
         let alias_inputs = Self::layout_inputs(&plan).map_err(DriverError::Invocation)?;
-        let report = CheckedPlanReport::requested(headers.len(), interface_report)
+        let report = CheckedPlanReport::requested(headers.len(), interface_report, product_records)
             .map_err(DriverError::Invocation)?
             .map(|report| Arc::new(Mutex::new(Some(report))));
         let placements = (0..headers.len()).map(|_| Mutex::new(None)).collect();

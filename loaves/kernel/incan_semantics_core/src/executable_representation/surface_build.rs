@@ -53,6 +53,7 @@ pub struct PreparedSurface {
 }
 
 /// Semantic evidence collected before a consumer-visible implementation is separated into an addressed body.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ExecutableDeclarationFacts {
     /// Direct declarations required to check or execute this fragment.
     pub requirements: BTreeSet<CanonicalSymbolId>,
@@ -61,6 +62,7 @@ pub struct ExecutableDeclarationFacts {
 }
 
 /// One public declaration's recorded coverage reason and its producer-side diagnostic position.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PublicationRefusal {
     /// Public declaration that was left uncovered.
     pub identity: CanonicalSymbolId,

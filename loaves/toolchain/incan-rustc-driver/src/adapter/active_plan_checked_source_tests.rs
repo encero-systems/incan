@@ -381,6 +381,7 @@ fn checked_fixture_callbacks(directory: &Path) -> Result<(Callbacks, Arc<Checked
         std::mem::take(&mut requirements.injected_bodies),
         UnitKind::Library,
         None,
+        None,
     )?;
     reader.issue_query_inputs()?;
     let callbacks = Callbacks {
