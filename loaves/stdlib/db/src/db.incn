@@ -1,5 +1,6 @@
 """Typed families, immutable reads and explicit publication over the shared store."""
 
+from rust::std::cell import RefCell
 from rust::std::rc import Rc
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.store import (
@@ -20,7 +21,8 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.encoding_buffer import EncodingBuffer
 from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
 from std.primitives.crumb.typed_cells import as_crumb, model_key
-from std.primitives.crumb.typed_value import decode_view, describe, encode_bytes
+from std.primitives.crumb.typed_schema import RowCompatibility
+from std.primitives.crumb.typed_value import decode_view, encode_bytes, model_description
 from std.primitives.hex import hexlify
 from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
 from std.primitives.text import copy_frozen_bytes
@@ -77,6 +79,7 @@ model FamilyState[M]:
     pub label: str
     pub prefix: str
     pub model_descriptor: Description
+    pub model_shape: ShapeInfo
 
 
 pub model Family[T]:
@@ -86,6 +89,7 @@ pub model Family[T]:
     label: str
     prefix: str
     model_descriptor: Description
+    model_shape: ShapeInfo
 
     @staticmethod
     pub def capture(state: FamilyState[T]) -> Self:
@@ -95,6 +99,7 @@ pub model Family[T]:
             label=state.label,
             prefix=state.prefix,
             model_descriptor=state.model_descriptor,
+            model_shape=state.model_shape,
         )
 
     pub def store_identity(self) -> str:
@@ -338,6 +343,8 @@ pub model Snapshot:
 
     selection: Option[StoreSnapshot]
     identity: str
+    compatibility: RowCompatibility
+    admitted: Rc[RefCell[dict[str, list[Description]]]]
 
     @staticmethod
     pub def capture(state: SnapshotState) -> Snapshot:
@@ -345,16 +352,20 @@ pub model Snapshot:
         return Snapshot(
             selection=state.selection,
             identity=state.identity,
+            compatibility=RowCompatibility.create(),
+            admitted=Rc.new(RefCell.new({})),
         )
 
     pub def close(mut self) -> None:
         """Release this snapshot's lease."""
         self.selection = None
+        self.compatibility = RowCompatibility.create()
+        self.admitted = Rc.new(RefCell.new({}))
 
     pub def family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]:
         """Select a checked family descriptor under this snapshot."""
         family = family_for[T](self.identity, name)?
-        check_family(self.selected("family")?, family)?
+        self.admit_family(self.selected("family")?, family)?
         return Ok(family)
 
     pub def record_id[T](self, family: Family[T], identity: str) -> Result[RecordId[T], DbError]:
@@ -368,8 +379,8 @@ pub model Snapshot:
         """Read a record and its selected revision under the immutable snapshot."""
         selected = self.selected("get")?
         key = checked_key(self.identity, family, record, "get")?
-        check_family(selected, family)?
-        return read_selected(selected, key, record)
+        self.admit_family(selected, family)?
+        return read_selected(selected, key, record, self.compatibility)
 
     pub def grant[T with (Reconstruct, Walk)](
         self, family: Family[T], record: RecordId[T], mut budget: Budget,
@@ -377,7 +388,7 @@ pub model Snapshot:
         """Retain the exact selected revision as a locally authorized reference."""
         selected = self.selected("grant")?
         key = checked_key(self.identity, family, record, "grant")?
-        check_family(selected, family)?
+        self.admit_family(selected, family)?
         account = model_key(ShapeInfo.of[T](), budget).map_err((error) => codec_error("grant", key, error))?
         found = lookup_binding_metadata(selected, key).map_err((error) => store_error("grant", error))?
         match found:
@@ -393,6 +404,19 @@ pub model Snapshot:
         """Create a new named view from this retained snapshot within its originating store."""
         check_store(self.identity, store_identity, "fork", name)?
         return fork_snapshot(self.selected("fork")?, name).map_err((error) => store_error("fork", error))
+
+    def admit_family[T](self, selected: StoreSnapshot, family: Family[T]) -> Result[None, DbError]:
+        """Admit an exact family descriptor once for this immutable selection."""
+        name = family.namespace()
+        descriptor = family.descriptor()
+        mut admitted = self.admitted.borrow_mut()
+        if name in admitted.deref() and descriptor in admitted.deref()[name]:
+            return Ok(None)
+        check_family(selected, family, self.compatibility)?
+        if name not in admitted.deref():
+            admitted.deref_mut()[name] = []
+        admitted.deref_mut()[name].append(descriptor)
+        return Ok(None)
 
     def selected(self, operation: str) -> Result[StoreSnapshot, DbError]:
         """Borrow the retained snapshot selection for a single operation."""
@@ -877,9 +901,11 @@ def family_for[T with (Reconstruct, Walk)](identity: str, name: str) -> Result[F
     if name == "":
         return Err(failure(DbFailure.Scope, "family", name))
     mut budget = operation_budget().map_err((error) => codec_error("family", name, error))?
-    descriptor = describe[T](budget).map_err((error) => codec_error("family", name, error))?
+    shape = ShapeInfo.of[T]()
+    descriptor = model_description(shape, budget).map_err((error) => codec_error("family", name, error))?
     return Ok(Family.capture(FamilyState[T](
-        store=identity, label=name, prefix=hexlify(name.encode("utf-8")), model_descriptor=descriptor,
+        store=identity, label=name, prefix=hexlify(name.encode("utf-8")),
+        model_descriptor=descriptor, model_shape=shape,
     )))
 
 
@@ -928,17 +954,21 @@ def check_store(expected: str, found: str, op: str, object: str) -> Result[None,
     return Ok(None)
 
 
-def check_family[T](selected: StoreSnapshot, family: Family[T]) -> Result[None, DbError]:
+def check_family[T](
+    selected: StoreSnapshot, family: Family[T], compatibility: RowCompatibility = RowCompatibility.create(),
+) -> Result[None, DbError]:
     """Require an explicitly declared family in the selected snapshot."""
     match lookup(selected, schema_key(family.namespace())).map_err((error) => store_error("family", error))?:
-        Lookup.Found(value) => return validate_schema(value.view, family)
+        Lookup.Found(value) => return validate_schema(value.view, family, compatibility)
         _ => return Err(failure(DbFailure.Schema, "family", family.name()))
 
 
-def validate_schema[T](data: MappedView, family: Family[T]) -> Result[None, DbError]:
+def validate_schema[T](
+    data: MappedView, family: Family[T], compatibility: RowCompatibility = RowCompatibility.create(),
+) -> Result[None, DbError]:
     """Confirm that the declared model and the requested model are compatible."""
     mut budget = operation_budget().map_err((error) => codec_error("family", family.name(), error))?
-    return check_descriptor(data, family.descriptor(), budget).map_err(
+    return check_descriptor(data, family.model_shape, budget, compatibility).map_err(
         (error) => DbError(kind=DbFailure.Schema, operation="family", object=family.name(), cause=Some(error)),
     )
 
@@ -953,27 +983,31 @@ def view_bytes(data: bytes, op: str, key: str) -> Result[MappedView, DbError]:
 
 def read_selected[T with (Reconstruct, Walk)](
     selected: StoreSnapshot, key: str, record: RecordId[T],
+    compatibility: RowCompatibility = RowCompatibility.create(),
 ) -> Result[RecordState[T], DbError]:
     """Return the exact committed state at an authenticated binding."""
     state = lookup_binding(selected, key).map_err((error) => store_error("get", error))?
     match state:
         BindingLookup.Absent(_) => return Ok(RecordState.Absent)
         BindingLookup.Deleted(tombstone) => return Ok(RecordState.Deleted(Tombstone(revision=tombstone.revision)))
-        BindingLookup.Present(found) => return Ok(RecordState.Present(decode_binding(found, key, record)?))
+        BindingLookup.Present(found) => return Ok(RecordState.Present(decode_binding(found, key, record, compatibility)?))
 
 
 def decode_binding[T with (Reconstruct, Walk)](
     found: PresentBinding, key: str, record: RecordId[T],
+    compatibility: RowCompatibility = RowCompatibility.create(),
 ) -> Result[RecordVersion[T], DbError]:
     """Decode the authenticated present binding and retain its exact revision."""
-    value = decode_row[T](view_bytes(found.value, "get", key)?, key)?
+    value = decode_row[T](view_bytes(found.value, "get", key)?, key, compatibility)?
     return Ok(RecordVersion(record=record, revision=found.revision, value=value))
 
 
-def decode_row[T with (Reconstruct, Walk)](data: MappedView, key: str) -> Result[T, DbError]:
+def decode_row[T with (Reconstruct, Walk)](
+    data: MappedView, key: str, compatibility: RowCompatibility = RowCompatibility.create(),
+) -> Result[T, DbError]:
     """Reconstruct one complete value using the checked model's Crumb codec."""
     mut budget = operation_budget().map_err((error) => codec_error("get", key, error))?
-    return decode_view[T](data, budget).map_err((error) => codec_error("get", key, error))
+    return decode_view[T](data, budget, compatibility).map_err((error) => codec_error("get", key, error))
 
 
 def failure(kind: DbFailure, op: str, object: str) -> DbError:

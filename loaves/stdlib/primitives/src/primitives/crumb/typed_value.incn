@@ -9,7 +9,7 @@ from crate.primitives.crumb.row_reader import RowSet, read_rows
 from crate.primitives.crumb.spelling import selector_spelling
 from crate.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, as_crumb, model_key
 from crate.primitives.crumb.typed_rows import TypedRowReader, TypedRowWriter
-from crate.primitives.crumb.typed_schema import describe_field
+from crate.primitives.crumb.typed_schema import RowCompatibility, describe_field
 from crate.primitives.crumb.values import Metadata, MetadataEntry, Projection
 from crate.primitives.hex import hexlify
 from crate.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Source, Walk, Walker
@@ -44,6 +44,7 @@ pub class EncodedCrumb:
 
     data: MappedView
     rows: RowSet
+    compatibility: RowCompatibility
 
     @staticmethod
     pub def read(data: bytes, mut budget: Budget) -> Result[Self, CrumbError]:
@@ -53,12 +54,12 @@ pub class EncodedCrumb:
         match mapping.view(0, mapping.len()):
             Some(view) =>
                 rows = admitted_row(view, budget)?
-                return Ok(EncodedCrumb(data=view, rows=rows))
+                return Ok(EncodedCrumb(data=view, rows=rows, compatibility=RowCompatibility.create()))
             None => return Err(CrumbError.invalid_input("crumb backing range"))
 
     pub def reconstruct[T with Reconstruct](self, mut budget: Budget) -> Result[T, CrumbError]:
         """Restore the selected type from the retained canonical envelope."""
-        return decode_admitted[T](self.data, budget)
+        return decode_admitted[T](self.data, self.compatibility, budget)
 
     pub def bytes(self) -> bytes:
         """Return an independent copy of the complete row envelope."""
@@ -105,16 +106,20 @@ pub def decode[T with Reconstruct](crumb: EncodedCrumb, mut budget: Budget) -> R
     return crumb.reconstruct[T](budget)
 
 
-pub def decode_view[T with Reconstruct](data: MappedView, mut budget: Budget) -> Result[T, CrumbError]:
+pub def decode_view[T with Reconstruct](
+    data: MappedView, mut budget: Budget, compatibility: RowCompatibility = RowCompatibility.create(),
+) -> Result[T, CrumbError]:
     """Decode a retained envelope within the caller's allowance, without taking a copy of the input."""
     _ = admitted_row(data, budget)?
-    return decode_admitted[T](data, budget)
+    return decode_admitted[T](data, compatibility, budget)
 
 
-def decode_admitted[T with Reconstruct](data: MappedView, mut budget: Budget) -> Result[T, CrumbError]:
+def decode_admitted[T with Reconstruct](
+    data: MappedView, compatibility: RowCompatibility, mut budget: Budget,
+) -> Result[T, CrumbError]:
     """Restore a model from the same immutable bytes already admitted as one exact envelope."""
     registry = KindRegistry.create([], budget)?
-    reader = TypedRowReader.create(data, [], registry, false, budget)?
+    reader = TypedRowReader.create(data, [], registry, false, budget, compatibility)?
     mut source = reader.source(0, ShapeInfo.of[T]())?
     return T.__reconstruct__[CrumbError, TypedCellSource](source)
 

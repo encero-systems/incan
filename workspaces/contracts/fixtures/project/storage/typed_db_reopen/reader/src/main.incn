@@ -24,6 +24,10 @@ def main() -> Result[None, db.DbError]:
             assert row.value.buyer == "Ada"
             assert row.value.memo is None
         _ => assert false
+    # Read the same written shape again through its live snapshot.
+    match reader.get(invoices, record)?:
+        db.RecordState.Present(row) => assert row.value.buyer == "Ada" and row.value.memo is None
+        _ => assert false
     reader.close()
     # --8<-- [end:read]
     println("typed rows agree")

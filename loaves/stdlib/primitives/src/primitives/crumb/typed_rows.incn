@@ -12,6 +12,7 @@ from crate.primitives.crumb.typed_cells import as_crumb
 from crate.primitives.crumb.errors import CrumbError
 from crate.primitives.crumb.registrations import KindRegistry
 from crate.primitives.crumb.typed_cells import TypedCellSource, TypedCellWriter, match_model_key, model_key
+from crate.primitives.crumb.typed_schema import RowCompatibility
 from crate.primitives.reflection import ShapeInfo
 from crate.primitives.views import MappedView
 
@@ -92,6 +93,7 @@ pub class TypedRowReader:
     dictionary: Dictionary
     rows: list[TypedStoredRow]
     budget: Budget
+    compatibility: RowCompatibility
 
     @staticmethod
     pub def create(
@@ -100,6 +102,7 @@ pub class TypedRowReader:
         registry: KindRegistry,
         require_sealed: bool,
         budget: Budget,
+        compatibility: RowCompatibility = RowCompatibility.create(),
     ) -> Result[Self, CrumbError]:
         """Admit framing, descriptions and every root range before exposing typed sources."""
         mut owned_budget = budget.clone()
@@ -127,7 +130,7 @@ pub class TypedRowReader:
             rows.append(TypedStoredRow(description=description, data=raw, origin=body.absolute() - raw.len()))
         body.finished().map_err(binary_error)?
         return Ok(
-            TypedRowReader(dictionary=dictionary, rows=rows, budget=owned_budget),
+            TypedRowReader(dictionary=dictionary, rows=rows, budget=owned_budget, compatibility=compatibility),
         )
 
     pub def len(self) -> int:
@@ -148,6 +151,7 @@ pub class TypedRowReader:
                 self.rows[index].origin,
                 self.dictionary,
                 budget,
+                Some(self.compatibility),
             ),
         )
 
