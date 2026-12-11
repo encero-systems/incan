@@ -290,12 +290,19 @@ fn visit_block<'a>(
                     None,
                     false,
                     &mut false,
-                    &mut |statement| {
-                        if let StatementKind::Call { callee, args, .. } = &statement.kind
-                            && selected_native_call(callee, args).is_some()
+                    &mut |statement| match &statement.kind {
+                        StatementKind::Call { callee, args, .. }
+                            if selected_native_call(callee, args).is_some()
+                                || matches!(callee, Callee::Helper(operation)
+                                        if crate::strings::CheckedTextHelper::for_operation(*operation).is_some()) =>
                         {
                             visit(statement);
                         }
+                        StatementKind::Assign {
+                            rvalue: Rvalue::Format(_) | Rvalue::Use(_),
+                            ..
+                        } => visit(statement),
+                        _ => {}
                     },
                     None,
                 );

@@ -10,6 +10,7 @@ use crate::closure_constructor::ClosureConstructor;
 use crate::closure_lifting::lifted_closure_name;
 use crate::closures::{BorrowedCallableForwarder, callable_signature, closure_arguments};
 use crate::helper_sites::HelperSite;
+use crate::layout_types::shared_receiver_type;
 use crate::partial_callables::with_supplied_flags;
 use crate::shared_callables::scalar_capture;
 use crate::statements::is_owned_callable;
@@ -40,11 +41,21 @@ impl LiftedDeclaration {
         let captures = site
             .captures
             .iter()
-            .map(|&position| carrier(position).cloned())
-            .collect::<Result<Vec<_>, _>>()?;
-        if !captures.iter().all(scalar_capture) {
-            return Err("checked closure site has an unresolved capture carrier".into());
-        }
+            .enumerate()
+            .map(|(ordinal, &position)| {
+                let storage = carrier(position)?;
+                if site.shared_text.binary_search(&ordinal).is_ok() {
+                    if *storage != PlanType::String || site.requires_owned_environment() {
+                        return Err("checked closure site has an unresolved shared text carrier".into());
+                    }
+                    shared_receiver_type(storage.clone())
+                } else if scalar_capture(storage) {
+                    Ok(storage.clone())
+                } else {
+                    Err("checked closure site has an unresolved capture carrier".into())
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let mut signature = callable_signature(target)?;
         if site.defaults.contains(&true) {
             if captures.is_empty() {

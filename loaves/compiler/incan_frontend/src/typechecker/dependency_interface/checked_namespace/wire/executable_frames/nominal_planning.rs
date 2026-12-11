@@ -19,6 +19,14 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
     let version = if frames.iter().any(|frame| {
         frame
             .demands
+            .closures
+            .iter()
+            .any(|closure| !closure.shared_text.is_empty())
+    }) {
+        NominalFrameVersion::SharedClosure
+    } else if frames.iter().any(|frame| {
+        frame
+            .demands
             .list_calls
             .iter()
             .any(|call| matches!(call.kind, ListCallKind::Length(_)))
@@ -231,7 +239,13 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
         ));
     }
     if version.has_closures() {
-        fields.push(Cell::List(demands.closures.iter().map(project_closure).collect()));
+        fields.push(Cell::List(
+            demands
+                .closures
+                .iter()
+                .map(|closure| project_closure(closure, version))
+                .collect(),
+        ));
         fields.push(Cell::List(
             demands
                 .callable_arguments
@@ -489,8 +503,8 @@ fn restore_callable_argument(value: Cell) -> Result<CallableArgumentFacts, Strin
 }
 
 /// Bind the closure's helper site and ABI slots without retaining an executable statement.
-fn project_closure(closure: &ClosureFrameFacts) -> Cell {
-    Cell::Tuple(vec![
+fn project_closure(closure: &ClosureFrameFacts, version: NominalFrameVersion) -> Cell {
+    let mut fields = vec![
         closure.statement.project(),
         closure.start.project(),
         closure.destination.project(),
@@ -499,27 +513,49 @@ fn project_closure(closure: &ClosureFrameFacts) -> Cell {
         closure.consumes.project(),
         closure.send.project(),
         closure.sync.project(),
-    ])
+    ];
+    if version.has_shared_closures() {
+        fields.push(usize::project_list(&closure.shared_text));
+    }
+    Cell::Tuple(fields)
 }
 
 /// Restore the exact declaration of a closure's checked storage independently of its enclosing frame.
-fn restore_closure(value: Cell) -> Result<ClosureFrameFacts, String> {
-    let Cell::Tuple(fields) = value else {
+fn restore_closure(value: Cell, version: NominalFrameVersion) -> Result<ClosureFrameFacts, String> {
+    let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace closure site".into());
+    };
+    let shared_text = if version.has_shared_closures() {
+        let field = fields.pop().ok_or("missing namespace closure capture loans")?;
+        usize::restore_list(field)?
+    } else {
+        Vec::new()
     };
     let [statement, start, destination, captures, defaults, consumes, send, sync] = fields
         .try_into()
         .map_err(|_| "invalid namespace closure declaration fields")?;
-    Ok(ClosureFrameFacts {
+    let closure = ClosureFrameFacts {
         statement: usize::restore(statement)?,
         start: usize::restore(start)?,
         destination: usize::restore(destination)?,
         captures: usize::restore_list(captures)?,
+        shared_text,
         defaults: bool::restore_list(defaults)?,
         consumes: bool::restore(consumes)?,
         send: bool::restore(send)?,
         sync: bool::restore(sync)?,
-    })
+    };
+    if !closure.shared_text.is_empty()
+        && (closure.requires_owned_environment()
+            || closure
+                .shared_text
+                .iter()
+                .any(|&ordinal| ordinal >= closure.captures.len())
+            || closure.shared_text.windows(2).any(|pair| pair[0] >= pair[1]))
+    {
+        return Err("invalid namespace closure capture loans".into());
+    }
+    Ok(closure)
 }
 
 /// Store the selected field-table target. The wire row implies the operation, so other metadata operations
@@ -686,7 +722,9 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
             return Err("invalid namespace closure site list".into());
         };
         (
-            rows.into_iter().map(restore_closure).collect::<Result<_, _>>()?,
+            rows.into_iter()
+                .map(|row| restore_closure(row, version))
+                .collect::<Result<_, _>>()?,
             arguments
                 .into_iter()
                 .map(restore_callable_argument)
@@ -935,6 +973,7 @@ mod tests {
             start: 17,
             destination: 1,
             captures: vec![0],
+            shared_text: Vec::new(),
             defaults: vec![false],
             consumes: false,
             send: true,
@@ -1074,6 +1113,21 @@ mod tests {
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
         );
+        frame.demands.closures[0].shared_text.push(0);
+        frame.demands.closures[0].send = false;
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x0f"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.closures[0].shared_text.push(0);
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert_eq!(
+            decode_nominal_frames(&encoded).err().as_deref(),
+            Some("invalid namespace closure capture loans")
+        );
+        frame.demands.closures[0].shared_text.pop();
         frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
         assert_eq!(
             encode_nominal_frames(&[frame]).err().as_deref(),
