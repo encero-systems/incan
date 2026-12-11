@@ -187,8 +187,8 @@ impl CallableHeader {
                         .any(|declared| declared.kind == callee.kind) => {}
                 NativeBodyUse::Call(callee) => {
                     return Err(format!(
-                        "checked body selected an undeclared native operation {:?}",
-                        callee.kind
+                        "checked body selected an undeclared native operation {:?} at {}:{}:{}",
+                        callee.kind, callee.span.file, callee.span.line, callee.span.column
                     ));
                 }
                 NativeBodyUse::RustItem(path) => {
