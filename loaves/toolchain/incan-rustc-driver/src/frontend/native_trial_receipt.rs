@@ -207,6 +207,18 @@ impl CheckedUnit<'_> {
     }
 }
 
+/// Attach checked Loaf implementations already resident in the process that owns rustc.
+pub(super) fn install_resident_loaf_receipts(
+    program: &mut CheckedProgram,
+    recorded: &mut RecordedLayouts,
+) -> Result<(), String> {
+    let published = &mut program.dependencies.checked_callables;
+    for module in &mut program.modules[..program.own] {
+        NativeLoafReceipt::install_resident(module, published, recorded)?;
+    }
+    Ok(())
+}
+
 impl NativeTrialReceipt {
     /// Issue the native-ready handles with a distinct version and flush before the worker sends the path.
     fn write(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -333,7 +345,7 @@ impl NativeTrialReceipt {
                     if position >= self.own {
                         return Err("authored module selected a published dependency implementation".into());
                     }
-                    dependency.install(&module, facts, loaves, &files, recorded)?;
+                    dependency.install_fresh(&module, facts, loaves, &files, recorded)?;
                 } else if position >= self.own
                     && self
                         .namespaces
