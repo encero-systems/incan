@@ -127,6 +127,7 @@ pub(crate) fn visit_runtime_calls<'a>(
     visit_declared_inputs(
         declarations,
         body,
+        None,
         &[],
         |input, start| {
             if let DeclaredFrameInput::Runtime(path) = input {
@@ -184,10 +185,12 @@ struct ReachedSites<'body, 'visit> {
 pub(crate) fn visit_declared_inputs<'a, 'visit>(
     declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
     body: &'a Body,
+    generator: Option<bool>,
     taking: &[i64],
     mut visit: impl FnMut(DeclaredFrameInput<'a>, usize),
     reached: Option<&'visit mut StatementSites<'a, 'visit>>,
 ) {
+    let generator = generator.map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from);
     let mut reached = reached.map(|visit| ReachedSites {
         branches: Vec::new(),
         visit,
@@ -210,6 +213,22 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 ..
             } = &statement.kind
             {
+                if let Some(join) =
+                    crate::sequence_builtins::TextJoinInput::for_checked_call(body, callee, args, || {
+                        *generator.get_or_init(|| body.is_generator())
+                    })
+                {
+                    if matches!(
+                        args.first().and_then(ArgumentElement::as_one),
+                        Some(Operand::Constant(Constant::Str(_) | Constant::FrozenStr(_)))
+                    ) {
+                        visit(
+                            DeclaredFrameInput::Runtime(crate::frame_runtime::FrameRuntimeCall::ConcatText.path()),
+                            start,
+                        );
+                    }
+                    visit(DeclaredFrameInput::Runtime(join.path()), start);
+                }
                 if crate::call_arguments::local_call_owns_literal_text(&declarations, callee, args) {
                     visit(
                         DeclaredFrameInput::Runtime(crate::frame_runtime::FrameRuntimeCall::ConcatText.path()),
@@ -591,6 +610,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             visit_declared_inputs(
                 |identity| declarations.get(identity).copied().flatten(),
                 body,
+                Some(generator),
                 &storage.taking,
                 |input, start| match input {
                     DeclaredFrameInput::Runtime(path) => {

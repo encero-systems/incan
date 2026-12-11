@@ -1,14 +1,16 @@
 //! Lower sequence builtins: sorting, repetition, concatenation, truth, powers, and text splitting and joining.
 
 use incan_lang::lang::derives::DeriveId;
+use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{
-    BinaryOp, Constant, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
-    tuple_element_type,
+    BinaryOp, Constant, ExternalFunction, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan,
+    assign as plan_assign, tuple_element_type,
 };
-use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BuiltinFnId, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
+    ArgumentElement, Body, BuiltinFnId, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
+    Place as SourcePlace,
 };
+use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 
 use crate::builtin_calls::{coerce_numeric_operand, validate_exact_float};
 use crate::builtins::{emit_power_operator, list_call, scalar_builtin};
@@ -19,13 +21,16 @@ use crate::collections::{borrow_collection, collection_call, collection_referenc
 use crate::computed_statics::has_native_static_cell;
 use crate::decls::{has_derive, static_slot};
 use crate::element_places::{element_place_type, is_element_place};
-use crate::frame::{Builder, external_call, literal, place_type, read_place, temporary, value_type};
+use crate::frame::{
+    Builder, emit_declared_external, external_call, literal, place_type, read_place, temporary, value_type,
+};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::shared_sequence_receiver;
 use crate::list_methods::{argument_value, borrowed_list_argument, call_destination, shared_receiver_place};
 use crate::list_values::{list_borrow, value_operand};
 use crate::lists::{is_list, list_element, require_list_shape};
 use crate::models::model_type;
+use crate::nominal_frames::whole_slot;
 use crate::numerics::{integer_carrier, numeric_carrier, numeric_name};
 use crate::operand_borrows::borrow_text_operand;
 use crate::operators::scalar_operator_operand;
@@ -519,6 +524,79 @@ pub fn lower_split_helper(
     Ok(())
 }
 
+/// The two native signatures for joining owned strings, selected by the checked list input's carrier.
+#[derive(Clone, Copy)]
+pub(crate) enum TextJoinInput {
+    /// A synchronous read-only input lends a flat string slice.
+    Slice,
+    /// An admitted vector is lent intact.
+    List,
+}
+
+impl TextJoinInput {
+    /// Determine the call's linkage from a whole checked list parameter, before reading its executable value.
+    pub(crate) fn for_checked_call(
+        body: &Body,
+        callee: &Callee,
+        arguments: &[ArgumentElement],
+        generator: impl FnOnce() -> bool,
+    ) -> Option<Self> {
+        let (Callee::Helper(HelperOp::StrJoin), [separator, values]) = (callee, arguments) else {
+            return None;
+        };
+        separator.as_one()?;
+        let SourceOperand::Place(read) = values.as_one()? else {
+            return None;
+        };
+        let local = whole_slot(&read.place)?;
+        let parameter = body.params.iter().find(|parameter| parameter.local.index() == local)?;
+        if parameter.ty.collection_arguments(CollectionTypeId::List)? != [IncanType::Primitive(IncanPrimitiveType::Str)]
+        {
+            return None;
+        }
+        let native = crate::call_arguments::stored_parameter_type_for_frame(
+            body,
+            parameter,
+            PlanType::List(ListLeaf::Str, 1),
+            generator(),
+        )
+        .ok()?;
+        match native {
+            PlanType::SliceRef(_) => Some(Self::Slice),
+            PlanType::List(..) | PlanType::ListRef(..) | PlanType::ListMutRef(..) => Some(Self::List),
+            _ => None,
+        }
+    }
+
+    /// Select the canonical runtime path matching the executable's representation.
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::Slice => "incan_std_primitives::strings::str_join",
+            Self::List => "incan_native_runtime::join_text",
+        }
+    }
+
+    /// Recover the same concrete contract from an ordered checked runtime row.
+    pub(crate) fn for_path(path: &str) -> Option<Self> {
+        [Self::Slice, Self::List].into_iter().find(|input| input.path() == path)
+    }
+
+    /// Declare the exact vector or instantiated slice call at the checked join site.
+    pub(crate) fn declare(self, span: &SourceSpan) -> ExternalFunction {
+        let (input, type_arguments) = match self {
+            Self::Slice => (PlanType::SliceRef(vec![PlanType::String]), vec![PlanType::StringRef]),
+            Self::List => (PlanType::ListRef(ListLeaf::Str, 1), Vec::new()),
+        };
+        ExternalFunction {
+            path: self.path().into(),
+            parameters: vec![PlanType::StringRef, input],
+            return_type: PlanType::String,
+            type_arguments,
+            span: span.clone(),
+        }
+    }
+}
+
 /// Join an admitted flat string list, materializing a projected element or slice once before borrowing it. A lent
 /// slice of strings is joined in place by the slice join the runtime's vector join calls.
 pub fn lower_join_helper(
@@ -538,12 +616,13 @@ pub fn lower_join_helper(
         }
         let operands = vec![text_argument(builder, arguments, 0, span)?, view];
         let output = call_destination(builder, destination, PlanType::String, span)?;
+        let join = TextJoinInput::Slice.declare(span);
         return instantiated_external_call(
             builder,
-            "incan_std_primitives::strings::str_join",
-            vec![PlanType::StringRef],
-            vec![PlanType::StringRef, PlanType::SliceRef(vec![PlanType::String])],
-            PlanType::String,
+            &join.path,
+            join.type_arguments,
+            join.parameters,
+            join.return_type,
             operands,
             output,
             span,
@@ -562,14 +641,6 @@ pub fn lower_join_helper(
         list_borrow(builder, values, false, span)?,
     ];
     let output = call_destination(builder, destination, PlanType::String, span)?;
-    external_call(
-        builder,
-        "incan_native_runtime::join_text",
-        vec![PlanType::StringRef, PlanType::ListRef(ListLeaf::Str, 1)],
-        PlanType::String,
-        operands,
-        output,
-        span,
-    );
+    emit_declared_external(builder, TextJoinInput::List.declare(span), operands, output, span);
     Ok(())
 }
