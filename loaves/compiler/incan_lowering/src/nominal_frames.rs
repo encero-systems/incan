@@ -587,7 +587,12 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         collection_calls.push(call);
                         order_external(ExternalUseOrder::Collection, start);
                     }
-                    DeclaredFrameInput::Clone(call) => clone_calls.push(call),
+                    DeclaredFrameInput::Clone(call) => {
+                        if !call.projection.is_empty() {
+                            order_external(ExternalUseOrder::ProjectedClone, start);
+                        }
+                        clone_calls.push(call);
+                    }
                     DeclaredFrameInput::Format(format) => formats.push(format),
                     DeclaredFrameInput::OwnedClone(clone) => {
                         order_external(ExternalUseOrder::OwnedClone, start);
@@ -623,7 +628,11 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 },
                 Some(&mut visit_statement),
             );
-            if collection_calls.is_empty() && owned_clones.is_empty() && !nonlexical_external_order {
+            if collection_calls.is_empty()
+                && owned_clones.is_empty()
+                && clone_calls.iter().all(|call| call.projection.is_empty())
+                && !nonlexical_external_order
+            {
                 external_order.clear();
             }
             Some(NominalFrameFacts {

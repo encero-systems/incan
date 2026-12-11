@@ -306,20 +306,22 @@ pub(crate) fn checked_collection_fields(place: &Place) -> Option<Vec<FrameFieldR
 
 /// Retain the checked nominal prefix of a collection receiver or indexed destination.
 pub(crate) fn checked_collection_fields_in(projection: &[PlaceElem]) -> Option<Vec<FrameFieldRead>> {
-    projection
-        .iter()
-        .map(|projection| match projection {
-            PlaceElem::Field {
-                name,
-                canonical: Some(identity),
-                structural: false,
-            } => Some(FrameFieldRead {
-                name: name.clone(),
-                identity: identity.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
+    projection.iter().map(checked_collection_field).collect()
+}
+
+/// Retain the identity of one explicitly checked canonical field.
+pub(crate) fn checked_collection_field(projection: &PlaceElem) -> Option<FrameFieldRead> {
+    match projection {
+        PlaceElem::Field {
+            name,
+            canonical: Some(identity),
+            structural: false,
+        } => Some(FrameFieldRead {
+            name: name.clone(),
+            identity: identity.clone(),
+        }),
+        _ => None,
+    }
 }
 
 /// Retain the declarations emitted by the selected constructor or read, with concrete element storage.
@@ -494,7 +496,7 @@ pub(crate) fn selected_field_type(
 }
 
 /// Read the same checked field layout as the body's native field projection.
-fn close_field_path(
+pub(crate) fn close_field_path(
     frame: &FrameSelection<'_>,
     root: PlanType,
     fields: &[FrameFieldRead],

@@ -1,0 +1,119 @@
+//! Close explicit Clone receivers while retaining the checked accessors that materialize an indexed path.
+
+use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_semantics_core::body_ir::{Place, PlaceElem};
+use internal_models_native::namespace_nominal_records::{
+    CheckedTextInput, CloneCallFacts, CloneReceiverStep, OwnedCloneKind,
+};
+
+use crate::collections::collection_arguments;
+use crate::frame_collection_uses::{
+    checked_collection_field, checked_text_input, close_field_path, declare_collection_copy, selected_field_type,
+};
+use crate::frame_runtime::FrameRuntimeCall;
+use crate::function_frames::FrameSelection;
+use crate::hashed_collections::CollectionPoll;
+use crate::lists::{list_element, list_shape};
+use crate::slice_inputs::{slice_element, slice_element_declaration};
+
+/// Retain canonical fields and checked keys in the order that the native receiver visits them.
+pub(crate) fn checked_projection(place: &Place) -> Option<Vec<CloneReceiverStep>> {
+    place
+        .projection
+        .iter()
+        .map(|step| match step {
+            PlaceElem::Index(key) => Some(CloneReceiverStep::Index(checked_text_input(key))),
+            field => checked_collection_field(field).map(CloneReceiverStep::Field),
+        })
+        .collect()
+}
+
+/// Close the receiver's final carrier and the copies its checked indexed path performs first.
+pub(crate) fn declare(
+    frame: &FrameSelection<'_>,
+    call: &CloneCallFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<Option<PlanType>, String> {
+    let mut storage = selected_field_type(frame, call.local, &[], intrinsics)?;
+    let mut materialized = false;
+    for step in &call.projection {
+        storage = match step {
+            CloneReceiverStep::Field(field) => {
+                let selected = close_field_path(frame, storage, std::slice::from_ref(field), intrinsics)?;
+                if materialized {
+                    declare_copy(frame, &selected, span, externals, effects)?;
+                }
+                selected
+            }
+            CloneReceiverStep::Index(key) => {
+                materialized = true;
+                let Some(selected) = declare_index(frame, storage, *key, intrinsics, span, externals, effects)? else {
+                    return Ok(None);
+                };
+                selected
+            }
+        };
+    }
+    Ok(Some(storage))
+}
+
+/// Declare the selected owned index; slices materialize only the selected referent.
+fn declare_index(
+    frame: &FrameSelection<'_>,
+    storage: PlanType,
+    key: CheckedTextInput,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<Option<PlanType>, String> {
+    if let Some(element) = slice_element(&storage) {
+        externals.push(slice_element_declaration(&element, span)?);
+        if matches!(element, PlanType::Tuple(_)) {
+            crate::frame_carrier_methods::declare_payload_copy(&element, span, externals)?;
+        } else {
+            declare_copy(frame, &element, span, externals, effects)?;
+        }
+        return Ok(Some(element));
+    }
+    if let Some((leaf, depth)) = list_shape(&storage) {
+        let element = list_element(&leaf, depth);
+        externals.push(CollectionPoll::Item(element.clone()).declare(&storage, span)?);
+        return Ok(Some(element));
+    }
+    if let Ok([_, value]) = <[PlanType; 2]>::try_from(collection_arguments(&storage)) {
+        crate::frame_sequence_reads::declare_dictionary_read(frame, storage, key, intrinsics, span, externals)?;
+        return Ok(Some(value));
+    }
+    Ok(None)
+}
+
+/// Retain each native copy that transfers a field or slice item into its own storage.
+fn declare_copy(
+    frame: &FrameSelection<'_>,
+    ty: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    if *ty == PlanType::String {
+        externals.push(FrameRuntimeCall::CloneText.declare(span));
+    } else if crate::lists::is_owned_list(ty) || crate::collections::is_owned_collection(ty) {
+        externals.extend(declare_collection_copy(ty, span)?);
+    } else if matches!(ty, PlanType::Model(..) | PlanType::Enum(..) | PlanType::ValidationError) {
+        if *ty == PlanType::ValidationError {
+            externals.extend(crate::options::carrier_payload_clone_declaration(ty, span)?);
+        } else if let Some(kind) =
+            crate::frame_clone_uses::declare_copy_carrier(frame, ty.clone(), OwnedCloneKind::Value, span, externals)
+        {
+            effects.push(Callee {
+                kind,
+                span: span.clone(),
+            });
+        }
+    }
+    Ok(())
+}

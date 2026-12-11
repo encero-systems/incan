@@ -79,7 +79,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
             "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,boolean>>,{format_uses}>>"
         )
     };
-    let clones = "list<tuple<u64,option<string>,boolean,u64>>";
+    let clones = if selected.has_projected_clone() {
+        "list<tuple<u64,option<string>,boolean,u64,list<tuple<option<tuple<string,string>>,option<tuple<u64,option<u64>,boolean>>>>>>"
+    } else {
+        "list<tuple<u64,option<string>,boolean,u64>>"
+    };
     let (version, tail) = match selected {
         NominalFrameVersion::Storage => ("incan.compiler.namespace-nominal-frames/4", String::new()),
         NominalFrameVersion::Foreign => ("incan.compiler.namespace-nominal-frames/5", foreign.to_owned()),
@@ -160,8 +164,10 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::ProjectedReads
         | NominalFrameVersion::MethodArguments
         | NominalFrameVersion::TypedRuntime
-        | NominalFrameVersion::CarrierWrite => (
+        | NominalFrameVersion::CarrierWrite
+        | NominalFrameVersion::ProjectedClone => (
             match selected {
+                NominalFrameVersion::ProjectedClone => "incan.compiler.namespace-nominal-frames/32",
                 NominalFrameVersion::CarrierWrite => "incan.compiler.namespace-nominal-frames/31",
                 NominalFrameVersion::TypedRuntime => "incan.compiler.namespace-nominal-frames/30",
                 NominalFrameVersion::MethodArguments => "incan.compiler.namespace-nominal-frames/29",

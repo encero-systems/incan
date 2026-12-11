@@ -1,7 +1,9 @@
 //! Declare a model's selected clone operation from its checked receiver and layout.
 
 use incan_lang::lang::surface::clone_methods::{CloneMethodId, as_str};
-use incan_mir_plan_native::{CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{
+    Callee as NativeCallee, CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan,
+};
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, Body, Callee, Operand, OwnershipFact, Pattern, ReflectionOperation, Rvalue,
     Statement, StatementKind,
@@ -9,14 +11,11 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{CloneCallFacts, OwnedCloneFacts, OwnedCloneKind};
 
-use crate::derived_methods::{is_derived_clone, owns_method};
+use crate::derived_methods::{clone_referent_type, is_derived_clone, owns_method};
 use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
-use crate::layout_types::native_source_type;
 use crate::method_calls::{owner_fills_slot, owner_identity};
-use crate::nominal_frames::whole_slot;
-use crate::type_parameters::substitute;
 
 /// Lend each checked copy at an owned value boundary or an enum payload binding.
 pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain: impl FnMut(OwnedCloneFacts)) {
@@ -182,7 +181,7 @@ fn declare_enum_clone(
     }
 }
 
-/// Record only clone selections the ordinary compiler recognizes on a plain local receiver.
+/// Retain an exact Clone selection on a local or a canonical projection of its storage.
 pub(crate) fn checked_clone(callee: &Callee, args: &[ArgumentElement], start: usize) -> Option<CloneCallFacts> {
     let (Callee::Method(target), [receiver]) = (callee, args) else {
         return None;
@@ -193,7 +192,9 @@ pub(crate) fn checked_clone(callee: &Callee, args: &[ArgumentElement], start: us
     {
         return None;
     }
-    let (trait_slot, checked_slot) = if target.builtin_clone().is_some() {
+    let (trait_slot, checked_slot) = if target.builtin_clone().is_some()
+        || target.builtin_option() == Some(incan_lang::lang::surface::option_methods::OptionMethodId::Clone)
+    {
         (None, false)
     } else if is_derived_clone(target) {
         (
@@ -207,46 +208,80 @@ pub(crate) fn checked_clone(callee: &Callee, args: &[ArgumentElement], start: us
         return None;
     };
     Some(CloneCallFacts {
-        local: whole_slot(&read.place)?,
+        local: read.place.local_id()?.index(),
+        projection: crate::frame_clone_receiver::checked_projection(&read.place)?,
         trait_slot,
         checked_slot,
         start,
     })
 }
 
-/// Declare the native Clone operation only if the selected closed model uses its generated implementation.
+/// Declare the native Clone selected after closing the receiver and excluding source-owned trait methods.
 pub(crate) fn declare_clone(
     frame: &FrameSelection<'_>,
     call: &CloneCallFacts,
     intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
 ) -> Result<Option<CalleeKind>, String> {
-    let local = frame
-        .body
-        .locals
-        .get(call.local)
-        .ok_or("clone declaration lost its checked receiver")?;
-    let source = substitute(&local.ty, &frame.body.type_parameters, frame.type_arguments)?;
-    let native = native_source_type(
-        &frame.program.constructors,
-        &frame.module.nominal_declarations,
-        &frame.module.enum_declarations,
-        frame.unions,
-        &source,
-        intrinsics,
-        frame.file,
-    )?;
-    let (index, name, owned) = match native {
-        PlanType::Model(index, name) => (index, name, true),
-        PlanType::ModelRef(index, name) => (index, name, false),
-        _ => return Ok(None),
+    let Some(storage) = crate::frame_clone_receiver::declare(frame, call, intrinsics, span, externals, effects)? else {
+        return Ok(None);
     };
-    if let Some(slot) = &call.trait_slot {
-        let owner = owner_identity(frame.module, &PlanType::Model(index, name.clone()))?;
-        if owner_fills_slot(frame.module, &owner, Some(slot))
-            || owned && !call.checked_slot && owns_method(frame.module, &owner, &[as_str(CloneMethodId::Clone)])
-        {
-            return Ok(None);
-        }
+    let referent = clone_referent_type(&storage);
+    let native = referent.as_ref().unwrap_or(&storage);
+    if call.projection.is_empty() && !matches!(native, PlanType::Model(..)) {
+        return Ok(None);
     }
-    Ok(Some(CalleeKind::CloneModel(index, name)))
+    let local_nominal = match native {
+        PlanType::Model(..) => true,
+        PlanType::Enum(index, _) => {
+            *index >= 0 && crate::plan_indices::table_position(*index) < frame.module.enum_declarations.len()
+        }
+        _ => false,
+    };
+    if local_nominal {
+        if let Some(slot) = &call.trait_slot {
+            let owner = owner_identity(frame.module, native)?;
+            if owner_fills_slot(frame.module, &owner, Some(slot))
+                || referent.is_none()
+                    && !call.checked_slot
+                    && owns_method(frame.module, &owner, &[as_str(CloneMethodId::Clone)])
+            {
+                return Ok(None);
+            }
+        }
+        if let PlanType::Enum(index, _) = native {
+            let declaration = &frame.module.enum_declarations[crate::plan_indices::table_position(*index)];
+            if !crate::decls::library_enum_item(declaration).is_empty() {
+                externals.extend(crate::options::carrier_payload_clone_declaration(native, span)?);
+                return Ok(None);
+            }
+            if !crate::decls::has_derive(&declaration.derives, incan_lang::lang::derives::DeriveId::Clone) {
+                return Ok(None);
+            }
+        }
+        return Ok(declare_copy_carrier(
+            frame,
+            native.clone(),
+            OwnedCloneKind::Value,
+            span,
+            externals,
+        ));
+    }
+    if *native == PlanType::String {
+        externals.push(FrameRuntimeCall::CloneText.declare(span));
+    } else if matches!(
+        native,
+        PlanType::Tuple(_)
+            | PlanType::List(..)
+            | PlanType::Set(_)
+            | PlanType::Dict(..)
+            | PlanType::Enum(..)
+            | PlanType::FrozenCollection(..)
+            | PlanType::ValidationError
+    ) {
+        crate::frame_carrier_methods::declare_payload_copy(native, span, externals)?;
+    }
+    Ok(None)
 }

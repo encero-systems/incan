@@ -263,7 +263,7 @@ impl FrameSelection<'_> {
             for (target, start) in &facts.field_tables {
                 retain(FrameNativeUse::FieldTable(target), *start, &mut dependencies)?;
             }
-            for call in &facts.clone_calls {
+            for call in facts.clone_calls.iter().filter(|call| call.projection.is_empty()) {
                 retain(FrameNativeUse::Clone(call), call.start, &mut dependencies)?;
             }
             for format in &facts.formats {
@@ -368,7 +368,12 @@ impl FrameSelection<'_> {
         let mut native = facts.native_calls.iter();
         let mut list = facts.collection_calls.iter();
         let mut clones = facts.owned_clones.iter();
-        if facts.external_order.is_empty() && list.len() == 0 && clones.len() == 0 {
+        let mut projected = facts
+            .clone_calls
+            .iter()
+            .filter(|call| !call.projection.is_empty())
+            .peekable();
+        if facts.external_order.is_empty() && list.len() == 0 && clones.len() == 0 && projected.peek().is_none() {
             for call in runtime {
                 self.declare_recorded_runtime(call, intrinsics, &location(call.start), &mut dependencies.externals)?;
             }
@@ -411,9 +416,14 @@ impl FrameSelection<'_> {
                     let clone = clones.next().ok_or(mismatch)?;
                     retain(FrameNativeUse::OwnedClone(clone), clone.start, dependencies)?;
                 }
+                ExternalUseOrder::ProjectedClone => {
+                    let call = projected.next().ok_or(mismatch)?;
+                    retain(FrameNativeUse::Clone(call), call.start, dependencies)?;
+                }
             }
         }
-        if runtime.len() != 0 || native.len() != 0 || list.len() != 0 || clones.len() != 0 {
+        if runtime.len() != 0 || native.len() != 0 || list.len() != 0 || clones.len() != 0 || projected.next().is_some()
+        {
             return Err(mismatch.into());
         }
         Ok(())
@@ -684,7 +694,14 @@ impl FrameSelection<'_> {
                 let (info, _) = field_metadata_carrier(nominals, owner)?;
                 Ok(Some(CalleeKind::FieldMetadata(owner, info)))
             }
-            FrameNativeUse::Clone(call) => crate::frame_clone_uses::declare_clone(self, call, intrinsics),
+            FrameNativeUse::Clone(call) => crate::frame_clone_uses::declare_clone(
+                self,
+                call,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            ),
             FrameNativeUse::Format(format) => crate::frame_format_uses::declare_format_use(self, format, intrinsics),
             FrameNativeUse::OwnedClone(clone) => {
                 crate::frame_clone_uses::declare_owned_clone(self, clone, intrinsics, span, &mut dependencies.externals)

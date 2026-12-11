@@ -55,6 +55,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
 
     const SOURCE: &str = concat!(
         "@derive(Clone, PartialEq)\npub model Snapshot:\n    pub values: List[int]\n\n",
+        "@derive(Clone)\npub model SnapshotOwner:\n    pub entries: Dict[int, bool]\n\n",
+        "pub def copy_projected(owner: SnapshotOwner) -> Dict[int, bool]:\n    return owner.entries.clone()\n\n",
+        "pub def copy_indexed(owners: List[SnapshotOwner], index: int) -> Dict[int, bool]:\n",
+        "    return owners[index].entries.clone()\n\n",
         "pub def sum_items(items: List[int]) -> int:\n",
         "    mut total = 0\n    for item in items:\n        total += item\n    return total\n\n",
         "pub def numeric_text(text: str) -> float:\n",
@@ -210,6 +214,34 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         })
         .ok_or("fixture did not lower the integer-key method argument")?;
     assert!(tables.externals.contains(indexed_method_read));
+    let projected_collection_clone = placed
+        .externals
+        .iter()
+        .find(|external| {
+            external.path == "core::clone::Clone::clone"
+                && matches!(
+                    external.type_arguments.as_slice(),
+                    [incan_mir_plan_native::PlanType::Dict(..)]
+                )
+        })
+        .ok_or("fixture did not clone a projected dictionary")?;
+    assert!(tables.externals.contains(projected_collection_clone));
+    let indexed_clone_line = SOURCE
+        .lines()
+        .position(|line| line.contains("owners[index].entries.clone()"))
+        .ok_or("missing selected indexed Clone fixture")?;
+    let indexed_clone_line = i64::try_from(indexed_clone_line)? + 1;
+    for path in [
+        "incan_std_primitives::collections::list_get",
+        "incan_native_runtime::clone_dict",
+    ] {
+        let expected = placed
+            .externals
+            .iter()
+            .find(|external| external.path == path && external.span.line == indexed_clone_line)
+            .ok_or_else(|| format!("fixture did not materialize {path} at its indexed Clone"))?;
+        assert!(tables.externals.contains(expected));
+    }
     for (source, element) in [
         ("return Ok(flags)", incan_mir_plan_native::PlanType::Bool),
         ("return Some(texts)", incan_mir_plan_native::PlanType::String),

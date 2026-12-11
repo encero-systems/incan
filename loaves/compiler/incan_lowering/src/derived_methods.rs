@@ -63,18 +63,7 @@ fn clone_place(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, &source);
-    let referent = match &ty {
-        PlanType::StringRef => Some(PlanType::String),
-        PlanType::TupleRef(elements) => Some(PlanType::Tuple(elements.clone())),
-        PlanType::ListRef(leaf, depth) => Some(PlanType::List(leaf.clone(), *depth)),
-        PlanType::SetRef(leaf) => Some(PlanType::Set(leaf.clone())),
-        PlanType::DictRef(key, value) => Some(PlanType::Dict(key.clone(), value.clone())),
-        PlanType::ModelRef(owner, name) => Some(PlanType::Model(*owner, name.clone())),
-        PlanType::EnumRef(owner, name) => Some(PlanType::Enum(*owner, name.clone())),
-        PlanType::ValidationErrorRef => Some(PlanType::ValidationError),
-        _ => None,
-    };
-    if let Some(referent) = referent {
+    if let Some(referent) = clone_referent_type(&ty) {
         return clone_referent(builder, source, referent, destination, span);
     }
     if let PlanType::ScalarRef(elements) = &ty
@@ -129,6 +118,21 @@ fn clone_place(
             clone_into(builder, source, reference, callee, ty.clone(), destination, span)
         }
         _ => clone_builtin_place(builder, source, destination, span),
+    }
+}
+
+/// The checked storage a shared Clone receiver copies from, when it lends a referent.
+pub(crate) fn clone_referent_type(ty: &PlanType) -> Option<PlanType> {
+    match ty {
+        PlanType::StringRef => Some(PlanType::String),
+        PlanType::TupleRef(elements) => Some(PlanType::Tuple(elements.clone())),
+        PlanType::ListRef(leaf, depth) => Some(PlanType::List(leaf.clone(), *depth)),
+        PlanType::SetRef(leaf) => Some(PlanType::Set(leaf.clone())),
+        PlanType::DictRef(key, value) => Some(PlanType::Dict(key.clone(), value.clone())),
+        PlanType::ModelRef(owner, name) => Some(PlanType::Model(*owner, name.clone())),
+        PlanType::EnumRef(owner, name) => Some(PlanType::Enum(*owner, name.clone())),
+        PlanType::ValidationErrorRef => Some(PlanType::ValidationError),
+        _ => None,
     }
 }
 

@@ -1,0 +1,93 @@
+//! Wire selectors for the checked receiver and identity of explicit Clone calls.
+
+use incan_semantics_core::encode_incan_symbol_identity;
+use internal_models_native::namespace_nominal_records::{CloneCallFacts, CloneReceiverStep, NominalFrameVersion};
+
+use super::{Cell, Project, collections, restore_identity};
+
+/// Retain the checked Clone receiver and exact trait slot, without evaluating the selected place.
+pub(super) fn project_clone_call(call: &CloneCallFacts, version: NominalFrameVersion) -> Cell {
+    let mut fields = vec![
+        call.local.project(),
+        call.trait_slot.as_ref().map(encode_incan_symbol_identity).project(),
+        call.checked_slot.project(),
+        call.start.project(),
+    ];
+    if version.has_projected_clone() {
+        fields.push(Cell::List(
+            call.projection
+                .iter()
+                .map(|step| {
+                    let (field, key) = match step {
+                        CloneReceiverStep::Field(field) => (
+                            Cell::Some(Box::new(Cell::Tuple(vec![
+                                field.name.project(),
+                                encode_incan_symbol_identity(&field.identity).project(),
+                            ]))),
+                            Cell::None,
+                        ),
+                        CloneReceiverStep::Index(key) => {
+                            (Cell::None, Cell::Some(Box::new(collections::project_text_input(*key))))
+                        }
+                    };
+                    Cell::Tuple(vec![field, key])
+                })
+                .collect(),
+        ));
+    }
+    Cell::Tuple(fields)
+}
+
+/// Reopen the checked facts used to select the clone ABI.
+pub(super) fn restore_clone_call(value: Cell, version: NominalFrameVersion) -> Result<CloneCallFacts, String> {
+    let Cell::Tuple(mut fields) = value else {
+        return Err("invalid namespace clone operation".into());
+    };
+    let projection = if version.has_projected_clone() {
+        let Some(Cell::List(steps)) = fields.pop() else {
+            return Err("invalid namespace clone receiver projection".into());
+        };
+        steps.into_iter().map(restore_clone_step).collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
+    let [local, trait_slot, checked_slot, start] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace clone operation fields")?;
+    let trait_slot = Option::<String>::restore(trait_slot)?
+        .as_deref()
+        .map(restore_identity)
+        .transpose()?;
+    let checked_slot = bool::restore(checked_slot)?;
+    if checked_slot && trait_slot.is_none() {
+        return Err("checked clone slot has no standard declaration".into());
+    }
+    Ok(CloneCallFacts {
+        local: usize::restore(local)?,
+        projection,
+        trait_slot,
+        checked_slot,
+        start: usize::restore(start)?,
+    })
+}
+
+/// Restore exactly one canonical field or indexed selection in a Clone receiver.
+fn restore_clone_step(value: Cell) -> Result<CloneReceiverStep, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace clone receiver step".into());
+    };
+    let [field, key] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace clone receiver step fields")?;
+    match (field, key) {
+        (Cell::Some(field), Cell::None) => {
+            let fields = collections::restore_fields(Cell::List(vec![*field]))?;
+            let [field] = fields
+                .try_into()
+                .map_err(|_| "invalid namespace clone receiver field")?;
+            Ok(CloneReceiverStep::Field(field))
+        }
+        (Cell::None, Cell::Some(key)) => Ok(CloneReceiverStep::Index(collections::restore_text_input(*key)?)),
+        _ => Err("invalid namespace clone receiver step selection".into()),
+    }
+}

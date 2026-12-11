@@ -235,7 +235,7 @@ fn sequence_value_storage(
 }
 
 /// Close the dictionary accessor's owned key and result after selecting the checked receiver fields.
-fn declare_dictionary_read(
+pub(crate) fn declare_dictionary_read(
     frame: &FrameSelection<'_>,
     storage: PlanType,
     key: CheckedTextInput,

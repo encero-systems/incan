@@ -18,17 +18,19 @@ pub(super) fn project_external_order(order: &ExternalUseOrder) -> Cell {
         ExternalUseOrder::Native => 1,
         ExternalUseOrder::Collection => 2,
         ExternalUseOrder::OwnedClone => 3,
+        ExternalUseOrder::ProjectedClone => 4,
     };
     tag.project()
 }
 
 /// Restore the checked effect family at one position in the declaration merge.
-pub(super) fn restore_external_order(tag: Cell) -> Result<ExternalUseOrder, String> {
+pub(super) fn restore_external_order(tag: Cell, version: NominalFrameVersion) -> Result<ExternalUseOrder, String> {
     match usize::restore(tag)? {
         0 => Ok(ExternalUseOrder::Runtime),
         1 => Ok(ExternalUseOrder::Native),
         2 => Ok(ExternalUseOrder::Collection),
         3 => Ok(ExternalUseOrder::OwnedClone),
+        4 if version.has_projected_clone() => Ok(ExternalUseOrder::ProjectedClone),
         _ => Err("unknown namespace external effect order".into()),
     }
 }

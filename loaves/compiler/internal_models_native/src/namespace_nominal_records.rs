@@ -54,6 +54,7 @@ const PROJECTED_READS_FRAME_VERSION: &[u8] = b"NSNT\x1c";
 const METHOD_ARGUMENTS_FRAME_VERSION: &[u8] = b"NSNT\x1d";
 const TYPED_RUNTIME_FRAME_VERSION: &[u8] = b"NSNT\x1e";
 const CARRIER_WRITE_FRAME_VERSION: &[u8] = b"NSNT\x1f";
+const PROJECTED_CLONE_FRAME_VERSION: &[u8] = b"NSNT\x20";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -294,12 +295,23 @@ pub enum CheckedOperandAccess {
 pub struct CloneCallFacts {
     /// The whole local that determines the native receiver layout.
     pub local: usize,
+    /// Checked path from the local to the selected receiver.
+    pub projection: Vec<CloneReceiverStep>,
     /// Standard trait slot, or no slot for a checked builtin clone.
     pub trait_slot: Option<CanonicalSymbolId>,
     /// Whether a checked standard trait application already established the authoring slot.
     pub checked_slot: bool,
     /// The lexical source offset of the clone operation.
     pub start: usize,
+}
+
+/// One checked projection selecting a stored field or a collection element for Clone.
+#[derive(Debug, PartialEq)]
+pub enum CloneReceiverStep {
+    /// Canonical field with the identity proved by checking.
+    Field(FrameFieldRead),
+    /// Checked scalar or text key identifying an independent element read.
+    Index(CheckedTextInput),
 }
 
 /// A checked collection operation's carrier and source position, retained independently of its operands.
@@ -514,6 +526,8 @@ pub enum ExternalUseOrder {
     Collection,
     /// A checked copy that may select a linked Clone operation or a text runtime call.
     OwnedClone,
+    /// A checked explicit Clone selection on a canonical field.
+    ProjectedClone,
 }
 
 /// A checked argument and the earlier closure site that supplies its callable carrier.
@@ -639,6 +653,8 @@ pub enum NominalFrameVersion {
     TypedRuntime,
     /// Additionally admits exact checked Option and Result payload construction.
     CarrierWrite,
+    /// Additionally admits checked Clone methods on canonical field projections.
+    ProjectedClone,
 }
 
 impl NominalFrameVersion {
@@ -768,6 +784,11 @@ impl NominalFrameVersion {
     /// Whether this row can name the payload to prepare for a checked carrier variant.
     pub fn has_carrier_write(self) -> bool {
         self >= Self::CarrierWrite
+    }
+
+    /// Whether the Clone selector names a projected receiver instead of only a plain local.
+    pub fn has_projected_clone(self) -> bool {
+        self >= Self::ProjectedClone
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
@@ -1023,6 +1044,15 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked carrier payload construction",
             )
         });
+        static PROJECTED_CLONE_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::ProjectedClone));
+        static PROJECTED_CLONE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &PROJECTED_CLONE_DESCRIPTIONS,
+                "namespace nominal frames with checked projected Clone calls",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1052,6 +1082,7 @@ impl NominalFrameVersion {
             Self::MethodArguments => (&METHOD_ARGUMENTS_DESCRIPTIONS, &METHOD_ARGUMENTS_READER),
             Self::TypedRuntime => (&TYPED_RUNTIME_DESCRIPTIONS, &TYPED_RUNTIME_READER),
             Self::CarrierWrite => (&CARRIER_WRITE_DESCRIPTIONS, &CARRIER_WRITE_READER),
+            Self::ProjectedClone => (&PROJECTED_CLONE_DESCRIPTIONS, &PROJECTED_CLONE_READER),
         }
     }
 
@@ -1086,6 +1117,7 @@ impl NominalFrameVersion {
             Self::MethodArguments => METHOD_ARGUMENTS_FRAME_VERSION,
             Self::TypedRuntime => TYPED_RUNTIME_FRAME_VERSION,
             Self::CarrierWrite => CARRIER_WRITE_FRAME_VERSION,
+            Self::ProjectedClone => PROJECTED_CLONE_FRAME_VERSION,
         }
     }
 }
@@ -1106,7 +1138,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(CARRIER_WRITE_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(PROJECTED_CLONE_FRAME_VERSION) {
+        (NominalFrameVersion::ProjectedClone, row)
+    } else if let Some(row) = encoded.strip_prefix(CARRIER_WRITE_FRAME_VERSION) {
         (NominalFrameVersion::CarrierWrite, row)
     } else if let Some(row) = encoded.strip_prefix(TYPED_RUNTIME_FRAME_VERSION) {
         (NominalFrameVersion::TypedRuntime, row)
