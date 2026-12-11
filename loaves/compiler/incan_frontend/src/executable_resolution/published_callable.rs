@@ -40,6 +40,13 @@ pub struct PublishedCallableLease {
     range: PublishedBodyRange,
 }
 
+impl PublishedCallableLease {
+    /// Lend the selected manifest and exact checked implementation digests without opening that implementation.
+    pub fn identity(&self) -> (&str, [u8; 32]) {
+        (&self.generation.digest, self.range.digest)
+    }
+}
+
 /// Open selected implementation files only when a native owner needs a frame.
 #[derive(Debug, Default)]
 pub struct PublishedCallableFiles {

@@ -58,6 +58,7 @@ impl CheckedUnit<'_> {
         let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file.clone());
         prepare_runtime_layouts(program, layouts)?;
         let fragments = prepare_native_executable_surface(program)?;
+        super::native_trial_receipt::install_resident_loaf_receipts(program, Arc::make_mut(&mut recorded))?;
         let mut retained = program
             .retained_namespaces
             .iter()

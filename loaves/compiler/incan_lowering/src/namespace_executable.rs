@@ -105,6 +105,13 @@ pub enum CheckedExecutableIdentity<'a> {
     Spool([u8; 32]),
     /// Checked input witness from the declaring namespace's authenticated graph header.
     Namespace(&'a str),
+    /// The exact checked implementation range in an independently admitted Loaf generation.
+    Loaf {
+        /// Digest of the producing library manifest selected by the callable.
+        manifest: &'a str,
+        /// Digest of the independently addressable implementation range.
+        implementation: [u8; 32],
+    },
 }
 
 /// Executable fields selected by a checked frame, independently of its prepared declaration and specialization.
@@ -131,6 +138,20 @@ impl From<Body> for BodyExecution {
 }
 
 impl BodyExecution {
+    /// Move executable storage out of a resident frame, leaving its declaration and its source defaults available.
+    pub fn detach(frame: &mut Body) -> Self {
+        Self {
+            block: Block {
+                scope: frame.block.scope,
+                stmts: std::mem::take(&mut frame.block.stmts),
+            },
+            panic_facts: std::mem::take(&mut frame.panic_facts),
+            scopes: std::mem::take(&mut frame.scopes),
+            defaults: Vec::new(),
+            named_type_identities: Arc::clone(&frame.named_type_identities),
+        }
+    }
+
     /// Rejoin only executable fields, keeping the prepared declaration's types and scope extensions.
     pub fn rejoin(self, frame: &Body, restore_defaults: bool) -> Body {
         let mut body = frame.clone();

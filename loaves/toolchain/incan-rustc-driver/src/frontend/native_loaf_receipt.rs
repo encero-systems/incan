@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use incan_frontend::executable_resolution::{PublishedCallableFiles, PublishedCallableLease, PublishedCallableRanges};
 use incan_frontend::loaf_index::LoafIndex;
-use incan_lowering::{BodyExecution, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts};
+use incan_lowering::{
+    BodyExecution, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts,
+};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
@@ -23,6 +25,17 @@ impl NativeLoafReceipt {
         module: &mut BodyIrModule,
         published: &mut PublishedCallableRanges,
     ) -> Result<Option<Self>, String> {
+        let receipt = Self::select_members(module, published)?;
+        for (frame, _) in module.executable_roles_mut() {
+            frame.block.stmts = Vec::new();
+            frame.scopes = Vec::new();
+            frame.panic_facts = Vec::new();
+        }
+        Ok(receipt)
+    }
+
+    /// Select every body from its existing Loaf implementation authority before touching executable storage.
+    fn select_members(module: &BodyIrModule, published: &mut PublishedCallableRanges) -> Result<Option<Self>, String> {
         let mut members = BTreeMap::new();
         for (frame, role) in module.executable_roles() {
             let member = frame
@@ -48,24 +61,55 @@ impl NativeLoafReceipt {
                 return Err("multiple checked Loaf implementations have the same declaration".into());
             }
         }
-        if members.is_empty() {
-            return Ok(None);
-        }
-        for (frame, _) in module.executable_roles_mut() {
-            frame.block.stmts = Vec::new();
-            frame.scopes = Vec::new();
-            frame.panic_facts = Vec::new();
-        }
-        Ok(Some(Self(members)))
+        Ok((!members.is_empty()).then_some(Self(members)))
     }
 
-    /// Attach the exact publication to its transferred checked layout, without loading body bytes.
-    pub(super) fn install(
+    /// Move the implementations already decoded during checking into their native owner without reopening a range.
+    pub(super) fn install_resident(
+        module: &mut BodyIrModule,
+        published: &mut PublishedCallableRanges,
+        recorded: &mut RecordedLayouts,
+    ) -> Result<(), String> {
+        let Some(receipt) = Self::select_members(module, published)? else {
+            return Ok(());
+        };
+        let nominals = incan_lowering::namespace_nominal_frames(module);
+        let bodies = module
+            .executable_roles_mut()
+            .filter_map(|(frame, _)| {
+                let member = frame.canonical.clone()?;
+                Some((member, BodyExecution::detach(frame)))
+            })
+            .collect();
+        receipt.install(module, nominals, PublishedInput::Resident(Mutex::new(bodies)), recorded)
+    }
+
+    /// Reopen the same selected implementation authority in a fresh native process.
+    pub(super) fn install_fresh(
         self,
         module: &BodyIrModule,
         nominals: Vec<NominalFrameFacts>,
         loaves: &Arc<LoafIndex>,
         files: &Arc<Mutex<PublishedCallableFiles>>,
+        recorded: &mut RecordedLayouts,
+    ) -> Result<(), String> {
+        self.install(
+            module,
+            nominals,
+            PublishedInput::Archive {
+                loaves: Arc::clone(loaves),
+                files: Arc::clone(files),
+            },
+            recorded,
+        )
+    }
+
+    /// Attach the exact publication to its checked declaration roster without opening any implementation.
+    fn install(
+        self,
+        module: &BodyIrModule,
+        nominals: Vec<NominalFrameFacts>,
+        input: PublishedInput,
         recorded: &mut RecordedLayouts,
     ) -> Result<(), String> {
         if self.0.len() != module.executable_roles().count()
@@ -80,17 +124,15 @@ impl NativeLoafReceipt {
             nominals,
             Arc::new(PublishedExecutables {
                 receipt: self,
-                loaves: Arc::clone(loaves),
-                files: Arc::clone(files),
+                input,
                 templates: Mutex::default(),
             }),
         )
     }
 
     /// Resolve a checked frame only at its matching canonical owner and original direct-call anchor.
-    fn select<'a>(&'a self, frame: &'a Body) -> Option<(&'a CanonicalSymbolId, &'a PublishedCallableLease)> {
-        let member = frame.canonical.as_ref()?;
-        let (direct, lease) = self.0.get(member)?;
+    fn select<'a>(&'a self, frame: &Body) -> Option<(&'a CanonicalSymbolId, &'a PublishedCallableLease)> {
+        let (member, (direct, lease)) = self.0.get_key_value(frame.canonical.as_ref()?)?;
         (*direct == frame.direct_call_id).then_some((member, lease))
     }
 }
@@ -99,9 +141,36 @@ impl NativeLoafReceipt {
 #[derive(Debug)]
 struct PublishedExecutables {
     receipt: NativeLoafReceipt,
-    loaves: Arc<LoafIndex>,
-    files: Arc<Mutex<PublishedCallableFiles>>,
+    input: PublishedInput,
     templates: Mutex<BTreeMap<CanonicalSymbolId, Result<BodyExecution, String>>>,
+}
+
+/// One checked implementation is already resident or opens from its original immutable address.
+#[derive(Debug)]
+enum PublishedInput {
+    Resident(Mutex<BTreeMap<CanonicalSymbolId, BodyExecution>>),
+    Archive {
+        loaves: Arc<LoafIndex>,
+        files: Arc<Mutex<PublishedCallableFiles>>,
+    },
+}
+
+impl PublishedInput {
+    /// Move the resident body or read the same authenticated body in the fresh process.
+    fn take(&self, member: &CanonicalSymbolId, lease: &PublishedCallableLease) -> Result<BodyExecution, String> {
+        match self {
+            Self::Resident(bodies) => bodies
+                .lock()
+                .map_err(|why| why.to_string())?
+                .remove(member)
+                .ok_or_else(|| format!("resident Loaf body was already claimed: {}", member.render_compact())),
+            Self::Archive { loaves, files } => files
+                .lock()
+                .map_err(|why| why.to_string())?
+                .take(loaves, member, lease)
+                .map(BodyExecution::from),
+        }
+    }
 }
 
 impl NamespaceExecutableSource for PublishedExecutables {
@@ -110,19 +179,24 @@ impl NamespaceExecutableSource for PublishedExecutables {
         Ok(role == CheckedBodyRole::Callable && self.receipt.select(frame).is_some())
     }
 
+    /// A live and reopened implementation supply the same independent manifest and range identity.
+    fn identity<'a>(&'a self, frame: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
+        Ok(self.receipt.select(frame).map(|(_, lease)| {
+            let (manifest, implementation) = lease.identity();
+            CheckedExecutableIdentity::Loaf {
+                manifest,
+                implementation,
+            }
+        }))
+    }
+
     /// Use the original Loaf implementation bytes for the demanded frame while preserving prepared signatures.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let (member, lease) = self
             .receipt
             .select(frame)
             .ok_or("selected Loaf frame has no implementation address")?;
-        let read = || {
-            self.files
-                .lock()
-                .map_err(|why| why.to_string())?
-                .take(&self.loaves, member, lease)
-                .map(BodyExecution::from)
-        };
+        let read = || self.input.take(member, lease);
         let executable = if demand.shares_template(frame) {
             let mut templates = self.templates.lock().map_err(|why| why.to_string())?;
             if let Some(selected) = templates.get(member) {
