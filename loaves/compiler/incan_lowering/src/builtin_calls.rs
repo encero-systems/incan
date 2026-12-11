@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, BuiltinFnId, Constant as SourceConstant, HelperOp, Place as SourcePlace,
 };
 
-use crate::builtins::{emit_boolean_operator, list_call, scalar_builtin};
+use crate::builtins::{ScalarBuiltin, emit_boolean_operator, list_call};
 use crate::call_arguments::function_argument;
 use crate::callable_values::lower_callable_name;
 use crate::checked_values::scalar_operand;
@@ -169,10 +169,10 @@ pub fn lower_builtin(
     if arguments.len() == 1 && builtin == BuiltinFnId::Abs {
         let operand = argument_value(builder, arguments, 0, span)?;
         let ty = value_type(builder, &operand)?;
-        if let Some((name, result)) = scalar_builtin(builtin, &ty) {
-            let output = call_destination(builder, destination, result.clone(), span)?;
-            let path = format!("incan_native_runtime::{name}");
-            external_call(builder, &path, vec![ty], result, vec![operand], output, span);
+        if let Some(scalar) = ScalarBuiltin::select(builtin, &ty) {
+            let declaration = scalar.declare(span);
+            let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+            crate::frame::emit_declared_external(builder, declaration, vec![operand], output, span);
             return Ok(());
         }
     }
@@ -316,16 +316,12 @@ fn lower_text_scalar_conversion(
     let text = display_operand(builder, value, span)?;
     let reference = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(text.clone()), span));
-    let (name, result) = if integer {
-        ("parse_int", PlanType::Int)
-    } else {
-        ("parse_float", PlanType::Float)
-    };
-    external_call(
+    let builtin = if integer { BuiltinFnId::Int } else { BuiltinFnId::Float };
+    let parse = ScalarBuiltin::select(builtin, &PlanType::StringRef)
+        .ok_or("checked numeric text conversion has no native parser")?;
+    crate::frame::emit_declared_external(
         builder,
-        &format!("incan_native_runtime::{name}"),
-        vec![PlanType::StringRef],
-        result,
+        parse.declare(span),
         vec![read_place(reference, false, span)],
         output.clone(),
         span,

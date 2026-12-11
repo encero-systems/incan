@@ -10,14 +10,83 @@ use crate::tuples::tuple_has_owners;
 pub(crate) const EMPTY_LIST: &str = "empty_list";
 pub(crate) const APPEND_LIST: &str = "append_list";
 
-/// Select runtime entry points only for representations whose legacy contract is retained.
-pub fn scalar_builtin(builtin: BuiltinFnId, ty: &PlanType) -> Option<(&'static str, PlanType)> {
-    match (builtin, ty) {
-        (BuiltinFnId::Abs, PlanType::Int) => Some(("absolute_int", PlanType::Int)),
-        (BuiltinFnId::Bool, PlanType::Int) => Some(("truth_int", PlanType::Bool)),
-        (BuiltinFnId::Bool, PlanType::Float) => Some(("truth_float", PlanType::Bool)),
-        (BuiltinFnId::Bool, PlanType::Bool) => Some(("truth_bool", PlanType::Bool)),
-        _ => None,
+/// The runtime entry points selected by checked scalar builtins.
+const SCALAR_BUILTINS: &[(BuiltinFnId, PlanType, PlanType, &str)] = &[
+    (
+        BuiltinFnId::Abs,
+        PlanType::Int,
+        PlanType::Int,
+        "incan_native_runtime::absolute_int",
+    ),
+    (
+        BuiltinFnId::Bool,
+        PlanType::Int,
+        PlanType::Bool,
+        "incan_native_runtime::truth_int",
+    ),
+    (
+        BuiltinFnId::Bool,
+        PlanType::Float,
+        PlanType::Bool,
+        "incan_native_runtime::truth_float",
+    ),
+    (
+        BuiltinFnId::Bool,
+        PlanType::Bool,
+        PlanType::Bool,
+        "incan_native_runtime::truth_bool",
+    ),
+    (
+        BuiltinFnId::Bool,
+        PlanType::StringRef,
+        PlanType::Bool,
+        "incan_native_runtime::truth_text",
+    ),
+    (
+        BuiltinFnId::Int,
+        PlanType::StringRef,
+        PlanType::Int,
+        "incan_native_runtime::parse_int",
+    ),
+    (
+        BuiltinFnId::Float,
+        PlanType::StringRef,
+        PlanType::Float,
+        "incan_native_runtime::parse_float",
+    ),
+];
+
+/// A checked scalar operation with one exact input carrier.
+pub(crate) struct ScalarBuiltin(&'static (BuiltinFnId, PlanType, PlanType, &'static str));
+
+impl ScalarBuiltin {
+    /// Select a runtime operation by the checked builtin and its prepared operand carrier.
+    pub(crate) fn select(builtin: BuiltinFnId, ty: &PlanType) -> Option<Self> {
+        SCALAR_BUILTINS
+            .iter()
+            .find(|row| row.0 == builtin && &row.1 == ty)
+            .map(Self)
+    }
+
+    /// Reopen the same native contract from its retained runtime effect.
+    pub(crate) fn for_path(path: &str) -> Option<Self> {
+        SCALAR_BUILTINS.iter().find(|row| row.3 == path).map(Self)
+    }
+
+    /// Lend the linkage name selected by this checked operation.
+    pub(crate) fn path(&self) -> &'static str {
+        self.0.3
+    }
+
+    /// Declare the exact native scalar signature at its checked source position.
+    pub(crate) fn declare(&self, span: &SourceSpan) -> ExternalFunction {
+        ExternalFunction {
+            path: self.path().into(),
+            type_arguments: Vec::new(),
+            parameters: vec![self.0.1.clone()],
+            return_type: self.0.2.clone(),
+            span: span.clone(),
+        }
     }
 }
 

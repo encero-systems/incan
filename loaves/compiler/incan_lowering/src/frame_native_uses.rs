@@ -715,5 +715,6 @@ fn declare_fixed_runtime(path: &str, span: &SourceSpan, externals: &mut Vec<Exte
     externals.extend(ScalarFormatter::for_path(path).map(|formatter| formatter.declare(span)));
     externals.extend(CheckedTextHelper::for_path(path).map(|helper| helper.declare(span)));
     externals.extend(TextJoinInput::for_path(path).map(|join| join.declare(span)));
+    externals.extend(crate::builtins::ScalarBuiltin::for_path(path).map(|builtin| builtin.declare(span)));
     externals.extend(crate::text_primitives::TextPrimitive::for_path(path).map(|primitive| primitive.declare(span)));
 }

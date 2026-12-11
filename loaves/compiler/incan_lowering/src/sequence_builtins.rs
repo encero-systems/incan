@@ -13,7 +13,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 
 use crate::builtin_calls::{coerce_numeric_operand, validate_exact_float};
-use crate::builtins::{emit_list_declaration, emit_power_operator, list_call, list_declaration, scalar_builtin};
+use crate::builtins::{ScalarBuiltin, emit_list_declaration, emit_power_operator, list_call, list_declaration};
 use crate::call_arguments::call_argument_operand;
 use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
@@ -308,14 +308,13 @@ pub fn lower_truth_builtin(
         return Err("unsupported Body IR Bool arity".into());
     }
     let ty = argument_type(builder, arguments, 0, span)?;
-    if let Some((name, result)) = scalar_builtin(BuiltinFnId::Bool, &ty) {
-        let operand = argument_value(builder, arguments, 0, span)?;
-        let path = format!("incan_native_runtime::{name}");
-        external_call(builder, &path, vec![ty], result, vec![operand], output, span);
-        return Ok(());
-    }
     if matches!(ty, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
         return text_truth(builder, &arguments[0], output, span);
+    }
+    if let Some(scalar) = ScalarBuiltin::select(BuiltinFnId::Bool, &ty) {
+        let operand = argument_value(builder, arguments, 0, span)?;
+        crate::frame::emit_declared_external(builder, scalar.declare(span), vec![operand], output, span);
+        return Ok(());
     }
     if is_collection(&ty) {
         let receiver = shared_receiver_place(builder, arguments, 0, span)?;
@@ -393,15 +392,9 @@ fn text_truth(
     let incoming = builder.owned.clone();
     let reference = borrow_text_operand(builder, value, span)?;
     let result = output.local;
-    external_call(
-        builder,
-        "incan_native_runtime::truth_text",
-        vec![PlanType::StringRef],
-        PlanType::Bool,
-        vec![reference],
-        output,
-        span,
-    );
+    let scalar = ScalarBuiltin::select(BuiltinFnId::Bool, &PlanType::StringRef)
+        .ok_or("checked text truth has no native operation")?;
+    crate::frame::emit_declared_external(builder, scalar.declare(span), vec![reference], output, span);
     drop_borrowed_text_temporaries(builder, &incoming, result, span);
     Ok(())
 }

@@ -215,6 +215,9 @@ pub(crate) fn visit_checked_call_facades(
     arguments: &[ArgumentElement],
     mut retain: impl FnMut(&'static str),
 ) {
+    if visit_scalar_builtin(body, callee, arguments, &mut retain) {
+        return;
+    }
     if let Some(helper) = CheckedTextHelper::for_call(callee, arguments) {
         for value in arguments
             .iter()
@@ -248,6 +251,85 @@ pub(crate) fn visit_checked_call_facades(
         retain(FrameRuntimeCall::ConcatText.path());
     }
     calls.iter().copied().for_each(retain);
+}
+
+/// Project the monomorphic scalar builtin and any text materialization it performs for checked direct inputs.
+fn visit_scalar_builtin(
+    body: &Body,
+    callee: &CheckedCallee,
+    arguments: &[ArgumentElement],
+    retain: &mut impl FnMut(&'static str),
+) -> bool {
+    let CheckedCallee::Function(CallableTarget::Named(target)) = callee else {
+        return false;
+    };
+    let Some(builtin) = target.builtin else { return false };
+    if !matches!(
+        builtin,
+        BuiltinFnId::Str | BuiltinFnId::Abs | BuiltinFnId::Bool | BuiltinFnId::Int | BuiltinFnId::Float
+    ) {
+        return false;
+    }
+    if builtin == BuiltinFnId::Str {
+        match arguments {
+            [] => retain(FrameRuntimeCall::ConcatText.path()),
+            [value] => {
+                if let Some(value) = value.as_one() {
+                    visit_display_facades(body, value, retain);
+                }
+            }
+            _ => {}
+        }
+        return true;
+    }
+    if let [argument] = arguments
+        && let Some(value) = argument.as_one()
+    {
+        let literal = matches!(value, Operand::Constant(Constant::Str(_)));
+        let frozen_literal = matches!(value, Operand::Constant(Constant::FrozenStr(_)));
+        let ty = scalar_builtin_input_type(body, value);
+        let lends_text = literal || matches!(ty, Some(PlanType::String | PlanType::StringRef | PlanType::FrozenStr));
+        if lends_text && !frozen_literal {
+            if let Some(operation) = crate::builtins::ScalarBuiltin::select(builtin, &PlanType::StringRef) {
+                if builtin == BuiltinFnId::Bool {
+                    if literal {
+                        retain(FrameRuntimeCall::ConcatText.path());
+                    } else if ty == Some(PlanType::FrozenStr) {
+                        visit_display_facades(body, value, retain);
+                    }
+                } else if ty == Some(PlanType::StringRef) {
+                    retain(FrameRuntimeCall::CloneText.path());
+                } else {
+                    visit_display_facades(body, value, retain);
+                }
+                retain(operation.path());
+            }
+        } else if let Some(operation) = ty.and_then(|ty| crate::builtins::ScalarBuiltin::select(builtin, &ty)) {
+            retain(operation.path());
+        }
+    }
+    true
+}
+
+/// Close the direct text loan's storage before choosing a parser or selecting an ordinary scalar builtin.
+fn scalar_builtin_input_type(body: &Body, value: &Operand) -> Option<PlanType> {
+    let text = IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str);
+    if let Operand::Place(read) = value
+        && read.place.projection.is_empty()
+        && let Some(local) = read.place.local_id()
+        && let Some(declaration) = body.locals.get(local.index())
+    {
+        if matches!(&declaration.ty, IncanType::Ref(inner) if **inner == text)
+            || declaration.ty == text
+                && body
+                    .params
+                    .iter()
+                    .any(|parameter| parameter.local == local && parameter.input_access.is_shared())
+        {
+            return Some(PlanType::StringRef);
+        }
+    }
+    scalar_display_type(body, value)
 }
 
 /// Project the fixed signatures selected by owned text construction and formatted string interpolation.
