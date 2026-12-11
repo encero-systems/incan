@@ -187,6 +187,15 @@ def dispatch(command: str, rest: list[str]) -> None:
     if command == "build" and SOURCE_OPTION in rest:
         describe_build_sources(rest)
         return
+    # Each editor request names its document. Start its JSONL server before selecting workspace members.
+    if command == "check" and "--overlay-serve" in rest:
+        match parse_serve(rest):
+            Err(reason) => syntax_error(command, reason)
+            Ok(profile) =>
+                match serve_overlays(profile):
+                    Err(reason) => fail(f"{invoked()} check: {reason}", 1)
+                    Ok(_) => pass
+        return
     if command in ["new", "init"] or (command == "version" and len(rest) > 0):
         project_command(command, rest)
         return
@@ -278,16 +287,7 @@ def dispatch(command: str, rest: list[str]) -> None:
 
 
 def dispatch_internal_command(command: str, rest: list[str]) -> bool:
-    """Serve an overlay check or an internal engine, settlement, re-admission or peer command; return whether it was."""
-    # An editor's overlay request: one unsaved buffer, answered by the records engine in the editor view (14.1).
-    if command == "check" and "--overlay-serve" in rest:
-        match parse_serve(rest):
-            Err(reason) => syntax_error(command, reason)
-            Ok(profile) =>
-                match serve_overlays(profile):
-                    Err(reason) => fail(f"{invoked()} check: {reason}", 1)
-                    Ok(_) => return true
-        return true
+    """Run a single overlay check or an internal engine, settlement, re-admission or peer command."""
     if command == "check" and "--overlay" in rest:
         match parse_overlay(rest):
             Err(reason) => syntax_error(command, reason)

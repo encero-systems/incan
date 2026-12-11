@@ -1,6 +1,7 @@
 """Overlay requests answered by the installed records engine."""
 
-from rust::std::process import Command
+from rust::std::fs import File
+from rust::std::process import Command, Stdio
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue, parse
@@ -108,7 +109,7 @@ pub def test_a_hover_answers_an_imported_signature_from_the_editor_views_records
 
 
 pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Result[None, str]:
-    """Hover on an inferred generic call uses the published signature of its aliased Incan path dependency (#4296)."""
+    """Check a member through the workspace server and hover on a published dependency signature (#4296)."""
     scratch = scratch_directory()?
     root = scratch.path()
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
@@ -116,7 +117,7 @@ pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Resul
     provider = root.joinpath("provider")
     io_result(app.joinpath("src").mkdir(true, true))?
     io_result(provider.joinpath("src").mkdir(true, true))?
-    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["app", "provider"]\n')?
+    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["app", "provider", "plain"]\n')?
     write(
         app.joinpath("loaf.toml"),
         '[project]\nname = "app"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n'
@@ -133,9 +134,18 @@ pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Resul
         "from pub::crumb_probe import Price, read\n\ndef main() -> None:\n"
         + "    println(str(read(Price(cents=1999)).cents))\n",
     )?
+    plain = root.joinpath("plain")
+    plain_source = plain.joinpath("src/main.incn")
+    io_result(plain_source.parent().mkdir(true, true))?
+    write(
+        plain.joinpath("loaf.toml"),
+        '[project]\nname = "plain"\nversion = "0.1.0"\n[project.scripts]\nmain = "src/main.incn"\n',
+    )?
+    write(plain_source, 'def main() -> None:\n    println("workspace member")\n')?
     store = root.joinpath("store")
     ran = records_run(binary, source, store, profile="release")
     hovered = overlay_with(binary, source, source, store, ["--profile", "release", "--hover", "4:18"])
+    served = workspace_overlay(binary, root, plain_source, store)
     if store.exists():
         stop_engine(binary, store)?
     _, stdout = ran?
@@ -143,6 +153,12 @@ pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Resul
     answer = hovered?
     signature = required_text(answer, "hover")?
     assert signature == "pub def read[T](value: T) -> T:", signature
+    member = served?
+    member_text = json_text(member)?
+    assert required_flag(member, "ok").map_err((error) => f"{error}: {member_text}")?, member_text
+    assert required_int(member, "version")? == 7, member_text
+    document = member.require("document").map_err((error) => error.message())?
+    assert required_text(document, "state")? == "checked"
     return Ok(None)
 
 
@@ -330,6 +346,22 @@ def overlay_with(binary: str, source: Path, buffer: Path, store: Path, options: 
         .map_err((error) => str(error))?
     text = decoded(outcome.stdout)
     return parse(text).map_err((error) => f"{error.message()}: stdout={text} stderr={decoded(outcome.stderr)}")
+
+
+def workspace_overlay(binary: str, root: Path, source: Path, store: Path) -> Result[JsonValue, str]:
+    """Send one member document to the workspace root's editor server and read its single JSON reply."""
+    request = JsonValue.object(
+        {"source": JsonValue.string(source.0), "buffer": JsonValue.string(source.0), "version": JsonValue.int(7)},
+    )
+    input = root.joinpath("request.jsonl")
+    write(input, json_text(request)? + "\n")?
+    stream = File.open(input.0).map_err((error) => str(error))?
+    outcome = Command.new(binary).current_dir(root.0).args(["check", "--overlay-serve", "--profile", "release"])
+        .env("INCAN_BAKERY", store.0).stdin(Stdio.from(stream)).output().map_err((error) => str(error))?
+    text = decoded(outcome.stdout)
+    if not outcome.status.success():
+        return Err(f"served overlay: stdout={text} stderr={decoded(outcome.stderr)}")
+    return parse_json(text)
 
 
 def records_run(binary: str, source: Path, store: Path, profile: str = "debug") -> Result[tuple[JsonValue, str], str]:
