@@ -4,8 +4,8 @@ use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, T
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, ClosureFrameFacts, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver,
-    FrameStorageFacts, GenericCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
-    encode_nominal_frame_atoms,
+    FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
+    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -15,7 +15,9 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames
+    let version = if frames.iter().any(|frame| !frame.demands.native_calls.is_empty()) {
+        NominalFrameVersion::NativeCall
+    } else if frames
         .iter()
         .any(|frame| !frame.demands.closures.is_empty() || !frame.demands.callable_arguments.is_empty())
     {
@@ -116,6 +118,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             FrameMemberReceiver::Local(slot) => invalid(*slot),
             FrameMemberReceiver::Token(_) => false,
         })
+        || demands.native_calls.iter().any(|call| call.result.is_some_and(invalid))
         || demands
             .closures
             .iter()
@@ -191,7 +194,40 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
                 .collect(),
         ));
     }
+    if version.has_native_calls() {
+        fields.push(Cell::List(
+            demands.native_calls.iter().map(project_native_call).collect(),
+        ));
+    }
     Ok(Cell::Tuple(fields))
+}
+
+/// Retain all checked inputs that select a metadata-derived native callable without opening its body.
+fn project_native_call(call: &NativeCallFacts) -> Cell {
+    Cell::Tuple(vec![
+        encode_incan_symbol_identity(&call.target).project(),
+        IncanType::project_list(&call.arguments),
+        call.result.project(),
+        call.start.project(),
+    ])
+}
+
+/// Restore the checked native identity before a consumer uses its signature.
+fn restore_native_call(value: Cell) -> Result<NativeCallFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace native call".into());
+    };
+    let [target, arguments, result, start] = fields.try_into().map_err(|_| "invalid namespace native call fields")?;
+    let target = restore_identity(&String::restore(target)?)?;
+    if !matches!(target.origin, incan_semantics_core::SymbolOrigin::RustCrate(_)) {
+        return Err("namespace native call must select a Rust item".into());
+    }
+    Ok(NativeCallFacts {
+        target,
+        arguments: IncanType::restore_list(arguments)?,
+        result: Option::<usize>::restore(result)?,
+        start: usize::restore(start)?,
+    })
 }
 
 /// Bind the resolved argument slot to its earlier literal closure site.
@@ -375,6 +411,14 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let native_calls = if version.has_native_calls() {
+        let Some(Cell::List(rows)) = fields.pop() else {
+            return Err("invalid namespace native call list".into());
+        };
+        rows.into_iter().map(restore_native_call).collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     let (closures, callable_arguments) = if version.has_closures() {
         let Some(Cell::List(arguments)) = fields.pop() else {
             return Err("invalid namespace callable argument list".into());
@@ -435,6 +479,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         field_tables,
         closures,
         callable_arguments,
+        native_calls,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
             taking: i64::restore_list(taking)?,
@@ -564,6 +609,7 @@ mod tests {
                 field_tables: Vec::new(),
                 closures: Vec::new(),
                 callable_arguments: Vec::new(),
+                native_calls: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],
                     taking: vec![1],
@@ -641,6 +687,29 @@ mod tests {
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
+        );
+        let target = CanonicalSymbolId {
+            kind: SemanticSourceTargetKind::Function,
+            ..incan_semantics_core::body_ir::rust_item_identity("std::env::current_exe")
+                .ok_or("test fixture has no native identity")?
+        };
+        frame.demands.native_calls.push(super::NativeCallFacts {
+            target,
+            arguments: vec![IncanType::TypeVar("T".into())],
+            result: Some(1),
+            start: 20,
+        });
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x08"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.native_calls[0].result = Some(frame.local_count);
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert_eq!(
+            decode_nominal_frames(&encoded).err().as_deref(),
+            Some("namespace demand names a local outside its authored frame")
         );
         frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
         assert_eq!(
