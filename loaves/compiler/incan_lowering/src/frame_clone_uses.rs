@@ -58,6 +58,14 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
             }
         }
         StatementKind::Assign {
+            rvalue: Rvalue::Aggregate(AggregateKind::List, elements),
+            ..
+        } => {
+            for operand in elements.iter().filter_map(|element| element.as_one()) {
+                visit(operand, OwnedCloneKind::Value);
+            }
+        }
+        StatementKind::Assign {
             rvalue: Rvalue::Use(operand @ Operand::Place(read)),
             ..
         } if read.fact == OwnershipFact::Clone => {
