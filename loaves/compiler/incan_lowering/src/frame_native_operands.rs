@@ -249,16 +249,28 @@ fn declare_stored_operand(
 ) -> Result<(), String> {
     if owned_collection(expected) && (clone || source != expected) {
         externals.extend(declare_collection_copy(source, span)?);
-    } else if let PlanType::SliceRef(elements) | PlanType::SliceMutRef(elements) = expected
-        && let Some((leaf, depth)) = list_shape(source)
-    {
+    } else if let PlanType::SliceRef(elements) | PlanType::SliceMutRef(elements) = expected {
         let mutable = matches!(expected, PlanType::SliceMutRef(_));
-        let reference = if mutable {
-            PlanType::ListMutRef(leaf, depth)
-        } else {
-            PlanType::ListRef(leaf, depth)
-        };
-        externals.push(list_slice_declaration(reference, elements, mutable, span)?);
+        match source {
+            PlanType::NativeArray(items, count) | PlanType::NativeArrayMutRef(items, count) if items == elements => {
+                externals.push(crate::array_views::array_slice_declaration(
+                    items, *count, mutable, span,
+                ));
+            }
+            PlanType::NativeArrayRef(items, count) if !mutable && items == elements => {
+                externals.push(crate::array_views::array_slice_declaration(items, *count, false, span));
+            }
+            _ => {
+                if let Some((leaf, depth)) = list_shape(source) {
+                    let reference = if mutable {
+                        PlanType::ListMutRef(leaf, depth)
+                    } else {
+                        PlanType::ListRef(leaf, depth)
+                    };
+                    externals.push(list_slice_declaration(reference, elements, mutable, span)?);
+                }
+            }
+        }
     } else if *expected == PlanType::StrRef && matches!(source, PlanType::String | PlanType::StringRef) {
         externals.push(crate::operand_borrows::string_slice_declaration(span));
     } else if *expected == PlanType::String {
