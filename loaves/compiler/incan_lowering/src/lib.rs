@@ -73,6 +73,7 @@ mod foreign_calls;
 mod formatting;
 mod frame;
 mod frame_instances;
+mod frame_list_uses;
 mod frame_runtime;
 mod frame_storage_inputs;
 mod frozen_equality;
