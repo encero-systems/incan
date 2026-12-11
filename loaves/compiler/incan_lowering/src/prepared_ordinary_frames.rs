@@ -144,7 +144,11 @@ struct RuntimeUsePrefix {
 }
 
 /// Move only declaration and worklist state into the existing runtime continuation owner.
-fn retain_declarations(prepared: PreparedLowering, inputs: &mut SourceInputs) -> UnitContinuation {
+fn retain_declarations(
+    prepared: PreparedLowering,
+    inputs: &mut SourceInputs,
+    sources: Cow<'_, [String]>,
+) -> UnitContinuation {
     Finishing {
         entry_owner: prepared.owners[prepared.entry].clone(),
         entry_file: inputs.files[prepared.entry].clone(),
@@ -155,7 +159,7 @@ fn retain_declarations(prepared: PreparedLowering, inputs: &mut SourceInputs) ->
         context: prepared.context,
         program: prepared.program,
         owners: prepared.owners,
-        sources: Cow::Owned(std::mem::take(&mut inputs.sources)),
+        sources,
         files: Cow::Owned(std::mem::take(&mut inputs.files)),
         intrinsics: prepared.intrinsics,
         closed_carrier_signatures: prepared.closed_carrier_signatures,
@@ -197,7 +201,6 @@ impl CheckedDeclarationContinuation {
             inputs.dependency_diagnostics,
             Some(&mut pending),
         )?;
-        options.sources = state.sources;
         options.files = state.files;
         options.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
         let prepared = PreparedLowering {
@@ -215,7 +218,15 @@ impl CheckedDeclarationContinuation {
             inventories,
             program: state.program,
         };
-        PreparedOrdinaryFrames::settle(prepared, options, pending, runtime_uses, original_owners, &kind)
+        PreparedOrdinaryFrames::settle(
+            prepared,
+            options,
+            Cow::Owned(state.sources),
+            pending,
+            runtime_uses,
+            original_owners,
+            &kind,
+        )
     }
 }
 
@@ -388,20 +399,45 @@ impl PreparedOrdinaryFrames {
     /// Prepare available checked declarations and suspend before resolving any missing runtime provider.
     pub fn start(
         modules: &[BodyIrModule],
+        mut inputs: SourceInputs,
+        entry: i64,
+        kind: &str,
+    ) -> Result<CheckedDeclarationAttempt, LoweringError> {
+        let sources = Cow::Owned(std::mem::take(&mut inputs.sources));
+        Self::start_with_sources(modules, inputs, sources, entry, kind)
+    }
+
+    /// Lend the checker's text until its declarations settle. A runtime continuation retains its current input.
+    pub fn start_borrowed(
+        modules: &[BodyIrModule],
         inputs: SourceInputs,
+        sources: &[String],
+        entry: i64,
+        kind: &str,
+    ) -> Result<CheckedDeclarationAttempt, LoweringError> {
+        Self::start_with_sources(modules, inputs, Cow::Borrowed(sources), entry, kind)
+    }
+
+    /// Prepare one declaration generation using its selected source owner.
+    fn start_with_sources(
+        modules: &[BodyIrModule],
+        inputs: SourceInputs,
+        sources: Cow<'_, [String]>,
         entry: i64,
         kind: &str,
     ) -> Result<CheckedDeclarationAttempt, LoweringError> {
         if !matches!(kind, "program" | "library" | "test") {
             return Err(format!("unsupported unit kind {kind}").into());
         }
-        let selected = inputs.unit(entry, kind);
+        let mut selected = inputs.unit(entry, kind);
+        selected.sources = sources.as_ref();
         let mut pending = PendingDeclarations::default();
         let prepared = prepared_lowering(modules, &selected, false, Some(&mut pending))?;
         let owner_count = prepared.owners.len();
         Self::settle(
             prepared,
             inputs,
+            sources,
             pending,
             RuntimeUsePrefix::default(),
             owner_count,
@@ -413,6 +449,7 @@ impl PreparedOrdinaryFrames {
     fn settle(
         mut prepared: PreparedLowering,
         mut inputs: SourceInputs,
+        sources: Cow<'_, [String]>,
         pending: PendingDeclarations,
         mut runtime_uses: RuntimeUsePrefix,
         original_owners: usize,
@@ -432,7 +469,7 @@ impl PreparedOrdinaryFrames {
                     &prepared.context,
                     &prepared.program,
                     &prepared.owners[start..],
-                    &inputs.sources[start..],
+                    &sources[start..],
                     &inputs.files[start..],
                     &no_emitted_frames(),
                     kind,
@@ -442,11 +479,11 @@ impl PreparedOrdinaryFrames {
             requirements = ordinary_runtime_requirements(&prepared.context, &prepared.program, &runtime_uses.uses)?;
         }
         if requirements.is_empty() {
-            let ready = Self::declare_prepared(prepared, inputs, pending, original_owners, kind)?;
+            let ready = Self::declare_prepared(prepared, inputs, &sources, pending, original_owners, kind)?;
             return Ok(CheckedDeclarationAttempt::Ready(Box::new(ready)));
         }
         let entry = prepared.entry;
-        let state = retain_declarations(prepared, &mut inputs);
+        let state = retain_declarations(prepared, &mut inputs, sources);
         Ok(CheckedDeclarationAttempt::NeedsRuntime(
             Box::new(CheckedDeclarationContinuation {
                 state,
@@ -465,6 +502,7 @@ impl PreparedOrdinaryFrames {
     fn declare_prepared(
         prepared: PreparedLowering,
         mut inputs: SourceInputs,
+        sources: &[String],
         pending: PendingDeclarations,
         original_owners: usize,
         kind: &str,
@@ -509,6 +547,7 @@ impl PreparedOrdinaryFrames {
             entry,
             kind,
             &inputs,
+            sources,
             &mut inventories.externals,
             pending,
             (&source_context, &template_constructors),
@@ -603,11 +642,11 @@ impl PreparedOrdinaryFrames {
         entry_source: usize,
         kind: &str,
         inputs: &SourceInputs,
+        sources: &[String],
         externals: &mut Vec<ExternalFunction>,
         declarations: PendingDeclarations,
         templates: (&BodyIrModule, &ConstructorIndex),
     ) -> Result<DeclaredFrames, String> {
-        let sources = &inputs.sources;
         let locations: Vec<_> = sources.iter().map(|text| SourcePositions::new(text)).collect();
         let tests = &inputs.tests;
         let emitted = no_emitted_frames();
