@@ -22,7 +22,7 @@ use crate::collections::{
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary};
 use crate::list_iteration::{frozen_dictionary_contains, list_root_place, set_constructor_source};
 use crate::list_methods::{
-    argument_place, argument_value, call_destination, lower_list_helper, shared_receiver_place,
+    argument_value, call_destination, exclusive_receiver_place, lower_list_helper, shared_receiver_place,
     static_collection_receiver,
 };
 use crate::list_values::{list_base_place, projected_element_read, value_operand};
@@ -555,7 +555,7 @@ fn clear_collection(
     let cell = static_collection_receiver(builder, arguments, true, span)?;
     let receiver = match &cell {
         Some((_, receiver)) => receiver.clone(),
-        None => argument_place(builder, arguments, 0, span)?,
+        None => exclusive_receiver_place(builder, arguments, span)?,
     };
     let ty = place_type(&builder.locals, &receiver);
     let reference = borrow_collection(builder, &receiver, true, span)?;
@@ -637,7 +637,7 @@ fn collection_insert_method(
             persist_static_value(builder, &global, receiver, span)?;
         }
         None => {
-            let receiver = argument_place(builder, arguments, 0, span)?;
+            let receiver = exclusive_receiver_place(builder, arguments, span)?;
             insert_collection(builder, &receiver, operands, span)?;
         }
     }

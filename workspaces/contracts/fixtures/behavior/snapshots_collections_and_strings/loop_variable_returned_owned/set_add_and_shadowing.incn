@@ -1,4 +1,4 @@
-# Former case set_add_and_shadowing: Set.add deduplicates repeated values, and a user function named set is called instead of the constructor (#963, #951)
+# Former case set_add_and_shadowing: indexed writes, deduplication and constructor shadowing (#963, #951, #4329)
 
 def set(values: List[str]) -> int:
     """Return the input cardinality without invoking the collection constructor."""
@@ -11,3 +11,9 @@ pub def main() -> None:
     seen.add("value")
     println(len(seen))
     println(set(["alpha", "beta", "beta"]))
+    mut groups: dict[str, Set[int]] = {"held": Set(), "other": Set()}
+    groups["held"].add(1)
+    assert 1 in groups["held"]
+    assert 1 not in groups["other"]
+    groups["held"].clear()
+    assert 1 not in groups["held"]
