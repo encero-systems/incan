@@ -6,8 +6,9 @@
 #   typed sequences agree
 
 from std import db
-from std.data import BatchLimits, Change, DataError, RecordSet
+from std.data import BatchLimits, Change, DataError, RecordSet, RecordSource, ResumePosition, SourceStatus
 from std.datetime.runtime import Duration
+from std.primitives.crumb import operation_budget
 
 
 pub model Page:
@@ -15,7 +16,7 @@ pub model Page:
     pub number: int
 
 
-async def main() -> Result[None, str]:
+def main() -> Result[None, str]:
     """Exercise bounded scan delivery, snapshot handoff, resume and policy release."""
     database = db.memory()
     store = database.acquire().map_err(describe_db)?
@@ -35,19 +36,28 @@ async def main() -> Result[None, str]:
 
     table = view.table(pages).map_err(describe_db)?
     mut stream = table.snapshot_then_changes().map_err((error) => error.message())?
+    assert stream.position() is None
     mut update = view.begin().map_err(describe_db)?
     update.put(pages, alpha, Page(name="alpha", number=3)).map_err(describe_db)?
     _ = update.commit().map_err(describe_db)?
-    first = (await stream.batches(BatchLimits(records=2, bytes=8192))).map_err((error) => error.message())?
-    saved = match first:
+    first, waiting = stream.poll_batch(BatchLimits(records=2, bytes=8192)).map_err((error) => error.message())?
+    assert not waiting
+    batch = match first:
+        Some(found) => found
         None => return Err("initial selection is missing")
-        Some(batch) =>
-            assert batch.record_count == 2
-            assert not batch.records[0].ends_transaction and batch.records[1].ends_transaction
-            assert batch.records[0].transaction == batch.records[1].transaction
-            batch.records[1].position
-    mut resumed = table.changes(saved)
-    changed = (await resumed.next()).map_err((error) => error.message())?
+    assert batch.record_count == 2
+    assert not batch.records[0].ends_transaction and batch.records[1].ends_transaction
+    assert batch.records[0].transaction == batch.records[1].transaction
+    saved = batch.records[1].position
+    json = saved.to_json().map_err((error) => error.message())?
+    restored = ResumePosition.from_json(json).map_err((error) => error.message())?
+    assert restored == saved
+    mut budget = operation_budget().map_err((error) => error.detail)?
+    crumb = saved.to_crumb(budget).map_err((error) => error.detail)?
+    assert ResumePosition.from_crumb(crumb, budget).map_err((error) => error.detail)? == saved
+
+    mut resumed = table.changes(restored)
+    changed = resumed.poll().map_err((error) => error.message())?.value
     match changed:
         Some(event) =>
             assert event.ends_transaction and event.position.revision > saved.revision
@@ -56,10 +66,11 @@ async def main() -> Result[None, str]:
                     assert key == alpha.identity() and previous.number == 1 and value.number == 3
                 _ => return Err("expected one update and its previous value")
         None => return Err("updated record is missing")
+    assert resumed.poll().map_err((error) => error.message())?.status == SourceStatus.Waiting
 
     view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(describe_db)?
     mut expired = table.changes(saved)
-    match await expired.next():
+    match expired.poll():
         Err(DataError.HistoryGap(requested, Some(oldest))) =>
             assert requested == saved and oldest.revision > saved.revision
         _ => return Err("expired progress did not return a history gap")
@@ -67,15 +78,15 @@ async def main() -> Result[None, str]:
     return Ok(None)
 
 
-def assert_scan(records: RecordSet[Page]) -> Result[None, str]:
+def assert_scan[S with RecordSource[Page]](records: RecordSet[Page, S]) -> Result[None, str]:
     """Require byte refusal and replay through separately leased ordered traversals."""
     assert records.capabilities().replayable
-    mut tiny = records.batches(BatchLimits(records=1, bytes=1))
+    mut tiny = records.batches(BatchLimits(records=1, bytes=1)).map_err((error) => error.message())?
     match tiny.__next__():
         Err(DataError.Limit(_)) => pass
         _ => return Err("a non-fitting record did not return a limit")
     for _ in range(2):
-        mut batches = records.batches(BatchLimits(records=1, bytes=8192))
+        mut batches = records.batches(BatchLimits(records=1, bytes=8192)).map_err((error) => error.message())?
         mut numbers: list[int] = []
         while let Some(batch) = batches.__next__().map_err((error) => error.message())?:
             assert batch.record_count == 1 and batch.decoded_bytes > 0 and batch.decoded_bytes <= 8192

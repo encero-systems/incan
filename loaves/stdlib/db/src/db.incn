@@ -29,13 +29,13 @@ from std.primitives.crumb.encoding_buffer import EncodingBuffer
 from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
 from std.primitives.crumb.typed_cells import as_crumb, model_key
 from std.primitives.crumb.typed_schema import RowCompatibility
-from std.primitives.crumb.typed_value import decode_view, descriptor_hash, encode_bytes, model_description
+from std.primitives.crumb.typed_value import decode_view, describe, descriptor_hash, encode_bytes
 from std.primitives.hex import hexlify
 from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedFile, MappedView
 from crate.schema import check_descriptor, descriptor_bytes
-from crate.sequences import scan as scan_records
+from crate.sequences import Scan, scan as scan_records
 pub from crate.sequences import Table
 
 
@@ -148,6 +148,11 @@ pub model Family[T]:
     pub def descriptor(self) -> Description:
         """Return the checked model description associated with this family handle."""
         return self.model_descriptor
+
+
+    pub def shape(self) -> ShapeInfo:
+        """Return the checked model shape used to plan reconstruction for this family."""
+        return self.model_shape
 
 
 model RecordIdState[M]:
@@ -391,8 +396,8 @@ pub model View:
     pub def table[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[Table[T], DbError]:
         """Bind a typed family to this view's continuing record source."""
         check_store(self.identity, family.store_identity(), "table", family.name())?
-        selected = self.snapshot()?
-        selected.admit_family(selected.selected("table")?, family)?
+        selected = snapshot_store(self.root, self.name).map_err((error) => store_error("table", error))?
+        check_family(selected, family)?
         mut budget = operation_budget().map_err((error) => codec_error("table", family.name(), error))?
         shape = descriptor_hash(family.descriptor(), budget).map_err((error) => codec_error("table", family.name(), error))?
         source = self.identity + ":" + hexlify(self.name.encode("utf-8")) + ":" + family.namespace() + ":" + shape
@@ -464,7 +469,7 @@ pub model Snapshot:
         self.admit_family(selected, family)?
         return read_selected(selected, key, record, self.compatibility)
 
-    pub def scan[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[RecordSet[T], DbError]:
+    pub def scan[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[RecordSet[T, Scan[T]], DbError]:
         """Lend this leased selection to a lazy, replayable ordered family scan."""
         check_store(self.identity, family.store_identity(), "scan", family.name())?
         selected = self.selected("scan")?
@@ -995,7 +1000,7 @@ def family_for[T with (Reconstruct, Walk)](identity: str, name: str) -> Result[F
         return Err(failure(DbFailure.Scope, "family", name))
     mut budget = operation_budget().map_err((error) => codec_error("family", name, error))?
     shape = ShapeInfo.of[T]()
-    descriptor = model_description(shape, budget).map_err((error) => codec_error("family", name, error))?
+    descriptor = describe[T](budget).map_err((error) => codec_error("family", name, error))?
     return Ok(Family.capture(FamilyState[T](
         store=identity, label=name, prefix=hexlify(name.encode("utf-8")),
         model_descriptor=descriptor, model_shape=shape,
@@ -1066,7 +1071,7 @@ def validate_schema[T](
 ) -> Result[None, DbError]:
     """Confirm that the declared model and the requested model are compatible."""
     mut budget = operation_budget().map_err((error) => codec_error("family", family.name(), error))?
-    return check_descriptor(data, family.model_shape, budget, compatibility).map_err(
+    return check_descriptor(data, family.shape(), budget, compatibility).map_err(
         (error) => DbError(kind=DbFailure.Schema, operation="family", object=family.name(), cause=Some(error)),
     )
 

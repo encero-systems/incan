@@ -2,6 +2,7 @@
 
 import collections
 import data
+import position
 import ordinal_adapters
 import graph
 import hash._core as hash_core
