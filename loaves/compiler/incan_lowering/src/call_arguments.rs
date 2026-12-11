@@ -229,6 +229,72 @@ pub fn has_defaulted_slots(binding: &ArgumentBinding) -> bool {
     }
 }
 
+/// Whether a closed direct source call materializes a text literal for its checked input ABI.
+/// The call site owns this dependency even when a later assertion uses the same runtime function.
+pub(crate) fn local_call_owns_literal_text<'a>(
+    declarations: impl Fn(&incan_semantics_core::CanonicalSymbolId) -> Option<&'a Body>,
+    callee: &incan_semantics_core::body_ir::Callee,
+    elements: &[ArgumentElement],
+) -> bool {
+    use incan_semantics_core::IncanPrimitiveType;
+    use incan_semantics_core::body_ir::{CallableTarget, Callee};
+
+    let Callee::Function(CallableTarget::Named(target)) = callee else {
+        return false;
+    };
+    if target.builtin.is_some()
+        || target.receiver_type.is_some()
+        || !target.type_args.is_empty()
+        || has_defaulted_slots(&target.binding)
+    {
+        return false;
+    }
+    let Some(bindings) = target.binding.slot_arguments() else {
+        return false;
+    };
+    if elements.len() != bindings.len()
+        || !elements.iter().any(|element| {
+            matches!(
+                element.as_one(),
+                Some(SourceOperand::Constant(
+                    SourceConstant::Str(_) | SourceConstant::FrozenStr(_)
+                ))
+            )
+        })
+    {
+        return false;
+    }
+    let Some(body) = target.canonical.as_ref().and_then(declarations) else {
+        return false;
+    };
+    body.type_parameters.is_empty()
+        && body.params.len() == bindings.len()
+        && elements.iter().zip(bindings).any(|(argument, binding)| {
+            let Some(parameter) = body.params.get(binding.slot) else {
+                return false;
+            };
+            if parameter.ty != IncanType::Primitive(IncanPrimitiveType::Str)
+                || parameter.kind != IncanCallableParamKind::Normal
+                || parameter.mutable
+                || parameter.native_owned
+            {
+                return false;
+            }
+            matches!(
+                (parameter.input_access, argument.as_one()),
+                (
+                    IncanInputAccess::Inferred | IncanInputAccess::InferredShared,
+                    Some(SourceOperand::Constant(
+                        SourceConstant::Str(_) | SourceConstant::FrozenStr(_)
+                    )),
+                ) | (
+                    IncanInputAccess::Owned,
+                    Some(SourceOperand::Constant(SourceConstant::Str(_)))
+                )
+            )
+        })
+}
+
 /// How a call fills its declared slots: an offset past a separately lowered receiver, owned collection slots, a
 /// positional reading of an unresolved binding, and the callee's source input accesses.
 #[derive(Clone, Debug, Default)]
