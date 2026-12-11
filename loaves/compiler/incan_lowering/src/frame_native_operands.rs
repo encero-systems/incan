@@ -27,28 +27,32 @@ pub(crate) fn checked_native_operands(
                 Some(slots) => slots.get(index)?.slot,
                 None => index,
             };
-            let argument = argument.as_one()?;
-            let (value, fields) = match argument {
-                Operand::Place(read) => {
-                    if matches!(read.fact, OwnershipFact::Copy | OwnershipFact::Unknown) {
-                        return None;
-                    }
-                    let slot = read.place.local_id()?.index();
-                    let clone = matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow);
-                    (
-                        CheckedTextInput::Local { slot, clone },
-                        checked_collection_fields(&read.place)?,
-                    )
-                }
-                _ => (checked_text_input(argument), Vec::new()),
-            };
-            (value != CheckedTextInput::Other).then_some(NativeOperandFacts {
-                parameter,
-                value,
-                fields,
-            })
+            checked_operand(parameter, argument.as_one()?)
         })
         .collect()
+}
+
+/// Lend a literal or canonical storage path and its checked copy authority to one typed boundary.
+pub(crate) fn checked_operand(parameter: usize, argument: &Operand) -> Option<NativeOperandFacts> {
+    let (value, fields) = match argument {
+        Operand::Place(read) => {
+            if matches!(read.fact, OwnershipFact::Copy | OwnershipFact::Unknown) {
+                return None;
+            }
+            let slot = read.place.local_id()?.index();
+            let clone = matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow);
+            (
+                CheckedTextInput::Local { slot, clone },
+                checked_collection_fields(&read.place)?,
+            )
+        }
+        _ => (checked_text_input(argument), Vec::new()),
+    };
+    (value != CheckedTextInput::Other).then_some(NativeOperandFacts {
+        parameter,
+        value,
+        fields,
+    })
 }
 
 /// Declare the effects of each written operand before publishing the call's linkage signature.
@@ -64,26 +68,38 @@ pub(crate) fn declare_native_operands(
         let expected = parameters
             .get(input.parameter)
             .ok_or("checked native operand lost its declared parameter slot")?;
-        match input.value {
-            CheckedTextInput::Other => {}
-            CheckedTextInput::Literal | CheckedTextInput::Frozen => {
-                declare_literal_operand(frame, input.value, expected, intrinsics, span, externals)?;
-            }
-            CheckedTextInput::Local { slot, clone } => {
-                if !owned_collection(expected)
-                    && !matches!(
-                        expected,
-                        PlanType::String | PlanType::StrRef | PlanType::SliceRef(_) | PlanType::SliceMutRef(_)
-                    )
-                {
-                    continue;
-                }
-                let source = selected_field_type(frame, slot, &input.fields, intrinsics)?;
-                declare_stored_operand(clone, &source, expected, span, externals)?;
-            }
-        }
+        declare_retained_operand(frame, input, expected, intrinsics, span, externals)?;
     }
     Ok(())
+}
+
+/// Publish preparation for an operand once its exact ABI is available, before the owning call.
+pub(crate) fn declare_retained_operand(
+    frame: &FrameSelection<'_>,
+    input: &NativeOperandFacts,
+    expected: &PlanType,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    match input.value {
+        CheckedTextInput::Other => Ok(()),
+        CheckedTextInput::Literal | CheckedTextInput::Frozen => {
+            declare_literal_operand(frame, input.value, expected, intrinsics, span, externals)
+        }
+        CheckedTextInput::Local { slot, clone } => {
+            if !owned_collection(expected)
+                && !matches!(
+                    expected,
+                    PlanType::String | PlanType::StrRef | PlanType::SliceRef(_) | PlanType::SliceMutRef(_)
+                )
+            {
+                return Ok(());
+            }
+            let source = selected_field_type(frame, slot, &input.fields, intrinsics)?;
+            declare_stored_operand(clone, &source, expected, span, externals)
+        }
+    }
 }
 
 /// Select the allocation or loan that the checked literal's exact parameter boundary performs.

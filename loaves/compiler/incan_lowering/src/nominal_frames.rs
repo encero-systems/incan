@@ -11,8 +11,8 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
-    CloneCallFacts, ClosureBranch, CollectionCallFacts, ExternalUseOrder, FrameFormatFacts, FrameMemberRead,
-    FrameMemberReceiver, NativeCallFacts, NominalFrameFacts, OwnedCloneFacts,
+    CheckedTextInput, CloneCallFacts, ClosureBranch, CollectionCallFacts, ExternalUseOrder, FrameFormatFacts,
+    FrameMemberRead, FrameMemberReceiver, NativeCallFacts, NominalFrameFacts, OwnedCloneFacts,
 };
 
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
@@ -170,6 +170,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     Runtime(&'static str),
     /// An exact checked call whose linkage can depend on its destination and argument contract.
     Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
+    /// Checked inputs assigned to a canonical constructor's fields.
+    Constructor(NativeCallFacts),
     /// Checked collection operation and the slot that determines its native declaration.
     Collection(CollectionCallFacts),
     /// Checked plain-local clone whose native carrier is selected after closing its receiver.
@@ -228,6 +230,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             });
             if let Some(call) = crate::frame_collection_uses::checked_hash_literal(statement) {
                 visit(DeclaredFrameInput::Collection(call), start);
+            }
+            if let Some(constructor) = crate::frame_source_operands::checked_constructor_inputs(statement) {
+                visit(DeclaredFrameInput::Constructor(constructor), start);
             }
             if let Some(list) =
                 crate::frame_collection_uses::checked_collection_call(body, statement, taking, &mut cursors)
@@ -445,7 +450,7 @@ fn visit_block<'a>(
                     &mut |statement, _| match &statement.kind {
                         StatementKind::Call { callee, args, .. }
                             if selected_native_call(callee, args).is_some()
-                                || crate::strings::CheckedTextHelper::for_call(callee).is_some() =>
+                                || crate::strings::CheckedTextHelper::for_call(callee, args).is_some() =>
                         {
                             visit(statement, true);
                         }
@@ -582,8 +587,17 @@ pub(crate) fn native_call(
         Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
             crate::frame_native_operands::checked_native_operands(&call.binding, args)
         }
+        Callee::Function(CallableTarget::Named(call)) if direct_source_operands(call) => {
+            crate::frame_native_operands::checked_native_operands(&call.binding, args)
+                .into_iter()
+                .filter(|input| matches!(input.value, CheckedTextInput::Local { .. }))
+                .collect()
+        }
         _ => Vec::new(),
     };
+    if matches!(target.origin, SymbolOrigin::Module(_)) && operands.is_empty() {
+        return None;
+    }
     Some(NativeCallFacts {
         target: target.clone(),
         arguments: arguments.to_vec(),
@@ -606,7 +620,7 @@ fn selected_native_call<'a>(
             let compiled = matches!(target.origin, SymbolOrigin::Package { .. })
                 && call.type_args.is_empty()
                 && (call.receiver_type.is_none() || call.trait_arguments.is_none());
-            if call.direct_call_id.is_some() || !(metadata || compiled) {
+            if !(direct_source_operands(call) || call.direct_call_id.is_none() && (metadata || compiled)) {
                 return None;
             }
             (target, call.type_args.as_slice(), None)
@@ -615,6 +629,18 @@ fn selected_native_call<'a>(
         _ => return None,
     };
     Some((target, arguments, receiver))
+}
+
+/// Lend checked positional storage for an ordinary source call with every input supplied.
+fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTarget) -> bool {
+    call.canonical.as_ref().is_some_and(|identity| {
+        matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+            && identity.kind == SemanticSourceTargetKind::Function
+    }) && call.builtin.is_none()
+        && call.receiver_type.is_none()
+        && call.type_args.is_empty()
+        && call.binding.slot_arguments().is_some()
+        && !crate::call_arguments::has_defaulted_slots(&call.binding)
 }
 
 /// Lend the whole receiver eligible to call a compiled method with its original declaration ABI.
@@ -729,6 +755,10 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     DeclaredFrameInput::OwnedClone(clone) => {
                         order_external(ExternalUseOrder::OwnedClone, start);
                         owned_clones.push(clone);
+                    }
+                    DeclaredFrameInput::Constructor(call) => {
+                        order_external(ExternalUseOrder::Native, start);
+                        native_calls.push(call);
                     }
                     DeclaredFrameInput::Call(callee, args, destination) => {
                         match checked_native_use(callee, args) {

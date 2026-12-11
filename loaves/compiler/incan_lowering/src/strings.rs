@@ -2,7 +2,9 @@
 
 use incan_lang::lang::surface::string_methods::StringMethodId;
 use incan_mir_plan_native::{ExternalFunction, ListLeaf, Operand, Place, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{BuiltinMethodId, Callee, HelperOp};
+use incan_semantics_core::body_ir::{
+    ArgumentElement, BuiltinMethodId, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
+};
 
 use crate::frame::{Builder, external_call, temporary};
 use crate::lists::is_list;
@@ -15,6 +17,8 @@ enum CheckedTextOperation {
     Helper(HelperOp),
     /// A prefix or suffix predicate on checked text.
     Predicate(StringMethodId),
+    /// String splitting, with a second borrowed parameter only for an explicit separator.
+    Split { separator: bool },
 }
 
 /// The ordinary borrowed ABI for one checker-selected text operation.
@@ -134,6 +138,18 @@ const CHECKED_TEXT_HELPERS: &[CheckedTextHelper] = &[
         result: PlanType::Bool,
         parameters: 2,
     },
+    CheckedTextHelper {
+        operation: CheckedTextOperation::Split { separator: false },
+        path: "incan_native_runtime::split_default_text",
+        result: PlanType::List(ListLeaf::Str, 1),
+        parameters: 1,
+    },
+    CheckedTextHelper {
+        operation: CheckedTextOperation::Split { separator: true },
+        path: "incan_native_runtime::split_text",
+        result: PlanType::List(ListLeaf::Str, 1),
+        parameters: 2,
+    },
 ];
 
 impl CheckedTextHelper {
@@ -143,8 +159,9 @@ impl CheckedTextHelper {
     }
 
     /// Resolve text methods and intrinsic operations only from the checked callee.
-    pub(crate) fn for_call(callee: &Callee) -> Option<&'static Self> {
-        match callee {
+    pub(crate) fn for_call(callee: &Callee, arguments: &[ArgumentElement]) -> Option<&'static Self> {
+        let selected = match callee {
+            Callee::Helper(HelperOp::StrSplit) => return Self::for_split(arguments),
             Callee::Helper(operation) => Self::for_operation(*operation),
             Callee::Method(target) => match target.builtin_operation()? {
                 BuiltinMethodId::Str(method) | BuiltinMethodId::FrozenStr(method) => {
@@ -153,7 +170,21 @@ impl CheckedTextHelper {
                 _ => None,
             },
             _ => None,
-        }
+        }?;
+        (arguments.len() == selected.arity() && arguments.iter().all(|argument| argument.as_one().is_some()))
+            .then_some(selected)
+    }
+
+    /// Resolve the separator from its checked operand and retain the same borrowed signature for both stages.
+    pub(crate) fn for_split(arguments: &[ArgumentElement]) -> Option<&'static Self> {
+        let separator = match arguments {
+            [receiver] if receiver.as_one().is_some() => false,
+            [receiver, separator] if receiver.as_one().is_some() => {
+                !matches!(separator.as_one()?, SourceOperand::Constant(SourceConstant::None))
+            }
+            _ => return None,
+        };
+        Self::select(CheckedTextOperation::Split { separator })
     }
 
     /// Borrow the declaration of this checked operation from the shared text ABI table.
@@ -174,6 +205,11 @@ impl CheckedTextHelper {
     /// Number of checked text operands borrowed by this operation.
     pub(crate) fn arity(&self) -> usize {
         self.parameters
+    }
+
+    /// Lend the owned or scalar result of the selected runtime call.
+    pub(crate) fn result(&self) -> &PlanType {
+        &self.result
     }
 
     /// Declare the borrowed text arguments before their lowering can request the helper.

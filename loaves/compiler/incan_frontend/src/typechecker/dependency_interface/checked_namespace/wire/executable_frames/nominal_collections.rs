@@ -63,6 +63,10 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             ..
         } => 17,
         CollectionCallKind::Concatenate { .. } => 18,
+        CollectionCallKind::Read {
+            operation: CheckedSequenceRead::BorrowText(_),
+            ..
+        } => 19,
     };
     let mut row = vec![
         tag.project(),
@@ -107,7 +111,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
                 .map(|&input| project_text_inputs(input, None))
                 .collect(),
             CollectionCallKind::Read {
-                operation: CheckedSequenceRead::Index(input),
+                operation: CheckedSequenceRead::Index(input) | CheckedSequenceRead::BorrowText(input),
                 ..
             } => vec![project_text_inputs(input, None)],
             CollectionCallKind::Concatenate { inputs } => vec![project_text_inputs(inputs[0], Some(inputs[1]))],
@@ -221,7 +225,7 @@ pub(super) fn restore_collection_call(
             std::mem::take(&mut inputs),
             item.take(),
         )?),
-        16 if version.has_sequence_reads() => {
+        16 | 19 if version.has_sequence_reads() && (tag == 16 || version.has_source_boundaries()) => {
             let [entry] = std::mem::take(&mut inputs)
                 .try_into()
                 .map_err(|_| "invalid collection index read arity")?;
@@ -231,7 +235,11 @@ pub(super) fn restore_collection_call(
             }
             CollectionCallKind::Read {
                 fields: std::mem::take(&mut selectors),
-                operation: CheckedSequenceRead::Index(index),
+                operation: if tag == 19 {
+                    CheckedSequenceRead::BorrowText(index)
+                } else {
+                    CheckedSequenceRead::Index(index)
+                },
             }
         }
         17 if version.has_sequence_reads() => CollectionCallKind::Read {

@@ -2,7 +2,8 @@
 
 use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    Body, Callee, HelperOp, Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
+    Body, Callee, FormatPart, FormatStyle, HelperOp, Operand, OwnershipFact, PlaceElem, Rvalue, Statement,
+    StatementKind,
 };
 use internal_models_native::namespace_nominal_records::{
     CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
@@ -21,8 +22,8 @@ use crate::slice_inputs::{slice_element, slice_element_declaration, viewed_list_
 
 /// Visit operands that materialize an indexed element or slice before the statement's own operation.
 pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retain: impl FnMut(CollectionCallFacts)) {
-    let mut visit = |operand| {
-        if let Some(read) = selected_read(operand, statement.span.start) {
+    let mut visit = |operand, text_input| {
+        if let Some(read) = selected_read(operand, statement.span.start, text_input) {
             retain(read);
         }
     };
@@ -30,15 +31,29 @@ pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retai
         StatementKind::Assign {
             rvalue: Rvalue::Use(value) | Rvalue::UnaryOp(_, value),
             ..
-        } => visit(value),
+        } => visit(value, false),
         StatementKind::Assign {
             rvalue: Rvalue::BinaryOp(_, left, right),
             ..
         } => {
-            visit(left);
-            visit(right);
+            visit(left, false);
+            visit(right, false);
         }
-        StatementKind::Return { value: Some(value) } if body.returned_view.is_none() => visit(value),
+        StatementKind::Assign {
+            rvalue: Rvalue::Format(parts),
+            ..
+        } => {
+            for part in parts {
+                if let FormatPart::Expr {
+                    operand,
+                    style: FormatStyle::Display,
+                } = part
+                {
+                    visit(operand, false);
+                }
+            }
+        }
+        StatementKind::Return { value: Some(value) } if body.returned_view.is_none() => visit(value, false),
         StatementKind::Call {
             callee: Callee::Helper(HelperOp::ListConcat),
             args,
@@ -47,7 +62,14 @@ pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retai
             for value in args.iter().filter_map(|argument| argument.as_one()) {
                 if matches!(value, Operand::Place(read) if matches!(read.place.projection.last(), Some(PlaceElem::Slice { .. })))
                 {
-                    visit(value);
+                    visit(value, false);
+                }
+            }
+        }
+        StatementKind::Call { callee, args, .. } => {
+            if let Some(helper) = crate::strings::CheckedTextHelper::for_call(callee, args) {
+                for value in args.iter().take(helper.arity()).filter_map(|arg| arg.as_one()) {
+                    visit(value, true);
                 }
             }
         }
@@ -56,7 +78,7 @@ pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retai
 }
 
 /// Retain a value read with one final index or slice and a canonical nominal prefix.
-fn selected_read(operand: &Operand, start: usize) -> Option<CollectionCallFacts> {
+fn selected_read(operand: &Operand, start: usize, text_input: bool) -> Option<CollectionCallFacts> {
     let Operand::Place(read) = operand else {
         return None;
     };
@@ -70,7 +92,12 @@ fn selected_read(operand: &Operand, start: usize) -> Option<CollectionCallFacts>
             if prefix.is_empty() && read.fact == OwnershipFact::Move && read.last_use {
                 return None;
             }
-            CheckedSequenceRead::Index(checked_text_input(key))
+            let key = checked_text_input(key);
+            if text_input && read.fact == OwnershipFact::Borrow {
+                CheckedSequenceRead::BorrowText(key)
+            } else {
+                CheckedSequenceRead::Index(key)
+            }
         }
         PlaceElem::Slice { .. } => CheckedSequenceRead::Slice,
         _ => return None,
@@ -112,16 +139,27 @@ pub(crate) fn declare_sequence_read(
                 externals.push(crate::list_values::list_range_declaration(leaf, depth, span));
             }
         }
-        CheckedSequenceRead::Index(key) => {
+        CheckedSequenceRead::Index(key) | CheckedSequenceRead::BorrowText(key) => {
+            let borrows_text = matches!(operation, CheckedSequenceRead::BorrowText(_));
             if let Some(element) = slice_element(&storage) {
                 externals.push(slice_element_declaration(&element, span)?);
-                if element == PlanType::String {
+                if element == PlanType::String && !borrows_text {
                     externals.push(FrameRuntimeCall::CloneText.declare(span));
                 }
             } else if let Some((leaf, depth)) = list_shape(&storage) {
                 let element = list_element(&leaf, depth);
-                externals.push(CollectionPoll::Item(element).declare(&storage, span)?);
-            } else {
+                if borrows_text && element == PlanType::String {
+                    externals.push(list_slice_declaration(
+                        PlanType::ListRef(leaf, depth),
+                        std::slice::from_ref(&element),
+                        false,
+                        span,
+                    )?);
+                    externals.push(slice_element_declaration(&element, span)?);
+                } else {
+                    externals.push(CollectionPoll::Item(element).declare(&storage, span)?);
+                }
+            } else if !borrows_text {
                 declare_dictionary_read(frame, storage, key, intrinsics, span, externals)?;
             }
         }

@@ -5,8 +5,8 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_ide
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, ClosureBranch, ClosureFrameFacts,
     CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts,
-    GenericCallFacts, NativeCallFacts, NativeOperandFacts, NominalFrameFacts, NominalFrameVersion,
-    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
+    encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -16,11 +16,32 @@ use super::field;
 mod collections;
 use collections::{project_collection_call, project_external_order, restore_collection_call, restore_external_order};
 
+#[path = "nominal_native_calls.rs"]
+mod native_calls;
+use native_calls::{project_native_call, restore_native_call};
+
 const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .native_calls
+            .iter()
+            .any(NativeCallFacts::uses_source_boundary)
+            || frame.demands.collection_calls.iter().any(|call| {
+                matches!(
+                    call.kind,
+                    CollectionCallKind::Read {
+                        operation: CheckedSequenceRead::BorrowText(_),
+                        ..
+                    }
+                )
+            })
+    }) {
+        NominalFrameVersion::SourceBoundaries
+    } else if frames.iter().any(|frame| {
         !frame.demands.owned_clones.is_empty()
             || frame.demands.collection_calls.iter().any(|call| {
                 matches!(
@@ -242,7 +263,8 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(&call.kind, CollectionCallKind::Method(method) if method.result.is_some_and(invalid)
                     || method.inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
                 || matches!(call.kind, CollectionCallKind::Read {
-                    operation: CheckedSequenceRead::Index(CheckedTextInput::Local { slot, .. }), ..
+                    operation: CheckedSequenceRead::Index(CheckedTextInput::Local { slot, .. })
+                        | CheckedSequenceRead::BorrowText(CheckedTextInput::Local { slot, .. }), ..
                 } if invalid(slot))
                 || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
                     inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
@@ -398,96 +420,6 @@ fn restore_clone_call(value: Cell) -> Result<CloneCallFacts, String> {
         trait_slot,
         checked_slot,
         start: usize::restore(start)?,
-    })
-}
-
-/// Retain all checked inputs that select a metadata-derived native callable without opening its body.
-fn project_native_call(call: &NativeCallFacts, version: NominalFrameVersion) -> Cell {
-    let mut fields = vec![
-        encode_incan_symbol_identity(&call.target).project(),
-        IncanType::project_list(&call.arguments),
-        call.result.project(),
-        call.start.project(),
-    ];
-    if version.has_compiled_methods() {
-        fields.push(call.receiver.project());
-    }
-    if version.has_native_operands() {
-        fields.push(Cell::List(call.operands.iter().map(project_native_operand).collect()));
-    }
-    Cell::Tuple(fields)
-}
-
-/// Restore the checked native identity before a consumer uses its signature.
-fn restore_native_call(value: Cell, version: NominalFrameVersion) -> Result<NativeCallFacts, String> {
-    let Cell::Tuple(mut fields) = value else {
-        return Err("invalid namespace native call".into());
-    };
-    let operands = if version.has_native_operands() {
-        let Some(Cell::List(operands)) = fields.pop() else {
-            return Err("invalid namespace native call operands".into());
-        };
-        operands
-            .into_iter()
-            .map(restore_native_operand)
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
-    let receiver = if version.has_compiled_methods() {
-        Option::<usize>::restore(fields.pop().ok_or("missing namespace native receiver")?)?
-    } else {
-        None
-    };
-    let [target, arguments, result, start] = fields.try_into().map_err(|_| "invalid namespace native call fields")?;
-    let target = restore_identity(&String::restore(target)?)?;
-    if !(matches!(target.origin, incan_semantics_core::SymbolOrigin::RustCrate(_))
-        || version.has_compiled_calls() && matches!(target.origin, incan_semantics_core::SymbolOrigin::Package { .. }))
-    {
-        return Err("namespace native call must select an admitted native item".into());
-    }
-    if receiver.is_some() && !matches!(target.origin, incan_semantics_core::SymbolOrigin::Package { .. }) {
-        return Err("namespace native receiver must select a compiled Loaf method".into());
-    }
-    if !operands.is_empty() && !matches!(target.origin, incan_semantics_core::SymbolOrigin::RustCrate(_)) {
-        return Err("namespace native operand must select a Rust item".into());
-    }
-    Ok(NativeCallFacts {
-        target,
-        arguments: IncanType::restore_list(arguments)?,
-        receiver,
-        result: Option::<usize>::restore(result)?,
-        operands,
-        start: usize::restore(start)?,
-    })
-}
-
-/// Write a selected Rust argument without serializing its executable expression.
-fn project_native_operand(operand: &NativeOperandFacts) -> Cell {
-    Cell::Tuple(vec![
-        operand.parameter.project(),
-        collections::project_text_input(operand.value),
-        collections::project_fields(&operand.fields),
-    ])
-}
-
-/// Read a Rust argument's retained slot, ownership and canonical storage path.
-fn restore_native_operand(value: Cell) -> Result<NativeOperandFacts, String> {
-    let Cell::Tuple(fields) = value else {
-        return Err("invalid namespace native operand".into());
-    };
-    let [parameter, value, fields] = fields
-        .try_into()
-        .map_err(|_| "invalid namespace native operand fields")?;
-    let value = collections::restore_text_input(value)?;
-    let fields = collections::restore_fields(fields)?;
-    if !fields.is_empty() && !matches!(value, CheckedTextInput::Local { .. }) {
-        return Err("native operand field path has no checked local".into());
-    }
-    Ok(NativeOperandFacts {
-        parameter: usize::restore(parameter)?,
-        value,
-        fields,
     })
 }
 
@@ -1257,17 +1189,19 @@ mod tests {
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
         );
-        frame.demands.native_calls[0].operands.push(super::NativeOperandFacts {
-            parameter: 0,
-            value: super::CheckedTextInput::Local { slot: 1, clone: true },
-            fields: vec![super::FrameFieldRead {
-                name: "items".into(),
-                identity: CanonicalSymbolId {
-                    kind: SemanticSourceTargetKind::Field,
-                    ..frame.canonical.clone()
-                },
-            }],
-        });
+        frame.demands.native_calls[0].operands.push(
+            internal_models_native::namespace_nominal_records::NativeOperandFacts {
+                parameter: 0,
+                value: super::CheckedTextInput::Local { slot: 1, clone: true },
+                fields: vec![super::FrameFieldRead {
+                    name: "items".into(),
+                    identity: CanonicalSymbolId {
+                        kind: SemanticSourceTargetKind::Field,
+                        ..frame.canonical.clone()
+                    },
+                }],
+            },
+        );
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x13"));
         assert_eq!(

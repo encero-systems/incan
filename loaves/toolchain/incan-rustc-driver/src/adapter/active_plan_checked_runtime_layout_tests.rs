@@ -67,6 +67,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    mut total = 0\n    for value in input.values:\n        total += value\n    return total\n\n",
         "pub def first_item(input: Snapshot) -> int:\n    return input.values[0]\n\n",
         "pub def first_items(input: Snapshot) -> List[int]:\n    return input.values[:1] + [0]\n",
+        "\npub def own_items(items: List[int]) -> Snapshot:\n    return Snapshot(values=items)\n\n",
+        "pub def local_items() -> int:\n    items = [1, 2]\n    return sum_items(items)\n\n",
+        "pub def split_pair(value: str) -> List[str]:\n    return value.split(\",\")\n\n",
+        "pub def split_words(value: str) -> List[str]:\n    return value.split()\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
@@ -93,6 +97,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "incan_native_runtime::empty_dict",
         "incan_native_runtime::clone_text",
         "incan_native_runtime::insert_dict",
+        "incan_native_runtime::split_text",
+        "incan_native_runtime::split_default_text",
     ] {
         let expected = placed
             .externals

@@ -115,6 +115,13 @@ pub(crate) fn checked_collection_call<'a>(
                 && ![CollectionTypeId::List, CollectionTypeId::Dict, CollectionTypeId::Set]
                     .into_iter()
                     .any(|kind| ty.collection_arguments(kind).is_some())
+                && !matches!(
+                    ty,
+                    incan_semantics_core::IncanType::Primitive(
+                        incan_semantics_core::IncanPrimitiveType::Str
+                            | incan_semantics_core::IncanPrimitiveType::FrozenStr
+                    )
+                )
             {
                 return None;
             }
@@ -581,6 +588,15 @@ fn declare_collection_access(
                 externals.push(crate::hashed_collections::collection_length_declaration(
                     &selected, span,
                 )?);
+            } else if matches!(selected, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
+                if selected == PlanType::FrozenStr {
+                    if let Some(formatter) = crate::frame_runtime::ScalarFormatter::for_type(&selected) {
+                        externals.push(formatter.declare(span));
+                    }
+                }
+                let length = crate::strings::CheckedTextHelper::for_operation(HelperOp::StrLen)
+                    .ok_or("checked text length is absent from the borrowed text registry")?;
+                externals.push(length.declare(span));
             }
         }
         CollectionCallKind::DictionaryDefault(_) if elements.len() == 2 => {

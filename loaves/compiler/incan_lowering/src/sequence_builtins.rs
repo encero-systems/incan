@@ -494,34 +494,14 @@ pub fn lower_split_helper(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if arguments.is_empty() || arguments.len() > 2 {
-        return Err("invalid Body IR str_split arity".into());
-    }
-    let omitted = arguments.len() == 1
-        || matches!(
-            arguments[1].as_one(),
-            Some(SourceOperand::Constant(SourceConstant::None))
-        );
-    let mut name = "split_default_text";
-    let mut parameters = vec![PlanType::StringRef];
-    let mut operands = vec![text_argument(builder, arguments, 0, span)?];
-    if !omitted {
-        name = "split_text";
-        parameters.push(PlanType::StringRef);
-        operands.push(text_argument(builder, arguments, 1, span)?);
-    }
-    let result = PlanType::List(ListLeaf::Str, 1);
-    let output = call_destination(builder, destination, result.clone(), span)?;
+    let selected =
+        crate::strings::CheckedTextHelper::for_split(arguments).ok_or("invalid Body IR str_split operand contract")?;
+    let operands = (0..selected.arity())
+        .map(|index| text_argument(builder, arguments, index, span))
+        .collect::<Result<Vec<_>, _>>()?;
+    let output = call_destination(builder, destination, selected.result().clone(), span)?;
     let local = output.local;
-    external_call(
-        builder,
-        &format!("incan_native_runtime::{name}"),
-        parameters,
-        result,
-        operands,
-        output,
-        span,
-    );
+    emit_declared_external(builder, selected.declare(span), operands, output, span);
     builder.owned.push(local);
     Ok(())
 }

@@ -84,6 +84,9 @@ impl FrameSelection<'_> {
                         DeclaredFrameInput::OwnedClone(clone) => {
                             retain(FrameNativeUse::OwnedClone(&clone), clone.start, &mut externals)
                         }
+                        DeclaredFrameInput::Constructor(call) => {
+                            self.declare_native_call(&call, intrinsics, location(start), &mut externals)
+                        }
                         DeclaredFrameInput::Call(callee, arguments, destination) => {
                             if let Some(effect) = checked_native_use(callee, arguments) {
                                 retain(effect, start, &mut externals)
@@ -160,6 +163,16 @@ impl FrameSelection<'_> {
         span: SourceSpan,
         externals: &mut Vec<ExternalFunction>,
     ) -> Result<(), String> {
+        if crate::frame_source_operands::constructor_kind(&call.target.kind) {
+            return crate::frame_source_operands::declare_constructor_operands(
+                self, call, intrinsics, &span, externals,
+            );
+        }
+        if !call.operands.is_empty()
+            && crate::frame_source_operands::declare_source_operands(self, call, intrinsics, &span, externals)?
+        {
+            return Ok(());
+        }
         let Some(declaration) = self.metadata_call(call, intrinsics, span)? else {
             return Ok(());
         };

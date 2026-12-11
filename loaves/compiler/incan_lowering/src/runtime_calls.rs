@@ -217,11 +217,12 @@ pub(crate) fn visit_checked_call_facades(
     arguments: &[ArgumentElement],
     mut retain: impl FnMut(&'static str),
 ) {
-    if let Some(helper) = CheckedTextHelper::for_call(callee)
-        && arguments.len() == helper.arity()
-        && arguments.iter().all(|argument| argument.as_one().is_some())
-    {
-        for value in arguments.iter().filter_map(ArgumentElement::as_one) {
+    if let Some(helper) = CheckedTextHelper::for_call(callee, arguments) {
+        for value in arguments
+            .iter()
+            .take(helper.arity())
+            .filter_map(ArgumentElement::as_one)
+        {
             if matches!(value, Operand::Constant(Constant::Str(_) | Constant::FrozenStr(_))) {
                 retain(FrameRuntimeCall::ConcatText.path());
             }
