@@ -13,21 +13,29 @@ from bakery_roots import register_root
 from callable_products import rust_record_context, select_graph_rust_facts
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import decode_record_key
+from core_process import capture_compiler
 from files import json_text, parse_json, read
 from graph_queries import nested
 from home_paths import bakery
 from json_fields import array_value, required_text, string_value
+from macro_policy import MacroMode
+from observation import load_ledger
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
 from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_record
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
+from rust_freshness import recorded_sources
+from rust_macro_compiler import MACRO_COMPILER_RECEIPT, capture_selected_macro_compiler
+from rust_macro_inputs import MacroArtifacts, declared_macro_inputs, macro_artifacts
+from rust_target import decoded
 from toolchain import Toolchain
 from unit import GRAPH_RUST_RECORDS, UnitDescription
+from unit_compiler_reads import unit_compiler_reads
 from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
 from unit_sources import SourceGraph
 from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
-from target_selection import cross_target
+from target_selection import build_host, cross_target
 
 
 pub const RUST_SLOT: str = "declaration-lookup"
@@ -125,7 +133,20 @@ pub def prepare_rust_records(
     """Select one bounded extraction by its native bindings and import surface. Editor requests read admitted sets."""
     if not supports_rust_records(toolchain) or (len(demand) == 0 and not unit.rust_public_records):
         return Ok(None)
-    transient = unit.native_refusal != "" or unit.mixed_rust_refusal != ""
+    # Demand can name an exact root or reach a nominal type through another declared binding.
+    roots = set([item.split("::")[0] for item in demand] + unit.rust_crates)
+    project = Path(unit.project_root)
+    externs = [native.path for native in unit.externs if native.name in roots]
+    macros = macro_artifacts(project, externs, toolchain)?
+    mut transient = unit.native_refusal != "" or unit.mixed_rust_refusal != ""
+    mut authority: list[str] = []
+    mut macro_inputs: Option[list[str]] = None
+    if let Some(selection) = macros:
+        transient = transient or selection.authority.mode != MacroMode.Governed
+        if not transient:
+            inputs = metadata_macro_inputs(project)?
+            authority = ["incan.oven.macro-records/1", build_host()] + sorted(selection.digests) + inputs
+            macro_inputs = Some(inputs)
     if transient and not produce:
         return Ok(None)
     target = cross_target()
@@ -142,11 +163,13 @@ pub def prepare_rust_records(
         context = rust_record_context(unit, toolchain)?
     identity = fingerprint(
         ["incan.oven.selected-rust-records/1", compiler_fingerprint(toolchain)?, context]
-        + scope + demand + native_options,
+        + scope + demand + native_options + authority,
     )?
-    mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"
+    mut mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"
+    if transient:
+        mark += "\ttransient"
     selected = match produce:
-        true => Some(obtain_rust_records(store, identity, mark, unit, toolchain, native_options)?)
+        true => Some(obtain_rust_records(store, identity, mark, unit, toolchain, native_options, macros, macro_inputs)?)
         false => find(store, identity)?
     fact = match selected:
         Some(ready) => ready
@@ -158,14 +181,21 @@ pub def prepare_rust_records(
     return Ok(Some(SelectedRustRecords(cache=cache, slots=slots)))
 
 
+def metadata_macro_inputs(project: Path) -> Result[list[str], str]:
+    """Witness the declared extra input files a governed extraction can read."""
+    mut ledger = load_ledger(Path(""))
+    return recorded_sources(declared_macro_inputs(project)?, project, ledger)
+
+
 def obtain_rust_records(
     store: Path, identity: str, mark: str, unit: UnitDescription, toolchain: Toolchain, native_options: list[str],
+    macros: Option[MacroArtifacts], macro_inputs: Option[list[str]],
 ) -> Result[Fact, str]:
     """Keep the extractor's claim until the selected set is registered for this unit."""
     held = claim(store, identity)?
     fact = match find(store, identity)?:
         Some(ready) => ready
-        None => extract_records(store, identity, unit, toolchain, native_options)?
+        None => extract_records(store, identity, unit, toolchain, native_options, macros, macro_inputs)?
     register_root(store, unit.project_root, mark, [identity])?
     return Ok(fact)
 
@@ -208,6 +238,7 @@ def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[Op
 
 def extract_records(
     store: Path, identity: str, unit: UnitDescription, toolchain: Toolchain, native_options: list[str],
+    macros: Option[MacroArtifacts], macro_inputs: Option[list[str]],
 ) -> Result[Fact, str]:
     """Run the compiler's ordinary bounded extractor into a bakery stage owned by this preparation."""
     staged = staging(store, identity)?
@@ -219,9 +250,21 @@ def extract_records(
         + captured_source_arguments(toolchain) + native_options,
     )
     command.env_remove("RUSTC_BOOTSTRAP")
-    output = command.output().map_err((error) => f"cannot prepare Rust records: {error}")?
-    if not output.status.success():
-        return Err(str(from_utf8(output.stderr).map_err((error) => f"cannot read Rust record refusal: {error}")?))
+    output = match macros:
+        Some(selection) =>
+            project = Path(unit.project_root)
+            settings = {"CARGO_MANIFEST_DIR": project.0}
+            reads = unit_compiler_reads(unit, toolchain, description)?
+            capture_selected_macro_compiler(
+                command, toolchain.driver, ["--out-dir", staged.0], settings, project, unit.package,
+                toolchain, selection, reads, Some(staged.joinpath(MACRO_COMPILER_RECEIPT)),
+            )?
+        None => capture_compiler(command).map_err((error) => f"cannot prepare Rust records: {error}")?
+    if not output.terminal.succeeded():
+        return Err(decoded(output.stderr))
+    if let Some(inputs) = macro_inputs:
+        if inputs != metadata_macro_inputs(Path(unit.project_root))?:
+            return Err("procedural macro inputs changed while extracting Rust records")
     description.unlink().map_err((error) => error.message())?
     return seal(store, identity, staged, "rust-records", "rust-records", [], "bounded Rust declarations")
 

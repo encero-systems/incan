@@ -3,14 +3,13 @@
 from rust::std::process import Command
 from std.fs import Path
 from core_process import CompilerOutput, capture_compiler
-from loaf_sources import unit_source_files
-from observation import load_ledger
 from rust_macro_compiler import MACRO_COMPILER_RECEIPT, capture_rust_compiler
 from rust_macro_inputs import macro_artifacts
 from rust_manifest import RustFacet, package_environment
 from target_selection import cross_target
 from toolchain import Toolchain
 from unit import UnitDescription
+from unit_compiler_reads import unit_compiler_reads
 
 
 pub def mixed_macro_process(unit: UnitDescription, toolchain: Toolchain) -> Result[bool, str]:
@@ -29,7 +28,7 @@ pub def capture_mixed_compiler(
     """Start an integrated Rust and Incan compilation under the same macro grant as its dependency discovery."""
     if let Some(selected) = unit.mixed_rust:
         if mixed_macro_process(unit, toolchain)?:
-            reads = mixed_read_files(unit, toolchain, descriptor)?
+            reads = unit_compiler_reads(unit, toolchain, descriptor)? + [native.path for native in toolchain.externs]
             mut flags = selection_arguments(unit, selected) + ["--out-dir", output.parent().0]
             if analysis_only:
                 flags.extend(["--emit", "metadata"])
@@ -40,24 +39,6 @@ pub def capture_mixed_compiler(
                 unit_driver=true,
             )
     return capture_compiler(command).map_err((error) => str(error))
-
-
-pub def mixed_read_files(unit: UnitDescription, toolchain: Toolchain, descriptor: Path) -> Result[list[str], str]:
-    """Select the description and its declared Incan-side compiler inputs for a mixed process."""
-    mut ledger = load_ledger(Path(""))
-    mut reads = unit_source_files(
-        unit.source, unit.source_root, unit.project_root, unit.contract_models + unit.c_headers, ledger,
-    )?
-    reads.extend([descriptor.0] + [loaf.dir for loaf in unit.loaves] + toolchain.rust_abi)
-    reads.extend([native.path for native in toolchain.externs])
-    if let Some(index) = unit.search_index:
-        reads.append(index)
-    if toolchain.captured_source_directory != "":
-        reads.append(toolchain.captured_source_directory)
-    if let Some(records) = toolchain.compiler_records:
-        if records.directory != "":
-            reads.append(records.directory)
-    return Ok(reads)
 
 
 pub def feature_arguments(unit: UnitDescription) -> list[str]:

@@ -1,0 +1,30 @@
+"""Inputs the compiler may read when a native request starts under a process grant."""
+
+from std.fs import Path
+from compiler_facts import rust_fact_files
+from loaf_sources import unit_source_files
+from observation import load_ledger
+from toolchain import Toolchain
+from unit import UnitDescription
+
+
+pub def unit_compiler_reads(unit: UnitDescription, toolchain: Toolchain, descriptor: Path) -> Result[list[str], str]:
+    """Grant the authored Incan inputs, bound interfaces, and exact records of this compiler request."""
+    mut ledger = load_ledger(Path(""))
+    mut reads = unit_source_files(
+        unit.source, unit.source_root, unit.project_root, unit.contract_models + unit.c_headers, ledger,
+    )?
+    reads.extend([descriptor.0] + [loaf.dir for loaf in unit.loaves])
+    reads.extend(rust_fact_files(toolchain.rust_abi + unit.rust_abi))
+    if unit.graph_rust_cache != "":
+        reads.append(unit.graph_rust_cache)
+    if unit.graph_rust_slots != "":
+        reads.append(unit.graph_rust_slots)
+    if let Some(index) = unit.search_index:
+        reads.append(index)
+    if toolchain.captured_source_directory != "":
+        reads.append(toolchain.captured_source_directory)
+    if let Some(records) = toolchain.compiler_records:
+        if records.directory != "":
+            reads.append(records.directory)
+    return Ok(reads)

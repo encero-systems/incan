@@ -4,7 +4,7 @@ from std.fs import Path
 from std.json import JsonValue
 from files import json_text, make_directory, read
 from graph_rust_inputs import discover
-from mixed_macro_compiler import feature_arguments, mixed_read_files, selection_arguments
+from mixed_macro_compiler import feature_arguments, selection_arguments
 from publication import publish
 from pub::incan_platform.error_text import io_result
 from rust_freshness import RELAXED_MACRO_REFUSAL, library_key
@@ -12,6 +12,7 @@ from rust_manifest import RustFacet, package_environment
 from scratch import scratch_directory
 from toolchain import Toolchain
 from unit import UnitDescription
+from unit_compiler_reads import unit_compiler_reads
 from unit_freshness import Key, compiler_fingerprint, fingerprint
 from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
 
@@ -47,7 +48,9 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
             _ = discover(
                 project, private.path(), arguments, environment, false, toolchain, selected.source_root,
                 incan_declarations=[description.0] + captured_source_arguments(toolchain),
-                extra_reads=mixed_read_files(unit, toolchain, description)?,
+                extra_reads=unit_compiler_reads(unit, toolchain, description)? + [
+                    native.path for native in toolchain.externs
+                ],
             )?
             key = observed(unit, toolchain, selected, pending, arguments, environment, compiler)?
             if key.refusal != "" and not key.refusal.startswith(RELAXED_MACRO_REFUSAL):

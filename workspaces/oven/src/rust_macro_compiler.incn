@@ -43,6 +43,18 @@ pub def capture_rust_compiler(
     selection = match macro_artifacts(project, externs, toolchain)?:
         None => return capture_compiler(command).map_err((error) => str(error))
         Some(value) => value
+    return capture_selected_macro_compiler(
+        command, program, arguments, environment, project, unit, toolchain, selection, extra_reads, receipt_path,
+        unit_driver,
+    )
+
+
+pub def capture_selected_macro_compiler(
+    mut command: BorrowedMut[Command], program: str, arguments: list[str], environment: Dict[str, str],
+    project: Path, unit: str, toolchain: Toolchain, selection: MacroArtifacts, extra_reads: list[str],
+    receipt_path: Option[Path], unit_driver: bool = false,
+) -> Result[CompilerOutput, str]:
+    """Apply the exact artifact and mode selection already used to identify a compiler's products."""
     if project.0 == "":
         return Err(f"{unit}: no consuming project for procedural macro authority")
     authority = selection.authority
