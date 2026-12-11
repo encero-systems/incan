@@ -34,6 +34,7 @@ const SELECTED_EFFECTS_FRAME_VERSION: &[u8] = b"NSNT\x14";
 const SEQUENCE_READS_FRAME_VERSION: &[u8] = b"NSNT\x15";
 const SOURCE_BOUNDARIES_FRAME_VERSION: &[u8] = b"NSNT\x16";
 const STATIC_METHODS_FRAME_VERSION: &[u8] = b"NSNT\x17";
+const OPERAND_READS_FRAME_VERSION: &[u8] = b"NSNT\x18";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -110,6 +111,8 @@ pub struct FrameDemandFacts {
     pub owned_clones: Vec<OwnedCloneFacts>,
     /// Methods that use a static storage guard instead of holding a local receiver.
     pub static_methods: Vec<StaticMethodFacts>,
+    /// Named Rust constant operands used by this checked body.
+    pub rust_items: Vec<String>,
 }
 
 /// Exact source method and checked storage supplies for a whole static receiver.
@@ -314,6 +317,19 @@ pub enum CollectionCallKind {
         /// Checked source storage of the two operands, in evaluation order.
         inputs: [CheckedTextInput; 2],
     },
+    /// Materialize a checked Option or Result payload.
+    CarrierRead(CarrierReadFacts),
+}
+
+/// One eager carrier read, preserving its receiver storage and optional fallback.
+#[derive(Debug, PartialEq)]
+pub struct CarrierReadFacts {
+    /// Canonical field path to the checked receiver.
+    pub fields: Vec<FrameFieldRead>,
+    /// Whether this operation selects Option rather than Result.
+    pub option: bool,
+    /// Default evaluated before reading the carrier, or a request to fail on its absent payload.
+    pub fallback: Option<CheckedTextInput>,
 }
 
 /// A checked value read whose sequence representation determines the native accessor.
@@ -505,8 +521,8 @@ pub enum FrameCarrierRead {
     MatchBinding(usize),
 }
 
-/// Physical layout of a namespace's typed frame demands.
-#[derive(Clone, Copy)]
+/// Physical layout of a namespace's typed frame demands, ordered by when each field was admitted.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NominalFrameVersion {
     /// Original Crumb row without independent native call facts.
     Storage,
@@ -548,253 +564,107 @@ pub enum NominalFrameVersion {
     SourceBoundaries,
     /// Additionally admits exact checked static method guards.
     StaticMethods,
+    /// Additionally admits exact intrinsic carrier reads and checked Rust constant operands.
+    OperandReads,
 }
 
 impl NominalFrameVersion {
     /// Whether this row carries exact foreign ABI declarations.
     pub fn has_foreign(self) -> bool {
-        !matches!(self, Self::Storage)
+        self >= Self::Foreign
     }
 
     /// Whether this row carries checked field-table declarations.
     pub fn has_field_tables(self) -> bool {
-        !matches!(self, Self::Storage | Self::Foreign)
+        self >= Self::Metadata
     }
 
     /// Whether this row lends checked closure sites before opening executable statements.
     pub fn has_closures(self) -> bool {
-        !matches!(self, Self::Storage | Self::Foreign | Self::Metadata)
+        self >= Self::Closure
     }
 
     /// Whether this row lends native callable selectors independently of executable statements.
     pub fn has_native_calls(self) -> bool {
-        matches!(
-            self,
-            Self::NativeCall
-                | Self::CompiledCall
-                | Self::CompiledMethod
-                | Self::List
-                | Self::Clone
-                | Self::ListIterator
-                | Self::ListField
-                | Self::SharedClosure
-                | Self::ConditionalClosure
-                | Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::NativeCall
     }
 
     /// Whether a native call can select a compiled Loaf declaration.
     pub fn has_compiled_calls(self) -> bool {
-        matches!(
-            self,
-            Self::CompiledCall
-                | Self::CompiledMethod
-                | Self::List
-                | Self::Clone
-                | Self::ListIterator
-                | Self::ListField
-                | Self::SharedClosure
-                | Self::ConditionalClosure
-                | Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::CompiledCall
     }
 
     /// Whether native call rows can independently admit a checked receiver slot.
     pub fn has_compiled_methods(self) -> bool {
-        matches!(
-            self,
-            Self::CompiledMethod
-                | Self::List
-                | Self::Clone
-                | Self::ListIterator
-                | Self::ListField
-                | Self::SharedClosure
-                | Self::ConditionalClosure
-                | Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::CompiledMethod
     }
 
     /// Whether this leaf carries native collection declarations independently of their executable uses.
     pub fn has_collection_calls(self) -> bool {
-        matches!(
-            self,
-            Self::List
-                | Self::Clone
-                | Self::ListIterator
-                | Self::ListField
-                | Self::SharedClosure
-                | Self::ConditionalClosure
-                | Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::List
     }
 
     /// Whether this leaf carries native clone declarations independently of their executable uses.
     pub fn has_clone_calls(self) -> bool {
-        matches!(
-            self,
-            Self::Clone
-                | Self::ListIterator
-                | Self::ListField
-                | Self::SharedClosure
-                | Self::ConditionalClosure
-                | Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::Clone
     }
 
     /// Whether this leaf admits the explicit consuming iterator operation tags.
     pub fn has_list_iterators(self) -> bool {
-        matches!(
-            self,
-            Self::ListIterator
-                | Self::ListField
-                | Self::SharedClosure
-                | Self::ConditionalClosure
-                | Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::ListIterator
     }
 
     /// Whether a collection row names the exact checked fields that determine its receiver layout.
     pub fn has_collection_fields(self) -> bool {
-        matches!(
-            self,
-            Self::ListField
-                | Self::SharedClosure
-                | Self::ConditionalClosure
-                | Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::ListField
     }
     /// Whether this row lends the ordinals of checked shared text captures.
     pub fn has_shared_closures(self) -> bool {
-        matches!(
-            self,
-            Self::SharedClosure
-                | Self::ConditionalClosure
-                | Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::SharedClosure
     }
     /// Whether closure declarations retain their checked enclosing branches.
     pub fn has_closure_branches(self) -> bool {
-        matches!(
-            self,
-            Self::ConditionalClosure
-                | Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::ConditionalClosure
     }
 
     /// Whether this row admits direct lengths and indexed writes.
     pub fn has_collection_access(self) -> bool {
-        matches!(
-            self,
-            Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::CollectionAccess
     }
 
     /// Whether native calls retain the source operands that need boundary materialization.
     pub fn has_native_operands(self) -> bool {
-        matches!(
-            self,
-            Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::NativeOperands
     }
 
     /// Whether this row retains typed formatting and collection method selections.
     pub fn has_selected_effects(self) -> bool {
-        matches!(
-            self,
-            Self::SelectedEffects | Self::SequenceReads | Self::SourceBoundaries | Self::StaticMethods
-        )
+        self >= Self::SelectedEffects
     }
 
     /// Whether this row retains exact sequence read projections.
     pub fn has_sequence_reads(self) -> bool {
-        matches!(self, Self::SequenceReads | Self::SourceBoundaries | Self::StaticMethods)
+        self >= Self::SequenceReads
     }
 
     /// Whether call selectors may describe retained source boundaries.
     pub fn has_source_boundaries(self) -> bool {
-        matches!(self, Self::SourceBoundaries | Self::StaticMethods)
+        self >= Self::SourceBoundaries
     }
 
     /// Whether this row retains native guard selectors for source static methods.
     pub fn has_static_methods(self) -> bool {
-        matches!(self, Self::StaticMethods)
+        self >= Self::StaticMethods
+    }
+
+    /// Whether this row admits checked operand reads at native and intrinsic boundaries.
+    pub fn has_operand_reads(self) -> bool {
+        self >= Self::OperandReads
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
-        matches!(
-            self,
-            Self::DictionaryDefault
-                | Self::CollectionAccess
-                | Self::NativeOperands
-                | Self::SelectedEffects
-                | Self::SequenceReads
-                | Self::SourceBoundaries
-                | Self::StaticMethods
-        )
+        self >= Self::DictionaryDefault
     }
 }
 
@@ -914,15 +784,17 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         NominalFrameVersion::SelectedEffects
         | NominalFrameVersion::SequenceReads
         | NominalFrameVersion::SourceBoundaries
-        | NominalFrameVersion::StaticMethods => (
+        | NominalFrameVersion::StaticMethods
+        | NominalFrameVersion::OperandReads => (
             match selected {
+                NominalFrameVersion::OperandReads => "incan.compiler.namespace-nominal-frames/24",
                 NominalFrameVersion::StaticMethods => "incan.compiler.namespace-nominal-frames/23",
                 NominalFrameVersion::SourceBoundaries => "incan.compiler.namespace-nominal-frames/22",
                 NominalFrameVersion::SequenceReads => "incan.compiler.namespace-nominal-frames/21",
                 _ => "incan.compiler.namespace-nominal-frames/20",
             },
             format!(
-                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}",
+                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}{}",
                 if selected.has_sequence_reads() {
                     format!(",{owned_clones}")
                 } else {
@@ -932,7 +804,12 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                     format!(",{static_methods}")
                 } else {
                     String::new()
-                }
+                },
+                if selected.has_operand_reads() {
+                    ",list<string>"
+                } else {
+                    ""
+                },
             ),
         ),
     };
@@ -992,6 +869,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::SourceBoundaries));
         static STATIC_METHODS_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::StaticMethods));
+        static OPERAND_READS_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::OperandReads));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -1119,6 +998,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked static method guards",
             )
         });
+        static OPERAND_READS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &OPERAND_READS_DESCRIPTIONS,
+                "namespace nominal frames with checked operand reads",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1140,6 +1026,7 @@ impl NominalFrameVersion {
             Self::SequenceReads => (&SEQUENCE_READS_DESCRIPTIONS, &SEQUENCE_READS_READER),
             Self::SourceBoundaries => (&SOURCE_BOUNDARIES_DESCRIPTIONS, &SOURCE_BOUNDARIES_READER),
             Self::StaticMethods => (&STATIC_METHODS_DESCRIPTIONS, &STATIC_METHODS_READER),
+            Self::OperandReads => (&OPERAND_READS_DESCRIPTIONS, &OPERAND_READS_READER),
         }
     }
 
@@ -1166,6 +1053,7 @@ impl NominalFrameVersion {
             Self::SequenceReads => SEQUENCE_READS_FRAME_VERSION,
             Self::SourceBoundaries => SOURCE_BOUNDARIES_FRAME_VERSION,
             Self::StaticMethods => STATIC_METHODS_FRAME_VERSION,
+            Self::OperandReads => OPERAND_READS_FRAME_VERSION,
         }
     }
 }
@@ -1186,7 +1074,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_METHODS_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(OPERAND_READS_FRAME_VERSION) {
+        (NominalFrameVersion::OperandReads, row)
+    } else if let Some(row) = encoded.strip_prefix(STATIC_METHODS_FRAME_VERSION) {
         (NominalFrameVersion::StaticMethods, row)
     } else if let Some(row) = encoded.strip_prefix(SOURCE_BOUNDARIES_FRAME_VERSION) {
         (NominalFrameVersion::SourceBoundaries, row)

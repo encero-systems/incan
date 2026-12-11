@@ -306,6 +306,7 @@ impl GeneratorConstructor {
             retained_result_source: -1,
             injected_call: (!self.parameters.is_empty()).then_some(&self.spawn),
             native_effects: &[],
+            rust_items: &[],
             future_callee: None,
         }
     }

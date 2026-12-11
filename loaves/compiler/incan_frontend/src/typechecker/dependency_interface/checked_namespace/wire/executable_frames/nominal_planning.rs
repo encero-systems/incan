@@ -28,7 +28,16 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| !frame.demands.static_methods.is_empty()) {
+    let version = if frames.iter().any(|frame| {
+        !frame.demands.rust_items.is_empty()
+            || frame
+                .demands
+                .collection_calls
+                .iter()
+                .any(|call| matches!(call.kind, CollectionCallKind::CarrierRead(_)))
+    }) {
+        NominalFrameVersion::OperandReads
+    } else if frames.iter().any(|frame| !frame.demands.static_methods.is_empty()) {
         NominalFrameVersion::StaticMethods
     } else if frames.iter().any(|frame| {
         frame
@@ -274,6 +283,8 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 } if invalid(slot))
                 || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
                     inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
+                || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
+                    matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot)))
         })
         || demands.formats.iter().any(|format| invalid(format.local))
         || demands.owned_clones.iter().any(|clone| invalid(clone.local))
@@ -396,6 +407,9 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
         fields.push(Cell::List(
             demands.static_methods.iter().map(project_static_method).collect(),
         ));
+    }
+    if version.has_operand_reads() {
+        fields.push(String::project_list(&demands.rust_items));
     }
     Ok(Cell::Tuple(fields))
 }
@@ -681,6 +695,18 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let rust_items = if version.has_operand_reads() {
+        let paths = String::restore_list(fields.pop().ok_or("missing namespace Rust item list")?)?;
+        if paths
+            .iter()
+            .any(|path| incan_semantics_core::body_ir::rust_item_identity(path).is_none())
+        {
+            return Err("invalid namespace Rust item identity".into());
+        }
+        paths
+    } else {
+        Vec::new()
+    };
     let static_methods = if version.has_static_methods() {
         let Some(Cell::List(calls)) = fields.pop() else {
             return Err("invalid namespace guarded method list".into());
@@ -805,6 +831,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         formats,
         owned_clones,
         static_methods,
+        rust_items,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
             taking: i64::restore_list(taking)?,
@@ -944,6 +971,7 @@ mod tests {
                 formats: Vec::new(),
                 owned_clones: Vec::new(),
                 static_methods: Vec::new(),
+                rust_items: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],
                     taking: vec![1],

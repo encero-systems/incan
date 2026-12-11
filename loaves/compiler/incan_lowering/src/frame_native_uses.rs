@@ -2,7 +2,9 @@
 
 use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::{HirSourceSpan, IncanType, SymbolOrigin};
-use internal_models_native::namespace_nominal_records::{ExternalUseOrder, FrameDemandFacts, NativeCallFacts};
+use internal_models_native::namespace_nominal_records::{
+    ExternalUseOrder, FrameDemandFacts, FrameStorageFacts, NativeCallFacts,
+};
 
 use super::FrameSelection;
 use crate::checked_values::indexed_location;
@@ -24,6 +26,7 @@ use crate::type_parameters::substitute;
 struct FrameDependencies {
     calls: Vec<Callee>,
     externals: Vec<ExternalFunction>,
+    rust_items: Vec<String>,
 }
 
 impl FrameSelection<'_> {
@@ -33,7 +36,8 @@ impl FrameSelection<'_> {
         intrinsics: &[EnumDeclaration],
         line_starts: &[i64],
         facts: Option<&FrameDemandFacts>,
-    ) -> Result<(Vec<Callee>, Vec<ExternalFunction>), String> {
+        storage: &FrameStorageFacts,
+    ) -> Result<(Vec<Callee>, Vec<ExternalFunction>, Vec<String>), String> {
         let mut dependencies = FrameDependencies::default();
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
         let mut retain = |effect: FrameNativeUse<'_>, start: usize, dependencies: &mut FrameDependencies| {
@@ -44,6 +48,7 @@ impl FrameSelection<'_> {
             Ok::<_, String>(())
         };
         if let Some(facts) = facts {
+            dependencies.rust_items.clone_from(&facts.rust_items);
             for (target, start) in &facts.foreign_calls {
                 retain(FrameNativeUse::Foreign(target), *start, &mut dependencies)?;
             }
@@ -71,7 +76,7 @@ impl FrameSelection<'_> {
                 },
                 self.body,
                 None,
-                &crate::frame_storage_inputs::FrameStorageProjection::for_body(self.body),
+                storage,
                 |input, start| {
                     if selected.is_err() {
                         return;
@@ -103,6 +108,12 @@ impl FrameSelection<'_> {
                         DeclaredFrameInput::StaticMethod(call) => {
                             retain(FrameNativeUse::StaticMethod(&call), call.start, &mut dependencies)
                         }
+                        DeclaredFrameInput::RustItem(path) => {
+                            if !dependencies.rust_items.iter().any(|item| item == path) {
+                                dependencies.rust_items.push(path.to_owned());
+                            }
+                            Ok(())
+                        }
                         DeclaredFrameInput::Call(callee, arguments, destination) => {
                             if let Some(effect) = checked_native_use(callee, arguments) {
                                 retain(effect, start, &mut dependencies)
@@ -118,7 +129,7 @@ impl FrameSelection<'_> {
             );
             selected?;
         }
-        Ok((dependencies.calls, dependencies.externals))
+        Ok((dependencies.calls, dependencies.externals, dependencies.rust_items))
     }
 
     /// Merge positioned selections in checked operand evaluation order. Older records order declarations by location.

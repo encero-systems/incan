@@ -330,6 +330,11 @@ pub(crate) fn declare_collection_call(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
+    if let CollectionCallKind::CarrierRead(read) = &call.kind {
+        return crate::frame_carrier_methods::declare_carrier_read(
+            frame, call.local, read, intrinsics, span, externals,
+        );
+    }
     if let CollectionCallKind::Method(method) = &call.kind {
         return crate::frame_collection_methods::declare_collection_method(
             frame, call.local, method, intrinsics, span, externals,

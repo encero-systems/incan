@@ -88,6 +88,8 @@ pub(crate) struct CallableHeader {
     pub(crate) injected_call: Option<Callee>,
     /// Native effects selected before the frame grants any executable access.
     pub(crate) native_effects: Vec<Callee>,
+    /// Checked named Rust constant operands demanded by this callable.
+    pub(crate) rust_items: Vec<String>,
     /// Checked native attributes in source application order.
     pub(crate) attributes: Vec<NativeAttribute>,
     /// Source reference binders carried by the signature.
@@ -150,6 +152,7 @@ impl TryFrom<(incan_lowering::OrdinaryFrameSignature<'_>, i64)> for CallableHead
                     Ok(callee)
                 })
                 .collect::<Result<_, String>>()?,
+            rust_items: signature.rust_items.to_vec(),
             attributes: signature.attributes.to_vec(),
             signature_lifetimes: signature.signature_lifetimes.to_vec(),
             generic_loans,
@@ -191,6 +194,7 @@ impl CallableHeader {
                         callee.kind, callee.span.file, callee.span.line, callee.span.column
                     ));
                 }
+                NativeBodyUse::RustItem(path) if self.rust_items.iter().any(|item| item == path) => {}
                 NativeBodyUse::RustItem(path) => {
                     return Err(format!("checked body selected an undeclared native Rust item `{path}`"));
                 }
@@ -368,6 +372,9 @@ impl<'a> NativeBodyDeclarations<'a> {
     pub(crate) fn visit_uses(&self, mut visit: impl FnMut(NativeBodyUse<'a>)) {
         match self.uses {
             DeclaredUses::Header(header) => {
+                for path in &header.rust_items {
+                    visit(NativeBodyUse::RustItem(path));
+                }
                 for callee in header.injected_call.iter().chain(&header.native_effects) {
                     visit(NativeBodyUse::Call(callee));
                 }

@@ -82,6 +82,7 @@ impl ClosureConstructor {
             retained_result_source: -1,
             injected_call: Some(&self.callback),
             native_effects: &[],
+            rust_items: &[],
             future_callee: None,
         }
     }

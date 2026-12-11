@@ -29,6 +29,7 @@ pub(crate) fn string_ingress_signature<'a>(
         retained_result_source: -1,
         injected_call: None,
         native_effects: &[],
+        rust_items: &[],
         future_callee: None,
     }
 }

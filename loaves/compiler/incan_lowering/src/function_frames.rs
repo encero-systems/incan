@@ -83,7 +83,9 @@ pub(crate) struct FrameDeclaration {
     retained_result_source: i64,
     signature_loans: Result<FrameSignatureLoans, String>,
     locals: Option<CheckedFrameLocals>,
+    authored_storage: Option<FrameStorageFacts>,
     native_effects: Vec<Callee>,
+    rust_items: Vec<String>,
     helpers: Vec<LiftedDeclaration>,
 }
 
@@ -121,6 +123,7 @@ struct FrameStart<'a> {
     cached_decorator: i64,
     initializing_decorator: Option<CanonicalSymbolId>,
     locals: Option<CheckedFrameLocals>,
+    authored_storage: Option<FrameStorageFacts>,
 }
 
 /// Build a concrete frame and retain its instance requests and lifted functions.
@@ -254,12 +257,17 @@ impl<'a> FrameSelection<'a> {
         } else {
             self.program.recorded.namespace_role(self.body, role)?
         };
-        let (effects, externals) = self.declared_native_inputs(
-            intrinsics,
-            &declaration.line_starts,
-            recorded.as_ref().map(|record| &record.facts.demands),
-        )?;
+        let demands = recorded.as_ref().map(|record| &record.facts.demands);
+        let authored_storage = demands.is_none().then(|| FrameStorageProjection::for_body(self.body));
+        let storage = demands
+            .map(|facts| &facts.storage)
+            .or(authored_storage.as_ref())
+            .ok_or("checked frame has no storage declaration")?;
+        let (effects, externals, rust_items) =
+            self.declared_native_inputs(intrinsics, &declaration.line_starts, demands, storage)?;
+        declaration.authored_storage = authored_storage;
         declaration.native_effects = effects;
+        declaration.rust_items = rust_items;
         let Some(recorded) = recorded else {
             return Ok(externals);
         };
@@ -504,6 +512,7 @@ impl FrameDeclaration {
             retained_result_source: self.retained_result_source,
             injected_call: None,
             native_effects: &self.native_effects,
+            rust_items: &self.rust_items,
             future_callee: None,
         })
     }
@@ -672,7 +681,9 @@ pub(crate) fn prepare_frame_declaration(
         retained_result_source: retained_result_source(body),
         signature_loans: prepare_signature_loans(body, program, module, unions, intrinsics, file, type_arguments),
         locals: None,
+        authored_storage: None,
         native_effects: Vec::new(),
+        rust_items: Vec::new(),
         helpers: Vec::new(),
     })
 }
@@ -725,7 +736,9 @@ pub(crate) fn lower_frame_body(
         retained_result_source,
         signature_loans,
         locals,
+        authored_storage,
         native_effects: _,
+        rust_items: _,
         helpers: _,
     } = declaration;
     // ---- Executable locals and blocks ----
@@ -740,6 +753,7 @@ pub(crate) fn lower_frame_body(
         cached_decorator,
         initializing_decorator,
         locals,
+        authored_storage,
     };
     let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
     if let Some(access) = direct_view_access(body) {
@@ -961,7 +975,9 @@ fn body_builder(
             iteration,
         )
     } else {
-        let storage = FrameStorageProjection::for_body(body);
+        let storage = start
+            .authored_storage
+            .unwrap_or_else(|| FrameStorageProjection::for_body(body));
         let locals = frame_local_storage(
             &program.constructors,
             module,

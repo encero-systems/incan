@@ -389,6 +389,7 @@ mod tests {
             future_callee: None,
             injected_call: None,
             native_effects: Vec::new(),
+            rust_items: Vec::new(),
             attributes: Vec::new(),
             signature_lifetimes: Vec::new(),
             generic_loans: Vec::new(),

@@ -87,6 +87,8 @@ pub struct OrdinaryFrameSignature<'a> {
     pub injected_call: Option<&'a Callee>,
     /// Checked native declarations selected by this owner before its executable opens.
     pub native_effects: &'a [Callee],
+    /// Named Rust constant paths retained for this callable's native body.
+    pub rust_items: &'a [String],
     /// Generated callee rustc boxes directly under the constructor ABI.
     pub future_callee: Option<&'a Callee>,
 }

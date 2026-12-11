@@ -744,10 +744,27 @@ pub fn replace_owned_destination(builder: &mut Builder, target: Place, operation
 /// payload.
 pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<PlanOperand, String> {
     let ty = place_type(&builder.locals, &place);
-    if numeric_carrier(&ty) || matches!(ty, PlanType::Bool | PlanType::Unit) {
-        return Ok(read_place(place, false, span));
+    if matches!(ty, PlanType::Tuple(_)) {
+        return clone_tuple_operand(builder, place, span);
     }
-    match &ty {
+    let declaration = carrier_payload_clone_declaration(&ty, span)
+        .map_err(|error| format!("{error} in {} at {}", builder.name, span.line))?;
+    let Some(declaration) = declaration else {
+        return Ok(read_place(place, false, span));
+    };
+    let output = emit_borrowed_native_value(builder, place, declaration, span);
+    Ok(read_place(output, true, span))
+}
+
+/// Declare the native Clone of a checked active payload. Primitive and already borrowed payloads copy in place.
+pub(crate) fn carrier_payload_clone_declaration(
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    if numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit) {
+        return Ok(None);
+    }
+    let reference = match ty {
         PlanType::FrozenStr
         | PlanType::FrozenBytes
         | PlanType::FunctionPointer(_)
@@ -759,11 +776,7 @@ pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceS
         | PlanType::TupleRef(_)
         | PlanType::ModelRef(..)
         | PlanType::EnumRef(..)
-        | PlanType::ValidationErrorRef => return Ok(read_place(place, false, span)),
-        PlanType::Tuple(_) => return clone_tuple_operand(builder, place, span),
-        _ => {}
-    }
-    let reference_type = match &ty {
+        | PlanType::ValidationErrorRef => return Ok(None),
         PlanType::String => PlanType::StringRef,
         PlanType::ValidationError => PlanType::ValidationErrorRef,
         PlanType::List(leaf, depth) => PlanType::ListRef(leaf.clone(), *depth),
@@ -772,23 +785,15 @@ pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceS
         PlanType::Enum(owner, name) => PlanType::EnumRef(*owner, name.clone()),
         PlanType::Model(owner, name) => PlanType::ModelRef(*owner, name.clone()),
         PlanType::FrozenCollection(name, elements) => PlanType::FrozenCollectionRef(name.clone(), elements.clone()),
-        _ => {
-            return Err(format!(
-                "unsupported Body IR intrinsic payload clone type {ty:?} in {} at {}",
-                builder.name, span.line
-            ));
-        }
+        _ => return Err(format!("unsupported Body IR intrinsic payload clone type {ty:?}")),
     };
-    let output = borrowed_native_value(
-        builder,
-        "core::clone::Clone::clone",
-        place,
-        ty.clone(),
-        reference_type,
-        ty,
-        span,
-    );
-    Ok(read_place(output, true, span))
+    Ok(Some(ExternalFunction {
+        path: "core::clone::Clone::clone".into(),
+        type_arguments: vec![ty.clone()],
+        parameters: vec![reference],
+        return_type: ty.clone(),
+        span: span.clone(),
+    }))
 }
 
 /// Snapshot tuple elements without partially moving an owned tuple, cloning each owned element in place.
@@ -832,19 +837,31 @@ pub fn borrowed_native_value(
     result_type: PlanType,
     span: &SourceSpan,
 ) -> Place {
-    let reference = temporary(builder, reference_type.clone(), span);
-    builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(source), span));
-    let output = temporary(builder, result_type.clone(), span);
-    builder.externals.push(ExternalFunction {
-        path: path.to_string(),
-        type_arguments: vec![ty.clone()],
+    let declaration = ExternalFunction {
+        path: path.to_owned(),
+        type_arguments: vec![ty],
         parameters: vec![reference_type],
         return_type: result_type,
         span: span.clone(),
-    });
+    };
+    emit_borrowed_native_value(builder, source, declaration, span)
+}
+
+/// Borrow storage once and emit the selected native transformation of that exact reference.
+fn emit_borrowed_native_value(
+    builder: &mut Builder,
+    source: Place,
+    declaration: ExternalFunction,
+    span: &SourceSpan,
+) -> Place {
+    let reference = temporary(builder, declaration.parameters[0].clone(), span);
+    builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(source), span));
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    builder.externals.push(declaration);
     terminate_call(
         builder,
-        CalleeKind::Instantiated(path.to_string(), vec![ty]),
+        callee,
         vec![read_place(reference, false, span)],
         output.clone(),
         span,
@@ -982,15 +999,24 @@ pub fn propagate_result(
 
 /// Resolve only a retained standard carrier, keeping source enums on their existing canonical path.
 pub fn carrier_layout(builder: &Builder, ty: &PlanType) -> Result<(i64, EnumDeclaration), String> {
-    if let PlanType::Enum(owner, _) = ty
-        && *owner >= plan_index(builder.enums().len())
-    {
-        return Ok((
-            *owner,
-            builder.intrinsics[table_position(carrier_position(*owner))].clone(),
-        ));
+    retained_carrier_layout(builder.enums().len(), &builder.intrinsics, ty)
+        .map(|(owner, declaration)| (owner, declaration.clone()))
+        .ok_or_else(|| "unsupported Body IR intrinsic carrier receiver".into())
+}
+
+/// Lend intrinsic carrier metadata independently of the executable frame that uses its payload.
+pub(crate) fn retained_carrier_layout<'a>(
+    source_enum_count: usize,
+    intrinsics: &'a [EnumDeclaration],
+    ty: &PlanType,
+) -> Option<(i64, &'a EnumDeclaration)> {
+    let PlanType::Enum(owner, _) = ty else { return None };
+    if *owner < plan_index(source_enum_count) {
+        return None;
     }
-    Err("unsupported Body IR intrinsic carrier receiver".into())
+    intrinsics
+        .get(table_position(carrier_position(*owner)))
+        .map(|declaration| (*owner, declaration))
 }
 
 /// Materialize None using the checked unit or concrete Option destination contract.
@@ -1185,20 +1211,14 @@ fn unwrap_failure(
     destination: Place,
     span: &SourceSpan,
 ) {
-    let path = format!("incan_native_runtime::{name}");
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: type_arguments.clone(),
-        parameters: type_arguments.clone(),
-        return_type: PlanType::Unit,
-        span: span.clone(),
-    });
+    let declaration = crate::frame_carrier_methods::unwrap_failure_declaration(name, type_arguments, span);
     // Keep the full instantiation next to the signature that declares it, as `list_call` does.
-    let callee = if type_arguments.is_empty() {
-        CalleeKind::External(path)
+    let callee = if declaration.type_arguments.is_empty() {
+        CalleeKind::External(declaration.path.clone())
     } else {
-        CalleeKind::Instantiated(path, type_arguments)
+        CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone())
     };
+    builder.externals.push(declaration);
     terminate_call(builder, callee, arguments, destination, span);
 }
 

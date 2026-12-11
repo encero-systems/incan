@@ -4,9 +4,9 @@ use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
 use incan_semantics_core::body_ir::FormatStyle;
 use incan_semantics_core::encode_incan_symbol_identity;
 use internal_models_native::namespace_nominal_records::{
-    CheckedCollectionMethod, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
-    CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion, OwnedCloneFacts,
-    OwnedCloneKind,
+    CarrierReadFacts, CheckedCollectionMethod, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts,
+    CollectionCallKind, CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion,
+    OwnedCloneFacts, OwnedCloneKind,
 };
 
 use super::{Cell, Project, restore_identity};
@@ -67,6 +67,9 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             operation: CheckedSequenceRead::BorrowText(_),
             ..
         } => 19,
+        CollectionCallKind::CarrierRead(ref read) => {
+            20 + 2 * usize::from(!read.option) + usize::from(read.fallback.is_some())
+        }
     };
     let mut row = vec![
         tag.project(),
@@ -85,6 +88,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::Read { fields, .. }
             | CollectionCallKind::WriteIndex { fields, .. } => fields.as_slice(),
             CollectionCallKind::Method(method) => method.fields.as_slice(),
+            CollectionCallKind::CarrierRead(read) => read.fields.as_slice(),
             _ => &[],
         };
         row.push(project_fields(fields));
@@ -115,6 +119,11 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
                 ..
             } => vec![project_text_inputs(input, None)],
             CollectionCallKind::Concatenate { inputs } => vec![project_text_inputs(inputs[0], Some(inputs[1]))],
+            CollectionCallKind::CarrierRead(ref read) => read
+                .fallback
+                .map(|input| project_text_inputs(input, None))
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         };
         row.push(Cell::List(inputs));
@@ -255,6 +264,25 @@ pub(super) fn restore_collection_call(
                 inputs: [left, right.ok_or("missing namespace right concatenation input")?],
             }
         }
+        20..=23 if version.has_operand_reads() => {
+            let fallback = if tag % 2 == 1 {
+                let [entry] = std::mem::take(&mut inputs)
+                    .try_into()
+                    .map_err(|_| "invalid namespace carrier fallback arity")?;
+                let (value, extra) = restore_text_inputs(entry)?;
+                if extra.is_some() {
+                    return Err("unexpected second namespace carrier fallback input".into());
+                }
+                Some(value)
+            } else {
+                None
+            };
+            CollectionCallKind::CarrierRead(CarrierReadFacts {
+                fields: std::mem::take(&mut selectors),
+                option: tag <= 21,
+                fallback,
+            })
+        }
         _ => return Err("unknown namespace list operation".into()),
     };
     if !selectors.is_empty() {
@@ -302,7 +330,10 @@ pub(super) fn restore_collection_call(
     }
     if matches!(
         kind,
-        CollectionCallKind::Method(_) | CollectionCallKind::Read { .. } | CollectionCallKind::Concatenate { .. }
+        CollectionCallKind::Method(_)
+            | CollectionCallKind::Read { .. }
+            | CollectionCallKind::Concatenate { .. }
+            | CollectionCallKind::CarrierRead(_)
     ) && text_literal.is_some()
     {
         return Err("collection operation names a legacy text literal slot".into());

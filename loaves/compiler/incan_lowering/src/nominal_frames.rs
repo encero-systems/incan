@@ -185,6 +185,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     OwnedClone(OwnedCloneFacts),
     /// Checked borrower of a whole static model's native guard.
     StaticMethod(StaticMethodFacts),
+    /// Path of one directly selected, named Rust constant operand.
+    RustItem(&'a str),
 }
 
 /// A checked source visitor whose conditional path lends helper identity without retaining the block.
@@ -220,6 +222,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         &mut |statement, nested_callable| {
             let start = statement.span.start;
             if !nested_callable {
+                crate::frame_rust_items::visit_rust_items(&statement.kind, |path| {
+                    visit(DeclaredFrameInput::RustItem(path), start);
+                });
                 crate::frame_format_uses::visit_format_uses(body, statement, |format| {
                     visit(DeclaredFrameInput::Format(format), start);
                 });
@@ -229,6 +234,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             }
             if let Some(method) = crate::frame_collection_methods::checked_collection_method(statement) {
                 visit(DeclaredFrameInput::Collection(method), start);
+            }
+            if let Some(read) = crate::frame_carrier_methods::checked_carrier_read(statement) {
+                visit(DeclaredFrameInput::Collection(read), start);
             }
             crate::frame_sequence_reads::visit_sequence_reads(body, statement, |read| {
                 visit(DeclaredFrameInput::Collection(read), start);
@@ -715,6 +723,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut formats = Vec::new();
             let mut owned_clones = Vec::new();
             let mut static_methods = Vec::new();
+            let mut rust_items = Vec::new();
             let mut external_order = Vec::new();
             let mut last_external_start = None;
             let mut nonlexical_external_order = false;
@@ -768,6 +777,11 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         owned_clones.push(clone);
                     }
                     DeclaredFrameInput::StaticMethod(call) => static_methods.push(call),
+                    DeclaredFrameInput::RustItem(path) => {
+                        if !rust_items.iter().any(|item| item == path) {
+                            rust_items.push(path.to_owned());
+                        }
+                    }
                     DeclaredFrameInput::Constructor(call) => {
                         order_external(ExternalUseOrder::Native, start);
                         native_calls.push(call);
@@ -816,6 +830,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     formats,
                     owned_clones,
                     static_methods,
+                    rust_items,
                     external_order,
                     storage,
                 },
