@@ -443,6 +443,15 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut list_calls = Vec::new();
             let mut clone_calls = Vec::new();
             let mut external_order = Vec::new();
+            let mut last_external_start = None;
+            let mut nonlexical_external_order = false;
+            let mut order_external = |order, start| {
+                if last_external_start.is_some_and(|last| last > start) {
+                    nonlexical_external_order = true;
+                }
+                last_external_start = Some(start);
+                external_order.push(order);
+            };
             let mut callables = closure_frames::Projection::default();
             let mut storage = FrameStorageProjection::default();
             let generator = body.is_generator();
@@ -471,11 +480,11 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 |input, start| match input {
                     DeclaredFrameInput::Runtime(path) => {
                         runtime_calls.push((path.to_owned(), start));
-                        external_order.push(ExternalUseOrder::Runtime);
+                        order_external(ExternalUseOrder::Runtime, start);
                     }
                     DeclaredFrameInput::List(call) => {
                         list_calls.push(call);
-                        external_order.push(ExternalUseOrder::List);
+                        order_external(ExternalUseOrder::List, start);
                     }
                     DeclaredFrameInput::Clone(call) => clone_calls.push(call),
                     DeclaredFrameInput::Call(callee, args, destination) => {
@@ -486,13 +495,13 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         }
                         if let Some(call) = native_call(callee, args, destination, start) {
                             native_calls.push(call);
-                            external_order.push(ExternalUseOrder::Native);
+                            order_external(ExternalUseOrder::Native, start);
                         }
                     }
                 },
                 Some(&mut visit_statement),
             );
-            if list_calls.is_empty() {
+            if list_calls.is_empty() && !nonlexical_external_order {
                 external_order.clear();
             }
             Some(NominalFrameFacts {

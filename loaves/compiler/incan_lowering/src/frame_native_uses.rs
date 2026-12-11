@@ -51,7 +51,6 @@ impl FrameSelection<'_> {
             self.declare_recorded_external_inputs(facts, intrinsics, location, &mut externals)?;
         } else {
             let mut selected = Ok(());
-            let mut list_calls = false;
             visit_declared_inputs(
                 self.body,
                 &[],
@@ -65,7 +64,6 @@ impl FrameSelection<'_> {
                             Ok(())
                         }
                         DeclaredFrameInput::List(call) => {
-                            list_calls = true;
                             declare_list_call(self, &call, intrinsics, &location(start), &mut externals)
                         }
                         DeclaredFrameInput::Clone(call) => retain(FrameNativeUse::Clone(&call), call.start),
@@ -84,9 +82,6 @@ impl FrameSelection<'_> {
                 None,
             );
             selected?;
-            if !list_calls {
-                externals.sort_by_key(|external| (external.span.line, external.span.column));
-            }
         }
         Ok((effects, externals))
     }

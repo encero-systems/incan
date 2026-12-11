@@ -22,7 +22,10 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
         NominalFrameVersion::ListIterator
     } else if frames.iter().any(|frame| !frame.demands.clone_calls.is_empty()) {
         NominalFrameVersion::Clone
-    } else if frames.iter().any(|frame| !frame.demands.list_calls.is_empty()) {
+    } else if frames
+        .iter()
+        .any(|frame| !frame.demands.list_calls.is_empty() || !frame.demands.external_order.is_empty())
+    {
         NominalFrameVersion::List
     } else if frames
         .iter()
