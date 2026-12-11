@@ -20,7 +20,7 @@ use crate::operand_borrows::borrow_slice_operand;
 use crate::options::assign_carrier;
 use crate::sequence_builtins::text_argument;
 use crate::text_plan::owned_literal;
-use crate::text_primitives::{NUL_TERMINATED_UTF8, decode_utf8 as primitive_decode_utf8};
+use crate::text_primitives::{NUL_TERMINATED_UTF8, TextPrimitive};
 use crate::tuples::tuple_fields;
 
 /// Preserve the checked bridge operation and exact native storage.
@@ -361,7 +361,7 @@ fn decoded_result(
 ) -> Result<(), String> {
     let reference = list_borrow(builder, copied.clone(), false, span)?;
     let replace = literal(Constant::Bool(false), span);
-    let decoded = primitive_decode_utf8(builder, reference, PlanType::ListRef(ListLeaf::U8, 1), replace, span);
+    let decoded = TextPrimitive::Decode.emit(builder, vec![reference, replace], span);
     let decoded_type = PlanType::Tuple(vec![TupleElement::Bool, TupleElement::String]);
     let fields = tuple_fields(&decoded, &decoded_type, span)?;
     let (Some(failed), Some(text)) = (fields.first(), fields.get(1)) else {

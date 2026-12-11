@@ -36,7 +36,7 @@ use crate::runtime_frames::RuntimeAdapter;
 use crate::runtime_futures::retain_runtime_future_instances;
 use crate::runtime_requirements::RuntimeRequirement;
 use crate::strings::CheckedTextHelper;
-use crate::text_primitives::checked_text_primitives;
+use crate::text_primitives::{checked_text_primitives, codec_literal_count};
 use crate::type_parameters::{Instance, instantiate_declaration, request_instance};
 use crate::types::primitive_type;
 use crate::unions::collect_unions;
@@ -245,6 +245,9 @@ pub(crate) fn visit_checked_call_facades(
         for value in arguments.iter().filter_map(ArgumentElement::as_one) {
             visit_display_facades(body, value, &mut retain);
         }
+    }
+    for _ in 0..codec_literal_count(calls, arguments) {
+        retain(FrameRuntimeCall::ConcatText.path());
     }
     calls.iter().copied().for_each(retain);
 }

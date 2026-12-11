@@ -115,6 +115,13 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    let item: Borrowed[Snapshot] = entries[key]\n    return len(item.values)\n",
         "\npub def add_entry(mut entries: Dict[str, int], key: str) -> None:\n",
         "    mut item = entries[key]\n    item += 1\n",
+        "\npub const BAKED_TEXT: FrozenStr = \"label\"\n",
+        "\npub const BAKED_BYTES: FrozenBytes = b\"payload\"\n",
+        "\npub def encode_label(text: str) -> bytes:\n    return text.encode()\n",
+        "\npub def encode_baked() -> bytes:\n    return BAKED_TEXT.encode()\n",
+        "\npub def decode_text(value: bytes) -> str:\n",
+        "    return value.decode(\"utf-8\", \"replace\").unwrap_or(\"\")\n",
+        "\npub def decode_baked() -> str:\n    return BAKED_BYTES.decode().unwrap_or(\"\")\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
@@ -153,6 +160,14 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "incan_std_primitives::strings::str_index",
         "incan_std_primitives::collections::dict_get",
         "incan_native_runtime::borrow_mut_dict",
+        "incan_native_runtime::validate_encoder_label",
+        "incan_stdlib_primitives::encode_utf8",
+        "incan_stdlib_primitives::encode_frozen_utf8",
+        "incan_native_runtime::decode_replacement_policy",
+        "incan_native_runtime::invalid_decoder_options",
+        "incan_stdlib_primitives::copy_frozen_bytes",
+        "incan_stdlib_primitives::decode_utf8",
+        "incan_native_runtime::invalid_utf8_error",
     ] {
         let expected = placed
             .externals

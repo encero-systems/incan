@@ -43,10 +43,7 @@ use crate::strings::{emit_text_slice, text_method};
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::text_plan::owned_slice_text;
 use crate::text_positions;
-use crate::text_primitives::{
-    DECODE_REPLACEMENT_POLICY, INVALID_DECODER_OPTIONS, INVALID_UTF8_ERROR, VALIDATE_ENCODER_LABEL, copy_frozen_bytes,
-    decode_utf8, encode_utf8,
-};
+use crate::text_primitives::TextPrimitive;
 use crate::tuples::tuple_fields;
 
 /// Dispatch retained builtin registry members to text, numeric resize, or collection boundaries.
@@ -499,19 +496,7 @@ fn lower_primitive_decode(
     let [receiver, encoding, errors] = <[Operand; 3]>::try_from(operands)
         .map_err(|_| "unsupported Body IR incomplete builtin codec arguments".to_string())?;
     let policy_type = PlanType::Tuple(vec![TupleElement::Bool, TupleElement::Bool]);
-    let policy = temporary(builder, policy_type.clone(), span);
-    let labels = vec![PlanType::StringRef, PlanType::StringRef];
-    let options = vec![encoding.clone(), errors.clone()];
-    let path = DECODE_REPLACEMENT_POLICY;
-    external_call(
-        builder,
-        path,
-        labels.clone(),
-        policy_type.clone(),
-        options,
-        policy.clone(),
-        span,
-    );
+    let policy = TextPrimitive::DecodePolicy.emit(builder, vec![encoding.clone(), errors.clone()], span);
     let policy_fields = tuple_fields(&policy, &policy_type, span)?;
     let rejected = builder.new_block(span);
     let accepted = builder.new_block(span);
@@ -521,17 +506,7 @@ fn lower_primitive_decode(
     // Rejected options construct the legacy error without reading the receiver.
     let policy_owners = builder.owned.clone();
     builder.select(rejected);
-    let error = temporary(builder, PlanType::ValidationError, span);
-    let path = INVALID_DECODER_OPTIONS;
-    external_call(
-        builder,
-        path,
-        labels,
-        PlanType::ValidationError,
-        vec![encoding, errors],
-        error.clone(),
-        span,
-    );
+    let error = TextPrimitive::InvalidOptions.emit(builder, vec![encoding, errors], span);
     let (owner, _) = carrier_layout(builder, result)?;
     assign_carrier(
         builder,
@@ -547,16 +522,15 @@ fn lower_primitive_decode(
     builder.select(accepted);
     builder.owned = policy_owners;
     let replace_invalid = read_place(policy_fields[1].clone(), false, span);
-    let byte_view = PlanType::ListRef(ListLeaf::U8, 1);
     let decoded = if frozen {
-        let copied = copy_frozen_bytes(builder, receiver, span);
+        let copied = TextPrimitive::CopyFrozenBytes.emit(builder, vec![receiver], span);
         let local = copied.local;
         let encoded = list_borrow(builder, copied, false, span)?;
-        let decoded = decode_utf8(builder, encoded, byte_view, replace_invalid, span);
+        let decoded = TextPrimitive::Decode.emit(builder, vec![encoded, replace_invalid], span);
         drop_owned(builder, local, span);
         decoded
     } else {
-        decode_utf8(builder, receiver, byte_view, replace_invalid, span)
+        TextPrimitive::Decode.emit(builder, vec![receiver, replace_invalid], span)
     };
     adapt_decoded(builder, decoded, output, owner, span)?;
     builder.finish(TerminatorKind::Goto(after), span);
@@ -583,17 +557,8 @@ fn adapt_decoded(
     forget_owned(builder, decoded.local);
     let decoded_owners = builder.owned.clone();
     builder.select(invalid);
-    let adapted = temporary(builder, PlanType::ValidationError, span);
     let detail = read_place(decoded_fields[1].clone(), true, span);
-    external_call(
-        builder,
-        INVALID_UTF8_ERROR,
-        vec![PlanType::String],
-        PlanType::ValidationError,
-        vec![detail],
-        adapted.clone(),
-        span,
-    );
+    let adapted = TextPrimitive::InvalidUtf8.emit(builder, vec![detail], span);
     assign_carrier(
         builder,
         output.clone(),
@@ -626,17 +591,13 @@ fn lower_primitive_encode(
     let (Some(value), Some(label)) = (operands.next(), operands.next()) else {
         return;
     };
-    let validated = temporary(builder, PlanType::Unit, span);
-    external_call(
-        builder,
-        VALIDATE_ENCODER_LABEL,
-        vec![PlanType::StringRef],
-        PlanType::Unit,
-        vec![label],
-        validated,
-        span,
-    );
-    let encoded = encode_utf8(builder, value, frozen, span);
+    TextPrimitive::ValidateEncoderLabel.emit(builder, vec![label], span);
+    let operation = if frozen {
+        TextPrimitive::EncodeFrozen
+    } else {
+        TextPrimitive::Encode
+    };
+    let encoded = operation.emit(builder, vec![value], span);
     replace_owned_destination(builder, output, RvalueKind::Use(read_place(encoded, true, span)), span);
 }
 
