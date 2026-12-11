@@ -363,7 +363,7 @@ mod tests {
             crate::plan::ModelDeclaration::new("Value".into(), false, Vec::new(), Vec::new(), Vec::new(), span.clone());
         model.library_item = "value_owner::Value".into();
         let plan = Plan::new(Vec::new(), vec![model], Vec::new(), Vec::new(), span);
-        let linked = link_externs(&plan, &[], &[], &[], &BTreeSet::new(), &NativeAnchors::default());
+        let linked = link_externs(&plan, &[], &[], &[], &BTreeSet::new(), &NativeAnchors::default(), None);
         let Err(refusal) = linked else {
             return Err("unbound Rust type was accepted".into());
         };
@@ -413,6 +413,7 @@ mod tests {
                 &loaves,
                 &BTreeSet::new(),
                 &NativeAnchors::default(),
+                None,
             )
         };
 

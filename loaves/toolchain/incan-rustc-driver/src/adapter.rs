@@ -860,7 +860,13 @@ pub def owned(limit: int) -> bool:
 
         let source = CALLABLE_LENDING_SOURCE;
         let directory = tempfile::tempdir()?;
-        let file = directory.path().join("lib.incn");
+        let project = directory.path();
+        let file = project.join("src/lib.incn");
+        std::fs::create_dir(project.join("src"))?;
+        std::fs::write(
+            project.join("loaf.toml"),
+            "[project]\nname = \"callable_lending\"\nversion = \"0.1.0\"\n",
+        )?;
         std::fs::write(&file, source)?;
         let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
@@ -907,31 +913,7 @@ pub def owned(limit: int) -> bool:
                 .any(|external| external.path == "incan_native_runtime::append_list"),
             "missing the native list append"
         );
-        let unit = describe_callable_fixture(&file)?;
-        let dependencies = crate::frontend::dependencies(&unit, &[])?;
-        let output = directory.path().join("libcallable_lending.rlib");
-        super::compile(
-            plan,
-            "callable_lending",
-            &output,
-            &crate::identity::verify_loaded_test_sysroot()?,
-            &dependencies.externs,
-            &dependencies.directories,
-            &[],
-            &unit.toolchain_access,
-            None,
-            &Default::default(),
-            UnitKind::Library,
-            false,
-            Vec::new(),
-            None,
-            Vec::new(),
-            None,
-            None,
-            Default::default(),
-        )?;
-        assert!(output.is_file());
-        Ok(())
+        build_callable_fixture(project)
     }
 
     /// Identify the caller's owned payload and its copied view in the writable environment constructor.
@@ -1125,10 +1107,8 @@ pub def owned(limit: int) -> bool:
         Ok(())
     }
 
-    /// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
-    fn describe_callable_fixture(
-        source: &Path,
-    ) -> Result<incan_driver::unit::UnitDescription, Box<dyn std::error::Error>> {
+    /// Compile the fixture through Oven so the selected native macro reach is settled before publication.
+    fn build_callable_fixture(project: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let selected_path = |variable| {
             std::env::var_os(variable)
                 .filter(|path| !path.is_empty())
@@ -1148,19 +1128,24 @@ pub def owned(limit: int) -> bool:
             home.join("bin").join("oven")
         };
         let output = std::process::Command::new(&oven)
-            .arg("describe-unit")
-            .arg(source)
-            .args(["--unattended", "--profile", "release"])
+            .current_dir(project)
+            .args(["build", "--profile", "release"])
             .output()
             .map_err(|error| format!("cannot run {} for the callable fixture: {error}", oven.display()))?;
         if !output.status.success() {
             return Err(format!(
-                "could not describe callable fixture: {}",
+                "could not build callable fixture: {}",
                 String::from_utf8_lossy(&output.stderr)
             )
             .into());
         }
-        Ok(incan_driver::unit::UnitDescription::parse(&output.stdout, source)?)
+        let library = project.join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib");
+        assert!(
+            library.is_file(),
+            "missing callable fixture library at {}",
+            library.display()
+        );
+        Ok(())
     }
 
     /// Check the actual native carriers and captures before compiling the fixture.
