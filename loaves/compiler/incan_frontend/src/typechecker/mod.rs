@@ -856,6 +856,8 @@ pub struct TypeChecker {
     /// RFC 113 admits `Registry.entry(...)` only in this declaration context. Keeping the context explicit prevents a
     /// runtime call from masquerading as a complete compiler-checked catalog entry.
     pub checking_registry_entry_static_initializer: bool,
+    /// Whether expression checking is retaining the types selected by const evaluation for an initializer.
+    checking_const_initializer: bool,
     /// Const evaluation state machine.
     pub const_eval_state: HashMap<String, const_eval::ConstEvalState>,
     /// Cached const evaluation results.

@@ -82,11 +82,12 @@ impl TypeChecker {
                 .push(errors::const_missing_type_annotation(&konst.name, decl_span));
         }
 
-        // A value the evaluator does not fold to a scalar (a list of model values, for one) is lowered as computed
-        // storage, which reads the checked types and identities of the initializer's own expressions.
+        // Retain types and identities for storage lowering. The collection literals in this initializer keep the
+        // frozen storage the const evaluator selected, including within composite values.
         if result.value.is_none() && !matches!(result.ty, ResolvedType::Unknown) {
-            let expected = result.ty.clone();
-            self.check_expr_with_expected(&konst.value, Some(&expected));
+            let previous = std::mem::replace(&mut self.checking_const_initializer, true);
+            self.check_expr_with_expected(&konst.value, Some(&result.ty));
+            self.checking_const_initializer = previous;
         }
 
         // Record the root initializer type so lowering/codegen can use it.
