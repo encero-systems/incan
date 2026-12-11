@@ -6,7 +6,7 @@ use incan_semantics_core::body_ir::{ArgumentElement, Place as SourcePlace};
 use crate::builtin_calls::fixed_arguments;
 use crate::callable_calls::lower_callable_result;
 use crate::checked_values::scalar_place;
-use crate::frame::{Builder, external_call, place_type, read_place, temporary};
+use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::sequence_builtins::argument_type;
 
@@ -65,14 +65,6 @@ pub fn validation_error_reference(builder: &mut Builder, source: Place, span: &S
 pub fn display_validation_error(builder: &mut Builder, source: Place, span: &SourceSpan) -> Result<Place, String> {
     let reference = validation_error_reference(builder, source, span)?;
     let output = temporary(builder, PlanType::String, span);
-    external_call(
-        builder,
-        "incan_native_runtime::format_validation_error",
-        vec![PlanType::ValidationErrorRef],
-        PlanType::String,
-        vec![reference],
-        output.clone(),
-        span,
-    );
+    FrameRuntimeCall::FormatValidationError.emit(builder, vec![reference], output.clone(), span);
     Ok(output)
 }

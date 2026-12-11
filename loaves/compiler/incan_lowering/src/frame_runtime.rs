@@ -15,6 +15,7 @@ pub(crate) const VALIDATE_RANGE: &str = "incan_native_runtime::validate_range";
 pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::validate_newtype_constraint";
 pub(crate) const MAKE_CODED_VALIDATION_ERROR: &str = "incan_native_runtime::make_coded_validation_error";
 pub(crate) const MAKE_VALIDATION_ERROR: &str = "incan_native_runtime::make_validation_error";
+const FORMAT_VALIDATION_ERROR: &str = "incan_native_runtime::format_validation_error";
 
 /// Each monomorphic display primitive, in the same native ABI for declarations and executable calls.
 const SCALAR_FORMATTERS: &[(PlanType, &str)] = &[
@@ -100,6 +101,8 @@ pub(crate) enum FrameRuntimeCall {
     ValidateNewtype,
     /// Construct the checked validation error carrier, with or without a code.
     ValidationError { coded: bool },
+    /// Format the checked runtime error through its borrowed native display contract.
+    FormatValidationError,
 }
 
 impl FrameRuntimeCall {
@@ -140,6 +143,11 @@ impl FrameRuntimeCall {
                 &[PlanType::String, PlanType::String],
                 PlanType::ValidationError,
             ),
+            Self::FormatValidationError => (
+                FORMAT_VALIDATION_ERROR,
+                &[PlanType::ValidationErrorRef],
+                PlanType::String,
+            ),
         }
     }
 
@@ -156,6 +164,7 @@ impl FrameRuntimeCall {
             VALIDATE_NEWTYPE_CONSTRAINT => &[Self::ValidateNewtype],
             MAKE_VALIDATION_ERROR => &[Self::ValidationError { coded: false }],
             MAKE_CODED_VALIDATION_ERROR => &[Self::ValidationError { coded: true }],
+            FORMAT_VALIDATION_ERROR => &[Self::FormatValidationError],
             _ => &[],
         }
     }

@@ -1,7 +1,7 @@
 //! Select injected formatting helpers from checked source storage.
 
 use incan_lang::lang::derives::DeriveId;
-use incan_mir_plan_native::{CalleeKind, EnumDeclaration, PlanType};
+use incan_mir_plan_native::{CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     AssertionKind, Body, BuiltinFnId, CallableTarget, Callee, Constant, FormatPart, FormatStyle, Operand, Rvalue,
     Statement, StatementKind,
@@ -11,6 +11,7 @@ use internal_models_native::namespace_nominal_records::FrameFormatFacts;
 
 use crate::decls::{has_derive, library_enum_item, library_item};
 use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::layout_types::shared_receiver_type;
 use crate::numerics::has_sized_numeric;
@@ -81,10 +82,17 @@ pub(crate) fn declare_format_use(
     frame: &FrameSelection<'_>,
     usage: &FrameFormatFacts,
     intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
 ) -> Result<Option<CalleeKind>, String> {
     let ty = selected_field_type(frame, usage.local, &usage.fields, intrinsics)?;
     let debug = usage.style == FormatStyle::Debug;
     let native = match &ty {
+        PlanType::ValidationError | PlanType::ValidationErrorRef if debug => Some(PlanType::ValidationErrorRef),
+        PlanType::ValidationError | PlanType::ValidationErrorRef => {
+            externals.push(FrameRuntimeCall::FormatValidationError.declare(span));
+            None
+        }
         PlanType::Model(owner, name) | PlanType::ModelRef(owner, name) => {
             let declaration = usize::try_from(*owner)
                 .ok()

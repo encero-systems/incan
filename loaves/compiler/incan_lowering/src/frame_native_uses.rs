@@ -121,15 +121,15 @@ impl FrameSelection<'_> {
                 let slot = site.destination + 1;
                 let mut native_effects = Vec::new();
                 for format in &site.formats {
-                    if let Some(kind) = crate::frame_format_uses::declare_format_use(self, format, intrinsics)? {
-                        native_effects.push(Callee {
-                            kind,
-                            span: crate::checked_values::indexed_location(
-                                &declaration.line_starts,
-                                &incan_semantics_core::HirSourceSpan::new(format.start, format.start),
-                                self.file,
-                            ),
-                        });
+                    let span = indexed_location(
+                        &declaration.line_starts,
+                        &HirSourceSpan::new(format.start, format.start),
+                        self.file,
+                    );
+                    if let Some(kind) =
+                        crate::frame_format_uses::declare_format_use(self, format, intrinsics, &span, &mut externals)?
+                    {
+                        native_effects.push(Callee { kind, span });
                     }
                 }
                 let span = indexed_location(
@@ -713,7 +713,13 @@ impl FrameSelection<'_> {
                 &mut dependencies.externals,
                 &mut dependencies.calls,
             ),
-            FrameNativeUse::Format(format) => crate::frame_format_uses::declare_format_use(self, format, intrinsics),
+            FrameNativeUse::Format(format) => crate::frame_format_uses::declare_format_use(
+                self,
+                format,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+            ),
             FrameNativeUse::OwnedClone(clone) => {
                 crate::frame_clone_uses::declare_owned_clone(self, clone, intrinsics, span, &mut dependencies.externals)
             }
