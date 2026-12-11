@@ -3,8 +3,9 @@
 use incan_mir_plan_native::{CalleeKind, ExternalFunction, Operand, Place, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::BuiltinFnId;
 
+use crate::arithmetic_abi::ArithmeticCall;
 use crate::collections::is_owned_collection;
-use crate::frame::{Builder, external_call, terminate_call, value_type};
+use crate::frame::{Builder, emit_declared_external, terminate_call, value_type};
 use crate::tuples::tuple_has_owners;
 
 pub(crate) const EMPTY_LIST: &str = "empty_list";
@@ -150,7 +151,7 @@ pub fn emit_boolean_operator(
     builder: &mut Builder,
     destination: Place,
     operands: Vec<Operand>,
-    name: &str,
+    operation: ArithmeticCall,
     span: &SourceSpan,
 ) -> Result<(), String> {
     if operands.len() != 2
@@ -159,15 +160,10 @@ pub fn emit_boolean_operator(
     {
         return Err("unsupported Body IR non-boolean logical operands".into());
     }
-    external_call(
-        builder,
-        &format!("incan_native_runtime::{name}"),
-        vec![PlanType::Bool, PlanType::Bool],
-        PlanType::Bool,
-        operands,
-        destination,
-        span,
-    );
+    let declaration = operation
+        .declare(PlanType::Bool, span)
+        .ok_or("unsupported Body IR boolean operation")?;
+    emit_declared_external(builder, declaration, operands, destination, span);
     Ok(())
 }
 
@@ -182,20 +178,9 @@ pub fn emit_power_operator(
     if value_type(builder, &operands[1])? != ty {
         return Err("unsupported Body IR mixed Pow operands".into());
     }
-    let path = match ty {
-        PlanType::Float | PlanType::F64 => "f64::powf",
-        PlanType::F32 => "f32::powf",
-        PlanType::Int => "incan_native_runtime::power_i64",
-        _ => return Err("unsupported Body IR Pow carrier".into()),
-    };
-    external_call(
-        builder,
-        path,
-        vec![ty.clone(), ty.clone()],
-        ty,
-        operands,
-        destination,
-        span,
-    );
+    let declaration = ArithmeticCall::Power
+        .declare(ty, span)
+        .ok_or("unsupported Body IR Pow carrier")?;
+    emit_declared_external(builder, declaration, operands, destination, span);
     Ok(())
 }

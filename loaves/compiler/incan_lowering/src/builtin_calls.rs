@@ -8,6 +8,7 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, BuiltinFnId, Constant as SourceConstant, HelperOp, Place as SourcePlace,
 };
 
+use crate::arithmetic_abi::ArithmeticCall;
 use crate::builtins::{ScalarBuiltin, emit_boolean_operator, list_call};
 use crate::call_arguments::function_argument;
 use crate::callable_values::lower_callable_name;
@@ -34,7 +35,7 @@ use crate::lists::{list_element, list_shape, require_list_shape};
 use crate::newtype_hooks::{NewtypeExtract, lower_newtype_hook_result};
 use crate::newtype_sums::lower_newtype_sum_add;
 use crate::numerics::{float_conversion, integer_conversion};
-use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
+use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, lower_text_helper};
 use crate::operators::{operand_type, scalar_operator_operand};
 use crate::options::carrier_layout;
@@ -93,14 +94,14 @@ pub fn lower_boolean_operator(
     destination: Place,
     left: &SourceOperand,
     right: &SourceOperand,
-    name: &str,
+    operation: ArithmeticCall,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let operands = vec![
         scalar_operator_operand(builder, left, span)?,
         scalar_operator_operand(builder, right, span)?,
     ];
-    emit_boolean_operator(builder, destination, operands, name, span)
+    emit_boolean_operator(builder, destination, operands, operation, span)
 }
 
 /// Call the runtime's Python-semantics `//` or `%`, which handle negative operands and division by zero.
@@ -109,11 +110,15 @@ pub fn lower_numeric_helper(
     destination: Place,
     left: &SourceOperand,
     right: &SourceOperand,
-    operation: &str,
+    operation: ArithmeticCall,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, &destination);
-    if has_sized_numeric(&ty) {
+    let sized = has_sized_numeric(&ty);
+    let declaration = operation
+        .declare(ty.clone(), span)
+        .ok_or("unsupported Body IR division or modulo type")?;
+    let arguments = if sized {
         let arguments = vec![
             scalar_operand(builder, left, span)?,
             scalar_operand(builder, right, span)?,
@@ -121,37 +126,17 @@ pub fn lower_numeric_helper(
         if value_type(builder, &arguments[0])? != ty || value_type(builder, &arguments[1])? != ty {
             return Err("unsupported Body IR mixed numeric division or modulo".into());
         }
-        external_call(
-            builder,
-            &format!("incan_native_runtime::{operation}_{}", numeric_name(&ty)),
-            vec![ty.clone(), ty.clone()],
-            ty,
-            arguments,
-            destination.clone(),
-            span,
-        );
-        validate_exact_float(builder, &destination, span);
-        return Ok(());
-    }
-    let suffix = match ty {
-        PlanType::Int => "i64",
-        PlanType::Float => "f64",
-        _ => return Err("unsupported Body IR division or modulo type".into()),
+        arguments
+    } else {
+        vec![
+            value_operand(builder, left, span)?,
+            value_operand(builder, right, span)?,
+        ]
     };
-    let path = format!("incan_std_primitives::num::{operation}_{suffix}");
-    let arguments = vec![
-        value_operand(builder, left, span)?,
-        value_operand(builder, right, span)?,
-    ];
-    external_call(
-        builder,
-        &path,
-        vec![ty.clone(), ty.clone()],
-        ty,
-        arguments,
-        destination,
-        span,
-    );
+    crate::frame::emit_declared_external(builder, declaration, arguments, destination.clone(), span);
+    if sized {
+        validate_exact_float(builder, &destination, span);
+    }
     Ok(())
 }
 

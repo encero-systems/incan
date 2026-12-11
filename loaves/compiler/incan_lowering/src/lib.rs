@@ -16,6 +16,7 @@ pub mod corpus_recording;
 pub mod file_access;
 pub mod reuse_proof;
 
+mod arithmetic_abi;
 mod array_views;
 mod assertions;
 mod assignments;

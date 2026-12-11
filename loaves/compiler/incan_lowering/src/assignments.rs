@@ -328,10 +328,14 @@ fn assign_stored_value(
         Rvalue::Format(parts) => return lower_format(builder, target, parts, span),
         Rvalue::BinaryOp(operator, left, right) => match operator {
             BinOp::Pow => return lower_power_operator(builder, target, left, right, span),
-            BinOp::And => return lower_boolean_operator(builder, target, left, right, "boolean_and", span),
-            BinOp::Or => return lower_boolean_operator(builder, target, left, right, "boolean_or", span),
-            BinOp::FloorDiv => return lower_numeric_helper(builder, target, left, right, "py_floor_div", span),
-            BinOp::Mod => return lower_numeric_helper(builder, target, left, right, "py_mod", span),
+            BinOp::And | BinOp::Or | BinOp::FloorDiv | BinOp::Mod => {
+                let operation = crate::arithmetic_abi::ArithmeticCall::for_operator(*operator)
+                    .ok_or("checked operator has no native arithmetic declaration")?;
+                if matches!(operator, BinOp::And | BinOp::Or) {
+                    return lower_boolean_operator(builder, target, left, right, operation, span);
+                }
+                return lower_numeric_helper(builder, target, left, right, operation, span);
+            }
             _ => {
                 if compare_models(builder, target.clone(), *operator, left, right, span)? {
                     return Ok(());

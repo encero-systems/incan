@@ -1,10 +1,12 @@
 //! Close runtime facade signatures whose checked operations select a retained local carrier.
 
 use incan_mir_plan_native::{Carrier, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
     ArgumentElement, Callee, CheckedBridgeOperation, Constant, HelperOp, Operand, Place,
 };
 
+use crate::arithmetic_abi::ArithmeticCall;
 use crate::frame_collection_uses::selected_field_type;
 use crate::function_frames::FrameSelection;
 use crate::newtype_hooks::NewtypeExtract;
@@ -76,6 +78,29 @@ impl TypedRuntimeCall {
     }
 }
 
+/// Retain the checked scalar destination and linkage for an arithmetic operation with a native helper.
+pub(crate) fn checked_arithmetic(
+    body: &incan_semantics_core::body_ir::Body,
+    statement: &incan_semantics_core::body_ir::Statement,
+) -> Option<(&'static str, usize, bool)> {
+    use incan_semantics_core::body_ir::{Rvalue, StatementKind};
+
+    let StatementKind::Assign {
+        place,
+        rvalue: Rvalue::BinaryOp(operator, ..),
+    } = &statement.kind
+    else {
+        return None;
+    };
+    let local = whole_slot(place)?;
+    let IncanType::Primitive(carrier) = &body.locals.get(local)?.ty else {
+        return None;
+    };
+    let carrier = crate::types::primitive_type(carrier).ok()?;
+    let path = ArithmeticCall::for_operator(*operator)?.path(&carrier)?;
+    Some((path, local, carrier == PlanType::F32))
+}
+
 /// Establish an instantiated runtime ABI from its selected checked storage and the unit's retained carrier layout.
 pub(crate) fn declare(
     frame: &FrameSelection<'_>,
@@ -84,8 +109,17 @@ pub(crate) fn declare(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
 ) -> Result<Option<ExternalFunction>, String> {
-    let kind = TypedRuntimeCall::for_path(path).ok_or("unknown typed checked runtime effect")?;
     let storage = selected_field_type(frame, local, &[], intrinsics)?;
+    if let Some(operation) = ArithmeticCall::for_path(path) {
+        let declaration = operation
+            .declare(storage, span)
+            .ok_or("checked arithmetic has no native carrier")?;
+        if declaration.path != path {
+            return Err("checked arithmetic selected a different native linkage identity".into());
+        }
+        return Ok(Some(declaration));
+    }
+    let kind = TypedRuntimeCall::for_path(path).ok_or("unknown typed checked runtime effect")?;
     match kind {
         TypedRuntimeCall::AddNewtypeSum => Ok((storage == PlanType::Int).then(|| int_sum_declaration(span))),
         TypedRuntimeCall::MakeCString => Ok(Some(nul_terminated_declaration(storage, span))),

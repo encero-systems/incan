@@ -12,6 +12,7 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 
+use crate::arithmetic_abi::ArithmeticCall;
 use crate::builtin_calls::{coerce_numeric_operand, validate_exact_float};
 use crate::builtins::{ScalarBuiltin, emit_list_declaration, emit_power_operator, list_call, list_declaration};
 use crate::call_arguments::call_argument_operand;
@@ -31,7 +32,7 @@ use crate::list_values::{list_borrow, value_operand};
 use crate::lists::{is_list, list_element, require_list_shape};
 use crate::models::model_type;
 use crate::nominal_frames::whole_slot;
-use crate::numerics::{integer_carrier, numeric_carrier, numeric_name};
+use crate::numerics::{integer_carrier, numeric_carrier};
 use crate::operand_borrows::borrow_text_operand;
 use crate::operators::scalar_operator_operand;
 use crate::plan_indices::table_position;
@@ -450,15 +451,10 @@ fn lower_exact_integer_power(
         return Err("unsupported Body IR mixed Pow operands".into());
     }
     let exponent = coerce_numeric_operand(builder, exponent, &PlanType::Int, span)?;
-    external_call(
-        builder,
-        &format!("incan_native_runtime::power_{}", numeric_name(target)),
-        vec![target.clone(), PlanType::Int],
-        target.clone(),
-        vec![base, exponent],
-        destination,
-        span,
-    );
+    let declaration = ArithmeticCall::Power
+        .declare(target.clone(), span)
+        .ok_or("unsupported Body IR sized integer power")?;
+    crate::frame::emit_declared_external(builder, declaration, vec![base, exponent], destination, span);
     Ok(())
 }
 

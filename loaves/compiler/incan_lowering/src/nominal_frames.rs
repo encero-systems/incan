@@ -246,6 +246,15 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             if let Some(builtin) = crate::frame_sequence_builtins::checked_sequence_builtin(statement) {
                 visit(DeclaredFrameInput::Collection(builtin), start);
             }
+            if let Some((path, local, finite)) = crate::frame_typed_runtime::checked_arithmetic(body, statement) {
+                visit(DeclaredFrameInput::TypedRuntime(path, local), start);
+                if finite {
+                    visit(
+                        DeclaredFrameInput::Runtime(FrameRuntimeCall::ValidateFloat.path()),
+                        start,
+                    );
+                }
+            }
             if let Some(snapshot) =
                 crate::frame_sequence_builtins::checked_frozen_cursor(body, statement, &storage.polls)
             {
