@@ -595,6 +595,12 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
     }
     let records =
         graph_body_output::encoded_body_value(&owner.facet, &fields, false).map_err(|refusal| refusal.reason)?;
+    if !fields.rust_witnesses.is_empty() {
+        crate::rust_record_export::write_witnesses(
+            &output.join(crate::rust_record_export::RUST_READ_WITNESSES),
+            &fields.rust_witnesses,
+        )?;
+    }
     std::fs::write(output.join("declaration.crumb"), &records.declaration)?;
     std::fs::write(output.join("local.crumb"), &records.local)?;
     std::fs::write(output.join("final.crumb"), &records.final_value)?;

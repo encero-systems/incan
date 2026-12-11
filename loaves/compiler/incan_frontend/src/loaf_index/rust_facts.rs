@@ -211,14 +211,6 @@ impl LoafIndex {
         self.resolve_rust_fact(path, |_| None, RustAbiCache::declaration_identity)?
     }
 
-    /// Record the authority of an already attached item without re-reading its metadata or granting an unrelated
-    /// indexed item authority over a checked import.
-    pub(crate) fn attached_rust_origin(&self, path: &str, item: &RustItemMetadata) -> Option<Arc<NativeDeclaration>> {
-        let resolved = self.resolved_rust_items.lock().ok()?;
-        let selected = resolved.get(path)?;
-        std::ptr::eq(selected.item.as_ref(), item).then(|| selected.declaration.clone())?
-    }
-
     /// Enable publication for a single activation before any checked metadata is resolved.
     pub fn capture_rust_lookup_witnesses(&mut self) {
         self.rust_witnesses = Some(Arc::default());
@@ -245,23 +237,14 @@ impl LoafIndex {
                 let _ = self.witness_rust_lookup(selector, || Ok(RustLookupWitness::default()));
             }
         } else {
-            self.read_witnessed_rust_abi_item(selector, |_, _, _| {});
+            self.read_rust_abi_item(selector, |_, _, _| {});
         }
         self.observed_rust_lookup(selector)?
             .ok_or_else(|| format!("no mutable Rust witness for {selector}"))
     }
 
-    /// Preserve the existing reader interface until graph checking requests the witness alongside the answer.
-    pub(crate) fn read_rust_abi_item(
-        &self,
-        path: &str,
-        mut observe: impl FnMut(bool, Option<&NativeDeclaration>),
-    ) -> Option<Arc<RustItemMetadata>> {
-        self.read_witnessed_rust_abi_item(path, |found, declaration, _| observe(found, declaration))
-    }
-
     /// Report a checker's read while the winning metadata and declaration share the resolution memo entry.
-    pub(crate) fn read_witnessed_rust_abi_item(
+    pub(crate) fn read_rust_abi_item(
         &self,
         path: &str,
         mut observe: impl FnMut(bool, Option<&NativeDeclaration>, Option<&RustLookupWitness>),

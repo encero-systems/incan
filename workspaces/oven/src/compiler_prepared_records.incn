@@ -4,6 +4,7 @@ from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_FAMILY
 from pub::internal_models.overload_members import OVERLOAD_MEMBERS, read_method_members
 from std.encoding.hex import hexlify
 from std.fs import Path
+from rust::std::rc import Rc
 from std.primitives.hash import sha256
 from pub::internal_models import CompiledNamespaceValue, ProducerRank, ProducerStage
 from pub::incan_platform.store import Snapshot, Transaction, get, locate_value, stage_put
@@ -28,9 +29,8 @@ from pub::internal_models.records import (
     selected_record_bytes,
 )
 from compiler_body_keys import body_key, namespace_key
-from compiler_rust_records import (
-    RUST_SLOT, SelectedRustRecords, rust_evidence_key, rust_selection_current, selected_rust_values,
-)
+from compiler_rust_witnesses import RustWitnessValues, prior_rust_absence, rust_evidence_key
+from compiler_source_projection import SourceFamily
 from compiler_body_fallbacks import member_event, member_namespace
 from compiler_graph_records import EditCutoff, prepare_evaluation
 pub from compiler_product_requests import prepared_product_request
@@ -71,6 +71,10 @@ pub class PreparedBodyRecordSource with RecordSource:
     pub rust_records: bool = false
     rust_snapshot: Option[Snapshot] = None
     rust_origin: str = ""
+    rust_replay: Rc[RustWitnessValues] = Rc.new(RustWitnessValues())
+    rust_observed: RustWitnessValues = RustWitnessValues()
+    rust_bound: set[str] = set()
+    rust_owner_reads: Dict[str, list[RecordKey]] = {}
     positioned_bodies: Dict[str, RecordKey] = {}
     executable_scope_digests: Dict[str, str] = {}
     # The unit's compiler generation record: every receipt this source authenticates also reads it, so a checked
@@ -89,13 +93,6 @@ pub class PreparedBodyRecordSource with RecordSource:
     pub def add(mut self, key: str, value: bytes) -> None:
         """Make one exact pending value available to later producers in the same transaction."""
         self.values[key] = value
-
-    pub def add_absence(mut self, key: RecordKey) -> Result[None, str]:
-        """Admit one Rust lookup slot the current compiler confirmed absent."""
-        if self.holds_rust(key)?:
-            return Err(f"checked Rust slot disappeared from the checker: {key.identity}")
-        self.absent.add(encode_record_key(key)?)
-        return Ok(None)
 
     pub def add_positioned_body(mut self, key: RecordKey, value: bytes) -> Result[None, str]:
         """Publish the current frame to the transaction and identify the owner whose demand may need rebinding."""
@@ -117,30 +114,82 @@ pub class PreparedBodyRecordSource with RecordSource:
         """Whether a value is already available under one encoded record key."""
         return key in self.values
 
-    pub def bind_rust_selection(
-        mut self, selected: Option[Snapshot], origin: str, selection: SelectedRustRecords,
-    ) -> Result[None, str]:
-        """Bind the matching committed extraction or the new projection in this transaction."""
+    pub def bind_rust_witnesses(
+        mut self, selected: Option[Snapshot], origin: str,
+        replay: Borrowed[Option[Rc[RustWitnessValues]]], observed: RustWitnessValues,
+    ) -> None:
+        """Hold the revalidated predecessor and the compiler's new witnesses for this transaction's readers."""
         self.rust_records = true
-        if let Some(snapshot) = selected:
-            if rust_selection_current(snapshot, origin, selection)?:
-                self.rust_snapshot = Some(snapshot)
-                self.rust_origin = origin
-                return Ok(None)
-        staged = selected_rust_values(origin, selection)?
-        for key in staged.keys():
-            self.add(key, staged[key])
+        self.rust_origin = origin
+        match replay:
+            Some(validated) => self.rust_replay = validated.clone()
+            None => self.rust_snapshot = selected
+        self.rust_observed = observed
+
+    pub def remember_rust_reads(mut self, owner: str, reads: list[RecordKey]) -> None:
+        """Share an owner's already authenticated native read keys with its namespace and body receipts."""
+        if len(reads) > 0:
+            self.rust_owner_reads[owner] = reads
+
+    pub def rust_reads_by_owner(self, owner: str) -> list[RecordKey]:
+        """Get the exact native reads staged before the owner's receipts."""
+        return self.rust_owner_reads.get(owner, [])
+
+    pub def bind_rust_read(mut self, mut prepared: Transaction, key: RecordKey, absent: bool) -> Result[None, str]:
+        """Authenticate one actual read and stage its new witness once beside the reader that demands it."""
+        encoded = encode_record_key(key)?
+        if absent:
+            return self.bind_rust_absence(key, encoded)
+        if encoded in self.absent or encoded in self.rust_observed.absent or encoded in self.rust_replay.as_ref().absent:
+            return Err(f"checked Rust selector {key.identity} disagrees with its absence witness")
+        if encoded in self.rust_bound:
+            return Ok(None)
+        if encoded in self.rust_observed.present:
+            value = self.rust_observed.present[encoded]
+            if encoded in self.rust_replay.as_ref().present and self.rust_replay.as_ref().present[encoded] != value:
+                return Err(f"checked Rust selector {key.identity} changed after replay validation")
+            prior = self.rust_value(key, encoded)?
+            if prior != Some(value):
+                stage_put(prepared, encoded, value)
+        elif not self.has_rust_value(key, encoded)?:
+            return Err(f"checked Rust selector {key.identity} has no admitted witness")
+        self.rust_bound.add(encoded)
         return Ok(None)
 
-    pub def holds_rust(self, key: RecordKey) -> Result[bool, str]:
-        """Answer membership from the selected key index without reading the committed slot frame."""
-        encoded = encode_record_key(key)?
-        if self.holds(encoded):
+    def bind_rust_absence(mut self, key: RecordKey, encoded: str) -> Result[None, str]:
+        """Require current absence evidence or the previous graph's exact authenticated absent edge."""
+        if encoded in self.absent:
+            return Ok(None)
+        if encoded in self.rust_observed.present or self.has_rust_value(key, encoded)?:
+            return Err(f"checked Rust selector {key.identity} disappeared from the checker")
+        if encoded not in self.rust_observed.absent and encoded not in self.rust_replay.as_ref().absent:
+            match self.rust_snapshot:
+                Some(snapshot) =>
+                    if not prior_rust_absence(snapshot, encoded)?:
+                        return Err(f"checked Rust selector {key.identity} has no absence witness")
+                None => return Err(f"checked Rust selector {key.identity} has no absence witness")
+        self.absent.add(encoded)
+        return Ok(None)
+
+    def has_rust_value(self, key: Borrowed[RecordKey], encoded: str) -> Result[bool, str]:
+        """Check membership without decoding a retained witness."""
+        if encoded in self.rust_replay.as_ref().present:
             return Ok(true)
-        if let Some(snapshot) = self.rust_snapshot:
-            if rust_evidence_key(key, self.rust_origin):
+        if encoded in self.rust_replay.as_ref().absent:
+            return Ok(false)
+        if rust_evidence_key(key, self.rust_origin):
+            if let Some(snapshot) = self.rust_snapshot:
                 return Ok(store_result(locate_value(snapshot, encoded))?.is_some())
         return Ok(false)
+
+    def rust_value(self, key: Borrowed[RecordKey], encoded: str) -> Result[Option[bytes], str]:
+        """Read a predecessor witness only if the validator or selected graph still supplies it."""
+        if encoded in self.rust_replay.as_ref().present:
+            return Ok(Some(self.rust_replay.as_ref().present[encoded]))
+        if encoded not in self.rust_replay.as_ref().absent and rust_evidence_key(key, self.rust_origin):
+            if let Some(snapshot) = self.rust_snapshot:
+                return store_result(get(snapshot, encoded))
+        return Ok(None)
 
     pub def bind_profile(mut self, profile: str) -> None:
         """Transfer this transaction's staged values to its next producer phase after the previous phase finishes."""
@@ -155,6 +204,8 @@ pub class PreparedBodyRecordSource with RecordSource:
         scope = ReadScope(snapshot=self.scope.snapshot, profile=profile)
         return PreparedBodyRecordSource(scope=scope, values=self.values, absent=self.absent, compiler=self.compiler,
             rust_records=self.rust_records, rust_snapshot=self.rust_snapshot, rust_origin=self.rust_origin,
+            rust_replay=self.rust_replay, rust_observed=self.rust_observed, rust_bound=self.rust_bound,
+            rust_owner_reads=self.rust_owner_reads,
             positioned_bodies=self.positioned_bodies,
             executable_scope_digests=self.executable_scope_digests)
 
@@ -233,7 +284,7 @@ pub class PreparedBodyRecordSource with RecordSource:
         physical = match self.physical_value(request, key):
             Ok(Some(value)) => value
             Ok(None) =>
-                if request.key.family == RUST_SLOT and key in self.absent:
+                if request.key.family == SourceFamily.DeclarationLookup.value() and key in self.absent:
                     digest = hexlify(sha256.digest(key.encode("utf-8")))
                     absence = AbsentFact(scope=scope.clone(), request=request.clone(), exclusion_digest=digest)
                     return RecordRead.Absent(absence)
@@ -268,10 +319,11 @@ pub class PreparedBodyRecordSource with RecordSource:
         """Read the exact staged value or open one committed Rust frame on demand."""
         if key in self.values:
             return Ok(Some(self.values[key]))
-        if let Some(snapshot) = self.rust_snapshot:
-            if key not in self.absent and rust_evidence_key(request.key, self.rust_origin):
-                return store_result(get(snapshot, key))
-        return Ok(None)
+        if key in self.absent:
+            return Ok(None)
+        if key in self.rust_bound and key in self.rust_observed.present:
+            return Ok(Some(self.rust_observed.present[key]))
+        return self.rust_value(request.key, key)
 
     pub def prepare_namespace_products(
         mut self,

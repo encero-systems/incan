@@ -30,7 +30,7 @@ from compiler_source_projection import (
     source_comments_key,
     source_family,
 )
-from compiler_rust_records import SelectedRustRecords, stage_selected_rust_records
+from compiler_rust_witnesses import stage_rust_replay
 from core_process import executable
 from observation import FileMetadata, Ledger, observe, source_reading
 from jec import begin as begin_work, record as record_work
@@ -199,9 +199,12 @@ model SourceStaging:
 
     def rust_records(mut self) -> Result[None, str]:
         """Stage changed Rust declarations before any checking recipient is selected."""
-        if self.unit.graph_rust_slots != "":
-            selected = SelectedRustRecords(cache=self.unit.graph_rust_cache, slots=self.unit.graph_rust_slots)
-            self.changed.extend(stage_selected_rust_records(self.selected, self.prepared, self.origin, selected)?)
+        if let Some(replay) = self.unit.graph_rust_replay:
+            values = replay.as_ref()
+            self.changed.extend(stage_rust_replay(
+                self.selected, self.prepared, self.origin, self.unit.graph_rust_selection,
+                self.unit.graph_rust_prior_index, values,
+            )?)
         return Ok(None)
 
     def identity(mut self, path: str, project_member: bool) -> Result[Option[Tuple[str, str]], str]:

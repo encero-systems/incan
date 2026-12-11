@@ -1,7 +1,7 @@
 //! Prepare the bounded native declaration set for a compiler graph activation.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,33 +13,64 @@ use incan_driver::modules::{
 use incan_driver::session::{CompilationSession, RustFactsSetup};
 use incan_driver::sources::captured_source_options;
 use incan_driver::unit::{UnitDescription, UnitKind};
-use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::loaf_index::{LoafIndex, RustLookupWitness};
 use incan_frontend::parsed_module::ParsedModule;
-use incan_frontend::rust_abi_cache::{NativeFacts, NativeLookup, encode_native_facts};
+use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustTraitAssoc, RustVisibility, rust_thread_safety_key};
 use serde::Serialize;
 
-use crate::native_plan_report::PlanDigest;
 use crate::rust_facts::{RustcFacts, TypeRouteDemand};
 
-/// One selected lookup and its graph witnesses. The native cache or its linked Loaf owns the record bytes.
-#[derive(Default, Serialize)]
-struct SelectedSlot<'a> {
-    path: &'a str,
-    item_digest: Option<String>,
-    kind: Option<&'a str>,
-    identity: Option<&'a str>,
-    alias: Option<&'a str>,
-    defining_library: Option<&'a str>,
-    definition_digest: Option<String>,
-    alias_digest: Option<String>,
+/// The checked activation's compact Rust evidence, separate from its owner rows.
+pub(crate) const RUST_READ_WITNESSES: &str = "rust-read-witnesses.jsonl";
+
+/// Prior lookup selectors validated by the preparation, and the caller-owned output for their current proofs.
+struct Replay<'a> {
+    demand: &'a Path,
+    report: &'a Path,
 }
 
-/// Extract uncovered Rust imports once, then export projection slots through the same winning resolver as checking.
+/// Options consumed before the ordinary captured-source and native target options.
+#[derive(Default)]
+struct Selection<'a> {
+    replay: Option<Replay<'a>>,
+    cached: Option<&'a Path>,
+    own: Option<&'a str>,
+}
+
+impl<'a> Selection<'a> {
+    /// Bind an existing extraction or request a new one, with optional exact replay and own-facet demand.
+    fn options(mut rest: &'a [String]) -> (Self, &'a [String]) {
+        let mut selected = Self::default();
+        loop {
+            match rest {
+                [flag, demand, report, options @ ..] if flag == "--rust-lookup-replay" => {
+                    selected.replay = Some(Replay {
+                        demand: Path::new(demand),
+                        report: Path::new(report),
+                    });
+                    rest = options;
+                }
+                [flag, cache, options @ ..] if flag == "--reuse-rust-extraction" => {
+                    selected.cached = Some(Path::new(cache));
+                    rest = options;
+                }
+                [flag, native, options @ ..] if flag == "--own-rust-facet" => {
+                    selected.own = Some(native);
+                    rest = options;
+                }
+                _ => return (selected, rest),
+            }
+        }
+    }
+}
+
+/// Make the native candidates available to checking and validate only the saved graph's actual selectors.
 pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [path, sysroot, output, options @ ..] = arguments else {
         return Err("usage: incan-rustc-driver --prepare-rust-records UNIT SYSROOT DIRECTORY [OPTIONS]".into());
     };
+    let (selection, options) = Selection::options(options);
     let (captured, native) = captured_source_options(options)?;
     let mut unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
     unit.captured_sources = captured.map(Path::to_path_buf);
@@ -51,8 +82,53 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             })
         })
         .map_err(|error| error.message)?;
-    let modules = collect_source_modules(&unit, &session).map_err(|error| error.render_human())?;
-    let paths = rust_paths(&unit, &session, &modules)?;
+    let directory = Path::new(output);
+    let mut index = Arc::clone(session.loaves());
+    if let Some(cache) = selection.cached {
+        let decoded = LoafIndex::read_rust_abi_cache(cache)?;
+        Arc::make_mut(&mut index).add_rust_fact_cache(&BTreeSet::new(), decoded);
+        if selection.own.is_some() {
+            return Err("a reused extraction already supplies its own-facet proof".into());
+        }
+    } else {
+        let own = extract(
+            &unit,
+            &session,
+            dependencies,
+            sysroot,
+            directory,
+            selection.own,
+            &mut index,
+        )?;
+        if let Some(own) = own {
+            Arc::make_mut(&mut index).capture_rust_lookup_witnesses();
+            validate_slots(&index, own, &directory.join("own-facet.jsonl"))?;
+        }
+    }
+    if let Some(replay) = selection.replay {
+        Arc::make_mut(&mut index).capture_rust_lookup_witnesses();
+        let file = std::fs::File::open(replay.demand)?;
+        if file.metadata()?.len() > 16 * 1024 * 1024 {
+            return Err("Rust lookup replay demand exceeds its bound".into());
+        }
+        let paths: BTreeSet<String> = serde_json::from_reader(io::BufReader::new(file))?;
+        validate_slots(&index, paths, replay.report)?;
+    }
+    Ok(())
+}
+
+/// Extract the native support needed for a first check. Only providers ask for a separate own-facet proof.
+fn extract(
+    unit: &UnitDescription,
+    session: &CompilationSession,
+    dependencies: crate::frontend::Dependencies,
+    sysroot: &str,
+    directory: &Path,
+    own: Option<&str>,
+    index: &mut Arc<LoafIndex>,
+) -> Result<Option<BTreeSet<String>>, Box<dyn std::error::Error>> {
+    let modules = collect_source_modules(unit, session).map_err(|error| error.render_human())?;
+    let paths = rust_paths(unit, session, &modules)?;
     let published = session.loaves().published_rust_record_paths()?;
     let mut uncovered = session.uncovered_rust_paths(&paths).map_err(|error| error.message)?;
     uncovered.extend(uncovered_signature_paths(
@@ -85,17 +161,22 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
         };
         reader.extract_paths(&uncovered, &paths, routes)?
     };
-    let mut inventory = paths;
-    inventory.extend(uncovered.iter().cloned());
-    inventory.extend(published);
-    inventory.extend(native.items.keys().filter(|path| !path.starts_with('\0')).cloned());
-    let directory = Path::new(output);
+    // Callable-product admission independently needs a facade signature before selecting its producer directory.
+    let own = own.map(|root| {
+        paths
+            .iter()
+            .chain(&uncovered)
+            .chain(&published)
+            .chain(native.items.keys())
+            .filter(|path| path.split_once("::").is_some_and(|(owner, _)| owner == root))
+            .cloned()
+            .collect()
+    });
     let payload = directory.join("facts.rustabi");
     std::fs::write(&payload, encode_native_facts(&native)?)?;
-    let mut index = Arc::clone(session.loaves());
-    Arc::make_mut(&mut index).add_rust_fact_cache(&uncovered, LoafIndex::read_rust_abi_cache(&payload)?);
-    write_slots(&index, &inventory, directory)?;
-    Ok(())
+    let decoded = LoafIndex::read_rust_abi_cache(&payload)?;
+    Arc::make_mut(index).add_rust_fact_cache(&uncovered, decoded);
+    Ok(own)
 }
 
 /// Collect selector demand without changing the source-visible import scope. Only an unbound nominal or
@@ -319,69 +400,34 @@ pub(crate) fn demand(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Publish freshness witnesses for the selected lookups without persisting their declaration bytes again.
-fn write_slots(
-    index: &LoafIndex,
-    paths: &BTreeSet<String>,
-    directory: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut file = io::BufWriter::new(std::fs::File::create(directory.join("selectors.jsonl"))?);
+/// Revalidate reported selectors through the ordinary resolver and publish only their compact witnesses.
+fn validate_slots(index: &LoafIndex, paths: BTreeSet<String>, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut witnesses = BTreeMap::new();
     for path in paths {
-        // The installed compiler binds these frozen namespaces through the same ABI reader.
-        if matches!(path.split("::").next(), Some("std" | "core" | "alloc")) {
-            continue;
-        }
-        let lookup = index.rust_abi_record(path);
-        let slot = match lookup.as_ref() {
-            Some(lookup) => selected_slot(path, lookup)?,
-            None => SelectedSlot {
-                path,
-                ..SelectedSlot::default()
-            },
-        };
-        serde_json::to_writer(&mut file, &slot)?;
-        file.write_all(b"\n")?;
+        let witness = index.validate_rust_lookup(&path)?;
+        witnesses.insert(path, witness);
     }
     index.validate_demands()?;
+    write_witnesses(output, &witnesses)
+}
+
+/// Write one projection per selector. Authenticated native archives retain the large records independently.
+pub(crate) fn write_witnesses(
+    output: &Path,
+    witnesses: &BTreeMap<String, Arc<RustLookupWitness>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        path: &'a str,
+        #[serde(flatten)]
+        witness: &'a RustLookupWitness,
+    }
+
+    let mut file = io::BufWriter::new(std::fs::File::create(output)?);
+    for (path, witness) in witnesses {
+        serde_json::to_writer(&mut file, &Row { path, witness })?;
+        file.write_all(b"\n")?;
+    }
     file.flush()?;
     Ok(())
-}
-
-/// Bind the projected item and original signature independently so public name selection and interface edits remain
-/// observable to the checker. Body changes do not affect either witness.
-fn selected_slot<'a>(path: &'a str, lookup: &'a NativeLookup) -> Result<SelectedSlot<'a>, serde_json::Error> {
-    let selected = lookup.declaration.as_ref();
-    let definition_digest = selected
-        .filter(|_| incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none())
-        .map(|record| {
-            signature_digest(&(
-                &record.definition,
-                &record.defining_library,
-                lookup.item.visibility,
-                lookup.defining_signature(),
-            ))
-        })
-        .transpose()?;
-    let alias = selected.and_then(|record| record.alias.as_ref());
-    let alias_digest = selected
-        .zip(alias)
-        .map(|(record, alias)| signature_digest(&(alias, &record.exporting_library, &record.definition)))
-        .transpose()?;
-    Ok(SelectedSlot {
-        path,
-        item_digest: Some(signature_digest(&lookup.item)?),
-        kind: selected.map(|record| record.definition.kind.name()),
-        identity: selected.map(|record| record.definition.identity.as_str()),
-        alias: alias.map(|key| key.identity.as_str()),
-        defining_library: selected.map(|record| record.defining_library.as_str()),
-        definition_digest,
-        alias_digest,
-    })
-}
-
-/// Fingerprint the complete projected value without materializing another serialization of the Rust item.
-fn signature_digest(value: &impl Serialize) -> Result<String, serde_json::Error> {
-    let mut writer = PlanDigest::new(io::sink());
-    serde_json::to_writer(&mut writer, value)?;
-    Ok(hex::encode(writer.finish().1))
 }

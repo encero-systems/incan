@@ -4,7 +4,7 @@ from std.json import JsonValue
 from json_fields import required_items, required_text, string_value, strings
 from toolchain import NativeCrate
 from toolchain_access import ToolchainAccess
-from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, UnitDescription, UnitLoaf, UNIT_DESCRIPTION_SCHEMA
+from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, SEED_RUST_WITNESSES, UnitDescription, UnitLoaf, UNIT_DESCRIPTION_SCHEMA
 from error_text import json_result
 
 
@@ -55,6 +55,8 @@ pub def selected_rust_cache(value: JsonValue) -> Result[Option[str], str]:
     """Read the binary ABI binding named by a typed description or its bootstrap JSON envelope."""
     if value.get(GRAPH_RUST_RECORDS) is not None:
         return optional_text(value, GRAPH_RUST_RECORDS)
+    if value.get(SEED_RUST_WITNESSES) is not None:
+        return optional_text(value, SEED_RUST_WITNESSES)
     return optional_text(value, SEED_GRAPH_RUST_RECORDS)
 
 

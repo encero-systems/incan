@@ -22,51 +22,64 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.executable_scope import executable_scope_key
 from pub::internal_models import ProducerRank, ProducerStage
 from compiler_prepared_records import PreparedBodyRecordSource
-from compiler_rust_records import LIBRARY_DECLARATION, SelectedRustRecords, rust_slot_key, stage_selected_rust_records
-from compiler_body_keys import body_key, namespace_key
+from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust_replay_demand, rust_slot_key
+from compiler_body_keys import IDENTITY_PROFILE, body_key, namespace_key
 from compiler_graph_records import prepare_evaluation, retire_output, reusable_evaluation, supersede_outputs
+from compiler_source_projection import SourceFamily
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_body_publication import prepared_product_request
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.io import BytesIO
 from std.primitives.hash import sha256
+from rust::std::rc import Rc
 from pub::incan_platform.error_text import io_result, store_result
-from files import write
-from scratch import scratch_directory
 
 
 pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, str]:
-    """A matching extraction answers demanded slots from its snapshot and proves absence from the key index."""
-    scratch = scratch_directory()?
-    path: Path = scratch.path().joinpath("selectors.jsonl")
+    """Bind committed present and absent reads and refuse a missing witness for any other selector."""
     digest = hexlify(sha256.digest(b"function signature"))
-    write(path, '{"path":"example::call","identity":"entry","kind":"function",'
-        + '"item_digest":"' + digest + '","definition_digest":"' + digest + '"}\n'
-        + '{"path":"example::missing","item_digest":null}\n')?
-    selection = SelectedRustRecords(cache="", slots=path.0)
-    graph = store_result(store_snapshot(memory_root()))?
-    mut staged = begin(graph)
     origin = "rust-selected-app"
-    written = stage_selected_rust_records(graph, staged, origin, selection)?
-    assert len(written) == 2
-    committed = store_result(commit(staged))?
-    write(path, "the selected extraction must not be opened again")?
-    scope = ReadScope(snapshot="rust-selected-preparation", profile=CHECKER_PROFILE)
-    mut source = PreparedBodyRecordSource.open(scope)
-    source.bind_rust_selection(Some(committed), origin, selection)?
     slot = rust_slot_key(origin, "example::call")
-    declaration = [key for key in written if key.family == LIBRARY_DECLARATION][0]
-    assert store_result(get(committed, encode_record_key(declaration)?))? == Some(sha256.digest(b"function signature"))
     missing = rust_slot_key(origin, "example::missing")
+    unknown = rust_slot_key(origin, "example::unknown")
+    declaration = RecordKey(
+        family=SourceFamily.LibraryDeclaration.value(), identity_profile=IDENTITY_PROFILE, origin=origin,
+        identity="entry", facet="function", context="",
+    )
+    witnesses = read_rust_witnesses(
+        '{"path":"example::call","identity":"entry","kind":"function","item_digest":"' + digest
+        + '","definition_digest":"' + digest + '"}\n{"path":"example::missing","item_digest":null}\n', origin,
+    )?
+    graph = store_result(store_snapshot(memory_root()))?
+    scope = ReadScope(snapshot="rust-selected-preparation", profile=CHECKER_PROFILE)
+    mut staged = begin(graph)
+    no_replay: Option[Rc[RustWitnessValues]] = None
+    mut writer = PreparedBodyRecordSource.open(scope)
+    writer.bind_rust_witnesses(None, origin, no_replay, witnesses)
+    writer.bind_rust_read(staged, slot, false)?
+    writer.bind_rust_read(staged, declaration, false)?
+    writer.bind_rust_read(staged, missing, true)?
+    owner = body_key("local", origin, "function:main::caller", "checked", "current")
+    requests = [prepared_product_request(key) for key in [slot, declaration, missing]]
+    rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
+    _ = prepare_evaluation(staged, "checked-rust-owner", rank, b"owner", writer.receipt(scope, owner, requests)?)?
+    committed = store_result(commit(staged))?
+    assert rust_replay_demand(committed, origin, "next-native-authority")? == Some(["example::call", "example::missing"])
+
+    mut source = PreparedBodyRecordSource.open(scope)
+    source.bind_rust_witnesses(Some(committed), origin, no_replay, RustWitnessValues())
+    assert store_result(get(committed, encode_record_key(declaration)?))? == Some(sha256.digest(b"function signature"))
+    mut rebound = begin(committed)
+    assert source.bind_rust_read(rebound, slot, true).is_err()
+    assert source.bind_rust_read(rebound, unknown, true).is_err()
+    assert source.bind_rust_read(rebound, unknown, false).is_err()
     before = read_counts()
-    assert source.holds_rust(slot)? and source.holds_rust(declaration)?
-    assert source.add_absence(slot).is_err()
-    source.add_absence(missing)?
+    source.bind_rust_read(rebound, slot, false)?
+    source.bind_rust_read(rebound, declaration, false)?
+    source.bind_rust_read(rebound, missing, true)?
     membership = read_counts()
     assert membership.records == before.records
-    requests = [prepared_product_request(key) for key in [slot, declaration, missing]]
-    owner = body_key("local", origin, "function:main::caller", "checked", "current")
     receipt = source.receipt(scope, owner, requests)?
     assert receipt.operations == 3 and len(receipt.witnesses) == 3
     after = read_counts()

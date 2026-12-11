@@ -1,8 +1,8 @@
 """Prepare and stage the Rust declarations selected by one compiler activation."""
 
 from rust::std::process import Command
+from rust::std::rc import Rc
 from rust::std::str import from_utf8
-from std.encoding.hex import unhexlify
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -10,46 +10,46 @@ from bakery import claim, fact_file, find, seal, staging
 from bakery_records import Fact
 from bakery_roots import register_root
 from callable_products import rust_record_context, select_graph_rust_facts
-from compiler_body_keys import IDENTITY_PROFILE
-from compiler_graph_records import decode_record_key
-from files import json_text, parse_json, read
-from graph_queries import nested
-from home_paths import bakery
-from json_fields import array_value, required_text, string_value
-from pub::incan_platform.error_text import io_result, store_result
-from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
-from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_record
-from pub::internal_models.records import RecordKey, encode_record_key
-from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
+from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust_replay_demand
 from toolchain import Toolchain
-from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, UnitDescription
-from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
-from unit_sources import SourceGraph
-from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
+from files import json_text, parse_json, read, write
+from home_paths import bakery
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store import Snapshot
 from target_selection import cross_target
+from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, SEED_RUST_WITNESSES, UnitDescription
+from unit_sources import SourceGraph
+from graph_queries import nested
+from json_fields import array_value, required_text, string_value
+from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
+from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
 
 
-pub const RUST_SLOT: str = "declaration-lookup"
-pub const LIBRARY_DECLARATION: str = "library-declaration"
 const FACTS: str = "facts.rustabi"
-const SLOTS: str = "selectors.jsonl"
+const OWN_FACET: str = "own-facet.jsonl"
 
 
 pub def supports_rust_records(toolchain: Borrowed[Toolchain]) -> bool:
     """Whether the driver can bind a selected binary extraction to its own activation."""
-    return supports_rust_witnesses(toolchain) or toolchain.unit_descriptor_schema == SEED_GRAPH_RUST_RECORDS
+    return (
+        toolchain.unit_descriptor_schema == GRAPH_RUST_RECORDS
+        or toolchain.unit_descriptor_schema == SEED_RUST_WITNESSES
+        or toolchain.unit_descriptor_schema == SEED_GRAPH_RUST_RECORDS
+    )
 
 
 pub def supports_rust_witnesses(toolchain: Borrowed[Toolchain]) -> bool:
-    """Whether the extractor publishes the lookup witnesses Oven can stage into a graph."""
+    """Whether the checker supplies exact demand and the extractor can validate previous reads."""
     return toolchain.unit_descriptor_schema == GRAPH_RUST_RECORDS
 
 
-pub model SelectedRustRecords:
-    """Immutable Rust extraction admitted for this unit and the signature facts the graph stages from it."""
+model SelectedRustRecords:
+    """A retained native extraction and the replay evidence generated for this request's prior graph."""
 
-    pub cache: str
-    pub slots: str
+    cache: str
+    authority: str
+    own: str = ""
+    replay: Option[Rc[RustWitnessValues]] = None
 
 
 pub def rust_record_digest(cache: str) -> str:
@@ -59,22 +59,34 @@ pub def rust_record_digest(cache: str) -> str:
     return Path(cache).name()
 
 
+pub def needs_program_rust_records(unit: Borrowed[UnitDescription], reach: Borrowed[SourceGraph]) -> Result[bool, str]:
+    """Whether the program can demand Rust facts beyond its compiler generation."""
+    roots = [required_text(item, "crate")? for item in reach.imports.unwrap_or([])]
+    mutable_roots = [root for root in roots + unit.rust_crates if root not in ["std", "core", "alloc"]]
+    return Ok(unit.rust_public_records or len(mutable_roots) > 0)
+
+
 pub def bind_program_rust_records(
     store: Path, unit: UnitDescription, toolchain: Toolchain, graph: Option[SourceGraph],
+    previous: Option[Snapshot] = None, origin: str = "",
 ) -> Result[UnitDescription, str]:
     """Bind the extraction to the same module and Rust import surface observed by native keying."""
     reach = match graph:
         Some(found) => found
         None => return Ok(unit)
-    roots = [required_text(item, "crate")? for item in reach.imports.unwrap_or([])]
-    mutable_roots = [root for root in roots + unit.rust_crates if root not in ["std", "core", "alloc"]]
-    if len(mutable_roots) > 0 or unit.rust_public_records:
-        demand = sorted([surface for surface in reach.surfaces.values()])
-        if let Some(records) = prepare_rust_records(store, unit, toolchain, demand)?:
-            mut selected = unit.clone()
-            selected.graph_rust_cache = records.cache
-            selected.graph_rust_slots = records.slots
-            return Ok(selected)
+    if not needs_program_rust_records(unit, reach)?:
+        return Ok(unit)
+    demand = sorted([surface for surface in reach.surfaces.values()])
+    prior_index = match previous:
+        Some(snapshot) => snapshot.index
+        None => ""
+    if let Some(records) = prepare_rust_records(store, unit, toolchain, demand, previous=previous, origin=origin)?:
+        mut selected = unit.clone()
+        selected.graph_rust_cache = records.cache
+        selected.graph_rust_selection = records.authority
+        selected.graph_rust_replay = records.replay
+        selected.graph_rust_prior_index = prior_index
+        return Ok(selected)
     return Ok(unit)
 
 
@@ -101,49 +113,99 @@ pub def bind_request_rust_records(unit: UnitDescription, toolchain: Toolchain) -
     mut ready = select_graph_rust_facts(unit, None)?
     if let Some(records) = prepare_rust_records(bakery()?, ready, toolchain, requested, exact=true)?:
         ready.graph_rust_cache = records.cache
-        ready.graph_rust_slots = records.slots
     return Ok(ready)
 
 
-pub def prepare_rust_records(
+def prepare_rust_records(
     store: Path, unit: UnitDescription, toolchain: Toolchain, demand: list[str], exact: bool = false,
+    previous: Option[Snapshot] = None, origin: str = "", own: str = "",
 ) -> Result[Option[SelectedRustRecords], str]:
-    """Select one bounded extraction by its native bindings and import surface, for checks and builds alike."""
+    """Select the bounded native candidates and validate only the graph's prior readers."""
     if not supports_rust_records(toolchain) or (len(demand) == 0 and not unit.rust_public_records):
         return Ok(None)
-    target = cross_target()
-    mut native_options: list[str] = []
-    if target != "":
-        native_options = ["--rustc-arg", f"--target={target}"]
     mut scope = [unit.project_root, unit.source, unit.kind, unit.profile]
     if exact:
         scope = ["exact Rust import paths"]
     context = match unit.rust_facts_context:
         "" => rust_record_context(unit, toolchain)?
         known => known
+    native_options = rust_target_arguments()
     identity = fingerprint(
-        ["incan.oven.selected-rust-records/2", compiler_fingerprint(toolchain)?, context]
+        ["incan.oven.selected-rust-records/3", compiler_fingerprint(toolchain)?, context, own]
         + scope + demand + native_options,
     )?
+    current = supports_rust_witnesses(toolchain)
+    mut prior: Option[list[str]] = None
+    if current:
+        if let Some(snapshot) = previous:
+            prior = rust_replay_demand(snapshot, origin, identity)?
+    changed = prior is not None
+    paths = prior.unwrap_or([])
+    replay = match len(paths):
+        0 => None
+        _ => Some(io_result(TemporaryDirectory.try_new())?)
+    mut options: list[str] = []
+    let held: Borrowed[Option[TemporaryDirectory]] = replay
+    if let Some(directory) = held:
+        asked = directory.path().joinpath("lookup-demand.json")
+        report = directory.path().joinpath("lookup-witnesses.jsonl")
+        write(asked, json_text(JsonValue.array([JsonValue.string(path) for path in paths]))?)?
+        options.extend(["--rust-lookup-replay", asked.0, report.0])
     mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"
-    fact = obtain_rust_records(store, identity, mark, unit, toolchain, native_options)?
+    fact = obtain_rust_records(store, identity, mark, unit, toolchain, native_options, options, own)?
     cache = required_member(store, fact, FACTS)?
     mut slots = ""
-    if supports_rust_witnesses(toolchain):
-        slots = required_member(store, fact, SLOTS)?
-    return Ok(Some(SelectedRustRecords(cache=cache, slots=slots)))
+    if own != "":
+        slots = required_member(store, fact, OWN_FACET)?
+    mut replayed: Option[Rc[RustWitnessValues]] = None
+    if changed:
+        rows = match held:
+            Some(directory) => read(directory.path().joinpath("lookup-witnesses.jsonl"))?
+            None => ""
+        values = read_rust_witnesses(rows, origin)?
+        if values.selectors != set(paths):
+            return Err("Rust lookup replay does not witness the requested present and absent selectors")
+        replayed = Some(Rc.new(values))
+    authority = match current:
+        true => identity
+        false => ""
+    return Ok(Some(SelectedRustRecords(cache=cache, authority=authority, own=slots, replay=replayed)))
+
+
+def rust_target_arguments() -> list[str]:
+    """Use the exact native target of both extraction and selector validation."""
+    target = cross_target()
+    if target == "":
+        return []
+    return ["--rustc-arg", f"--target={target}"]
 
 
 def obtain_rust_records(
-    store: Path, identity: str, mark: str, unit: UnitDescription, toolchain: Toolchain, native_options: list[str],
+    store: Path, identity: str, mark: str, unit: UnitDescription, toolchain: Toolchain,
+    native_options: list[str], replay: list[str], own: str,
 ) -> Result[Fact, str]:
-    """Keep the extractor's claim until the selected set is registered for this unit."""
+    """Retain one cached extraction, or validate prior reads during the extraction that makes it."""
     held = claim(store, identity)?
-    fact = match find(store, identity)?:
-        Some(ready) => ready
-        None => extract_records(store, identity, unit, toolchain, native_options)?
+    fact = select_rust_extraction(store, identity, unit, toolchain, native_options, replay, own)?
     register_root(store, unit.project_root, mark, [identity])?
     return Ok(fact)
+
+
+def select_rust_extraction(
+    store: Path, identity: str, unit: UnitDescription, toolchain: Toolchain,
+    native_options: list[str], replay: list[str], own: str,
+) -> Result[Fact, str]:
+    """Reuse the admitted native inputs or extract them while validating the request's prior reads."""
+    if let Some(ready) = find(store, identity)?:
+        if len(replay) > 0:
+            cache = required_member(store, ready, FACTS)?
+            scratch = io_result(TemporaryDirectory.try_new())?
+            prepare_records(unit, toolchain, scratch.path(), replay + ["--reuse-rust-extraction", cache], native_options)?
+        return Ok(ready)
+    own_options = match own:
+        "" => []
+        native => ["--own-rust-facet", native]
+    return extract_records(store, identity, unit, toolchain, replay + own_options, native_options)
 
 
 pub def bind_provider_rust_records(
@@ -155,14 +217,16 @@ pub def bind_provider_rust_records(
     paths = match rust_record_demand(unit, toolchain)?:
         Some(collected) => collected
         None => return Ok(unit)
-    selection = match prepare_rust_records(store, unit, toolchain, paths, exact=true)?:
+    own = match supports_rust_witnesses(toolchain):
+        true => unit.own_rust_facade
+        false => ""
+    selection = match prepare_rust_records(store, unit, toolchain, paths, exact=true, own=own)?:
         Some(records) => records
         None => return Ok(unit)
     mut prepared = unit.clone()
     prepared.graph_rust_cache = selection.cache
-    prepared.graph_rust_slots = selection.slots
-    if selection.slots != "":
-        prepared.own_rust_signature = own_facet_signature(selection, unit.own_rust_facade)?.unwrap_or("")
+    if selection.own != "":
+        prepared.own_rust_signature = own_facet_signature(Path(selection.own), unit.own_rust_facade)?.unwrap_or("")
     return Ok(prepared)
 
 
@@ -183,23 +247,32 @@ def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[Op
 
 
 def extract_records(
-    store: Path, identity: str, unit: UnitDescription, toolchain: Toolchain, native_options: list[str],
+    store: Path, identity: str, unit: UnitDescription, toolchain: Toolchain,
+    options: list[str], native_options: list[str],
 ) -> Result[Fact, str]:
     """Run the compiler's ordinary bounded extractor into a bakery stage owned by this preparation."""
     staged = staging(store, identity)?
-    description = descriptor_path(staged, "prepared", toolchain.typed_unit_descriptions())
+    prepare_records(unit, toolchain, staged, options, native_options)?
+    return seal(store, identity, staged, "rust-records", "rust-records", [], "bounded Rust declarations")
+
+
+def prepare_records(
+    unit: UnitDescription, toolchain: Toolchain, directory: Path, options: list[str], native_options: list[str],
+) -> Result[None, str]:
+    """Ask the selected compiler to resolve exact native inputs against its admitted Loaves."""
+    description = descriptor_path(directory, "prepared", toolchain.typed_unit_descriptions())
     publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
     mut command = Command.new(toolchain.driver)
     command.args(
-        ["--prepare-rust-records", description.0, toolchain.sysroot, staged.0]
-        + captured_source_arguments(toolchain) + native_options,
+        ["--prepare-rust-records", description.0, toolchain.sysroot, directory.0]
+        + options + captured_source_arguments(toolchain) + native_options,
     )
     command.env_remove("RUSTC_BOOTSTRAP")
     output = command.output().map_err((error) => f"cannot prepare Rust records: {error}")?
     if not output.status.success():
         return Err(str(from_utf8(output.stderr).map_err((error) => f"cannot read Rust record refusal: {error}")?))
     description.unlink().map_err((error) => error.message())?
-    return seal(store, identity, staged, "rust-records", "rust-records", [], "bounded Rust declarations")
+    return Ok(None)
 
 
 def required_member(store: Path, fact: Fact, name: str) -> Result[str, str]:
@@ -207,111 +280,6 @@ def required_member(store: Path, fact: Fact, name: str) -> Result[str, str]:
     match fact_file(store, fact, name):
         Some(path) => return Ok(path.0)
         None => return Err(f"selected Rust extraction has no {name} member")
-
-
-pub def rust_slot_key(origin: str, path: str) -> RecordKey:
-    """Name the import selector independently of whether it resolves."""
-    return RecordKey(
-        family=RUST_SLOT, identity_profile=SOURCE_PROFILE, origin=origin, identity=path, facet="selected", context="",
-    )
-
-
-def rust_declaration_key(origin: str, kind: str, identity: str) -> RecordKey:
-    """Name a declaration selected in this unit's namespace by its kind and stable identity."""
-    return RecordKey(
-        family=LIBRARY_DECLARATION, identity_profile=IDENTITY_PROFILE, origin=origin,
-        identity=identity, facet=kind, context="",
-    )
-
-
-pub def stage_selected_rust_records(
-    selected: Snapshot, mut prepared: Transaction, origin: str, records: SelectedRustRecords,
-) -> Result[list[RecordKey], str]:
-    """Stage changed declaration and lookup values, retiring slots and definitions the selected set removed."""
-    if rust_selection_current(selected, origin, records)?:
-        return Ok([])
-    values = selected_rust_values(origin, records)?
-    mut changed: list[RecordKey] = []
-    for family, profile in [(RUST_SLOT, SOURCE_PROFILE), (LIBRARY_DECLARATION, IDENTITY_PROFILE)]:
-        for encoded in store_result(keys_with_prefix(selected, f"{family}\t{profile}\t{origin}\t"))?:
-            if encoded not in values:
-                stage_delete(prepared, encoded)
-                changed.append(decode_record_key(encoded)?)
-    for encoded in values.keys():
-        if store_result(get(selected, encoded))? != Some(values[encoded]):
-            stage_put(prepared, encoded, values[encoded])
-            changed.append(decode_record_key(encoded)?)
-    stage_put(prepared, rust_selection_key(origin), records.slots.encode("utf-8"))
-    return Ok(changed)
-
-
-def rust_selection_key(origin: str) -> str:
-    """Name the transaction's binding between an origin and its sealed extraction."""
-    return f"incan.engine.rust-record-selection/3\t{origin}"
-
-
-pub def rust_selection_current(selected: Snapshot, origin: str, records: SelectedRustRecords) -> Result[bool, str]:
-    """Check that the pinned snapshot already holds the exact Rust extraction this request selected."""
-    marker = store_result(get(selected, rust_selection_key(origin)))?
-    return Ok(marker == Some(records.slots.encode("utf-8")))
-
-
-pub def rust_evidence_key(key: Borrowed[RecordKey], origin: str) -> bool:
-    """Restrict the committed extraction to its own declaration and lookup keys."""
-    return (
-        key.origin == origin and key.context == ""
-        and (
-            (key.family == RUST_SLOT and key.identity_profile == SOURCE_PROFILE and key.facet == "selected")
-            or (key.family == LIBRARY_DECLARATION and key.identity_profile == IDENTITY_PROFILE)
-        )
-    )
-
-
-pub def selected_rust_values(origin: str, records: SelectedRustRecords) -> Result[Dict[str, bytes], str]:
-    """Stage the selected lookup, definition, and alias witnesses under their individual graph keys."""
-    mut values: Dict[str, bytes] = {}
-    for line in read(Path(records.slots))?.split("\n"):
-        if line == "":
-            continue
-        slot = parse_json(line)?
-        path = required_text(slot, "path")?
-        key = rust_slot_key(origin, path)
-        # A slot binds the selected facts, including lookups with no separate declaration such as thread safety.
-        item_digest = match nested(slot, "item_digest").as_str():
-            Some(digest) => digest
-            None => continue
-        projection = JsonValue.object(
-            {"path": JsonValue.string(path), "item_digest": JsonValue.string(item_digest),
-             "identity": nested(slot, "identity"), "alias": nested(slot, "alias"),
-             "defining_library": nested(slot, "defining_library")},
-        )
-        values[encode_record_key(key)?] = encode_source_text(json_text(projection)?)?
-        if let Some(identity) = nested(slot, "identity").as_str():
-            definition = rust_declaration_key(origin, required_text(slot, "kind")?, identity)
-            definition_key = encode_record_key(definition)?
-            if let Some(record) = nested(slot, "definition_digest").as_str():
-                values[definition_key] = unhexlify(record).map_err((error) => f"invalid Rust definition digest: {error:?}")?
-            if let Some(alias) = nested(slot, "alias").as_str():
-                alias_key = rust_declaration_key(origin, "alias", alias)
-                record = required_text(slot, "alias_digest")?
-                bytes = unhexlify(record).map_err((error) => f"invalid Rust alias digest: {error:?}")?
-                values[encode_record_key(alias_key)?] = bytes
-    return Ok(values)
-
-
-pub def checked_rust_slots(value: bytes, identity: str, origin: str) -> Result[list[tuple[RecordKey, bool]], str]:
-    """Translate the owner's reported lookup selectors and declaration keys into graph reads."""
-    decoded = decode_owned_record(value, CHECKER_PROFILE, identity).map_err((error) => f"{error:?}")?
-    mut keys: list[tuple[RecordKey, bool]] = []
-    for field in decoded.fields:
-        if field.family != "native-read":
-            continue
-        keys.append((rust_slot_key(origin, field.selector), field.values[0] == "absent"))
-        if field.values[0] == "declaration":
-            keys.append((rust_declaration_key(origin, field.values[1], field.values[2]), false))
-            if field.values[3] != "":
-                keys.append((rust_declaration_key(origin, "alias", field.values[3]), false))
-    return Ok(keys)
 
 
 pub def own_rust_slot(slot: JsonValue, native: str) -> bool:
@@ -323,10 +291,10 @@ pub def own_rust_slot(slot: JsonValue, native: str) -> bool:
     )
 
 
-pub def own_facet_signature(records: SelectedRustRecords, native: str) -> Result[Option[str], str]:
+def own_facet_signature(slots: Path, native: str) -> Result[Option[str], str]:
     """Grant reuse only when every requested own-facet path resolves to a definition from that facet."""
     mut readers: list[str] = []
-    for line in read(Path(records.slots))?.split("\n"):
+    for line in read(slots)?.split("\n"):
         if line == "":
             continue
         slot = parse_json(line)?

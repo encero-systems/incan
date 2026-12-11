@@ -169,7 +169,8 @@ pub struct UnitDescription {
     /// activation, including the absent import slots.
     #[serde(
         default,
-        rename = "graph_rust_witnesses",
+        rename = "graph_rust_demand",
+        alias = "graph_rust_witnesses",
         alias = "graph_rust_records",
         skip_serializing_if = "Option::is_none"
     )]

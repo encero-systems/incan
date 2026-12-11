@@ -9,7 +9,7 @@ use super::{
 };
 
 /// Why a checked owner's records cannot be projected: a record its eligibility selection found has disappeared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CheckedRecordError {
     /// The owner's declaration record disappeared after eligibility selection.
     #[error("declaration record disappeared after eligibility selection")]
@@ -20,6 +20,9 @@ pub enum CheckedRecordError {
     /// The owner's final record disappeared after eligibility selection.
     #[error("final record disappeared after eligibility selection")]
     FinalDisappeared,
+    /// The current activation could not authenticate a Rust lookup witness.
+    #[error("Rust lookup witness refused: {0}")]
+    RustWitness(String),
 }
 
 impl From<CheckedRecordError> for String {
@@ -155,6 +158,9 @@ impl OwnerRecordContext<'_> {
         } else {
             checker.record_body_check_outcome(span, "fresh");
         }
+        let rust_witnesses = checker
+            .rust_lookup_witnesses(declaration_record.iter().chain(&final_record))
+            .map_err(CheckedRecordError::RustWitness)?;
         Ok(CheckedOwnerRecordOutput::Value(CheckedOwnerRecordFields {
             name: name.to_owned(),
             span,
@@ -162,6 +168,7 @@ impl OwnerRecordContext<'_> {
             declaration: declaration_record,
             local: local_record,
             final_value: final_record,
+            rust_witnesses,
             dependency_reads,
             method_lookups: checker.checked_method_lookups(span),
         }))

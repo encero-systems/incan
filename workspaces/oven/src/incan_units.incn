@@ -201,6 +201,7 @@ pub model Made:
     pub checked_output: Option[Path] = None
     # Fresh membership from owners evaluated by the ranked checker and restored by the native invocation.
     pub ranked_methods: Dict[str, list[MethodLookup]] = {}
+    pub ranked_rust_witnesses: str = ""
     # The compact Plan selection of this successful compiler dispatch, if it used one.
     pub plan_module_selection_digest: Option[str] = None
     # The selected unit's fact. A deferred executable bake also carries its unpublished record transaction and the producer claim,
@@ -418,9 +419,9 @@ def bake_executable(
     """Compile a missing executable and preserve its producer claim through publication."""
     # 4. A failed bake publishes nothing; its staging directory goes with it.
     no_methods: Dict[str, list[MethodLookup]] = {}
-    selected_pages, ranked_methods = match ranked:
+    selected_pages, ranked_methods, ranked_rust_witnesses = match ranked:
         Some(inputs) => ranked_executable_pages(store, inputs, toolchain, unit, key, graph_body_records, plan_reads)?
-        None => (graph_body_records, no_methods)
+        None => (graph_body_records, no_methods, "")
     estimate, reason = match prior_bake(store, unit_name(unit)):
         Ok(Some(size)) => (size, "inputs changed")
         _ => (0, "no stored build")
@@ -472,6 +473,7 @@ def bake_executable(
                 evaluations=1,
                 native_bakes=1,
                 ranked_methods=ranked_methods,
+                ranked_rust_witnesses=ranked_rust_witnesses,
                 plan_module_selection_digest=completed.plan_module_selection_digest,
                 fact=Some(prepared.fact),
                 transaction=Some(prepared.transaction),
@@ -493,13 +495,13 @@ def bake_executable(
 def ranked_executable_pages(
     store: Path, inputs: RankedBuildInputs, toolchain: Toolchain, unit: UnitDescription, key: Key,
     graph_body_records: Option[list[SelectedBodyPage]], plan_reads: PlanReads,
-) -> Result[tuple[Option[list[SelectedBodyPage]], Dict[str, list[MethodLookup]]], str]:
+) -> Result[tuple[Option[list[SelectedBodyPage]], Dict[str, list[MethodLookup]], str], str]:
     """Move the request's selected pages into the bake and append the products of its ranked checking."""
     empty_pages: list[SelectedBodyPage] = []
     mut pages = graph_body_records.unwrap_or(empty_pages)
     products = ranked_build_pages(store, inputs, toolchain, unit, key, pages, plan_reads)?
     pages.extend(products.pages)
-    return Ok((Some(pages), products.methods))
+    return Ok((Some(pages), products.methods, products.rust_witnesses))
 
 
 def executable_inputs_match(unit: UnitDescription, toolchain: Toolchain, key: Key, checks: bool) -> Result[bool, str]:

@@ -39,17 +39,20 @@ impl TypeChecker {
     pub(super) fn lookup_rust_item_metadata_for_path(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
         let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
         let lookup_path = Self::rust_metadata_lookup_path(canonical_path)?;
-        self.loaves.read_rust_abi_item(lookup_path, |found, declaration| {
-            self.observe_rust_record(lookup_path, found, declaration);
-        })
+        self.loaves
+            .read_rust_abi_item(lookup_path, |found, declaration, witness| {
+                self.observe_rust_record(lookup_path, found, declaration, witness);
+            })
     }
 
     /// Witness metadata shared through an existing import binding without resolving that binding a second time.
     pub(super) fn observe_attached_rust_metadata(&self, path: &str, item: &RustItemMetadata) {
         let path = Self::normalize_rust_namespace_path(path);
         if let Some(path) = Self::rust_metadata_lookup_path(path) {
-            let origin = self.loaves.attached_rust_origin(path, item);
-            self.observe_rust_record(path, true, origin.as_deref());
+            self.loaves
+                .read_attached_rust_item(path, item, |selector, declaration, witness| {
+                    self.observe_rust_record(selector, true, declaration, witness);
+                });
         }
     }
 
@@ -276,8 +279,9 @@ impl TypeChecker {
             self.observe_attached_rust_metadata(canonical_path, metadata);
             return Some(RustTypeAliasLookup::from_item(metadata));
         }
-        let alias = self.loaves.rust_type_alias(canonical_path);
-        self.observe_rust_record(canonical_path, alias.is_some(), None);
+        let alias = self.loaves.read_rust_type_alias(canonical_path);
+        let selector = incan_lang::interop::metadata::rust_type_alias_key(canonical_path);
+        self.observe_rust_record(&selector, alias.is_some(), None, None);
         alias
     }
 

@@ -57,6 +57,7 @@ fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::e
     loaves.add_rust_abi_cache(super::Arc::new(RustAbiCache::decode_owned(encode_native_facts(
         &facts,
     )?)?));
+    loaves.capture_rust_lookup_witnesses();
     let mut checker = TypeChecker::new();
     checker.set_loaves(super::Arc::new(loaves));
     checker
@@ -71,10 +72,17 @@ fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::e
         let body = checker.checked_body(owner.span).ok_or("missing checked body")?;
         let mut rows = Vec::new();
         body.local.rust_record_reads.project(&mut rows);
+        let witnesses = checker.rust_lookup_witnesses(rows.iter())?;
+        assert_eq!(witnesses.len(), 1);
+        let witness = witnesses.get(path).ok_or("missing memoized Rust witness")?;
+        let signature = witness.definition_digest.as_deref().ok_or("missing signature digest")?;
+        let identity = format!("{path}::[rust-value:{signature}]");
+        assert_eq!(witness.identity.as_deref(), Some(identity.as_str()));
         assert_eq!(
             rows,
-            [vec!["native-read", "", path, "declaration", "function", path, ""]]
+            [vec!["native-read", "", path, "declaration", "function", &identity, ""]]
         );
+        assert!(witness.item_digest.is_some());
     }
     Ok(())
 }

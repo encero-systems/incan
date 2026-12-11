@@ -235,6 +235,8 @@ pub struct CheckedOwnerRecordFields {
     pub local: Vec<Vec<String>>,
     /// Settled final-family field primitives.
     pub final_value: Vec<Vec<String>>,
+    /// The invocation's witnessed native reads. These travel beside the owner rows, which retain only selectors.
+    pub rust_witnesses: BTreeMap<String, Arc<crate::loaf_index::RustLookupWitness>>,
     /// Exact overload families the checked owner enumerated before selecting its dispatch.
     pub method_lookups: Option<Vec<CheckedMethodLookup>>,
     /// Exact project and package declaration records read by this owner, derived from checked semantic facts.

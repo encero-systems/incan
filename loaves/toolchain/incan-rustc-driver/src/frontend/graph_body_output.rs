@@ -12,6 +12,7 @@ use std::sync::Arc;
 use incan_frontend::checker_records::{
     ExecutableScopeWitness, GraphBodyRecords, GraphNamespaceHeader, GraphNamespaceInterface,
 };
+use incan_frontend::loaf_index::RustLookupWitness;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
 use incan_frontend::typechecker::executable_frames::{
@@ -182,6 +183,7 @@ pub(super) struct GraphBodyOutput {
     values: Vec<PendingBodyValue>,
     namespaces: Vec<PendingNamespaceValue>,
     scope_values: BTreeMap<String, Vec<u8>>,
+    rust_witnesses: BTreeMap<String, Arc<RustLookupWitness>>,
     fallbacks: Vec<PendingBodyFallback>,
     error: Option<String>,
 }
@@ -244,6 +246,7 @@ impl GraphBodyOutput {
             values: Vec::new(),
             namespaces: Vec::new(),
             scope_values: BTreeMap::new(),
+            rust_witnesses: BTreeMap::new(),
             fallbacks: Vec::new(),
             error: None,
         })
@@ -439,6 +442,18 @@ impl GraphBodyOutput {
                     }
                     match record {
                         Ok(value) => {
+                            for (selector, witness) in fields.rust_witnesses {
+                                use std::collections::btree_map::Entry;
+                                match self.rust_witnesses.entry(selector) {
+                                    Entry::Occupied(prior) if prior.get() != &witness => {
+                                        return Err(format!("conflicting Rust witnesses for {}", prior.key()));
+                                    }
+                                    Entry::Occupied(_) => {}
+                                    Entry::Vacant(slot) => {
+                                        slot.insert(witness);
+                                    }
+                                }
+                            }
                             let retained = if !self.library_owner_census {
                                 None
                             } else {
@@ -713,6 +728,13 @@ impl GraphBodyOutput {
             self.scope_values,
             self.project_source_modules,
             |directory| {
+                if !self.rust_witnesses.is_empty() {
+                    crate::rust_record_export::write_witnesses(
+                        &directory.join(crate::rust_record_export::RUST_READ_WITNESSES),
+                        &self.rust_witnesses,
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
                 let mut codec = internal_models_native::compiled_body_rows::CompiledBodyRowEncoder::default();
                 let mut index = 0;
                 let mut write = |row: Result<Vec<u8>, internal_models_native::CodecFault>| {

@@ -298,6 +298,9 @@ fn analyzed_attempt(
         graph_body_records,
     )?;
     let library = unit.kind == UnitKind::Library;
+    if request.graph_body_output.is_some() && !library && unit.graph_rust_records.is_some() {
+        session.capture_rust_lookup_witnesses();
+    }
     let mut observers = AttemptObservers {
         callable_products: callable_products::CallableProducts::prepare(unit, &mut session),
         graph_body_output: graph_body_output::GraphBodyOutput::prepare(

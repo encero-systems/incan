@@ -7,7 +7,7 @@ from std.fs import Path
 from pub::internal_models.unit_document import unit_schema, unit_schema_fields
 from toolchain import Toolchain, require_known_unit_schema
 from compiler_rust_records import supports_rust_records, supports_rust_witnesses
-from unit import UnitDescription
+from unit import SEED_GRAPH_RUST_RECORDS, UnitDescription
 from unit_reading import selected_rust_cache
 
 
@@ -34,7 +34,7 @@ def test_only_a_compiler_of_this_ovens_unit_schema_reads_crumb() -> Result[None,
         declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[], c_headers=[],
         graph_rust_cache="facts.rustabi",
     )
-    for typed, name in [(true, own), (false, seed)]:
+    for typed, name in [(true, own), (false, SEED_GRAPH_RUST_RECORDS)]:
         document = unit.to_json(typed)
         assert document.get(name) is not None
         assert selected_rust_cache(document)? == Some("facts.rustabi")

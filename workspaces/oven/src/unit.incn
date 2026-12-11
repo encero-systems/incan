@@ -17,6 +17,7 @@ from intake import LocalIntake, LocalProject, ManifestReader, intake, source_roo
 from workspace_inheritance import stands_alone
 from loaf_local_graph import LocalFacet, root_purpose
 from rust::std::rc import Rc
+from compiler_rust_witnesses import RustWitnessValues
 from observation import SourceReading
 from rust_activation import ActivationPurpose
 from toolchain import NativeCrate, Toolchain
@@ -29,7 +30,8 @@ from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
 pub const UNIT_DESCRIPTION_SCHEMA: str = "incan.unit/1"
-pub const GRAPH_RUST_RECORDS: str = "graph_rust_witnesses"
+pub const GRAPH_RUST_RECORDS: str = "graph_rust_demand"
+pub const SEED_RUST_WITNESSES: str = "graph_rust_witnesses"
 pub const SEED_GRAPH_RUST_RECORDS: str = "graph_rust_records"
 
 
@@ -144,9 +146,11 @@ pub model UnitDescription:
     pub lowering_context: Option[str] = None
     # Native artifact and ABI identities for graph receipts. The compiler descriptor does not carry this digest.
     pub rust_facts_context: str = ""
-    # This activation's admitted bounded declaration set and its selected lookup inventory.
+    # The admitted native inputs and this activation's replay of the graph's previous lookup selectors.
     pub graph_rust_cache: str = ""
-    pub graph_rust_slots: str = ""
+    pub graph_rust_selection: str = ""
+    pub graph_rust_replay: Option[Rc[RustWitnessValues]] = None
+    pub graph_rust_prior_index: str = ""
     # Exact own-facet admission used only by the library's checked-product selection.
     pub own_rust_facade: str = ""
     pub own_rust_signature: str = ""

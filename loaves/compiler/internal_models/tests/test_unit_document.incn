@@ -26,6 +26,7 @@ pub def test_unit_document() -> Result[None, str]:
         "externs": [{"name": "e", "path": "/e"}],
         "graph_rust_records": "seed-graph.rustabi",
         "graph_rust_witnesses": "selected-graph.rustabi",
+        "graph_rust_demand": "demanded-graph.rustabi",
         "kind": "test",
         "loaves": [{"dir": "/loaves/l", "key": "key", "name": "l", "source_root": "/l/src", "standard": false, "toolchain_provided": true}],
         "not_prepared_loaves": [],

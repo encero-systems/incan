@@ -7,7 +7,7 @@ from pub::internal_models.overload_members import MethodLookup, MethodReads
 from pub::incan_platform.trace import Operation
 from compiler_captured_sources import source_origin
 from compiler_body_projection import ProjectionRefusalMode, projection_refusal_mode, projection_refusals
-from compiler_body_rows import compiled_method_reads, compiled_namespace_order, read_compiled_body_rows
+from compiler_body_rows import compiled_method_reads, compiled_namespace_order, compiled_rust_witnesses, read_compiled_body_rows
 from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_executable_scopes import ExecutableScopeInputs, compiled_executable_scopes
 from compiler_namespace_layouts import read_compiled_layouts
@@ -25,6 +25,7 @@ pub model AuthenticatedCompiledBodies:
 
     pub scopes: ExecutableScopeInputs
     pub methods: MethodReads
+    pub rust_witnesses: str
     pub origin: str
     pub owner_evaluations: int
     pub owner_reuses: int
@@ -54,6 +55,7 @@ pub def authenticate_compiled_bodies(
 
     mut methods = compiled_method_reads(output)?
     scopes = compiled_executable_scopes(output, origin, outputs)?
+    witnesses = compiled_rust_witnesses(output)?
     remove_dir_all(output.0).map_err((error) => f"cannot consume compiled body output {output.0}: {error}")?
     chosen = set([record.identity for record in retained])
     installed_frames = set(restored_body_ir)
@@ -103,6 +105,7 @@ pub def authenticate_compiled_bodies(
 
             scopes=scopes,
             methods=methods,
+            rust_witnesses=witnesses,
             origin=origin,
             owner_evaluations=owner_evaluations,
             owner_reuses=owner_reuses,

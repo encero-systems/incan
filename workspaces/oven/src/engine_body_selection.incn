@@ -40,6 +40,17 @@ pub model BodySelection:
     pub recheck_provider_callers: bool = false
 
 
+pub def body_graph_view(view: str, ready: Borrowed[UnitDescription]) -> Result[str, str]:
+    """Name the graph whose prior body and Rust lookup readers authorize this request."""
+    mut graph_view = str(HOME_VIEW)
+    if is_editor_view(view):
+        graph_view = view
+    else:
+        if let Some(library) = ready.project_library:
+            graph_view = f"linked-{fingerprint([view, library])?}"
+    return Ok(graph_view)
+
+
 pub def body_reading(
     mut admission: SnapshotAdmission,
     view: str,
@@ -49,6 +60,7 @@ pub def body_reading(
     retain_projections: bool = false,
     validated: bool = false,
     trust_mark: bool = false,
+    pinned: Option[Snapshot] = None,
 ) -> Result[BodyReading, str]:
     """
     Stage source changes against the graph that owns this request's checked bodies. An editor reads its own view.
@@ -56,14 +68,10 @@ pub def body_reading(
     graph supplies ordinary source builds and checks. The writer generation is one input to the projections. With
     `trust_mark`, a unit without the mark (`trust_mark_key`) is staged and selected as a validated request is.
     """
-    mut graph_view = str(HOME_VIEW)
-    if is_editor_view(view):
-        graph_view = view
-    else:
-        if let Some(library) = ready.project_library:
-            graph_view = f"linked-{fingerprint([view, library])?}"
     reading = begin_work()
-    graph = store_result(admission.open(graph_view))?
+    graph = match pinned:
+        Some(selected) => selected
+        None => store_result(admission.open(body_graph_view(view, ready)?))?
     record_work(Operation.EngineSelect, "graph-snapshot", reading)
     mut unmarked = false
     if trust_mark and not validated:
@@ -86,6 +94,7 @@ pub def select_bodies(
     listing_refusals: bool,
     record_writer: str,
     validated: bool = false,
+    pinned: Option[Snapshot] = None,
 ) -> Result[BodySelection, str]:
     """
     Select the checked bodies a build reuses from the request's captured source and selected library shapes.
@@ -95,6 +104,7 @@ pub def select_bodies(
     """
     mut reading = body_reading(
         admission, view, ready, inputs, record_writer, retain_projections=true, validated=validated, trust_mark=true,
+        pinned=pinned,
     )?
     origin = source_origin(ready)
     selecting = begin_work()

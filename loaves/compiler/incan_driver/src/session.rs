@@ -390,6 +390,11 @@ impl CompilationSession {
         self.graph_body_records = Arc::new(records);
     }
 
+    /// Give an invocation's ranked checking output access to the witnesses from its native lookup memo.
+    pub fn capture_rust_lookup_witnesses(&mut self) {
+        Arc::make_mut(&mut self.loaves).capture_rust_lookup_witnesses();
+    }
+
     /// The compiled Loaves the program imports from.
     pub fn loaves(&self) -> &Arc<LoafIndex> {
         &self.loaves
