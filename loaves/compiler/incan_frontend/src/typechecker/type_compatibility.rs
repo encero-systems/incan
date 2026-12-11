@@ -805,7 +805,7 @@ impl TypeChecker {
         actual_id.is_some() && actual_id == numeric_type_id_for_compat(expected)
     }
 
-    /// Function parameters must preserve borrow shape exactly.
+    /// Function parameters must preserve their written ownership mode and borrow shape exactly.
     ///
     /// Ordinary value compatibility is intentionally permissive at Rust boundaries, but callback signatures are called
     /// by Rust with a fixed argument ABI. A function that takes `T` or `&T` is not a valid substitute for one that Rust
@@ -813,6 +813,11 @@ impl TypeChecker {
     pub(super) fn callable_param_types_compatible(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
         let actual = self.callable_view_parameter_type(actual);
         let expected = self.callable_view_parameter_type(expected);
+        let actual_mode = self.function_input_mode(&actual).map(|(access, _)| access);
+        let expected_mode = self.function_input_mode(&expected).map(|(access, _)| access);
+        if actual_mode != expected_mode {
+            return false;
+        }
         match (actual.as_ref(), expected.as_ref()) {
             (ResolvedType::Ref(actual_inner), ResolvedType::Ref(expected_inner))
             | (ResolvedType::RefMut(actual_inner), ResolvedType::RefMut(expected_inner)) => {
