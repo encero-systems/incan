@@ -2,15 +2,15 @@
 
 from rust::std::process import id
 from rust::std::rc import Rc
-from std.primitives.hex import hexlify
 from crate.store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment, owned, read_frame, snapshot, switch
 from crate.store import sync_pages
 from crate.store.index import Entry, IndexCursor, Location, PageWriter, insert, install_pack
 from crate.store.index import installed_reference, page_directory
 from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, remove_tree
 from crate.store.failure_kind import StoreFailure
-from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
+from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
 from crate.store.path import StorePath as Path
+from crate.store.segment_reads import begin_segment_reads, end_segment_reads
 
 
 pub const COMPACTION_BYTES: int = 67108864
@@ -32,7 +32,7 @@ model PendingFrame:
     """An ordered selection to relocate to the segment being written."""
 
     pub view: str
-    pub revision: str
+    pub identity: str
     pub write: Rc[Write]
 
 
@@ -48,6 +48,7 @@ class CompactionWriter:
     pub roots: dict[str, str] = {}
     pending: list[PendingFrame] = []
     buffered: int = 0
+    reading: bool = false
     pub peak: int = 0
     pub frames: int = 0
     pub segments: int = 0
@@ -63,8 +64,12 @@ class CompactionWriter:
         cost = overhead + location.length * 4
         if cost > self.frame_limit - self.buffered or len(self.pending) == BATCH_FRAMES:
             self.flush()?
+        if not self.reading:
+            begin_segment_reads()
+            self.reading = true
         write = self.read(entry.key, location)?
-        self.pending.append(PendingFrame(view=view, revision=hexlify(location.digest), write=Rc.new(write)))
+        identity = frame_identity(entry.key, location.digest, location.tombstone)
+        self.pending.append(PendingFrame(view=view, identity=identity, write=Rc.new(write)))
         self.buffered += cost
         if self.buffered > self.peak:
             self.peak = self.buffered
@@ -73,6 +78,7 @@ class CompactionWriter:
 
     pub def flush(mut self) -> Result[None, StoreError]:
         """Install one segment and its affected index pages, then release the batch before reading more values."""
+        self.finish_reads()
         if len(self.pending) == 0:
             return Ok(None)
         mut data, encoded = encoded_frames([frame.write.clone() for frame in self.pending])?
@@ -81,10 +87,10 @@ class CompactionWriter:
         mut by_binding: dict[str, Entry] = {}
         for entry in leaf_entries(encoded, name):
             if let Some(location) = entry.location:
-                by_binding[entry.key + "\t" + hexlify(location.digest)] = entry
+                by_binding[frame_identity(entry.key, location.digest, location.tombstone)] = entry
         mut batches: dict[str, list[Entry]] = {}
         for frame in self.pending:
-            key = frame.write.as_ref().key + "\t" + frame.revision
+            key = frame.identity
             if key not in by_binding:
                 return Err(failure(StoreFailure.Integrity, key, "compaction changed an authenticated frame"))
             if frame.view not in batches:
@@ -103,6 +109,12 @@ class CompactionWriter:
         self.buffered = 0
         self.segments += 1
         return Ok(None)
+
+    pub def finish_reads(mut self) -> None:
+        """Release the batch's shared immutable source mappings, including after a failed frame admission."""
+        if self.reading:
+            end_segment_reads()
+            self.reading = false
 
     def read(self, key: str, location: Location) -> Result[Write, StoreError]:
         """Copy the exact checked input payload into this bounded batch."""
@@ -128,13 +140,14 @@ pub def compact_bounded(root: Path, working_bytes: int) -> Result[RewriteReport,
     staged = root.joinpath("staging").joinpath(f"compact-{id()}")
     ensure_directory(page_directory(root))?
     frame_limit = working_bytes // 2
-    io_buffer = min(working_bytes // 8, MAX_IO_BUFFER)
+    io_buffer = min([working_bytes // 8, MAX_IO_BUFFER])
     pack_limit = (working_bytes - frame_limit - io_buffer) // 3
     mut writer = CompactionWriter(
         root=root, staged=staged, ceiling=working_bytes, frame_limit=frame_limit,
         io_buffer=io_buffer, pack_limit=pack_limit,
     )
     result = rewrite(latest, writer)
+    writer.finish_reads()
     remove_tree(staged)
     return result
 

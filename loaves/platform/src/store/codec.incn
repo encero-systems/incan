@@ -67,7 +67,7 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
         key = write.key.encode("utf-8")
         prefix = frame_prefix(key)?
         digest = frame_digest(prefix, write)
-        order = fingerprint(key) + "\t" + write.key + "\t" + hexlify(digest)
+        order = fingerprint(key) + "\t" + frame_identity(write.key, digest, write.kind == KIND_TOMBSTONE)
         mut length = len(prefix)
         if write.kind == KIND_VALUE:
             length += len(write.value)
@@ -100,6 +100,14 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
         frames.append(SegmentFrame(prefix=entry.prefix, payload=payload))
         offset += entry.length
     return Ok((SegmentData(directory=buffer, frames=frames, length=offset), result))
+
+
+pub def frame_identity(key: str, digest: bytes, tombstone: bool) -> str:
+    """Key the frame by its full key, authenticated contents and directory kind."""
+    kind = match tombstone:
+        true => "1"
+        false => "0"
+    return key + "\t" + hexlify(digest) + kind
 
 
 pub def matches_value_frame(write: Borrowed[Write], location: Location) -> Result[bool, StoreError]:

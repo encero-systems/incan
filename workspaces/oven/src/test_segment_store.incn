@@ -337,6 +337,13 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
     assert text(lookup(narrow.snapshot, "a")) == "x"
     assert text(lookup(narrow.snapshot, "b")) == "y"
     assert text(lookup(narrow.snapshot, "c")) == "<deleted>"
+    empty = store_result(fork(narrow.snapshot, "empty"))?
+    _ = store_result(commit(put(begin(empty), "c", b"")))?
+    branched = store_result(compact(one))?
+    assert text(lookup(branched, "c")) == "<deleted>"
+    match store_result(lookup(store_result(view_snapshot(branched, "empty"))?, "c"))?:
+        Lookup.Found(value) => assert value.view.len() == 0
+        _ => return Err("compaction lost an empty value with the same digest as a tombstone")
     source = scratch.path().joinpath("artifact")
     io_result(source.write_bytes(b"program"))?
     digest = store_result(put_payload(two, source))?

@@ -6,6 +6,8 @@
 # expect-stdout:
 #   typed rows agree
 
+from rust::std::thread import sleep
+from rust::std::time import Duration as RustDuration
 from std import db
 from std.datetime.runtime import Duration
 from std.fs import Path
@@ -97,6 +99,24 @@ def check_history(
     assert_unavailable(view, revision)?
     view.set_history(db.HistoryPolicy(expire_after=None))?
     assert_unavailable(view, revision)?
+    check_elapsed_history(store, source, invoices, record)?
+    return Ok(None)
+
+
+def check_elapsed_history(
+    store: db.Store, source: db.Snapshot, invoices: db.Family[Invoice], record: db.RecordId[Invoice],
+) -> Result[None, db.DbError]:
+    """Apply elapsed expiry on acquisition and preserve that release through a subsequent policy extension."""
+    view = store.fork(source, "timed")?
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.milliseconds(1))))?
+    earlier = view.snapshot()?.revision()?
+    mut write = view.begin()?
+    write.put(invoices, record, Invoice(customer="Ada", amount=107))?
+    _ = write.commit()?
+    sleep(RustDuration.from_millis(5u64))
+    assert_unavailable(view, earlier)?
+    view.set_history(db.HistoryPolicy(expire_after=None))?
+    assert_unavailable(view, earlier)?
     return Ok(None)
 
 
