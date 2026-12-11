@@ -53,7 +53,8 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain) -> Result[list
     Walk only the exact native producer bindings reached from the selected externs.
 
     A Rust library can reexport a macro without the consumer naming the macro artifact itself. Registry units
-    retain the edge identities in their frozen graph, and local producers publish the same bindings in native.json.
+    retain the edge identities in their frozen graph. Both Rust facets and Incan library providers publish their
+    native bindings alongside the loaded artifact.
     """
     registry = Path(toolchain.registry_units)
     mut entries: Dict[str, str] = {}
@@ -82,12 +83,23 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain) -> Result[list
                 pending.append(entries[dependency])
             continue
         parent = Path(artifact).parent()
-        closure = parent.joinpath("native.json")
+        closure = producer_closure(Path(artifact), parent)
         if closure.is_file():
             anchors = native_anchors()?
             for _, reference in native_bindings(closure, toolchain.native_closures)?:
                 pending.append(closure_reference(parent, reference, anchors)?)
     return Ok(sorted([path for path in visited]))
+
+
+def producer_closure(artifact: Path, parent: Path) -> Path:
+    """Use the selected Incan library's named closure or the Rust facet's own native binding record."""
+    name = artifact.name()
+    if name.startswith("lib") and name.endswith(".rlib"):
+        library = name[3:len(name) - len(".rlib")]
+        facade = parent.joinpath(f"{library}.native.json")
+        if facade.is_file():
+            return facade
+    return parent.joinpath("native.json")
 
 
 def installed_native_edges(registry: Path) -> Result[tuple[Dict[str, str], Dict[str, list[str]]], str]:
