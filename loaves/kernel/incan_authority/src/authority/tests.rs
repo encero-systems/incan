@@ -47,6 +47,13 @@ fn authority_modes_retain_only_requested_evidence() {
             decision,
         } if decision.is_some() == reports)
         );
+        let host_limited = authority.with_ceiling([]);
+        assert!(
+            matches!(host_limited.authorize(&request, &limits), OperationAuthority::Denied {
+                reason: AuthorityDenialReason::OutsideCeiling,
+                decision,
+            } if decision.is_some() == reports)
+        );
     }
 }
 

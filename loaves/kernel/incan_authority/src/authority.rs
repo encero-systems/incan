@@ -174,13 +174,9 @@ impl StaticAuthority {
     /// Check the current task's limits and run policy without constructing a fact in permissive mode.
     pub fn authorize(&self, request: &AuthorityRequest, restrictions: &AuthorityRestrictions) -> OperationAuthority {
         if self.mode == AuthorityMode::Permissive {
-            return if restrictions.allows(request) {
-                OperationAuthority::Allowed(None)
-            } else {
-                OperationAuthority::Denied {
-                    reason: AuthorityDenialReason::OutsideRestriction,
-                    decision: None,
-                }
+            return match self.limit_refusal(request, restrictions) {
+                None => OperationAuthority::Allowed(None),
+                Some(reason) => OperationAuthority::Denied { reason, decision: None },
             };
         }
         let decision = self.decide_with(request, restrictions);
@@ -193,26 +189,37 @@ impl StaticAuthority {
         }
     }
 
+    /// Honor explicit host and task ceilings regardless of whether the mode requires a grant for ordinary use.
+    fn limit_refusal(
+        &self,
+        request: &AuthorityRequest,
+        restrictions: &AuthorityRestrictions,
+    ) -> Option<AuthorityDenialReason> {
+        if !restrictions.allows(request) {
+            return Some(AuthorityDenialReason::OutsideRestriction);
+        }
+        self.ceiling
+            .as_ref()
+            .is_some_and(|ceiling| !ceiling.allows(request))
+            .then_some(AuthorityDenialReason::OutsideCeiling)
+    }
+
     /// Decide a request after intersecting its scope with each applicable source of authority.
     fn decide_with(&self, request: &AuthorityRequest, restrictions: &AuthorityRestrictions) -> AuthorityDecision {
-        let within_ceiling = self.ceiling.as_ref().is_none_or(|ceiling| ceiling.allows(request));
         let within_grants = self.granted.allows(request);
-        let within_restrictions = restrictions.allows(request);
-        let reason = if !within_restrictions {
-            Some(AuthorityDenialReason::OutsideRestriction)
-        } else if self.mode != AuthorityMode::Governed {
-            None
-        } else if !within_ceiling {
-            Some(AuthorityDenialReason::OutsideCeiling)
-        } else if !self.granted.contains(&request.capability) {
-            Some(AuthorityDenialReason::NotGranted)
-        } else if !within_grants {
-            Some(AuthorityDenialReason::OutOfScope)
-        } else {
-            None
-        };
+        let limits = self.limit_refusal(request, restrictions);
+        let reason = limits.or_else(|| {
+            if self.mode != AuthorityMode::Governed || within_grants {
+                return None;
+            }
+            Some(if self.granted.contains(&request.capability) {
+                AuthorityDenialReason::OutOfScope
+            } else {
+                AuthorityDenialReason::NotGranted
+            })
+        });
 
-        let effective = if within_grants && within_ceiling && within_restrictions {
+        let effective = if within_grants && limits.is_none() {
             vec![request.capability.clone()]
         } else {
             Vec::new()
