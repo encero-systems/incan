@@ -241,12 +241,13 @@ impl CheckedPlanReport {
         };
         if let Some(path) = interface {
             if let Some(directory) = directory {
+                let admissions = plan.executable.take_plan_admissions()?;
                 incan_lowering::publish_plan_records_from(
                     &plan.plan,
                     &products,
                     &directory.to_string_lossy(),
                     &path.to_string_lossy(),
-                    &incan_lowering::PlanAdmissions::default(),
+                    &admissions,
                 )
                 .map_err(String::from)?;
             } else {

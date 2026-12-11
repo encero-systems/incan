@@ -2,22 +2,63 @@
 
 use std::collections::BTreeSet;
 
-use incan_mir_plan_native::UnitNominals;
+use incan_mir_plan_native::{FunctionSlot, UnitNominals};
 use incan_semantics_core::body_ir::Body;
 
-use super::{FrameAddress, OrdinaryRecipe, PreparedOrdinaryFrames};
+use super::{FrameAddress, OrdinaryDeclarationTables, OrdinaryRecipe, PreparedOrdinaryFrames};
 use crate::LoweringError;
 use crate::function_frames::LoweredFrame;
 use crate::instance_products::restore_requests;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::nominal_records::{product_nominal_table, sync_carriers};
+use crate::plan_modules::{PlanAdmissions, PlanModuleSelection};
 use crate::plan_product_inputs::{
     ProductInputs, linked_crates, ordinary_product_inputs, producer_generation, recorded_frame,
 };
 use crate::program_entries::{ProductWriter, RecordOwner, record_lowered_ordinary};
 use crate::scalar_store::{report_scalar, retained_scalar};
 
+#[path = "prepared_positioned_modules.rs"]
+mod positioned;
+use positioned::PositionedNativeProducts;
+
 impl PreparedOrdinaryFrames {
+    /// Certify compact positioned modules before they can supply executable or publication reads.
+    pub fn select_plan_pages(
+        &mut self,
+        selection: PlanModuleSelection,
+        tables: &OrdinaryDeclarationTables,
+    ) -> Result<(), String> {
+        let Some(mut products) = self.products.take() else {
+            return Ok(());
+        };
+        let mut admissions = PlanAdmissions::with_selection(Some(selection));
+        let positioned = PositionedNativeProducts::select(self, tables, &products, &mut admissions)?;
+        products.positioned = positioned;
+        products.admissions = admissions;
+        self.products = Some(products);
+        Ok(())
+    }
+
+    /// Move the activation's admitted publication facts while its product handles remain available on demand.
+    pub fn take_plan_admissions(&mut self) -> PlanAdmissions {
+        self.products.as_mut().map_or_else(PlanAdmissions::default, |products| {
+            std::mem::take(&mut products.admissions)
+        })
+    }
+
+    /// Transfer one already admitted positioned product without opening the checked source body.
+    pub fn claim_positioned(&mut self, position: usize) -> Result<Option<FunctionSlot>, String> {
+        let Some(products) = &mut self.products else {
+            return Ok(None);
+        };
+        let Some(product) = products.positioned.claim(position, &self.context, &products.linked)? else {
+            return Ok(None);
+        };
+        self.pending[position].declaration.take();
+        Ok(Some(product))
+    }
+
     /// Reuse a positioned ordinary product before requesting its executable, or publish the new product once.
     pub(super) fn lower_keyed_owner(
         &mut self,
@@ -73,6 +114,8 @@ pub(super) struct OrdinaryProducts {
     generation: String,
     linked: BTreeSet<String>,
     nominals: UnitNominals,
+    positioned: PositionedNativeProducts,
+    admissions: PlanAdmissions,
 }
 
 impl OrdinaryProducts {
@@ -92,6 +135,8 @@ impl OrdinaryProducts {
             generation,
             linked: linked_crates(&prepared.context),
             nominals,
+            positioned: PositionedNativeProducts::default(),
+            admissions: PlanAdmissions::default(),
         })
     }
 

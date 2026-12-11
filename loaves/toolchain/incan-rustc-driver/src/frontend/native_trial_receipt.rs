@@ -216,6 +216,12 @@ impl NativeTrialReceipt {
         let (certificate, options) = crate::certified_options(options);
         let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
         let dependencies = parse_dependencies(&unit, options, false, true)?;
+        let selection = dependencies
+            .plan_record_products
+            .as_ref()
+            .map(crate::rustc_process::PlanRecordProducts::read_selection)
+            .transpose()?
+            .flatten();
         if dependencies.library {
             unit.kind = UnitKind::Library;
         }
@@ -260,7 +266,7 @@ impl NativeTrialReceipt {
             output: Path::new(output),
             receipt: RefusalReceipt(certificate.map(Path::to_owned)),
             dependencies,
-            selection: None,
+            selection,
             kind: unit.kind,
             project_root: unit.project_root,
             overflow_checks: unit.profile != "release",

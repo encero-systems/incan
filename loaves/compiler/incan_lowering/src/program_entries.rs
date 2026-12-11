@@ -206,7 +206,7 @@ impl<'a> ModuleRoutes<'a> {
 }
 
 /// Match a positioned Plan page to the exact content and event census selected for its owner.
-fn selected_positioned_page(admitted: &PlanAdmissions, owner: &str, page: &ModulePage) -> bool {
+pub(crate) fn selected_positioned_page(admitted: &PlanAdmissions, owner: &str, page: &ModulePage) -> bool {
     page.positioned_content().is_some_and(|content| {
         admitted
             .selection()
