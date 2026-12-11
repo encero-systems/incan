@@ -263,7 +263,9 @@ impl FrameSelection<'_> {
                 &self.body.name,
                 &span,
             )?);
-        } else if frame.declaring_receiver_type().is_some() {
+        } else if frame.declaring_receiver_type().is_some()
+            || crate::callable_calls::retained_trait_slot(self.module, &call.target)
+        {
             return Ok(None);
         }
         for parameter in frame.params.iter().skip(parameters.len()) {
