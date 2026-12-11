@@ -6,7 +6,10 @@
 #   typed sequences agree
 
 from std import db
-from std.data import BatchLimits, Change, DataError, RecordSet, RecordSource, ResumePosition, SourceStatus
+from std.data import (
+    BatchLimits, Change, DataCause, DataError, RecordSet, RecordSource, RecordStream, ResumePosition,
+    SourceCapabilities, SourceStatus, SourceStep,
+)
 from std.datetime.runtime import Duration
 from std.primitives.crumb import operation_budget
 
@@ -18,6 +21,7 @@ pub model Page:
 
 def main() -> Result[None, str]:
     """Exercise bounded scan delivery, snapshot handoff, resume and policy release."""
+    assert_partial_batch()?
     database = db.memory()
     store = database.acquire().map_err(describe_db)?
     view = store.view("published").map_err(describe_db)?
@@ -75,6 +79,39 @@ def main() -> Result[None, str]:
             assert requested == saved and oldest.revision > saved.revision
         _ => return Err("expired progress did not return a history gap")
     println("typed sequences agree")
+    return Ok(None)
+
+
+class Interrupted with RecordSource[int]:
+    """A source that delivers one item before reporting a failure."""
+
+    pulled: bool = false
+
+    def pull(mut self, remaining: int) -> Result[SourceStep[int], DataError]:
+        """Keep the first item unread until its allowance fits, then fail on the following request."""
+        if self.pulled:
+            return Err(DataError.Source(DataCause(code="closed", operation="pull", object="fixture")))
+        if remaining < 1:
+            return Ok(SourceStep(status=SourceStatus.NeedsBytes))
+        self.pulled = true
+        position = ResumePosition(source="fixture", revision=1, base=1, event=0)
+        return Ok(SourceStep(status=SourceStatus.Item, value=Some(7), examined=1, bytes=1, position=Some(position)))
+
+
+def assert_partial_batch() -> Result[None, str]:
+    """Return items already delivered by a source together with their position before reporting the next failure."""
+    mut stream: RecordStream[int, Interrupted] = RecordStream.from_source(
+        Interrupted(), SourceCapabilities(replayable=false, resumable=true, order="position"),
+    )
+    batch, waiting = stream.poll_batch(BatchLimits(records=2, bytes=2)).map_err((error) => error.message())?
+    assert not waiting
+    match batch:
+        Some(found) =>
+            assert found.records == [7] and found.position == stream.position()
+        None => return Err("a source error discarded the completed batch item")
+    match stream.poll():
+        Err(DataError.Source(cause)) => assert cause.code == "closed"
+        _ => return Err("a source error was lost after delivering the partial batch")
     return Ok(None)
 
 

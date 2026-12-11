@@ -278,6 +278,7 @@ class RecordCursor[T, S with RecordSource[T]]:
     state: S
     pub position: Option[ResumePosition] = None
     ended: bool = false
+    deferred: Option[DataError] = None
 
     @staticmethod
     pub def create(state: S, position: Option[ResumePosition] = None) -> Self:
@@ -286,6 +287,9 @@ class RecordCursor[T, S with RecordSource[T]]:
 
     pub def advance(mut self, remaining: int) -> Result[SourceStep[T], DataError]:
         """Ask for bounded work and settle position only when advancement yields a value."""
+        if let Some(error) = self.deferred:
+            self.deferred = None
+            return Err(error)
         if self.ended:
             return Ok(SourceStep(status=SourceStatus.End))
         match self.state.pull(remaining):
@@ -294,7 +298,11 @@ class RecordCursor[T, S with RecordSource[T]]:
                 return Err(error)
             Ok(step) =>
                 match step.status:
-                    SourceStatus.Item => self.position = step.position
+                    SourceStatus.Item =>
+                        if step.value is None or step.examined < 0 or step.bytes < 0 or step.bytes > remaining:
+                            self.ended = true
+                            return Err(invalid_source("an item step is missing its value or exceeds its allowance"))
+                        self.position = step.position
                     SourceStatus.End => self.ended = true
                     _ => pass
                 return Ok(step)
@@ -308,7 +316,13 @@ class RecordCursor[T, S with RecordSource[T]]:
         mut decoded = 0
         for _ in range(limits.records):
             remaining = limits.bytes - decoded
-            step = self.advance(remaining)?
+            step = match self.advance(remaining):
+                Ok(found) => found
+                Err(error) =>
+                    if len(records) == 0:
+                        return Err(error)
+                    self.deferred = Some(error)
+                    break
             match step.status:
                 SourceStatus.End => break
                 SourceStatus.Waiting =>
@@ -320,8 +334,6 @@ class RecordCursor[T, S with RecordSource[T]]:
                         return Err(DataError.Limit(limits))
                     break
                 SourceStatus.Item =>
-                    if step.bytes < 0 or step.bytes > remaining:
-                        return Err(DataError.Limit(limits))
                     examined += step.examined
                     decoded += step.bytes
                     records.append(step.read()?)
