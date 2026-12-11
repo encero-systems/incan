@@ -1,13 +1,13 @@
 // Selector and shape spellings: a node spelled with bound definitions kept unexpanded, nominal records and variants
-// named, and recursion refused. Included by `semantic_hash.rs`, which `incan_codegraph` also compiles by path.
+// named, and recursion refused. Included by the native semantic hash module.
 
 /// Return the selector spelling N; bound definitions never expand into it.
-pub(super) fn selector_spelling(node: &Node) -> Option<String> {
+pub fn selector_spelling(node: &Node) -> Option<String> {
     spell(node, true, &mut Vec::new())
 }
 
 /// Return the structural spelling S; a bare nominal selector supplies no shape.
-pub(super) fn shape_spelling(node: &Node) -> Option<String> {
+pub fn shape_spelling(node: &Node) -> Option<String> {
     spell(node, false, &mut Vec::new())
 }
 

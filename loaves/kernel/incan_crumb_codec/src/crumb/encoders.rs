@@ -7,7 +7,7 @@
 ///
 /// A `usize` is at most 64 bits wide on every target Rust supports, so the value is always kept; `u64::MAX` stands in
 /// only for a wider target, where it still exceeds every allowance.
-pub(crate) fn recorded_length(length: usize) -> u64 {
+pub fn recorded_length(length: usize) -> u64 {
     u64::try_from(length).unwrap_or(u64::MAX)
 }
 
@@ -15,7 +15,7 @@ pub(crate) fn recorded_length(length: usize) -> u64 {
 ///
 /// A `usize` is at most 64 bits wide on every target Rust supports, so the value is always kept; `u128::MAX` stands in
 /// only for a wider target.
-pub(crate) fn wide_count(length: usize) -> u128 {
+pub fn wide_count(length: usize) -> u128 {
     u128::try_from(length).unwrap_or(u128::MAX)
 }
 

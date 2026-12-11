@@ -1,37 +1,23 @@
 //! Graph-local typed Crumb rows built through the existing native Crumb implementation.
 
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_blocks.rs"]
-mod blocks;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_columns.rs"]
-mod columns;
 #[path = "directory.rs"]
 mod directory;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/encoders.rs"]
-mod encoders;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_envelope.rs"]
-mod envelope;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_hash.rs"]
-mod hash;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_row_cells.rs"]
-mod row_cells;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_row_cursor.rs"]
-mod row_cursor;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_row_write.rs"]
-mod row_write;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_rows.rs"]
-mod rows;
 #[path = "value.rs"]
 mod value;
 
-use columns::Budget;
-use hash::Value;
-use row_cursor::Span;
-use rows::Meta;
-use rows::{ReadInputs, Record, Rows, admit, get, read_rows};
+use incan_crumb_codec::crumb::{
+    columns::{self, Budget},
+    hash::{self, Value},
+    row_cursor::Span,
+    row_write,
+    rows::{self, Meta, ReadInputs, Record, Rows, admit, get, read_rows},
+};
 
 pub(super) use directory::{decode_index, decode_origins, encode_index, encode_origins, read_first_row};
 
-pub use encoders::{Encoded, encode_integer_unsigned, encode_native_signed, encode_native_unsigned, frame};
+pub use incan_crumb_codec::crumb::{
+    Encoded, encode_integer_unsigned, encode_native_signed, encode_native_unsigned, frame,
+};
 
 const MAX_PAYLOAD_BYTES: usize = 67_108_864;
 const PAYLOAD_BUDGET_BYTES: u64 = 268_435_456;

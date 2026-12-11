@@ -8,18 +8,22 @@ use super::columns::{Budget, Refused};
 
 /// One row refusal: its category, the deepest known envelope offset, and the stored field and enum variant it is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Refusal {
-    pub(super) category: Refused,
-    pub(super) offset: usize,
-    pub(super) field: Option<Vec<u8>>,
-    pub(super) variant: Option<Vec<u8>>,
+pub struct Refusal {
+    /// The stable category of the refusal.
+    pub category: Refused,
+    /// The failing byte offset in the envelope.
+    pub offset: usize,
+    /// The deepest known stored field identity.
+    pub field: Option<Vec<u8>>,
+    /// The deepest known stored variant identity.
+    pub variant: Option<Vec<u8>>,
 }
 
 /// A row reader result whose refusal names its envelope position.
-pub(super) type Positioned<T> = Result<T, Refusal>;
+pub type Positioned<T> = Result<T, Refusal>;
 
 /// A refusal at a known envelope offset, outside any stored member.
-pub(super) fn at(category: Refused, offset: usize) -> Refusal {
+pub fn at(category: Refused, offset: usize) -> Refusal {
     Refusal {
         category,
         offset,
@@ -30,7 +34,7 @@ pub(super) fn at(category: Refused, offset: usize) -> Refusal {
 
 impl Refusal {
     /// Keep a deeper field identity; otherwise name the failing outer stored field.
-    pub(super) fn in_field(mut self, identity: &[u8]) -> Self {
+    pub fn in_field(mut self, identity: &[u8]) -> Self {
         if self.field.is_none() {
             self.field = Some(identity.to_vec());
         }
@@ -47,7 +51,7 @@ impl Refusal {
 }
 
 /// Attach an envelope offset to a category-only result, such as a budget charge or a selector check.
-pub(super) trait Place<T> {
+pub trait Place<T> {
     /// Turn a bare refusal category into a refusal at envelope `offset`.
     fn place(self, offset: usize) -> Positioned<T>;
 }
@@ -61,7 +65,7 @@ impl<T> Place<T> for Result<T, Refused> {
 
 /// A checked cursor over one frame that knows the frame's absolute offset in the envelope.
 #[derive(Clone, Copy)]
-pub(super) struct Span<'a> {
+pub struct Span<'a> {
     data: &'a [u8],
     origin: usize,
     position: usize,
@@ -69,7 +73,7 @@ pub(super) struct Span<'a> {
 
 impl<'a> Span<'a> {
     /// A cursor at the start of `data`, which begins `origin` bytes into the envelope.
-    pub(super) fn new(data: &'a [u8], origin: usize) -> Self {
+    pub fn new(data: &'a [u8], origin: usize) -> Self {
         Self {
             data,
             origin,
@@ -78,7 +82,7 @@ impl<'a> Span<'a> {
     }
 
     /// The current byte position in the envelope.
-    pub(super) fn absolute(&self) -> usize {
+    pub fn absolute(&self) -> usize {
         self.origin + self.position
     }
 
@@ -88,7 +92,7 @@ impl<'a> Span<'a> {
     }
 
     /// The bytes consumed from this frame.
-    pub(super) fn consumed(&self) -> usize {
+    pub fn consumed(&self) -> usize {
         self.position
     }
 
@@ -107,7 +111,7 @@ impl<'a> Span<'a> {
     }
 
     /// Retain `size` bytes; a range past the frame is `truncated` at the frame's end.
-    pub(super) fn take(&mut self, size: usize, budget: &mut Budget) -> Positioned<&'a [u8]> {
+    pub fn take(&mut self, size: usize, budget: &mut Budget) -> Positioned<&'a [u8]> {
         let offset = self.absolute();
         if size > self.remaining() {
             return Err(at("truncated", self.end()));
@@ -124,7 +128,7 @@ impl<'a> Span<'a> {
     }
 
     /// Read a shortest unsigned 64-bit length; its encoding refusals are reported at its first byte.
-    pub(super) fn length(&mut self, budget: &mut Budget) -> Positioned<usize> {
+    pub fn length(&mut self, budget: &mut Budget) -> Positioned<usize> {
         let start = self.absolute();
         let mut value = 0u64;
         for index in 0..10 {
@@ -149,7 +153,7 @@ impl<'a> Span<'a> {
     }
 
     /// Read a length, then retain exactly that frame.
-    pub(super) fn frame(&mut self, budget: &mut Budget) -> Positioned<&'a [u8]> {
+    pub fn frame(&mut self, budget: &mut Budget) -> Positioned<&'a [u8]> {
         let size = self.length(budget)?;
         self.take(size, budget)
     }
@@ -174,7 +178,7 @@ impl<'a> Span<'a> {
     }
 
     /// Require this frame to be consumed exactly.
-    pub(super) fn finished(&self) -> Positioned<()> {
+    pub fn finished(&self) -> Positioned<()> {
         if self.remaining() != 0 {
             return Err(at("trailing_bytes", self.absolute()));
         }

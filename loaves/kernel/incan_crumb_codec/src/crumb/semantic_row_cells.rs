@@ -10,7 +10,7 @@ use super::row_cursor::{CellIndex, Place, Positioned, Span, at, read_index, read
 use super::rows::{Stored, StoredField};
 
 /// Decode one root record or enum row whose bytes begin `origin` bytes into the envelope.
-pub(super) fn read_root(
+pub fn read_root(
     stored: &Stored,
     raw: &[u8],
     origin: usize,
@@ -428,9 +428,11 @@ fn checked_order(previous: &Value, current: &Value, origin: usize) -> Positioned
 
 /// One stored field of an admitted row, selected by identity: its cell bytes and envelope offset, or `None` for
 /// declared absence, and the enum variant it belongs to.
-pub(super) struct Selected<'a> {
-    pub(super) field: &'a StoredField,
-    pub(super) cell: Option<(&'a [u8], usize)>,
+pub struct Selected<'a> {
+    /// The admitted field description.
+    pub field: &'a StoredField,
+    /// The stored bytes and their envelope offset when present.
+    pub cell: Option<(&'a [u8], usize)>,
     bitmap_origin: usize,
     variant: Option<&'a [u8]>,
 }
@@ -438,7 +440,7 @@ pub(super) struct Selected<'a> {
 /// Select one field of an admitted row by identity, as `row_projection.project_view` does. The admission already
 /// charged the row's bitmap and index, so they are read again outside `budget`; the selection itself is charged. A
 /// refusal inside an enum names its variant.
-pub(super) fn select_field<'a>(
+pub fn select_field<'a>(
     stored: &'a Stored,
     raw: &'a [u8],
     origin: usize,
@@ -533,7 +535,7 @@ fn rank(bitmap: &Bitmap, before: usize, budget: &mut Budget) -> Positioned<usize
 
 /// Materialize a selected field's value, as `row_projection.project_value` does: a present cell is read under
 /// `budget` and names the requested field in a refusal, and declared absence restores its stored absent value.
-pub(super) fn read_selected(
+pub fn read_selected(
     selected: &Selected,
     identity: &[u8],
     dictionary: &[Stored],

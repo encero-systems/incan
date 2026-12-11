@@ -2,27 +2,16 @@
 
 use std::time::Instant;
 
+use incan_crumb_codec::crumb::{columns, hash, row_cells, row_cursor, row_write, rows};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 #[path = "semantic_adaptation.rs"]
 mod adaptation;
-#[path = "semantic_blocks.rs"]
-mod blocks;
-#[path = "semantic_columns.rs"]
-mod columns;
-#[path = "semantic_envelope.rs"]
-mod envelope;
-#[path = "semantic_hash.rs"]
-mod hash;
 #[path = "semantic_print.rs"]
 mod print;
 #[path = "semantic_read.rs"]
 mod read;
-#[path = "semantic_row_cells.rs"]
-mod row_cells;
-#[path = "semantic_row_cursor.rs"]
-mod row_cursor;
 #[path = "semantic_row_entry.rs"]
 mod row_entry;
 #[path = "semantic_row_request.rs"]
@@ -31,10 +20,6 @@ mod row_request;
 mod row_schemas;
 #[path = "semantic_row_set.rs"]
 mod row_set;
-#[path = "semantic_row_write.rs"]
-mod row_write;
-#[path = "semantic_rows.rs"]
-mod rows;
 #[path = "semantic_scan.rs"]
 mod scan;
 
