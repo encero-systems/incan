@@ -89,19 +89,17 @@ impl NativeLoafReceipt {
         self,
         module: &BodyIrModule,
         nominals: Vec<NominalFrameFacts>,
-        loaves: &Arc<LoafIndex>,
+        loaves: &LoafIndex,
         files: &Arc<Mutex<PublishedCallableFiles>>,
         recorded: &mut RecordedLayouts,
     ) -> Result<(), String> {
-        self.install(
-            module,
-            nominals,
-            PublishedInput::Archive {
-                loaves: Arc::clone(loaves),
-                files: Arc::clone(files),
-            },
-            recorded,
-        )
+        {
+            let mut selected = files.lock().map_err(|why| why.to_string())?;
+            for (_, lease) in self.0.values() {
+                selected.admit(loaves, lease)?;
+            }
+        }
+        self.install(module, nominals, PublishedInput::Archive(Arc::clone(files)), recorded)
     }
 
     /// Attach the exact publication to its checked declaration roster without opening any implementation.
@@ -149,10 +147,7 @@ struct PublishedExecutables {
 #[derive(Debug)]
 enum PublishedInput {
     Resident(Mutex<BTreeMap<CanonicalSymbolId, BodyExecution>>),
-    Archive {
-        loaves: Arc<LoafIndex>,
-        files: Arc<Mutex<PublishedCallableFiles>>,
-    },
+    Archive(Arc<Mutex<PublishedCallableFiles>>),
 }
 
 impl PublishedInput {
@@ -164,10 +159,10 @@ impl PublishedInput {
                 .map_err(|why| why.to_string())?
                 .remove(member)
                 .ok_or_else(|| format!("resident Loaf body was already claimed: {}", member.render_compact())),
-            Self::Archive { loaves, files } => files
+            Self::Archive(files) => files
                 .lock()
                 .map_err(|why| why.to_string())?
-                .take(loaves, member, lease)
+                .take(member, lease)
                 .map(BodyExecution::from),
         }
     }
