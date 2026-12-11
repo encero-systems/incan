@@ -27,7 +27,6 @@ use crate::frame::{Builder, drop_all_owned, external_call, literal, read_place, 
 use crate::frame_instances::entry_result;
 use crate::generators::{generator_shape, producer_frame, producer_name};
 use crate::layout_types::native_source_type;
-use crate::list_iteration::frozen_list_snapshot_type;
 use crate::lists::{list_iterator_locals, list_parameter_type, taking_iterator_locals};
 use crate::native_type_identity::ConstructorIndex;
 use crate::pair_generators::{pair_generator_locals, pair_generator_type};
@@ -645,15 +644,12 @@ fn frame_locals(
     Ok(locals)
 }
 
-/// A builtin iterator's cursor storage: a frozen snapshot, a zip or generator poll reference, or a list view.
+/// A builtin cursor keeps a copyable frozen handle, a zip or generator poll reference, or a list view.
 fn iterator_storage(ty: PlanType) -> Result<PlanType, String> {
-    let mut ty = ty;
-    if let PlanType::FrozenCollection(..) = ty {
-        ty = frozen_list_snapshot_type(&ty)?;
+    if let PlanType::FrozenCollectionRef(name, arguments) = ty {
+        return Ok(PlanType::FrozenCollection(name, arguments));
     }
-    if let Some((left, right)) = zip_shape(&ty) {
-        ty = PlanType::ZipIteratorMutRef(left, right);
-    }
+    let ty = zip_shape(&ty).map_or(ty, |(left, right)| PlanType::ZipIteratorMutRef(left, right));
     match generator_shape(&ty) {
         Some((leaf, depth)) => Ok(PlanType::GeneratorMutRef(leaf, depth)),
         None => Ok(list_parameter_type(&ty, false)),

@@ -32,6 +32,7 @@ use crate::frame::{
     Builder, cleanup_exit, dereferenced_place, drop_all_owned, drop_owned, forget_owned, place_type, read_place,
     temporary, terminate_call, track_rvalue_moves, variant_payload_place,
 };
+use crate::frozen_plan::frozen_observation_type;
 use crate::layout_types::{mutable_receiver_type, native_source_type};
 use crate::native_type_identity::{ConstructorIndex, native_owner};
 use crate::nominal_frames::{closed_arguments, closed_type, declaration_storage};
@@ -695,17 +696,14 @@ pub fn replace_owned_destination(builder: &mut Builder, target: Place, operation
     ));
 }
 
-/// Copy primitive, static frozen, function-pointer and immutable scalar-reference payloads, or clone an owned active
-/// payload.
+/// Copy scalar and frozen payloads, including baked text and byte slices in tuples. Clone an active owned payload.
 pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<PlanOperand, String> {
     let ty = place_type(&builder.locals, &place);
-    if numeric_carrier(&ty) || matches!(ty, PlanType::Bool | PlanType::Unit) {
+    if numeric_carrier(&ty) || matches!(ty, PlanType::Bool | PlanType::Unit) || frozen_observation_type(&ty) {
         return Ok(read_place(place, false, span));
     }
     match &ty {
-        PlanType::FrozenStr
-        | PlanType::FrozenBytes
-        | PlanType::FunctionPointer(_)
+        PlanType::FunctionPointer(_)
         | PlanType::ScalarRef(_)
         | PlanType::StringRef
         | PlanType::ListRef(..)
@@ -726,7 +724,6 @@ pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceS
         PlanType::Dict(key, value) => PlanType::DictRef(key.clone(), value.clone()),
         PlanType::Enum(owner, name) => PlanType::EnumRef(*owner, name.clone()),
         PlanType::Model(owner, name) => PlanType::ModelRef(*owner, name.clone()),
-        PlanType::FrozenCollection(name, elements) => PlanType::FrozenCollectionRef(name.clone(), elements.clone()),
         _ => {
             return Err(format!(
                 "unsupported Body IR intrinsic payload clone type {ty:?} in {} at {}",

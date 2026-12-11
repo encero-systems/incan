@@ -2,6 +2,7 @@
 
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
     CalleeKind, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
     UnaryOp, assign as plan_assign,
@@ -595,20 +596,20 @@ fn static_place_receiver(
 
 /// Ask the runtime for one frozen collection's length through a shared reference to it.
 #[allow(clippy::too_many_arguments)] // The Incan helper's seven parts of one frozen length read.
-fn frozen_length(
+pub(crate) fn frozen_length(
     builder: &mut Builder,
     name: &str,
     elements: Vec<PlanType>,
     reference: PlanType,
     value: Operand,
-    destination: &Option<SourcePlace>,
+    output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let output = call_destination(builder, destination, PlanType::Int, span)?;
-    let path = match name {
-        "FrozenSet" => "incan_native_runtime::frozen_set_length_ref",
-        "FrozenDict" => "incan_native_runtime::frozen_dict_length_ref",
-        _ => "incan_native_runtime::frozen_list_length_ref",
+    let path = match collections::from_str(name) {
+        Some(CollectionTypeId::FrozenSet) => "incan_native_runtime::frozen_set_length_ref",
+        Some(CollectionTypeId::FrozenDict) => "incan_native_runtime::frozen_dict_length_ref",
+        Some(CollectionTypeId::FrozenList) => "incan_native_runtime::frozen_list_length_ref",
+        _ => return Err("unsupported Body IR frozen length kind".into()),
     };
     instantiated_external_call(
         builder,
@@ -659,7 +660,8 @@ pub fn lower_list_builtin(
         PlanType::FrozenCollection(name, elements) => {
             let value = borrow_frozen_argument(builder, &arguments[0], span)?;
             let reference = frozen_reference_type(&ty)?;
-            return frozen_length(builder, name, elements.clone(), reference, value, destination, span);
+            let output = call_destination(builder, destination, PlanType::Int, span)?;
+            return frozen_length(builder, name, elements.clone(), reference, value, output, span);
         }
         PlanType::FrozenCollectionRef(name, elements) => {
             // A lent frozen parameter is already the reference the runtime reads.
@@ -667,7 +669,8 @@ pub fn lower_list_builtin(
                 return Err("unsupported Body IR frozen reference length".into());
             };
             let value = read_place(scalar_place(builder, &read.place, span)?, false, span);
-            return frozen_length(builder, name, elements.clone(), ty.clone(), value, destination, span);
+            let output = call_destination(builder, destination, PlanType::Int, span)?;
+            return frozen_length(builder, name, elements.clone(), ty.clone(), value, output, span);
         }
         _ => {}
     }

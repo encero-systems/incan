@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 /// Live allocation bytes. Each requested layout size is bounded by `isize::MAX`.
 static HELD: AtomicI64 = AtomicI64::new(0);
 
+/// Successful allocation and reallocation calls, including allocations already freed.
+static CALLS: AtomicI64 = AtomicI64::new(0);
+
 /// The system allocator, counting the bytes each allocation holds until it is freed.
 struct Counting;
 
@@ -19,6 +22,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller upholds `alloc`'s contract, which the system allocator shares.
         let allocated = unsafe { System.alloc(layout) };
         if !allocated.is_null() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
             HELD.fetch_add(layout.size() as i64, Ordering::Relaxed);
         }
         allocated
@@ -29,6 +33,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: as for `alloc`.
         let allocated = unsafe { System.alloc_zeroed(layout) };
         if !allocated.is_null() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
             HELD.fetch_add(layout.size() as i64, Ordering::Relaxed);
         }
         allocated
@@ -46,6 +51,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: `allocated` came from this allocator with `layout`, as `realloc` requires.
         let moved = unsafe { System.realloc(allocated, layout, size) };
         if !moved.is_null() {
+            CALLS.fetch_add(1, Ordering::Relaxed);
             HELD.fetch_add(size as i64 - layout.size() as i64, Ordering::Relaxed);
         }
         moved
@@ -55,4 +61,9 @@ unsafe impl GlobalAlloc for Counting {
 /// Bytes the program's Rust allocations hold right now.
 pub fn live_bytes() -> i64 {
     HELD.load(Ordering::Relaxed)
+}
+
+/// Count successful allocation calls so a temporary allocation counts even when it has already been freed.
+pub fn allocation_calls() -> i64 {
+    CALLS.load(Ordering::Relaxed)
 }
