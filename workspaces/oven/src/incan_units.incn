@@ -337,6 +337,7 @@ pub def obtain_executable(
     recompile: bool = false,
     plan_reads: PlanReads = PlanReads(),
     for_execution: bool = false,
+    launch_identity: str = "",
 ) -> Result[Made, str]:
     """
     Obtain the executable of `key` from the home bakery and make `output` a view of it.
@@ -344,6 +345,7 @@ pub def obtain_executable(
     The caller reconciled the unit's inputs into `key`.
     Development linkage has its own identity, and every shared library is validated before its fact is used.
     A build places its published artifact. A run or test places a view named by the selected payload.
+    A request-specific launch identity transports an uncacheable result without changing its compiler inputs.
 
     1. Reuse a sealed fact with all its shared carriers. If a changed provider shape reached checked callers,
        publish their fresh records even when the native fact is unchanged. Otherwise replay warnings or check a raw-source miss.
@@ -357,7 +359,7 @@ pub def obtain_executable(
     """
     shared = development_link(unit, development)
     # Inputs that cannot be named portably are compiled without a Bakery record.
-    if key.refusal != "":
+    if key.refusal != "" and launch_identity == "":
         mut scratch: Option[TemporaryDirectory] = None
         mut local = output.clone()
         if for_execution:
@@ -370,11 +372,17 @@ pub def obtain_executable(
         )?
         return Ok(Made(code=completed.code, launch=local, evaluations=1, scratch=scratch,
             plan_module_selection_digest=completed.plan_module_selection_digest))
-    selected = linkage_key(key, shared)?
     mut store = Path("")
     match selected_store:
         Some(chosen) => store = chosen
         None => store = bakery()?
+    if launch_identity != "":
+        held = claim(store, launch_identity)?
+        return bake_executable(
+            store, launch_identity, output, unit, toolchain, key, "", shared, defer_publication, ranked,
+            graph_body_records, records_directory, report_directory, held, plan_reads, for_execution,
+        )
+    selected = linkage_key(key, shared)?
     identity = unit_identity(selected)
     label = f"unit {crate_name(unit)} {unit.kind}"
     mut warnings = ""

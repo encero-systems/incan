@@ -776,17 +776,20 @@ def whole_unit_program(
                 library=true,
             ),
         )
-    mut compiled_key = unit_key(ready, toolchain)?
+    compiled_key = unit_key(ready, toolchain)?
     transient = compiled_key.refusal.startswith(RELAXED_MACRO_REFUSAL)
+    mut launch_identity = ""
     if transient:
         # Seal an execution payload for this request's lease without giving it a reusable producer identity.
         nonce = hexlify(session_id()?)
-        compiled_key.digest = "sha256:" + fingerprint(["incan.oven.macro-launch/1", nonce])?
-        compiled_key.refusal = ""
+        launch_identity = "sha256:" + fingerprint(["incan.oven.macro-launch/1", nonce])?
     elif compiled_key.refusal != "":
         return Err(compiled_key.refusal)
     shared = development_link(ready, not transient)
     key = linkage_key(compiled_key, shared)?
+    identity = match transient:
+        true => launch_identity
+        false => key.digest
     binary = program_binary(ready)
     report_attempt = whole_plan_report(ready, toolchain, compiled_key, report_lowering)?
     let report_lease: Borrowed[Option[TemporaryDirectory]] = report_attempt
@@ -798,8 +801,9 @@ def whole_unit_program(
     produced = obtain_executable(
         ready, toolchain, binary, compiled_key, not transient, Some(store), true,
         report_directory=report_directory,
-        retry=program_retry(view_retry, indexed_retry, key.digest),
+        retry=program_retry(view_retry, indexed_retry, identity),
         for_execution=for_execution,
+        launch_identity=launch_identity,
     )?
     if produced.code != 0:
         return Ok(
@@ -814,7 +818,7 @@ def whole_unit_program(
         )
     fact = produced_fact(produced.fact)?
     unit = NativeUnit(
-        identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
+        identity=identity, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
     )
     mut sealed: Option[SealedProgram] = None
     if produced.transaction is not None:
