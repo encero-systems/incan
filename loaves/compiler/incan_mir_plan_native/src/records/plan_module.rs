@@ -325,6 +325,10 @@ pub fn decode_plan_module(encoded: &[u8]) -> Result<PlanModuleValue, String> {
 }
 
 const PLAN_MODULE_SELECTION_SELECTOR: &[u8] = b"plnwit\x00";
+const PLAN_MODULE_ROSTER_SELECTOR: &[u8] = b"plnros\x00";
+const PLAN_MODULE_ROSTER_PAGE: &[u8] = b"plnpgs\x00";
+const SELECTED_MODULES: &str = "list<tuple<string,string,string,i64,boolean,i64,string>>";
+const SELECTION_SCOPE: &str = "tuple<string,string,string,i64,string,string,string,string>";
 static PLAN_MODULE_SELECTION: Shape = Shape {
     selector: PLAN_MODULE_SELECTION_SELECTOR,
     path: "incan.plan-module-selection/1",
@@ -332,16 +336,35 @@ static PLAN_MODULE_SELECTION: Shape = Shape {
         ShapeField {
             identity: b"module",
             name: "modules",
-            storage: "list<tuple<string,string,string,i64,boolean,i64,string>>",
+            storage: SELECTED_MODULES,
         },
         ShapeField {
             identity: b"scope_",
             name: "scope",
-            storage: "tuple<string,string,string,i64,string,string,string,string>",
+            storage: SELECTION_SCOPE,
         },
     ]),
 };
 static PLAN_MODULE_SELECTION_SCHEMA: Schema = Schema::new(&[&PLAN_MODULE_SELECTION]);
+static PLAN_MODULE_ROSTER: Shape = Shape {
+    selector: PLAN_MODULE_ROSTER_SELECTOR,
+    path: "incan.plan-module-selection/2",
+    body: ShapeBody::Record(&[
+        field(b"count_", "page_count", "i64"),
+        field(b"digest", "pages_digest", "string"),
+        field(b"scope_", "scope", SELECTION_SCOPE),
+    ]),
+};
+static PLAN_MODULE_PAGE_SHAPE: Shape = Shape {
+    selector: PLAN_MODULE_ROSTER_PAGE,
+    path: "incan.plan-module-selection.page/1",
+    body: ShapeBody::Record(&[
+        field(b"module", "modules", SELECTED_MODULES),
+        field(b"number", "page_number", "i64"),
+    ]),
+};
+static PLAN_MODULE_ROSTER_SCHEMA: Schema = Schema::new(&[&PLAN_MODULE_ROSTER]);
+static PLAN_MODULE_PAGE_SCHEMA: Schema = Schema::new(&[&PLAN_MODULE_PAGE_SHAPE]);
 
 /// The exact graph and producer against which Oven selected the request's module pages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -468,7 +491,52 @@ pub fn decode_plan_module_selection(encoded: &[u8]) -> Result<PlanModuleSelectio
         &PLAN_MODULE_SELECTION_SCHEMA,
         2,
     )?;
-    let scope = tuple_items(&fields[1].value, 8)?;
+    let scope = read_selection_scope(&fields[1].value)?;
+    let modules = read_selected_modules(&fields[0].value)?;
+    validate_selected_modules(&modules)?;
+    Ok(PlanModuleSelectionRecord { scope, modules })
+}
+
+/// Read a version-two roster from bounded pages and authenticate the complete ordered inventory against the header.
+/// The legacy version-one roster remains a valid complete selection during toolchain bootstrap.
+pub fn decode_staged_plan_module_selection(
+    encoded: &[u8],
+    mut page_at: impl FnMut(usize) -> Result<Vec<u8>, String>,
+) -> Result<PlanModuleSelectionRecord, String> {
+    let Ok(fields) = decode_graph_row(encoded, PLAN_MODULE_ROSTER_SELECTOR, &PLAN_MODULE_ROSTER_SCHEMA, 3) else {
+        return decode_plan_module_selection(encoded);
+    };
+    let count = usize::try_from(number(&fields[0].value)?).map_err(|error| error.to_string())?;
+    let expected = text(&fields[1].value)?;
+    if count == 0 || !canonical_digest(&expected) {
+        return Err("invalid plan-module selection roster".into());
+    }
+    let scope = read_selection_scope(&fields[2].value)?;
+    let mut hasher = Sha256::new();
+    let mut modules = Vec::new();
+    for ordinal in 0..count {
+        let encoded = page_at(ordinal)?;
+        hasher.update(&encoded);
+        let page = decode_graph_row(&encoded, PLAN_MODULE_ROSTER_PAGE, &PLAN_MODULE_PAGE_SCHEMA, 2)?;
+        if number(&page[1].value)? != record_length(ordinal) {
+            return Err("plan-module selection page is out of order".into());
+        }
+        let selected = read_selected_modules(&page[0].value)?;
+        if selected.is_empty() || selected.len() > 128 {
+            return Err("invalid plan-module selection page width".into());
+        }
+        modules.extend(selected);
+    }
+    if format!("{:x}", hasher.finalize()) != expected {
+        return Err("plan-module selection pages differ from the accepted digest".into());
+    }
+    validate_selected_modules(&modules)?;
+    Ok(PlanModuleSelectionRecord { scope, modules })
+}
+
+/// Read and validate the scope shared by the selections in both encodings.
+fn read_selection_scope(value: &Wire) -> Result<PlanSelectionScope, String> {
+    let scope = tuple_items(value, 8)?;
     let scope = PlanSelectionScope {
         store_root: text(&scope[0])?,
         placement: text(&scope[1])?,
@@ -480,7 +548,12 @@ pub fn decode_plan_module_selection(encoded: &[u8]) -> Result<PlanModuleSelectio
         profile: text(&scope[7])?,
     };
     validate_selection_scope(&scope)?;
-    let modules = items(&fields[0].value)?
+    Ok(scope)
+}
+
+/// Decode the module witness tuples in the ordering supplied by a single admitted row.
+fn read_selected_modules(value: &Wire) -> Result<Vec<PlanSelectedModule>, String> {
+    items(value)?
         .iter()
         .map(|module| {
             let module = tuple_items(module, 7)?;
@@ -494,9 +567,7 @@ pub fn decode_plan_module_selection(encoded: &[u8]) -> Result<PlanModuleSelectio
                 certificate: text(&module[6])?,
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    validate_selected_modules(&modules)?;
-    Ok(PlanModuleSelectionRecord { scope, modules })
+        .collect()
 }
 
 /// The Crumb reference selector declared by a complete positioned module note.
@@ -635,6 +706,78 @@ mod tests {
         binary_list_field_views, binary_message, complete_view, create_budget, crumb_message, mapped_bytes,
         view_request,
     };
+
+    /// Authenticate both sides of a page boundary before any selected module may reach native admission.
+    #[test]
+    fn a_staged_selection_checks_the_order_and_digest_of_its_pages() -> Result<(), String> {
+        use super::{
+            PLAN_MODULE_PAGE_SCHEMA, PLAN_MODULE_ROSTER_PAGE, PLAN_MODULE_ROSTER_SCHEMA, PLAN_MODULE_ROSTER_SELECTOR,
+            Wire, decode_staged_plan_module_selection, encode_graph_row, required,
+        };
+        let token = "ab".repeat(32);
+        let page = |ordinal, modules: std::ops::Range<usize>| {
+            let rows = modules
+                .map(|index| {
+                    Wire::Tuple(vec![
+                        Wire::Text(format!("module-{index:03}")),
+                        Wire::Text(format!("record-{index}")),
+                        Wire::Text(token.clone()),
+                        Wire::Signed(1),
+                        Wire::Boolean(true),
+                        Wire::Signed(0),
+                        Wire::Text("certificate".into()),
+                    ])
+                })
+                .collect();
+            encode_graph_row(
+                PLAN_MODULE_ROSTER_PAGE,
+                &PLAN_MODULE_PAGE_SCHEMA,
+                vec![
+                    required(b"module", Wire::List(rows)),
+                    required(b"number", Wire::Signed(ordinal)),
+                ],
+            )
+        };
+        let pages = [page(0, 0..128)?, page(1, 128..129)?];
+        let header = encode_graph_row(
+            PLAN_MODULE_ROSTER_SELECTOR,
+            &PLAN_MODULE_ROSTER_SCHEMA,
+            vec![
+                required(b"count_", Wire::Signed(2)),
+                required(b"digest", Wire::Text(format!("{:x}", Sha256::digest(pages.concat())))),
+                required(
+                    b"scope_",
+                    Wire::Tuple(vec![
+                        Wire::Text("/store".into()),
+                        Wire::Text("disk".into()),
+                        Wire::Text(token.clone()),
+                        Wire::Signed(1),
+                        Wire::Text("view".into()),
+                        Wire::Text("index".into()),
+                        Wire::Text("origin".into()),
+                        Wire::Text("profile".into()),
+                    ]),
+                ),
+            ],
+        )?;
+        assert_eq!(
+            decode_staged_plan_module_selection(&header, |ordinal| Ok(pages[ordinal].clone()))?
+                .modules
+                .len(),
+            129
+        );
+        assert!(decode_staged_plan_module_selection(&header, |ordinal| Ok(pages[1 - ordinal].clone())).is_err());
+        let altered = page(1, 129..130)?;
+        assert!(
+            decode_staged_plan_module_selection(&header, |ordinal| Ok(if ordinal == 1 {
+                altered.clone()
+            } else {
+                pages[ordinal].clone()
+            }))
+            .is_err()
+        );
+        Ok(())
+    }
 
     /// Build a real positioned event whose owned decode would materialize its complete native function product.
     fn projected_event() -> Result<PlanModuleFunction, String> {

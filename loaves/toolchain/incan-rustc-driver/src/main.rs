@@ -266,13 +266,17 @@ fn identity_reply(
     const PLAN_ONLY: &str = "incan.driver-capabilities/1";
     const WITH_LIBRARY_LOCAL: &str = "incan.driver-capabilities/2";
     const WITH_PROVIDER_COUNT: &str = "incan.driver-capabilities/3";
+    const WITH_PAGED_PLAN_SELECTION: &str = "incan.driver-capabilities/4";
     const PLAN_PROFILE: &str = "incan.plan-module-selection-sha256/1";
     const LIBRARY_LOCAL_PROFILE: &str = "incan.library-local-compiled-body-rows/1";
     let (sysroot, protocol) = match arguments {
         [sysroot] => (sysroot, None),
         [sysroot, option, protocol]
             if option == "--capabilities"
-                && matches!(protocol.as_str(), PLAN_ONLY | WITH_LIBRARY_LOCAL | WITH_PROVIDER_COUNT) =>
+                && matches!(
+                    protocol.as_str(),
+                    PLAN_ONLY | WITH_LIBRARY_LOCAL | WITH_PROVIDER_COUNT | WITH_PAGED_PLAN_SELECTION
+                ) =>
         {
             (sysroot, Some(protocol.as_str()))
         }
@@ -280,10 +284,10 @@ fn identity_reply(
     };
     let target = verify(Path::new(sysroot))?;
     match protocol {
-        Some(protocol @ (WITH_LIBRARY_LOCAL | WITH_PROVIDER_COUNT)) => {
+        Some(protocol @ (WITH_LIBRARY_LOCAL | WITH_PROVIDER_COUNT | WITH_PAGED_PLAN_SELECTION)) => {
             let checker = internal_models_native::checker_records::CHECKER_PROFILE;
             let mut reply = format!("{protocol}\n{target}\n{PLAN_PROFILE}\n{LIBRARY_LOCAL_PROFILE}\n{checker}\n");
-            if protocol == WITH_PROVIDER_COUNT {
+            if matches!(protocol, WITH_PROVIDER_COUNT | WITH_PAGED_PLAN_SELECTION) {
                 reply.push_str(&internal_models::provider_body_count_profile());
                 reply.push('\n');
             }
@@ -348,7 +352,22 @@ mod identity_reply_tests {
                 "incan.checked-body-counts/2\n"
             )
         );
-        let unknown = [sysroot, capability, "incan.driver-capabilities/4".into()];
+        let paged = [
+            sysroot.clone(),
+            capability.clone(),
+            "incan.driver-capabilities/4".into(),
+        ];
+        assert_eq!(
+            identity_reply(&paged, verify)?,
+            concat!(
+                "incan.driver-capabilities/4\naarch64-apple-darwin\n",
+                "incan.plan-module-selection-sha256/1\n",
+                "incan.library-local-compiled-body-rows/1\n",
+                "incan.checker-free-functions/24\n",
+                "incan.checked-body-counts/2\n"
+            )
+        );
+        let unknown = [sysroot, capability, "incan.driver-capabilities/5".into()];
         let verified = std::cell::Cell::new(false);
         let malformed = identity_reply(&unknown, |_| {
             verified.set(true);
