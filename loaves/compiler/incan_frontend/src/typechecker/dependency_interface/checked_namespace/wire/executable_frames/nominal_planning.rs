@@ -3,10 +3,10 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CloneCallFacts, ClosureBranch, ClosureFrameFacts, ExternalUseOrder, FrameCarrierRead,
-    FrameDemandFacts, FrameFieldRead, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts,
-    ListCallFacts, ListCallKind, NativeCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
-    encode_nominal_frame_atoms,
+    CallableArgumentFacts, CloneCallFacts, ClosureBranch, ClosureFrameFacts, CollectionCallFacts, CollectionCallKind,
+    ExternalUseOrder, FrameCarrierRead, FrameDemandFacts, FrameFieldRead, FrameMemberRead, FrameMemberReceiver,
+    FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
+    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -17,6 +17,14 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .collection_calls
+            .iter()
+            .any(|call| matches!(call.kind, CollectionCallKind::DictionaryDefault(_)))
+    }) {
+        NominalFrameVersion::DictionaryDefault
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .closures
@@ -35,21 +43,24 @@ pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, St
     } else if frames.iter().any(|frame| {
         frame
             .demands
-            .list_calls
+            .collection_calls
             .iter()
-            .any(|call| matches!(call.kind, ListCallKind::Length(_)))
+            .any(|call| matches!(call.kind, CollectionCallKind::Length(_)))
     }) {
         NominalFrameVersion::ListField
-    } else if frames
-        .iter()
-        .any(|frame| frame.demands.list_calls.iter().any(|call| call.kind.uses_iterator()))
-    {
+    } else if frames.iter().any(|frame| {
+        frame
+            .demands
+            .collection_calls
+            .iter()
+            .any(|call| call.kind.uses_iterator())
+    }) {
         NominalFrameVersion::ListIterator
     } else if frames.iter().any(|frame| !frame.demands.clone_calls.is_empty()) {
         NominalFrameVersion::Clone
     } else if frames
         .iter()
-        .any(|frame| !frame.demands.list_calls.is_empty() || !frame.demands.external_order.is_empty())
+        .any(|frame| !frame.demands.collection_calls.is_empty() || !frame.demands.external_order.is_empty())
     {
         NominalFrameVersion::List
     } else if frames
@@ -172,7 +183,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             .native_calls
             .iter()
             .any(|call| call.result.is_some_and(invalid) || call.receiver.is_some_and(invalid))
-        || demands.list_calls.iter().any(|call| {
+        || demands.collection_calls.iter().any(|call| {
             invalid(call.local)
                 || call.kind.uses_iterator()
                     && i64::try_from(call.local)
@@ -273,12 +284,12 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
                 .collect(),
         ));
     }
-    if version.has_list_calls() {
+    if version.has_collection_calls() {
         fields.push(Cell::List(
             demands
-                .list_calls
+                .collection_calls
                 .iter()
-                .map(|call| project_list_call(call, version))
+                .map(|call| project_collection_call(call, version))
                 .collect(),
         ));
         fields.push(Cell::List(
@@ -330,7 +341,7 @@ fn project_external_order(order: &ExternalUseOrder) -> Cell {
     let tag = match order {
         ExternalUseOrder::Runtime => 0usize,
         ExternalUseOrder::Native => 1,
-        ExternalUseOrder::List => 2,
+        ExternalUseOrder::Collection => 2,
     };
     tag.project()
 }
@@ -340,20 +351,21 @@ fn restore_external_order(tag: Cell) -> Result<ExternalUseOrder, String> {
     match usize::restore(tag)? {
         0 => Ok(ExternalUseOrder::Runtime),
         1 => Ok(ExternalUseOrder::Native),
-        2 => Ok(ExternalUseOrder::List),
+        2 => Ok(ExternalUseOrder::Collection),
         _ => Err("unknown namespace external effect order".into()),
     }
 }
 
 /// Place a typed collection effect at the same slot and byte offset as its checked producer.
-fn project_list_call(call: &ListCallFacts, version: NominalFrameVersion) -> Cell {
+fn project_collection_call(call: &CollectionCallFacts, version: NominalFrameVersion) -> Cell {
     let tag = match call.kind {
-        ListCallKind::Empty => 0usize,
-        ListCallKind::Elements => 1,
-        ListCallKind::Contains => 2,
-        ListCallKind::IteratorStart => 3,
-        ListCallKind::IteratorNext => 4,
-        ListCallKind::Length(_) => 5,
+        CollectionCallKind::Empty => 0usize,
+        CollectionCallKind::Elements => 1,
+        CollectionCallKind::Contains => 2,
+        CollectionCallKind::IteratorStart => 3,
+        CollectionCallKind::IteratorNext => 4,
+        CollectionCallKind::Length(_) => 5,
+        CollectionCallKind::DictionaryDefault(_) => 6,
     };
     let mut row = vec![
         tag.project(),
@@ -361,9 +373,9 @@ fn project_list_call(call: &ListCallFacts, version: NominalFrameVersion) -> Cell
         call.start.project(),
         call.text_literal.project(),
     ];
-    if version.has_list_fields() {
+    if version.has_collection_fields() {
         let fields = match &call.kind {
-            ListCallKind::Length(fields) => fields.as_slice(),
+            CollectionCallKind::Length(fields) | CollectionCallKind::DictionaryDefault(fields) => fields.as_slice(),
             _ => &[],
         };
         row.push(Cell::List(
@@ -381,12 +393,12 @@ fn project_list_call(call: &ListCallFacts, version: NominalFrameVersion) -> Cell
     Cell::Tuple(row)
 }
 
-/// Restore the checked list operation before placing its type and runtime signature.
-fn restore_list_call(value: Cell, version: NominalFrameVersion) -> Result<ListCallFacts, String> {
+/// Restore the checked collection operation before placing its type and runtime signature.
+fn restore_collection_call(value: Cell, version: NominalFrameVersion) -> Result<CollectionCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
     };
-    let mut selectors = if version.has_list_fields() {
+    let mut selectors = if version.has_collection_fields() {
         let Some(Cell::List(selectors)) = fields.pop() else {
             return Err("invalid namespace list field selections".into());
         };
@@ -401,25 +413,33 @@ fn restore_list_call(value: Cell, version: NominalFrameVersion) -> Result<ListCa
         .try_into()
         .map_err(|_| "invalid namespace list operation fields")?;
     let kind = match usize::restore(tag)? {
-        0 => ListCallKind::Empty,
-        1 => ListCallKind::Elements,
-        2 => ListCallKind::Contains,
-        3 if version.has_list_iterators() => ListCallKind::IteratorStart,
-        4 if version.has_list_iterators() => ListCallKind::IteratorNext,
-        5 if version.has_list_fields() && !selectors.is_empty() => ListCallKind::Length(std::mem::take(&mut selectors)),
+        0 => CollectionCallKind::Empty,
+        1 => CollectionCallKind::Elements,
+        2 => CollectionCallKind::Contains,
+        3 if version.has_list_iterators() => CollectionCallKind::IteratorStart,
+        4 if version.has_list_iterators() => CollectionCallKind::IteratorNext,
+        5 if version.has_collection_fields() && !selectors.is_empty() => {
+            CollectionCallKind::Length(std::mem::take(&mut selectors))
+        }
+        6 if version.has_dictionary_defaults() => CollectionCallKind::DictionaryDefault(std::mem::take(&mut selectors)),
         _ => return Err("unknown namespace list operation".into()),
     };
-    if !matches!(kind, ListCallKind::Length(_)) && !selectors.is_empty() {
+    if !selectors.is_empty() {
         return Err("unexpected namespace list field selections".into());
     }
     let text_literal = Option::<usize>::restore(text_literal)?;
-    if matches!(kind, ListCallKind::Length(_)) && text_literal.is_some() {
+    if matches!(kind, CollectionCallKind::Length(_)) && text_literal.is_some() {
         return Err("list length operation names a text literal".into());
     }
     if kind.uses_iterator() && text_literal.is_some() {
         return Err("consuming list iterator operation names a text literal".into());
     }
-    Ok(ListCallFacts {
+    if matches!(kind, CollectionCallKind::DictionaryDefault(_))
+        && text_literal.is_some_and(|position| !(1..=2).contains(&position))
+    {
+        return Err("dictionary default operation has an invalid text literal slot".into());
+    }
+    Ok(CollectionCallFacts {
         kind,
         local: usize::restore(local)?,
         start: usize::restore(start)?,
@@ -730,7 +750,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     } else {
         Vec::new()
     };
-    let (list_calls, external_order) = if version.has_list_calls() {
+    let (collection_calls, external_order) = if version.has_collection_calls() {
         let Some(Cell::List(order)) = fields.pop() else {
             return Err("invalid namespace external effect order".into());
         };
@@ -739,7 +759,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         };
         (
             rows.into_iter()
-                .map(|row| restore_list_call(row, version))
+                .map(|row| restore_collection_call(row, version))
                 .collect::<Result<_, _>>()?,
             order
                 .into_iter()
@@ -822,7 +842,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         closures,
         callable_arguments,
         native_calls,
-        list_calls,
+        collection_calls,
         clone_calls,
         external_order,
         storage: FrameStorageFacts {
@@ -955,7 +975,7 @@ mod tests {
                 closures: Vec::new(),
                 callable_arguments: Vec::new(),
                 native_calls: Vec::new(),
-                list_calls: Vec::new(),
+                collection_calls: Vec::new(),
                 clone_calls: Vec::new(),
                 external_order: Vec::new(),
                 storage: super::FrameStorageFacts {
@@ -1090,15 +1110,15 @@ mod tests {
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
         );
-        frame.demands.list_calls.push(super::ListCallFacts {
-            kind: super::ListCallKind::Elements,
+        frame.demands.collection_calls.push(super::CollectionCallFacts {
+            kind: super::CollectionCallKind::Elements,
             local: 1,
             start: 17,
             text_literal: Some(0),
         });
         frame.demands.external_order = vec![
             super::ExternalUseOrder::Runtime,
-            super::ExternalUseOrder::List,
+            super::ExternalUseOrder::Collection,
             super::ExternalUseOrder::Native,
             super::ExternalUseOrder::Native,
         ];
@@ -1108,13 +1128,13 @@ mod tests {
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
         );
-        frame.demands.list_calls[0].local = frame.local_count;
+        frame.demands.collection_calls[0].local = frame.local_count;
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert_eq!(
             decode_nominal_frames(&encoded).err().as_deref(),
             Some("namespace demand names a local outside its authored frame")
         );
-        frame.demands.list_calls[0].local = 1;
+        frame.demands.collection_calls[0].local = 1;
         frame.demands.clone_calls.push(super::CloneCallFacts {
             local: 1,
             trait_slot: None,
@@ -1127,21 +1147,21 @@ mod tests {
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
         );
-        frame.demands.list_calls.push(super::ListCallFacts {
-            kind: super::ListCallKind::IteratorStart,
+        frame.demands.collection_calls.push(super::CollectionCallFacts {
+            kind: super::CollectionCallKind::IteratorStart,
             local: 0,
             start: 18,
             text_literal: None,
         });
-        frame.demands.external_order.push(super::ExternalUseOrder::List);
+        frame.demands.external_order.push(super::ExternalUseOrder::Collection);
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x0d"));
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
         );
-        frame.demands.list_calls.push(super::ListCallFacts {
-            kind: super::ListCallKind::Length(vec![super::FrameFieldRead {
+        frame.demands.collection_calls.push(super::CollectionCallFacts {
+            kind: super::CollectionCallKind::Length(vec![super::FrameFieldRead {
                 name: "items".into(),
                 identity: CanonicalSymbolId {
                     kind: SemanticSourceTargetKind::Field,
@@ -1152,7 +1172,7 @@ mod tests {
             start: 20,
             text_literal: None,
         });
-        frame.demands.external_order.push(super::ExternalUseOrder::List);
+        frame.demands.external_order.push(super::ExternalUseOrder::Collection);
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x0e"));
         assert_eq!(
@@ -1181,6 +1201,19 @@ mod tests {
         });
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x10"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.collection_calls.push(super::CollectionCallFacts {
+            kind: super::CollectionCallKind::DictionaryDefault(Vec::new()),
+            local: 1,
+            start: 17,
+            text_literal: Some(1),
+        });
+        frame.demands.external_order.push(super::ExternalUseOrder::Collection);
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x11"));
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
