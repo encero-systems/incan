@@ -101,7 +101,7 @@ pub def with_commits(
             Some(found) => found
             None => ViewHistory(head=generation, policy=defaults[name])
         if state.head > 0:
-            mut replaced_at = now
+            mut replaced_at = now.clone()
             if len(state.previous) > 0:
                 replaced_at = max([now, state.previous[len(state.previous) - 1].replaced_at])
             state.previous.append(HistoricalRevision(
