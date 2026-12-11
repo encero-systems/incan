@@ -580,12 +580,18 @@ pub def owner_census_key(origin: str, path: str) -> RecordKey:
 
 pub def signature_record(owner: Borrowed[SourceProjectionRecord]) -> SourceProjectionRecord:
     """Project one declaration's header without its implementation, preserving its kind-qualified source owner."""
-    mut key = owner.key.clone()
-    key.family = SourceFamily.DeclarationSignature.value()
+    key = owner_signature_key(owner.key)
     surface = match key.facet.startswith("class:"):
         true => class_declaration_surface(owner.text)
         false => declaration_surface(owner.text)
     return SourceProjectionRecord(key=key, text=surface, start=owner.start, end=owner.end)
+
+
+pub def owner_signature_key(owner: Borrowed[RecordKey]) -> RecordKey:
+    """Keep the source owner's exact identity when only its signature address is needed."""
+    mut key = owner.clone()
+    key.family = SourceFamily.DeclarationSignature.value()
+    return key
 
 
 def semantic_record(record: SourceProjectionRecord, text: str) -> SourceProjectionRecord:

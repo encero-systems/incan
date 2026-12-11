@@ -1023,6 +1023,8 @@ pub def test_an_idle_compiler_worker_holds_nothing_and_keeps_its_process() -> Re
         assert sum(kept) > 0, f"the worker kept nothing between builds: {built[worker]}"
     sleep(Duration.from_secs(PAST_WORKER_RELEASE_SECONDS))
     idle = resident_rows(trace)?[worker]
+    heap = traced(trace, "engine settlement heap released: ")?
+    assert len(heap) >= 1, "the settlement kept its request heap when it became idle"
     assert len(idle) == len(built[worker]) + 1, f"the worker reported no idle turn: {idle}"
     assert sum(idle[-1]) == 0, f"the idle worker still holds {idle[-1]}"
     report = idle_probe_run(binary, source, store, trace, 4)?

@@ -12,7 +12,7 @@ from pub::internal_models.records import (
 pub def witnesses_validate(
     selected: Snapshot,
     receipt_root: str,
-    receipt: ReadReceipt,
+    receipt: Borrowed[ReadReceipt],
     mut verified: Dict[str, tuple[RecordRequest, str]],
     outside: Borrowed[set[str]],
     plan_reads: PlanReads = PlanReads(),
@@ -21,7 +21,7 @@ pub def witnesses_validate(
     Authenticate each exact dependency request in the pinned view and compare its invalidation meaning. A read of a
     record whose key `outside` holds is left to the transaction that writes that record; a validation outside any
     transaction passes an empty set. The set is read where it is, never copied, since one transaction validates each
-    of its evaluations against the same set.
+    of its evaluations against the same set. Validation borrows the current receipt and keeps no decoded witnesses.
     """
     scope = ReadScope(snapshot=selected.digest, profile=receipt.scope.profile)
     mut roots: list[str] = []

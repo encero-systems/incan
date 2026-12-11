@@ -7,7 +7,9 @@ from rust::std::process import Command, Stdio
 from std.encoding.hex import hexlify
 from std.fs import Path
 from pub::incan_platform.children import spawn_unmasked
+from pub::incan_platform.heap import release_free_heap
 from pub::incan_platform.ipc import Connection
+from pub::incan_platform.probes import current_footprint
 from pub::incan_platform.store import SnapshotAdmission
 from pub::incan_platform.trace import Operation, flush as flush_trace
 from bakery import forget_verified, verification_entries
@@ -24,7 +26,7 @@ from engine_replies import send, send_request_refusal
 from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
-from observation import trace
+from observation import reasoning_traced, trace
 from request_environment import begin_environment, begin_request, end_environment
 from request_directory import serve_from, served
 from store_path_conversion import store_path
@@ -145,6 +147,8 @@ pub class Settlement:
         settled = self.settle_with_environment(request, submit)
         served()
         end_environment()
+        # Request values and observations are gone. Return their free heap pages while keeping the worker and its pins.
+        release_request_heap()
         return settled
 
     def settle_with_environment(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
@@ -238,6 +242,19 @@ pub class Settlement:
         fault_at(FaultBoundary.Releasing)
         self.pins = [pin for pin in self.pins if pin.token != token]
         return send(self.channel, request, Message.Event(Event(status="Released", trace_handle=token)))
+
+
+def release_request_heap() -> None:
+    """Return free heap pages after the request scope closes, with footprints when tracing is enabled."""
+    if not reasoning_traced():
+        release_free_heap()
+        return
+    before = current_footprint()
+    release_free_heap()
+    if let Ok(held) = before:
+        if let Ok(left) = current_footprint():
+            trace(f"engine settlement heap released: before={held} after={left}")
+            _ = flush_trace()
 
 
 def stream_end(refusal: Refusal) -> Result[None, Refusal]:

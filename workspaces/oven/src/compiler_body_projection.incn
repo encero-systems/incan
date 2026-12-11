@@ -21,10 +21,9 @@ from compiler_source_projection import (
     project_source,
 )
 from compiler_projection_cache import (
-    cached_editable_dependency_header_record,
-    cached_editable_dependency_signature_record,
+    cached_editable_dependency_interface_keys,
     cached_editable_dependency_span_record,
-    cached_project_signature_record,
+    cached_project_signature_key,
     project_dependency_module,
 )
 from unit import UnitDescription, dependency_source_roots
@@ -257,15 +256,13 @@ pub def dependency_interface_keys(
     match dependency.package:
         Some(package) =>
             if package in editable_packages:
-                signature = cached_editable_dependency_signature_record(
+                return cached_editable_dependency_interface_keys(
                     projections,
                     package,
                     dependency.module,
                     dependency.name,
                     dependency.identity,
-                )?
-                header = cached_editable_dependency_header_record(projections, package, dependency.module)
-                return Ok([signature.key, header.key])
+                )
             return Ok([])
         None => return Ok([])
 
@@ -381,10 +378,10 @@ pub def dependency_signature_key(
     """Expose each editable callee's signature as a direct checker and lowering invalidation dependency."""
     if dependency.package is not None:
         return Ok(None)
-    record = cached_project_signature_record(
+    key = cached_project_signature_key(
         projections, project_sources, dependency.module, dependency.name, dependency.identity,
     )?
-    return Ok(Some(record.key))
+    return Ok(Some(key))
 
 
 pub def root(encoded: bytes) -> Result[str, str]:
