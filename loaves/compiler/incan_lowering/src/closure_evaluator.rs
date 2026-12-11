@@ -12,12 +12,14 @@ use crate::closures::{BorrowedCallableForwarder, callable_signature, closure_arg
 use crate::helper_sites::HelperSite;
 use crate::partial_callables::with_supplied_flags;
 use crate::statements::is_owned_callable;
+use crate::static_projection_forwarder::StaticProjectionForwarder;
 
 /// A checked helper header whose executable is produced with its enclosing frame.
 pub(crate) enum LiftedDeclaration {
     Evaluator(ClosureEvaluator),
     Constructor(ClosureConstructor),
     BorrowedArgument(BorrowedCallableForwarder),
+    StaticProjection(StaticProjectionForwarder),
 }
 
 impl LiftedDeclaration {
@@ -78,6 +80,7 @@ impl LiftedDeclaration {
             Self::Evaluator(value) => value.signature(),
             Self::Constructor(value) => value.signature(),
             Self::BorrowedArgument(value) => value.signature(),
+            Self::StaticProjection(value) => value.signature(),
         }
     }
 }

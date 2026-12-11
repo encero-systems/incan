@@ -95,6 +95,15 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    def current(self) -> int:\n        return self.value\n\n",
         "static COUNTER: Counter = Counter(value=3)\n\n",
         "pub def guarded_value() -> int:\n    return COUNTER.current()\n",
+        "\nmodel CounterRoot:\n    pub counter: Counter\n",
+        "static COUNTER_ROOT: CounterRoot = CounterRoot(counter=Counter(value=8))\n",
+        "pub def guarded_projected_model(enabled: bool) -> int:\n",
+        "    if enabled:\n        return COUNTER_ROOT.counter.current()\n    return 0\n",
+        "\nenum Level(str):\n    LOW = \"low\"\n    HIGH = \"high\"\n",
+        "    pub def rank(self) -> int:\n        return 2\n",
+        "\nmodel Settings:\n    pub level: Level\n",
+        "static SETTINGS: Settings = Settings(level=Level.HIGH)\n",
+        "pub def guarded_projected_enum() -> int:\n    return SETTINGS.level.rank()\n",
         "\nclass Slot[T]:\n    pub value: T\n\n",
         "    pub def current(self) -> T:\n        return self.value\n\n",
         "static SLOT: Slot[int] = Slot(value=7)\n",
@@ -284,7 +293,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             _ => None,
         })
         .collect();
-    assert_eq!(guards.len(), 2, "fixture did not lower both computed static guards");
+    assert_eq!(
+        guards.len(),
+        4,
+        "fixture did not lower the direct and projected static guards"
+    );
     let signatures = (0..checked.owners().len())
         .map(|position| checked.signature(position))
         .collect::<Result<Vec<_>, _>>()?;
@@ -344,6 +357,19 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
                 checked.owners().any(|owner| owner == method),
                 "guard's exact source method was not declared"
             );
+            if method.contains("__incan_static_projection") {
+                let expected = placed
+                    .functions
+                    .iter()
+                    .find(|function| function.name == *method)
+                    .ok_or("positioned lowering omitted the guarded field forwarder")?;
+                let signature = signatures
+                    .iter()
+                    .find(|signature| signature.name == method)
+                    .ok_or("checked declaration omitted the guarded field forwarder")?;
+                assert_eq!(signature.parameters, &expected.parameters);
+                assert_eq!(signature.return_type, &expected.return_type);
+            }
         }
     }
     Ok(())

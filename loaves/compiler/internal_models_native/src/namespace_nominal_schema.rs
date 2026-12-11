@@ -68,7 +68,14 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         method_tail,
     );
     let format_uses = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
-    let static_methods = "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64>>";
+    let static_methods = if selected.has_static_projection() {
+        concat!(
+            "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64,",
+            "option<tuple<list<tuple<string,string>>,u64,list<tuple<u64,u64,option<u64>>>>>>>",
+        )
+    } else {
+        "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64>>"
+    };
     let owned_clones = "list<tuple<u64,u64,boolean,list<tuple<string,string>>>>";
     let formatted_closure = if selected.has_capture_sources() {
         format!(
@@ -165,8 +172,10 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::MethodArguments
         | NominalFrameVersion::TypedRuntime
         | NominalFrameVersion::CarrierWrite
-        | NominalFrameVersion::ProjectedClone => (
+        | NominalFrameVersion::ProjectedClone
+        | NominalFrameVersion::StaticProjection => (
             match selected {
+                NominalFrameVersion::StaticProjection => "incan.compiler.namespace-nominal-frames/33",
                 NominalFrameVersion::ProjectedClone => "incan.compiler.namespace-nominal-frames/32",
                 NominalFrameVersion::CarrierWrite => "incan.compiler.namespace-nominal-frames/31",
                 NominalFrameVersion::TypedRuntime => "incan.compiler.namespace-nominal-frames/30",

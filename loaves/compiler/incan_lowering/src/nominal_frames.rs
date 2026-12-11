@@ -218,9 +218,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         Some(body.block.scope),
         false,
         &mut false,
-        &mut |statement, nested_callable| {
+        &mut |statement, site| {
             let start = statement.span.start;
-            if !nested_callable {
+            if site.is_some() {
                 crate::frame_rust_items::visit_rust_items(&statement.kind, |path| {
                     visit(DeclaredFrameInput::RustItem(path), start);
                 });
@@ -285,8 +285,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 ..
             } = &statement.kind
             {
-                if !nested_callable
-                    && let Some(method) = crate::frame_static_methods::checked_static_method(callee, args, start)
+                if let Some((position, branches)) = site
+                    && let Some(method) =
+                        crate::frame_static_methods::checked_static_method(callee, args, start, position, branches)
                 {
                     visit(DeclaredFrameInput::StaticMethod(method), start);
                 }
@@ -369,8 +370,8 @@ pub(crate) fn closure_format_uses(owner: &Body, statements: &[Statement]) -> Vec
         None,
         false,
         &mut false,
-        &mut |statement, nested_callable| {
-            if !nested_callable {
+        &mut |statement, site| {
+            if site.is_some() {
                 crate::frame_format_uses::visit_format_uses(owner, statement, |format| formats.push(format));
             }
         },

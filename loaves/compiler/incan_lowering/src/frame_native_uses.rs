@@ -38,6 +38,7 @@ struct FrameDependencies {
     externals: Vec<ExternalFunction>,
     rust_items: Vec<String>,
     required_methods: Vec<usize>,
+    guarded_helpers: Vec<LiftedDeclaration>,
     authored_callables: closure_frames::Projection,
 }
 
@@ -75,10 +76,18 @@ impl FrameSelection<'_> {
             .or(authored_storage.as_ref())
             .ok_or("checked frame has no storage declaration")?;
         let generator = !matches!(&declaration.producer, Ok(None));
-        let native = self.declared_native_inputs(intrinsics, &declaration.line_starts, demands, storage, generator)?;
+        let native = self.declared_native_inputs(
+            intrinsics,
+            &declaration.line_starts,
+            demands,
+            storage,
+            generator,
+            declaration.native_owner(),
+        )?;
         declaration.native_effects = native.calls;
         declaration.rust_items = native.rust_items;
         declaration.required_methods = native.required_methods;
+        declaration.helpers.extend(native.guarded_helpers);
         let mut externals = native.externals;
         let sites = demands.map_or(native.authored_callables.closures.as_slice(), |facts| {
             facts.closures.as_slice()
@@ -245,12 +254,13 @@ impl FrameSelection<'_> {
         facts: Option<&FrameDemandFacts>,
         storage: &FrameStorageFacts,
         generator: bool,
+        native_owner: &str,
     ) -> Result<FrameDependencies, String> {
         let mut dependencies = FrameDependencies::default();
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
         let mut retain = |effect: FrameNativeUse<'_>, start: usize, dependencies: &mut FrameDependencies| {
             let span = location(start);
-            if let Some(kind) = self.native_use(intrinsics, effect, &span, dependencies)? {
+            if let Some(kind) = self.native_use(intrinsics, effect, &span, dependencies, native_owner)? {
                 dependencies.calls.push(Callee { kind, span });
             }
             Ok::<_, String>(())
@@ -667,6 +677,7 @@ impl FrameSelection<'_> {
         effect: FrameNativeUse<'_>,
         span: &SourceSpan,
         dependencies: &mut FrameDependencies,
+        native_owner: &str,
     ) -> Result<Option<CalleeKind>, String> {
         let constructors = &self.program.constructors;
         let nominals = &self.module.nominal_declarations;
@@ -707,15 +718,18 @@ impl FrameSelection<'_> {
                 crate::frame_clone_uses::declare_owned_clone(self, clone, intrinsics, span, &mut dependencies.externals)
             }
             FrameNativeUse::StaticMethod(call) => {
-                let Some((kind, position)) =
-                    crate::frame_static_methods::declare_static_method(self, call, intrinsics)?
+                let Some(method) =
+                    crate::frame_static_methods::declare_static_method(self, call, intrinsics, native_owner, span)?
                 else {
                     return Ok(None);
                 };
-                if crate::traits::is_lazy_method_body(self.module, &self.module.bodies[position]) {
-                    dependencies.required_methods.push(position);
+                if crate::traits::is_lazy_method_body(self.module, &self.module.bodies[method.position]) {
+                    dependencies.required_methods.push(method.position);
                 }
-                Ok(Some(kind))
+                dependencies
+                    .guarded_helpers
+                    .extend(method.helper.map(LiftedDeclaration::StaticProjection));
+                Ok(Some(method.guard))
             }
         }
     }

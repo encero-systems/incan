@@ -1,9 +1,9 @@
-//! Declare direct source methods called through a checked whole static receiver.
+//! Declare direct source methods called through checked static storage.
 
-use incan_mir_plan_native::{CalleeKind, EnumDeclaration, PlanType};
+use incan_mir_plan_native::{CalleeKind, EnumDeclaration, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{ArgumentElement, Body, Callee, Operand, OwnershipFact};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
-use internal_models_native::namespace_nominal_records::StaticMethodFacts;
+use internal_models_native::namespace_nominal_records::{ClosureBranch, StaticMethodFacts, StaticReceiverProjection};
 
 use crate::classes::{frame_type, function_name};
 use crate::closures::return_representation;
@@ -11,12 +11,22 @@ use crate::computed_statics::{declared_static_guard, is_computed_static};
 use crate::function_frames::FrameSelection;
 use crate::layout_types::native_source_type;
 use crate::owner_implementations::owner_implementation;
+use crate::static_projection_forwarder::StaticProjectionForwarder;
+
+/// The selected guard and source method, with a forwarder only when the guard lends a field.
+pub(crate) struct StaticMethodDeclaration {
+    pub(crate) guard: CalleeKind,
+    pub(crate) position: usize,
+    pub(crate) helper: Option<StaticProjectionForwarder>,
+}
 
 /// Retain a resolved non-virtual method and the exact cell that supplies its checked receiver.
 pub(crate) fn checked_static_method(
     callee: &Callee,
     arguments: &[ArgumentElement],
     start: usize,
+    statement: usize,
+    branches: &[ClosureBranch],
 ) -> Option<StaticMethodFacts> {
     let Callee::Method(target) = callee else {
         return None;
@@ -36,19 +46,32 @@ pub(crate) fn checked_static_method(
     let Operand::Place(read) = arguments.first()?.as_one()? else {
         return None;
     };
-    if !read.place.projection.is_empty() || !matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow) {
+    if !matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow) {
         return None;
     }
     let storage = read.place.global()?;
     if storage.identity.kind != SemanticSourceTargetKind::Static {
         return None;
     }
+    let projection = if read.place.projection.is_empty() {
+        None
+    } else {
+        if read.fact != OwnershipFact::Borrow {
+            return None;
+        }
+        Some(StaticReceiverProjection {
+            fields: crate::frame_collection_uses::checked_collection_fields(&read.place)?,
+            statement,
+            branches: branches.to_vec(),
+        })
+    };
     Some(StaticMethodFacts {
         target: identity.clone(),
         member: target.name.clone(),
         storage: storage.identity.clone(),
         storage_type: storage.ty.clone(),
         mutable: read.fact == OwnershipFact::MutBorrow,
+        projection,
         start,
     })
 }
@@ -58,7 +81,9 @@ pub(crate) fn declare_static_method(
     frame: &FrameSelection<'_>,
     call: &StaticMethodFacts,
     intrinsics: &[EnumDeclaration],
-) -> Result<Option<(CalleeKind, usize)>, String> {
+    native_owner: &str,
+    span: &SourceSpan,
+) -> Result<Option<StaticMethodDeclaration>, String> {
     let slot = crate::decls::static_slot_for(&frame.program.statics, &call.storage, &call.storage_type)?;
     let storage = &frame.program.statics[slot];
     if !is_computed_static(storage) {
@@ -76,6 +101,19 @@ pub(crate) fn declare_static_method(
     let PlanType::Model(owner_index, _) = owner else {
         return Ok(None);
     };
+    if let Some(projection) = &call.projection {
+        return crate::frame_static_projection::declare(
+            frame,
+            call,
+            projection,
+            storage,
+            slot,
+            owner,
+            native_owner,
+            intrinsics,
+            span,
+        );
+    }
     let selected = owner_implementation(frame.module, Some(&call.target), Some(&call.member), None, &owner)?;
     if selected.adoption.is_some() {
         return Ok(None);
@@ -105,7 +143,12 @@ pub(crate) fn declare_static_method(
         return Ok(None);
     }
     let name = function_name(frame.module, method);
-    declared_static_guard(storage, slot, name, call.mutable).map(|call| Some((call, index)))
+    let guard = declared_static_guard(storage, slot, name, call.mutable)?;
+    Ok(Some(StaticMethodDeclaration {
+        guard,
+        position: index,
+        helper: None,
+    }))
 }
 
 /// Check the exact closed receiver before making a lazy method available to the static guard.

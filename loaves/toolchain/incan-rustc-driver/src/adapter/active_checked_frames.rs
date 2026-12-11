@@ -205,10 +205,12 @@ impl NativeBodySource for CheckedBodyProvider {
                 .into());
         }
         drop(frames);
-        if !helpers.is_empty() {
-            return Err("checked body produced a helper outside its declared roster"
-                .to_owned()
-                .into());
+        if let Some(helper) = helpers.first() {
+            return Err(format!(
+                "checked body produced a helper outside its declared roster: `{}`",
+                helper.name
+            )
+            .into());
         }
         let placed = fold_native_product(function, &mut externals, self.source_enums)?;
         for used in &externals {

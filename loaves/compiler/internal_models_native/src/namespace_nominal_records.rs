@@ -55,6 +55,7 @@ const METHOD_ARGUMENTS_FRAME_VERSION: &[u8] = b"NSNT\x1d";
 const TYPED_RUNTIME_FRAME_VERSION: &[u8] = b"NSNT\x1e";
 const CARRIER_WRITE_FRAME_VERSION: &[u8] = b"NSNT\x1f";
 const PROJECTED_CLONE_FRAME_VERSION: &[u8] = b"NSNT\x20";
+const STATIC_PROJECTION_FRAME_VERSION: &[u8] = b"NSNT\x21";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -161,6 +162,19 @@ pub struct StaticMethodFacts {
     pub mutable: bool,
     /// Byte offset of the call in the checked source.
     pub start: usize,
+    /// Field storage and lexical forwarder site for a method that borrows a projected receiver.
+    pub projection: Option<StaticReceiverProjection>,
+}
+
+/// The exact guarded field and native helper site of a checked method call.
+#[derive(Debug, PartialEq)]
+pub struct StaticReceiverProjection {
+    /// Canonical field path from the guarded root to its method receiver.
+    pub fields: Vec<FrameFieldRead>,
+    /// Checked statement ordinal within the lexical block.
+    pub statement: usize,
+    /// Enclosing checked branches from the callable root.
+    pub branches: Vec<ClosureBranch>,
 }
 
 /// One checked value use whose exact native storage determines its Clone operation.
@@ -655,6 +669,8 @@ pub enum NominalFrameVersion {
     CarrierWrite,
     /// Additionally admits checked Clone methods on canonical field projections.
     ProjectedClone,
+    /// Additionally admits native forwarders for checked static field methods.
+    StaticProjection,
 }
 
 impl NominalFrameVersion {
@@ -789,6 +805,11 @@ impl NominalFrameVersion {
     /// Whether the Clone selector names a projected receiver instead of only a plain local.
     pub fn has_projected_clone(self) -> bool {
         self >= Self::ProjectedClone
+    }
+
+    /// Whether a checked static method may select a field and its lexical forwarder site.
+    pub fn has_static_projection(self) -> bool {
+        self >= Self::StaticProjection
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
@@ -1053,6 +1074,15 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked projected Clone calls",
             )
         });
+        static STATIC_PROJECTION_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::StaticProjection));
+        static STATIC_PROJECTION_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &STATIC_PROJECTION_DESCRIPTIONS,
+                "namespace nominal frames with checked static field methods",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1083,6 +1113,7 @@ impl NominalFrameVersion {
             Self::TypedRuntime => (&TYPED_RUNTIME_DESCRIPTIONS, &TYPED_RUNTIME_READER),
             Self::CarrierWrite => (&CARRIER_WRITE_DESCRIPTIONS, &CARRIER_WRITE_READER),
             Self::ProjectedClone => (&PROJECTED_CLONE_DESCRIPTIONS, &PROJECTED_CLONE_READER),
+            Self::StaticProjection => (&STATIC_PROJECTION_DESCRIPTIONS, &STATIC_PROJECTION_READER),
         }
     }
 
@@ -1118,6 +1149,7 @@ impl NominalFrameVersion {
             Self::TypedRuntime => TYPED_RUNTIME_FRAME_VERSION,
             Self::CarrierWrite => CARRIER_WRITE_FRAME_VERSION,
             Self::ProjectedClone => PROJECTED_CLONE_FRAME_VERSION,
+            Self::StaticProjection => STATIC_PROJECTION_FRAME_VERSION,
         }
     }
 }
@@ -1138,7 +1170,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(PROJECTED_CLONE_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_PROJECTION_FRAME_VERSION) {
+        (NominalFrameVersion::StaticProjection, row)
+    } else if let Some(row) = encoded.strip_prefix(PROJECTED_CLONE_FRAME_VERSION) {
         (NominalFrameVersion::ProjectedClone, row)
     } else if let Some(row) = encoded.strip_prefix(CARRIER_WRITE_FRAME_VERSION) {
         (NominalFrameVersion::CarrierWrite, row)

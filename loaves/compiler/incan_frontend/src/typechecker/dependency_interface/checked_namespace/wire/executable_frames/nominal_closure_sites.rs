@@ -120,7 +120,7 @@ pub(super) fn restore_closure(value: Cell, version: NominalFrameVersion) -> Resu
 }
 
 /// Retain the checked role and match-arm position, with the older boolean conditional encoding unchanged.
-fn project_closure_branch(branch: &ClosureBranch, version: NominalFrameVersion) -> Cell {
+pub(super) fn project_closure_branch(branch: &ClosureBranch, version: NominalFrameVersion) -> Cell {
     let mut fields = vec![branch.statement.project()];
     if version.has_capture_sources() {
         let (tag, arm) = match branch.region {
@@ -138,7 +138,7 @@ fn project_closure_branch(branch: &ClosureBranch, version: NominalFrameVersion) 
 }
 
 /// Restore one nested source position without opening its executable branch.
-fn restore_closure_branch(value: Cell, version: NominalFrameVersion) -> Result<ClosureBranch, String> {
+pub(super) fn restore_closure_branch(value: Cell, version: NominalFrameVersion) -> Result<ClosureBranch, String> {
     let Cell::Tuple(fields) = value else {
         return Err("invalid namespace closure branch".into());
     };

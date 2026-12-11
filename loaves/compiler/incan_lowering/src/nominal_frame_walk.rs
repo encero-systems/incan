@@ -10,6 +10,10 @@ use super::selected_native_call;
 /// A checked source visitor whose conditional path lends helper identity without retaining the block.
 pub(super) type StatementSites<'body, 'visit> = dyn FnMut(usize, &'body Statement, &[ClosureBranch]) + 'visit;
 
+/// A declaration input and the original statement's position within its active executable.
+pub(super) type DeclarationVisit<'body, 'visit> =
+    dyn FnMut(&'body Statement, Option<(usize, &[ClosureBranch])>) + 'visit;
+
 /// The conditional path shared by reached statements in one checked callable.
 pub(super) struct ReachedSites<'body, 'visit> {
     pub(super) branches: Vec<ClosureBranch>,
@@ -24,7 +28,7 @@ pub(super) fn visit_block<'a>(
     scope: Option<ScopeId>,
     inside_unsafe: bool,
     loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement, bool),
+    visit: &mut DeclarationVisit<'a, '_>,
     mut reached: Option<&mut ReachedSites<'a, '_>>,
 ) -> bool {
     use incan_semantics_core::body_ir::{AssertionKind, Rvalue, StatementKind, TryErrorRouting};
@@ -104,7 +108,7 @@ pub(super) fn visit_block<'a>(
             StatementKind::IterNext { .. } => {
                 // Polling falls through on a value and selects the enclosing loop's exit on exhaustion.
                 *loop_exit = true;
-                visit(statement, false);
+                visit(statement, Some((position, lexical_path(reached.as_deref()))));
             }
             StatementKind::Assign {
                 rvalue: Rvalue::Closure { body, .. },
@@ -116,7 +120,7 @@ pub(super) fn visit_block<'a>(
                 rvalue: Rvalue::Match { arms, .. },
                 ..
             } => {
-                visit(statement, false);
+                visit(statement, Some((position, lexical_path(reached.as_deref()))));
                 if !visit_match_arms(
                     frame,
                     arms,
@@ -137,7 +141,7 @@ pub(super) fn visit_block<'a>(
             StatementKind::Call { .. }
             | StatementKind::Assign { .. }
             | StatementKind::Drop { .. }
-            | StatementKind::Expr { .. } => visit(statement, false),
+            | StatementKind::Expr { .. } => visit(statement, Some((position, lexical_path(reached.as_deref())))),
             StatementKind::TryPropagate {
                 error_routing:
                     TryErrorRouting::SameType { .. }
@@ -147,25 +151,30 @@ pub(super) fn visit_block<'a>(
                     },
                 ..
             } => {
-                visit(statement, false);
+                visit(statement, Some((position, lexical_path(reached.as_deref()))));
             }
             StatementKind::Assert {
                 kind: AssertionKind::Condition { cond },
                 ..
             } => {
-                visit(statement, false);
+                visit(statement, Some((position, lexical_path(reached.as_deref()))));
                 if matches!(cond, Operand::Constant(Constant::Bool(false))) {
                     return false;
                 }
             }
             StatementKind::Return { .. } => {
-                visit(statement, false);
+                visit(statement, Some((position, lexical_path(reached.as_deref()))));
                 return false;
             }
             _ => return false,
         }
     }
     true
+}
+
+/// Lend the current statement's enclosing branch positions without allocating another path.
+fn lexical_path<'site>(reached: Option<&'site ReachedSites<'_, '_>>) -> &'site [ClosureBranch] {
+    reached.map_or(&[], |sites| sites.branches.as_slice())
 }
 
 /// Visit only the selected literal arm, or both possible runtime arms in their source order.
@@ -177,7 +186,7 @@ fn visit_conditional<'a>(
     position: usize,
     inside_unsafe: bool,
     loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement, bool),
+    visit: &mut DeclarationVisit<'a, '_>,
     mut reached: Option<&mut ReachedSites<'a, '_>>,
 ) -> bool {
     let mut visit_arm = |block, region| {
@@ -208,7 +217,7 @@ fn visit_conditional<'a>(
 }
 
 /// A lifted evaluator owns its control flow and keeps the containing frame's checked local IDs.
-fn visit_evaluator_inputs<'a>(frame: &Body, statements: &'a [Statement], visit: &mut dyn FnMut(&'a Statement, bool)) {
+fn visit_evaluator_inputs<'a>(frame: &Body, statements: &'a [Statement], visit: &mut DeclarationVisit<'a, '_>) {
     use incan_semantics_core::body_ir::{Rvalue, StatementKind};
 
     visit_block(
@@ -222,12 +231,12 @@ fn visit_evaluator_inputs<'a>(frame: &Body, statements: &'a [Statement], visit: 
                 if selected_native_call(callee, args).is_some()
                     || crate::strings::CheckedTextHelper::for_call(callee, args).is_some() =>
             {
-                visit(statement, true);
+                visit(statement, None);
             }
             StatementKind::Assign {
                 rvalue: Rvalue::Format(_) | Rvalue::Use(_),
                 ..
-            } => visit(statement, true),
+            } => visit(statement, None),
             _ => {}
         },
         None,
@@ -242,7 +251,7 @@ fn visit_match_arms<'a>(
     scope: Option<ScopeId>,
     inside_unsafe: bool,
     loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement, bool),
+    visit: &mut DeclarationVisit<'a, '_>,
     mut reached: Option<&mut ReachedSites<'a, '_>>,
 ) -> bool {
     use incan_semantics_core::body_ir::Pattern;
@@ -292,7 +301,7 @@ fn visit_branch<'a>(
     block: &'a Block,
     inside_unsafe: bool,
     loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement, bool),
+    visit: &mut DeclarationVisit<'a, '_>,
     reached: Option<&mut ReachedSites<'a, '_>>,
     branch: ClosureBranch,
 ) -> bool {
@@ -315,7 +324,7 @@ fn visit_nested_region<'a>(
     scope: Option<ScopeId>,
     inside_unsafe: bool,
     loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement, bool),
+    visit: &mut DeclarationVisit<'a, '_>,
     reached: Option<&mut ReachedSites<'a, '_>>,
     branch: ClosureBranch,
 ) -> bool {

@@ -39,7 +39,15 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames
+    let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .static_methods
+            .iter()
+            .any(|call| call.projection.is_some())
+    }) {
+        NominalFrameVersion::StaticProjection
+    } else if frames
         .iter()
         .any(|frame| frame.demands.clone_calls.iter().any(|call| !call.projection.is_empty()))
     {
@@ -505,7 +513,11 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
     }
     if version.has_static_methods() {
         fields.push(Cell::List(
-            demands.static_methods.iter().map(project_static_method).collect(),
+            demands
+                .static_methods
+                .iter()
+                .map(|call| project_static_method(call, version))
+                .collect(),
         ));
     }
     if version.has_operand_reads() {
@@ -677,7 +689,10 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         let Some(Cell::List(calls)) = fields.pop() else {
             return Err("invalid namespace guarded method list".into());
         };
-        calls.into_iter().map(restore_static_method).collect::<Result<_, _>>()?
+        calls
+            .into_iter()
+            .map(|row| restore_static_method(row, version))
+            .collect::<Result<_, _>>()?
     } else {
         Vec::new()
     };

@@ -1,9 +1,8 @@
 //! Lower static methods, including SDK static methods and their receivers and forwarders.
 
 use incan_mir_plan_native::{
-    Callee, CalleeKind, ExternalFunction, FieldProjection, Function, Local, Operand, Parameter, Place, PlanType,
-    Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block,
-    place as plan_place,
+    Callee, CalleeKind, ExternalFunction, Function, Local, Operand, Parameter, Place, PlanType, Projection, RvalueKind,
+    SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, BodyIrModule, GlobalPlace, LoafCallable, MethodTarget, OwnershipFact,
@@ -27,6 +26,7 @@ use crate::method_calls::{instantiated_method_declaration, method_ordinary_opera
 use crate::models::field_path;
 use crate::nominal_instances::instance_arguments;
 use crate::plan_indices::{plan_index, table_position};
+use crate::static_projection_forwarder::StaticProjectionForwarder;
 use crate::static_projections::prepare_projected_method;
 use crate::static_storage::computed_static_type;
 use crate::type_parameters::substitute;
@@ -396,70 +396,21 @@ pub fn lower_static_method_body(
             &read.place.projection,
             read.place.projection.len(),
         )?;
-        let mut inputs = vec![receiver];
-        for operand in &operands {
-            inputs.push(value_type(builder, operand)?);
-        }
+        let inputs = operands
+            .iter()
+            .map(|operand| value_type(builder, operand))
+            .collect::<Result<_, _>>()?;
         let root_reference = shared_receiver_type(owner)?;
-        let wrapper = format!(
-            "{}__incan_static_projection{}",
-            builder.name,
-            builder.static_helper_suffix(slot)
+        let wrapper = StaticProjectionForwarder::name(
+            &builder.name,
+            &builder.program.statics[slot],
+            &builder.program.decorated_bindings,
+            &builder.helper_site_suffix(),
         );
-        let forwarder = static_projection_forwarder(&wrapper, &symbol, root_reference, fields, &inputs, &result, span);
-        synthesize(builder, forwarder);
+        let forwarder = StaticProjectionForwarder::new(wrapper.clone(), root_reference, inputs, result.clone(), span);
+        synthesize(builder, forwarder.lower(symbol, receiver, fields));
         symbol = wrapper;
     }
     let callee = guarded_static_call(builder, slot, symbol, read.fact == OwnershipFact::MutBorrow)?;
     emit_selected_body_call(module, builder, frame, callee, operands, destination, span)
-}
-
-/// Lend a structural field under the root's shared guard for a read-only method.
-fn static_projection_forwarder(
-    name: &str,
-    method: &str,
-    root_reference: PlanType,
-    fields: Vec<FieldProjection>,
-    inputs: &[PlanType],
-    result: &PlanType,
-    span: &SourceSpan,
-) -> Function {
-    let mut parameters = vec![Parameter {
-        name: "__incan_root".into(),
-        ty: root_reference.clone(),
-        span: span.clone(),
-    }];
-    let mut locals = vec![local(result, span), local(&root_reference, span)];
-    let mut arguments = Vec::with_capacity(inputs.len());
-    for (index, input) in inputs.iter().enumerate().skip(1) {
-        parameters.push(Parameter {
-            name: format!("__incan_argument_{index}"),
-            ty: input.clone(),
-            span: span.clone(),
-        });
-        locals.push(local(input, span));
-        arguments.push(read_place(plan_place(plan_index(index) + 1, span), true, span));
-    }
-    let receiver = plan_place(plan_index(locals.len()), span);
-    locals.push(local(&inputs[0], span));
-    let field = Place {
-        local: 1,
-        projection: Projection::DerefFields(fields),
-        span: span.clone(),
-    };
-    let borrow = RvalueKind::Borrow(field);
-    let mut operands = vec![read_place(receiver.clone(), true, span)];
-    operands.extend(arguments);
-    let invocation = forwarding_call(CalleeKind::Planned(method.to_string()), operands, span);
-    Function::new(
-        name.to_string(),
-        parameters,
-        result.clone(),
-        locals,
-        vec![
-            plan_block(vec![plan_assign(receiver, borrow, span)], invocation, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
 }
