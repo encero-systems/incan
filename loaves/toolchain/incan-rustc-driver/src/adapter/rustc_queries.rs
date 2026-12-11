@@ -88,13 +88,19 @@ pub(crate) fn active_plan() -> Result<Arc<PlanReader>, DriverError> {
     REQUEST_PLAN.with(|slot| slot.borrow().as_ref().map(Arc::clone).ok_or(DriverError::State))
 }
 
-/// Retain a typed adapter error, then abort this rustc invocation through its diagnostic boundary.
+/// Publish the first typed adapter refusal. Remaining queries can unwind without replacing its diagnostic.
 pub(super) fn refuse(tcx: TyCtxt<'_>, error: PlanError) -> ! {
-    let message = error.to_string();
     if let Ok(mut failure) = FAILURE.lock() {
+        if failure.is_some() {
+            drop(failure);
+            rustc_span::fatal_error::FatalError.raise();
+        }
+        let message = error.to_string();
         *failure = Some(error);
+        drop(failure);
+        tcx.dcx().fatal(message);
     }
-    tcx.dcx().fatal(message)
+    tcx.dcx().fatal(error.to_string())
 }
 
 /// Supply native aliases' exact metadata types, independently of their placeholder AST declarations. Concrete
