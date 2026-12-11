@@ -19,6 +19,7 @@ const NATIVE_CALL_FRAME_VERSION: &[u8] = b"NSNT\x08";
 const COMPILED_CALL_FRAME_VERSION: &[u8] = b"NSNT\x09";
 const COMPILED_METHOD_FRAME_VERSION: &[u8] = b"NSNT\x0a";
 const LIST_FRAME_VERSION: &[u8] = b"NSNT\x0b";
+const CLONE_FRAME_VERSION: &[u8] = b"NSNT\x0c";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -83,6 +84,8 @@ pub struct FrameDemandFacts {
     pub native_calls: Vec<NativeCallFacts>,
     /// Checked plain-local list operations with independently declared native effects.
     pub list_calls: Vec<ListCallFacts>,
+    /// Checked clone selections whose native operation depends on the receiver's retained layout.
+    pub clone_calls: Vec<CloneCallFacts>,
     /// Merge order of the separately stored external effects when lexical offsets can differ from evaluation order.
     pub external_order: Vec<ExternalUseOrder>,
     /// Which checked locals need the cursor representation of this exact frame.
@@ -101,6 +104,19 @@ pub struct NativeCallFacts {
     /// The whole checked destination local, when the call directly initializes one.
     pub result: Option<usize>,
     /// Source byte offset for the selected native declaration.
+    pub start: usize,
+}
+
+/// One checked clone call, independent of the executable operand it borrows.
+#[derive(Debug, PartialEq)]
+pub struct CloneCallFacts {
+    /// The whole local that determines the native receiver layout.
+    pub local: usize,
+    /// Standard trait slot, or no slot for a checked builtin clone.
+    pub trait_slot: Option<CanonicalSymbolId>,
+    /// Whether a checked standard trait application already established the authoring slot.
+    pub checked_slot: bool,
+    /// The lexical source offset of the clone operation.
     pub start: usize,
 }
 
@@ -243,6 +259,8 @@ pub enum NominalFrameVersion {
     CompiledMethod,
     /// Additionally retains exact selectors for plain checked list operations.
     List,
+    /// Additionally retains exact clone receiver selections.
+    Clone,
 }
 
 impl NominalFrameVersion {
@@ -265,23 +283,31 @@ impl NominalFrameVersion {
     pub fn has_native_calls(self) -> bool {
         matches!(
             self,
-            Self::NativeCall | Self::CompiledCall | Self::CompiledMethod | Self::List
+            Self::NativeCall | Self::CompiledCall | Self::CompiledMethod | Self::List | Self::Clone
         )
     }
 
     /// Whether a native call can select a compiled Loaf declaration.
     pub fn has_compiled_calls(self) -> bool {
-        matches!(self, Self::CompiledCall | Self::CompiledMethod | Self::List)
+        matches!(
+            self,
+            Self::CompiledCall | Self::CompiledMethod | Self::List | Self::Clone
+        )
     }
 
     /// Whether native call rows can independently admit a checked receiver slot.
     pub fn has_compiled_methods(self) -> bool {
-        matches!(self, Self::CompiledMethod | Self::List)
+        matches!(self, Self::CompiledMethod | Self::List | Self::Clone)
     }
 
     /// Whether this leaf carries native list declarations independently of their executable uses.
     pub fn has_list_calls(self) -> bool {
-        matches!(self, Self::List)
+        matches!(self, Self::List | Self::Clone)
+    }
+
+    /// Whether this leaf carries native clone declarations independently of their executable uses.
+    pub fn has_clone_calls(self) -> bool {
+        matches!(self, Self::Clone)
     }
 }
 
@@ -305,6 +331,7 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let callback = "list<tuple<u64,u64,string,u64,u64>>";
     let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
     let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
+    let list_effects = "list<tuple<u64,u64,u64,option<u64>>>,list<u64>";
     let (version, tail) = match selected {
         NominalFrameVersion::Storage => ("incan.compiler.namespace-nominal-frames/4", String::new()),
         NominalFrameVersion::Foreign => ("incan.compiler.namespace-nominal-frames/5", foreign.to_owned()),
@@ -330,8 +357,12 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         ),
         NominalFrameVersion::List => (
             "incan.compiler.namespace-nominal-frames/11",
+            format!("{foreign},{field_table},{closure},{callback},{compiled_method},{list_effects}"),
+        ),
+        NominalFrameVersion::Clone => (
+            "incan.compiler.namespace-nominal-frames/12",
             format!(
-                "{foreign},{field_table},{closure},{callback},{compiled_method},list<tuple<u64,u64,u64,option<u64>>>,list<u64>"
+                "{foreign},{field_table},{closure},{callback},{compiled_method},{list_effects},list<tuple<u64,option<string>,boolean,u64>>"
             ),
         ),
     };
@@ -367,6 +398,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::CompiledMethod));
         static LIST_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::List));
+        static CLONE_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::Clone));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -414,6 +447,9 @@ impl NominalFrameVersion {
         static LIST_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
             PreparedWireReader::create(ROOT, &LIST_DESCRIPTIONS, "namespace nominal frames with list uses")
         });
+        static CLONE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(ROOT, &CLONE_DESCRIPTIONS, "namespace nominal frames with clone uses")
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -423,6 +459,7 @@ impl NominalFrameVersion {
             Self::CompiledCall => (&COMPILED_CALL_DESCRIPTIONS, &COMPILED_CALL_READER),
             Self::CompiledMethod => (&COMPILED_METHOD_DESCRIPTIONS, &COMPILED_METHOD_READER),
             Self::List => (&LIST_DESCRIPTIONS, &LIST_READER),
+            Self::Clone => (&CLONE_DESCRIPTIONS, &CLONE_READER),
         }
     }
 
@@ -437,6 +474,7 @@ impl NominalFrameVersion {
             Self::CompiledCall => COMPILED_CALL_FRAME_VERSION,
             Self::CompiledMethod => COMPILED_METHOD_FRAME_VERSION,
             Self::List => LIST_FRAME_VERSION,
+            Self::Clone => CLONE_FRAME_VERSION,
         }
     }
 }
@@ -457,7 +495,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(LIST_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(CLONE_FRAME_VERSION) {
+        (NominalFrameVersion::Clone, row)
+    } else if let Some(row) = encoded.strip_prefix(LIST_FRAME_VERSION) {
         (NominalFrameVersion::List, row)
     } else if let Some(row) = encoded.strip_prefix(COMPILED_METHOD_FRAME_VERSION) {
         (NominalFrameVersion::CompiledMethod, row)
