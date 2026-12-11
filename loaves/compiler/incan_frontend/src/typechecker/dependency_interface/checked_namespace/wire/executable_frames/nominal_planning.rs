@@ -15,7 +15,15 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| !frame.demands.native_calls.is_empty()) {
+    let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .native_calls
+            .iter()
+            .any(|call| matches!(call.target.origin, incan_semantics_core::SymbolOrigin::Package { .. }))
+    }) {
+        NominalFrameVersion::CompiledCall
+    } else if frames.iter().any(|frame| !frame.demands.native_calls.is_empty()) {
         NominalFrameVersion::NativeCall
     } else if frames
         .iter()
@@ -213,14 +221,16 @@ fn project_native_call(call: &NativeCallFacts) -> Cell {
 }
 
 /// Restore the checked native identity before a consumer uses its signature.
-fn restore_native_call(value: Cell) -> Result<NativeCallFacts, String> {
+fn restore_native_call(value: Cell, compiled: bool) -> Result<NativeCallFacts, String> {
     let Cell::Tuple(fields) = value else {
         return Err("invalid namespace native call".into());
     };
     let [target, arguments, result, start] = fields.try_into().map_err(|_| "invalid namespace native call fields")?;
     let target = restore_identity(&String::restore(target)?)?;
-    if !matches!(target.origin, incan_semantics_core::SymbolOrigin::RustCrate(_)) {
-        return Err("namespace native call must select a Rust item".into());
+    if !(matches!(target.origin, incan_semantics_core::SymbolOrigin::RustCrate(_))
+        || compiled && matches!(target.origin, incan_semantics_core::SymbolOrigin::Package { .. }))
+    {
+        return Err("namespace native call must select an admitted native item".into());
     }
     Ok(NativeCallFacts {
         target,
@@ -415,7 +425,9 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         let Some(Cell::List(rows)) = fields.pop() else {
             return Err("invalid namespace native call list".into());
         };
-        rows.into_iter().map(restore_native_call).collect::<Result<_, _>>()?
+        rows.into_iter()
+            .map(|row| restore_native_call(row, version.has_compiled_calls()))
+            .collect::<Result<_, _>>()?
     } else {
         Vec::new()
     };
@@ -710,6 +722,25 @@ mod tests {
         assert_eq!(
             decode_nominal_frames(&encoded).err().as_deref(),
             Some("namespace demand names a local outside its authored frame")
+        );
+        frame.demands.native_calls[0].result = Some(1);
+        frame.demands.native_calls.push(super::NativeCallFacts {
+            target: CanonicalSymbolId {
+                origin: incan_semantics_core::SymbolOrigin::Package {
+                    library: "fixture".into(),
+                    module_path: vec!["helpers".into()],
+                },
+                ..frame.canonical.clone()
+            },
+            arguments: Vec::new(),
+            result: Some(0),
+            start: 22,
+        });
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x09"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
         );
         frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
         assert_eq!(

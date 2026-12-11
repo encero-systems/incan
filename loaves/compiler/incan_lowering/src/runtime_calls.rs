@@ -35,6 +35,7 @@ use crate::runtime_arguments::{RuntimeTypes, runtime_argument};
 use crate::runtime_frames::RuntimeAdapter;
 use crate::runtime_futures::retain_runtime_future_instances;
 use crate::runtime_requirements::RuntimeRequirement;
+use crate::strings::CheckedTextHelper;
 use crate::text_primitives::checked_text_primitives;
 use crate::type_parameters::{Instance, instantiate_declaration, request_instance};
 use crate::types::primitive_type;
@@ -216,6 +217,19 @@ pub(crate) fn visit_checked_call_facades(
     arguments: &[ArgumentElement],
     mut retain: impl FnMut(&'static str),
 ) {
+    if let CheckedCallee::Helper(operation) = callee
+        && let Some(helper) = CheckedTextHelper::for_operation(*operation)
+        && arguments.len() == helper.arity()
+        && arguments.iter().all(|argument| argument.as_one().is_some())
+    {
+        for value in arguments.iter().filter_map(ArgumentElement::as_one) {
+            if matches!(value, Operand::Constant(Constant::Str(_) | Constant::FrozenStr(_))) {
+                retain(FrameRuntimeCall::ConcatText.path());
+            }
+        }
+        retain(helper.path());
+        return;
+    }
     let calls = checked_call_facades(callee, arguments);
     if calls == [PRINTLN_TEXT] {
         for value in arguments.iter().filter_map(ArgumentElement::as_one) {
@@ -319,7 +333,11 @@ fn scalar_display_type(body: &Body, value: &Operand) -> Option<PlanType> {
         Operand::Constant(Constant::RustItem(_, IncanType::Primitive(ty))) => primitive_type(ty).ok(),
         Operand::Place(read) if read.place.projection.is_empty() => {
             let local = read.place.local_id()?;
-            if body.params.iter().any(|parameter| parameter.local == local && !parameter.input_access.is_inferred()) {
+            if body
+                .params
+                .iter()
+                .any(|parameter| parameter.local == local && !parameter.input_access.is_inferred())
+            {
                 return None;
             }
             let IncanType::Primitive(ty) = &body.locals.get(local.index())?.ty else {
@@ -1057,7 +1075,11 @@ pub(crate) fn declare_compiled_runtime_frames(
     let mut linked = Vec::new();
     let mut positions = BTreeMap::<String, usize>::new();
     for external in std::mem::take(externals) {
-        if program.runtime.body_position(module, &program.body_indices, &external.path)?.is_some() {
+        if program
+            .runtime
+            .body_position(module, &program.body_indices, &external.path)?
+            .is_some()
+        {
             externals.push(external);
             continue;
         }
@@ -1106,11 +1128,17 @@ fn verify_runtime_adapter(
     signature: crate::OrdinaryFrameSignature<'_>,
 ) -> Result<(), String> {
     if parameters.len() != signature.parameters.len() || result != signature.return_type {
-        return Err(format!("invalid governed runtime adapter signature for {}", signature.name));
+        return Err(format!(
+            "invalid governed runtime adapter signature for {}",
+            signature.name
+        ));
     }
     for (retained, added) in parameters.iter().zip(signature.parameters) {
         if retained.ty != added.ty {
-            return Err(format!("invalid governed runtime adapter parameter for {}", signature.name));
+            return Err(format!(
+                "invalid governed runtime adapter parameter for {}",
+                signature.name
+            ));
         }
     }
     Ok(())

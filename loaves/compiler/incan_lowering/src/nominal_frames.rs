@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Block, Body, BodyIrModule, Callee, Constant, DecoratedBinding, DecoratedInitialization,
-    LocalOrigin, MethodTarget, Operand, Place, StaticInitializer,
+    ArgumentElement, Block, Body, BodyIrModule, CallableTarget, Callee, Constant, DecoratedBinding,
+    DecoratedInitialization, LocalOrigin, MethodTarget, Operand, Place, ScopeId, Statement, StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
@@ -156,38 +156,45 @@ pub(crate) enum DeclaredFrameInput<'a> {
 
 /// Project the native dependencies selected by checked statements, including their operand preparation.
 pub(crate) fn visit_declared_inputs<'a>(body: &'a Body, mut visit: impl FnMut(DeclaredFrameInput<'a>, usize)) {
-    visit_block(body, &body.block, false, &mut |statement| {
-        let start = statement.span.start;
-        if let incan_semantics_core::body_ir::StatementKind::Call {
-            callee,
-            args,
-            destination,
-            ..
-        } = &statement.kind
-        {
-            crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
-                visit(DeclaredFrameInput::Runtime(path), start);
-            });
-            visit(DeclaredFrameInput::Call(callee, args, destination.as_ref()), start);
-        } else {
-            crate::runtime_calls::visit_checked_text_facades(body, &statement.kind, |path| {
-                visit(DeclaredFrameInput::Runtime(path), start);
-            });
-        }
-    });
+    visit_block(
+        body,
+        &body.block.stmts,
+        Some(body.block.scope),
+        false,
+        &mut |statement| {
+            let start = statement.span.start;
+            if let incan_semantics_core::body_ir::StatementKind::Call {
+                callee,
+                args,
+                destination,
+                ..
+            } = &statement.kind
+            {
+                crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
+                    visit(DeclaredFrameInput::Runtime(path), start);
+                });
+                visit(DeclaredFrameInput::Call(callee, args, destination.as_ref()), start);
+            } else {
+                crate::runtime_calls::visit_checked_text_facades(body, &statement.kind, |path| {
+                    visit(DeclaredFrameInput::Runtime(path), start);
+                });
+            }
+        },
+    );
 }
 
 /// Project literal branches, runtime branches and authorized unsafe regions before opening another executable.
 /// A stopped branch contributes no following statements. A region whose lowering is not yet projected stops here.
 fn visit_block<'a>(
     frame: &Body,
-    block: &'a Block,
+    statements: &'a [Statement],
+    scope: Option<ScopeId>,
     inside_unsafe: bool,
-    visit: &mut impl FnMut(&'a incan_semantics_core::body_ir::Statement),
+    visit: &mut dyn FnMut(&'a Statement),
 ) -> bool {
-    use incan_semantics_core::body_ir::{Rvalue, StatementKind};
+    use incan_semantics_core::body_ir::{Rvalue, StatementKind, TryErrorRouting};
 
-    for statement in &block.stmts {
+    for statement in statements {
         match &statement.kind {
             StatementKind::Call {
                 callee: Callee::CheckedForeign(_),
@@ -199,17 +206,17 @@ fn visit_block<'a>(
                 else_block,
             } => {
                 let selected = if *taken { Some(then_block) } else { else_block.as_ref() };
-                if selected.is_some_and(|body| !visit_block(frame, body, inside_unsafe, visit)) {
+                if selected.is_some_and(|body| !visit_region(frame, body, inside_unsafe, visit)) {
                     return false;
                 }
             }
             StatementKind::If {
                 then_block, else_block, ..
             } => {
-                let then_falls_through = visit_block(frame, then_block, inside_unsafe, visit);
+                let then_falls_through = visit_region(frame, then_block, inside_unsafe, visit);
                 let else_falls_through = else_block
                     .as_ref()
-                    .is_none_or(|body| visit_block(frame, body, inside_unsafe, visit));
+                    .is_none_or(|body| visit_region(frame, body, inside_unsafe, visit));
                 if !then_falls_through && !else_falls_through {
                     return false;
                 }
@@ -218,21 +225,42 @@ fn visit_block<'a>(
                 let Ok(owner) = crate::classes::body_module_identity(frame) else {
                     return false;
                 };
-                if body.scope != block.scope
-                    || !acknowledgment.matches_region(&owner, &statement.span, block.scope)
-                    || !visit_block(frame, body, true, visit)
+                if Some(body.scope) != scope
+                    || !acknowledgment.matches_region(&owner, &statement.span, body.scope)
+                    || !visit_region(frame, body, true, visit)
                 {
                     return false;
                 }
             }
             StatementKind::Assign {
-                rvalue: Rvalue::Match { .. } | Rvalue::Closure { .. } | Rvalue::Generator { .. },
+                rvalue: Rvalue::Closure { body, .. },
+                ..
+            } => {
+                // A closure retains globally unique checked local IDs but owns its control flow.
+                visit_block(frame, &body.stmts, None, false, &mut |statement| {
+                    if matches!(&statement.kind, StatementKind::Call {
+                        callee: Callee::Function(CallableTarget::Named(target)),
+                        ..
+                    } if target.canonical.as_ref().is_some_and(|identity| matches!(identity.origin, SymbolOrigin::RustCrate(_))))
+                    {
+                        visit(statement);
+                    }
+                });
+            }
+            StatementKind::Assign {
+                rvalue: Rvalue::Match { .. } | Rvalue::Generator { .. },
                 ..
             } => return false,
             StatementKind::Call { .. }
             | StatementKind::Assign { .. }
             | StatementKind::Drop { .. }
             | StatementKind::Expr { .. } => visit(statement),
+            StatementKind::TryPropagate {
+                error_routing: TryErrorRouting::SameType { .. },
+                ..
+            } => {
+                // The checked error path returns while the success edge falls through without another callee.
+            }
             StatementKind::Return { .. } => {
                 visit(statement);
                 return false;
@@ -243,14 +271,22 @@ fn visit_block<'a>(
     true
 }
 
+/// Lend each normalized branch or authorized region its own checked lexical scope.
+fn visit_region<'a>(frame: &Body, block: &'a Block, inside_unsafe: bool, visit: &mut dyn FnMut(&'a Statement)) -> bool {
+    visit_block(frame, &block.stmts, Some(block.scope), inside_unsafe, visit)
+}
+
 /// Select a native dependency using the same identity and result slot retained for Rust metadata dispatch.
 pub(crate) fn native_call(callee: &Callee, destination: Option<&Place>, start: usize) -> Option<NativeCallFacts> {
-    use incan_semantics_core::body_ir::CallableTarget;
     let Callee::Function(CallableTarget::Named(call)) = callee else {
         return None;
     };
     let target = call.canonical.as_ref()?;
-    if call.direct_call_id.is_some() || !matches!(target.origin, SymbolOrigin::RustCrate(_)) {
+    let metadata = matches!(target.origin, SymbolOrigin::RustCrate(_));
+    let compiled = matches!(target.origin, SymbolOrigin::Package { .. })
+        && call.type_args.is_empty()
+        && call.receiver_type.is_none();
+    if call.direct_call_id.is_some() || !(metadata || compiled) {
         return None;
     }
     Some(NativeCallFacts {
