@@ -11,7 +11,7 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
-    CloneCallFacts, ClosureBranch, ExternalUseOrder, FrameMemberRead, FrameMemberReceiver, ListCallFacts,
+    CloneCallFacts, ClosureBranch, CollectionCallFacts, ExternalUseOrder, FrameMemberRead, FrameMemberReceiver,
     NativeCallFacts, NominalFrameFacts,
 };
 
@@ -166,8 +166,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     Runtime(&'static str),
     /// An exact checked call whose linkage can depend on its destination and argument contract.
     Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
-    /// Checked plain-local list operation and the type slot that determines its native declaration.
-    List(ListCallFacts),
+    /// Checked collection operation and the slot that determines its native declaration.
+    Collection(CollectionCallFacts),
     /// Checked plain-local clone whose native carrier is selected after closing its receiver.
     Clone(CloneCallFacts),
 }
@@ -203,8 +203,8 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         &mut false,
         &mut |statement| {
             let start = statement.span.start;
-            if let Some(list) = crate::frame_list_uses::checked_list_call(body, statement, taking) {
-                visit(DeclaredFrameInput::List(list), start);
+            if let Some(list) = crate::frame_collection_uses::checked_collection_call(body, statement, taking) {
+                visit(DeclaredFrameInput::Collection(list), start);
             }
             if let incan_semantics_core::body_ir::StatementKind::Call {
                 callee,
@@ -573,7 +573,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut foreign_calls = Vec::new();
             let mut field_tables = Vec::new();
             let mut native_calls = Vec::new();
-            let mut list_calls = Vec::new();
+            let mut collection_calls = Vec::new();
             let mut clone_calls = Vec::new();
             let mut external_order = Vec::new();
             let mut last_external_start = None;
@@ -617,9 +617,9 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         runtime_calls.push((path.to_owned(), start));
                         order_external(ExternalUseOrder::Runtime, start);
                     }
-                    DeclaredFrameInput::List(call) => {
-                        list_calls.push(call);
-                        order_external(ExternalUseOrder::List, start);
+                    DeclaredFrameInput::Collection(call) => {
+                        collection_calls.push(call);
+                        order_external(ExternalUseOrder::Collection, start);
                     }
                     DeclaredFrameInput::Clone(call) => clone_calls.push(call),
                     DeclaredFrameInput::Call(callee, args, destination) => {
@@ -636,7 +636,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 },
                 Some(&mut visit_statement),
             );
-            if list_calls.is_empty() && !nonlexical_external_order {
+            if collection_calls.is_empty() && !nonlexical_external_order {
                 external_order.clear();
             }
             Some(NominalFrameFacts {
@@ -655,7 +655,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     closures: callables.closures,
                     callable_arguments: callables.arguments,
                     native_calls,
-                    list_calls,
+                    collection_calls,
                     clone_calls,
                     external_order,
                     storage,

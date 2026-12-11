@@ -24,6 +24,7 @@ const LIST_ITERATOR_FRAME_VERSION: &[u8] = b"NSNT\x0d";
 const LIST_FIELD_FRAME_VERSION: &[u8] = b"NSNT\x0e";
 const SHARED_CLOSURE_FRAME_VERSION: &[u8] = b"NSNT\x0f";
 const CONDITIONAL_CLOSURE_FRAME_VERSION: &[u8] = b"NSNT\x10";
+const DICTIONARY_DEFAULT_FRAME_VERSION: &[u8] = b"NSNT\x11";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -86,8 +87,8 @@ pub struct FrameDemandFacts {
     pub callable_arguments: Vec<CallableArgumentFacts>,
     /// Direct named uses of checker-selected Rust callable signatures.
     pub native_calls: Vec<NativeCallFacts>,
-    /// Checked plain-local list operations with independently declared native effects.
-    pub list_calls: Vec<ListCallFacts>,
+    /// Checked collection operations with independently declared native effects.
+    pub collection_calls: Vec<CollectionCallFacts>,
     /// Checked clone selections whose native operation depends on the receiver's retained layout.
     pub clone_calls: Vec<CloneCallFacts>,
     /// Merge order of the separately stored external effects when lexical offsets can differ from evaluation order.
@@ -124,13 +125,13 @@ pub struct CloneCallFacts {
     pub start: usize,
 }
 
-/// A checked list operation's carrier and source position, retained independently of its operands.
+/// A checked collection operation's carrier and source position, retained independently of its operands.
 #[derive(Debug, PartialEq)]
-pub struct ListCallFacts {
-    /// Storage slot that identifies the list's native element representation.
+pub struct CollectionCallFacts {
+    /// Storage slot that identifies the collection's native representation.
     pub local: usize,
     /// Operations whose argument and result contracts follow from checking.
-    pub kind: ListCallKind,
+    pub kind: CollectionCallKind,
     /// First written element that materializes a text literal for this operation.
     pub text_literal: Option<usize>,
     /// Byte offset of the operation in the checked source.
@@ -146,9 +147,9 @@ pub struct FrameFieldRead {
     pub identity: CanonicalSymbolId,
 }
 
-/// A list operation with a native signature derived from its checked carrier.
+/// A collection operation with a native signature derived from its checked carrier.
 #[derive(Debug, PartialEq)]
-pub enum ListCallKind {
+pub enum CollectionCallKind {
     /// Construct a list without append calls.
     Empty,
     /// Construct a list and append its plain elements.
@@ -161,9 +162,11 @@ pub enum ListCallKind {
     IteratorNext,
     /// Read a list's length through one or more checked nominal fields of the result's source place.
     Length(Vec<FrameFieldRead>),
+    /// Look up a key with an explicit default using the checked dictionary's key and value types.
+    DictionaryDefault(Vec<FrameFieldRead>),
 }
 
-impl ListCallKind {
+impl CollectionCallKind {
     /// Identify operations that require an independently checked consuming cursor slot.
     pub fn uses_iterator(&self) -> bool {
         matches!(self, Self::IteratorStart | Self::IteratorNext)
@@ -177,8 +180,8 @@ pub enum ExternalUseOrder {
     Runtime,
     /// Native callable declaration.
     Native,
-    /// Selection of a list declaration.
-    List,
+    /// Selection of a collection declaration.
+    Collection,
 }
 
 /// One checked conditional enclosing a literal closure.
@@ -328,6 +331,8 @@ pub enum NominalFrameVersion {
     SharedClosure,
     /// Additionally admits literal closures at checked conditional statement paths.
     ConditionalClosure,
+    /// Additionally admits dictionary lookup with a checked explicit default.
+    DictionaryDefault,
 }
 
 impl NominalFrameVersion {
@@ -359,6 +364,7 @@ impl NominalFrameVersion {
                 | Self::ListField
                 | Self::SharedClosure
                 | Self::ConditionalClosure
+                | Self::DictionaryDefault
         )
     }
 
@@ -374,6 +380,7 @@ impl NominalFrameVersion {
                 | Self::ListField
                 | Self::SharedClosure
                 | Self::ConditionalClosure
+                | Self::DictionaryDefault
         )
     }
 
@@ -388,11 +395,12 @@ impl NominalFrameVersion {
                 | Self::ListField
                 | Self::SharedClosure
                 | Self::ConditionalClosure
+                | Self::DictionaryDefault
         )
     }
 
-    /// Whether this leaf carries native list declarations independently of their executable uses.
-    pub fn has_list_calls(self) -> bool {
+    /// Whether this leaf carries native collection declarations independently of their executable uses.
+    pub fn has_collection_calls(self) -> bool {
         matches!(
             self,
             Self::List
@@ -401,6 +409,7 @@ impl NominalFrameVersion {
                 | Self::ListField
                 | Self::SharedClosure
                 | Self::ConditionalClosure
+                | Self::DictionaryDefault
         )
     }
 
@@ -408,7 +417,12 @@ impl NominalFrameVersion {
     pub fn has_clone_calls(self) -> bool {
         matches!(
             self,
-            Self::Clone | Self::ListIterator | Self::ListField | Self::SharedClosure | Self::ConditionalClosure
+            Self::Clone
+                | Self::ListIterator
+                | Self::ListField
+                | Self::SharedClosure
+                | Self::ConditionalClosure
+                | Self::DictionaryDefault
         )
     }
 
@@ -416,21 +430,36 @@ impl NominalFrameVersion {
     pub fn has_list_iterators(self) -> bool {
         matches!(
             self,
-            Self::ListIterator | Self::ListField | Self::SharedClosure | Self::ConditionalClosure
+            Self::ListIterator
+                | Self::ListField
+                | Self::SharedClosure
+                | Self::ConditionalClosure
+                | Self::DictionaryDefault
         )
     }
 
-    /// Whether a list row names the exact checked fields that determine its receiver layout.
-    pub fn has_list_fields(self) -> bool {
-        matches!(self, Self::ListField | Self::SharedClosure | Self::ConditionalClosure)
+    /// Whether a collection row names the exact checked fields that determine its receiver layout.
+    pub fn has_collection_fields(self) -> bool {
+        matches!(
+            self,
+            Self::ListField | Self::SharedClosure | Self::ConditionalClosure | Self::DictionaryDefault
+        )
     }
     /// Whether this row lends the ordinals of checked shared text captures.
     pub fn has_shared_closures(self) -> bool {
-        matches!(self, Self::SharedClosure | Self::ConditionalClosure)
+        matches!(
+            self,
+            Self::SharedClosure | Self::ConditionalClosure | Self::DictionaryDefault
+        )
     }
     /// Whether closure declarations retain their checked enclosing branches.
     pub fn has_closure_branches(self) -> bool {
-        matches!(self, Self::ConditionalClosure)
+        matches!(self, Self::ConditionalClosure | Self::DictionaryDefault)
+    }
+
+    /// Whether this row admits the generic dictionary lookup-with-default tag.
+    pub fn has_dictionary_defaults(self) -> bool {
+        matches!(self, Self::DictionaryDefault)
     }
 }
 
@@ -511,6 +540,12 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 "{foreign},{field_table},{conditional_closure},{callback},{compiled_method},{list_field_effects},{clones}"
             ),
         ),
+        NominalFrameVersion::DictionaryDefault => (
+            "incan.compiler.namespace-nominal-frames/17",
+            format!(
+                "{foreign},{field_table},{conditional_closure},{callback},{compiled_method},{list_field_effects},{clones}"
+            ),
+        ),
     };
     descriptions.push(model_description(
         ROOT,
@@ -554,6 +589,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::SharedClosure));
         static CONDITIONAL_CLOSURE_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::ConditionalClosure));
+        static DICTIONARY_DEFAULT_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::DictionaryDefault));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -632,6 +669,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with conditional closure paths",
             )
         });
+        static DICTIONARY_DEFAULT_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &DICTIONARY_DEFAULT_DESCRIPTIONS,
+                "namespace nominal frames with dictionary defaults",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -646,6 +690,7 @@ impl NominalFrameVersion {
             Self::ListField => (&LIST_FIELD_DESCRIPTIONS, &LIST_FIELD_READER),
             Self::SharedClosure => (&SHARED_CLOSURE_DESCRIPTIONS, &SHARED_CLOSURE_READER),
             Self::ConditionalClosure => (&CONDITIONAL_CLOSURE_DESCRIPTIONS, &CONDITIONAL_CLOSURE_READER),
+            Self::DictionaryDefault => (&DICTIONARY_DEFAULT_DESCRIPTIONS, &DICTIONARY_DEFAULT_READER),
         }
     }
 
@@ -665,6 +710,7 @@ impl NominalFrameVersion {
             Self::ListField => LIST_FIELD_FRAME_VERSION,
             Self::SharedClosure => SHARED_CLOSURE_FRAME_VERSION,
             Self::ConditionalClosure => CONDITIONAL_CLOSURE_FRAME_VERSION,
+            Self::DictionaryDefault => DICTIONARY_DEFAULT_FRAME_VERSION,
         }
     }
 }
@@ -685,7 +731,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(CONDITIONAL_CLOSURE_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(DICTIONARY_DEFAULT_FRAME_VERSION) {
+        (NominalFrameVersion::DictionaryDefault, row)
+    } else if let Some(row) = encoded.strip_prefix(CONDITIONAL_CLOSURE_FRAME_VERSION) {
         (NominalFrameVersion::ConditionalClosure, row)
     } else if let Some(row) = encoded.strip_prefix(SHARED_CLOSURE_FRAME_VERSION) {
         (NominalFrameVersion::SharedClosure, row)

@@ -1,14 +1,16 @@
-//! Select a checked list's native constructors and loans before executable demand.
+//! Select a checked collection's native operations before executable demand.
 
+use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     AggregateKind, Body, BuiltinFnId, CallableTarget, Callee, Constant, HelperOp, IterProtocol, Operand, OwnershipFact,
-    PlaceElem, Rvalue, Statement, StatementKind,
+    Place, PlaceElem, Rvalue, Statement, StatementKind,
 };
-use internal_models_native::namespace_nominal_records::{FrameFieldRead, ListCallFacts, ListCallKind};
+use internal_models_native::namespace_nominal_records::{CollectionCallFacts, CollectionCallKind, FrameFieldRead};
 
 use crate::builtins::{APPEND_LIST, EMPTY_LIST, list_declaration};
+use crate::collections::{collection_declaration, collection_reference, dictionary_method_signature};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::layout_types::native_source_type;
@@ -21,17 +23,21 @@ use crate::owned_lists::{list_iterator_next, list_iterator_start};
 use crate::plan_indices::plan_index;
 use crate::type_parameters::substitute;
 
-/// Retain the checked storage slot and any canonical field selections that determine the native list operation.
-pub(crate) fn checked_list_call(body: &Body, statement: &Statement, taking: &[i64]) -> Option<ListCallFacts> {
+/// Retain the checked storage slot and canonical fields that determine the native collection operation.
+pub(crate) fn checked_collection_call(
+    body: &Body,
+    statement: &Statement,
+    taking: &[i64],
+) -> Option<CollectionCallFacts> {
     let (local, kind, text_literal) = match &statement.kind {
         StatementKind::Assign {
             place,
             rvalue: Rvalue::Aggregate(AggregateKind::List, elements),
         } if elements.iter().all(|element| element.as_one().is_some()) => {
             let kind = if elements.is_empty() {
-                ListCallKind::Empty
+                CollectionCallKind::Empty
             } else {
-                ListCallKind::Elements
+                CollectionCallKind::Elements
             };
             let literal = elements
                 .iter()
@@ -53,7 +59,11 @@ pub(crate) fn checked_list_call(body: &Body, statement: &Statement, taking: &[i6
             let Operand::Place(read) = haystack.as_one()? else {
                 return None;
             };
-            (whole_slot(&read.place)?, ListCallKind::Contains, literal.then_some(1))
+            (
+                whole_slot(&read.place)?,
+                CollectionCallKind::Contains,
+                literal.then_some(1),
+            )
         }
         StatementKind::Call {
             callee: Callee::Function(CallableTarget::Named(target)),
@@ -69,36 +79,42 @@ pub(crate) fn checked_list_call(body: &Body, statement: &Statement, taking: &[i6
             if read.place.projection.is_empty() {
                 return None;
             }
-            let fields = read
-                .place
-                .projection
+            let fields = checked_collection_fields(&read.place)?;
+            (read.place.local_id()?.index(), CollectionCallKind::Length(fields), None)
+        }
+        StatementKind::Call {
+            callee: Callee::Method(target),
+            args,
+            ..
+        } if target.builtin_dict() == Some(DictMethodId::Get) => {
+            let [receiver, key, default] = args.as_slice() else {
+                return None;
+            };
+            let Operand::Place(read) = receiver.as_one()? else {
+                return None;
+            };
+            let fields = checked_collection_fields(&read.place)?;
+            let literal = [key.as_one()?, default.as_one()?]
                 .iter()
-                .map(|projection| match projection {
-                    PlaceElem::Field {
-                        name,
-                        canonical: Some(identity),
-                        structural: false,
-                    } => Some(FrameFieldRead {
-                        name: name.clone(),
-                        identity: identity.clone(),
-                    }),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
-            (read.place.local_id()?.index(), ListCallKind::Length(fields), None)
+                .position(|value| matches!(value, Operand::Constant(Constant::Str(_))));
+            (
+                read.place.local_id()?.index(),
+                CollectionCallKind::DictionaryDefault(fields),
+                literal.map(|index| index + 1),
+            )
         }
         StatementKind::Assign {
             place,
             rvalue: Rvalue::Use(Operand::Place(read)),
         } if !taking.is_empty() && read.fact == OwnershipFact::Move && whole_slot(&read.place).is_some() => {
             let local = whole_slot(place)?;
-            (local, ListCallKind::IteratorStart, None)
+            (local, CollectionCallKind::IteratorStart, None)
         }
         StatementKind::IterNext {
             iterator: Operand::Place(read),
             protocol: IterProtocol::Builtin,
             ..
-        } => (whole_slot(&read.place)?, ListCallKind::IteratorNext, None),
+        } => (whole_slot(&read.place)?, CollectionCallKind::IteratorNext, None),
         _ => return None,
     };
     if kind.uses_iterator() {
@@ -110,7 +126,7 @@ pub(crate) fn checked_list_call(body: &Body, statement: &Statement, taking: &[i6
             .ty
             .collection_arguments(CollectionTypeId::List)?;
     }
-    Some(ListCallFacts {
+    Some(CollectionCallFacts {
         local,
         kind,
         text_literal,
@@ -118,10 +134,29 @@ pub(crate) fn checked_list_call(body: &Body, statement: &Statement, taking: &[i6
     })
 }
 
+/// Lend each field's checker identity in projection order, leaving other projection kinds to their owner.
+fn checked_collection_fields(place: &Place) -> Option<Vec<FrameFieldRead>> {
+    place
+        .projection
+        .iter()
+        .map(|projection| match projection {
+            PlaceElem::Field {
+                name,
+                canonical: Some(identity),
+                structural: false,
+            } => Some(FrameFieldRead {
+                name: name.clone(),
+                identity: identity.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Retain the declarations emitted by the selected constructor or read, with concrete element storage.
-pub(crate) fn declare_list_call(
+pub(crate) fn declare_collection_call(
     frame: &FrameSelection<'_>,
-    call: &ListCallFacts,
+    call: &CollectionCallFacts,
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
@@ -130,7 +165,7 @@ pub(crate) fn declare_list_call(
         .body
         .locals
         .get(call.local)
-        .ok_or("list declaration lost its checked local")?;
+        .ok_or("collection declaration lost its checked local")?;
     let source = substitute(&local.ty, &frame.body.type_parameters, frame.type_arguments)?;
     let native = native_source_type(
         &frame.program.constructors,
@@ -141,7 +176,7 @@ pub(crate) fn declare_list_call(
         intrinsics,
         frame.file,
     )?;
-    if let ListCallKind::Length(fields) = &call.kind {
+    if let CollectionCallKind::Length(fields) | CollectionCallKind::DictionaryDefault(fields) = &call.kind {
         let tables = PlaceTables {
             constructors: &frame.program.constructors,
             declarations: &frame.module.nominal_declarations,
@@ -153,7 +188,19 @@ pub(crate) fn declare_list_call(
             let projection = PlaceElem::field(field.name.clone(), Some(field.identity.clone()));
             field_step_type(tables, &owner, &projection)
         })?;
-        if let Some((leaf, depth)) = list_shape(&selected) {
+        if matches!(call.kind, CollectionCallKind::DictionaryDefault(_)) {
+            if matches!(
+                selected,
+                PlanType::Dict(..) | PlanType::DictRef(..) | PlanType::DictMutRef(..)
+            ) {
+                let (operation, mut parameters, result) = dictionary_method_signature(&selected, DictMethodId::Get, 3)?;
+                parameters.insert(0, collection_reference(&selected, false));
+                if call.text_literal.is_some() {
+                    externals.push(FrameRuntimeCall::ConcatText.declare(span));
+                }
+                externals.push(collection_declaration(&selected, &operation, parameters, result, span)?);
+            }
+        } else if let Some((leaf, depth)) = list_shape(&selected) {
             externals.push(list_length_declaration(leaf, depth, span));
         }
         return Ok(());
@@ -162,11 +209,11 @@ pub(crate) fn declare_list_call(
         return Ok(());
     };
     match call.kind {
-        ListCallKind::IteratorStart => {
+        CollectionCallKind::IteratorStart => {
             externals.push(list_iterator_start(leaf, *depth, span));
             return Ok(());
         }
-        ListCallKind::IteratorNext => {
+        CollectionCallKind::IteratorNext => {
             externals.push(list_iterator_next(leaf, *depth, intrinsics, span)?);
             return Ok(());
         }
@@ -174,7 +221,7 @@ pub(crate) fn declare_list_call(
     }
     let element = list_element(leaf, *depth);
     let literal = call.text_literal.filter(|_| element == PlanType::String);
-    if matches!(call.kind, ListCallKind::Contains) {
+    if matches!(call.kind, CollectionCallKind::Contains) {
         if literal.is_some() {
             externals.push(FrameRuntimeCall::ConcatText.declare(span));
         }
@@ -194,7 +241,7 @@ pub(crate) fn declare_list_call(
         native.clone(),
         span,
     ));
-    if matches!(call.kind, ListCallKind::Elements) {
+    if matches!(call.kind, CollectionCallKind::Elements) {
         if literal == Some(0) {
             externals.push(FrameRuntimeCall::ConcatText.declare(span));
         }

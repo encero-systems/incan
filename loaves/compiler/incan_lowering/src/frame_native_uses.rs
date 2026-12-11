@@ -7,7 +7,7 @@ use internal_models_native::namespace_nominal_records::{ExternalUseOrder, FrameD
 use super::FrameSelection;
 use crate::checked_values::indexed_location;
 use crate::foreign_calls::checked_foreign_declaration;
-use crate::frame_list_uses::declare_list_call;
+use crate::frame_collection_uses::declare_collection_call;
 use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::layout_types::native_source_type;
 use crate::nominal_frames::{
@@ -71,8 +71,8 @@ impl FrameSelection<'_> {
                             declare_fixed_runtime(path, &location(start), &mut externals);
                             Ok(())
                         }
-                        DeclaredFrameInput::List(call) => {
-                            declare_list_call(self, &call, intrinsics, &location(start), &mut externals)
+                        DeclaredFrameInput::Collection(call) => {
+                            declare_collection_call(self, &call, intrinsics, &location(start), &mut externals)
                         }
                         DeclaredFrameInput::Clone(call) => retain(FrameNativeUse::Clone(&call), call.start),
                         DeclaredFrameInput::Call(callee, arguments, destination) => {
@@ -104,8 +104,8 @@ impl FrameSelection<'_> {
     ) -> Result<(), String> {
         let mut runtime = facts.runtime_calls.iter();
         let mut native = facts.native_calls.iter();
-        let mut list = facts.list_calls.iter();
-        if facts.external_order.is_empty() && facts.list_calls.is_empty() {
+        let mut list = facts.collection_calls.iter();
+        if facts.external_order.is_empty() && facts.collection_calls.is_empty() {
             for (path, start) in runtime {
                 declare_fixed_runtime(path, &location(*start), externals);
             }
@@ -126,9 +126,9 @@ impl FrameSelection<'_> {
                     let call = native.next().ok_or(mismatch)?;
                     externals.extend(self.metadata_call(call, intrinsics, location(call.start))?);
                 }
-                ExternalUseOrder::List => {
+                ExternalUseOrder::Collection => {
                     let call = list.next().ok_or(mismatch)?;
-                    declare_list_call(self, call, intrinsics, &location(call.start), externals)?;
+                    declare_collection_call(self, call, intrinsics, &location(call.start), externals)?;
                 }
             }
         }
