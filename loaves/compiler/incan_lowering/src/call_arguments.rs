@@ -1,6 +1,8 @@
 //! Call argument storage: the parameter representation each frame slot holds and each call materializes.
 
-use incan_mir_plan_native::{Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{
+    Constant, EnumDeclaration, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+};
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BoundArgument, CallableParam, CallableParamDefault,
     Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, PlaceElem,
@@ -35,6 +37,7 @@ use crate::lists::{is_list, is_mutable_list_reference};
 use crate::mutable_parameters::{exclusive_referent, mutable_argument};
 use crate::numerics::numeric_carrier;
 use crate::operand_borrows::{borrow_scalar_operand, borrow_slice_operand, borrow_str_operand, borrow_text_operand};
+use crate::program_context::ProgramContext;
 use crate::slice_inputs::{read_only_list_slot, slice_element, vector_input_item};
 use crate::statements::is_nominal_type;
 use crate::static_storage::computed_static_root;
@@ -181,21 +184,33 @@ pub(crate) fn call_parameter_type(
     frame: CallFrame<'_>,
     parameter: &CallableParam,
 ) -> Result<PlanType, String> {
+    declare_call_parameter_type(&builder.program, frame, parameter, &builder.unions, &builder.intrinsics, &builder.file)
+}
+
+/// Determine an argument's exact native contract without opening the caller or callee's executable.
+pub(crate) fn declare_call_parameter_type(
+    program: &ProgramContext,
+    frame: CallFrame<'_>,
+    parameter: &CallableParam,
+    unions: &[IncanType],
+    intrinsics: &[EnumDeclaration],
+    file: &str,
+) -> Result<PlanType, String> {
     let body = frame.signature;
     let declared = native_source_type(
-        builder.constructors(),
-        builder.nominals(),
-        builder.enums(),
-        &builder.unions,
+        &program.constructors,
+        &program.nominals,
+        &program.enums,
+        unions,
         &parameter.ty,
-        &builder.intrinsics,
-        &builder.file,
+        intrinsics,
+        file,
     )?;
     let ty = parameter_representation(body, parameter.local.index(), declared)?;
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
     }
-    stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&builder.program.recorded)?)
+    stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&program.recorded)?)
 }
 
 /// Report whether a resolved call leaves at least one declared slot to its default.

@@ -14,7 +14,9 @@ use crate::native_shared::InstalledNative;
 
 const SOURCE: &str = concat!(
     "def identity[T](value: T) -> T:\n    return value\n\n",
-    "pub def answer(value: int) -> int:\n    return identity(value + 7)\n",
+    "def apply(callback: Callable[int, int], value: int) -> int:\n    return callback(value)\n\n",
+    "pub def answer(value: int) -> int:\n",
+    "    return identity(apply((item) => item + value, 7))\n",
 );
 const KEY: &str = "INCAN_CHECKED_NATIVE_SESSION_FIXTURE";
 const LIBRARY: &str = "libchecked_session.rlib";
@@ -45,7 +47,7 @@ fn checked_session(directory: &Path, output: &Path) -> Result<Vec<u8>, Box<dyn s
     .compile_checked(roster, checked.clone())?;
     let mut requested = checked.requested.lock().map_err(|why| why.to_string())?.clone();
     requested.sort_unstable();
-    assert_eq!(requested, [0, 1]);
+    assert_eq!(requested, [0, 1, 2, 4, 6]);
     assert!(
         checked
             .spool

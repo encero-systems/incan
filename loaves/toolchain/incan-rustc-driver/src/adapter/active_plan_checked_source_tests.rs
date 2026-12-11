@@ -134,14 +134,10 @@ impl NativeBodySource for CheckedFrames {
     fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
         let function = self.native.claim(position, declarations)?;
         if let Some(types) = &self.local_types[position] {
-            assert!(
-                function
-                    .locals
-                    .iter()
-                    .take(types.len())
-                    .map(|local| &local.ty)
-                    .eq(types)
-            );
+            assert!(function.locals.len() >= types.len());
+            for (slot, (local, declared)) in function.locals.iter().zip(types).enumerate() {
+                assert_eq!(&local.ty, declared, "native storage at {} slot {slot}", function.name);
+            }
         }
         self.requested.lock().map_err(|why| why.to_string())?.push(position);
         Ok(function)

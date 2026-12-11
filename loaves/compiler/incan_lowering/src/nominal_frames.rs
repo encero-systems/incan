@@ -22,6 +22,9 @@ use crate::type_parameters::{
 mod calls;
 use calls::{GenericCall, visit_nominal_calls};
 
+#[path = "closure_frame_facts.rs"]
+mod closure_frames;
+
 /// The storage and selected-member inputs of a nominal frame. Closing a generic's types does not copy its statements.
 pub enum NominalFrame<'a> {
     /// Checked storage available directly from a source or dependency that built executable Body IR.
@@ -218,6 +221,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut runtime_calls = Vec::new();
             let mut foreign_calls = Vec::new();
             let mut field_tables = Vec::new();
+            let mut callables = closure_frames::Projection::default();
             let mut storage = FrameStorageProjection::default();
             visit_declared_calls(body, |callee, args, span| {
                 match checked_native_use(callee, args) {
@@ -229,7 +233,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     runtime_calls.push((path.to_owned(), span.start));
                 }
             });
-            let _: Result<(), Infallible> = visit_frame_statements(&body.block.stmts, &mut |statement| {
+            let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
                 storage.observe(body, &statement.kind);
                 if let incan_semantics_core::body_ir::StatementKind::Call { callee, args, .. } = &statement.kind {
                     if let Some(read) = member_read(callee, args) {
@@ -239,8 +243,17 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         generic_calls.push(call.record());
                     }
                 }
-                Ok(())
-            });
+                Ok::<_, Infallible>(())
+            };
+            let generator = body.is_generator();
+            let mut direct = !generator && !body.is_async;
+            for (position, statement) in body.block.stmts.iter().enumerate() {
+                if direct {
+                    callables.observe(body, statement, position);
+                    direct = closure_frames::can_continue(&statement.kind);
+                }
+                let _ = visit_frame_statements(std::slice::from_ref(statement), &mut project_statement);
+            }
             let storage = storage.finish();
             Some(NominalFrameFacts {
                 owner: owner.into_owned(),
@@ -248,13 +261,15 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 local_count: body.locals.len(),
                 generic_calls,
                 demands: internal_models_native::namespace_nominal_records::FrameDemandFacts {
-                    generator: body.is_generator(),
+                    generator,
                     receiver_aliases: crate::class_inheritance::receiver_alias_edges(body),
                     carriers: crate::carrier_reads::record_carrier_reads(body, &storage.taking),
                     members: member_reads,
                     runtime_calls,
                     foreign_calls,
                     field_tables,
+                    closures: callables.closures,
+                    callable_arguments: callables.arguments,
                     storage,
                 },
             })

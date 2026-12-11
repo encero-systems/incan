@@ -19,6 +19,7 @@ use super::{
 };
 use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
 use crate::checked_values::SourcePositions;
+use crate::closure_evaluator::LiftedDeclaration;
 use crate::computed_statics::{ModuleInitializer, module_initialization_externals, static_owner};
 use crate::decls::publish_local_layouts;
 use crate::decorator_caches::DecoratorFrame;
@@ -44,6 +45,10 @@ use crate::{LoweringError, SourceInputs};
 #[path = "prepared_closed_instances.rs"]
 mod closed_instances;
 use closed_instances::{ClosedInstanceFrame, DeclaredInstances};
+
+#[path = "prepared_helper_frames.rs"]
+mod helpers;
+use helpers::LiftedProducts;
 
 /// A checked frame's declaration inputs, lent without granting executable reads.
 pub struct OrdinaryFrameSignature<'a> {
@@ -110,6 +115,7 @@ pub struct PreparedOrdinaryFrames {
     files: Vec<String>,
     checked_witnesses: BTreeMap<CompilerNodeId, String>,
     instances: DeclaredInstances,
+    lifted: LiftedProducts,
     pending: Vec<PendingFrame>,
 }
 
@@ -132,6 +138,10 @@ struct PendingFrame {
 enum OrdinaryRecipe {
     Checked(FrameAddress, Result<FrameDeclaration, FrameRefusal>),
     Instance(Box<ClosedInstanceFrame>),
+    Lifted {
+        owner: usize,
+        declaration: Box<LiftedDeclaration>,
+    },
     Generated(GeneratedRoot),
     BoxedFuture(BoxedFutureDeclaration),
     AsyncRunner(AsyncRunner),
@@ -202,7 +212,7 @@ impl OrdinaryRecipe {
                 constructor.as_ref().map_err(Clone::clone)?,
                 overflow_checks,
             )),
-            Self::Checked(_, _) | Self::Instance(_) => return Ok(None),
+            Self::Checked(_, _) | Self::Instance(_) | Self::Lifted { .. } => return Ok(None),
             Self::Generated(root) => return root.input(overflow_checks).map(Some),
         };
         digest.map(Some).map_err(|why| why.to_string())
@@ -262,6 +272,7 @@ impl PreparedOrdinaryFrames {
             files: std::mem::take(&mut inputs.files),
             checked_witnesses: std::mem::take(&mut inputs.scalar_bodies).into_iter().collect(),
             instances: DeclaredInstances::default(),
+            lifted: LiftedProducts::default(),
             pending: Vec::new(),
         };
         let DeclaredFrames {
@@ -416,14 +427,23 @@ impl PreparedOrdinaryFrames {
                     .as_ref()
                     .is_ok_and(FrameDeclaration::has_generator_constructor)
                     .then(|| {
-                        declare_generator_constructor(
+                        let constructor = declare_generator_constructor(
                             &self.program.constructors,
                             &self.context,
                             selected.body,
                             &sources[source],
                             selected.file,
                             &self.intrinsics,
-                        )
+                        );
+                        let name = match &constructor {
+                            Ok(constructor) => Arc::from(constructor.name()),
+                            Err(_) => Arc::from(crate::classes::function_name(&self.context, selected.body)),
+                        };
+                        PendingFrame {
+                            name,
+                            source,
+                            declaration: Some(OrdinaryRecipe::GeneratorConstructor(constructor)),
+                        }
                     });
                 let export = declaration
                     .as_ref()
@@ -442,12 +462,19 @@ impl PreparedOrdinaryFrames {
                             .map(|name| declare_async_entry(evaluator, &self.intrinsics, &name))
                     });
                 let entry = declaration.as_mut().ok().and_then(FrameDeclaration::take_integer_entry);
+                let helpers = declaration
+                    .as_mut()
+                    .ok()
+                    .map_or_else(Vec::new, FrameDeclaration::take_lifted_declarations);
+                let owner_position = pending.len();
                 PendingFrame {
                     name,
                     source,
                     declaration: Some(OrdinaryRecipe::Checked(body, declaration)),
                 }
                 .admit(&mut frame_positions, &mut pending)?;
+                self.lifted
+                    .declare(owner_position, source, helpers, &mut frame_positions, &mut pending)?;
                 if let Some(export) = export {
                     PendingFrame {
                         name: Arc::from(export.signature().name),
@@ -482,16 +509,7 @@ impl PreparedOrdinaryFrames {
                 }
                 merge_externals(externals, prologue)?;
                 if let Some(constructor) = constructor {
-                    let name = match &constructor {
-                        Ok(constructor) => Arc::from(constructor.name()),
-                        Err(_) => Arc::from(crate::classes::function_name(&self.context, selected.body)),
-                    };
-                    PendingFrame {
-                        name,
-                        source,
-                        declaration: Some(OrdinaryRecipe::GeneratorConstructor(constructor)),
-                    }
-                    .admit(&mut frame_positions, &mut pending)?;
+                    constructor.admit(&mut frame_positions, &mut pending)?;
                 }
             }
         }
@@ -701,6 +719,7 @@ impl PreparedOrdinaryFrames {
             }
             OrdinaryRecipe::Generated(root) => Ok(root.signature()),
             OrdinaryRecipe::Instance(instance) => Ok(instance.declaration.ordinary_signature()?),
+            OrdinaryRecipe::Lifted { declaration, .. } => Ok(declaration.signature()),
             OrdinaryRecipe::GeneratorConstructor(constructor) => {
                 Ok(constructor.as_ref().map_err(Clone::clone)?.signature())
             }
@@ -744,6 +763,14 @@ impl PreparedOrdinaryFrames {
         if let OrdinaryRecipe::Instance(instance) = recipe {
             return instance.input(self, selected.source);
         }
+        if let OrdinaryRecipe::Lifted { owner, declaration } = recipe {
+            let Some(input) = self.body_input(*owner)? else {
+                return Ok(None);
+            };
+            return semantic_digest(&("incan.checked-native-helper/1", input, declaration.signature().name))
+                .map(Some)
+                .map_err(|why| why.to_string());
+        }
         let OrdinaryRecipe::Checked(address, _) = recipe else {
             return Err("missing generated ordinary frame input".into());
         };
@@ -776,6 +803,23 @@ impl PreparedOrdinaryFrames {
     /// Consume the selected frame and return its product and requests. The body lease ends before the caller
     /// converts or publishes the native product.
     pub fn lower(&mut self, position: usize, demand: NamespaceBodyDemand) -> Result<LoweredFrame, LoweringError> {
+        if let Some(function) = self.lifted.take(position) {
+            return Ok(function);
+        }
+        let owner = self
+            .pending
+            .get(position)
+            .and_then(|frame| match &frame.declaration {
+                Some(OrdinaryRecipe::Lifted { owner, .. }) => Some(*owner),
+                _ => None,
+            })
+            .unwrap_or(position);
+        let product = self.lower_owner(owner, demand)?;
+        self.lifted.partition(owner, position, product).map_err(Into::into)
+    }
+
+    /// Lower the checked scope that owns the requested operation, keeping synthesized outputs with that scope.
+    fn lower_owner(&mut self, position: usize, demand: NamespaceBodyDemand) -> Result<LoweredFrame, LoweringError> {
         let PendingFrame {
             name,
             source,
@@ -792,6 +836,9 @@ impl PreparedOrdinaryFrames {
             OrdinaryRecipe::Checked(address, declaration) => (address, declaration),
             OrdinaryRecipe::Instance(instance) => {
                 return instance.lower(self, source);
+            }
+            OrdinaryRecipe::Lifted { .. } => {
+                return Err("lifted body requested without its selected checked owner".into());
             }
             OrdinaryRecipe::Generated(root) => {
                 return root

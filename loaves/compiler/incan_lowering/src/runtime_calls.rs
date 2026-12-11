@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use incan_lang::lang::builtins::BuiltinFnId;
 use incan_mir_plan_native::{
-    CalleeKind, EnumDeclaration, ExternalFunction, Function, FunctionSlot, SourceSpan, TerminatorKind, source_span,
+    CalleeKind, EnumDeclaration, ExternalFunction, FunctionSlot, SourceSpan, TerminatorKind, source_span,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, CallableTarget, Callee as CheckedCallee, HelperOp,

@@ -11,10 +11,10 @@ use incan_semantics_core::body_ir::{
 use crate::call_arguments::{SlotPolicy, ordered_slot_operands};
 use crate::callable_calls::lower_callable_result;
 use crate::checked_values::{partial_flags, place_read, scalar_place};
+use crate::closure_evaluator::BorrowedArgumentFrame;
 use crate::closure_lifting::synthesize;
 use crate::closures::{
-    borrowed_callable_forwarder, callable_copy_type, callable_signature, closure_arguments, closure_constructor,
-    pointer_forwarder,
+    callable_copy_type, callable_signature, closure_arguments, closure_constructor, pointer_forwarder,
 };
 use crate::computed_statics::unit_operand;
 use crate::frame::{
@@ -490,27 +490,16 @@ fn borrowed_callable_argument(
 ) -> Result<Operand, String> {
     let source = callable_object(builder, callable, signature, span)?;
     let capture = value_type(builder, &source)?;
-    let name = format!(
-        "__incan_borrowed_callable_{}{}",
-        builder.name,
-        builder.helper_site_suffix()
-    );
-    synthesize(
-        builder,
-        borrowed_callable_forwarder(&name, signature, capture.clone(), span)?,
-    );
-    let constructor = format!("{name}_new");
-    let environment = closure_constructor(
-        &constructor,
-        &name,
-        &[capture],
+    let frame = BorrowedArgumentFrame::declare(
+        &builder.name,
+        &builder.helper_site_suffix(),
+        capture,
         signature,
-        false,
         span,
-        false,
-        false,
-        true,
-    );
+    )?;
+    synthesize(builder, frame.evaluator.lower());
+    let environment = frame.constructor.lower();
+    let constructor = environment.name.clone();
     let boxed = temporary(builder, environment.return_type.clone(), span);
     synthesize(builder, environment);
     terminate_call(
