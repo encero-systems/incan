@@ -262,12 +262,11 @@ fn visit_block<'a>(
                 rvalue: Rvalue::Closure { body, .. },
                 ..
             } => {
-                // A closure retains globally unique checked local IDs but owns its control flow.
+                // A lifted closure owns its control flow and keeps the containing frame's checked local IDs.
+                // Its direct native selections must be declared before the lifted evaluator is opened.
                 visit_block(frame, &body.stmts, None, false, &mut false, &mut |statement| {
-                    if matches!(&statement.kind, StatementKind::Call {
-                        callee: Callee::Function(CallableTarget::Named(target)),
-                        ..
-                    } if target.canonical.as_ref().is_some_and(|identity| matches!(identity.origin, SymbolOrigin::RustCrate(_))))
+                    if let StatementKind::Call { callee, args, .. } = &statement.kind
+                        && selected_native_call(callee, args).is_some()
                     {
                         visit(statement);
                     }
@@ -325,6 +324,21 @@ pub(crate) fn native_call(
     destination: Option<&Place>,
     start: usize,
 ) -> Option<NativeCallFacts> {
+    let (target, arguments, receiver) = selected_native_call(callee, args)?;
+    Some(NativeCallFacts {
+        target: target.clone(),
+        arguments: arguments.to_vec(),
+        receiver,
+        result: destination.and_then(whole_slot),
+        start,
+    })
+}
+
+/// Lend a directly selected native declaration and its call-site bindings without copying them during projection.
+fn selected_native_call<'a>(
+    callee: &'a Callee,
+    args: &[ArgumentElement],
+) -> Option<(&'a CanonicalSymbolId, &'a [IncanType], Option<usize>)> {
     let (target, arguments, receiver) = match callee {
         Callee::Function(CallableTarget::Named(call)) => {
             let target = call.canonical.as_ref()?;
@@ -340,13 +354,7 @@ pub(crate) fn native_call(
         Callee::Method(call) => (call.canonical.as_ref()?, &[][..], Some(compiled_receiver(call, args)?)),
         _ => return None,
     };
-    Some(NativeCallFacts {
-        target: target.clone(),
-        arguments: arguments.to_vec(),
-        receiver,
-        result: destination.and_then(whole_slot),
-        start,
-    })
+    Some((target, arguments, receiver))
 }
 
 /// Lend the whole receiver eligible to call a compiled method with its original declaration ABI.
