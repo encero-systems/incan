@@ -44,7 +44,7 @@ pub def checked_manifest(root: Path, generation: int, digest: str, view: str) ->
         Some(text) =>
             lines = text.strip().split("\n")
             if (
-                len(lines) < 4 or lines[0] not in [MANIFEST_SCHEMA, MANAGED_MANIFEST_SCHEMA]
+                len(lines) < 4 or (lines[0] != MANIFEST_SCHEMA and lines[0] != MANAGED_MANIFEST_SCHEMA)
                 or lines[1] != f"generation {generation}"
             ):
                 return Err(failure(StoreFailure.Integrity, path.value, "malformed manifest"))

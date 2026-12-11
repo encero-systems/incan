@@ -71,7 +71,7 @@ pub def settle_all(latest: Snapshot) -> Result[Snapshot, StoreError]:
     mut histories = latest.histories.as_ref().clone()
     mut changed = false
     for name in latest.histories.as_ref().keys():
-        mut state = histories[name]
+        mut state = histories[name].clone()
         retained = available(state, now)
         if len(retained) != len(state.previous):
             state.previous = retained
