@@ -8,11 +8,11 @@
 | --- | --- |
 | `open(path: Path) -> Database` | Describe a disk database at a `std.fs.Path`. |
 | `memory() -> Database` | Create an isolated memory placement. Copies of the descriptor identify that same placement. |
-| `Database.acquire(self) -> Result[Store, DbError]` | Open the store. A missing disk directory is provisioned. An existing directory must identify a supported database format. |
+| `Database.acquire(self) -> Result[Store, DbError]` | Open the store. Relative paths start at the current directory when acquired. A missing disk directory is provisioned. An existing directory must identify a supported database format. |
 | `Database.read(self, view: str = "home") -> ReadScope` | Describe an immutable snapshot acquisition for the named view. |
 | `Database.write(self, view: str = "home") -> WriteScope` | Describe a writer acquisition for the named view. |
 | `Database.transaction(self, view: str = "home") -> TransactionScope` | Describe acquisition of one read/write transaction for the named view. |
-| `ReadScope.acquire(self) -> Result[Snapshot, DbError]` | Acquire the store and pin the selected view. |
+| `ReadScope.acquire(self) -> Result[Snapshot, DbError]` | Acquire the store and pin the selected view. An absent view is read as empty without being registered. |
 | `WriteScope.acquire(self) -> Result[Writer, DbError]` | Acquire the store and select a view for independent writes. |
 | `TransactionScope.acquire(self) -> Result[Transaction, DbError]` | Acquire the store and begin a transaction against its selected view. |
 
@@ -25,6 +25,7 @@
 | `Store.close(mut self) -> None` | Release this handle. Existing snapshots retain their selections. |
 | `Store.family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]` | Bind `T` to a nonempty family name in this store. Family publication is explicit. |
 | `Store.view(self, name: str) -> Result[View, DbError]` | Open a named view, registering an empty view if the name is absent. |
+| `Store.snapshot(self, name: str = "home") -> Result[Snapshot, DbError]` | Read a named view without registering an absent view. |
 | `Store.fork(self, source: Snapshot, name: str) -> Result[View, DbError]` | Register a new view with the exact contents selected by `source`. An existing name returns `db.conflict`. |
 | `View.snapshot(self) -> Result[Snapshot, DbError]` | Pin the published selection at acquisition. |
 | `View.begin(self) -> Result[Transaction, DbError]` | Begin a transaction from the published selection. |
@@ -105,7 +106,7 @@ The methods below use `T with (Reconstruct, Walk)`.
 | `Io` | `db.io` | A host operation failed. |
 | `Indeterminate` | `db.indeterminate` | Publication encountered an I/O failure and its outcome may be unknown. The error carries the transaction identity. |
 | `Codec` | `db.codec` | Crumb refused encoding, decoding or request work. The error retains the typed cause. |
-| `Access` | `db.access` | A parsed claim fails to match the supplied grant. |
+| `Access` | `db.access` | A parsed claim fails to match the supplied grant, or a reference is read through the wrong family or model. |
 
 ## Examples
 

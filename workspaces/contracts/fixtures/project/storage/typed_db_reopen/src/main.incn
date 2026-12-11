@@ -1,4 +1,4 @@
-# behavior: fresh processes read the same typed rows after a compatible rename, reorder and optional addition, and transaction abort leaves the published snapshot unchanged
+# behavior: typed rows survive a compatible model edit and reopen, abort, and acquiring an absent read view
 # fresh-project:
 # cli-commands:
 #   run src/main.incn
@@ -38,10 +38,19 @@ def main() -> Result[None, db.DbError]:
     writer.close()
     store.close()
     # --8<-- [end:write]
+    check_read_scope(database)?
     _ = Path("record-id").write_text(record.identity(), "utf-8", "strict", "").map_err(
         (_) => db.DbError(kind=db.DbFailure.Io, operation="write fixture identity", object="record-id"),
     )?
     println("typed rows agree")
+    return Ok(None)
+
+
+def check_read_scope(database: db.Database) -> Result[None, db.DbError]:
+    """A read scope can see an absent view without registering the view name."""
+    store = database.acquire()?
+    unseen = database.read("preview").acquire()?
+    _ = store.fork(unseen, "preview")?
     return Ok(None)
 
 

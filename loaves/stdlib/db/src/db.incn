@@ -270,6 +270,10 @@ pub model Store:
         ensure_view(selected).map_err((error) => store_error("view", error))?
         return Ok(View.capture(ViewState(root=root, identity=self.identity, placement=self.placement, name=name)))
 
+    pub def snapshot(self, name: str = HOME_VIEW) -> Result[Snapshot, DbError]:
+        """Read a named view without registering the name if the view is absent."""
+        return select_snapshot(self.open_root("snapshot")?, name, self.identity)
+
     pub def fork(self, source: Snapshot, name: str) -> Result[View, DbError]:
         """Create a new view sharing the selected snapshot's immutable pages."""
         root = self.open_root("fork")?
@@ -312,13 +316,14 @@ pub model View:
 
     pub def snapshot(self) -> Result[Snapshot, DbError]:
         """Acquire the immutable selection published for this view."""
-        selected = snapshot_store(self.root, self.name).map_err((error) => store_error("snapshot", error))?
-        return Ok(Snapshot.capture(SnapshotState(selection=Some(selected), identity=self.identity)))
+        return select_snapshot(self.root, self.name, self.identity)
 
     pub def begin(self) -> Result[Transaction, DbError]:
         """Begin a compared transaction on the view's current selection."""
         selected = snapshot_store(self.root, self.name).map_err((error) => store_error("begin", error))?
-        return Ok(Transaction.capture(TransactionState(base=Some(selected), identity=self.identity, placement=self.placement)))
+        return Ok(Transaction.capture(TransactionState(
+            base=Some(selected), identity=self.identity, placement=self.placement,
+        )))
 
 
 model SnapshotState:
@@ -357,7 +362,9 @@ pub model Snapshot:
         _ = self.selected("record identity")?
         return scoped_id(self.identity, family, identity)
 
-    pub def get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]:
+    pub def get[T with (Reconstruct, Walk)](
+        self, family: Family[T], record: RecordId[T],
+    ) -> Result[RecordState[T], DbError]:
         """Read a record and its selected revision under the immutable snapshot."""
         selected = self.selected("get")?
         key = checked_key(self.identity, family, record, "get")?
@@ -401,9 +408,15 @@ pub model ReadScope:
     pub view: str
 
     pub def acquire(self) -> Result[Snapshot, DbError]:
-        """Open the database and retain its selected read snapshot."""
+        """Open the database and retain its selected snapshot without registering a view."""
         store = self.database.acquire()?
-        return store.view(self.view)?.snapshot()
+        return store.snapshot(self.view)
+
+
+def select_snapshot(root: StorePath, name: str, identity: str) -> Result[Snapshot, DbError]:
+    """Capture the store's immutable selection, which can be empty for an absent view."""
+    selected = snapshot_store(root, name).map_err((error) => store_error("snapshot", error))?
+    return Ok(Snapshot.capture(SnapshotState(selection=Some(selected), identity=identity)))
 
 
 pub model WriteScope:
@@ -477,7 +490,11 @@ pub model Writer:
         pending.put(family, record, value)?
         return pending.commit()
 
-    pub def delete[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[CommitReceipt, DbError]:
+    pub def delete[T with (Reconstruct, Walk)](
+        self,
+        family: Family[T],
+        record: RecordId[T],
+    ) -> Result[CommitReceipt, DbError]:
         """Publish one tombstone."""
         mut pending = self.begin()?
         pending.delete(family, record)?
@@ -538,18 +555,31 @@ pub model Transaction:
         self.stage_value(family, record, value, EXPECT_ABSENT)?
         return Ok(record)
 
-    pub def put[T with (Reconstruct, Walk)](mut self, family: Family[T], record: RecordId[T], value: T) -> Result[None, DbError]:
+    pub def put[T with (Reconstruct, Walk)](
+        mut self,
+        family: Family[T],
+        record: RecordId[T],
+        value: T,
+    ) -> Result[None, DbError]:
         """Stage a replacement visible to subsequent reads in this transaction."""
         return self.stage_value(family, record, value, EXPECT_ANY)
 
-    pub def delete[T with (Reconstruct, Walk)](mut self, family: Family[T], record: RecordId[T]) -> Result[None, DbError]:
+    pub def delete[T with (Reconstruct, Walk)](
+        mut self,
+        family: Family[T],
+        record: RecordId[T],
+    ) -> Result[None, DbError]:
         """Stage a tombstone visible to subsequent reads in this transaction."""
         self.admit_family(family)?
         key = checked_key(self.identity, family, record, "delete")?
         self.stage(key, KIND_TOMBSTONE, b"", EXPECT_ANY)
         return Ok(None)
 
-    pub def get[T with (Reconstruct, Walk)](self, family: Family[T], record: RecordId[T]) -> Result[RecordState[T], DbError]:
+    pub def get[T with (Reconstruct, Walk)](
+        self,
+        family: Family[T],
+        record: RecordId[T],
+    ) -> Result[RecordState[T], DbError]:
         """Read staged writes or deletions before the selected base revision."""
         self.admit_family(family)?
         key = checked_key(self.identity, family, record, "get")?
@@ -715,12 +745,18 @@ class RevisionPermit:
             _ => pass
         return Err(failure(DbFailure.Unavailable, "reference", identity))
 
-    pub def verify[T with (Reconstruct, Walk)](self, claim: ReferenceClaim[T], mut budget: Budget) -> Result[None, DbError]:
+    pub def verify[T with (Reconstruct, Walk)](
+        self,
+        claim: ReferenceClaim[T],
+        mut budget: Budget,
+    ) -> Result[None, DbError]:
         """Accept only the grant's exact coordinates through the requested model."""
         budget.charge_elements(5).map_err((error) => codec_error("reconstruct grant", claim.record, error))?
         for size in [len(claim.selector), len(claim.store), len(claim.family), len(claim.record), len(claim.revision)]:
             budget.charge_bytes(size).map_err((error) => codec_error("reconstruct grant", claim.record, error))?
-        selector = model_key(ShapeInfo.of[T](), budget).map_err((error) => codec_error("reconstruct grant", claim.record, error))?
+        selector = model_key(ShapeInfo.of[T](), budget).map_err(
+            (error) => codec_error("reconstruct grant", claim.record, error),
+        )?
         if (
             claim.store != self.coordinates.store or claim.family != self.coordinates.family
             or claim.record != self.coordinates.record or claim.revision != self.coordinates.revision
@@ -769,7 +805,10 @@ pub def read_claim[T with (Reconstruct, Walk)](data: bytes, mut budget: Budget) 
     return decode_claim[T](view, budget).map_err((error) => codec_error("read claim", "", error))
 
 
-def decode_claim[T with (Reconstruct, Walk)](view: MappedView, mut budget: Budget) -> Result[ReferenceClaim[T], CrumbError]:
+def decode_claim[T with (Reconstruct, Walk)](
+    view: MappedView,
+    mut budget: Budget,
+) -> Result[ReferenceClaim[T], CrumbError]:
     """Validate the typed model selector and each coordinate without resolving a stored reference."""
     mut cursor = EncodingCursor.create(view).map_err(as_crumb)?
     header = cursor.take(len(CLAIM_PREFIX), budget).map_err(as_crumb)?
