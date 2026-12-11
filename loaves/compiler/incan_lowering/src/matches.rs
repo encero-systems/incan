@@ -589,7 +589,7 @@ fn lower_structural_match(
     if !numeric_carrier(&source_type)
         && !matches!(
             source_type,
-            PlanType::Bool | PlanType::Unit | PlanType::String | PlanType::Model(..)
+            PlanType::Bool | PlanType::Unit | PlanType::String | PlanType::StrRef | PlanType::Model(..)
         )
         && !is_tuple_type(&source_type)
         && !in_place_list
