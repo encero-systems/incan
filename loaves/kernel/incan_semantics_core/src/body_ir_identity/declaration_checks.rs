@@ -305,6 +305,7 @@ impl BodyIrModule {
     /// also requires specialization even when its trait and method declare no type parameters.
     pub fn body_requires_instantiation(&self, body: &Body) -> bool {
         if !body.type_parameters.is_empty()
+            || body.return_type.contains_self_type()
             || body
                 .locals
                 .first()
