@@ -46,6 +46,14 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame.demands.collection_calls.iter().any(|call| {
+            matches!(&call.kind,
+                CollectionCallKind::Method(method) if method.receiver_index.is_some()
+            )
+        })
+    }) {
+        NominalFrameVersion::IndexedMethods
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .native_calls
@@ -532,7 +540,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                         .and_then(|slot| slot.checked_add(1))
                         .is_none_or(|slot| !demands.storage.taking.contains(&slot))
                 || matches!(&call.kind, CollectionCallKind::Method(method) if method.result.is_some_and(invalid)
-                    || method.inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
+                    || method.receiver_index.iter().chain(&method.inputs).any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
                 || matches!(call.kind, CollectionCallKind::Read {
                     operation: CheckedSequenceRead::Index(CheckedTextInput::Local { slot, .. })
                         | CheckedSequenceRead::BorrowText(CheckedTextInput::Local { slot, .. })

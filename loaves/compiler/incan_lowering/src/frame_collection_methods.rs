@@ -4,7 +4,7 @@ use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_lang::lang::surface::set_methods::SetMethodId;
 use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{Callee, HelperOp, Operand, Statement, StatementKind};
+use incan_semantics_core::body_ir::{Callee, HelperOp, Operand, OwnershipFact, PlaceElem, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::{
     CheckedCollectionMethod, CheckedTextInput, CollectionCallFacts, CollectionCallKind, CollectionMethodFacts,
 };
@@ -14,7 +14,7 @@ use crate::collections::{
     dictionary_method_signature,
 };
 use crate::frame_collection_uses::{
-    checked_collection_fields, checked_text_input, declare_collection_copy, declare_text_input, selected_field_type,
+    checked_collection_fields_in, checked_text_input, declare_collection_copy, declare_text_input, selected_field_type,
 };
 use crate::function_frames::FrameSelection;
 use crate::lists::list_shape;
@@ -64,11 +64,20 @@ pub(crate) fn checked_collection_method(statement: &Statement) -> Option<Collect
         .iter()
         .map(|input| input.as_one().map(checked_text_input))
         .collect::<Option<_>>()?;
+    let (receiver_index, fields) = match read.place.projection.split_last() {
+        Some((PlaceElem::Index(key), fields))
+            if read.fact == OwnershipFact::MutBorrow && method.mutates_indexed_list() =>
+        {
+            (Some(checked_text_input(key)), fields)
+        }
+        _ => (None, read.place.projection.as_slice()),
+    };
     let result = destination.as_ref().and_then(whole_slot);
     Some(CollectionCallFacts {
         local: read.place.local_id()?.index(),
         kind: CollectionCallKind::Method(CollectionMethodFacts {
-            fields: checked_collection_fields(&read.place)?,
+            fields: checked_collection_fields_in(fields)?,
+            receiver_index,
             method,
             inputs,
             result,
@@ -87,7 +96,17 @@ pub(crate) fn declare_collection_method(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
-    let storage = selected_field_type(frame, slot, &call.fields, intrinsics)?;
+    let container = selected_field_type(frame, slot, &call.fields, intrinsics)?;
+    let storage = match call.receiver_index {
+        Some(_) if let Some((leaf, depth)) = list_shape(&container) => crate::lists::list_element(&leaf, depth),
+        Some(_) => {
+            let Ok([_, value]) = <[PlanType; 2]>::try_from(collection_arguments(&container)) else {
+                return Ok(());
+            };
+            value
+        }
+        None => container.clone(),
+    };
     let (declaration, lent_receiver) = match call.method {
         CheckedCollectionMethod::List(method) => {
             let count = call.inputs.len() + 1;
@@ -132,6 +151,11 @@ pub(crate) fn declare_collection_method(
                     }
                 }
             }
+        }
+        if let Some(key) = call.receiver_index {
+            crate::frame_projected_aliases::declare_exclusive_index(
+                frame, &container, key, intrinsics, span, externals,
+            )?;
         }
         externals.push(declaration);
     }

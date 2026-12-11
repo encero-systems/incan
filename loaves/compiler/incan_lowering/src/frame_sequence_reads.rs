@@ -1,7 +1,9 @@
 //! Declare exact reads of checked list, slice, and dictionary storage.
 
 use incan_lang::lang::types::collections::CollectionTypeId;
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, ListLeaf, PlanType, SourceSpan};
+use incan_mir_plan_native::{
+    Callee as NativeCallee, EnumDeclaration, ExternalFunction, ListLeaf, PlanType, SourceSpan,
+};
 use incan_semantics_core::body_ir::{
     Body, Callee, FormatPart, FormatStyle, HelperOp, Operand, OwnershipFact, PlaceElem, Rvalue, Statement,
     StatementKind,
@@ -141,6 +143,7 @@ pub(crate) fn declare_sequence_read(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     let storage = selected_field_type(frame, local, fields, intrinsics)?;
     let storage = sequence_value_storage(storage, operation, span, externals);
@@ -201,12 +204,32 @@ pub(crate) fn declare_sequence_read(
                 } else {
                     externals.push(CollectionPoll::Item(element).declare(&storage, span)?);
                 }
+            } else if matches!(&storage, PlanType::FrozenCollection(name, _) if name == "FrozenList") {
+                declare_frozen_list_index(storage, span, externals, effects)?;
             } else if !borrows_text {
                 declare_dictionary_read(frame, storage, key, intrinsics, span, externals)?;
             }
         }
     }
     Ok(())
+}
+
+/// Prepare the exact snapshot and indexed item of a checked frozen list, then declare its source read conversion.
+pub(crate) fn declare_frozen_list_index(
+    storage: PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<PlanType, String> {
+    let snapshot = crate::list_iteration::frozen_list_snapshot_declaration(storage, span)?;
+    let vector = snapshot.return_type.clone();
+    externals.push(snapshot);
+    let (leaf, depth) = list_shape(&vector).ok_or("checked frozen sequence lost its vector snapshot")?;
+    let element = list_element(&leaf, depth);
+    let result = crate::frozen_plan::frozen_read_type(&element);
+    externals.push(CollectionPoll::Item(element.clone()).declare(&vector, span)?);
+    crate::frozen_plan::declare_frozen_read(&element, &result, span, externals, effects);
+    Ok(result)
 }
 
 /// Match the owned scalar or byte vector materialized before the sequence's native read.

@@ -20,9 +20,11 @@ use crate::method_calls::{owner_fills_slot, owner_identity};
 /// Lend each checked copy at an owned value boundary or an enum payload binding.
 pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain: impl FnMut(OwnedCloneFacts)) {
     let start = statement.span.start;
-    let mut visit = |operand: &Operand, kind| {
+    let mut visit = |operand: &Operand, kind, moving_loan| {
         let Operand::Place(read) = operand else { return };
-        if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) {
+        if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
+            && !(moving_loan && read.fact == OwnershipFact::Move)
+        {
             return;
         }
         let Some(local) = read.place.local_id().map(|local| local.index()) else {
@@ -45,7 +47,7 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
             rvalue: Rvalue::ResultVariant(variant),
             ..
         } if body.returned_view.is_none() => {
-            visit(&variant.payload, OwnedCloneKind::Value);
+            visit(&variant.payload, OwnedCloneKind::Value, false);
         }
         StatementKind::Assign {
             rvalue: Rvalue::Aggregate(AggregateKind::OptionSome, operands),
@@ -54,7 +56,7 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
             if let [operand] = operands.as_slice()
                 && let Some(value) = operand.as_one()
             {
-                visit(value, OwnedCloneKind::Value);
+                visit(value, OwnedCloneKind::Value, false);
             }
         }
         StatementKind::Assign {
@@ -62,7 +64,7 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
             ..
         } => {
             for operand in elements.iter().filter_map(|element| element.as_one()) {
-                visit(operand, OwnedCloneKind::Value);
+                visit(operand, OwnedCloneKind::Value, false);
             }
         }
         StatementKind::Assign {
@@ -72,7 +74,7 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
             || read.fact == OwnershipFact::Borrow
                 && crate::nominal_frames::whole_slot(place).is_some_and(|slot| can_own_nominal(body, slot)) =>
         {
-            visit(operand, OwnedCloneKind::Value);
+            visit(operand, OwnedCloneKind::Value, false);
         }
         StatementKind::Return { value: Some(operand) } if body.returned_view.is_none() => {
             let kind = if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) {
@@ -80,14 +82,20 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
             } else {
                 OwnedCloneKind::Value
             };
-            visit(operand, kind);
+            let moving_loan = matches!(operand, Operand::Place(read) if read.place.projection.is_empty()
+            && read.place.local_id().is_some_and(|local| body.params.iter().any(|parameter| {
+                parameter.local == local
+                    && parameter.input_access != incan_semantics_core::IncanInputAccess::Owned
+                    && (parameter.mutable || parameter.input_access.is_shared())
+            })));
+            visit(operand, kind, moving_loan);
         }
         StatementKind::Assign {
             rvalue: Rvalue::Match { arms, .. },
             ..
         } => {
             for arm in arms {
-                visit_payload_copies(body, &arm.pattern, start, &mut retain);
+                visit_payload_copies(body, &arm.pattern, start, false, &mut retain);
             }
         }
         StatementKind::Assign {
@@ -101,7 +109,7 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
                     && let Operand::Place(read) = operand.as_ref()
                     && read.place.projection.is_empty()
                 {
-                    visit(operand, OwnedCloneKind::DisplayText);
+                    visit(operand, OwnedCloneKind::DisplayText, false);
                 }
             }
         }
@@ -110,11 +118,20 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
 }
 
 /// Retain each nested binding that takes its own copy of a selected pattern payload.
-fn visit_payload_copies(body: &Body, pattern: &Pattern, start: usize, retain: &mut impl FnMut(OwnedCloneFacts)) {
+fn visit_payload_copies(
+    body: &Body,
+    pattern: &Pattern,
+    start: usize,
+    moving_union_payload: bool,
+    retain: &mut impl FnMut(OwnedCloneFacts),
+) {
     match pattern {
         Pattern::Var(binding) => {
             let local = binding.local.index();
-            if matches!(binding.fact, OwnershipFact::Clone | OwnershipFact::Borrow) && can_own_payload(body, local) {
+            if (matches!(binding.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
+                || moving_union_payload && binding.fact == OwnershipFact::Move)
+                && can_own_payload(body, local)
+            {
                 retain(OwnedCloneFacts {
                     local,
                     fields: Vec::new(),
@@ -126,15 +143,19 @@ fn visit_payload_copies(body: &Body, pattern: &Pattern, start: usize, retain: &m
         Pattern::Tuple(fields)
         | Pattern::Enum { fields, .. }
         | Pattern::Result { fields, .. }
-        | Pattern::UnionMember { fields, .. }
         | Pattern::Or(fields) => {
             for field in fields {
-                visit_payload_copies(body, field, start, retain);
+                visit_payload_copies(body, field, start, false, retain);
+            }
+        }
+        Pattern::UnionMember { fields, .. } => {
+            for field in fields {
+                visit_payload_copies(body, field, start, matches!(field, Pattern::Var(_)), retain);
             }
         }
         Pattern::Nominal { fields, .. } => {
             for (_, field) in fields {
-                visit_payload_copies(body, field, start, retain);
+                visit_payload_copies(body, field, start, false, retain);
             }
         }
         _ => {}
@@ -147,7 +168,7 @@ fn can_own_payload(body: &Body, slot: usize) -> bool {
         || body.locals.get(slot).is_some_and(|local| {
             matches!(
                 &local.ty,
-                IncanType::Primitive(IncanPrimitiveType::Str) | IncanType::Tuple(_)
+                IncanType::Primitive(IncanPrimitiveType::Str | IncanPrimitiveType::Bytes) | IncanType::Tuple(_)
             )
         })
 }
@@ -215,9 +236,11 @@ pub(crate) fn declare_copy_carrier(
     }
     match storage {
         PlanType::Model(owner, name) => Some(CalleeKind::CloneModel(owner, name)),
-        PlanType::ModelRef(owner, name) if kind == OwnedCloneKind::Value => Some(CalleeKind::CloneModel(owner, name)),
+        PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) if kind == OwnedCloneKind::Value => {
+            Some(CalleeKind::CloneModel(owner, name))
+        }
         PlanType::Enum(owner, name) => declare_enum_clone(frame, owner, name, span, externals),
-        PlanType::EnumRef(owner, name) if kind == OwnedCloneKind::Value => {
+        PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) if kind == OwnedCloneKind::Value => {
             declare_enum_clone(frame, owner, name, span, externals)
         }
         _ => None,

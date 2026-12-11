@@ -64,6 +64,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::IndexedFieldValue { returned: true, .. } => 41,
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
+        CollectionCallKind::Method(ref method) if method.receiver_index.is_some() => 54,
         CollectionCallKind::Method(ref method) => match method.method {
             CheckedCollectionMethod::List(_) => 13,
             CheckedCollectionMethod::Dictionary(_) => 14,
@@ -149,8 +150,9 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
                 .collect(),
             CollectionCallKind::StoreField { value, .. } => vec![project_text_inputs(value, None)],
             CollectionCallKind::Method(ref method) => method
-                .inputs
+                .receiver_index
                 .iter()
+                .chain(&method.inputs)
                 .map(|&input| project_text_inputs(input, None))
                 .collect(),
             CollectionCallKind::Read {
@@ -369,6 +371,7 @@ pub(super) fn restore_collection_call(
             std::mem::take(&mut selectors),
             std::mem::take(&mut inputs),
             item.take(),
+            false,
         )?),
         16 | 19 if version.has_sequence_reads() && (tag == 16 || version.has_source_boundaries()) => {
             let [entry] = std::mem::take(&mut inputs)
@@ -535,6 +538,14 @@ pub(super) fn restore_collection_call(
             }
             CollectionCallKind::ProjectedReturn(input)
         }
+        54 if version.has_indexed_methods() => CollectionCallKind::Method(restore_collection_method(
+            13,
+            method.take().ok_or("missing namespace indexed collection method")?,
+            std::mem::take(&mut selectors),
+            std::mem::take(&mut inputs),
+            item.take(),
+            true,
+        )?),
         _ => return Err("unknown namespace list operation".into()),
     };
     if comparison_fields.is_some() {
@@ -624,6 +635,7 @@ fn restore_collection_method(
     fields: Vec<FrameFieldRead>,
     inputs: Vec<Cell>,
     result: Option<usize>,
+    indexed: bool,
 ) -> Result<CollectionMethodFacts, String> {
     let method = match tag {
         13 => list_methods::from_str(&name)
@@ -638,7 +650,7 @@ fn restore_collection_method(
         _ => None,
     }
     .ok_or("invalid namespace collection method")?;
-    let inputs = inputs
+    let mut inputs: Vec<_> = inputs
         .into_iter()
         .map(|cell| {
             let (input, extra) = restore_text_inputs(cell)?;
@@ -648,8 +660,17 @@ fn restore_collection_method(
             Ok(input)
         })
         .collect::<Result<_, String>>()?;
+    let receiver_index = if indexed {
+        if inputs.is_empty() || !method.mutates_indexed_list() {
+            return Err("invalid namespace indexed mutable collection receiver".into());
+        }
+        Some(inputs.remove(0))
+    } else {
+        None
+    };
     Ok(CollectionMethodFacts {
         fields,
+        receiver_index,
         method,
         inputs,
         result,

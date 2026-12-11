@@ -504,7 +504,7 @@ pub(crate) fn declare_collection_call(
     }
     if let CollectionCallKind::Read { fields, operation } = &call.kind {
         return crate::frame_sequence_reads::declare_sequence_read(
-            frame, call.local, fields, *operation, intrinsics, span, externals,
+            frame, call.local, fields, *operation, intrinsics, span, externals, effects,
         );
     }
     if let CollectionCallKind::Repeat(payload) = &call.kind {

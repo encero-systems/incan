@@ -37,9 +37,15 @@ pub(crate) fn declare_argument_read(
     effects: &mut Vec<Callee>,
 ) -> Result<ArgumentRead, String> {
     let storage = selected_field_type(frame, slot, &input.fields, intrinsics)?;
+    if matches!(access, CheckedOperandAccess::Index { .. })
+        && matches!(&storage, PlanType::FrozenCollection(name, _) if name == "FrozenList")
+    {
+        let selection = crate::frame_sequence_reads::declare_frozen_list_index(storage, span, externals, effects)?;
+        return Ok(ArgumentRead::Owned(selection));
+    }
     let Some((leaf, depth)) = viewed_list_shape(&storage) else {
         return declare_argument_dictionary(
-            frame, slot, input, access, storage, expected, intrinsics, span, externals,
+            frame, slot, input, access, storage, expected, intrinsics, span, externals, effects,
         );
     };
     let lent_slice = slice_element(&storage).is_some();
@@ -54,6 +60,7 @@ pub(crate) fn declare_argument_read(
                 intrinsics,
                 span,
                 externals,
+                effects,
             )?;
             return Ok(ArgumentRead::Owned(PlanType::List(leaf, depth)));
         }
@@ -73,7 +80,7 @@ pub(crate) fn declare_argument_read(
             return Ok(ArgumentRead::Unselected);
         }
     };
-    declare_sequence_read(frame, slot, &input.fields, read, intrinsics, span, externals)?;
+    declare_sequence_read(frame, slot, &input.fields, read, intrinsics, span, externals, effects)?;
     if lent_slice
         && matches!(element, PlanType::Model(..) | PlanType::Enum(..))
         && let Some(kind) = crate::frame_clone_uses::declare_copy_carrier(
@@ -119,6 +126,7 @@ fn declare_argument_dictionary(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
 ) -> Result<ArgumentRead, String> {
     let (CheckedOperandAccess::Index { key, borrowed }, Ok([_, value])) =
         (access, <[PlanType; 2]>::try_from(collection_arguments(&storage)))
@@ -137,6 +145,7 @@ fn declare_argument_dictionary(
         intrinsics,
         span,
         externals,
+        effects,
     )?;
     Ok(ArgumentRead::Owned(value))
 }

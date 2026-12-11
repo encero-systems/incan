@@ -37,6 +37,7 @@ pub use static_records::{
 mod schema;
 use schema::descriptions;
 
+const INDEXED_METHOD_FRAME_VERSION: &[u8] = b"NSNT\x2d";
 const CALLABLE_INPUT_FRAME_VERSION: &[u8] = b"NSNT\x2c";
 const OWNED_BOUNDARY_FRAME_VERSION: &[u8] = b"NSNT\x2b";
 
@@ -462,11 +463,30 @@ pub enum CheckedCollectionMethod {
     Set(SetMethodId),
 }
 
+impl CheckedCollectionMethod {
+    /// Whether the selected method mutates the vector stored at a checked receiver index.
+    pub fn mutates_indexed_list(self) -> bool {
+        matches!(
+            self,
+            Self::List(
+                ListMethodId::Clear
+                    | ListMethodId::Append
+                    | ListMethodId::Extend
+                    | ListMethodId::Pop
+                    | ListMethodId::Remove
+                    | ListMethodId::Swap
+            )
+        )
+    }
+}
+
 /// One method's checked receiver path and operand materialization.
 #[derive(Debug, PartialEq)]
 pub struct CollectionMethodFacts {
     /// Canonical fields selected from the receiver's local.
     pub fields: Vec<FrameFieldRead>,
+    /// Key of the stored element lent exclusively to a checked mutable sequence method.
+    pub receiver_index: Option<CheckedTextInput>,
     /// Method selected by the checker or by typed membership syntax.
     pub method: CheckedCollectionMethod,
     /// Written inputs after the receiver, in evaluation order.
@@ -673,6 +693,8 @@ pub enum NominalFrameVersion {
     OwnedBoundaries,
     /// Typed locals selected as stateless callable inputs.
     CallableInputs,
+    /// Typed exclusive collection receivers selected by a checked index.
+    IndexedMethods,
 }
 
 impl NominalFrameVersion {
@@ -874,6 +896,11 @@ impl NominalFrameVersion {
         self >= Self::CallableInputs
     }
 
+    /// Does this record retain the checked key that selects an exclusive collection receiver?
+    pub fn has_indexed_methods(self) -> bool {
+        self >= Self::IndexedMethods
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -1009,6 +1036,12 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::IndexedMethods => {
+                prepared_schema!(
+                    IndexedMethods,
+                    "namespace nominal frames with checked indexed collection receivers"
+                )
+            }
             Self::CallableInputs => {
                 prepared_schema!(CallableInputs, "namespace nominal frames with checked callable inputs")
             }
@@ -1071,6 +1104,7 @@ impl NominalFrameVersion {
             Self::CheckedPayloads => CHECKED_PAYLOAD_FRAME_VERSION,
             Self::OwnedBoundaries => OWNED_BOUNDARY_FRAME_VERSION,
             Self::CallableInputs => CALLABLE_INPUT_FRAME_VERSION,
+            Self::IndexedMethods => INDEXED_METHOD_FRAME_VERSION,
         }
     }
 }
@@ -1091,7 +1125,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(CALLABLE_INPUT_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(INDEXED_METHOD_FRAME_VERSION) {
+        (NominalFrameVersion::IndexedMethods, row)
+    } else if let Some(row) = encoded.strip_prefix(CALLABLE_INPUT_FRAME_VERSION) {
         (NominalFrameVersion::CallableInputs, row)
     } else if let Some(row) = encoded.strip_prefix(OWNED_BOUNDARY_FRAME_VERSION) {
         (NominalFrameVersion::OwnedBoundaries, row)
