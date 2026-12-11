@@ -40,6 +40,7 @@ impl TypeChecker {
     }
 
     /// Keep a selected receiver method's result in the same lexical settlement used for a source function.
+    /// Decorator factories infer from their decorated declaration and have no lexical result group.
     pub(in crate::typechecker) fn retain_open_source_method(
         &mut self,
         method: &MethodInfo,
@@ -58,6 +59,7 @@ impl TypeChecker {
         let names = &method.type_params;
         if method.is_async
             || method.receiver.is_none()
+            || self.body_ir_decorator_factory_span == Some(span)
             || method
                 .type_param_bound_details
                 .values()

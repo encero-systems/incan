@@ -166,14 +166,16 @@ impl Builder<'_> {
                 && self.checker.is_clone_type(&capture.ty)
                 && !self.checker.type_holds_borrow(&capture.ty)
                 && !self.checker.type_holds_native_loan(&capture.ty);
-            let copies_value = self.copy_value(&capture.ty) || (project_owned_captures && can_snapshot);
-            let transfers_capture = transfers.contains(&identity);
+            // A Copy capture can read through a loan into the new environment without transferring its source.
+            let copies_value = !capture.writes
+                && (self.copy_value(&capture.ty) || (!retained_place && project_owned_captures && can_snapshot));
+            let transfers_capture = !copies_value && transfers.contains(&identity);
             if transfers_capture && retained_place {
                 return Err(refuse(
                     "an owning closure capture cannot transfer from a borrowed place",
                 ));
             }
-            if (copies_value || transfers_capture) && !retained_place {
+            if copies_value || transfers_capture {
                 let access = if transfers_capture {
                     self.constrained.insert(path.place.root.clone());
                     consumes_environment = true;

@@ -17,6 +17,11 @@ impl Builder<'_> {
         span: Span,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        // A nonreturning initializer evaluates its operands but never initializes or borrows the target.
+        if self.checker.type_info.expr_type(assignment.value.span) == Some(&ResolvedType::Never) {
+            self.expression(&assignment.value, incoming, false)?;
+            return Ok(Vec::new());
+        }
         // The checker records the checked value type for a discard without introducing a symbol.
         if assignment.name == "_" && self.checker.type_info.assignment_binding_type(span).is_some() {
             let value = &assignment.value;

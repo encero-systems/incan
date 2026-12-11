@@ -2,7 +2,7 @@
 
 use super::{
     CallArg, CollectionTypeId, Expr, HelperOp, MethodCallSite, ResolvedType, SEMAPHORE_ACQUIRE_ERROR_TYPE_NAME,
-    SEMAPHORE_PERMIT_TYPE_NAME, StringMethodId, SurfaceTypeId, TypeChecker, bytes_methods, collection_type_id,
+    SEMAPHORE_PERMIT_TYPE_NAME, StringMethodId, SurfaceTypeId, TraitId, TypeChecker, bytes_methods, collection_type_id,
     dict_methods, errors, float_methods, frozen_bytes_methods, frozen_dict_methods, frozen_list_methods,
     frozen_set_methods, generator_ty, is_frozen_bytes, is_frozen_str, iterator_methods, list_methods, list_ty,
     option_methods, option_ty, result_methods, runtime_string_method_identity_and_return, set_methods,
@@ -395,10 +395,16 @@ impl TypeChecker {
         Some(match list_methods::from_str(call.method)? {
             list_methods::ListMethodId::Append => {
                 let argument_ty = arg_types.first().unwrap_or(&element);
-                // A method result can carry the declaration's TypeVar for a binder that the local list
-                // annotation represents as a scoped placeholder. Use the store's spelling of the same binder.
-                let clone_ty = match self.generic_placeholder_name(&element) {
-                    Some(binder) if self.generic_placeholder_name(argument_ty) == Some(binder) => &element,
+                // A reference can be Copy while the element it supplies cannot. Validate the stored element at
+                // that boundary, and keep the list annotation's spelling for a scoped generic binder.
+                let clone_ty = match argument_ty {
+                    ResolvedType::Ref(_) | ResolvedType::RefMut(_) => &element,
+                    _ if self
+                        .generic_placeholder_name(&element)
+                        .is_some_and(|binder| self.generic_placeholder_name(argument_ty) == Some(binder)) =>
+                    {
+                        &element
+                    }
                     _ => argument_ty,
                 };
                 if let Some(argument) = arg_types.first()
@@ -422,7 +428,13 @@ impl TypeChecker {
                     _ => None,
                 };
                 let fresh = value.is_some_and(|value| self.is_fresh_value(value));
-                if !fresh && !self.is_copy_type(clone_ty) && !self.is_clone_type(clone_ty) {
+                if !fresh
+                    && !self.is_copy_type(clone_ty)
+                    && !self.generic_placeholder_name(clone_ty).map_or_else(
+                        || self.is_clone_type(clone_ty),
+                        |binder| self.active_type_param_has_builtin_bound(binder, TraitId::Clone),
+                    )
+                {
                     let element = self.diagnostic_source_type(clone_ty);
                     if !value.is_some_and(|value| self.retain_appended_binding(call.span, value, &element)) {
                         self.errors

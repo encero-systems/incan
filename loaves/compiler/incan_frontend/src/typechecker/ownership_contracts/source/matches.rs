@@ -83,7 +83,9 @@ impl Builder<'_> {
             return Ok(edges);
         }
         let (unmatched, source) = self.match_source(value, incoming, true)?;
-        if !self.prospective && matches!(&source, MatchSource::Ordinary(source) if source.loans.is_empty()) {
+        if !self.prospective
+            && matches!(&source, MatchSource::Ordinary(source) if source.loans.is_empty() && !source.in_place)
+        {
             self.require_source_profile(Unavailable {
                 span: pattern.span,
                 reason: "pattern condition dependency".into(),
@@ -210,8 +212,8 @@ impl Builder<'_> {
                 span: pattern.span,
                 reason: "missing checked match binding".into(),
             })?;
-        incoming = self.initialize_pattern_binding(&binding, pattern.span, fresh, incoming)?;
         let Some(place) = &source.place else {
+            incoming = self.initialize_pattern_binding(&binding, pattern.span, fresh, incoming)?;
             Self::stage_pattern_dependencies(arm, binding, source.loans, pattern.span)?;
             return Ok(incoming);
         };
@@ -225,7 +227,7 @@ impl Builder<'_> {
             },
             binding_span,
         );
-        if self.prospective && source.in_place && self.binding_is_writable(pattern.span, name) {
+        if source.in_place && self.binding_is_writable(pattern.span, name) {
             let loan = self.call_loan(place.clone(), true, true, pattern.span);
             let path = Path {
                 place: place.place.clone(),
@@ -235,6 +237,7 @@ impl Builder<'_> {
             arm.aliases.push(binding);
             return Ok(self.event(incoming, Event::Borrow(loan), pattern.span));
         }
+        incoming = self.initialize_pattern_binding(&binding, pattern.span, fresh, incoming)?;
         let ty = self.checker.type_info.expr_type(pattern.span).ok_or(Unavailable {
             span: pattern.span,
             reason: "pattern binding has no checked type".into(),
@@ -519,7 +522,14 @@ impl Builder<'_> {
             let (evaluated, loans) = self.evaluate_native_result(scrutinee, &relation, incoming)?;
             return Ok((evaluated, MatchSource::Native(loans, payload)));
         }
-        if condition || self.prospective || self.pattern_subject_retains_loans(scrutinee)? {
+        if condition
+            || self.prospective
+            || self
+                .checker
+                .type_info
+                .match_scrutinee_is_changed_in_place(scrutinee.span)
+            || self.pattern_subject_retains_loans(scrutinee)?
+        {
             let (evaluated, source) = self.pattern_source(scrutinee, incoming)?;
             return Ok((evaluated, MatchSource::Ordinary(source)));
         }

@@ -122,6 +122,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                         || !expected_ty.abi_v0_facts().ownership.is_trivially_copy())
                 {
                     fact = bir::OwnershipFact::MutBorrow;
+                    // The native matcher binds the arm local to this payload. Descendant aliases authenticate
+                    // against the same source place without lowering the pattern projection a second time.
+                    let source = self.indexed_alias_source(place).into_owned();
+                    self.indexed_alias_sources.insert(local, source);
                 }
                 bir::Pattern::Var(bir::PatternBinding { local, fact, last_use })
             }

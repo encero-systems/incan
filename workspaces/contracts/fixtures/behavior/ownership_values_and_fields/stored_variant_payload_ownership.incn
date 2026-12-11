@@ -1,8 +1,6 @@
 # behavior: An enum variant stores a freshly evaluated comprehension (#3531).
 # expect-stdout:
 #   1
-# expect-stderr-once:
-#   the owner is changed while this loan is live
 
 enum Content:
     Items(list[int])

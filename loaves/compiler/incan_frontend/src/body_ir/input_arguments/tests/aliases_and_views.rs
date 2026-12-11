@@ -235,6 +235,25 @@ const ALIASES_AND_VIEWS_STAGED_CASES: &[SourceRow<bir::BodyIrModule>] = &[
             Ok(())
         },
     },
+    SourceRow {
+        name: "writable_payload_and_ordinary_aliases_keep_their_sources",
+        source: "model Counter:\n    value: Option[int]\n\nmodel Cell:\n    count: int\n\ndef pattern_path() -> None:\n    mut counter = Counter(value=Some(6))\n    if let Some(mut value) = counter.value:\n        let original = value\n        value = original + 1\n        println(value)\n    println(counter.value.unwrap_or(0))\n\ndef option_view() -> None:\n    mut cell: Option[Cell] = Some(Cell(count=7))\n    seed = 1\n    let step = seed\n    match cell.as_mut():\n        Some(value) =>\n            value.count += step\n            println(value.count)\n        None => pass\n",
+        check: |_source, module| {
+            for name in ["pattern_path", "option_view"] {
+                let body = module
+                    .bodies
+                    .iter()
+                    .find(|body| body.name == name)
+                    .ok_or("missing body")?;
+                assert!(
+                    body.first_representation_gap().is_none(),
+                    "{name}: {:?}",
+                    body.first_representation_gap()
+                );
+            }
+            Ok(())
+        },
+    },
 ];
 
 #[test]

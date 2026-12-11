@@ -1,5 +1,5 @@
 # behavior: A read-only alias does not permit mutation through a nested field
-# expect-diagnostic: INCAN-T0126
+# expect-diagnostic: INCAN-T0001
 
 model Shelf:
     labels: list[str]

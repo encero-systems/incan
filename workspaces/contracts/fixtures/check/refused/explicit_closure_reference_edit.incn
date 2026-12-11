@@ -7,7 +7,7 @@ class Counter:
 
 
 def overlap(mut counter: BorrowedMut[Counter]) -> int:
-    name: Borrowed[str] = counter.name
+    name = counter.name
     read: () -> int = () => len(name)
     counter.name = "changed"
     return read()

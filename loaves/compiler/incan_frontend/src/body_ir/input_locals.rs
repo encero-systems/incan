@@ -199,8 +199,8 @@ impl BodyBuilder<'_, '_> {
         local
     }
 
-    /// Resolve a retained reference back to its authenticated path for proof checks only. The executable place
-    /// keeps the reference, so following a derived alias never evaluates the original key again.
+    /// Resolve a retained reference or writable pattern local to its authenticated path for proof checks only.
+    /// The executable place keeps its existing binding, so a derived alias never repeats the original selection.
     pub(super) fn indexed_alias_source<'place>(&'place self, place: &'place bir::Place) -> Cow<'place, bir::Place> {
         if let Some(source) = place.local_id().and_then(|id| self.indexed_alias_sources.get(&id)) {
             let tail = match place.projection.as_slice() {
