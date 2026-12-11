@@ -15,6 +15,7 @@ from observation import trace
 from rust_macro_inputs import MacroArtifacts, extern_paths, macro_artifacts, macro_source_reach
 from rust_target import decoded, run_text
 from scratch import scratch_directory
+from target_selection import build_host
 from toolchain import Toolchain, load_toolchain
 from unit_freshness import fingerprint
 
@@ -84,8 +85,12 @@ pub def capture_selected_macro_compiler(
                 path = argument[len(option):]
                 if path.startswith("/") and Path(path).is_file():
                     execution.append(path)
-    if len(execution) == 1 and links_executable(arguments):
-        execution.extend(select_host_linker(command, toolchain.sysroot, unit_driver)?)
+    if links_executable(arguments):
+        if len(execution) == 1:
+            execution.extend(select_host_linker(command, toolchain.sysroot, unit_driver)?)
+        objcopy = Path(toolchain.sysroot).joinpath(f"lib/rustlib/{build_host()}/bin/rust-objcopy")
+        if objcopy.is_file():
+            execution.append(objcopy.0)
     if unit_driver:
         # The installed driver verifies the exact rustc even when its optional proof needs refreshing.
         execution.append(Path(toolchain.sysroot).joinpath("bin/rustc").0)
