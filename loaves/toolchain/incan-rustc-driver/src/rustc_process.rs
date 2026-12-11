@@ -92,9 +92,9 @@ pub(crate) struct RustcHandoff {
     /// The pre-expansion compiler's native reach. Only the selected process may handle this packet.
     #[serde(skip)]
     pub(crate) macro_reach: Option<NativeMacroReach>,
-    /// A contained development compiler can publish carriers through its Oven owner, which checks their digests.
+    /// Exact immutable carriers named in the worker's read grant.
     #[serde(skip)]
-    pub(crate) carrier_placement: Option<crate::native_shared::CarrierPlacement>,
+    pub(crate) admitted_carriers: Option<Vec<(String, PathBuf)>>,
 }
 
 /// Share a plan or facade table during local compilation and write its ordinary value when handing it off.
@@ -136,6 +136,12 @@ impl RustcHandoff {
             .plan_record_products
             .as_ref()
             .map(|products| products.root.join(crate::adapter::PREDECESSOR_LOCATOR));
+        let admitted_objects = self.admitted_carriers.as_ref().and_then(|_| {
+            previous_link
+                .as_ref()
+                .and_then(|locator| locator.parent()?.parent())
+                .map(|inputs| inputs.join("objects"))
+        });
         let defer = crate::adapter::compile(
             Arc::clone(&self.plan),
             &self.crate_name,
@@ -156,7 +162,8 @@ impl RustcHandoff {
             self.captured_sources.clone(),
             std::mem::take(&mut self.captured_texts),
             contained,
-            self.carrier_placement.as_ref(),
+            self.admitted_carriers.take(),
+            admitted_objects.as_deref(),
         )
         .map_err(|error| error.to_string())?;
         drop(native);
@@ -229,7 +236,11 @@ impl RustcHandoff {
 
     /// Write the handoff beside its output, encoded straight into the file without a whole-plan buffer, and return
     /// its path for the caller that runs it.
-    pub(crate) fn hand_off(mut self, timing: &mut Timing) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    pub(crate) fn hand_off(
+        mut self,
+        identity: &DriverIdentity,
+        timing: &mut Timing,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::write_rustc_handoff",
         )
@@ -242,7 +253,7 @@ impl RustcHandoff {
                 if timing.observes_handoff() {
                     self.record_packet("writer", &path, proof);
                 }
-                self.write_macro_selection(&path, proof.1)
+                self.write_macro_selection(&path, proof.1, identity)
             })
         } else {
             write(&self, &path)
@@ -257,13 +268,40 @@ impl RustcHandoff {
     }
 
     /// Bind the native reach to the original packet bytes. Oven consumes this small receipt without decoding MIR.
-    fn write_macro_selection(&self, packet: &Path, digest: [u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
+    fn write_macro_selection(
+        &self,
+        packet: &Path,
+        digest: [u8; 32],
+        identity: &DriverIdentity,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let Some(reach) = &self.macro_reach else {
             return Ok(());
         };
         let records = self.plan_record_products.as_ref().map(|product| &product.root);
+        let carrier_request = self.shared_store.as_deref().map(|store| {
+            crate::native_shared::governed::for_program(
+                crate::native_crates::native_roots(&self.plan),
+                self.kind == UnitKind::Test,
+                &self.externs,
+                &self.dependency_search_paths,
+                &self.installed,
+                store,
+                &self.sysroot,
+            )
+        });
+        let carrier_selection = carrier_request
+            .as_ref()
+            .map(|request| request.select(identity))
+            .transpose()?;
+        let carrier_request = carrier_request.filter(|_| {
+            carrier_selection
+                .as_ref()
+                .is_some_and(crate::native_shared::governed::Selection::needs_producer)
+        });
         let receipt = serde_json::json!({
             "schema": "incan.oven.native-macro-reach/1",
+            "carrier_request": carrier_request,
+            "carrier_selection": carrier_selection,
             "packet_digest": hex::encode(digest),
             "artifacts": reach.artifacts,
             "macros": reach.macros,
@@ -386,7 +424,7 @@ fn compile_packet(
                 Ok(Some(deferred)) => {
                     let mut digest = PlanDigest::new(std::io::sink());
                     std::io::copy(&mut File::open(path)?, &mut digest)?;
-                    deferred.write_macro_selection(path, digest.finish().1)
+                    deferred.write_macro_selection(path, digest.finish().1, &identity)
                 }
                 result => {
                     std::fs::remove_file(path)?;
@@ -406,14 +444,47 @@ impl RustcHandoff {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let inputs = exchange.join("in");
         let outputs = exchange.join("out");
-        if let Some(store) = self.shared_store.take() {
-            let scratch = outputs.join("cache/carriers");
-            self.carrier_placement = Some(crate::native_shared::CarrierPlacement {
-                scratch: scratch.clone(),
-                published: self.installed.store.take().unwrap_or(store),
-            });
-            self.installed.store = Some(scratch);
-            self.shared_store = Some(outputs.join("cache/objects"));
+        if let Some(published) = self.shared_store.take() {
+            self.admitted_carriers = Some(serde_json::from_reader(File::open(
+                inputs.join("native-carriers.json"),
+            )?)?);
+            self.installed.store = None;
+            let prefix = outputs.join("cache/objects");
+            let destination = published.strip_prefix("/")?;
+            self.shared_store = Some(prefix.join(destination));
+            self.rustc_args.push(format!(
+                "-Clink-arg={}{}",
+                crate::adapter::stable_link::ADMITTED_OBJECTS_ARGUMENT,
+                inputs.join("objects").display(),
+            ));
+            if cfg!(target_os = "macos") {
+                self.rustc_args.push(format!(
+                    "-Clink-arg={}{}",
+                    crate::adapter::stable_link::DEBUG_MAP_PREFIX_ARGUMENT,
+                    prefix.display(),
+                ));
+            } else if cfg!(target_os = "linux") {
+                let linker = crate::adapter::development_linker()?;
+                let cc = self
+                    .installed
+                    .tools
+                    .first()
+                    .ok_or("governed development link has no selected C driver")?;
+                self.rustc_args.extend([
+                    format!("-Clinker={}", linker.display()),
+                    "-Clinker-flavor=gcc".into(),
+                    format!(
+                        "-Clink-arg={}{}",
+                        crate::adapter::stable_link::NATIVE_LINKER_ARGUMENT,
+                        cc.display()
+                    ),
+                    format!(
+                        "-Clink-arg={}{}",
+                        crate::adapter::stable_link::STORE_ARGUMENT,
+                        prefix.join(destination).display(),
+                    ),
+                ]);
+            }
         }
         self.output = outputs
             .join("products")
@@ -501,7 +572,7 @@ mod tests {
             captured_texts: BTreeMap::new(),
             compact_definitions: None,
             macro_reach: None,
-            carrier_placement: None,
+            admitted_carriers: None,
         }
     }
 

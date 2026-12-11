@@ -17,6 +17,14 @@ pub fn read_value(_: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn restricted(_: TokenStream) -> TokenStream {
     let owner = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let input = owner.join("value.txt");
+    let request = std::fs::read_to_string(&input).unwrap_or_else(|error| panic!("{}: {error}", input.display()));
+    if let Some(directory) = request.trim().strip_prefix("directory:") {
+        match std::fs::read_dir(directory) {
+            Ok(_) => panic!("{directory}: read succeeded"),
+            Err(error) => panic!("{directory}: {error}"),
+        }
+    }
     let home = owner.join("../fixture-home/profile.txt");
     assert!(matches!(std::fs::read_to_string(home), Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
     assert!(matches!(TcpStream::connect("127.0.0.1:9"), Err(error) if error.kind() == io::ErrorKind::PermissionDenied));

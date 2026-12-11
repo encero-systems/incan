@@ -39,6 +39,46 @@ def check_native_macro_load(incan: str, project: Path, header: Header, trace: Pa
     return Ok([])
 
 
+pub def compare_external_macro_reach(
+    incan: str, project: Path, command: list[str], header: Header,
+) -> Result[list[str], str]:
+    """The normal macro succeeds, then the same compiler refuses both undeclared shared store paths."""
+    first = invoke(incan, command, project)?
+    failures = compare("interop", header, first, project)
+    if len(failures) > 0:
+        return Ok(failures + [first.stderr])
+    home = Path(get_or("INCAN_HOME", Path(get_or("HOME", "")).joinpath(".incan").0))
+    isolated = io_result(TemporaryDirectory.try_new())?
+    selected = isolated.path().joinpath("home")
+    make_directory(selected.joinpath("owners"))?
+    io_result(selected.joinpath("toolchains").symlink_to(home.joinpath("toolchains")))?
+    bakery = isolated.path().joinpath("bakery")
+    settings = [f"INCAN_HOME={selected.0}", f"INCAN_BAKERY={bakery.0}"]
+    marker = project.joinpath("consumer/value.txt")
+    original = read(marker)?
+    refused = refuse_shared_stores(incan, project, command, settings, marker, [
+        selected.joinpath("cache/native-shared"), bakery.joinpath("native-shared/link-inputs/sha256"),
+    ])
+    write(marker, original)?
+    refused?
+    return Ok([])
+
+
+def refuse_shared_stores(
+    incan: str, project: Path, command: list[str], settings: list[str], marker: Path, stores: list[Path],
+) -> Result[None, str]:
+    """Name sandbox-visible store locations in the fixture without granting the directories themselves."""
+    for store in stores:
+        make_directory(store)?
+        write(marker, f"directory:{store.0}\n")?
+        result = invoke(incan, command, project, settings)?
+        stderr = result.stderr.lower()
+        denied = "denied" in stderr or "not permitted" in stderr
+        if result.code != Some(1) or store.0 not in result.stderr or not denied:
+            return Err(f"the macro did not identify the denied read of {store.0}: {result.stderr}")
+    return Ok(None)
+
+
 pub def compare_macro_reach(incan: str, project: Path, command: list[str], header: Header) -> Result[list[str], str]:
     """
     Check the macro consumer through its normal entry point.

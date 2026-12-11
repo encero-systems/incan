@@ -1,0 +1,91 @@
+"""Select the exact ELF loaders that Linux needs to start a governed compiler and its link tools."""
+
+from rust::std::env::consts import OS
+from std.fs import File, Path
+from pub::incan_platform.error_text import io_result
+
+
+pub def compiler_executables(reads: list[str], programs: list[str]) -> Result[list[str], str]:
+    """
+    Return the selected executable closure. Linux also checks execute permission on each ELF interpreter.
+    Only interpreters already readable under the selected runtime grant can enter that closure.
+    """
+    if OS != "linux":
+        return Ok(programs)
+    mut selected = set(programs)
+    for program in programs:
+        if let Some(loader) = elf_interpreter(Path(program))?:
+            physical = io_result(loader.resolve())?
+            if not loader_readable(physical, reads)?:
+                return Err(f"ELF interpreter for {program} is outside the compiler runtime grant: {physical.0}")
+            selected.add(physical.0)
+    return Ok(sorted(list(selected)))
+
+
+def loader_readable(loader: Path, reads: list[str]) -> Result[bool, str]:
+    """The executable's loader may use only the already selected host libraries or pinned sysroot."""
+    for name in reads:
+        path = Path(name)
+        if path.exists():
+            granted = io_result(path.resolve())?
+            if granted.0 == loader.0 or (granted.is_dir() and loader.0.startswith(granted.0 + "/")):
+                return Ok(true)
+    return Ok(false)
+
+
+def elf_interpreter(program: Path) -> Result[Option[Path], str]:
+    """Read the bounded program-header table of a native 64-bit little-endian ELF executable."""
+    file = io_result(program.open("rb"))?
+    length = io_result(file.seek(0, 2))?
+    if length < 4:
+        return Ok(None)
+    _ = io_result(file.seek(0, 0))?
+    if io_result(file.read_exact(4))? != b"\x7fELF":
+        return Ok(None)
+    format = io_result(file.read_exact(2))?
+    if format != b"\x02\x01" or length < 64:
+        return Err(f"unsupported native ELF header: {program.0}")
+    _ = io_result(file.seek(0, 0))?
+    header = io_result(file.read_exact(64))?
+    offset = little_integer(header[32:40])?
+    entry_size = little_integer(header[54:56])?
+    count = little_integer(header[56:58])?
+    if entry_size != 56 or entry_size * count > length or offset > length - entry_size * count:
+        return Err(f"invalid ELF program-header table: {program.0}")
+    for index in range(count):
+        entry = offset + index * entry_size
+        _ = io_result(file.seek(entry, 0))?
+        kind = little_integer(io_result(file.read_exact(4))?)?
+        if kind == 3:
+            return interpreter_path(file, length, entry, program)
+    return Ok(None)
+
+
+def interpreter_path(file: File, length: int, entry: int, program: Path) -> Result[Option[Path], str]:
+    """Decode the single NUL-terminated absolute path in the selected PT_INTERP segment."""
+    _ = io_result(file.seek(entry, 0))?
+    header = io_result(file.read_exact(56))?
+    offset = little_integer(header[8:16])?
+    size = little_integer(header[32:40])?
+    if size < 2 or size > 4096 or size > length or offset > length - size:
+        return Err(f"invalid ELF interpreter segment: {program.0}")
+    _ = io_result(file.seek(offset, 0))?
+    name = io_result(file.read_exact(size))?
+    if name[:1] != b"/" or name[size - 1:] != b"\0":
+        return Err(f"invalid ELF interpreter path: {program.0}")
+    path = name[:size - 1]
+    for octet in path:
+        if int(octet) == 0:
+            return Err(f"invalid ELF interpreter path: {program.0}")
+    text = path.decode("utf-8", "strict").map_err((error) => str(error))?
+    return Ok(Some(Path(text)))
+
+
+def little_integer(field: bytes) -> Result[int, str]:
+    """Decode a bounded ELF field without overflowing the signed file-position type."""
+    if len(field) == 8 and int(field[7]) >= 128:
+        return Err("ELF field exceeds the supported file size")
+    mut value = 0
+    for index in range(len(field)):
+        value = value * 256 + int(field[len(field) - 1 - index])
+    return Ok(value)

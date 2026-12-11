@@ -28,7 +28,7 @@ from run import Outcome, clear_trace, invoke, set_case_jobs, set_timeout, trace_
 from formatting import compare_format
 from graph import compare_graph
 from check_edits import compare_check_edits
-from macro_reach import compare_macro_reach, compare_native_macro_load
+from macro_reach import compare_external_macro_reach, compare_macro_reach, compare_native_macro_load
 from cli import compare_cli
 from batch import run_batches, run_separate
 from group_hints import hint_path
@@ -836,6 +836,10 @@ def case_failures(
             Ok(found) => failures = found
     elif fixture.family == "graph":
         match compare_graph(incan, project, header, mixed_receipt=fixture.case_name() == "graph/rust/mixed_receipt"):
+            Err(reason) => failures.append(reason)
+            Ok(found) => failures = found
+    elif fixture.case_name() == "interop/macro_containment/external_channels":
+        match compare_external_macro_reach(incan, project, command(fixture, header), header):
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     elif fixture.case_name() == "interop/macro_containment/declared_read":

@@ -92,14 +92,7 @@ impl MixedCompiler {
         if let Some(dependencies) = &inputs.source.dependencies {
             args.push(format!("--emit=link,dep-info={}", dependencies.display()));
         }
-        super::append_native_linkage(
-            &mut args,
-            &[],
-            inputs.identity,
-            None,
-            inputs.access.links_sysroot(),
-            None,
-        )?;
+        super::append_native_linkage(&mut args, &[], inputs.identity, None, inputs.access.links_sysroot())?;
         Ok(Self {
             args,
             scope,

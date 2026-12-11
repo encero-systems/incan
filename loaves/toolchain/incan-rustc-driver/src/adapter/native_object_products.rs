@@ -33,6 +33,7 @@ impl<'a> LinkCapture<'a> {
         environment: Option<(&'a PrivateOutput, &'a Path)>,
         arguments: &mut Vec<String>,
         locator: Option<&Path>,
+        admitted: Option<&Path>,
     ) -> Option<Self> {
         let (held, native_store) = environment?;
         let incremental = held.session.as_deref()?;
@@ -47,7 +48,11 @@ impl<'a> LinkCapture<'a> {
             metadata.ino(),
             receipt.path().display(),
         ));
-        let previous = previous(locator, native_store, incremental);
+        let selected = match admitted {
+            Some(root) => read_admitted(root).map(SelectedLink::Canonical),
+            None => locator.and_then(|path| read_previous(path, native_store)),
+        };
+        let previous = previous(selected, native_store, incremental, admitted);
         Some(Self {
             receipt,
             native_store,
@@ -112,10 +117,15 @@ enum SelectedLink {
 }
 
 /// Read only the earlier product independently admitted by Oven, while the current native holder owns the session.
-fn previous(locator: Option<&Path>, native_store: &Path, incremental: &Path) -> BTreeMap<String, PreviousObject> {
-    match locator.and_then(|path| read_previous(path, native_store)) {
+fn previous(
+    selected: Option<SelectedLink>,
+    native_store: &Path,
+    incremental: &Path,
+    admitted: Option<&Path>,
+) -> BTreeMap<String, PreviousObject> {
+    match selected {
         Some(SelectedLink::Canonical(link)) if link.format == FORMAT => {
-            canonical_products(link, native_store, incremental)
+            canonical_products(link, admitted.unwrap_or(native_store), incremental, native_store)
         }
         Some(SelectedLink::Legacy(link)) if link.format == LEGACY_FORMAT => {
             legacy_products(link, native_store, incremental)
@@ -155,6 +165,7 @@ fn canonical_products(
     selected: StoredLink,
     native_store: &Path,
     incremental: &Path,
+    memo_store: &Path,
 ) -> BTreeMap<String, PreviousObject> {
     let mut prior = BTreeMap::new();
     let sessions = finalized_sessions(incremental);
@@ -164,7 +175,7 @@ fn canonical_products(
         else {
             continue;
         };
-        let Some(metadata) = canonical_slot(&sessions, native_store, &product) else {
+        let Some(metadata) = canonical_slot(&sessions, memo_store, &product) else {
             continue;
         };
         let record = PreviousObject {
@@ -221,6 +232,11 @@ fn finalized_sessions(incremental: &Path) -> Vec<PathBuf> {
     }
     sessions.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
     sessions
+}
+
+/// Open the exact selected slots Oven staged inside this worker's read-only exchange.
+fn read_admitted(root: &Path) -> Option<StoredLink> {
+    serde_json::from_slice(&read_regular(&root.join(PREDECESSOR_LOCATOR), PRODUCT_LIMIT)?).ok()
 }
 
 /// Resolve only the named CAS member, and admit it by the independent selected publication's digest.
@@ -518,7 +534,7 @@ mod tests {
         /// Admit the same published witness from a new lookup and check any selected content path.
         fn reusable(&self, witness: &[u8]) -> Result<usize, Box<dyn std::error::Error>> {
             let stored: StoredLink = serde_json::from_slice(witness)?;
-            let prior = canonical_products(stored, &self.store, &self.incremental);
+            let prior = canonical_products(stored, &self.store, &self.incremental, &self.store);
             if let Some(saved) = prior.get("regular") {
                 assert_eq!(
                     saved.selected,

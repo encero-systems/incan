@@ -192,6 +192,9 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--resident") => worker::serve(&args[1..]),
         Some("--unit") => frontend::compile(&args[1..]),
         Some("--rustc-handoff") => rustc_process::serve(&args[1..]),
+        Some("--select-native-carriers") => native_shared::governed::select(&args[1..]),
+        Some("--produce-native-carrier") => native_shared::governed::carrier(&args[1..], false),
+        Some("--publish-native-carrier") => native_shared::governed::carrier(&args[1..], true),
         #[cfg(unix)]
         Some("--rustc-handoff-worker") => rustc_process::serve_worker(&args[1..]),
         Some("--source-interface") => frontend::source_interface(&args[1..]),

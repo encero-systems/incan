@@ -9,23 +9,25 @@ from rust::std::sync import Arc, Mutex
 from std.environ import get_optional, get_or
 from std.fs import Path
 from std.json import JsonValue
-from std.tempfile import NamedTemporaryFile, TemporaryDirectory
-from apple_sdk import selected_sdk
+from std.tempfile import TemporaryDirectory
 from codegen import DARWIN_UUID_SALT
 from compiler_environment_inputs import NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_REPORT
 from compiler_plan_frames import stage_native_plan_frames
+from compiler_runtime import compiler_executables
 from core_process import CompilerContainment, CompilerGrant, CompilerOutput, set_environment
-from files import discard_file, make_directory, open_stream, read_bytes, read_json
+from files import discard_file, json_text, make_directory, open_stream, read_bytes, read_json
 from json_fields import required_flag, required_items, required_text, string_value
 from macro_policy import MacroMode, macro_authority
+from native_carriers import admit_carriers, driver_identity_reads, native_sdk
+from native_link_admission import link_object_mirror, publish_link_objects, stage_link_objects, withdraw_link_objects
 from observation import file_digest, query_status, trace
 from pub::incan_platform.children import ChildTerminal, CompilerPipe
 from pub::incan_platform.error_text import io_result
-from publication import place
+from publication import place, publish
 from request_directory import working_directory
 from request_environment import environment_value
 from retained_readings import installed_digest
-from rust_macro_compiler import macro_host_linker, selected_reads, write_macro_receipt
+from rust_macro_compiler import link_tool_libraries, macro_host_linker, selected_reads, write_macro_receipt
 from rust_macro_inputs import MacroArtifacts
 from rust_macro_files import macro_receipt_name
 from target_selection import build_host
@@ -49,6 +51,9 @@ model Handoff:
     records: str
     report: str
     carriers: str
+    carrier_selection: JsonValue
+    carrier_request: JsonValue
+    objects: str
     artifacts: MacroArtifacts
     reads: list[str]
     args: list[str]
@@ -121,11 +126,18 @@ model Worker:
     grant: CompilerGrant
     trace_offset: u64 = 0u64
 
-    def run(mut self, handoff: Handoff, compiler: str) -> Result[CompilerOutput, str]:
+    def run(mut self, handoff: Handoff, compiler: str, plan: WorkerGrant) -> Result[CompilerOutput, str]:
         """Send exactly one checked packet and publish its outputs only after the retained child answers."""
         inputs = self.root.joinpath("in")
         outputs = self.root.joinpath("out")
         prepare_exchange(handoff, inputs, outputs)?
+        if handoff.carriers != "":
+            publish(inputs.joinpath("native-carriers.json"), json_text(JsonValue.array(plan.carriers))?)?
+            trace(f"native carriers admitted: unit={handoff.unit} count={len(plan.carriers)}")
+        if handoff.objects != "":
+            withdraw_link_objects(link_object_mirror(outputs, Path(handoff.objects))?)?
+            count = stage_link_objects(inputs.joinpath("records"), Path(handoff.objects), inputs.joinpath("objects"))?
+            trace(f"native link objects admitted: unit={handoff.unit} count={count}")
         trace(f"native macro handoff serialized for {handoff.unit}, packet {handoff.digest}")
         status = self.compile()?
         if handoff.diagnostics.trace_directory != "":
@@ -142,7 +154,7 @@ model Worker:
             trace(f"native macro compiler settled: pid={self.pid} mechanism={mechanism} packet={handoff.digest}")
         result = CompilerOutput(terminal=ChildTerminal.Exited(int(status)), stdout=stdout, stderr=stderr, containment=containment)
         if result.terminal.succeeded():
-            publish_exchange(handoff, outputs)?
+            publish_exchange(handoff, inputs, outputs)?
             handoff.diagnostics.publish(outputs)?
             write_macro_receipt(
                 Some(handoff.output.parent().joinpath(macro_receipt_name())), handoff.artifacts, handoff.unit,
@@ -194,13 +206,13 @@ model WorkerSlot:
         key = worker_key(handoff, toolchain, root, plan)?
         if handoff.artifacts.authority.mode != MacroMode.Governed:
             mut fresh = start_worker(handoff, toolchain, root, "", plan)?
-            outcome = fresh.run(handoff, toolchain.driver)
+            outcome = fresh.run(handoff, toolchain.driver, plan)
             retire_worker(fresh)
             return outcome
         if let Some(mut worker) = take(self.worker):
             if worker.key == key:
                 trace(f"native macro compiler reused: pid={worker.pid} packet={handoff.digest}")
-                outcome = worker.run(handoff, toolchain.driver)
+                outcome = worker.run(handoff, toolchain.driver, plan)
                 if outcome.is_ok():
                     self.worker = Some(worker)
                 else:
@@ -208,7 +220,7 @@ model WorkerSlot:
                 return outcome
             retire_worker(worker)
         mut fresh = start_worker(handoff, toolchain, root, key, plan)?
-        outcome = fresh.run(handoff, toolchain.driver)
+        outcome = fresh.run(handoff, toolchain.driver, plan)
         if outcome.is_ok():
             self.worker = Some(fresh)
         else:
@@ -279,7 +291,9 @@ def read_handoff(receipt: Path, packet: Path) -> Result[Handoff, str]:
         packet=packet, digest=digest, project=project, unit=required_text(data, "unit")?,
         output=Path(required_text(data, "output")?), sources=optional_path(data, "captured_sources"),
         records=optional_path(data, "plan_record_products"), report=optional_path(data, "plan_record_report"),
-        carriers=carriers,
+        carriers=carriers, objects=optional_path(data, "shared_store"),
+        carrier_selection=data.get("carrier_selection").unwrap_or(JsonValue.null()),
+        carrier_request=data.get("carrier_request").unwrap_or(JsonValue.null()),
         artifacts=MacroArtifacts(paths=macros, native_reads=artifacts, digests=digests, authority=mode),
         reads=text_items(data, "source_paths")?, args=text_items(data, "rustc_args")?, tools=text_items(data, "link_tools")?,
         library=required_flag(data, "library")?, diagnostics=native_diagnostics()?,
@@ -306,6 +320,7 @@ model WorkerGrant:
     execute: list[str]
     linker_options: list[str]
     sdk: str
+    carriers: list[JsonValue]
 
 
 def worker_grant(handoff: Handoff, toolchain: Toolchain) -> Result[WorkerGrant, str]:
@@ -314,40 +329,49 @@ def worker_grant(handoff: Handoff, toolchain: Toolchain) -> Result[WorkerGrant, 
     mut executable = [toolchain.driver, Path(toolchain.sysroot).joinpath("bin/rustc").0] + handoff.tools
     mut options: list[str] = []
     if not handoff.library:
-        if len(handoff.tools) == 0:
+        if len(handoff.tools) == 0 or OS == "linux":
             linker, selected = macro_host_linker(toolchain.sysroot)?
             executable.extend(linker)
             options = selected
         objcopy = Path(toolchain.sysroot).joinpath(f"lib/rustlib/{build_host()}/bin/rust-objcopy")
         if objcopy.is_file():
             executable.append(objcopy.0)
-    installation = Path(toolchain.driver).parent().parent()
-    for member in ["driver-compiler.proof", "driver-library.proof"]:
-        proof = installation.joinpath(member)
-        if proof.is_file():
-            reads.append(proof.0)
+    reads.extend(driver_identity_reads(toolchain))
     for argument in handoff.args:
         if argument.startswith("-Clink-arg=/"):
             path = Path(argument[len("-Clink-arg="):])
             if path.is_file():
                 reads.append(path.0)
-    sdk = selected_sdk(toolchain.sysroot)?
-    if OS == "macos":
-        if handoff.carriers != "":
-            driver = Path(toolchain.driver)
-            companion = driver.parent().joinpath(driver.name().replace("incan-rustc-driver", "incan-link"))
-            if not companion.is_file():
-                return Err("the contained development compiler has no selected linker companion")
-            executable.append(companion.0)
-            options = []
-        for path in executable[2:]:
-            runtime = Path(path).parent().parent().joinpath("lib")
-            if runtime.is_dir():
-                reads.append(runtime.0)
-    directories = [handoff.project.0] + [Path(path).parent().0 for path in handoff.artifacts.native_reads]
+    sdk = native_sdk(toolchain.sysroot)?
+    if sdk != "":
+        reads.append(sdk)
+    if handoff.carriers != "":
+        driver = Path(toolchain.driver)
+        companion = driver.parent().joinpath(driver.name().replace("incan-rustc-driver", "incan-link"))
+        if not companion.is_file():
+            return Err("the contained development compiler has no selected linker companion")
+        executable.append(companion.0)
+        options = []
+    reads.extend(link_tool_libraries(executable[2:]))
+    mut carriers: list[JsonValue] = []
+    mut carrier_directories: list[str] = []
+    if handoff.carriers != "":
+        chosen = admit_carriers(
+            toolchain, Path(handoff.carriers), handoff.carrier_request, handoff.carrier_selection,
+        )?
+        carriers = chosen.bindings
+        reads.extend(chosen.reads)
+        carrier_directories = [Path(path).parent().0 for path in chosen.reads]
+    directories = (
+        [handoff.project.0] + [Path(path).parent().0 for path in handoff.artifacts.native_reads] + carrier_directories
+    )
+    programs = sorted(list(set(executable)))
+    selected_programs = match handoff.artifacts.authority.mode == MacroMode.Governed:
+        true => compiler_executables(reads, programs)?
+        false => programs
     return Ok(WorkerGrant(
-        read=sorted(list(set(reads))), directories=sorted(list(set(directories))), execute=sorted(list(set(executable))),
-        linker_options=options, sdk=sdk,
+        read=sorted(list(set(reads))), directories=sorted(list(set(directories))), execute=selected_programs,
+        linker_options=options, sdk=sdk, carriers=carriers,
     ))
 
 
@@ -374,6 +398,7 @@ def start_worker(handoff: Handoff, toolchain: Toolchain, parent: Path, key: str,
     inputs = root.joinpath("in")
     outputs = root.joinpath("out")
     make_directory(inputs.joinpath("frames"))?
+    make_directory(inputs.joinpath("objects"))?
     make_directory(outputs.joinpath("tmp"))?
     mut command = Command.new(toolchain.driver)
     command.args(["--rustc-handoff-worker", root.0, toolchain.sysroot] + plan.linker_options)
@@ -407,9 +432,11 @@ def start_pipe(
 
 def prepare_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[None, str]:
     """Populate the fixed exchange without changing any directory object the worker's grant names."""
-    clear_exchange(inputs, retained="frames")?
+    clear_exchange(inputs, retained=["frames", "objects"])?
     for member in ["tmp", "products", "report"]:
         directory = outputs.joinpath(member)
+        if directory.is_symlink():
+            return Err(f"native compiler output directory is a symbolic link: {directory.0}")
         if directory.is_dir():
             clear_exchange(directory)?
         else:
@@ -428,10 +455,10 @@ def prepare_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[No
     return stage_native_plan_frames(inputs.joinpath("records"), inputs.joinpath("frames"))
 
 
-def clear_exchange(root: Path, retained: str = "") -> Result[None, str]:
+def clear_exchange(root: Path, retained: list[str] = []) -> Result[None, str]:
     """Withdraw one completed turn's files while retaining the admitted directory itself."""
     for path in io_result(root.iterdir())?:
-        if path.name() == retained:
+        if path.name() in retained:
             continue
         if path.is_dir() and not path.is_symlink():
             io_result(path.remove_tree())?
@@ -447,11 +474,12 @@ def diagnostics(path: Path) -> Result[bytes, str]:
     return Ok(b"")
 
 
-def publish_exchange(handoff: Handoff, outputs: Path) -> Result[None, str]:
+def publish_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[None, str]:
     """Move successful native products back into the original request's unpublished transaction."""
     products = outputs.joinpath("products")
-    if handoff.carriers != "":
-        publish_carriers(outputs.joinpath("cache/carriers"), Path(handoff.carriers))?
+    if handoff.objects != "":
+        store = Path(handoff.objects)
+        publish_link_objects(link_object_mirror(outputs, store)?, store, inputs.joinpath("objects"))?
     for path in io_result(products.iterdir())?:
         verify_native_product(path)?
         place(path, handoff.output.parent().joinpath(path.name()))?
@@ -460,30 +488,6 @@ def publish_exchange(handoff: Handoff, outputs: Path) -> Result[None, str]:
             if path.is_file():
                 verify_native_product(path)?
                 place(path, Path(handoff.report).joinpath(path.name()))?
-    return Ok(None)
-
-
-def publish_carriers(source: Path, destination: Path) -> Result[None, str]:
-    """Admit content-addressed shared libraries from scratch without carrying over the child's writable indexes."""
-    if not source.is_dir():
-        return Ok(None)
-    for directory in io_result(source.iterdir())?:
-        digest = directory.name()
-        if len(digest) != 64 or not directory.is_dir() or directory.is_symlink():
-            continue
-        for carrier in io_result(directory.iterdir())?:
-            verify_native_product(carrier)?
-            if not carrier.is_file() or installed_digest(carrier)? != digest:
-                return Err(f"contained carrier differs from its content digest: {carrier.0}")
-            target = destination.joinpath(digest).joinpath(carrier.name())
-            if target.is_file() and installed_digest(target)? == digest:
-                continue
-            make_directory(target.parent())?
-            temporary = io_result(NamedTemporaryFile.try_new_with(".contained-carrier-", "", Some(target.parent())))?
-            _ = io_result(carrier.copy(temporary.path(), follow_symlinks=false, preserve_metadata=true))?
-            if installed_digest(temporary.path())? != digest:
-                return Err(f"contained carrier changed while admitting {target.0}")
-            place(temporary.path(), target)?
     return Ok(None)
 
 

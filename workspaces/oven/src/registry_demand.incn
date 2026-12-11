@@ -1,0 +1,18 @@
+"""A registry requirement in the consumer's compilation domain."""
+
+from pub::incan_registry_contract import RegistryRequest
+
+
+pub model RegistryDemand:
+    """A registry requirement in its consumer's compilation domain."""
+
+    pub selection: RegistryRequest
+    pub domain: str
+    # A path dependency's own requirement remains indirect.
+    pub direct: bool = true
+
+    pub def key(self) -> str:
+        """Retain distinct requirements while deduplicating equivalent requests deterministically."""
+        features = sorted(self.selection.features)
+        prefix = f"{self.domain}:{self.selection.loaf}:{self.selection.requirement}"
+        return f"{prefix}:{features}:{self.selection.default_features}"

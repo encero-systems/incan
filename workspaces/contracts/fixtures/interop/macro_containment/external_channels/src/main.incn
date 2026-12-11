@@ -1,4 +1,4 @@
-# behavior: A Rust macro cannot reach Internet or Unix sockets or an external home file (#1486)
+# behavior: A Rust macro cannot reach Internet or Unix sockets or external home or shared build stores (#1486)
 # hosts: linux, macos
 # expect-stdout:
 #   41

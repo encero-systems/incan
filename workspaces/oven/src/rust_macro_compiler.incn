@@ -6,6 +6,7 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import NamedTemporaryFile
 from apple_sdk import selected_sdk
+from compiler_runtime import compiler_executables
 from core_process import CompilerGrant, CompilerOutput, capture_compiler, set_environment
 from macro_policy import MacroMode
 from files import json_text
@@ -99,14 +100,11 @@ pub def capture_selected_macro_compiler(
             proof = installation.joinpath(name)
             if proof.is_file():
                 inputs.append(proof.0)
-    if OS == "macos":
-        # Xcode’s linker maps its own libraries from the selected toolchain beside its executable.
-        for executable in execution[1:]:
-            runtime = Path(executable).parent().parent().joinpath("lib")
-            if runtime.is_dir() and runtime.0 not in inputs:
-                inputs.append(runtime.0)
+    inputs.extend(link_tool_libraries(execution[1:]))
     directories = [Path(path).parent().0 for path in selection.native_reads] + extra_directories
-    grant = CompilerGrant(read=inputs, directories=directories, write=writes, execute=execution)
+    grant = CompilerGrant(
+        read=inputs, directories=directories, write=writes, execute=compiler_executables(inputs, execution)?,
+    )
     result = capture_compiler(command, Some(grant)).map_err(
         (error) => f"{unit}: cannot start a governed procedural macro compiler: {error}",
     )?
@@ -188,6 +186,21 @@ pub def selected_reads(
     return Ok(sorted(reads))
 
 
+pub def link_tool_libraries(programs: list[str]) -> list[str]:
+    """Resolve the selected link tools' bundled runtime files before fixing the child's grant."""
+    if OS == "macos":
+        paths = [Path(program).parent().parent().joinpath("lib") for program in programs]
+        return sorted(list(set([path.0 for path in paths if path.is_dir()])))
+    if OS == "linux":
+        # GCC's collect2 passes its own plugin to ld even for a link of regular native objects.
+        plugins = [
+            Path(program).parent().joinpath("liblto_plugin.so") for program in programs
+            if Path(program).name() == "collect2"
+        ]
+        return sorted(list(set([path.0 for path in plugins if path.is_file()])))
+    return []
+
+
 def links_executable(arguments: list[str]) -> bool:
     """Whether rustc links a binary or shared library rather than discovering or analyzing its inputs."""
     if "--rust-codegraph" in arguments:
@@ -235,7 +248,7 @@ pub def macro_host_linker(sysroot: str) -> Result[tuple[list[str], list[str]], s
                 false => "/usr/bin/" + reported
             if Path(path).is_file():
                 executables.append(path)
-        return Ok((executables, []))
+        return Ok((executables, [f"-Clinker={cc}"]))
     return Ok(([], []))
 
 

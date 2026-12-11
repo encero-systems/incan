@@ -154,7 +154,8 @@ pub fn compile(
     captured_sources: Option<PathBuf>,
     captured_texts: BTreeMap<String, String>,
     contained: bool,
-    carrier_placement: Option<&crate::native_shared::CarrierPlacement>,
+    admitted_carriers: Option<Vec<(String, PathBuf)>>,
+    admitted_objects: Option<&Path>,
 ) -> Result<Option<NativeMacroReach>, DriverError> {
     ensure_no_active_plan()?;
     let mut timing = crate::native_timing::Timing::requested();
@@ -173,27 +174,25 @@ pub fn compile(
         ));
     }
     let shared = match shared_store {
+        Some(_) if contained => admitted_carriers
+            .ok_or_else(|| DriverError::Invocation("governed development compile has no selected carriers".into()))?,
         Some(store) => {
             let mut roots = native_roots(&plan);
             if kind == UnitKind::Test {
                 roots.insert("test");
             }
-            let needs_macro_host = if contained {
-                false
-            } else {
-                let selection = NativeMacroReach::select(
-                    externs
-                        .iter()
-                        .filter(|(name, _)| roots.contains(name.as_str()))
-                        .map(|(_, path)| path.clone()),
-                    externs,
-                    dependency_search_paths,
-                    &identity.sysroot,
-                    &identity.target,
-                )
-                .map_err(DriverError::Invocation)?;
-                !selection.macros.is_empty()
-            };
+            let selection = NativeMacroReach::select(
+                externs
+                    .iter()
+                    .filter(|(name, _)| roots.contains(name.as_str()))
+                    .map(|(_, path)| path.clone()),
+                externs,
+                dependency_search_paths,
+                &identity.sysroot,
+                &identity.target,
+            )
+            .map_err(DriverError::Invocation)?;
+            let needs_macro_host = !selection.macros.is_empty();
             if needs_macro_host {
                 // Carrier production itself enters rustc. First obtain the whole unit's native selection without it.
                 Vec::new()
@@ -228,14 +227,8 @@ pub fn compile(
     );
     let search = crate::native_search::dependencies(&all, dependency_search_paths);
     let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
-    append_native_linkage(
-        &mut args,
-        &shared,
-        identity,
-        shared_store,
-        links_sysroot,
-        carrier_placement,
-    )?;
+    append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
+
     args.extend_from_slice(rustc_args);
     let private = match plan_record_report {
         Some(report)
@@ -255,11 +248,13 @@ pub fn compile(
         }
         _ => None,
     };
-    let stores_objects = shared_store.is_some() && identity.target.ends_with("-apple-darwin");
+    let stores_objects =
+        shared_store.is_some() && (identity.target.ends_with("-apple-darwin") || admitted_objects.is_some());
     let mut completed = native_object_products::LinkCapture::issue(
         private.as_ref().zip(shared_store).filter(|_| stores_objects),
         &mut args,
         previous_link_locator,
+        admitted_objects,
     );
     timing.mark("native_arguments");
     let mut callbacks = Callbacks {
@@ -297,15 +292,7 @@ pub fn compile(
         held.publish(output, stores_objects)?;
     }
     if let Some(store) = shared_store {
-        publish_loader_witness(
-            output,
-            &callbacks,
-            &shared,
-            store,
-            installed,
-            identity,
-            carrier_placement,
-        )?;
+        publish_loader_witness(output, &callbacks, &shared, store, installed, identity)?;
     }
     if let Some(capture) = completed {
         capture.store_result(output);
@@ -332,7 +319,6 @@ fn publish_loader_witness(
     store: &Path,
     installed: &crate::native_shared::InstalledNative,
     identity: &DriverIdentity,
-    placement: Option<&crate::native_shared::CarrierPlacement>,
 ) -> Result<(), DriverError> {
     let observations = installed.store.as_deref().unwrap_or(store);
     crate::native_shared::write_witness(
@@ -341,7 +327,6 @@ fn publish_loader_witness(
         shared,
         observations,
         identity.target.ends_with("-apple-darwin"),
-        placement,
     )?;
     Ok(())
 }
@@ -381,7 +366,6 @@ fn append_native_linkage(
     identity: &DriverIdentity,
     shared_store: Option<&Path>,
     links_sysroot: bool,
-    placement: Option<&crate::native_shared::CarrierPlacement>,
 ) -> Result<(), DriverError> {
     if let Some(store) = shared_store {
         // Rustc's relative `-Crpath` entries would name the store from the staged output, not from the viewed copy.
@@ -400,7 +384,7 @@ fn append_native_linkage(
         }
         // The executable is linked in the bakery and run from a copy elsewhere, so its carriers are found through
         // absolute search paths into the carrier store of the installation that provided them.
-        args.extend(absolute_rpaths(shared, identity, darwin, placement));
+        args.extend(absolute_rpaths(shared, identity, darwin));
     }
     if links_sysroot {
         args.extend(sysroot_linkage(identity));
@@ -728,17 +712,11 @@ fn sysroot_linkage(identity: &DriverIdentity) -> Vec<String> {
 /// installation's carrier store, and the toolchain's standard library directory. A viewed copy of the executable loads
 /// them wherever it is placed. Proc-macro and other compile-time libraries are never loaded at run time, so their
 /// directories are not searched.
-fn absolute_rpaths(
-    linked: &[(String, PathBuf)],
-    identity: &DriverIdentity,
-    darwin: bool,
-    placement: Option<&crate::native_shared::CarrierPlacement>,
-) -> Vec<String> {
+pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIdentity, darwin: bool) -> Vec<String> {
     let mut directories: Vec<PathBuf> = vec![identity.sysroot.join("lib/rustlib").join(&identity.target).join("lib")];
     for (_, path) in linked {
-        let location = placement.map_or_else(|| path.to_path_buf(), |placement| placement.published_path(path));
         let shared = matches!(path.extension().and_then(|e| e.to_str()), Some("dylib" | "so"));
-        if let (true, Some(parent)) = (shared, location.parent()) {
+        if let (true, Some(parent)) = (shared, path.parent()) {
             if !directories.iter().any(|known| known == parent) {
                 directories.push(parent.to_path_buf());
             }

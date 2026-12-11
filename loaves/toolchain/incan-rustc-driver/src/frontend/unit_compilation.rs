@@ -505,7 +505,7 @@ impl CheckedUnit<'_> {
             captured_texts,
             compact_definitions,
             macro_reach: None,
-            carrier_placement: None,
+            admitted_carriers: None,
         };
         Ok(PreparedUnit {
             handoff,
@@ -558,9 +558,9 @@ impl PreparedUnit {
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
         // A worker over its footprint ceiling answers with the handoff and retires; its caller runs rustc fresh.
         let completed = if hands_off.is_some_and(|hands_off| hands_off()) {
-            UnitCompiled::HandedOff(self.handoff.hand_off(&mut self.timing)?)
+            UnitCompiled::HandedOff(self.handoff.hand_off(&self.identity, &mut self.timing)?)
         } else if let Some(deferred) = self.handoff.compile(&self.identity, false)? {
-            UnitCompiled::HandedOff(deferred.hand_off(&mut self.timing)?)
+            UnitCompiled::HandedOff(deferred.hand_off(&self.identity, &mut self.timing)?)
         } else {
             UnitCompiled::InProcess
         };

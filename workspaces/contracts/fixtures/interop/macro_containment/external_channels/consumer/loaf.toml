@@ -4,3 +4,6 @@ version = "1.0.0"
 
 [dependencies]
 reader = { loaf = "macro_external_channels_reader", path = "../reader" }
+
+[rust.source]
+inputs = ["value.txt"]

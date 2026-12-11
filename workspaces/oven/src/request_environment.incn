@@ -12,7 +12,7 @@ pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
 
 # Values Oven itself reads while settling an Incan request. Native Rust preparation additionally gets the byte
 # environment exchange because code and procedural macros can read arbitrary names.
-const OVEN_INPUTS = [
+const OVEN_INPUTS: FrozenList[str] = [
     STEP_SCRATCH, "TMPDIR", "TMP", "TEMP", "PATH", "HOME", "INCAN_JOBS", "INCAN_STDLIB",
     "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST",
     "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",

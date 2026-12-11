@@ -11,7 +11,7 @@ from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from files import discard_file, parse_json
+from files import discard_file, parse_json, read, write
 from home_paths import installation_catalog
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from engine_client import service_generation, service_identity
@@ -119,6 +119,87 @@ def compile_macro_revisions(binary: str, source: Path, store: Path, trace: Path)
     assert len(traced(trace, f"native macro compiler reused: pid={pid}")?) == 2
     assert len(traced(trace, "native macro handoff serialized for ")?) == 3
     assert len(traced(trace, f"native macro compiler settled: pid={pid} mechanism=")?) == 3
+    return Ok(None)
+
+
+pub def test_a_governed_debug_link_admits_shared_products_across_grants() -> Result[None, str]:
+    """
+    Run two editions of a Debug program under two physical grants in a fresh home. Each grant keeps its worker
+    across edits. The second grant selects the products published by the first grant.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    home = root.joinpath("home")
+    installed = Path(get_or("INCAN_HOME", ""))
+    io_result(home.joinpath("owners").mkdir(true, true))?
+    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    store = root.joinpath("bakery")
+    app = root.joinpath("app")
+    source = client_project(app)?
+    write(source.parent().joinpath("stable.incn"), "pub def unchanged() -> int:\n    return 17 * 23\n")?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    verified = governed_debug_revisions(binary, home, store, app, source)
+    stopped = owner_stop(binary, home, store)
+    verified?
+    return stopped
+
+
+def governed_debug_revisions(binary: str, home: Path, store: Path, app: Path, source: Path) -> Result[None, str]:
+    """Exercise four new native links, carrying a stable module through a change in declared authority."""
+    manifest = app.joinpath("loaf.toml")
+    original = read(manifest)?
+    mut first_pid = ""
+    for grant in ["a", "b"]:
+        name = f"grant-{grant}.txt"
+        write(app.joinpath(name), grant)?
+        write(manifest, original + f'\n[rust.source]\ninputs = ["{name}"]\n')?
+        trace = app.joinpath(f"trace-{grant}")
+        io_result(trace.mkdir(true, true))?
+        revisions = match grant == "a":
+            true => [41, 43]
+            false => [47, 53]
+        for revision in revisions:
+            debug_macro_revision(binary, home, store, app, source, trace, revision)?
+        starts = traced(trace, "native macro compiler started:")?
+        reuses = traced(trace, "native macro compiler reused:")?
+        productions = traced(trace, "native carrier produced:")?
+        carriers = traced(trace, "native carriers admitted:", unique=false)?
+        objects = traced(trace, "native link objects admitted:", unique=false)?
+        published = traced(trace, "native link objects published:", unique=false)?
+        assert len(starts) == 1 and len(reuses) == 1, f"grant {grant}: {starts}, {reuses}"
+        assert len(carriers) == 2 and len([line for line in carriers if "count=0" in line]) == 0, f"{carriers}"
+        assert len(objects) == 2, f"{objects}"
+        admitted_carriers = sorted([line.split("count=")[1] for line in carriers])
+        admitted_objects = sorted([line.split("count=")[1] for line in objects])
+        reused = sorted([line.split("reused=")[1] for line in published])
+        pid = traced_pid(trace, "native macro compiler started:", "pid")?
+        println(
+            f"grant {grant}: carrier productions={len(productions)}, pid={pid}, "
+            + f"carrier admissions={admitted_carriers}, object admissions={admitted_objects}, object reuses={reused}",
+        )
+        if grant == "a":
+            assert len(productions) >= 1, f"cold grant produced no carrier: {productions}"
+            assert len([line for line in published if "reused=0" not in line]) == 1, f"{published}"
+            first_pid = pid
+        else:
+            assert pid != first_pid and len(productions) == 0, f"new grant reproduced its carrier: {productions}"
+            assert len([line for line in objects if "count=0" in line]) == 0, f"{objects}"
+            assert len([line for line in published if "reused=0" not in line]) == 2, f"{published}"
+    return Ok(None)
+
+
+def debug_macro_revision(
+    binary: str, home: Path, store: Path, app: Path, source: Path, trace: Path, revision: int,
+) -> Result[None, str]:
+    """Run one normal Debug request and require the edited source's executable output."""
+    content = f"from stable import unchanged\n\ndef main() -> None:\n    println(unchanged() + ({revision - 391}))\n"
+    write(source, content)?
+    result = Command.new(binary).args(["run", source.0, "--profile", "debug"]).current_dir(app.0)
+        .env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+        .output().map_err((error) => str(error))?
+    if not result.status.success():
+        return Err(str(from_utf8(result.stderr).map_err((error) => str(error))?))
+    assert from_utf8(result.stdout).map_err((error) => str(error))? == f"{revision}\n"
     return Ok(None)
 
 
@@ -515,8 +596,8 @@ def run_with_fault(binary: str, source: Path, store: Path, boundary: str, trace:
     return Ok(Some(str(from_utf8(outcome.stdout).map_err((error) => str(error))?)))
 
 
-def traced(trace: Path, prefix: str) -> Result[list[str], str]:
-    """Each distinct line of the engine's trace that starts with `prefix`, from every file in the directory."""
+def traced(trace: Path, prefix: str, unique: bool = true) -> Result[list[str], str]:
+    """Read matching trace messages from every file, optionally counting repeated messages separately."""
     mut found: list[str] = []
     for path in io_result(trace.glob("*"))?:
         match path.read_text("utf-8", "strict"):
@@ -524,7 +605,7 @@ def traced(trace: Path, prefix: str) -> Result[list[str], str]:
                 for line in text.split("\n"):
                     if prefix in line:
                         entry = prefix + line.split(prefix)[1].split("\"")[0]
-                        if entry not in found:
+                        if not unique or entry not in found:
                             found.append(entry)
             Err(_) => pass
     return Ok(found)

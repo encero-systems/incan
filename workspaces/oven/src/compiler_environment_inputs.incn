@@ -2,7 +2,7 @@
 
 # These names are process reads in pinned rustc 1.98.0. Other compile-time values use the session's logical
 # environment or the request's disposable Rust facet process. The paths below are under `compiler/`.
-pub const RUSTC_INPUTS = [
+pub const RUSTC_INPUTS: FrozenList[str] = [
     # rustc_codegen_ssa/src/back/{archive,link,linker}.rs finds executables and constructs the linker's search path.
     "PATH",
     # rustc_codegen_ssa/src/back/link.rs selects the SDK and launches xcrun when the SDK is absent.
@@ -36,7 +36,7 @@ pub const NATIVE_FINGERPRINT_REPORT: str = "INCAN_NATIVE_FINGERPRINT_REPORT"
 
 
 # Native diagnostics and compiler-side request controls, selected only for the activation that asked for them.
-pub const COMPILER_REQUEST_INPUTS = [
+pub const COMPILER_REQUEST_INPUTS: FrozenList[str] = [
     "INCAN_JOBS", NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_REPORT,
     "INCAN_DIRECT_SEMANTIC_REPORT", "INCAN_DIRECT_REFUSAL_REPORT", "INCAN_DIRECT_VALIDATION_REPORT",
     "INCAN_DIRECT_CENSUS_BODY", "INCAN_DIRECT_CENSUS_PROGRESS", "INCAN_TEST_PLAN_FAILURE_ONCE",

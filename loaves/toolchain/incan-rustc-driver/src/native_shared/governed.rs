@@ -1,0 +1,236 @@
+//! Select installed carriers before granting an executable compiler access to their exact files.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    DriverError, DriverIdentity, Inputs, InstalledNative, Library, Recipe, build, cached, carrier_name, fs, io_error,
+    link_tools, observed, publish, recipe, refusal, select_libraries, unchanged,
+};
+use crate::native_macro_reach::NativeMacroReach;
+
+/// The already selected native roots of one development executable, independent of its lowered bodies.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Request<'a> {
+    pub(super) roots: Vec<String>,
+    pub(super) externs: std::borrow::Cow<'a, [(String, PathBuf)]>,
+    pub(super) directories: std::borrow::Cow<'a, [PathBuf]>,
+    pub(super) installed: std::borrow::Cow<'a, InstalledNative>,
+    pub(super) store: std::borrow::Cow<'a, Path>,
+    pub(super) sysroot: std::borrow::Cow<'a, Path>,
+}
+
+/// Exact completed carriers, followed by at most one producer whose predecessors are already complete.
+#[derive(Serialize)]
+pub(crate) struct Selection {
+    carriers: Vec<(String, PathBuf)>,
+    missing: Option<Producer>,
+}
+
+impl Selection {
+    /// Warm handoffs need only their selected files, without serializing the provider lookup inputs again.
+    pub(crate) fn needs_producer(&self) -> bool {
+        self.missing.is_some()
+    }
+}
+
+/// One source-free compile of an installed provider under the reach of that provider and earlier carriers.
+#[derive(Deserialize, Serialize)]
+struct Producer {
+    root: String,
+    recipe: Recipe,
+    externs: Vec<(String, PathBuf)>,
+    directories: Vec<PathBuf>,
+    shared: Vec<(String, PathBuf)>,
+    sysroot: PathBuf,
+    store: PathBuf,
+    home: Option<PathBuf>,
+    reads: Vec<PathBuf>,
+    tools: Vec<PathBuf>,
+}
+
+/// Select the carriers used by the governed executable. A miss carries only the provider's metadata reach.
+pub(crate) fn for_program<'a>(
+    mut roots: std::collections::BTreeSet<&str>,
+    includes_test: bool,
+    externs: &'a [(String, PathBuf)],
+    directories: &'a [PathBuf],
+    installed: &'a InstalledNative,
+    store: &'a Path,
+    sysroot: &'a Path,
+) -> Request<'a> {
+    if includes_test {
+        roots.insert("test");
+    }
+    Request {
+        roots: roots.into_iter().map(str::to_owned).collect(),
+        externs: externs.into(),
+        directories: directories.into(),
+        installed: std::borrow::Cow::Borrowed(installed),
+        store: store.into(),
+        sysroot: sysroot.into(),
+    }
+}
+
+impl Request<'_> {
+    /// Resolve recipes in link order from trusted indexes. Only a miss needs a provider metadata walk.
+    pub(crate) fn select(&self, identity: &DriverIdentity) -> Result<Selection, DriverError> {
+        let store = self.installed.store.as_deref().unwrap_or(&self.store);
+        if !store.is_absolute() {
+            return Err(refusal("the shared native store must be absolute"));
+        }
+        fs::create_dir_all(store).map_err(io_error)?;
+        let mut missing = None;
+        let carriers = select_libraries(
+            self.roots.iter().map(String::as_str).collect(),
+            &self.externs,
+            identity,
+            &self.installed,
+            |root, artifact, shared| {
+                let recipe = recipe(root, artifact, identity, store, &self.installed, shared)?;
+                let index = store.join(format!("{}.json", recipe.key));
+                if let Some(library) = cached(&index, &recipe, self.installed.home.as_deref()) {
+                    return Ok(Some(library));
+                }
+                missing = Some(self.producer(root, artifact, shared, recipe, identity, store)?);
+                Ok(None)
+            },
+        )?;
+        Ok(Selection { carriers, missing })
+    }
+
+    /// Build a production request from the installed provider's own root and its admitted predecessors.
+    fn producer(
+        &self,
+        root: &str,
+        artifact: &Path,
+        shared: &[(String, PathBuf)],
+        recipe: Recipe,
+        identity: &DriverIdentity,
+        store: &Path,
+    ) -> Result<Producer, DriverError> {
+        let reach = NativeMacroReach::select(
+            std::iter::once(artifact.to_path_buf()).chain(shared.iter().map(|(_, path)| path.clone())),
+            &self.externs,
+            &self.directories,
+            &identity.sysroot,
+            &identity.target,
+        )
+        .map_err(|error| refusal(&error))?;
+        let mut reads = reach.artifacts;
+        reads.extend(
+            recipe
+                .inputs
+                .iter()
+                .filter(|(path, _)| path.is_file())
+                .map(|(path, _)| path.clone()),
+        );
+        let directories = reads
+            .iter()
+            .filter_map(|path| path.parent().map(Path::to_owned))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let externs = self.externs.iter().filter(|(name, _)| name == root).cloned().collect();
+        let tools = link_tools(
+            &std::env::var("SDKROOT").unwrap_or_default(),
+            &identity.target,
+            &self.installed,
+        )?;
+        Ok(Producer {
+            root: root.into(),
+            recipe,
+            externs,
+            directories,
+            shared: shared.to_vec(),
+            sysroot: identity.sysroot.clone(),
+            store: store.to_owned(),
+            home: self.installed.home.clone(),
+            reads: reads.into_iter().collect(),
+            tools,
+        })
+    }
+}
+
+/// A producer's report is only an observation. Oven's publication checks the selected recipe, paths, and bytes.
+#[derive(Deserialize, Serialize)]
+struct Produced {
+    inputs: Inputs,
+}
+
+impl Producer {
+    /// Run the existing source-free carrier compiler with only provider inputs and private output paths.
+    fn produce(self, scratch: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let identity = crate::identity::verify(&self.sysroot)?;
+        let objects = scratch.join("link");
+        let library = build(
+            &self.root,
+            self.recipe,
+            &self.externs,
+            &self.directories,
+            &identity,
+            &objects,
+            scratch,
+            &self.shared,
+        )?;
+        let receipt = File::create(scratch.join("produced.json"))?;
+        serde_json::to_writer(receipt, &Produced { inputs: library.inputs })?;
+        Ok(())
+    }
+
+    /// Admit the completed carrier under the independently selected recipe and atomically publish its index.
+    fn publish(self, scratch: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let identity = crate::identity::verify(&self.sysroot)?;
+        let index = self.store.join(format!("{}.json", self.recipe.key));
+        let receipt = scratch.join("produced.json");
+        let metadata = fs::symlink_metadata(&receipt)?;
+        if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
+            return Err("carrier producer did not write a regular receipt".into());
+        }
+        let Produced { inputs } = serde_json::from_slice(&fs::read(receipt)?)?;
+        if !self.recipe.inputs.iter().all(|input| inputs.contains(input))
+            || inputs.iter().any(|(path, _)| {
+                !self.recipe.inputs.iter().any(|(expected, _)| expected == path)
+                    && !path.starts_with(&identity.sysroot)
+                    && !self.reads.contains(path)
+            })
+            || !unchanged(&inputs)
+        {
+            return Err("carrier producer changed or exceeded its selected native inputs".into());
+        }
+        let (_, filename) = carrier_name(&self.recipe, &identity);
+        let path = scratch.join(filename);
+        if !fs::symlink_metadata(&path)?.is_file() || observed(&path).is_err() {
+            return Err("carrier producer did not write its selected regular library".into());
+        }
+        publish(&self.store, &index, Library { path, inputs }, self.home.as_deref())?;
+        Ok(())
+    }
+}
+
+/// Reopen a compact request after its owner has published one missing carrier.
+pub(crate) fn select(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [request] = arguments else {
+        return Err("usage: incan-rustc-driver --select-native-carriers REQUEST".into());
+    };
+    let request: Request<'_> = serde_json::from_reader(File::open(request)?)?;
+    let identity = crate::identity::verify(&request.sysroot)?;
+    serde_json::to_writer(io::stdout().lock(), &request.select(&identity)?)?;
+    Ok(())
+}
+
+/// Execute or publish the same provider request. Only Oven calls publication, outside the provider process.
+pub(crate) fn carrier(arguments: &[String], publication: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let [request, scratch] = arguments else {
+        return Err("native carrier operation needs a provider request and its scratch directory".into());
+    };
+    let request: Producer = serde_json::from_reader(File::open(request)?)?;
+    if publication {
+        request.publish(Path::new(scratch))
+    } else {
+        request.produce(Path::new(scratch))
+    }
+}
