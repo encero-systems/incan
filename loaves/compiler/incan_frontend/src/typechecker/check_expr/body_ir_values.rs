@@ -252,7 +252,8 @@ impl TypeChecker {
             .insert(span, ResolvedType::Function(parameters.to_vec(), Box::new(returned)));
     }
 
-    /// Preserve an initializer's executable carrier under its canonical lexical binding identity.
+    /// Preserve the stored executable carrier under its canonical lexical binding identity. A native initializer
+    /// keeps its own expression type when the checked destination requires a conversion.
     pub(in crate::typechecker) fn retain_body_ir_assignment_value(&mut self, assignment: &AssignmentStmt) {
         self.bind_open_value(assignment.value.span, assignment.name_span, &assignment.name);
         self.retain_body_ir_empty_collection_initializer(assignment);
@@ -264,13 +265,14 @@ impl TypeChecker {
                 .native_return_consumers
                 .insert(assignment.value.span);
             self.type_info.rust.return_coercions.remove(&assignment.value.span);
-            self.retain_rust_value_binding(&assignment.name, &assignment.value);
             self.type_info
                 .expressions
                 .body_ir_expr_types
                 .insert(assignment.value.span, native_slice);
         }
-        let Some(actual) = self.body_ir_checked_value_type(assignment.value.span).cloned() else {
+        let destination = self.retain_rust_value_binding(&assignment.name, &assignment.value, assignment.ty.is_some());
+        let Some(actual) = destination.or_else(|| self.body_ir_checked_value_type(assignment.value.span).cloned())
+        else {
             return;
         };
         let Some(identity) = self

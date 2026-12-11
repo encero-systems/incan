@@ -6,12 +6,13 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::RuntimeCarrier;
 use rustc_middle::ty::{ExistentialPredicateStableCmpExt as _, Ty, TyCtxt};
 
-/// Construct an unsized trait object from its principal arguments followed by declaration-ordered associated
-/// equalities. Auto traits and const arguments require a richer checked carrier and refuse here.
+/// Construct an unsized trait object with the region of its checked carrier. The principal arguments precede
+/// declaration-ordered associated equalities. Auto traits and const arguments require a richer checked carrier.
 pub(crate) fn native_trait_object<'tcx>(
     tcx: TyCtxt<'tcx>,
     principal: rustc_hir::def_id::DefId,
     arguments: &[PlanType],
+    region: rustc_middle::ty::Region<'tcx>,
 ) -> Result<Ty<'tcx>, PlanError> {
     let invalid = || PlanError::Unsupported {
         function: tcx.def_path_str(principal),
@@ -73,7 +74,7 @@ pub(crate) fn native_trait_object<'tcx>(
     }
     predicates.sort_by(|left, right| left.skip_binder().stable_cmp(tcx, &right.skip_binder()));
     let predicates = tcx.mk_poly_existential_predicates(&predicates);
-    Ok(Ty::new_dynamic(tcx, predicates, tcx.lifetimes.re_erased))
+    Ok(Ty::new_dynamic(tcx, predicates, region))
 }
 
 /// Translate admitted scalar, model, collection, callable, and uninhabited types to their canonical native
@@ -279,7 +280,7 @@ fn marked_trait_object_type<'tcx>(
     sync: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
     let principal = crate::callees::library_item(tcx, path, rustc_hir::def::DefKind::Trait)?;
-    let object = native_trait_object(tcx, principal, &[])?;
+    let object = native_trait_object(tcx, principal, &[], tcx.lifetimes.re_erased)?;
     let rustc_middle::ty::Dynamic(predicates, region) = object.kind() else {
         return Err(PlanError::UnknownCallee(path.to_owned()));
     };

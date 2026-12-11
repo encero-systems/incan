@@ -4,6 +4,7 @@ use super::{
     CollectionTypeId, Expr, HashMap, ResolvedType, RustImplementedTrait, RustItemKind, RustTypeInfo, Spanned,
     TypeChecker, collections, map_resolved_type_leaves, render_resolved_type_as_rust_arg, substitute_resolved_type,
 };
+use crate::symbols::{SymbolId, SymbolKind};
 
 impl TypeChecker {
     /// Keep a metadata-selected result item's identity before source scalar and collection projection, normalizing
@@ -67,23 +68,40 @@ impl TypeChecker {
             .clone()
     }
 
-    /// Preserve native result provenance through a new local or alias without changing its source type or storage.
-    pub(in crate::typechecker) fn retain_rust_value_binding(&mut self, name: &str, expression: &Spanned<Expr>) {
+    /// Preserve native result provenance through a local. When a written Rust carrier changes its type arguments,
+    /// retain the destination for later inference and Body IR reads of the stored value.
+    pub(in crate::typechecker) fn retain_rust_value_binding(
+        &mut self,
+        name: &str,
+        expression: &Spanned<Expr>,
+        annotated: bool,
+    ) -> Option<ResolvedType> {
         self.retain_native_trait_regions(name, expression);
         let path = self.rust_value_item_path(expression);
         let native = self.rust_native_value_type(expression);
-        let Some(symbol) = self.symbols.lookup(name) else {
-            return;
-        };
-        let Some(identity) = self.symbols.identity_of(symbol) else {
-            return;
-        };
+        let symbol = self.symbols.lookup(name)?;
+        let identity = self.symbols.identity_of(symbol)?;
+        let destination = annotated
+            .then(|| self.annotated_native_storage(symbol, native.as_ref()?))
+            .flatten();
         if let Some(path) = path {
             self.type_info.rust.value_item_paths.insert(identity.clone(), path);
         }
-        if let Some(native) = native {
+        if let Some(native) = destination.clone().or(native) {
             self.type_info.rust.value_native_types.insert(identity.clone(), native);
         }
+        destination
+    }
+
+    /// Recover a changed native parameterization at the checked storage boundary. For example, an initializer's
+    /// `Box<i64>` can unsize into a written `Box[Any]`. Reading the local must name the box actually stored there.
+    fn annotated_native_storage(&self, symbol: SymbolId, native: &ResolvedType) -> Option<ResolvedType> {
+        let SymbolKind::Variable(binding) = &self.symbols.get(symbol)?.kind else {
+            return None;
+        };
+        let (stored_path, _, stored_args, _) = self.rust_identity_for_type(&binding.ty)?;
+        let (input_path, _, input_args, _) = self.rust_identity_for_type(native)?;
+        (stored_path == input_path && stored_args != input_args).then(|| binding.ty.clone())
     }
 
     /// Select a native method receiver before materializing a direct borrowed return as its owned source surface.
