@@ -47,6 +47,7 @@ struct NativeTrialReceipt {
     entry: usize,
     own: usize,
     dependency_modules: usize,
+    body_evaluations: usize,
     authored_callable_start: Option<usize>,
     cacheable_bodies: Vec<(CompilerNodeId, String)>,
     member_owners: BTreeMap<CanonicalSymbolId, String>,
@@ -173,6 +174,7 @@ impl CheckedUnit<'_> {
             entry: program.entry,
             own: program.own,
             dependency_modules: program.dependency_modules,
+            body_evaluations: program.body_evaluations,
             authored_callable_start: program.authored_callable_start,
             cacheable_bodies: std::mem::take(&mut program.cacheable_bodies),
             member_owners: std::mem::take(&mut program.member_owners),
@@ -315,7 +317,7 @@ impl NativeTrialReceipt {
         package: &str,
     ) -> CheckedProgram {
         CheckedProgram {
-            body_evaluations: 0,
+            body_evaluations: self.body_evaluations,
             cacheable_bodies: self.cacheable_bodies,
             member_owners: self.member_owners,
             retained_namespaces: Vec::new(),

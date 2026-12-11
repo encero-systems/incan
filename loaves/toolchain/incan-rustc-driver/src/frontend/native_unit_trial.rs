@@ -58,11 +58,16 @@ impl CheckedUnit<'_> {
         let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file.clone());
         prepare_runtime_layouts(program, layouts)?;
         let fragments = prepare_native_executable_surface(program)?;
-        let spool = StagedCheckedBodies::issue(
-            self.output,
-            Arc::make_mut(&mut recorded),
-            program.modules[program.own..].iter_mut(),
-        )?;
+        let mut retained = program
+            .retained_namespaces
+            .iter()
+            .map(|module| module.authored_offset())
+            .peekable();
+        let outgoing = program.modules[program.own..]
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(offset, module)| retained.next_if_eq(&offset).is_none().then_some(module));
+        let spool = StagedCheckedBodies::issue(self.output, Arc::make_mut(&mut recorded), outgoing)?;
         self.compile_leased_native_trial(
             arguments,
             recorded,
@@ -205,7 +210,11 @@ impl CheckedUnit<'_> {
         let tests = (self.kind == UnitKind::Test)
             .then(|| crate::test_unit::report(&program.tests, &declarations.tests))
             .transpose()?;
-        let captured_texts = checked_program::take_captured_texts(program);
+        let body_evaluations = program.body_evaluations;
+        let captured_texts = native_source_texts(program);
+        checked_program::return_retained_namespaces(program, &dependencies.graph_body_records);
+        dependencies.graph_body_records.settle_namespace_retention();
+        drop(self.program);
         let mut rustc_args = dependencies.rustc_args;
         rustc_args.extend(crate::foreign::clove_link_arguments(
             &requirements.foreign,
@@ -243,6 +252,21 @@ impl CheckedUnit<'_> {
         if let Some((directory, publication)) = publication {
             publication.write(&directory)?;
         }
+        if let Some(report) = dependencies.compile_body_count_report
+            && let Err(reason) = crate::checked_body_counts::publish_provider(&report, &arguments[0], body_evaluations)
+        {
+            tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
+        }
+        incan_frontend::loaf_index::settle_retained_loaves(true);
         Ok(UnitCompiled::InProcess)
     }
+}
+
+/// Move authored checked source into rustc's source map, including units without a separately captured directory.
+fn native_source_texts(program: &mut crate::frontend::CheckedProgram) -> std::collections::BTreeMap<String, String> {
+    let mut captured = checked_program::take_captured_texts(program);
+    for (file, source) in program.files.iter().zip(&mut program.sources).skip(program.own) {
+        captured.entry(file.clone()).or_insert_with(|| std::mem::take(source));
+    }
+    captured
 }
