@@ -24,8 +24,6 @@ use crate::frame_runtime::{
 use crate::function_frames::{frame_parameter_type, frame_parameter_type_for_frame};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
-use crate::newtype_hooks::{CHECKED_NEWTYPE_FIELD_RESULT, CHECKED_NEWTYPE_RESULT};
-use crate::newtype_sums::CHECKED_SUM_RESULT;
 use crate::nominal_instances::{NominalInstance, retain_frame_nominals};
 use crate::numerics::numeric_type;
 use crate::options::retain_instance_carriers;
@@ -367,9 +365,6 @@ fn checked_call_facades(callee: &CheckedCallee, arguments: &[ArgumentElement]) -
         }
         (CheckedCallee::Helper(HelperOp::RangeValidate), 3) => &[VALIDATE_RANGE],
         (CheckedCallee::Helper(HelperOp::NewtypeConstraintValidate), 3) => &[VALIDATE_NEWTYPE_CONSTRAINT],
-        (CheckedCallee::Helper(HelperOp::NewtypeHookExtract), 3) => &[CHECKED_NEWTYPE_RESULT],
-        (CheckedCallee::Helper(HelperOp::NewtypeFieldHookExtract), 3) => &[CHECKED_NEWTYPE_FIELD_RESULT],
-        (CheckedCallee::Helper(HelperOp::NewtypeSumExtract), 2) => &[CHECKED_SUM_RESULT],
         (CheckedCallee::Helper(HelperOp::ValidationErrorNew), 1) => &[MAKE_VALIDATION_ERROR],
         (CheckedCallee::Helper(HelperOp::ValidationErrorWithCode), 2) => &[MAKE_CODED_VALIDATION_ERROR],
         _ => checked_text_primitives(callee),
@@ -649,10 +644,15 @@ mod tests {
         let mut recorded = RecordedLayouts::default();
         let facts = namespace_nominal_frames(&entry);
         assert_eq!(
-            facts[0].demands.runtime_calls,
+            facts[0]
+                .demands
+                .runtime_calls
+                .iter()
+                .map(|call| (call.path.as_str(), call.start, call.local))
+                .collect::<Vec<_>>(),
             vec![
-                (VALIDATE_RANGE.into(), 19),
-                (super::MAKE_CODED_VALIDATION_ERROR.into(), 40)
+                (VALIDATE_RANGE, 19, None),
+                (super::MAKE_CODED_VALIDATION_ERROR, 40, None)
             ],
         );
         recorded.record_plan_frames("main", Vec::new(), facts, "test".into())?;

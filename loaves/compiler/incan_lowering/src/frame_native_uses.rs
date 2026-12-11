@@ -6,7 +6,7 @@ use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, ExternalFunctio
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, ExternalUseOrder, FrameDemandFacts, FrameStorageFacts, NativeCallFacts,
+    CallableArgumentFacts, ExternalUseOrder, FrameDemandFacts, FrameStorageFacts, NativeCallFacts, RuntimeCallFacts,
 };
 
 use super::{CheckedFrameLocals, FrameDeclaration, FrameSelection, frame_local_storage};
@@ -300,6 +300,13 @@ impl FrameSelection<'_> {
                             declare_fixed_runtime(path, &location(start), &mut dependencies.externals);
                             Ok(())
                         }
+                        DeclaredFrameInput::TypedRuntime(path, local) => self.declare_runtime_use(
+                            path,
+                            Some(local),
+                            intrinsics,
+                            &location(start),
+                            &mut dependencies.externals,
+                        ),
                         DeclaredFrameInput::Collection(call) => declare_collection_call(
                             self,
                             &call,
@@ -362,8 +369,8 @@ impl FrameSelection<'_> {
         let mut list = facts.collection_calls.iter();
         let mut clones = facts.owned_clones.iter();
         if facts.external_order.is_empty() && list.len() == 0 && clones.len() == 0 {
-            for (path, start) in runtime {
-                declare_fixed_runtime(path, &location(*start), &mut dependencies.externals);
+            for call in runtime {
+                self.declare_recorded_runtime(call, intrinsics, &location(call.start), &mut dependencies.externals)?;
             }
             for call in native {
                 self.declare_native_call(call, intrinsics, location(call.start), dependencies)?;
@@ -377,8 +384,13 @@ impl FrameSelection<'_> {
         for order in &facts.external_order {
             match order {
                 ExternalUseOrder::Runtime => {
-                    let (path, start) = runtime.next().ok_or(mismatch)?;
-                    declare_fixed_runtime(path, &location(*start), &mut dependencies.externals);
+                    let call = runtime.next().ok_or(mismatch)?;
+                    self.declare_recorded_runtime(
+                        call,
+                        intrinsics,
+                        &location(call.start),
+                        &mut dependencies.externals,
+                    )?;
                 }
                 ExternalUseOrder::Native => {
                     let call = native.next().ok_or(mismatch)?;
@@ -403,6 +415,36 @@ impl FrameSelection<'_> {
         }
         if runtime.len() != 0 || native.len() != 0 || list.len() != 0 || clones.len() != 0 {
             return Err(mismatch.into());
+        }
+        Ok(())
+    }
+
+    /// Restore the selected runtime ABI without opening the checked statements that named it.
+    fn declare_recorded_runtime(
+        &self,
+        call: &RuntimeCallFacts,
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        externals: &mut Vec<ExternalFunction>,
+    ) -> Result<(), String> {
+        self.declare_runtime_use(&call.path, call.local, intrinsics, span, externals)
+    }
+
+    /// Use a fixed runtime signature or close the concrete carrier selected by the checked local.
+    fn declare_runtime_use(
+        &self,
+        path: &str,
+        local: Option<usize>,
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        externals: &mut Vec<ExternalFunction>,
+    ) -> Result<(), String> {
+        if let Some(local) = local {
+            externals.extend(crate::frame_typed_runtime::declare(
+                self, path, local, intrinsics, span,
+            )?);
+        } else {
+            declare_fixed_runtime(path, span, externals);
         }
         Ok(())
     }

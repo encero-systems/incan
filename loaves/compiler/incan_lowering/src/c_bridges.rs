@@ -12,7 +12,9 @@ use crate::builtin_calls::coerce_numeric_operand;
 use crate::builtins::list_call;
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::enums::enum_owner;
-use crate::frame::{Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, temporary};
+use crate::frame::{
+    Builder, drop_owned, emit_declared_external, forget_owned, literal, place_type, read_place, temporary,
+};
 use crate::layout_types::native_source_type;
 use crate::list_values::{append_list_value, copy_list_range, list_borrow, value_operand};
 use crate::lists::{list_element, require_list_shape};
@@ -20,7 +22,7 @@ use crate::operand_borrows::borrow_slice_operand;
 use crate::options::assign_carrier;
 use crate::sequence_builtins::text_argument;
 use crate::text_plan::owned_literal;
-use crate::text_primitives::{NUL_TERMINATED_UTF8, TextPrimitive};
+use crate::text_primitives::{TextPrimitive, nul_terminated_declaration};
 use crate::tuples::tuple_fields;
 
 /// Preserve the checked bridge operation and exact native storage.
@@ -167,8 +169,7 @@ fn make_string(
 ) -> Result<(), String> {
     let text = text_argument(builder, arguments, 0, span)?;
     let local = output.local;
-    let path = NUL_TERMINATED_UTF8;
-    external_call(builder, path, vec![PlanType::StringRef], ty, vec![text], output, span);
+    emit_declared_external(builder, nul_terminated_declaration(ty, span), vec![text], output, span);
     builder.owned.push(local);
     Ok(())
 }

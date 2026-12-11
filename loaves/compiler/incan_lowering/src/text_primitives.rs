@@ -16,6 +16,17 @@ pub(crate) const DECODE_REPLACEMENT_POLICY: &str = "incan_native_runtime::decode
 pub(crate) const INVALID_DECODER_OPTIONS: &str = "incan_native_runtime::invalid_decoder_options";
 pub(crate) const INVALID_UTF8_ERROR: &str = "incan_native_runtime::invalid_utf8_error";
 
+/// Declare the C string bridge with the Result storage selected for this frame.
+pub(crate) fn nul_terminated_declaration(result: PlanType, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: NUL_TERMINATED_UTF8.into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::StringRef],
+        return_type: result,
+        span: span.clone(),
+    }
+}
+
 /// One fixed ABI in the checked UTF-8 conversion sequence.
 #[derive(Clone, Copy)]
 pub(crate) enum TextPrimitive {
@@ -101,7 +112,6 @@ pub(crate) fn checked_text_primitives(callee: &Callee) -> &'static [&'static str
 
     match callee {
         Callee::CheckedBridge(call) => match call.operation {
-            CheckedBridgeOperation::MakeCString => &[NUL_TERMINATED_UTF8],
             CheckedBridgeOperation::CopyUtf8 => &[DECODE_UTF8],
             _ => &[],
         },
@@ -130,7 +140,7 @@ pub(crate) fn checked_text_primitives(callee: &Callee) -> &'static [&'static str
 /// Count static text operands that lowering materializes before the checked codec sequence.
 pub(crate) fn codec_literal_count(paths: &[&str], arguments: &[ArgumentElement]) -> usize {
     let start = match paths {
-        [VALIDATE_ENCODER_LABEL, ENCODE_UTF8] | [NUL_TERMINATED_UTF8] => 0,
+        [VALIDATE_ENCODER_LABEL, ENCODE_UTF8] => 0,
         [VALIDATE_ENCODER_LABEL, ENCODE_FROZEN_UTF8] | [DECODE_REPLACEMENT_POLICY, ..] => 1,
         _ => return 0,
     };

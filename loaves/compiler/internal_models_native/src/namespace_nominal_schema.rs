@@ -1,0 +1,195 @@
+//! Describe namespace frame wire schemas independently of the prepared readers.
+
+use internal_models_bindings::Description;
+
+use crate::crumb_rows::{ModelField, model_description};
+use crate::namespace_schema::executable_type_descriptions;
+
+use super::{NominalFrameVersion, ROOT};
+
+/// Keep the same checked type dictionary while admitting versioned frame-demand tuples.
+pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
+    let mut descriptions = executable_type_descriptions(false);
+    let runtime = if selected.has_typed_runtime() {
+        "list<tuple<string,u64,option<u64>>>"
+    } else {
+        "list<tuple<string,u64>>"
+    };
+    let common = format!(
+        concat!(
+            "list<tuple<string,string,u64,",
+            "list<tuple<option<string>,option<enum@b0e0f36c4c22>,list<enum@b0e0f36c4c22>,boolean>>,",
+            "tuple<boolean,list<tuple<u64,u64>>,",
+            "list<tuple<i64,option<string>,list<enum@b0e0f36c4c22>,option<u64>,boolean>>,",
+            "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>,",
+            "{},tuple<list<i64>,list<i64>,list<i64>>",
+        ),
+        runtime
+    );
+    let foreign = concat!(
+        ",list<tuple<string,string,string,string,string,string,boolean,string,",
+        "list<enum@b0e0f36c4c22>,enum@b0e0f36c4c22,u64>>",
+    );
+    let field_table = "list<tuple<string,string,enum@b0e0f36c4c22,u64>>";
+    let closure = "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean>>";
+    let shared_closure = "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>>>";
+    let conditional_closure =
+        "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,boolean>>>>";
+    let callback = "list<tuple<u64,u64,string,u64,u64>>";
+    let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
+    let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
+    let native_operands = if selected.has_operand_projections() {
+        concat!(
+            "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,",
+            "list<tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>,",
+            "tuple<u64,option<tuple<u64,option<u64>,boolean>>,boolean>>>>>",
+        )
+    } else {
+        concat!(
+            "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,",
+            "list<tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>>>>>",
+        )
+    };
+    let list_effects = "list<tuple<u64,u64,u64,option<u64>>>,list<u64>";
+    let list_field_effects = "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>>>,list<u64>";
+    let collection_access = concat!(
+        "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
+        "list<tuple<tuple<u64,option<u64>,boolean>,option<tuple<u64,option<u64>,boolean>>>>>>,list<u64>",
+    );
+    let method_access = concat!(
+        "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
+        "list<tuple<tuple<u64,option<u64>,boolean>,option<tuple<u64,option<u64>,boolean>>>>,option<string>>>,list<u64>",
+    );
+    let format_uses = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
+    let static_methods = "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64>>";
+    let owned_clones = "list<tuple<u64,u64,boolean,list<tuple<string,string>>>>";
+    let formatted_closure = if selected.has_capture_sources() {
+        format!(
+            "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,u64,option<u64>>>,{format_uses},list<tuple<u64,u64,u64>>>>"
+        )
+    } else {
+        format!(
+            "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,boolean>>,{format_uses}>>"
+        )
+    };
+    let clones = "list<tuple<u64,option<string>,boolean,u64>>";
+    let (version, tail) = match selected {
+        NominalFrameVersion::Storage => ("incan.compiler.namespace-nominal-frames/4", String::new()),
+        NominalFrameVersion::Foreign => ("incan.compiler.namespace-nominal-frames/5", foreign.to_owned()),
+        NominalFrameVersion::Metadata => (
+            "incan.compiler.namespace-nominal-frames/6",
+            format!("{foreign},{field_table}"),
+        ),
+        NominalFrameVersion::Closure => (
+            "incan.compiler.namespace-nominal-frames/7",
+            format!("{foreign},{field_table},{closure},{callback}"),
+        ),
+        NominalFrameVersion::NativeCall => (
+            "incan.compiler.namespace-nominal-frames/8",
+            format!("{foreign},{field_table},{closure},{callback},{native_call}"),
+        ),
+        NominalFrameVersion::CompiledCall => (
+            "incan.compiler.namespace-nominal-frames/9",
+            format!("{foreign},{field_table},{closure},{callback},{native_call}"),
+        ),
+        NominalFrameVersion::CompiledMethod => (
+            "incan.compiler.namespace-nominal-frames/10",
+            format!("{foreign},{field_table},{closure},{callback},{compiled_method}"),
+        ),
+        NominalFrameVersion::List => (
+            "incan.compiler.namespace-nominal-frames/11",
+            format!("{foreign},{field_table},{closure},{callback},{compiled_method},{list_effects}"),
+        ),
+        NominalFrameVersion::Clone => (
+            "incan.compiler.namespace-nominal-frames/12",
+            format!("{foreign},{field_table},{closure},{callback},{compiled_method},{list_effects},{clones}"),
+        ),
+        NominalFrameVersion::ListIterator => (
+            "incan.compiler.namespace-nominal-frames/13",
+            format!("{foreign},{field_table},{closure},{callback},{compiled_method},{list_effects},{clones}"),
+        ),
+        NominalFrameVersion::ListField => (
+            "incan.compiler.namespace-nominal-frames/14",
+            format!("{foreign},{field_table},{closure},{callback},{compiled_method},{list_field_effects},{clones}"),
+        ),
+        NominalFrameVersion::SharedClosure => (
+            "incan.compiler.namespace-nominal-frames/15",
+            format!(
+                "{foreign},{field_table},{shared_closure},{callback},{compiled_method},{list_field_effects},{clones}"
+            ),
+        ),
+        NominalFrameVersion::ConditionalClosure => (
+            "incan.compiler.namespace-nominal-frames/16",
+            format!(
+                "{foreign},{field_table},{conditional_closure},{callback},{compiled_method},{list_field_effects},{clones}"
+            ),
+        ),
+        NominalFrameVersion::DictionaryDefault => (
+            "incan.compiler.namespace-nominal-frames/17",
+            format!(
+                "{foreign},{field_table},{conditional_closure},{callback},{compiled_method},{list_field_effects},{clones}"
+            ),
+        ),
+        NominalFrameVersion::CollectionAccess => (
+            "incan.compiler.namespace-nominal-frames/18",
+            format!(
+                "{foreign},{field_table},{conditional_closure},{callback},{compiled_method},{collection_access},{clones}"
+            ),
+        ),
+        NominalFrameVersion::NativeOperands => (
+            "incan.compiler.namespace-nominal-frames/19",
+            format!(
+                "{foreign},{field_table},{conditional_closure},{callback},{native_operands},{collection_access},{clones}"
+            ),
+        ),
+        NominalFrameVersion::SelectedEffects
+        | NominalFrameVersion::SequenceReads
+        | NominalFrameVersion::SourceBoundaries
+        | NominalFrameVersion::StaticMethods
+        | NominalFrameVersion::OperandReads
+        | NominalFrameVersion::SequenceOperations
+        | NominalFrameVersion::OperandProjections
+        | NominalFrameVersion::ClosureCaptures
+        | NominalFrameVersion::ProjectedReads
+        | NominalFrameVersion::MethodArguments
+        | NominalFrameVersion::TypedRuntime => (
+            match selected {
+                NominalFrameVersion::TypedRuntime => "incan.compiler.namespace-nominal-frames/30",
+                NominalFrameVersion::MethodArguments => "incan.compiler.namespace-nominal-frames/29",
+                NominalFrameVersion::ProjectedReads => "incan.compiler.namespace-nominal-frames/28",
+                NominalFrameVersion::ClosureCaptures => "incan.compiler.namespace-nominal-frames/27",
+                NominalFrameVersion::OperandProjections => "incan.compiler.namespace-nominal-frames/26",
+                NominalFrameVersion::SequenceOperations => "incan.compiler.namespace-nominal-frames/25",
+                NominalFrameVersion::OperandReads => "incan.compiler.namespace-nominal-frames/24",
+                NominalFrameVersion::StaticMethods => "incan.compiler.namespace-nominal-frames/23",
+                NominalFrameVersion::SourceBoundaries => "incan.compiler.namespace-nominal-frames/22",
+                NominalFrameVersion::SequenceReads => "incan.compiler.namespace-nominal-frames/21",
+                _ => "incan.compiler.namespace-nominal-frames/20",
+            },
+            format!(
+                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}{}",
+                if selected.has_sequence_reads() {
+                    format!(",{owned_clones}")
+                } else {
+                    String::new()
+                },
+                if selected.has_static_methods() {
+                    format!(",{static_methods}")
+                } else {
+                    String::new()
+                },
+                if selected.has_operand_reads() {
+                    ",list<string>"
+                } else {
+                    ""
+                },
+            ),
+        ),
+    };
+    descriptions.push(model_description(
+        ROOT,
+        version,
+        &[ModelField::new(b"frames", "frames", &format!("{common}{tail}>>>"))],
+    ));
+    descriptions
+}

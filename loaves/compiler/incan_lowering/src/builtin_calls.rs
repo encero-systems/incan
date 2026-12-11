@@ -31,8 +31,8 @@ use crate::list_methods::{
 };
 use crate::list_values::{list_borrow, sequence_read_storage, value_operand};
 use crate::lists::{list_element, list_shape, require_list_shape};
-use crate::newtype_hooks::lower_newtype_hook_result;
-use crate::newtype_sums::{lower_newtype_sum_add, lower_newtype_sum_extract};
+use crate::newtype_hooks::{NewtypeExtract, lower_newtype_hook_result};
+use crate::newtype_sums::lower_newtype_sum_add;
 use crate::numerics::{float_conversion, integer_conversion};
 use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
 use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, lower_text_helper};
@@ -468,6 +468,9 @@ pub fn lower_runtime_helper(
         }
         return lower_text_helper(builder, name, result, arguments, destination, span);
     }
+    if let Some(extract) = NewtypeExtract::for_helper(helper) {
+        return lower_newtype_hook_result(builder, arguments, destination, extract, span);
+    }
     match helper {
         HelperOp::RangeValidate => {
             if arguments.len() != 3 {
@@ -487,10 +490,7 @@ pub fn lower_runtime_helper(
             FrameRuntimeCall::ValidateNewtype.emit(builder, operands, output, span);
             Ok(())
         }
-        HelperOp::NewtypeHookExtract => lower_newtype_hook_result(builder, arguments, destination, false, span),
-        HelperOp::NewtypeFieldHookExtract => lower_newtype_hook_result(builder, arguments, destination, true, span),
         HelperOp::NewtypeSumAdd => lower_newtype_sum_add(builder, arguments, destination, span),
-        HelperOp::NewtypeSumExtract => lower_newtype_sum_extract(builder, arguments, destination, span),
         HelperOp::ValidationErrorNew => lower_validation_error(builder, arguments, destination, false, span),
         HelperOp::ValidationErrorWithCode => lower_validation_error(builder, arguments, destination, true, span),
         _ => Err(format!("unsupported Body IR Helper {helper:?}")),

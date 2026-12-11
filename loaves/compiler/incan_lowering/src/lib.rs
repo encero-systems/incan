@@ -94,6 +94,7 @@ mod frame_source_operands;
 mod frame_static_methods;
 mod frame_storage_inputs;
 mod frame_text_reads;
+mod frame_typed_runtime;
 mod frozen_equality;
 mod frozen_key_probes;
 mod frozen_list_equality;

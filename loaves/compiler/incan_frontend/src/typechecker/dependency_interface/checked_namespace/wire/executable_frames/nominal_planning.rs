@@ -28,11 +28,19 @@ use native_calls::{project_native_call, restore_native_call};
 mod static_methods;
 use static_methods::{project_static_method, restore_static_method};
 
+#[path = "nominal_runtime_facts.rs"]
+mod runtime_facts;
+
 const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| {
+    let version = if frames
+        .iter()
+        .any(|frame| frame.demands.runtime_calls.iter().any(|call| call.local.is_some()))
+    {
+        NominalFrameVersion::TypedRuntime
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .native_calls
@@ -299,7 +307,8 @@ fn restore_frame(row: Cell, version: NominalFrameVersion) -> Result<NominalFrame
 /// Nominal specialization can change types at published slots but preserves the authored slot count.
 fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<(), String> {
     let invalid = |slot| slot >= locals;
-    if demands
+    if demands.runtime_calls.iter().any(|call| call.local.is_some_and(invalid))
+        || demands
         .receiver_aliases
         .iter()
         .any(|&(local, source)| invalid(local) || invalid(source))
@@ -396,7 +405,7 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
         <(usize, usize)>::project_list(&demands.receiver_aliases),
         Cell::List(demands.carriers.iter().map(project_carrier_read).collect()),
         Cell::List(demands.members.iter().map(project_member_read).collect()),
-        <(String, usize)>::project_list(&demands.runtime_calls),
+        runtime_facts::project(&demands.runtime_calls, version),
         Cell::Tuple(vec![
             i64::project_list(&demands.storage.polls),
             i64::project_list(&demands.storage.taking),
@@ -779,7 +788,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
             .map(restore_carrier_read)
             .collect::<Result<_, _>>()?,
         members: members.into_iter().map(restore_member_read).collect::<Result<_, _>>()?,
-        runtime_calls: Vec::<(String, usize)>::restore(runtime_calls)?,
+        runtime_calls: runtime_facts::restore(runtime_calls, version)?,
         foreign_calls,
         field_tables,
         closures,
@@ -919,7 +928,11 @@ mod tests {
                     super::FrameCarrierRead::MatchBinding(1),
                     super::FrameCarrierRead::Argument(IncanType::SelfType),
                 ],
-                runtime_calls: vec![("incan_stdlib_primitives::decode_utf8".into(), 5)],
+                runtime_calls: vec![internal_models_native::namespace_nominal_records::RuntimeCallFacts {
+                    path: "incan_stdlib_primitives::decode_utf8".into(),
+                    start: 5,
+                    local: None,
+                }],
                 foreign_calls: Vec::new(),
                 field_tables: Vec::new(),
                 closures: Vec::new(),

@@ -124,6 +124,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "\npub def decode_text(value: bytes) -> str:\n",
         "    return value.decode(\"utf-8\", \"replace\").unwrap_or(\"\")\n",
         "\npub def decode_baked() -> str:\n    return BAKED_BYTES.decode().unwrap_or(\"\")\n",
+        "\n@derive(Clone)\npub type CounterName = newtype str:\n",
+        "    def from_underlying(name: str) -> Result[Self, ValidationError]:\n",
+        "        return Ok(CounterName(name))\n",
+        "\npub model CounterConfig:\n    pub name: CounterName\n",
+        "\npub def configure_counter(name: str) -> CounterConfig:\n    return CounterConfig(name=name)\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
@@ -170,6 +175,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "incan_stdlib_primitives::copy_frozen_bytes",
         "incan_stdlib_primitives::decode_utf8",
         "incan_native_runtime::invalid_utf8_error",
+        "incan_native_runtime::checked_newtype_field_result",
     ] {
         let expected = placed
             .externals

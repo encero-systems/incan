@@ -116,8 +116,8 @@ impl RuntimeUses<'_> {
             recorded.namespace_role(frame, role)?
         };
         if let Some(record) = selected {
-            for (path, start) in &record.facts.demands.runtime_calls {
-                self.retain(source, path, *start);
+            for call in &record.facts.demands.runtime_calls {
+                self.retain(source, &call.path, call.start);
             }
         } else {
             let module = self.module;

@@ -16,7 +16,9 @@ use internal_models_native::namespace_nominal_records::{
     StaticMethodFacts,
 };
 
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
+use crate::frame_typed_runtime::TypedRuntimeCall;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_records::{RecordedLayouts, RecordedNominalFrame};
 use crate::type_parameters::{
@@ -135,7 +137,7 @@ pub(crate) fn visit_runtime_calls<'a>(
         None,
         &FrameStorageFacts::default(),
         |input, start| {
-            if let DeclaredFrameInput::Runtime(path) = input {
+            if let DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) = input {
                 visit(path, start);
             }
         },
@@ -175,6 +177,8 @@ pub(crate) fn checked_native_use<'a>(callee: &'a Callee, args: &[ArgumentElement
 pub(crate) enum DeclaredFrameInput<'a> {
     /// A fixed runtime signature shared by the declared and emitted operation.
     Runtime(&'static str),
+    /// Runtime facade whose exact native signature reads one checked carrier slot.
+    TypedRuntime(&'static str, usize),
     /// An exact checked call whose linkage can depend on its destination and argument contract.
     Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
     /// Checked inputs assigned to a canonical constructor's fields.
@@ -295,6 +299,12 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                         DeclaredFrameInput::Runtime(crate::frame_runtime::FrameRuntimeCall::ConcatText.path()),
                         start,
                     );
+                }
+                if let Some((kind, local, literals)) = TypedRuntimeCall::checked(callee, args, destination.as_ref()) {
+                    for _ in 0..literals {
+                        visit(DeclaredFrameInput::Runtime(FrameRuntimeCall::ConcatText.path()), start);
+                    }
+                    visit(DeclaredFrameInput::TypedRuntime(kind.path(), local), start);
                 }
                 crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
                     visit(DeclaredFrameInput::Runtime(path), start);
@@ -558,8 +568,16 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 Some(generator),
                 &storage,
                 |input, start| match input {
-                    DeclaredFrameInput::Runtime(path) => {
-                        runtime_calls.push((path.to_owned(), start));
+                    DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) => {
+                        let local = match input {
+                            DeclaredFrameInput::TypedRuntime(_, local) => Some(local),
+                            _ => None,
+                        };
+                        runtime_calls.push(internal_models_native::namespace_nominal_records::RuntimeCallFacts {
+                            path: path.to_owned(),
+                            start,
+                            local,
+                        });
                         order_external(ExternalUseOrder::Runtime, start);
                     }
                     DeclaredFrameInput::Collection(call) => {
