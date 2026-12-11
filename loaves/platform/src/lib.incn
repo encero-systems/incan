@@ -11,6 +11,8 @@ import store.collection
 import store.compaction
 import store.failure_kind
 import store.files
+import store.history
+import store.history_state
 import store.index
 import store.path
 import store.payloads

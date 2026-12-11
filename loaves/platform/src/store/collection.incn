@@ -23,6 +23,8 @@ from crate.store import (
 from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, place_synced
 from crate.store.files import publication_boundary, remove_tree, sync_directory, unreadable_failure
 from crate.store.failure_kind import StoreFailure
+from crate.store.history import HistorySelection, current_revision, settle_all, settle_history
+from crate.store.history_state import HistoryPolicy
 from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
 from crate.store.index import entries_with_prefix, page_file, read_page, repacked
 from crate.store.path import StorePath as Path
@@ -51,6 +53,54 @@ pub model StoredPayload:
     pub file: str
     pub bytes: int
     pub reference: str
+
+
+pub model HistoryHolder:
+    """An active snapshot lease protecting a logically released revision."""
+
+    pub revision: int
+    pub lease: str
+
+
+pub model HistoryFootprint:
+    """Physical layout bytes held exclusively by historical snapshots."""
+
+    pub bytes: int
+    pub holders: list[HistoryHolder]
+
+
+pub def inspect_history(
+    root: Path, name: str, default: HistoryPolicy,
+) -> Result[tuple[HistorySelection, HistoryFootprint], StoreError]:
+    """Measure selected historical layouts and identify live leases on unavailable revisions."""
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    latest, history = settle_history(snapshot(root, name)?, default)?
+    mut current_roots = Marked()
+    for view in latest.views.as_ref():
+        selected = read_manifest(latest.root, latest.generation, latest.digest, view.view)?
+        mark_snapshot(current_roots, selected, no_payload_references, false)?
+    mut historical = Marked()
+    mut readable = {history.current}
+    for item in history.previous:
+        readable.add(item.revision)
+        selected = read_manifest(latest.root, item.generation, item.digest, latest.view)?
+        mark_snapshot(historical, selected, no_payload_references, false)?
+    mut holders: list[HistoryHolder] = []
+    for selected in live_snapshots(latest.root, Marked())?:
+        if selected.view == latest.view:
+            revision = current_revision(selected)
+            if revision not in readable:
+                holders.append(HistoryHolder(revision=revision, lease=lease_token(selected)))
+                mark_snapshot(historical, selected, no_payload_references, false)?
+    mut bytes = 0
+    for name in historical.files:
+        if name not in current_roots.files:
+            path = latest.root.at(name)
+            info = path.store_stat().map_err((error) => io_failure(path, error))?
+            bytes += info.length
+    return Ok((history, HistoryFootprint(bytes=bytes, holders=holders)))
 
 
 model PayloadPlacement:
@@ -114,7 +164,7 @@ def collect_scoped(
     # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
     ensure_directory(root.joinpath("locks"))?
     writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
-    mut latest = snapshot(root)?
+    mut latest = settle_all(snapshot(root)?)?
     compacted = compacted_packs(root, latest)?
     if compacted.generation != latest.generation:
         # The replaced generation stays live only for the readers that still hold it, not for this collector.
@@ -122,7 +172,11 @@ def collect_scoped(
         latest = compacted
     mut marked = Marked()
     for entry in latest.views.as_ref():
-        mark_snapshot(marked, read_manifest(root, latest.generation, latest.digest, entry.view)?, references)?
+        mark_snapshot(marked, read_manifest(root, latest.generation, latest.digest, entry.view)?, references, payloads)?
+    for name in latest.histories.as_ref().keys():
+        for revision in latest.histories.as_ref()[name].previous:
+            selected = read_manifest(root, revision.generation, revision.digest, name)?
+            mark_snapshot(marked, selected, references, payloads)?
     # 2. New pins can register during traversal; readers themselves never take publication's lock.
     for _attempt in range(8):
         pending = collect_handshake(root, latest, marked)?
@@ -137,7 +191,7 @@ def collect_scoped(
                 result.payload_bytes += reclaimed.bytes
             return Ok(result)
         for selected in pending:
-            mark_snapshot(marked, selected, references)?
+            mark_snapshot(marked, selected, references, payloads)?
     return Err(failure(StoreFailure.Busy, root.value, "collection deferred because new snapshot leases kept arriving"))
 
 
@@ -241,6 +295,7 @@ def mark_snapshot(
     mut marked: Marked,
     view: Snapshot,
     references: (str, bytes) -> Result[list[str], StoreError],
+    payloads: bool = true,
 ) -> Result[None, StoreError]:
     """Trace the view's own frames and the exact parent root promised to a live layered reader."""
     token = lease_token(view)
@@ -251,7 +306,7 @@ def mark_snapshot(
     parent = layer_parent(view)
     if parent != "":
         base = admit_manifest(view.root, view.generation, view.digest, parent, Some(view))?
-        mark_snapshot(marked, base, references)?
+        mark_snapshot(marked, base, references, payloads)?
     mut pending: list[str] = [view.index]
     mut index = 0
     while index < len(pending):
@@ -269,16 +324,17 @@ def mark_snapshot(
                 match entry.location:
                     None => return Err(failure(StoreFailure.Integrity, name, "leaf without frame location"))
                     Some(location) =>
-                        value = read_frame(view.root, entry.key, location)?
-                        match value:
-                            Lookup.Found(bytes_view) =>
-                                for digest in references(entry.key, owned(bytes_view))?:
-                                    if len(digest) != 64:
-                                        return Err(
-                                            failure(StoreFailure.Integrity, entry.key, "malformed payload reference"),
-                                        )
-                                    marked.payloads.add(digest)
-                            _ => pass
+                        if payloads:
+                            value = read_frame(view.root, entry.key, location)?
+                            match value:
+                                Lookup.Found(bytes_view) =>
+                                    for digest in references(entry.key, owned(bytes_view))?:
+                                        if len(digest) != 64:
+                                            return Err(failure(
+                                                StoreFailure.Integrity, entry.key, "malformed payload reference",
+                                            ))
+                                        marked.payloads.add(digest)
+                                _ => pass
                         marked.files.add(view.root.joinpath(f"segments/{location.segment}.seg").value)
     return Ok(None)
 

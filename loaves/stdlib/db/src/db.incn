@@ -9,13 +9,19 @@ from pub::incan_platform.store import (
     lookup, lookup_binding, lookup_binding_metadata, snapshot as snapshot_store, store_identity,
 )
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write
+from pub::incan_platform.store.collection import HistoryHolder, collect_layouts, inspect_history
+from pub::incan_platform.store.compaction import COMPACTION_BYTES, compact_bounded
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, place_synced
+from pub::incan_platform.store.history import acquire_revision, current_revision, set_history as set_store_history
+pub from pub::incan_platform.store.history_state import HistoryPolicy
+from pub::incan_platform.store.history_state import default_policy
 from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.store.public_views import ensure_view, fork_snapshot
 from std.fs import Path
+from std.datetime.runtime import Duration
 from std.primitives.crumb import Budget, CrumbError, operation_budget
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.encoding_buffer import EncodingBuffer
@@ -70,6 +76,28 @@ pub model DbError:
 
 
 pub type OperationError = DbError
+
+
+pub model HistoryReport:
+    """The available revisions, their age allowance and outstanding physical leases."""
+
+    pub policy: HistoryPolicy
+    pub oldest_revision: int
+    pub oldest_expires_in: Option[Duration]
+    pub readable_revisions: int
+    pub bytes: int
+    pub holders: list[HistoryHolder]
+
+
+pub model CompactionReport:
+    """Physical reclamation and the accounted working buffer for the completed rewrite."""
+
+    pub files_reclaimed: int
+    pub bytes_reclaimed: int
+    pub working_bytes: int
+    pub peak_working_bytes: int
+    pub frames: int
+    pub segments: int
 
 
 model FamilyState[M]:
@@ -279,6 +307,17 @@ pub model Store:
         """Read a named view without registering the name if the view is absent."""
         return select_snapshot(self.open_root("snapshot")?, name, self.identity)
 
+    pub def compact(self, working_bytes: int = COMPACTION_BYTES) -> Result[CompactionReport, DbError]:
+        """Rewrite current views and reclaim layouts unprotected by retention or live readers."""
+        root = self.open_root("compact")?
+        rewrite = compact_bounded(root, working_bytes).map_err((error) => store_error("compact", error))?
+        reclaimed = collect_layouts(root).map_err((error) => store_error("compact", error))?
+        return Ok(CompactionReport(
+            files_reclaimed=reclaimed.files, bytes_reclaimed=reclaimed.bytes,
+            working_bytes=rewrite.working_bytes, peak_working_bytes=rewrite.peak_working_bytes,
+            frames=rewrite.frames, segments=rewrite.segments,
+        ))
+
     pub def fork(self, source: Snapshot, name: str) -> Result[View, DbError]:
         """Create a new view sharing the selected snapshot's immutable pages."""
         root = self.open_root("fork")?
@@ -323,6 +362,29 @@ pub model View:
         """Acquire the immutable selection published for this view."""
         return select_snapshot(self.root, self.name, self.identity)
 
+    pub def snapshot_at(self, revision: int) -> Result[Snapshot, DbError]:
+        """Acquire a new lease on an available logical revision of this view."""
+        policy = default_policy(self.placement == Placement.Memory)
+        owned = acquire_revision(self.root, self.name, revision, policy).map_err(
+            (error) => store_error("snapshot at", error),
+        )?
+        return Ok(Snapshot.capture(SnapshotState(selection=Some(owned), identity=self.identity)))
+
+    pub def set_history(self, policy: HistoryPolicy) -> Result[None, DbError]:
+        """Publish the policy for the view's existing and future history."""
+        return set_store_history(self.root, self.name, policy).map_err((error) => store_error("set history", error))
+
+    pub def history(self) -> Result[HistoryReport, DbError]:
+        """Inspect the view's currently available history and released revisions still held by readers."""
+        policy = default_policy(self.placement == Placement.Memory)
+        selected, footprint = inspect_history(self.root, self.name, policy).map_err(
+            (error) => store_error("history", error),
+        )?
+        return Ok(HistoryReport(
+            policy=selected.policy, oldest_revision=selected.oldest(), oldest_expires_in=selected.oldest_expires_in,
+            readable_revisions=len(selected.previous) + 1, bytes=footprint.bytes, holders=footprint.holders,
+        ))
+
     pub def begin(self) -> Result[Transaction, DbError]:
         """Begin a compared transaction on the view's current selection."""
         selected = snapshot_store(self.root, self.name).map_err((error) => store_error("begin", error))?
@@ -361,6 +423,10 @@ pub model Snapshot:
         self.selection = None
         self.compatibility = RowCompatibility.create()
         self.admitted = Rc.new(RefCell.new({}))
+
+    pub def revision(self) -> Result[int, DbError]:
+        """Return the logical view revision this snapshot leased."""
+        return Ok(current_revision(self.selected("revision")?))
 
     pub def family[T with (Reconstruct, Walk)](self, name: str) -> Result[Family[T], DbError]:
         """Select a checked family descriptor under this snapshot."""
@@ -619,6 +685,7 @@ pub model Transaction:
         """Publish every staged operation together if this view's base is still current."""
         selected = self.selected("commit")?
         mut pending = begin_compared(selected)
+        pending.history_default = Some(default_policy(self.placement == Placement.Memory))
         for key in sorted([key for key in self.pending.keys()]):
             pending.writes.append(self.pending[key].clone())
         identity = pending.id

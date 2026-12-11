@@ -1,0 +1,133 @@
+"""Lease the current or historically available revision under the store's publication order."""
+
+from rust::std::rc import Rc
+from std.datetime.runtime import Duration
+from crate.store import Snapshot, begin, lease, read_manifest, snapshot, switch_history
+from crate.store.failure_kind import StoreFailure
+from crate.store.files import StoreError, ensure_directory, failure, io_failure
+from crate.store.history_state import (
+    HistoricalRevision, HistoryPolicy, ViewHistory, available, check_policy, history_clock, time_left,
+)
+from crate.store.path import StorePath as Path
+
+
+pub model HistorySelection:
+    """The available logical positions in one authenticated view."""
+
+    pub policy: HistoryPolicy
+    pub current: int
+    pub previous: list[HistoricalRevision]
+    pub oldest_expires_in: Option[Duration]
+
+    pub def oldest(self) -> int:
+        """Return the earliest currently available logical revision."""
+        if len(self.previous) > 0:
+            return self.previous[0].revision
+        return self.current
+
+
+pub def current_revision(selected: Snapshot) -> int:
+    """Identify the selected logical revision, ignoring changes in physical layout."""
+    histories = selected.histories.as_ref()
+    if selected.view in histories:
+        return histories[selected.view].head
+    return selected.generation
+
+
+pub def set_history(root: Path, name: str, policy: HistoryPolicy) -> Result[None, StoreError]:
+    """Atomically apply the new policy to existing and future predecessors of this view."""
+    check_policy(policy)?
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    latest = snapshot(root, name)?
+    now = history_clock()?
+    mut histories = latest.histories.as_ref().clone()
+    mut state = match histories.get(name):
+        Some(existing) => existing
+        None => ViewHistory(head=latest.generation, policy=policy)
+    state.previous = available(state, now)
+    state.policy = policy
+    state.previous = available(state, now)
+    histories[name] = state
+    _ = switch_history(latest, latest.views.as_ref(), begin(latest).id, Rc.new(histories))?
+    return Ok(None)
+
+
+pub def retained_revisions(selected: Snapshot, now: int) -> list[tuple[str, HistoricalRevision]]:
+    """List the historical roots retained by the authenticated policy across all views."""
+    mut retained: list[tuple[str, HistoricalRevision]] = []
+    for name in selected.histories.as_ref().keys():
+        for item in available(selected.histories.as_ref()[name], now):
+            retained.append((name, item))
+    return retained
+
+
+pub def settle_all(latest: Snapshot) -> Result[Snapshot, StoreError]:
+    """Publish elapsed releases before collection traverses the available roots. The writer lock must be held."""
+    if len(latest.histories.as_ref()) == 0:
+        return Ok(latest)
+    now = history_clock()?
+    mut histories = latest.histories.as_ref().clone()
+    mut changed = false
+    for name in latest.histories.as_ref().keys():
+        mut state = histories[name]
+        retained = available(state, now)
+        if len(retained) != len(state.previous):
+            state.previous = retained
+            histories[name] = state
+            changed = true
+    if changed:
+        return switch_history(latest, latest.views.as_ref(), begin(latest).id, Rc.new(histories))
+    return Ok(latest)
+
+
+pub def selected_history(
+    root: Path, name: str, default: HistoryPolicy,
+) -> Result[tuple[Snapshot, HistorySelection], StoreError]:
+    """Read retention under the publication lock and commit any newly elapsed releases."""
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    current = snapshot(root, name)?
+    return settle_history(current, default)
+
+
+pub def acquire_revision(root: Path, name: str, revision: int, default: HistoryPolicy) -> Result[Snapshot, StoreError]:
+    """Register a new lease only while the requested logical revision is still available."""
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    latest, history = settle_history(snapshot(root, name)?, default)?
+    if revision == history.current:
+        return Ok(latest)
+    for item in history.previous:
+        if item.revision == revision:
+            mut selected = read_manifest(root, item.generation, item.digest, name)?
+            selected.pin = Some(Rc.new(lease(selected)?))
+            return Ok(selected)
+    return Err(failure(StoreFailure.Expired, name, f"revision {revision} is unavailable"))
+
+
+pub def settle_history(
+    latest: Snapshot, default: HistoryPolicy,
+) -> Result[tuple[Snapshot, HistorySelection], StoreError]:
+    """Commit elapsed releases before they can be observed as unavailable. The writer lock must be held."""
+    mut histories = latest.histories.as_ref().clone()
+    mut state = match histories.get(latest.view):
+        Some(existing) => existing
+        None => ViewHistory(head=latest.generation, policy=default)
+    now = history_clock()?
+    retained = available(state, now)
+    mut expires: Option[Duration] = None
+    if len(retained) > state.policy.keep_last:
+        expires = time_left(retained[0], state.policy, now)
+    report = HistorySelection(
+        current=state.head, policy=state.policy, previous=retained, oldest_expires_in=expires,
+    )
+    if len(retained) == len(state.previous):
+        return Ok((latest, report))
+    state.previous = retained
+    histories[latest.view] = state
+    selected = switch_history(latest, latest.views.as_ref(), begin(latest).id, Rc.new(histories))?
+    return Ok((selected, report))

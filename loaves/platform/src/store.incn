@@ -54,7 +54,6 @@ from crate.store.index import PageWriter, install_pack, installed_reference
 from crate.store.files import (
     StoreError,
     begin_work,
-    decode_text,
     ensure_directory,
     failure,
     index_failure,
@@ -73,7 +72,8 @@ from crate.store.files import (
 from crate.store.failure_kind import StoreFailure
 from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
 pub from crate.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR
-from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD, check_view_key
+from crate.store.history_state import HistoryPolicy, ViewHistory, history_lines, with_commits
+from crate.store.manifest import MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, check_view_key, checked_manifest
 pub from crate.store.manifest import manifest_path
 from crate.store.path import StorePath as Path
 from crate.store.pending import pending_writes
@@ -162,6 +162,7 @@ pub model Snapshot:
     pub view: str
     pub index: str
     pub views: Rc[list[ViewRoot]]
+    pub histories: Rc[dict[str, ViewHistory]] = Rc.new({})
     pub pin: Option[Rc[LockGuard]] = None
 
 
@@ -177,6 +178,7 @@ pub model Transaction:
     pub payloads: list[PreparedPayload] = []
     # The view revision a compared publication read; it publishes only while the view still has that revision.
     pub compared: Option[str] = None
+    pub history_default: Option[HistoryPolicy] = None
 
 
 pub model ReadCounts:
@@ -362,6 +364,7 @@ def manifest_view(selected: Snapshot, name: str, skip_empty: bool = false) -> Sn
         view=name,
         index=index,
         views=selected.views,
+        histories=selected.histories,
     )
 
 
@@ -407,48 +410,6 @@ pub def read_manifest(root: Path, generation: int, digest: str, view: str) -> Re
     selected = checked_manifest(root, generation, digest, view)
     record_work(Operation.StoreManifestRead, manifest_path(root, generation, digest).value, clock)
     return selected
-
-
-def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
-    """Read, check and decode one committed generation's manifest."""
-    path = manifest_path(root, generation, digest)
-    data = path.store_read_bytes().map_err((error) => unreadable_failure(path, error))?
-    if hexlify(sha256.digest(data)) != digest:
-        return Err(failure(StoreFailure.Integrity, path.value, "manifest does not match its committed digest"))
-    match decode_text(data):
-        None => return Err(failure(StoreFailure.Integrity, path.value, "manifest is not text"))
-        Some(text) =>
-            lines = text.strip().split("\n")
-            if len(lines) < 4 or lines[0] != MANIFEST_SCHEMA or lines[1] != f"generation {generation}":
-                return Err(failure(StoreFailure.Integrity, path.value, "malformed manifest"))
-            mut views: list[ViewRoot] = []
-            mut index = ""
-            for line in lines[4:]:
-                fields = line.split(" ")
-                if len(fields) == 2 and fields[0] == "segment":
-                    # A manifest written before segments were named only by the indexes still lists them; its views'
-                    # indexes name the same segments.
-                    continue
-                elif len(fields) == 3 and fields[0] == "view":
-                    check_view_key(fields[VIEW_KEY_WORD])?
-                    views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=fields[VIEW_ROOT_WORD]))
-                    if fields[VIEW_KEY_WORD] == view:
-                        index = fields[VIEW_ROOT_WORD]
-                elif len(fields) == 2 and fields[0] == "view":
-                    check_view_key(fields[VIEW_KEY_WORD])?
-                    views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=""))
-                else:
-                    return Err(failure(StoreFailure.Integrity, path.value, f"malformed manifest line {line}"))
-            return Ok(
-                Snapshot(
-                    root=root,
-                    generation=generation,
-                    digest=digest,
-                    view=view,
-                    index=index,
-                    views=Rc.new(views),
-                ),
-            )
 
 
 # ---- Reads ----
@@ -901,6 +862,7 @@ pub class PublicationOrder:
         # 1. Duplicate views are combined before their preconditions are checked.
         mut writes: Dict[str, list[Rc[Write]]] = {}
         mut compared: Dict[str, str] = {}
+        mut defaults: dict[str, HistoryPolicy] = {}
         for transaction in transactions:
             if (
                 transaction.root.placement != root.placement
@@ -914,6 +876,8 @@ pub class PublicationOrder:
             writes[transaction.view].extend(transaction.writes)
             if let Some(revision) = transaction.compared:
                 compared[transaction.view] = revision
+            if let Some(policy) = transaction.history_default:
+                defaults[transaction.view] = policy
         mut changed: Dict[str, tuple[Snapshot, list[Rc[Write]]]] = {}
         for view in sorted([name for name in writes.keys()]):
             current = match view == selected_view:
@@ -951,7 +915,12 @@ pub class PublicationOrder:
         mut views = latest.views.as_ref().clone()
         for name in sorted([view for view in staged_roots.keys()]):
             views = with_view(views, name, installed_reference(staged_roots[name], pack))
-        published = publish_switch(root, latest, views, transaction_id, execution_view)?
+        mut histories = latest.histories.clone()
+        if len(histories.as_ref()) > 0 or len(defaults) > 0:
+            changed_views = [name for name in staged_roots.keys()]
+            updated = with_commits(histories.as_ref(), changed_views, defaults, latest.generation, latest.digest)?
+            histories = Rc.new(updated)
+        published = publish_switch(root, latest, views, transaction_id, execution_view, histories)?
         remove_tree(staged)
         return Ok(published)
 
@@ -1065,7 +1034,14 @@ pub def switch(
     transaction: str,
 ) -> Result[Snapshot, StoreError]:
     """Switch a generation through the same publication boundary, without an execution pin."""
-    return publish_switch(root, latest, views, transaction, "").map((published) => published.snapshot)
+    return switch_history(latest, views, transaction, latest.histories)
+
+
+pub def switch_history(
+    latest: Snapshot, views: list[ViewRoot], transaction: str, histories: Rc[dict[str, ViewHistory]],
+) -> Result[Snapshot, StoreError]:
+    """Publish policy and selected roots through the store's one durability boundary."""
+    return publish_switch(latest.root, latest, views, transaction, "", histories).map((value) => value.snapshot)
 
 
 def publish_switch(
@@ -1074,17 +1050,23 @@ def publish_switch(
     views: list[ViewRoot],
     transaction: str,
     execution_view: str,
+    histories: Rc[dict[str, ViewHistory]],
 ) -> Result[Publication, StoreError]:
     """Write and sync the next manifest, then replace `CURRENT`; the caller holds the publication lock."""
     writing = begin_work()
     following = latest.generation + 1
-    mut lines = [MANIFEST_SCHEMA, f"generation {following}", f"parent {latest.generation} {latest.digest}"]
+    schema = match len(histories.as_ref()) == 0:
+        true => MANIFEST_SCHEMA
+        false => MANAGED_MANIFEST_SCHEMA
+    mut lines = [schema, f"generation {following}", f"parent {latest.generation} {latest.digest}"]
     lines.append(f"transaction {transaction}")
     for entry in views:
         if entry.root == "":
             lines.append(f"view {entry.view}")
         else:
             lines.append(f"view {entry.view} {entry.root}")
+    if len(histories.as_ref()) > 0:
+        lines.extend(history_lines(histories.as_ref()))
     document = ("\n".join(lines) + "\n").encode("utf-8")
     digest = hexlify(sha256.digest(document))
     manifest = manifest_path(root, following, digest)
@@ -1115,6 +1097,7 @@ def publish_switch(
         view=returned_view,
         index=selected_index,
         views=Rc.new(views),
+        histories=histories,
     )
     pinned = pinned_publication(selected, execution_view)?
     # FORMAT names packs before CURRENT names a graph holding one; a first commit places both under the readers' gate.

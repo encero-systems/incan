@@ -349,6 +349,72 @@ pub def entries(root: Path, top: str) -> Result[list[Entry], IndexError]:
     return Ok(result)
 
 
+model CursorPage:
+    """One ancestor in a forward walk, with the offset of its next child or leaf."""
+
+    pub reference: str
+    pub layout: Layout
+    pub next: int
+
+
+pub class IndexCursor:
+    """An ordered prefix walk with one authenticated page per index level."""
+
+    root: Path
+    prefix: str
+    top: str
+    stack: list[CursorPage] = []
+
+    @staticmethod
+    pub def open(root: Path, top: str, prefix: str = "") -> Self:
+        """Describe a cursor without opening pages until its first advancement."""
+        return IndexCursor(root=root, prefix=prefix, top=top)
+
+    pub def next(mut self) -> Result[Option[Entry], IndexError]:
+        """Advance across each matching leaf once, closing exhausted branches as they are left."""
+        if self.top != "":
+            self.descend(self.top, true)?
+            self.top = ""
+        while len(self.stack) > 0:
+            last = len(self.stack) - 1
+            mut parent = self.stack[last].clone()
+            if parent.next >= len(parent.layout.spans.as_ref()):
+                _ = self.stack.pop()
+                continue
+            span = parent.layout.spans.as_ref()[parent.next]
+            parent.next += 1
+            self.stack[last] = parent
+            if parent.layout.level == 0:
+                if not has_key_prefix(parent.layout.view, span, self.prefix).map_err(
+                    (detail) => malformed_at(parent.reference, detail),
+                )?:
+                    self.stack = []
+                    return Ok(None)
+                item = entry_at(parent.layout, span).map_err((detail) => malformed_at(parent.reference, detail))?
+                return Ok(Some(item))
+            child = child_at(parent.layout, span).map_err((detail) => malformed_at(parent.reference, detail))?
+            self.descend(child, false)?
+        return Ok(None)
+
+    def descend(mut self, reference: str, seek: bool) -> Result[None, IndexError]:
+        """Select the first child that may reach the prefix, or start a subsequent page from its first entry."""
+        page = mapped_page(self.root, reference, false)?
+        if len(self.stack) > 0 and self.stack[len(self.stack) - 1].layout.level != page.level + 1:
+            return Err(malformed_at(reference, "a child has the wrong index level"))
+        mut position = 0
+        if seek and self.prefix != "":
+            boundary, exact = seek_position(page, self.prefix).map_err((detail) => malformed_at(reference, detail))?
+            position = boundary
+            if page.level > 0 and not exact and position > 0:
+                position -= 1
+        self.stack.append(CursorPage(reference=reference, layout=page, next=position))
+        if seek and page.level > 0 and position < len(page.spans.as_ref()):
+            self.stack[len(self.stack) - 1].next += 1
+            child = child_at(page, page.spans.as_ref()[position]).map_err((detail) => malformed_at(reference, detail))?
+            return self.descend(child, true)
+        return Ok(None)
+
+
 pub def first_stored_key(root: Path, top: str, lower: str) -> Result[Option[str], IndexError]:
     """Seek the first physical key at or above a lower bound, including keys whose current value is deleted."""
     if top == "":
@@ -521,7 +587,7 @@ def decoded_page(page: Layout, reference: str) -> Result[Page, IndexError]:
     return Ok(Page(level=page.level, entries=result))
 
 
-def mapped_page(root: Path, reference: str) -> Result[Layout, IndexError]:
+def mapped_page(root: Path, reference: str, keep: bool = true) -> Result[Layout, IndexError]:
     """
     The page `reference` names, checked against its content digest and laid out in the pack `reference` names: mapped
     and hashed in place on this process's first read of that digest, and kept over a copy of its checked bytes for
@@ -547,6 +613,8 @@ def mapped_page(root: Path, reference: str) -> Result[Layout, IndexError]:
             pages_read["checked_bytes"] = pages_read.get("checked_bytes", 0) + view.len()
             if hexlify(view_digest(view)) != location.digest:
                 return Err(damaged(path.value, "index page does not match its digest"))
+            if not keep:
+                return layout(view, location.pack).map_err((detail) => malformed(path, detail))
             CHECKED.keep(
                 location.digest,
                 layout(checked_copy(path, view)?, location.pack).map_err((detail) => malformed(path, detail))?,

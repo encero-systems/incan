@@ -1,111 +1,142 @@
-"""Content-preserving compaction of a store: one canonical base segment and canonical indexes for every view."""
+"""Rewrite ordered store contents into deterministic bounded segments before one root publication."""
 
 from rust::std::process import id
 from rust::std::rc import Rc
-from rust::std::vec import Vec
 from std.primitives.hex import hexlify
 from crate.store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment, owned, read_frame, snapshot, switch
 from crate.store import sync_pages
-from crate.store.index import Entry, Location, build, entries as index_entries
-from crate.store.index import PageWriter, install_pack, installed_reference, page_directory
+from crate.store.index import Entry, IndexCursor, Location, PageWriter, insert, install_pack
+from crate.store.index import installed_reference, page_directory
 from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, remove_tree
 from crate.store.failure_kind import StoreFailure
-from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, FrameIndex, Write, encoded_frames, leaf_entries
+from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
 from crate.store.path import StorePath as Path
-from crate.store.segment_reads import begin_segment_reads, end_segment_reads
 
-# ---- Compaction ----
+
+pub const COMPACTION_BYTES: int = 67108864
+const BATCH_FRAMES: int = 256
+
+
+pub model RewriteReport:
+    """The selected result and the limits observed while rewriting its stored frames."""
+
+    pub snapshot: Snapshot
+    pub working_bytes: int
+    pub peak_working_bytes: int
+    pub frames: int
+    pub segments: int
+
+
+model PendingFrame:
+    """An ordered selection to relocate to the segment being written."""
+
+    pub view: str
+    pub revision: str
+    pub write: Rc[Write]
+
+
+class CompactionWriter:
+    """A bounded batch of admitted frames and the already installed roots for each output view."""
+
+    pub root: Path
+    pub staged: Path
+    pub ceiling: int
+    pub roots: dict[str, str] = {}
+    pending: list[PendingFrame] = []
+    buffered: int = 0
+    pub peak: int = 0
+    pub frames: int = 0
+    pub segments: int = 0
+
+    pub def append(mut self, view: str, entry: Entry) -> Result[None, StoreError]:
+        """Reserve bounded scratch before reading a value, flushing the previous batch when needed."""
+        location = match entry.location:
+            Some(found) => found
+            None => return Err(failure(StoreFailure.Integrity, entry.key, "an index leaf has no frame"))
+        overhead = 4096 + len(entry.key) * 8
+        if overhead > self.ceiling or location.length > (self.ceiling - overhead) // 4:
+            return Err(failure(StoreFailure.Busy, entry.key, "frame exceeds the compaction working budget"))
+        cost = overhead + location.length * 4
+        if cost > self.ceiling - self.buffered or len(self.pending) == BATCH_FRAMES:
+            self.flush()?
+        write = self.read(entry.key, location)?
+        self.pending.append(PendingFrame(view=view, revision=hexlify(location.digest), write=Rc.new(write)))
+        self.buffered += cost
+        if self.buffered > self.peak:
+            self.peak = self.buffered
+        self.frames += 1
+        return Ok(None)
+
+    pub def flush(mut self) -> Result[None, StoreError]:
+        """Install one segment and its affected index pages, then release the batch before reading more values."""
+        if len(self.pending) == 0:
+            return Ok(None)
+        data, encoded = encoded_frames([frame.write.clone() for frame in self.pending])?
+        name = install_segment(self.root, self.staged.joinpath("base.seg"), data)?
+        mut by_binding: dict[str, Entry] = {}
+        for entry in leaf_entries(encoded, name):
+            if let Some(location) = entry.location:
+                by_binding[entry.key + "\t" + hexlify(location.digest)] = entry
+        mut batches: dict[str, list[Entry]] = {}
+        for frame in self.pending:
+            key = frame.write.as_ref().key + "\t" + frame.revision
+            if key not in by_binding:
+                return Err(failure(StoreFailure.Integrity, key, "compaction changed an authenticated frame"))
+            if frame.view not in batches:
+                batches[frame.view] = []
+            batches[frame.view].append(by_binding[key])
+        writer = PageWriter()
+        for view in sorted([view for view in batches.keys()]):
+            self.roots[view] = insert(self.root, self.roots[view], writer, batches[view]).map_err(index_failure)?
+        pack = install_pack(self.root, writer, self.staged.joinpath("pages")).map_err(index_failure)?
+        for view in batches.keys():
+            self.roots[view] = installed_reference(self.roots[view], pack)
+        self.pending = []
+        self.buffered = 0
+        self.segments += 1
+        return Ok(None)
+
+    def read(self, key: str, location: Location) -> Result[Write, StoreError]:
+        """Copy the exact checked input payload into this bounded batch."""
+        match read_frame(self.root, key, location)?:
+            Lookup.Found(value) => return Ok(Write(key=key, kind=KIND_VALUE, value=owned(value), expect=EXPECT_ANY))
+            Lookup.Deleted => return Ok(Write(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY))
+            Lookup.Absent => return Err(failure(StoreFailure.Integrity, key, "an index frame disappeared"))
 
 
 pub def compact(root: Path) -> Result[Snapshot, StoreError]:
-    """
-    Content-preserving compaction: one canonical base segment and canonical indexes holding exactly what every view
-    held, tombstones included, so every lookup in every view answers as before.
-
-    The base's bytes and each index root depend only on those contents, so equal contents always give a byte-identical
-    base and the same roots.
-    """
-    begin_segment_reads()
-    result = compact_scoped(root)
-    end_segment_reads()
-    return result
+    """Rewrite each view without changing any record or tombstone and return the new physical selection."""
+    return compact_bounded(root, COMPACTION_BYTES).map((report) => report.snapshot)
 
 
-def compact_scoped(root: Path) -> Result[Snapshot, StoreError]:
-    """Publish the rewritten layout while its frame reads share their segment owners."""
-    ensure_directory(root.joinpath("locks"))?
-    held = root
-        .joinpath("locks")
-        .joinpath("publication")
-        .store_lock_exclusive()
-        .map_err((error) => io_failure(root, error))?
+pub def compact_bounded(root: Path, working_bytes: int) -> Result[RewriteReport, StoreError]:
+    """Traverse view roots in order and publish all replacements after their bounded writes are durable."""
+    if working_bytes <= 0:
+        return Err(failure(StoreFailure.Busy, root.value, "compaction needs a positive working budget"))
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     latest = snapshot(root)?
-    mut writes: list[Rc[Write]] = []
-    mut per_view: Dict[str, list[Rc[Write]]] = {}
-    for entry in latest.views.as_ref():
-        mut held_writes: list[Rc[Write]] = []
-        seen = snapshot(root, entry.view)?
-        for leaf in index_entries(root, seen.index).map_err(index_failure)?:
-            write = Rc.new(leaf_write(root, leaf)?)
-            Vec.push(held_writes, write.clone())
-            Vec.push(writes, write)
-        per_view[entry.view] = held_writes
     staged = root.joinpath("staging").joinpath(f"compact-{id()}")
-    data, encoded = encoded_frames(writes)?
-    base = staged.joinpath("base.seg")
-    name = install_segment(root, base, data)?
     ensure_directory(page_directory(root))?
-    writer = PageWriter()
-    mut built: list[ViewRoot] = []
-    for entry in latest.views.as_ref():
-        _, held_encoded = encoded_frames(per_view[entry.view])?
-        relocated = in_key_order(relocate(leaf_entries(held_encoded, name), encoded))
-        built.append(ViewRoot(view=entry.view, root=build(writer, relocated).map_err(index_failure)?))
-    pack = install_pack(root, writer, staged.joinpath("pages")).map_err(index_failure)?
-    views = [ViewRoot(view=entry.view, root=installed_reference(entry.root, pack)) for entry in built]
-    sync_pages(root)?
-    published = switch(root, latest, views, "compaction")?
+    mut writer = CompactionWriter(root=root, staged=staged, ceiling=working_bytes)
+    result = rewrite(latest, writer)
     remove_tree(staged)
-    return Ok(published)
-
-
-def leaf_write(root: Path, leaf: Entry) -> Result[Write, StoreError]:
-    """The write a leaf entry's frame records."""
-    match leaf.location:
-        None => return Err(failure(StoreFailure.Integrity, "index", "inner entry in a leaf"))
-        Some(location) =>
-            match read_frame(root, leaf.key, location)?:
-                Lookup.Found(value) =>
-                    return Ok(Write(key=leaf.key, kind=KIND_VALUE, value=owned(value), expect=EXPECT_ANY))
-                Lookup.Deleted => return Ok(Write(key=leaf.key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY))
-                Lookup.Absent => return Err(failure(StoreFailure.Integrity, "index", "leaf without a frame"))
-
-
-def relocate(entries: list[Entry], base: FrameIndex) -> list[Entry]:
-    """A view's leaf entries pointed at the frames of the same key and digest in the base segment."""
-    mut by_frame: Dict[str, int] = {}
-    for position in range(len(base.keys)):
-        by_frame[base.keys[position] + "\t" + hexlify(base.digests[position])] = position
-    mut result: list[Entry] = []
-    for entry in entries:
-        match entry.location:
-            None => pass
-            Some(location) =>
-                position = by_frame[entry.key + "\t" + hexlify(location.digest)]
-                moved = Location(
-                    segment=location.segment,
-                    offset=base.offsets[position],
-                    length=base.lengths[position],
-                    digest=location.digest,
-                    tombstone=location.tombstone,
-                )
-                result.append(Entry(key=entry.key, location=Some(moved), child=""))
     return result
 
 
-def in_key_order(entries: list[Entry]) -> list[Entry]:
-    """Leaf entries sorted by key."""
-    mut by_key: Dict[str, Entry] = {}
-    for entry in entries:
-        by_key[entry.key] = entry
-    return [by_key[key] for key in sorted([key for key in by_key.keys()])]
+def rewrite(latest: Snapshot, mut writer: CompactionWriter) -> Result[RewriteReport, StoreError]:
+    """Feed one immutable index at a time into the bounded writer and switch every root together."""
+    for entry in latest.views.as_ref():
+        writer.roots[entry.view] = ""
+        mut cursor = IndexCursor.open(latest.root, entry.root)
+        while let Some(leaf) = cursor.next().map_err(index_failure)?:
+            writer.append(entry.view, leaf)?
+    writer.flush()?
+    views = [ViewRoot(view=item.view, root=writer.roots[item.view]) for item in latest.views.as_ref()]
+    sync_pages(latest.root)?
+    published = switch(latest.root, latest, views, "compaction")?
+    return Ok(RewriteReport(
+        snapshot=published, working_bytes=writer.ceiling, peak_working_bytes=writer.peak,
+        frames=writer.frames, segments=writer.segments,
+    ))

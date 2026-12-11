@@ -1,10 +1,16 @@
 """Names and view keys for the disk store's committed manifests."""
 
-from crate.store.files import StoreError, failure
+from rust::std::rc import Rc
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from crate.store import Snapshot, ViewRoot
+from crate.store.files import StoreError, decode_text, failure, unreadable_failure
+from crate.store.history_state import ViewHistory, add_history_line
 from crate.store.failure_kind import StoreFailure
 from crate.store.path import StorePath as Path
 
 pub const MANIFEST_SCHEMA: str = "incan.segment-manifest/3"
+pub const MANAGED_MANIFEST_SCHEMA: str = "incan.segment-manifest/4"
 # Where the view key and its index root sit in a manifest line `view KEY ROOT`.
 pub const VIEW_KEY_WORD: int = 1
 pub const VIEW_ROOT_WORD: int = 2
@@ -25,3 +31,57 @@ pub def check_view_key(name: str) -> Result[None, StoreError]:
                 failure(StoreFailure.Format, name, "view key contains a manifest delimiter or control character"),
             )
     return Ok(None)
+
+
+pub def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
+    """Read, check and decode one committed generation's manifest."""
+    path = manifest_path(root, generation, digest)
+    data = path.store_read_bytes().map_err((error) => unreadable_failure(path, error))?
+    if hexlify(sha256.digest(data)) != digest:
+        return Err(failure(StoreFailure.Integrity, path.value, "manifest does not match its committed digest"))
+    match decode_text(data):
+        None => return Err(failure(StoreFailure.Integrity, path.value, "manifest is not text"))
+        Some(text) =>
+            lines = text.strip().split("\n")
+            if (
+                len(lines) < 4 or lines[0] not in [MANIFEST_SCHEMA, MANAGED_MANIFEST_SCHEMA]
+                or lines[1] != f"generation {generation}"
+            ):
+                return Err(failure(StoreFailure.Integrity, path.value, "malformed manifest"))
+            mut views: list[ViewRoot] = []
+            mut histories: dict[str, ViewHistory] = {}
+            mut index = ""
+            for line in lines[4:]:
+                fields = line.split(" ")
+                if len(fields) == 2 and fields[0] == "segment":
+                    # A manifest written before segments were named only by the indexes still lists them; its views'
+                    # indexes name the same segments.
+                    continue
+                elif len(fields) == 3 and fields[0] == "view":
+                    check_view_key(fields[VIEW_KEY_WORD])?
+                    views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=fields[VIEW_ROOT_WORD]))
+                    if fields[VIEW_KEY_WORD] == view:
+                        index = fields[VIEW_ROOT_WORD]
+                elif len(fields) == 2 and fields[0] == "view":
+                    check_view_key(fields[VIEW_KEY_WORD])?
+                    views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=""))
+                elif lines[0] == MANAGED_MANIFEST_SCHEMA and fields[0] in ["history", "revision"]:
+                    add_history_line(histories, fields, generation)?
+                else:
+                    return Err(failure(StoreFailure.Integrity, path.value, f"malformed manifest line {line}"))
+            if len(histories) > 0:
+                view_names = {item.view for item in views}
+                for name in histories:
+                    if name not in view_names:
+                        return Err(failure(StoreFailure.Integrity, path.value, "history has no corresponding view"))
+            return Ok(
+                Snapshot(
+                    root=root,
+                    generation=generation,
+                    digest=digest,
+                    view=view,
+                    index=index,
+                    views=Rc.new(views),
+                    histories=Rc.new(histories),
+                ),
+            )

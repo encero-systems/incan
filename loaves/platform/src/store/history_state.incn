@@ -1,0 +1,169 @@
+"""The revision policy and exact historical roots encoded in a managed store manifest."""
+
+from rust::incan_platform_clock import raw_uptime_ns
+from std.datetime.runtime import Duration
+from crate.store.failure_kind import StoreFailure
+from crate.store.files import StoreError, failure, natural
+from crate.store.manifest import check_view_key
+
+
+pub model HistoryPolicy:
+    """Keep a superseded revision while its age or its recency qualifies it."""
+
+    pub expire_after: Option[Duration] = Some(Duration.days(1))
+    pub keep_last: int = 0
+
+
+pub model HistoricalRevision:
+    """A logical revision and the immutable manifest that supplies its last selected layout."""
+
+    pub revision: int
+    pub generation: int
+    pub digest: str
+    pub replaced_at: int
+
+
+pub model ViewHistory:
+    """The current logical revision and its ordered, still available predecessors."""
+
+    pub head: int
+    pub policy: HistoryPolicy
+    pub previous: list[HistoricalRevision] = []
+
+
+pub def history_clock() -> Result[int, StoreError]:
+    """Take a monotonic reading. Clock adjustments cannot advance a revision's expiry."""
+    value = raw_uptime_ns().map_err((error) => failure(StoreFailure.Io, "history clock", str(error)))?
+    match value.try_resize[int]():
+        Some(stamp) => return Ok(stamp)
+        None => return Err(failure(StoreFailure.Io, "history clock", "uptime is outside the supported range"))
+
+
+pub def default_policy(memory: bool) -> HistoryPolicy:
+    """Select the store default for a disk or memory view."""
+    if memory:
+        return HistoryPolicy(expire_after=Some(Duration.seconds(0)))
+    return HistoryPolicy()
+
+
+pub def check_policy(policy: HistoryPolicy) -> Result[None, StoreError]:
+    """Reject values that cannot be represented in a managed manifest."""
+    if policy.keep_last < 0 or policy.keep_last >= 1000000000000000000:
+        return Err(failure(StoreFailure.Format, "history", "keep_last is outside the supported range"))
+    if let Some(duration) = policy.expire_after:
+        if duration.whole_seconds() >= 1000000000:
+            return Err(failure(StoreFailure.Format, "history", "expire_after is outside the supported range"))
+    return Ok(None)
+
+
+pub def time_left(revision: HistoricalRevision, policy: HistoryPolicy, now: int) -> Option[Duration]:
+    """Return the remaining age allowance, conservatively across an uptime reset."""
+    match policy.expire_after:
+        None => return None
+        Some(limit) =>
+            mut elapsed = 0
+            if now >= revision.replaced_at:
+                elapsed = now - revision.replaced_at
+            return Some(limit - Duration.nanoseconds(elapsed))
+
+
+pub def available(state: ViewHistory, now: int) -> list[HistoricalRevision]:
+    """Keep each revision covered by either retention rule, in oldest-first order."""
+    mut retained: list[HistoricalRevision] = []
+    for position in range(len(state.previous)):
+        revision = state.previous[position]
+        if len(state.previous) - position <= state.policy.keep_last:
+            retained.append(revision)
+        else:
+            match time_left(revision, state.policy, now):
+                None => retained.append(revision)
+                Some(left) =>
+                    if left.total_nanoseconds() > 0:
+                        retained.append(revision)
+    return retained
+
+
+pub def with_commits(
+    known: Borrowed[dict[str, ViewHistory]], changed: list[str], defaults: dict[str, HistoryPolicy],
+    generation: int, digest: str,
+) -> Result[dict[str, ViewHistory], StoreError]:
+    """Replace only changed view heads and release newly unprotected history in the next manifest."""
+    mut histories = known.clone()
+    if len(known) == 0 and len(defaults) == 0:
+        return Ok(histories)
+    now = history_clock()?
+    for name in changed:
+        if name not in histories and name not in defaults:
+            continue
+        mut state = match histories.get(name):
+            Some(found) => found
+            None => ViewHistory(head=generation, policy=defaults[name])
+        if state.head > 0:
+            state.previous.append(HistoricalRevision(
+                revision=state.head, generation=generation, digest=digest, replaced_at=now,
+            ))
+        state.head = generation + 1
+        state.previous = available(state, now)
+        histories[name] = state
+    return Ok(histories)
+
+
+pub def history_lines(known: Borrowed[dict[str, ViewHistory]]) -> list[str]:
+    """Encode policy and exact retained roots in canonical view and revision order."""
+    mut lines: list[str] = []
+    for name in sorted([name for name in known.keys()]):
+        state = known[name]
+        age = match state.policy.expire_after:
+            Some(duration) => str(duration.total_nanoseconds())
+            None => "-"
+        lines.append(f"history {name} {state.head} {state.policy.keep_last} {age}")
+        for item in state.previous:
+            lines.append(f"revision {name} {item.revision} {item.generation} {item.digest} {item.replaced_at}")
+    return lines
+
+
+pub def add_history_line(
+    mut known: dict[str, ViewHistory], fields: list[str], manifest: int,
+) -> Result[None, StoreError]:
+    """Decode one managed manifest entry, refusing unordered or incomplete history."""
+    if len(fields) == 5 and fields[0] == "history":
+        name = fields[1]
+        check_view_key(name)?
+        head = history_number(fields[2])?
+        count = history_number(fields[3])?
+        if name in known or head > manifest:
+            return Err(bad_history())
+        age = match fields[4] == "-":
+            true => None
+            false => Some(Duration.nanoseconds(history_number(fields[4])?))
+        known[name] = ViewHistory(head=head, policy=HistoryPolicy(expire_after=age, keep_last=count))
+    elif len(fields) == 6 and fields[0] == "revision" and fields[1] in known:
+        name = fields[1]
+        revision = history_number(fields[2])?
+        generation = history_number(fields[3])?
+        stamp = history_number(fields[5])?
+        mut state = known[name]
+        length = len(state.previous)
+        if revision <= 0 or revision >= state.head or revision > generation or generation >= manifest:
+            return Err(bad_history())
+        if len(fields[4]) != 64 or (length > 0 and state.previous[length - 1].revision >= revision):
+            return Err(bad_history())
+        state.previous.append(HistoricalRevision(
+            revision=revision, generation=generation, digest=fields[4], replaced_at=stamp,
+        ))
+        known[name] = state
+    else:
+        return Err(bad_history())
+    return Ok(None)
+
+
+def history_number(text: str) -> Result[int, StoreError]:
+    """Require a nonnegative manifest coordinate."""
+    match natural(text):
+        Some(number) => return Ok(number)
+        None => return Err(bad_history())
+
+
+def bad_history() -> StoreError:
+    """Name corrupt persisted history in the common store error channel."""
+    return failure(StoreFailure.Integrity, "history", "invalid managed history manifest")

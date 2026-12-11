@@ -14,6 +14,7 @@ from pub::incan_platform.store.index import (
 )
 from pub::incan_platform.store.index import write_index, entries as index_entries, pages_written, copied_index_bytes
 from store_path_conversion import collect_layouts, store_path
+from pub::incan_platform.store.compaction import compact_bounded
 from std.fs import Path
 from pub::incan_platform.durability import sync_ordered
 from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
@@ -330,6 +331,12 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
     println(f"S2 canonical compaction: equal_base={left_segments[0]} equal_index={left.index}")
     assert text(lookup(right, "b")) == "y"
     assert text(lookup(right, "c")) == "<deleted>"
+    narrow = store_result(compact_bounded(store_path(one), 4300))?
+    assert narrow.frames == 3 and narrow.segments == 3
+    assert narrow.peak_working_bytes <= narrow.working_bytes
+    assert text(lookup(narrow.snapshot, "a")) == "x"
+    assert text(lookup(narrow.snapshot, "b")) == "y"
+    assert text(lookup(narrow.snapshot, "c")) == "<deleted>"
     source = scratch.path().joinpath("artifact")
     io_result(source.write_bytes(b"program"))?
     digest = store_result(put_payload(two, source))?

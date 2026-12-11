@@ -7,6 +7,7 @@
 #   typed rows agree
 
 from std import db
+from std.datetime.runtime import Duration
 from std.fs import Path
 from std.primitives.crumb import CrumbError, operation_budget
 from std.primitives.crumb.encoding_buffer import EncodingBuffer
@@ -39,6 +40,7 @@ def main() -> Result[None, db.DbError]:
     store.close()
     # --8<-- [end:write]
     check_read_scope(database)?
+    check_history(database, invoices, record)?
     _ = Path("record-id").write_text(record.identity(), "utf-8", "strict", "").map_err(
         (_) => db.DbError(kind=db.DbFailure.Io, operation="write fixture identity", object="record-id"),
     )?
@@ -51,6 +53,47 @@ def check_read_scope(database: db.Database) -> Result[None, db.DbError]:
     store = database.acquire()?
     unseen = database.read("preview").acquire()?
     _ = store.fork(unseen, "preview")?
+    return Ok(None)
+
+
+def check_history(
+    database: db.Database, invoices: db.Family[Invoice], record: db.RecordId[Invoice],
+) -> Result[None, db.DbError]:
+    """Keep a leased revision readable across policy shortening and physical reclamation."""
+    store = database.acquire()?
+    source = database.read().acquire()?
+    view = store.fork(source, "history")?
+    view.set_history(db.HistoryPolicy(expire_after=None))?
+    mut first = view.snapshot()?
+    revision = first.revision()?
+    mut write = view.begin()?
+    write.put(invoices, record, Invoice(customer="Ada", amount=101))?
+    _ = write.commit()?
+    assert view.history()?.readable_revisions == 2
+    mut extra = view.snapshot_at(revision)?
+    extra.close()
+
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0))))?
+    assert view.history()?.readable_revisions == 1
+    assert len(view.history()?.holders) > 0
+    assert_unavailable(view, revision)?
+    _ = store.compact()?
+    match first.get(invoices, record)?:
+        db.RecordState.Present(old) => assert old.value.amount == 37
+        _ => assert false
+    first.close()
+    _ = store.compact()?
+    assert_unavailable(view, revision)?
+    view.set_history(db.HistoryPolicy(expire_after=None))?
+    assert_unavailable(view, revision)?
+    return Ok(None)
+
+
+def assert_unavailable(view: db.View, revision: int) -> Result[None, db.DbError]:
+    """Require logical unavailability regardless of the continued presence of the released bytes."""
+    match view.snapshot_at(revision):
+        Err(error) => assert error.kind == db.DbFailure.Unavailable
+        Ok(_) => assert false
     return Ok(None)
 
 
