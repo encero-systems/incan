@@ -59,6 +59,7 @@ const STATIC_PROJECTION_FRAME_VERSION: &[u8] = b"NSNT\x21";
 const AGGREGATE_SPREAD_FRAME_VERSION: &[u8] = b"NSNT\x22";
 const ENUMERATION_AND_SNAPSHOT_FRAME_VERSION: &[u8] = b"NSNT\x23";
 const INDEXED_FIELDS_FRAME_VERSION: &[u8] = b"NSNT\x24";
+const STATIC_WRITES_FRAME_VERSION: &[u8] = b"NSNT\x25";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -137,6 +138,8 @@ pub struct FrameDemandFacts {
     pub static_methods: Vec<StaticMethodFacts>,
     /// Whole-cell snapshot reads selected independently of the executable payload.
     pub static_accesses: Vec<StaticAccessFacts>,
+    /// Exclusive guarded field replacements in checked statement order.
+    pub static_writes: Vec<StaticFieldWriteFacts>,
     /// Named Rust constant operands used by this checked body.
     pub rust_items: Vec<String>,
 }
@@ -286,6 +289,17 @@ pub struct StaticAccessFacts {
     pub storage_type: IncanType,
     /// Source offset of the checked access.
     pub start: usize,
+}
+
+/// A checked value committed through a structural field under its static cell's exclusive guard.
+#[derive(Debug, PartialEq)]
+pub struct StaticFieldWriteFacts {
+    /// Canonical cell and the write's source location.
+    pub storage: StaticAccessFacts,
+    /// Structural field path and the guard helper's lexical address.
+    pub field: StaticReceiverProjection,
+    /// A written value that needs native preparation before the replacement.
+    pub operand: Option<NativeOperandFacts>,
 }
 
 /// A checked argument's declared slot and source storage, without its executable expression.
@@ -606,6 +620,8 @@ pub enum ExternalUseOrder {
     OwnedClone,
     /// A checked explicit Clone selection on a canonical field.
     ProjectedClone,
+    /// Guarded field replacement after its checked value has been prepared.
+    StaticWrite,
 }
 
 /// A checked argument and the earlier closure site that supplies its callable carrier.
@@ -741,6 +757,8 @@ pub enum NominalFrameVersion {
     EnumerationAndSnapshot,
     /// Additionally admits shared indexed paths ending at stored fields.
     IndexedFields,
+    /// Additionally admits exclusive replacements of checked static fields.
+    StaticFieldWrites,
 }
 
 impl NominalFrameVersion {
@@ -902,6 +920,11 @@ impl NominalFrameVersion {
         self >= Self::IndexedFields
     }
 
+    /// Whether the row retains a guarded field writer's exact helper site and ABI input.
+    pub fn has_static_field_writes(self) -> bool {
+        self >= Self::StaticFieldWrites
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -1013,6 +1036,9 @@ impl NominalFrameVersion {
                 "namespace nominal frames with enumeration and static snapshot facts",
             ),
             Self::IndexedFields => prepared_schema!(IndexedFields, "namespace nominal frames with indexed fields"),
+            Self::StaticFieldWrites => {
+                prepared_schema!(StaticFieldWrites, "namespace nominal frames with static field writers")
+            }
         }
     }
 
@@ -1052,6 +1078,7 @@ impl NominalFrameVersion {
             Self::AggregateSpread => AGGREGATE_SPREAD_FRAME_VERSION,
             Self::EnumerationAndSnapshot => ENUMERATION_AND_SNAPSHOT_FRAME_VERSION,
             Self::IndexedFields => INDEXED_FIELDS_FRAME_VERSION,
+            Self::StaticFieldWrites => STATIC_WRITES_FRAME_VERSION,
         }
     }
 }
@@ -1072,7 +1099,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(INDEXED_FIELDS_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_WRITES_FRAME_VERSION) {
+        (NominalFrameVersion::StaticFieldWrites, row)
+    } else if let Some(row) = encoded.strip_prefix(INDEXED_FIELDS_FRAME_VERSION) {
         (NominalFrameVersion::IndexedFields, row)
     } else if let Some(row) = encoded.strip_prefix(ENUMERATION_AND_SNAPSHOT_FRAME_VERSION) {
         (NominalFrameVersion::EnumerationAndSnapshot, row)

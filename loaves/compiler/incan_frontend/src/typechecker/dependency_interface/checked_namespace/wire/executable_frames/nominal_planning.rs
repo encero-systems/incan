@@ -29,7 +29,10 @@ mod spread_entries;
 
 #[path = "nominal_static_methods.rs"]
 mod static_methods;
-use static_methods::{project_static_access, project_static_method, restore_static_access, restore_static_method};
+use static_methods::{
+    project_static_access, project_static_method, project_static_write, restore_static_access, restore_static_method,
+    restore_static_write,
+};
 
 #[path = "nominal_clone_calls.rs"]
 mod clone_calls;
@@ -42,7 +45,9 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| has_indexed_fields(&frame.demands)) {
+    let version = if frames.iter().any(|frame| !frame.demands.static_writes.is_empty()) {
+        NominalFrameVersion::StaticFieldWrites
+    } else if frames.iter().any(|frame| has_indexed_fields(&frame.demands)) {
         NominalFrameVersion::IndexedFields
     } else if frames.iter().any(|frame| {
         !frame.demands.static_accesses.is_empty()
@@ -385,6 +390,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             })
     };
     if demands.runtime_calls.iter().any(|call| call.local.is_some_and(invalid))
+        || demands.static_writes.iter().any(|write| write.operand.as_ref().is_some_and(invalid_operand))
         || demands
         .receiver_aliases
         .iter()
@@ -579,6 +585,15 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
             demands.static_accesses.iter().map(project_static_access).collect(),
         ));
     }
+    if version.has_static_field_writes() {
+        fields.push(Cell::List(
+            demands
+                .static_writes
+                .iter()
+                .map(|write| project_static_write(write, version))
+                .collect(),
+        ));
+    }
     Ok(Cell::Tuple(fields))
 }
 
@@ -728,6 +743,17 @@ fn project_carrier_read(read: &FrameCarrierRead) -> Cell {
 fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDemandFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
+    };
+    let static_writes = if version.has_static_field_writes() {
+        let Some(Cell::List(writes)) = fields.pop() else {
+            return Err("invalid namespace guarded static writes".into());
+        };
+        writes
+            .into_iter()
+            .map(|write| restore_static_write(write, version))
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
     };
     let static_accesses = if version.has_static_accesses() {
         let Some(Cell::List(accesses)) = fields.pop() else {
@@ -882,6 +908,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         owned_clones,
         static_methods,
         static_accesses,
+        static_writes,
         rust_items,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,

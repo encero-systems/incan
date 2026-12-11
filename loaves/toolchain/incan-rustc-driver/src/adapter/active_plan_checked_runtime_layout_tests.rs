@@ -124,6 +124,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def guarded_projected_enum() -> int:\n    return SETTINGS.level.rank()\n",
         "def selected_settings(settings: Settings) -> int:\n    return settings.level.rank()\n",
         "pub def snapshot_settings() -> int:\n    return selected_settings(SETTINGS)\n",
+        "pub def replace_settings(level: Result[Level, bool]) -> None:\n    SETTINGS.level = Level.LOW\n",
+        "    match level:\n        Ok(selected) => SETTINGS.level = selected\n        Err(_) => pass\n",
         "\nclass Slot[T]:\n    pub value: T\n\n",
         "    pub def current(self) -> T:\n        return self.value\n\n",
         "static SLOT: Slot[int] = Slot(value=7)\n",
@@ -357,12 +359,25 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         .collect();
     assert_eq!(
         guards.len(),
-        4,
-        "fixture did not lower the direct and projected static guards"
+        6,
+        "fixture did not lower its direct, projected, and exclusive static guards"
     );
     let signatures = (0..checked.owners().len())
         .map(|position| checked.signature(position))
         .collect::<Result<Vec<_>, _>>()?;
+    let writers = placed
+        .functions
+        .iter()
+        .filter(|function| function.name.contains("__incan_static_write"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writers.len(),
+        2,
+        "fixture did not lower both guarded field replacements"
+    );
+    for writer in writers {
+        assert!(signatures.iter().any(|signature| signature.name == writer.name));
+    }
     let field_display = incan_mir_plan_native::CalleeKind::FormatValue(
         incan_mir_plan_native::PlanType::ListRef(incan_mir_plan_native::ListLeaf::Str, 1),
         true,

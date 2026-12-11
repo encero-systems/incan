@@ -78,6 +78,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         method_tail,
     );
     let format_uses = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
+    let static_access = "tuple<string,enum@b0e0f36c4c22,u64>";
+    let static_projection = "tuple<list<tuple<string,string>>,u64,list<tuple<u64,u64,option<u64>>>>";
     let static_methods = if selected.has_static_projection() {
         concat!(
             "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64,",
@@ -186,8 +188,10 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::StaticProjection
         | NominalFrameVersion::AggregateSpread
         | NominalFrameVersion::EnumerationAndSnapshot
-        | NominalFrameVersion::IndexedFields => (
+        | NominalFrameVersion::IndexedFields
+        | NominalFrameVersion::StaticFieldWrites => (
             match selected {
+                NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",
@@ -207,7 +211,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 _ => "incan.compiler.namespace-nominal-frames/20",
             },
             format!(
-                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}{}{}",
+                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}{}{}{}",
                 if selected.has_sequence_reads() {
                     format!(",{owned_clones}")
                 } else {
@@ -224,9 +228,14 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                     ""
                 },
                 if selected.has_static_accesses() {
-                    ",list<tuple<string,enum@b0e0f36c4c22,u64>>"
+                    format!(",list<{static_access}>")
                 } else {
-                    ""
+                    String::new()
+                },
+                if selected.has_static_field_writes() {
+                    format!(",list<tuple<{static_access},{static_projection},option<{operand}>>>")
+                } else {
+                    String::new()
                 },
             ),
         ),

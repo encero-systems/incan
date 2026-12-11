@@ -196,6 +196,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     StaticMethod(StaticMethodFacts),
     /// Whole checked static snapshot read.
     StaticAccess(internal_models_native::namespace_nominal_records::StaticAccessFacts),
+    /// A structural field written under the owning static cell's exclusive guard.
+    StaticWrite(internal_models_native::namespace_nominal_records::StaticFieldWriteFacts),
     /// Path of one directly selected, named Rust constant operand.
     RustItem(&'a str),
 }
@@ -375,6 +377,13 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 crate::runtime_calls::visit_checked_text_facades(body, &statement.kind, &storage.polls, |path| {
                     visit(DeclaredFrameInput::Runtime(path), start);
                 });
+                if let Some((position, branches)) = site
+                    && let Some(statics) = statics
+                    && let Some(write) =
+                        crate::frame_static_writer::checked_field_write(statement, statics, position, branches)
+                {
+                    visit(DeclaredFrameInput::StaticWrite(write), start);
+                }
             }
         },
         reached.as_mut(),
@@ -562,6 +571,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut formats = Vec::new();
             let mut owned_clones = Vec::new();
             let mut static_accesses = Vec::new();
+            let mut static_writes = Vec::new();
             let mut static_methods = Vec::new();
             let mut rust_items = Vec::new();
             let mut external_order = Vec::new();
@@ -632,6 +642,10 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     }
                     DeclaredFrameInput::StaticMethod(call) => static_methods.push(call),
                     DeclaredFrameInput::StaticAccess(access) => static_accesses.push(access),
+                    DeclaredFrameInput::StaticWrite(write) => {
+                        order_external(ExternalUseOrder::StaticWrite, start);
+                        static_writes.push(write);
+                    }
                     DeclaredFrameInput::RustItem(path) => {
                         if !rust_items.iter().any(|item| item == path) {
                             rust_items.push(path.to_owned());
@@ -663,6 +677,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             );
             if collection_calls.is_empty()
                 && owned_clones.is_empty()
+                && static_writes.is_empty()
                 && clone_calls.iter().all(|call| call.projection.is_empty())
                 && !nonlexical_external_order
             {
@@ -690,6 +705,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     owned_clones,
                     static_methods,
                     static_accesses,
+                    static_writes,
                     rust_items,
                     external_order,
                     storage,

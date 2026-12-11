@@ -52,6 +52,7 @@ use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::runtime_calls::module_original_positions;
 use crate::statements::is_nominal_type;
+use crate::static_field_writer::StaticFieldWriter;
 use crate::static_guards::{FieldCopy, field_copier, field_copy, guarded_dictionary_static, guarded_insert};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
@@ -1038,26 +1039,13 @@ fn write_guarded_static_field(
         return Err("invalid Body IR static field write without a field".into());
     };
     let selected = last.ty.clone();
-    let reference = mutable_receiver_type(selected.clone())?;
-    let root_reference = mutable_receiver_type(owner)?;
-    let replacement = temporary(builder, selected.clone(), span);
-    lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let slot = static_slot(&builder.program.statics, global)?;
-    let name = format!(
-        "{}__incan_static_write{}",
-        builder.name,
-        builder.static_helper_suffix(slot)
-    );
-    let path = "core::mem::replace";
-    builder.externals.push(ExternalFunction {
-        path: path.into(),
-        type_arguments: vec![selected.clone()],
-        parameters: vec![reference.clone(), selected.clone()],
-        return_type: selected.clone(),
-        span: span.clone(),
-    });
-    let writer = static_field_writer(&name, root_reference, fields, selected, reference, span);
-    synthesize(builder, writer);
+    let name = StaticFieldWriter::name(&builder.name, &builder.static_helper_suffix(slot));
+    let writer = StaticFieldWriter::new(name.clone(), owner, selected.clone(), span)?;
+    let replacement = temporary(builder, selected, span);
+    lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
+    builder.externals.push(writer.replacement());
+    synthesize(builder, writer.lower(fields));
     let owner_module = static_owner(&builder.program.statics[slot]);
     initialize_module_statics(builder, &owner_module, span);
     forget_owned(builder, replacement.local);
@@ -1065,75 +1053,6 @@ fn write_guarded_static_field(
     let callee = guarded_static_call(builder, slot, name, true)?;
     terminate_call(builder, callee, vec![read_place(replacement, true, span)], output, span);
     Ok(())
-}
-
-/// Replace before dropping the old field, so storage remains initialized even if its destructor unwinds.
-fn static_field_writer(
-    name: &str,
-    root_reference: PlanType,
-    fields: Vec<FieldProjection>,
-    selected: PlanType,
-    reference: PlanType,
-    span: &SourceSpan,
-) -> Function {
-    let field = Place {
-        local: 1,
-        projection: Projection::DerefFields(fields),
-        span: span.clone(),
-    };
-    let borrow = plan_assign(plan_place(3, span), RvalueKind::MutBorrow(field), span);
-    let replace = TerminatorKind::Call(
-        Callee {
-            kind: CalleeKind::Instantiated("core::mem::replace".into(), vec![selected.clone()]),
-            span: span.clone(),
-        },
-        vec![
-            read_place(plan_place(3, span), true, span),
-            read_place(plan_place(2, span), true, span),
-        ],
-        plan_place(4, span),
-        1,
-        Unwind::Continue,
-    );
-    let finished = plan_assign(
-        plan_place(0, span),
-        RvalueKind::Use(literal(Constant::Unit, span)),
-        span,
-    );
-    let local = |ty: &PlanType| Local {
-        ty: ty.clone(),
-        span: span.clone(),
-    };
-    let parameter = |name: &str, ty: &PlanType| Parameter {
-        name: name.into(),
-        ty: ty.clone(),
-        span: span.clone(),
-    };
-    Function::new(
-        name.to_string(),
-        vec![
-            parameter("__incan_root", &root_reference),
-            parameter("__incan_value", &selected),
-        ],
-        PlanType::Unit,
-        vec![
-            local(&PlanType::Unit),
-            local(&root_reference),
-            local(&selected),
-            local(&reference),
-            local(&selected),
-        ],
-        vec![
-            plan_block(vec![borrow], replace, span),
-            plan_block(
-                Vec::new(),
-                TerminatorKind::Drop(plan_place(4, span), 2, Unwind::Continue),
-                span,
-            ),
-            plan_block(vec![finished], TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
 }
 
 /// Write one static dictionary entry: evaluate the value and then the key, then insert them. A dictionary static's

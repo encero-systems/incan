@@ -7,6 +7,7 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, ExternalUseOrder, FrameDemandFacts, FrameStorageFacts, NativeCallFacts, RuntimeCallFacts,
+    StaticFieldWriteFacts,
 };
 
 use super::{CheckedFrameLocals, FrameDeclaration, FrameSelection, frame_local_storage};
@@ -290,7 +291,14 @@ impl FrameSelection<'_> {
             for call in &facts.static_methods {
                 retain(FrameNativeUse::StaticMethod(call), call.start, &mut dependencies)?;
             }
-            self.declare_recorded_external_inputs(facts, intrinsics, location, &mut retain, &mut dependencies)?;
+            self.declare_recorded_external_inputs(
+                facts,
+                intrinsics,
+                location,
+                native_owner,
+                &mut retain,
+                &mut dependencies,
+            )?;
         } else {
             let mut selected = Ok(());
             let mut callables = closure_frames::Projection::default();
@@ -356,6 +364,13 @@ impl FrameSelection<'_> {
                                 }
                             })
                         }
+                        DeclaredFrameInput::StaticWrite(write) => self.declare_static_write(
+                            &write,
+                            native_owner,
+                            intrinsics,
+                            &location(start),
+                            &mut dependencies,
+                        ),
                         DeclaredFrameInput::StaticMethod(call) => {
                             retain(FrameNativeUse::StaticMethod(&call), call.start, &mut dependencies)
                         }
@@ -390,6 +405,7 @@ impl FrameSelection<'_> {
         facts: &FrameDemandFacts,
         intrinsics: &[EnumDeclaration],
         location: impl Fn(usize) -> SourceSpan,
+        native_owner: &str,
         retain: &mut impl FnMut(FrameNativeUse<'_>, usize, &mut FrameDependencies) -> Result<(), String>,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
@@ -397,12 +413,18 @@ impl FrameSelection<'_> {
         let mut native = facts.native_calls.iter();
         let mut list = facts.collection_calls.iter();
         let mut clones = facts.owned_clones.iter();
+        let mut writes = facts.static_writes.iter();
         let mut projected = facts
             .clone_calls
             .iter()
             .filter(|call| !call.projection.is_empty())
             .peekable();
-        if facts.external_order.is_empty() && list.len() == 0 && clones.len() == 0 && projected.peek().is_none() {
+        if facts.external_order.is_empty()
+            && list.len() == 0
+            && clones.len() == 0
+            && writes.len() == 0
+            && projected.peek().is_none()
+        {
             for call in runtime {
                 self.declare_recorded_runtime(call, intrinsics, &location(call.start), &mut dependencies.externals)?;
             }
@@ -445,15 +467,59 @@ impl FrameSelection<'_> {
                     let clone = clones.next().ok_or(mismatch)?;
                     retain(FrameNativeUse::OwnedClone(clone), clone.start, dependencies)?;
                 }
+                ExternalUseOrder::StaticWrite => {
+                    let write = writes.next().ok_or(mismatch)?;
+                    self.declare_static_write(
+                        write,
+                        native_owner,
+                        intrinsics,
+                        &location(write.storage.start),
+                        dependencies,
+                    )?;
+                }
                 ExternalUseOrder::ProjectedClone => {
                     let call = projected.next().ok_or(mismatch)?;
                     retain(FrameNativeUse::Clone(call), call.start, dependencies)?;
                 }
             }
         }
-        if runtime.len() != 0 || native.len() != 0 || list.len() != 0 || clones.len() != 0 || projected.next().is_some()
+        if runtime.len() != 0
+            || native.len() != 0
+            || list.len() != 0
+            || clones.len() != 0
+            || writes.len() != 0
+            || projected.next().is_some()
         {
             return Err(mismatch.into());
+        }
+        Ok(())
+    }
+
+    /// Admit the writer's callable header and register the guard as an effect of its enclosing frame.
+    fn declare_static_write(
+        &self,
+        write: &StaticFieldWriteFacts,
+        native_owner: &str,
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        if let Some((writer, kind)) = crate::frame_static_writer::declare_field_write(
+            self,
+            write,
+            native_owner,
+            intrinsics,
+            span,
+            &mut dependencies.externals,
+            &mut dependencies.calls,
+        )? {
+            dependencies
+                .guarded_helpers
+                .push(LiftedDeclaration::StaticFieldWriter(writer));
+            dependencies.calls.push(Callee {
+                kind,
+                span: span.clone(),
+            });
         }
         Ok(())
     }

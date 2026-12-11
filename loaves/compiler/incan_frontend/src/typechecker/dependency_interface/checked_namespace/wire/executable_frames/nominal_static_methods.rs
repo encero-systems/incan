@@ -2,10 +2,10 @@
 
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    NominalFrameVersion, StaticAccessFacts, StaticMethodFacts, StaticReceiverProjection,
+    NominalFrameVersion, StaticAccessFacts, StaticFieldWriteFacts, StaticMethodFacts, StaticReceiverProjection,
 };
 
-use super::{Cell, Project, closure_sites, collections, restore_identity};
+use super::{Cell, Project, closure_sites, collections, native_calls, restore_identity};
 
 /// Write the checked static receiver and its selected method, retaining their independent provenance.
 pub(super) fn project_static_method(call: &StaticMethodFacts, version: NominalFrameVersion) -> Cell {
@@ -18,19 +18,10 @@ pub(super) fn project_static_method(call: &StaticMethodFacts, version: NominalFr
         call.start.project(),
     ];
     if version.has_static_projection() {
-        let projection = call.projection.as_ref().map(|projection| {
-            Cell::Tuple(vec![
-                collections::project_fields(&projection.fields),
-                projection.statement.project(),
-                Cell::List(
-                    projection
-                        .branches
-                        .iter()
-                        .map(|branch| closure_sites::project_closure_branch(branch, version))
-                        .collect(),
-                ),
-            ])
-        });
+        let projection = call
+            .projection
+            .as_ref()
+            .map(|projection| project_projection(projection, version));
         fields.push(projection.map_or(Cell::None, |projection| Cell::Some(Box::new(projection))));
     }
     Cell::Tuple(fields)
@@ -75,6 +66,21 @@ pub(super) fn restore_static_method(value: Cell, version: NominalFrameVersion) -
         projection,
         start: usize::restore(start)?,
     })
+}
+
+/// Project the canonical field path and lexical address shared by guarded forwarders and writers.
+fn project_projection(projection: &StaticReceiverProjection, version: NominalFrameVersion) -> Cell {
+    Cell::Tuple(vec![
+        collections::project_fields(&projection.fields),
+        projection.statement.project(),
+        Cell::List(
+            projection
+                .branches
+                .iter()
+                .map(|branch| closure_sites::project_closure_branch(branch, version))
+                .collect(),
+        ),
+    ])
 }
 
 /// Restore the guarded fields with the exact lexical branch path that names the native forwarder.
@@ -132,5 +138,43 @@ pub(super) fn restore_static_access(value: Cell) -> Result<StaticAccessFacts, St
         storage,
         storage_type: IncanType::restore(storage_type)?,
         start: usize::restore(start)?,
+    })
+}
+
+/// Retain the checked field replacement independently of its executable and preserve its written operand.
+pub(super) fn project_static_write(write: &StaticFieldWriteFacts, version: NominalFrameVersion) -> Cell {
+    Cell::Tuple(vec![
+        project_static_access(&write.storage),
+        project_projection(&write.field, version),
+        write.operand.as_ref().map_or(Cell::None, |operand| {
+            Cell::Some(Box::new(native_calls::project_native_operand(operand, version)))
+        }),
+    ])
+}
+
+/// Restore one guarded write with an exact static identity and a canonically selected field.
+pub(super) fn restore_static_write(value: Cell, version: NominalFrameVersion) -> Result<StaticFieldWriteFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace static field write".into());
+    };
+    let [storage, field, operand] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace static field write fields")?;
+    let storage = restore_static_access(storage)?;
+    if storage.storage.kind != SemanticSourceTargetKind::Static {
+        return Err("invalid namespace static field write identity".into());
+    }
+    let operand = match operand {
+        Cell::None => None,
+        Cell::Some(operand) => Some(native_calls::restore_native_operand(*operand, version)?),
+        _ => return Err("invalid namespace static field write operand".into()),
+    };
+    if operand.as_ref().is_some_and(|operand| operand.parameter != 0) {
+        return Err("invalid namespace static field write operand slot".into());
+    }
+    Ok(StaticFieldWriteFacts {
+        storage,
+        field: restore_projection(field, version)?,
+        operand,
     })
 }
