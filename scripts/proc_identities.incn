@@ -5,6 +5,7 @@ from std.fs import Path
 # Where the process group and the start time sit among the `/proc/<pid>/stat` fields after the command's closing
 # parenthesis, which begin with the state: state, parent, group, session, terminal, terminal group, flags, four fault
 # counts, four times, priority, nice, threads, interval timer value, start time.
+const STATE_FIELD: int = 0
 const GROUP_FIELD: int = 2
 const START_FIELD: int = 19
 
@@ -30,12 +31,14 @@ pub def linux_identity_rows() -> Result[str, str]:
 
 
 pub def identity_row(pid: str, stat: str) -> Option[str]:
-    """The `PID GROUP START` row of one `/proc/<pid>/stat` record, whose command may hold spaces and parentheses."""
+    """The identity of a live process, whose command may hold spaces and parentheses."""
     parts = stat.split(")")
     if len(parts) < 2:
         return None
     fields = [field for field in parts[len(parts) - 1].strip().split(" ") if field != ""]
     if len(fields) <= START_FIELD or not decimal(fields[GROUP_FIELD]) or not decimal(fields[START_FIELD]):
+        return None
+    if fields[STATE_FIELD] in ["Z", "X"]:
         return None
     return Some(f"{pid} {fields[GROUP_FIELD]} {fields[START_FIELD]}")
 

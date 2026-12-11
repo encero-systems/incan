@@ -1,7 +1,10 @@
 """Verify the Linux `/proc` reading of each process's group and start time."""
 
 from rust::std::env::consts import OS
-from rust::std::process import id
+from rust::std::process import Command, id
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.fs import Path
 from proc_identities import identity_row, linux_identity_rows
 from release_support import parse_process_identities, process_identities
 
@@ -17,13 +20,15 @@ def test_a_stat_record_gives_its_group_and_start_time() -> Result[None, str]:
     assert identity_row("7", "7 (cut") is None
     assert identity_row("7", "7 (short) S 1 7") is None
     assert identity_row("7", "7 (bad) S 1 seven 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5") is None
+    assert identity_row("4242", stat.replace(") S ", ") Z ")) is None
+    assert identity_row("4242", stat.replace(") S ", ") X ")) is None
     identities = parse_process_identities("4242 4200 98765\n")
     assert identities[4242].group == 4200 and identities[4242].started == "98765"
     return Ok(None)
 
 
 def test_linux_identities_come_from_proc_and_name_this_process() -> Result[None, str]:
-    """On Linux the release names this process, with the same start each time, without starting `ps`."""
+    """On Linux the release names this live process and omits its real, unreaped child."""
     if OS != "linux":
         return Ok(None)
     pid = int(id())
@@ -32,4 +37,24 @@ def test_linux_identities_come_from_proc_and_name_this_process() -> Result[None,
     assert pid in first and pid in second
     assert first[pid].started == second[pid].started and first[pid].started != ""
     assert first[pid].group == second[pid].group
+    mut child = Command.new("/bin/true").spawn().map_err((error) => str(error))?
+    child_pid = int(child.id())
+    observed = observe_zombie(child_pid)
+    # Reap before propagating a failed observation or asserting what the census returned.
+    status = child.wait().map_err((error) => str(error))?
+    assert status.success()
+    included = observed?
+    assert not included, f"the identity census included exited child {child_pid}"
     return Ok(None)
+
+
+def observe_zombie(pid: int) -> Result[bool, str]:
+    """Wait for the kernel's zombie state without collecting the child, then check whether the census names it."""
+    stat = Path(f"/proc/{pid}/stat")
+    started = Instant.now()
+    while started.elapsed().as_secs() < 5:
+        line = stat.read_text("utf-8", "strict").map_err((error) => error.message())?
+        if line.contains(") Z "):
+            return Ok(pid in process_identities()?)
+        sleep(Duration.from_millis(10))
+    return Err(f"child {pid} did not enter the zombie state")

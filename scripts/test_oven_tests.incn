@@ -707,13 +707,36 @@ def test_a_running_invocation_is_probed_for_its_process_tree_at_most_once_a_seco
 
 
 def test_first_failure_stops_later_admission_and_cancels_a_running_child_tree() -> Result[None, str]:
-    """One real failure prevents queued work and stops a concurrently running shell plus its child."""
+    """The failure is diagnosed before cancellation, which stops a running tree without admitting queued work."""
+    scenario = "INCAN_OVEN_FAILURE_FIXTURE"
+    if get_or(scenario, "") == "1":
+        return check_first_failure_cancellation()
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    test = "test_first_failure_stops_later_admission_and_cancels_a_running_child_tree"
+    command.args(["--exact", test, "--nocapture"]).env(scenario, "1")
+    output = command.output().map_err((error) => str(error))?
+    diagnostic = RustString.from_utf8_lossy(output.stderr).into_owned()
+    assert output.status.success(), diagnostic + str(RustString.from_utf8_lossy(output.stdout))
+    lines = [line for line in diagnostic.split("\n") if line != ""]
+    assert len(lines) >= 3, diagnostic
+    assert lines[0].startswith("driver-integration failed:") and lines[0].endswith("000-failure.log"), diagnostic
+    assert lines[1] == "first gate error" and lines[2] == "gate error detail", diagnostic
+    return Ok(None)
+
+
+def check_first_failure_cancellation() -> Result[None, str]:
+    """Run the scheduler with one failing command, one owned tree, and one queued command."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
     make_directory(logs)?
     failure = Invocation(
-        arguments=["-c", "while [ ! -e ready ]; do sleep 0.01; done; exit 1"],
+        name="driver-integration",
+        arguments=[
+            "-c",
+            "while [ ! -e ready ]; do sleep 0.01; done; printf 'first gate error\\ngate error detail\\n'; exit 1",
+        ],
         directory=root.0,
         reservation=GIB,
         log=logs.joinpath("000-failure.log"),
