@@ -114,6 +114,9 @@ pub(super) fn visit_block<'a>(
                 rvalue: Rvalue::Closure { body, .. },
                 ..
             } => {
+                if crate::function_items::is_named_callable(body) {
+                    visit(statement, Some((position, lexical_path(reached.as_deref()))));
+                }
                 visit_evaluator_inputs(frame, &body.stmts, visit);
             }
             StatementKind::Assign {

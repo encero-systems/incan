@@ -884,6 +884,7 @@ fn declare_fixed_runtime(path: &str, span: &SourceSpan, externals: &mut Vec<Exte
         externals.push(crate::frame_text_reads::TextRead::Bounds.declare(false, span));
         return;
     }
+    externals.extend(crate::callable_values::callable_registration_declaration(path, span));
     let calls = FrameRuntimeCall::for_checked_call(path);
     externals.extend(calls.iter().map(|call| call.declare(span)));
     externals.extend(ScalarFormatter::for_path(path).map(|formatter| formatter.declare(span)));

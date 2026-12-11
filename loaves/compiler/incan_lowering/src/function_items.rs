@@ -22,6 +22,11 @@ use crate::type_parameters::{instantiate_declaration, instantiate_parameter, req
 /// A function item: its plan symbol, its `FunctionItem` carrier and its checked declaration name.
 pub type FunctionItem = (String, PlanType, String);
 
+/// Whether the checked closure syntax represents a named callable rather than an anonymous evaluator.
+pub(crate) fn is_named_callable(body: &incan_semantics_core::body_ir::ClosureBody) -> bool {
+    body.function_item || body.original_callable.is_some()
+}
+
 /// Retain a function item's exact signature and declaration name from its checked named-read or original identity.
 pub fn source_function_item(
     module: &BodyIrModule,
@@ -37,7 +42,7 @@ pub fn source_function_item(
     else {
         return Ok(None);
     };
-    if !body.function_item && body.original_callable.is_none() {
+    if !is_named_callable(body) {
         return Ok(None);
     }
     let mut inputs = Vec::with_capacity(params.len());

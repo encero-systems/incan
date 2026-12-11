@@ -1,7 +1,8 @@
 //! Calls through a held function item, pointer or closure, directly or through a standard callable bound.
 
 use incan_mir_plan_native::{
-    CalleeKind, Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
+    CalleeKind, Constant, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
+    assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, LocalCallableTarget, MethodTarget, Operand as SourceOperand, OwnershipFact,
@@ -31,6 +32,49 @@ use sha2::{Digest, Sha256};
 // The unit-keyed static cells that record a function name registration; the native adapter supplies the unit.
 const READ_REGISTRATION: &str = "incan_native_runtime::read_static_bool_in_unit";
 const WRITE_REGISTRATION: &str = "incan_native_runtime::write_static_bool_in_unit";
+
+const REGISTER_CALLABLE_NAME: &str = "incan_native_runtime::register_callable_name";
+
+/// The fixed runtime declarations used to register an authenticated name in evaluation order.
+pub(crate) fn callable_registration_paths() -> [&'static str; 5] {
+    use crate::frame_runtime::FrameRuntimeCall;
+    [
+        READ_REGISTRATION,
+        FrameRuntimeCall::ConcatText.path(),
+        FrameRuntimeCall::ConcatText.path(),
+        REGISTER_CALLABLE_NAME,
+        WRITE_REGISTRATION,
+    ]
+}
+
+/// Lend the same unit-keyed cell ABI and named registration used by the callable read.
+pub(crate) fn callable_registration_declaration(path: &str, span: &SourceSpan) -> Option<ExternalFunction> {
+    let (entry, parameters, return_type) = match path {
+        READ_REGISTRATION => (
+            READ_REGISTRATION,
+            vec![PlanType::U64, PlanType::Int, PlanType::Bool],
+            PlanType::Bool,
+        ),
+        WRITE_REGISTRATION => (
+            WRITE_REGISTRATION,
+            vec![PlanType::U64, PlanType::Int, PlanType::Bool],
+            PlanType::Unit,
+        ),
+        REGISTER_CALLABLE_NAME => (
+            REGISTER_CALLABLE_NAME,
+            vec![PlanType::String, PlanType::USize, PlanType::String],
+            PlanType::Unit,
+        ),
+        _ => return None,
+    };
+    Some(ExternalFunction {
+        path: entry.to_owned(),
+        type_arguments: Vec::new(),
+        parameters,
+        return_type,
+        span: span.clone(),
+    })
+}
 
 /// Call an admitted function item or pointer; closure environments retain a distinct named refusal.
 pub fn lower_callable_value(
@@ -267,11 +311,11 @@ pub fn register_callable_item(
 ) -> Result<(), String> {
     let slot = registration_slot(&builder.module_identity, item);
     let registered = temporary(builder, PlanType::Bool, span);
-    external_call(
+    let declaration = callable_registration_declaration(READ_REGISTRATION, span)
+        .ok_or("missing native callable registration read")?;
+    crate::frame::emit_declared_external(
         builder,
-        READ_REGISTRATION,
-        vec![PlanType::U64, PlanType::Int, PlanType::Bool],
-        PlanType::Bool,
+        declaration,
         vec![
             unit_operand(span),
             literal(Constant::Int(slot), span),
@@ -289,11 +333,11 @@ pub fn register_callable_item(
     builder.select(register);
     register_callable_name(builder, value, name, span)?;
     let marked = temporary(builder, PlanType::Unit, span);
-    external_call(
+    let declaration = callable_registration_declaration(WRITE_REGISTRATION, span)
+        .ok_or("missing native callable registration write")?;
+    crate::frame::emit_declared_external(
         builder,
-        WRITE_REGISTRATION,
-        vec![PlanType::U64, PlanType::Int, PlanType::Bool],
-        PlanType::Unit,
+        declaration,
         vec![
             unit_operand(span),
             literal(Constant::Int(slot), span),
@@ -330,11 +374,11 @@ fn register_callable_name(builder: &mut Builder, value: Operand, name: &str, spa
     forget_owned(builder, module.local);
     forget_owned(builder, label.local);
     let output = temporary(builder, PlanType::Unit, span);
-    external_call(
+    let declaration = callable_registration_declaration(REGISTER_CALLABLE_NAME, span)
+        .ok_or("missing native callable name registration")?;
+    crate::frame::emit_declared_external(
         builder,
-        "incan_native_runtime::register_callable_name",
-        vec![PlanType::String, PlanType::USize, PlanType::String],
-        PlanType::Unit,
+        declaration,
         vec![read_place(module, true, span), address, read_place(label, true, span)],
         output,
         span,

@@ -239,6 +239,16 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                     visit(DeclaredFrameInput::OwnedClone(clone), start);
                 });
             }
+            if let incan_semantics_core::body_ir::StatementKind::Assign {
+                rvalue: incan_semantics_core::body_ir::Rvalue::Closure { body, .. },
+                ..
+            } = &statement.kind
+                && crate::function_items::is_named_callable(body)
+            {
+                for path in crate::callable_values::callable_registration_paths() {
+                    visit(DeclaredFrameInput::Runtime(path), start);
+                }
+            }
             if let Some(statics) = statics {
                 crate::frame_static_access::visit_checked_accesses(statement, statics, |access| {
                     visit(DeclaredFrameInput::StaticAccess(access), start);
