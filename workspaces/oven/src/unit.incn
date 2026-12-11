@@ -107,6 +107,8 @@ pub model UnitDescription:
     pub mixed_rust_digest: str = ""
     # A relaxed expansion can execute but carries no proof of the complete inputs needed for reuse.
     pub mixed_rust_refusal: str = ""
+    # A linked native dependency is local to this request and cannot authorize reusable compiler products.
+    pub native_refusal: str = ""
     pub kind: str = "program"
     # The selected ordinary library's Oven-owned output contract; it does not change the compiler's descriptor wire.
     pub library_publication: str = ""

@@ -2,8 +2,9 @@
 
 from rust::std::process import Command
 from rust::std::str import from_utf8
-from std.encoding.hex import unhexlify
+from std.encoding.hex import hexlify, unhexlify
 from std.fs import Path
+from pub::incan_platform.ipc import session_id
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from bakery import claim, fact_file, find, seal, staging
@@ -124,6 +125,9 @@ pub def prepare_rust_records(
     """Select one bounded extraction by its native bindings and import surface. Editor requests read admitted sets."""
     if not supports_rust_records(toolchain) or (len(demand) == 0 and not unit.rust_public_records):
         return Ok(None)
+    transient = unit.native_refusal != "" or unit.mixed_rust_refusal != ""
+    if transient and not produce:
+        return Ok(None)
     target = cross_target()
     mut native_options: list[str] = []
     if target != "":
@@ -131,9 +135,11 @@ pub def prepare_rust_records(
     mut scope = [unit.project_root, unit.source, unit.kind, unit.profile]
     if exact:
         scope = ["exact Rust import paths"]
-    context = match unit.rust_facts_context:
-        "" => rust_record_context(unit, toolchain)?
-        known => known
+    mut context = unit.rust_facts_context.clone()
+    if transient:
+        context = hexlify(session_id()?)
+    elif context == "":
+        context = rust_record_context(unit, toolchain)?
     identity = fingerprint(
         ["incan.oven.selected-rust-records/1", compiler_fingerprint(toolchain)?, context]
         + scope + demand + native_options,

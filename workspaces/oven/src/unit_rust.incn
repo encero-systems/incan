@@ -37,6 +37,7 @@ from rust_build import BuiltUnit, RustBuild, facet_bindings, incan_artifacts
 from rust_registry import bind_installed_standard_registry, read_registry_units, registry_selection, selected_registry
 from rust_manifest import rust_facet
 from mixed_rust_inputs import prepare_mixed_rust
+from rust_freshness import RELAXED_MACRO_REFUSAL
 from rust_library_items import append_linked_record_sets
 from registry_units import RegistryUnits
 from rust_target import target_configuration
@@ -484,6 +485,10 @@ def with_callable_products(unit: UnitDescription, toolchain: Toolchain) -> UnitD
         Ok(retained) => return retained
         Err(reason) =>
             trace(f"{unit.package}: private callable products unavailable: {reason}")
+            if reason.startswith(RELAXED_MACRO_REFUSAL):
+                mut selected = unit.clone()
+                selected.native_refusal = reason
+                return selected
             return unit
 
 
