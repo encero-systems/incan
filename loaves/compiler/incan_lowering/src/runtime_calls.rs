@@ -217,8 +217,7 @@ pub(crate) fn visit_checked_call_facades(
     arguments: &[ArgumentElement],
     mut retain: impl FnMut(&'static str),
 ) {
-    if let CheckedCallee::Helper(operation) = callee
-        && let Some(helper) = CheckedTextHelper::for_operation(*operation)
+    if let Some(helper) = CheckedTextHelper::for_call(callee)
         && arguments.len() == helper.arity()
         && arguments.iter().all(|argument| argument.as_one().is_some())
     {

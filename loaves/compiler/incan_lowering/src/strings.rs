@@ -2,15 +2,24 @@
 
 use incan_lang::lang::surface::string_methods::StringMethodId;
 use incan_mir_plan_native::{ExternalFunction, ListLeaf, Operand, Place, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::HelperOp;
+use incan_semantics_core::body_ir::{BuiltinMethodId, Callee, HelperOp};
 
 use crate::frame::{Builder, external_call, temporary};
 use crate::lists::is_list;
 use crate::text_positions;
 
+/// The checked operation that selects a borrowed text ABI.
+#[derive(PartialEq)]
+enum CheckedTextOperation {
+    /// An intrinsic text operation selected by the checker.
+    Helper(HelperOp),
+    /// A prefix or suffix predicate on checked text.
+    Predicate(StringMethodId),
+}
+
 /// The ordinary borrowed ABI for one checker-selected text operation.
 pub(crate) struct CheckedTextHelper {
-    operation: HelperOp,
+    operation: CheckedTextOperation,
     path: &'static str,
     result: PlanType,
     parameters: usize,
@@ -18,106 +27,137 @@ pub(crate) struct CheckedTextHelper {
 
 const CHECKED_TEXT_HELPERS: &[CheckedTextHelper] = &[
     CheckedTextHelper {
-        operation: HelperOp::StrConcat,
+        operation: CheckedTextOperation::Helper(HelperOp::StrConcat),
         path: "incan_native_runtime::concat_text",
         result: PlanType::String,
         parameters: 2,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrEq,
+        operation: CheckedTextOperation::Helper(HelperOp::StrEq),
         path: "incan_native_runtime::equal_text",
         result: PlanType::Bool,
         parameters: 2,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrNe,
+        operation: CheckedTextOperation::Helper(HelperOp::StrNe),
         path: "incan_native_runtime::unequal_text",
         result: PlanType::Bool,
         parameters: 2,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrLt,
+        operation: CheckedTextOperation::Helper(HelperOp::StrLt),
         path: "incan_native_runtime::less_text",
         result: PlanType::Bool,
         parameters: 2,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrLe,
+        operation: CheckedTextOperation::Helper(HelperOp::StrLe),
         path: "incan_native_runtime::less_equal_text",
         result: PlanType::Bool,
         parameters: 2,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrGt,
+        operation: CheckedTextOperation::Helper(HelperOp::StrGt),
         path: "incan_native_runtime::greater_text",
         result: PlanType::Bool,
         parameters: 2,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrGe,
+        operation: CheckedTextOperation::Helper(HelperOp::StrGe),
         path: "incan_native_runtime::greater_equal_text",
         result: PlanType::Bool,
         parameters: 2,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrLen,
+        operation: CheckedTextOperation::Helper(HelperOp::StrLen),
         path: "incan_native_runtime::length_text",
         result: PlanType::Int,
         parameters: 1,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrUpper,
+        operation: CheckedTextOperation::Helper(HelperOp::StrUpper),
         path: "incan_native_runtime::upper_text",
         result: PlanType::String,
         parameters: 1,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrLower,
+        operation: CheckedTextOperation::Helper(HelperOp::StrLower),
         path: "incan_native_runtime::lower_text",
         result: PlanType::String,
         parameters: 1,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrStrip,
+        operation: CheckedTextOperation::Helper(HelperOp::StrStrip),
         path: "incan_native_runtime::strip_text",
         result: PlanType::String,
         parameters: 1,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrReplace,
+        operation: CheckedTextOperation::Helper(HelperOp::StrReplace),
         path: "incan_native_runtime::replace_text",
         result: PlanType::String,
         parameters: 3,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrNotContains,
+        operation: CheckedTextOperation::Helper(HelperOp::StrNotContains),
         path: "incan_native_runtime::not_contains_text",
         result: PlanType::Bool,
         parameters: 2,
     },
     CheckedTextHelper {
-        operation: HelperOp::StrContains,
+        operation: CheckedTextOperation::Helper(HelperOp::StrContains),
         path: "incan_native_runtime::contains_text",
         result: PlanType::Bool,
         parameters: 2,
     },
     CheckedTextHelper {
-        operation: HelperOp::TextCodecEncodingValid,
+        operation: CheckedTextOperation::Helper(HelperOp::TextCodecEncodingValid),
         path: "incan_native_runtime::text_codec_encoding_valid",
         result: PlanType::Bool,
         parameters: 1,
     },
     CheckedTextHelper {
-        operation: HelperOp::TextCodecErrorsValid,
+        operation: CheckedTextOperation::Helper(HelperOp::TextCodecErrorsValid),
         path: "incan_native_runtime::text_codec_errors_valid",
         result: PlanType::Bool,
         parameters: 1,
+    },
+    CheckedTextHelper {
+        operation: CheckedTextOperation::Predicate(StringMethodId::StartsWith),
+        path: "incan_native_runtime::starts_text",
+        result: PlanType::Bool,
+        parameters: 2,
+    },
+    CheckedTextHelper {
+        operation: CheckedTextOperation::Predicate(StringMethodId::EndsWith),
+        path: "incan_native_runtime::ends_text",
+        result: PlanType::Bool,
+        parameters: 2,
     },
 ];
 
 impl CheckedTextHelper {
     /// Select the compiler-owned operation before its text operands are materialized.
     pub(crate) fn for_operation(operation: HelperOp) -> Option<&'static Self> {
+        Self::select(CheckedTextOperation::Helper(operation))
+    }
+
+    /// Resolve text methods and intrinsic operations only from the checked callee.
+    pub(crate) fn for_call(callee: &Callee) -> Option<&'static Self> {
+        match callee {
+            Callee::Helper(operation) => Self::for_operation(*operation),
+            Callee::Method(target) => match target.builtin_operation()? {
+                BuiltinMethodId::Str(method) | BuiltinMethodId::FrozenStr(method) => {
+                    Self::select(CheckedTextOperation::Predicate(method))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Borrow the declaration of this checked operation from the shared text ABI table.
+    fn select(operation: CheckedTextOperation) -> Option<&'static Self> {
         CHECKED_TEXT_HELPERS.iter().find(|helper| helper.operation == operation)
     }
 
@@ -183,10 +223,12 @@ pub fn text_method(method: StringMethodId, receiver: &PlanType) -> Option<(&'sta
     }
     match method {
         StringMethodId::ToString => Some(("clone_text", PlanType::String)),
-        StringMethodId::StartsWith => Some(("starts_text", PlanType::Bool)),
-        StringMethodId::EndsWith => Some(("ends_text", PlanType::Bool)),
         StringMethodId::SplitWhitespace => Some(("split_whitespace_text", PlanType::List(ListLeaf::Str, 1))),
-        _ => None,
+        _ => {
+            let selected = CheckedTextHelper::select(CheckedTextOperation::Predicate(method))?;
+            let name = selected.path.strip_prefix("incan_native_runtime::")?;
+            Some((name, selected.result.clone()))
+        }
     }
 }
 

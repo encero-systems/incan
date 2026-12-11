@@ -293,8 +293,7 @@ fn visit_block<'a>(
                     &mut |statement| match &statement.kind {
                         StatementKind::Call { callee, args, .. }
                             if selected_native_call(callee, args).is_some()
-                                || matches!(callee, Callee::Helper(operation)
-                                        if crate::strings::CheckedTextHelper::for_operation(*operation).is_some()) =>
+                                || crate::strings::CheckedTextHelper::for_call(callee).is_some() =>
                         {
                             visit(statement);
                         }
