@@ -35,7 +35,7 @@ from home import StandardPackage, configured_stdlib, home, standard_library_dir,
 from manifest_intent import parse_document
 from loaf_local_graph import unique
 from loaf_sources import rust_source_tree
-from rust_macro_files import checked_macro_inputs
+from rust_macro_files import macro_input_path
 from git_pins import GitPins
 from git_store import GitStore
 from git_sources import GitRequest, GitRevisionKind
@@ -116,6 +116,7 @@ pub enum InputRole(str):
     ToolchainPin = "toolchain-pin"
     Compiler = "compiler"
     Authority = "authority"
+    MacroInput = "macro-input"
 
 
 @derive(Eq)
@@ -920,6 +921,10 @@ model Capture:
         Read a file until its metadata, the status change time apart, is the same after a read as before it; then hash
         exactly those bytes. A file still changing after `READ_ATTEMPTS` reads is unstable.
         """
+        if role == InputRole.MacroInput:
+            physical = Path(path).resolve().map_err((error) => error.message())?
+            if physical.0 != path:
+                return Err(f"{path}: procedural macro input must be an owner-relative regular file without symlinks")
         read = self.reader
         mut before = observed.clone()
         for attempt in range(READ_ATTEMPTS):
@@ -1077,9 +1082,11 @@ def declarations_of(manifest: str, content: bytes) -> Declarations:
                 files.append(InputPath(path=root.joinpath(entry).0, role=InputRole.Vocabulary))
             for named in intent.contract_models + intent.c_headers:
                 files.append(InputPath(path=root.joinpath(named).0, role=InputRole.Declared))
-            if let Ok(inputs) = checked_macro_inputs(root, intent.rust_macro_inputs):
-                for named in inputs:
-                    files.append(InputPath(path=named, role=InputRole.Declared))
+            if len(intent.rust_macro_inputs) > 0:
+                if let Ok(owner) = root.resolve():
+                    for named in intent.rust_macro_inputs:
+                        if let Ok(input) = macro_input_path(owner, named):
+                            files.append(InputPath(path=input.0, role=InputRole.MacroInput))
             mut source_root = ""
             if let Some(declared_root) = intent.source_root:
                 source_root = declared_root
@@ -1171,6 +1178,7 @@ pub def role_of(text: str) -> Result[InputRole, str]:
         InputRole.ToolchainPin,
         InputRole.Compiler,
         InputRole.Authority,
+        InputRole.MacroInput,
     ]
     for role in roles:
         if role.value() == text:

@@ -11,9 +11,7 @@ pub def checked_macro_inputs(project: Path, names: list[str]) -> Result[list[str
     owner = project.resolve().map_err((error) => error.message())?
     mut paths: list[str] = []
     for name in names:
-        if let Some(reason) = path_problem(name):
-            return Err(f"{name}: {reason}")
-        path = owner.joinpath(name)
+        path = macro_input_path(owner, name)?
         physical = path.resolve().map_err((error) => error.message())?
         if not path.is_file() or physical.0 != path.0:
             return Err(f"{path.0}: procedural macro input must be an owner-relative regular file without symlinks")
@@ -21,3 +19,10 @@ pub def checked_macro_inputs(project: Path, names: list[str]) -> Result[list[str
             return Err(f"{path.0}: procedural macro input is declared more than once")
         paths.append(physical.0)
     return Ok(sorted(paths))
+
+
+pub def macro_input_path(owner: Path, name: str) -> Result[Path, str]:
+    """Resolve a manifest name lexically inside its physical owner, even when the file is absent."""
+    if let Some(reason) = path_problem(name):
+        return Err(f"{name}: {reason}")
+    return Ok(owner.joinpath(name))
