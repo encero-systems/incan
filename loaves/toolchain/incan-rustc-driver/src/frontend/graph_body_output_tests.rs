@@ -143,6 +143,51 @@ fn attached_output(
     Ok((output, scratch))
 }
 
+/// A method reader restored during the same activation keeps its fresh lookup rows and is counted as checked.
+#[test]
+fn retry_publishes_the_current_method_reads_with_the_current_owner() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::checker_records::{CompletedGraphBody, GraphBodyRecord, GraphBodyRecords};
+
+    let source = concat!(
+        "trait Describe[T]:\n    def describe(self, value: T) -> str\n\n",
+        "model Item with Describe[str], Describe[int]:\n",
+        "    def describe(self, value: str) -> str:\n        return value\n",
+        "    def describe(self, value: int) -> str:\n        return str(value)\n\n",
+        "def read_description(item: Item, message: str) -> str:\n    return item.describe(message)\n\n",
+        "def main() -> None:\n    println(read_description(Item(), \"sample\"))\n",
+    );
+    let (mut output, scratch) = attached_output(source, "retry-method-reader")?;
+    let reader = output
+        .values
+        .iter_mut()
+        .find(|value| value.name == "read_description")
+        .ok_or("missing checked method reader")?;
+    let identity = reader.identity.clone();
+    let fresh = std::mem::replace(&mut reader.method_reads, vec![vec![identity.clone()]]);
+    assert!(!fresh.is_empty(), "the checker did not observe the method lookup");
+    let expected = internal_models_native::read_method_lookups(&internal_models::encode_method_lookups(&fresh)?)?;
+    reader.restored = true;
+    reader.restored_body_ir = true;
+
+    let mut selected = GraphBodyRecords::default();
+    selected.retain_current(vec![CompletedGraphBody {
+        record: GraphBodyRecord {
+            identity: identity.clone(),
+            local: Default::default(),
+            final_value: Default::default(),
+            body_ir: None,
+        },
+        method_reads: fresh,
+    }]);
+    let encoded = output.settle_method_reads(&selected)?.ok_or("missing method sidecar")?;
+    assert_eq!(internal_models_native::read_method_lookups(&encoded)?, expected);
+    let counts = internal_models::decode_checker_counts(&output.checker_report()?)?;
+    assert!(!counts.restored.contains(&identity));
+    assert!(!counts.restored_body_ir.contains(&identity));
+    std::fs::remove_dir_all(&scratch)?;
+    Ok(())
+}
+
 /// Two overloads whose source signatures differ only in their bounds share one stable identity, so neither can
 /// own a graph-body row: their spelling is one fallback owner, and the output keeps one row per identity.
 #[test]

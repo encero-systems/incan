@@ -14,7 +14,7 @@ from compiler_body_values import SelectedBodyRecord
 from engine_capture import CaptureCounters
 from engine_programs import ProgramOutcome
 from engine_proofs import prepare_report
-from files import write
+from files import read_bytes, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
 from publication import publish_binary
 from provider_body_work import ProviderBodyCount, ProviderBodyWork
@@ -25,10 +25,16 @@ from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_derived_and_imported_overloaded_methods_reuse_their_callers() -> Result[None, str]:
-    """Keep the caller's checked body across unrelated edits after both kinds of lookup (#3786)."""
+    """Keep checked method readers across edits and publish their evidence through a settled-call retry.
+
+    1. Keep a derived reader when its entry point changes.
+    2. Keep an imported overload reader when its provider moves (#3786).
+    3. Compare edited warm and fresh builds when a retry retains this activation's method reader.
+    """
     scratch = scratch_directory()?
     root = scratch.path()
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    # 1. Keep the derived reader while the entry point changes.
     derived = method_lookup_project(root.joinpath("derived"), "derived_method_reuse")?
     derive_source = (
         "from std.serde import json\n\n@derive(json)\npub model Item:\n    pub n: int\n\n" +
@@ -43,6 +49,7 @@ pub def test_derived_and_imported_overloaded_methods_reuse_their_callers() -> Re
     after_edit = lowering_example_run(binary, derived, store, '{"n":1}\nedited')?
     assert proof_count(after_edit, "body_evaluations")? == 1, "the entry edit rechecked the derived caller"
 
+    # 2. Move the imported overloads while keeping the consumer.
     overloaded = method_lookup_project(root.joinpath("overloaded"), "imported_method_reuse")?
     raw = overloaded.parent().joinpath("raw.incn")
     raw_body = (
@@ -61,7 +68,59 @@ pub def test_derived_and_imported_overloaded_methods_reuse_their_callers() -> Re
     write(raw, '"""Raw values decoded twice."""\n\n' + raw_body)?
     warm = lowering_example_run(binary, overloaded, store, "7 seven")?
     assert proof_count(warm, "body_evaluations")? == 0, "the docstring edit rechecked the imported caller"
-    return stop_example_engine(binary, store)
+    stop_example_engine(binary, store)?
+    # 3. Reopen the entry's call contracts while keeping the independently checked method reader.
+    return verify_method_reads_after_retry(binary, root.joinpath("retry"))
+
+
+def verify_method_reads_after_retry(binary: str, root: Path) -> Result[None, str]:
+    """Move a free overload and edit an independent method reader, then compare the warm and fresh executables."""
+    project = root.joinpath("reopen_independent_reader")
+    main = method_lookup_project(project, project.name())?
+    provider = main.parent().joinpath("provider.incn")
+    reader = main.parent().joinpath("reader.incn")
+    overloads = (
+        "pub def convert(value: int) -> int:\n    return value\n\n"
+        + "pub def convert(value: str) -> str:\n    return value\n"
+    )
+    method_reader = (
+        "trait Describe[T]:\n    def describe(self, value: T) -> str\n\n"
+        + "model Item with Describe[str], Describe[int]:\n"
+        + "    def describe(self, value: str) -> str:\n        return value\n"
+        + "    def describe(self, value: int) -> str:\n        return str(value)\n\n"
+        + "pub def read_description(message: str) -> str:\n    return Item().describe(message)\n"
+    )
+    write(provider, overloads)?
+    write(reader, method_reader)?
+    write(
+        main,
+        "from provider import convert\nfrom reader import read_description\n\n"
+        + "def main() -> None:\n    println(convert(10))\n    println(convert(\"ten\"))\n"
+        + '    println(read_description("sample"))\n',
+    )?
+    warm_store = root.joinpath("warm-store")
+    _ = lowering_example_run(binary, main, warm_store, "10\nten\nsample")?
+    write(provider, '"""Move the overload provider coordinates."""\n\n' + overloads)?
+    write(reader, method_reader.replace("describe(message)", 'describe(message + "!")'))?
+    return compare_retry_builds(binary, main, warm_store, root.joinpath("fresh-store"))
+
+
+def compare_retry_builds(binary: str, main: Path, warm_store: Path, fresh_store: Path) -> Result[None, str]:
+    """Ensure the edited warm build agrees with a clean build using the same source and toolchain."""
+    project = main.parent().parent()
+    target = project.joinpath("target")
+    executable = target.joinpath("incan/release/bin").joinpath(project.name())
+    expected = "10\nten\nsample!"
+    warm = lowering_example_run(binary, main, warm_store, expected)
+    stop_example_engine(binary, warm_store)?
+    _ = warm?
+    warm_bytes = read_bytes(executable)?
+    io_result(target.remove_tree())?
+    fresh = lowering_example_run(binary, main, fresh_store, expected)
+    stop_example_engine(binary, fresh_store)?
+    _ = fresh?
+    assert warm_bytes == read_bytes(executable)?, "edited warm and fresh method lookup executables differ"
+    return Ok(None)
 
 
 def method_lookup_project(root: Path, name: str) -> Result[Path, str]:

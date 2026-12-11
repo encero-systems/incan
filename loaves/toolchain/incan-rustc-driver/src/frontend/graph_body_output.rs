@@ -66,6 +66,7 @@ pub(super) struct PendingBodyValue {
     body_ir: Vec<u8>,
     dependency_reads: Vec<internal_models::CompiledBodyDependencyRead>,
     scope_names: Vec<String>,
+    method_reads: Vec<Vec<String>>,
     /// Whether the checker restored this body from a selected record instead of checking its statements.
     restored: bool,
     restored_body_ir: bool,
@@ -174,7 +175,6 @@ fn fallback_identity(identity: Option<String>) -> Option<String> {
 /// Invocation-local collector for the optional graph-publication sidecar.
 pub(super) struct GraphBodyOutput {
     path: Option<PathBuf>,
-    method_reads: Option<Vec<Vec<String>>>,
     library_owner_census: bool,
     import_closures: Option<BTreeMap<String, Vec<String>>>,
     project_source_modules: Option<BTreeMap<String, String>>,
@@ -229,7 +229,6 @@ impl GraphBodyOutput {
             project_root
         };
         let import_closures = path.as_ref().map(|_| BTreeMap::new());
-        let method_reads = (path.is_some() && !library_owner_census).then(Vec::new);
         let project_source_modules = path
             .as_deref()
             .filter(|output| requests_exact_project_modules(output))
@@ -237,7 +236,6 @@ impl GraphBodyOutput {
         Ok(Self {
             import_closures,
             project_source_modules,
-            method_reads,
             library_owner_census,
             path,
             project_root,
@@ -417,7 +415,7 @@ impl GraphBodyOutput {
                     let restored = checker.restored_body_record(fields.span);
                     let uses_methods = uses_method_dispatch(&fields);
                     let witnessed = !uses_methods
-                        || self.method_reads.is_some()
+                        || !self.library_owner_census
                             && (restored || fields.method_lookups.as_ref().is_some_and(|rows| !rows.is_empty()));
                     let record = if witnessed {
                         encoded_body_value(module_path, &fields, exact_project_modules)
@@ -427,18 +425,15 @@ impl GraphBodyOutput {
                             artifact_refusals: vec!["CallArtifacts.resolved_method_calls".into()],
                         })
                     };
-                    if uses_methods
-                        && record.is_ok()
-                        && let Some(reads) = &mut self.method_reads
-                    {
-                        if restored {
-                            reads.push(vec![fields.identity.clone()]);
-                        } else if let Some(rows) = method_lookup_rows(&fields, exact_project_modules) {
-                            reads.extend(rows);
-                        }
-                    }
                     match record {
-                        Ok(value) => {
+                        Ok(mut value) => {
+                            if uses_methods {
+                                if restored {
+                                    value.method_reads.push(vec![fields.identity.clone()]);
+                                } else if let Some(rows) = method_lookup_rows(&fields, exact_project_modules) {
+                                    value.method_reads = rows;
+                                }
+                            }
                             let retained = if !self.library_owner_census {
                                 None
                             } else {
@@ -566,7 +561,7 @@ impl GraphBodyOutput {
         modules: &[ParsedModule],
         bodies: &mut [BodyIrModule],
         reads: &BTreeMap<String, Vec<incan_frontend::body_ir::SettledCallRead>>,
-    ) -> Result<Vec<incan_frontend::checker_records::GraphBodyRecord>, String> {
+    ) -> Result<Vec<incan_frontend::checker_records::CompletedGraphBody>, String> {
         self.values
             .retain(|value| !value.restored && !value.restored_body_ir && value.physical_inputs.is_some());
         if self.values.is_empty() {
@@ -593,22 +588,21 @@ impl GraphBodyOutput {
                         open_graph_executable_scope(scope, &value.module, &digest)?;
                 }
 
-                Ok(incan_frontend::checker_records::GraphBodyRecord {
-                    local: fields(&value.local)?.into(),
-                    final_value: fields(&value.final_value)?.into(),
-                    identity: value.identity,
-                    body_ir: Some(opened.frame),
+                Ok(incan_frontend::checker_records::CompletedGraphBody {
+                    record: incan_frontend::checker_records::GraphBodyRecord {
+                        local: fields(&value.local)?.into(),
+                        final_value: fields(&value.final_value)?.into(),
+                        identity: value.identity,
+                        body_ir: Some(opened.frame),
+                    },
+                    method_reads: value.method_reads,
                 })
             })
             .collect()
     }
 
-    /// The checker's record counts for Oven: reusable and all declarations, artifact refusals, and what was
-    /// restored. A selected record the checker refused is checked afresh here, so it no longer counts as restored.
-    fn checker_report(
-        &mut self,
-        selected: &incan_frontend::checker_records::GraphBodyRecords,
-    ) -> Result<Vec<u8>, String> {
+    /// Encode counts, refusals and restored owners after the activation's checked and retained products settled.
+    fn checker_report(&self) -> Result<Vec<u8>, String> {
         let reusable_declarations = self.values.len();
         let all_declarations = reusable_declarations + self.fallbacks.len();
         let mut artifact_refusals = BTreeMap::<String, usize>::new();
@@ -627,13 +621,6 @@ impl GraphBodyOutput {
         } else {
             format!("{reusable_declarations}/{all_declarations} reusable declarations; refusals {refusal_text}")
         };
-        // A selected record the checker refused is not restored: that body was checked afresh, and Oven counts it so.
-        for value in &mut self.values {
-            if selected.checked_here(&value.identity) {
-                value.restored = false;
-                value.restored_body_ir = false;
-            }
-        }
         let restored = self
             .values
             .iter()
@@ -684,7 +671,8 @@ impl GraphBodyOutput {
             (&left.module, &left.name, &left.identity).cmp(&(&right.module, &right.name, &right.identity))
         });
         self.namespaces.sort_by(|left, right| left.module.cmp(&right.module));
-        let report = self.checker_report(selected)?;
+        let methods = self.settle_method_reads(selected)?;
+        let report = self.checker_report()?;
         let body_count = self.values.len();
         let body_ir_bytes: usize = self.values.iter().map(|value| value.body_ir.len()).sum();
         let import_order = self
@@ -695,14 +683,6 @@ impl GraphBodyOutput {
                     .map(|(module, imports)| std::iter::once(module).chain(imports).collect())
                     .collect::<Vec<Vec<String>>>();
                 internal_models::encode_import_closures(&rows)
-            })
-            .transpose()?;
-        let methods = self
-            .method_reads
-            .map(|mut rows| {
-                rows.sort_unstable();
-                rows.dedup();
-                internal_models::encode_method_lookups(&rows)
             })
             .transpose()?;
         let mut retained = Vec::new();
@@ -764,6 +744,29 @@ impl GraphBodyOutput {
             namespace.retain(&path, index, selected)?;
         }
         publish(&checker_report_path(&path), vec![report])
+    }
+
+    /// Settle publication provenance for each owner. A retry can restore a local body that this activation checked
+    /// itself. Report that owner as current work and publish its original lookup evidence alongside it.
+    fn settle_method_reads(&mut self, selected: &GraphBodyRecords) -> Result<Option<Vec<u8>>, String> {
+        let mut rows = Vec::new();
+        for value in &mut self.values {
+            if let Some(current) = selected.current_method_reads(&value.identity) {
+                if value.restored && !value.method_reads.is_empty() {
+                    rows.extend_from_slice(current);
+                    value.method_reads.clear();
+                }
+                value.restored = false;
+                value.restored_body_ir = false;
+            }
+            rows.append(&mut value.method_reads);
+        }
+        if self.library_owner_census {
+            return Ok(None);
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        internal_models::encode_method_lookups(&rows).map(Some)
     }
 }
 
@@ -903,6 +906,7 @@ pub(super) fn encoded_body_value(
         body_ir: Vec::new(),
         dependency_reads,
         scope_names: Vec::new(),
+        method_reads: Vec::new(),
         restored: false,
         restored_body_ir: false,
         physical_inputs: None,

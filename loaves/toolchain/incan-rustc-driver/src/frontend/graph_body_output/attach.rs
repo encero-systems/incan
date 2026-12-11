@@ -105,7 +105,7 @@ impl GraphBodyOutput {
 
     /// Publish project bindings for declaration reads and for method lookups, including reconciled ranked readers.
     fn has_project_source_reads(&self) -> bool {
-        self.method_reads.as_ref().is_some_and(|rows| !rows.is_empty())
+        self.values.iter().any(|value| !value.method_reads.is_empty())
             || self
                 .values
                 .iter()
