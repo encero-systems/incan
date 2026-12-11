@@ -370,10 +370,14 @@ pub(crate) fn native_call(
             crate::frame_native_operands::checked_native_operands(&call.binding, args)
         }
         Callee::Function(CallableTarget::Named(call)) if direct_source_operands(call) => {
+            let needs_literal_selection = crate::call_arguments::has_defaulted_slots(&call.binding)
+                || !call.type_args.is_empty()
+                || call.direct_call_id.is_none();
             crate::frame_native_operands::checked_native_operands(&call.binding, args)
                 .into_iter()
                 .filter(|input| {
-                    matches!(input.value, CheckedTextInput::Local { .. })
+                    needs_literal_selection
+                        || matches!(input.value, CheckedTextInput::Local { .. })
                         || matches!(
                             input.access,
                             internal_models_native::namespace_nominal_records::CheckedOperandAccess::BytesLiteral { .. }
@@ -419,7 +423,7 @@ fn selected_native_call<'a>(
     Some((target, arguments, receiver))
 }
 
-/// Lend checked positional storage for an ordinary source call with every input supplied.
+/// Lend an ordinary source call's written slot selections, including calls with omitted inputs.
 fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTarget) -> bool {
     call.canonical.as_ref().is_some_and(|identity| {
         matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
@@ -427,7 +431,6 @@ fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTar
     }) && call.builtin.is_none()
         && call.receiver_type.is_none()
         && call.binding.slot_arguments().is_some()
-        && !crate::call_arguments::has_defaulted_slots(&call.binding)
 }
 
 /// Lend the whole receiver eligible to call a compiled method with its original declaration ABI.

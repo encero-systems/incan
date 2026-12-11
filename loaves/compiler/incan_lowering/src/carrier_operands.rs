@@ -282,14 +282,7 @@ fn owned_union_member(
     target: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let PlanType::Enum(owner, _) = target else {
-        return Ok(value);
-    };
-    let declared = builder
-        .intrinsics
-        .get(table_position(carrier_position(*owner)))
-        .is_some_and(|declaration| declaration.carrier == Carrier::Declared);
-    if !declared {
+    if crate::frame_boundary_payloads::declared_union(target, &builder.intrinsics).is_none() {
         return Ok(value);
     }
     match value_type(builder, &value)? {

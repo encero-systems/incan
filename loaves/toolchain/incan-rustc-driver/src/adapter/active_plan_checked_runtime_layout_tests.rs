@@ -94,6 +94,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "\ndef own_generic[T](value: T) -> T:\n    return value\n",
         "\npub def copy_snapshot(value: Snapshot) -> Snapshot:\n    result = own_generic(value)\n",
         "    assert len(value.values) >= 0\n    return result\n",
+        "\npub def choose_snapshot(value: Union[Snapshot, int], bias: int = 1) -> int:\n",
+        "    if isinstance(value, Snapshot):\n        return bias\n    return 0\n",
+        "\npub def send_snapshot(value: Snapshot) -> int:\n    result = choose_snapshot(value)\n",
+        "    assert len(value.values) >= 0\n    return result\n",
         "\npub def sum_nested(items: List[List[int]], index: int) -> int:\n    return sum_items(items[index])\n",
         "\n@derive(Clone)\npub model Label:\n    pub value: str\n",
         "\npub def label_error(result: Result[int, str], label: Label) -> Result[int, str]:\n",
@@ -186,31 +190,34 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             "checked declaration omitted a callback helper"
         );
     }
-    let copy_line = SOURCE
-        .lines()
-        .position(|line| line.contains("result = own_generic(value)"))
-        .ok_or("generic copy fixture has no call site")?;
-    let call_line = i64::try_from(copy_line)? + 1;
-    let copied = placed
-        .functions
-        .iter()
-        .flat_map(|function| function.native_uses())
-        .find_map(|effect| match effect {
-            incan_mir_plan_native::NativeBodyUse::Call(callee)
-                if matches!(callee.kind, incan_mir_plan_native::CalleeKind::CloneModel(..))
-                    && callee.span.line == call_line =>
-            {
-                Some(&callee.kind)
-            }
-            _ => None,
-        })
-        .ok_or("generic call did not copy the live Snapshot argument")?;
-    assert!(
-        signatures
+    for call in ["own_generic(value)", "choose_snapshot(value)"] {
+        let line = SOURCE
+            .lines()
+            .position(|line| line.contains(call))
+            .ok_or_else(|| format!("fixture has no call site for {call}"))?;
+        let call_line = i64::try_from(line)? + 1;
+        let copied = placed
+            .functions
             .iter()
-            .any(|signature| signature.native_effects.iter().any(|effect| &effect.kind == copied)),
-        "checked generic source boundary omitted the copy"
-    );
+            .flat_map(|function| function.native_uses())
+            .find_map(|effect| match effect {
+                incan_mir_plan_native::NativeBodyUse::Call(callee)
+                    if matches!(callee.kind, incan_mir_plan_native::CalleeKind::CloneModel(..))
+                        && callee.span.line == call_line =>
+                {
+                    Some(&callee.kind)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| format!("{call} did not copy the live Snapshot argument"))?;
+        assert!(
+            signatures.iter().any(|signature| signature
+                .native_effects
+                .iter()
+                .any(|effect| &effect.kind == copied && effect.span.line == call_line)),
+            "checked source boundary omitted the copy at {call}"
+        );
+    }
     for guard in guards {
         assert!(
             signatures

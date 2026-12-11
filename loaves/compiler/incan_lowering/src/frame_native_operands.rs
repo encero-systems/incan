@@ -8,6 +8,7 @@ use internal_models_native::namespace_nominal_records::{
 
 use crate::call_arguments::owned_collection;
 use crate::frame_argument_reads::{ArgumentRead, declare_argument_read};
+use crate::frame_boundary_payloads::{boundary_payload_type, declared_union};
 use crate::frame_collection_uses::{
     checked_collection_fields_in, checked_text_input, declare_collection_copy, declare_text_input, selected_field_type,
 };
@@ -121,7 +122,8 @@ pub(crate) fn declare_retained_operand(
         if nonempty {
             externals.push(crate::bytes_plan::append_byte_declaration(span));
         }
-        return declare_stored_operand(false, &source, expected, span, externals);
+        let payload = boundary_payload_type(&source, expected, intrinsics);
+        return declare_stored_operand(false, &source, payload.as_ref().unwrap_or(expected), span, externals);
     }
     match input.value {
         CheckedTextInput::Other => Ok(()),
@@ -143,12 +145,14 @@ pub(crate) fn declare_retained_operand(
                 )?;
                 return match read {
                     ArgumentRead::Owned(source) | ArgumentRead::Shared(source) => {
-                        declare_stored_operand(false, &source, expected, span, externals)
+                        let payload = boundary_payload_type(&source, expected, intrinsics);
+                        declare_stored_operand(false, &source, payload.as_ref().unwrap_or(expected), span, externals)
                     }
                     ArgumentRead::Unselected => Ok(()),
                 };
             }
             if !owned_collection(expected)
+                && declared_union(expected, intrinsics).is_none()
                 && !matches!(
                     expected,
                     PlanType::String
@@ -162,6 +166,8 @@ pub(crate) fn declare_retained_operand(
                 return Ok(());
             }
             let source = selected_field_type(frame, slot, &input.fields, intrinsics)?;
+            let payload = boundary_payload_type(&source, expected, intrinsics);
+            let expected = payload.as_ref().unwrap_or(expected);
             if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
                 && ((clone && source == *expected)
                     || crate::layout_types::shared_receiver_type(expected.clone()).is_ok_and(|loan| loan == source))
@@ -190,6 +196,13 @@ fn declare_literal_operand(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
+    let source = if input == CheckedTextInput::Frozen {
+        PlanType::FrozenStr
+    } else {
+        PlanType::String
+    };
+    let payload = boundary_payload_type(&source, expected, intrinsics);
+    let expected = payload.as_ref().unwrap_or(expected);
     match expected {
         PlanType::String => externals.extend(declare_text_input(frame, input, expected, intrinsics, span)?),
         PlanType::StringRef => externals.push(FrameRuntimeCall::ConcatText.declare(span)),
