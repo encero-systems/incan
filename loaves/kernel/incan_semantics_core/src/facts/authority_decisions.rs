@@ -36,7 +36,7 @@ impl AuthorityMode {
     }
 }
 
-/// Why a governed authority request was denied.
+/// Why an authority request was denied.
 ///
 /// This is the machine-usable denial reason RFC 104 requires. A consumer branches on the variant; the prose belongs to
 /// the diagnostic that renders it, never to this fact.
@@ -53,6 +53,8 @@ pub enum AuthorityDenialReason {
     BudgetExhausted,
     /// Replay required a recorded fixture that was not available.
     FixtureRequired,
+    /// At least one active task restriction excluded the capability or operation scope.
+    OutsideRestriction,
 }
 
 impl AuthorityDenialReason {
@@ -64,6 +66,7 @@ impl AuthorityDenialReason {
             Self::OutOfScope => "out_of_scope",
             Self::BudgetExhausted => "budget_exhausted",
             Self::FixtureRequired => "fixture_required",
+            Self::OutsideRestriction => "outside_restriction",
         }
     }
 }

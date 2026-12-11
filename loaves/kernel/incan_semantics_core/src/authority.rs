@@ -9,7 +9,11 @@
 //! asked, where it asked, and with what scope — and receives a decision. It never inspects a grant set, never
 //! intersects a ceiling, and never decides what a mode means; those belong to whoever implements this trait.
 
+mod grants;
+
 use std::collections::BTreeSet;
+
+pub use grants::{AuthorityGrantSet, AuthorityRestrictions, ScopeConstraint, ScopeMatch, ScopedGrant};
 
 use crate::facts::{
     AuthorityDecision, AuthorityDenialReason, AuthorityGrantContext, AuthorityMode, AuthorityProvenance,
@@ -70,16 +74,15 @@ pub trait AuthorityDecisionSource {
     fn decide(&self, request: &AuthorityRequest) -> AuthorityDecision;
 }
 
-/// An authority source backed by a fixed grant set and an optional host ceiling.
+/// A run's fixed authority mode, configured grants and optional host ceiling.
 ///
-/// This is the reference implementation of RFC 104's resolution rules, and the one a test or a simple local run uses.
-/// It is not a policy engine: it holds no budgets and no scope matchers, so it denies for the two reasons a grant set
-/// alone can establish.
+/// This immutable policy can be shared by every task in a run. Use [`Self::within`] to decide an operation under
+/// the restrictions active in its task.
 #[derive(Debug, Clone)]
 pub struct StaticAuthority {
     mode: AuthorityMode,
-    granted: BTreeSet<CanonicalSymbolId>,
-    ceiling: Option<BTreeSet<CanonicalSymbolId>>,
+    granted: AuthorityGrantSet,
+    ceiling: Option<AuthorityGrantSet>,
 }
 
 impl StaticAuthority {
@@ -90,9 +93,14 @@ impl StaticAuthority {
     /// request for one package or module capability from acquiring authority through another capability that happens
     /// to render to the same text.
     pub fn new(mode: AuthorityMode, granted: impl IntoIterator<Item = CanonicalSymbolId>) -> Self {
+        Self::with_grants(mode, granted.into_iter().map(ScopedGrant::unscoped).collect())
+    }
+
+    /// Select the run's mode and resolved grants. Independent grants for the same capability are alternatives.
+    pub fn with_grants(mode: AuthorityMode, granted: AuthorityGrantSet) -> Self {
         Self {
             mode,
-            granted: granted.into_iter().collect(),
+            granted,
             ceiling: None,
         }
     }
@@ -103,15 +111,67 @@ impl StaticAuthority {
     /// **intersection and never union**: an invocation can only ever receive less than its ceiling allows, however
     /// much it asks for. A grant outside the ceiling is therefore denied even though it was requested.
     pub fn with_ceiling(mut self, ceiling: impl IntoIterator<Item = CanonicalSymbolId>) -> Self {
-        self.ceiling = Some(ceiling.into_iter().collect());
+        self.ceiling = Some(ceiling.into_iter().map(ScopedGrant::unscoped).collect());
         self
     }
 
-    /// The effective project grant set bounded by the host ceiling, when one is supplied.
+    /// Bound the invocation with a separately resolved, possibly scoped host policy.
+    pub fn with_scoped_ceiling(mut self, ceiling: AuthorityGrantSet) -> Self {
+        self.ceiling = Some(ceiling);
+        self
+    }
+
+    /// The capability identities common to the invocation and its host ceiling, before matching operation scope.
     pub fn effective_grants(&self) -> BTreeSet<CanonicalSymbolId> {
-        match &self.ceiling {
-            Some(ceiling) => self.granted.intersection(ceiling).cloned().collect(),
-            None => self.granted.clone(),
+        self.granted
+            .identities()
+            .filter(|identity| self.ceiling.as_ref().is_none_or(|ceiling| ceiling.contains(identity)))
+            .cloned()
+            .collect()
+    }
+
+    /// Borrow the active restriction chain for the task making the next decision.
+    pub fn within<'a>(&'a self, restrictions: &'a AuthorityRestrictions) -> impl AuthorityDecisionSource + 'a {
+        RestrictedAuthority {
+            run: self,
+            restrictions,
+        }
+    }
+
+    /// Decide a request after intersecting its scope with each applicable source of authority.
+    fn decide_with(&self, request: &AuthorityRequest, restrictions: &AuthorityRestrictions) -> AuthorityDecision {
+        let within_ceiling = self.ceiling.as_ref().is_none_or(|ceiling| ceiling.allows(request));
+        let within_grants = self.granted.allows(request);
+        let within_restrictions = restrictions.allows(request);
+        let reason = if !within_restrictions {
+            Some(AuthorityDenialReason::OutsideRestriction)
+        } else if self.mode != AuthorityMode::Governed {
+            None
+        } else if !within_ceiling {
+            Some(AuthorityDenialReason::OutsideCeiling)
+        } else if !self.granted.contains(&request.capability) {
+            Some(AuthorityDenialReason::NotGranted)
+        } else if !within_grants {
+            Some(AuthorityDenialReason::OutOfScope)
+        } else {
+            None
+        };
+
+        let effective = if within_grants && within_ceiling && within_restrictions {
+            vec![request.capability.clone()]
+        } else {
+            Vec::new()
+        };
+        let grant = request.grant_context(
+            effective,
+            self.ceiling
+                .as_ref()
+                .map(|ceiling| ceiling.identities().cloned().collect()),
+        );
+        let provenance = request.provenance();
+        match reason {
+            Some(reason) => AuthorityDecision::denied(request.capability.clone(), self.mode, reason, grant, provenance),
+            None => AuthorityDecision::allowed(request.capability.clone(), self.mode, grant, provenance),
         }
     }
 }
@@ -124,51 +184,30 @@ impl Default for StaticAuthority {
 }
 
 impl AuthorityDecisionSource for StaticAuthority {
+    /// Decide an operation at the run boundary, where no task restriction has been applied yet.
     fn decide(&self, request: &AuthorityRequest) -> AuthorityDecision {
-        let effective_grants = self.effective_grants();
-        let grant = request.grant_context(
-            effective_grants
-                .iter()
-                .filter(|grant| *grant == &request.capability)
-                .cloned()
-                .collect(),
-            self.ceiling.as_ref().map(|values| values.iter().cloned().collect()),
-        );
-        let provenance = request.provenance();
+        self.decide_with(request, &AuthorityRestrictions::default())
+    }
+}
 
-        // Permissive and observe runs never deny; the difference between them is whether receipts are emitted, which
-        // is a reporting concern rather than an authority one.
-        if !matches!(self.mode, AuthorityMode::Governed) {
-            return AuthorityDecision::allowed(request.capability.clone(), self.mode, grant, provenance);
-        }
+/// One operation's borrowed view of the run and its task restrictions.
+struct RestrictedAuthority<'a> {
+    run: &'a StaticAuthority,
+    restrictions: &'a AuthorityRestrictions,
+}
 
-        let outside_ceiling = self
-            .ceiling
-            .as_ref()
-            .is_some_and(|ceiling| !ceiling.contains(&request.capability));
-
-        // Report the ceiling first: an invocation that asked for authority its host never permitted is a different
-        // failure from one that simply never asked, and only the former tells the caller their request was capped.
-        let reason = if outside_ceiling {
-            Some(AuthorityDenialReason::OutsideCeiling)
-        } else if !self.granted.contains(&request.capability) {
-            Some(AuthorityDenialReason::NotGranted)
-        } else {
-            None
-        };
-
-        match reason {
-            Some(reason) => AuthorityDecision::denied(request.capability.clone(), self.mode, reason, grant, provenance),
-            None => AuthorityDecision::allowed(request.capability.clone(), self.mode, grant, provenance),
-        }
+impl AuthorityDecisionSource for RestrictedAuthority<'_> {
+    /// Use the same decision rule as the run boundary with the task's additional restrictions.
+    fn decide(&self, request: &AuthorityRequest) -> AuthorityDecision {
+        self.run.decide_with(request, self.restrictions)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthorityDecisionSource, AuthorityDenialReason, AuthorityMode, AuthorityRequest, CanonicalSymbolId,
-        StaticAuthority,
+        AuthorityDecisionSource, AuthorityDenialReason, AuthorityMode, AuthorityRequest, AuthorityRestrictions,
+        CanonicalSymbolId, ScopeConstraint, ScopeMatch, ScopedGrant, StaticAuthority,
     };
     use crate::facts::SemanticSourceTargetKind;
     use crate::test_rows::{MutRow, run_mut_rows};
@@ -253,6 +292,87 @@ mod tests {
     #[test]
     fn authority_request_cases() {
         run_mut_rows(AUTHORITY_REQUEST_CASES, request);
+    }
+
+    /// Resolve a test grant against the request's declared `host` dimension.
+    fn host_grant(request: &AuthorityRequest, host: &str) -> ScopedGrant {
+        ScopedGrant {
+            capability: request.capability.clone(),
+            scope: vec![ScopeConstraint {
+                dimension: "host".into(),
+                matcher: ScopeMatch::Exact(host.into()),
+            }],
+        }
+    }
+
+    /// A ceiling constrains the actual attribute even when the invocation grants the whole capability.
+    #[test]
+    fn scoped_authority_intersects_the_host_ceiling() {
+        let mut operation = request();
+        let authority = StaticAuthority::new(AuthorityMode::Governed, [operation.capability.clone()])
+            .with_scoped_ceiling([host_grant(&operation, "api.example.com")].into_iter().collect());
+        assert!(authority.decide(&operation).is_allowed());
+
+        operation.requested_scope.clear();
+        assert_eq!(
+            authority.decide(&operation).denial_reason(),
+            Some(AuthorityDenialReason::OutsideCeiling)
+        );
+    }
+
+    /// Match the selected project grant against physical path components and refuse missing attributes.
+    #[test]
+    fn scoped_authority_matches_a_directory_grant() -> Result<(), Box<dyn std::error::Error>> {
+        let mut operation = request();
+        let root = std::path::absolute("granted")?;
+        let grant = ScopedGrant {
+            capability: operation.capability.clone(),
+            scope: vec![ScopeConstraint {
+                dimension: "path".into(),
+                matcher: ScopeMatch::PathWithin(root.clone()),
+            }],
+        };
+        let authority = StaticAuthority::with_grants(AuthorityMode::Governed, [grant].into_iter().collect());
+        let child = root.join("child");
+        operation.requested_scope = vec![("path".into(), child.to_string_lossy().into_owned())];
+        assert!(authority.decide(&operation).is_allowed());
+
+        for outside in [root.with_file_name("granted-other"), root.join("../other")] {
+            operation.requested_scope[0].1 = outside.to_string_lossy().into_owned();
+            assert_eq!(
+                authority.decide(&operation).denial_reason(),
+                Some(AuthorityDenialReason::OutOfScope)
+            );
+        }
+        operation.requested_scope.clear();
+        assert_eq!(
+            authority.decide(&operation).denial_reason(),
+            Some(AuthorityDenialReason::OutOfScope)
+        );
+        Ok(())
+    }
+
+    /// A nested scope cannot recover authority its parent excluded, including in relaxed modes.
+    #[test]
+    fn scoped_authority_restrictions_intersect_in_every_mode() {
+        let operation = request();
+        let parent = AuthorityRestrictions::default()
+            .restrict([host_grant(&operation, "other.example.com")].into_iter().collect());
+        let child = parent.restrict([host_grant(&operation, "api.example.com")].into_iter().collect());
+        drop(parent);
+
+        for mode in [
+            AuthorityMode::Observe,
+            AuthorityMode::Permissive,
+            AuthorityMode::Governed,
+        ] {
+            let authority = StaticAuthority::new(mode, [operation.capability.clone()]);
+            assert!(authority.decide(&operation).is_allowed());
+            assert_eq!(
+                authority.within(&child).decide(&operation).denial_reason(),
+                Some(AuthorityDenialReason::OutsideRestriction)
+            );
+        }
     }
 
     const AUTHORITY_REQUEST_CASES: &[MutRow<AuthorityRequest, String>] = &[
