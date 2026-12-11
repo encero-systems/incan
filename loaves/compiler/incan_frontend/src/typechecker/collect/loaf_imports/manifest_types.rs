@@ -236,7 +236,7 @@ impl TypeChecker {
                 .iter()
                 .map(|bound| {
                     (
-                        bound.name.clone(),
+                        self.published_supertrait_key(bound),
                         bound
                             .type_args
                             .iter()
@@ -259,6 +259,20 @@ impl TypeChecker {
                 })
                 .collect(),
         }
+    }
+
+    /// Keep a published edge in the provider's scope, even when its spelling is unbound or shadowed in the consumer.
+    fn published_supertrait_key(&self, bound: &TypeBoundExport) -> String {
+        let Some(module) = bound.module_path.as_deref() else {
+            return bound.name.clone();
+        };
+        let name = bound.source_name.as_deref().unwrap_or(&bound.name);
+        self.package_trait_declaration(module, name)
+            .and_then(|identity| {
+                let module = incan_semantics_core::canonical_module_identity(&identity)?;
+                Some(format!("{module}::{}", identity.declaration_name))
+            })
+            .unwrap_or_else(|| bound.name.clone())
     }
 
     /// Convert manifest trait adoption metadata, falling back to legacy trait-name-only manifests.

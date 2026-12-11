@@ -1,4 +1,4 @@
-# behavior: compiled library traits and bounds survive a package boundary, including matching Self bounds and Self associated-call dispatch in provider-owned generic defaults (#2774, RFC 173). A Reconstruct adopter also provides the Walk slot to a standard library generic (#4308).
+# behavior: compiled library traits retain matching Self bounds and associated dispatch (#2774, RFC 173), inherited slots in ordinary Loaves (#4308), and standard supertrait bounds without an import in the caller (#4327).
 # expect-stdout:
 #   1
 #   first

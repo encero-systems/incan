@@ -583,12 +583,9 @@ pub(super) fn property_implementations(
 
 /// Retain the slots of one adopter's imported traits, under checked provider identities.
 ///
-/// Each slot keeps the body that fills it: the adopter's own method, or the imported trait's default. A project or
-/// package trait's default lives in the module that declares the trait. A standard-library or compiled SDK protocol
-/// brings its own slots and those of its standard supertraits ([`adopted_slots`]): the adopter's own method fills one
-/// with or without type parameters. Defaults retain exact checked adoption arguments and resolve only through the
-/// declaring package's published executable representation; a missing body still refuses at its call. Generic
-/// supertrait instantiations without retained arguments remain excluded. Records are sorted by canonical slot identity.
+/// Each slot keeps the adopter's checked method or the default from the slot's declaring package. Inherited slots
+/// carry the arguments substituted along their published supertrait edges. Records are sorted by canonical slot
+/// identity.
 pub(super) fn imported_trait_implementations(
     program: &ast::Program,
     type_info: &TypeCheckInfo,
@@ -602,21 +599,19 @@ pub(super) fn imported_trait_implementations(
         if local_trait(program, name).is_some() {
             continue;
         }
-        let source_comparison = adopted_slots(type_info, name)
-            .into_iter()
-            .any(|(_, slot_name, method)| {
-                matches!(slot_name, "__eq__" | "__lt__")
-                    && super::source_comparison::is_standard_slot(method, slot_name)
-                    && imported_slot_implementation(type_info, method, slot_name, &[], methods, false, owner).is_some()
-            });
-        for (trait_key, slot_name, method) in adopted_slots(type_info, name) {
+        let instances = imported_trait_instances(type_info, adoption);
+        let mut slots = adopted_slots(type_info, &instances).collect::<Vec<_>>();
+        slots.sort_by(|left, right| left.2.cmp(right.2));
+        let source_comparison = slots.iter().any(|&(_, slot_name, method, _)| {
+            matches!(slot_name, "__eq__" | "__lt__")
+                && super::source_comparison::is_standard_slot(method, slot_name)
+                && imported_slot_implementation(type_info, method, slot_name, &[], methods, false, owner).is_some()
+        });
+        for (trait_key, slot_name, method, type_arguments) in slots {
             let protocol = type_info.traits.is_standard_slot(method);
             if !protocol && !is_executable_source_trait_slot(method) {
                 continue;
             }
-            let Some(type_arguments) = imported_slot_arguments(type_info, adoption, trait_key) else {
-                continue;
-            };
             let slot_arguments = type_arguments
                 .iter()
                 .map(|binding| binding.argument.clone())
@@ -636,7 +631,7 @@ pub(super) fn imported_trait_implementations(
                 imported_slot_implementation(type_info, method, slot_name, &slot_arguments, methods, defaults, owner)
             {
                 let default_arguments = if &implementation == method {
-                    type_arguments
+                    type_arguments.to_vec()
                 } else {
                     Vec::new()
                 };
@@ -654,44 +649,51 @@ pub(super) fn imported_trait_implementations(
     implementations
 }
 
-/// Close a direct imported trait only from checked adoption arguments and its recorded declaration binders.
-/// Inherited standard slots retain an empty frame only along the checked argument-free edges selected by
-/// [`standard_supertrait_keys`]; their provider-qualified keys need not have direct-adoption binder records.
-/// Generic inherited slots lack a retained instantiation here and remain excluded.
-pub(super) fn imported_slot_arguments(
+/// Close an imported adoption from its checked arguments, then substitute each retained supertrait edge once.
+fn imported_trait_instances(
     type_info: &TypeCheckInfo,
     adoption: &ast::Spanned<ast::TraitBound>,
-    trait_key: &str,
-) -> Option<Vec<bir::TraitTypeArgument>> {
-    if trait_key != adoption.node.name {
-        return standard_supertrait_keys(type_info, &adoption.node.name)
-            .iter()
-            .any(|key| key == trait_key)
-            .then(Vec::new);
-    }
-    let parameters = type_info.traits.type_params.get(trait_key)?;
-    if parameters.is_empty() {
-        return adoption.node.type_args.is_empty().then(Vec::new);
-    }
-    let key = adoption.span;
-    let arguments = type_info
+) -> Vec<(String, Vec<bir::TraitTypeArgument>)> {
+    let name = &adoption.node.name;
+    let direct = type_info
         .traits
         .body_ir_adoption_type_args
-        .get(&key)
-        .or_else(|| type_info.traits.adoption_type_args.get(&key))?;
-    if parameters.len() != arguments.len() {
-        return None;
+        .get(&adoption.span)
+        .or_else(|| type_info.traits.adoption_type_args.get(&adoption.span));
+    if direct.is_none() && !adoption.node.type_args.is_empty() {
+        return Vec::new();
     }
-    Some(
-        parameters
+    let mut pending = vec![(name.clone(), direct.cloned().unwrap_or_default())];
+    let mut instances = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some((key, arguments)) = pending.pop() {
+        let Some(parameters) = type_info.traits.type_params.get(&key) else {
+            continue;
+        };
+        if parameters.len() != arguments.len() || !seen.insert((key.clone(), format!("{arguments:?}"))) {
+            continue;
+        }
+        let substitution = crate::resolved_type_subst::type_param_subst_map(parameters, &arguments);
+        for (parent, clause) in type_info.traits.direct_supertraits.get(&key).into_iter().flatten() {
+            if let Some(parent) = retained_supertrait_key(type_info, &key, parent) {
+                let arguments = clause
+                    .iter()
+                    .map(|argument| crate::resolved_type_subst::substitute_resolved_type(argument, &substitution))
+                    .collect();
+                pending.push((parent, arguments));
+            }
+        }
+        let bindings = parameters
             .iter()
             .zip(arguments)
             .map(|(parameter, argument)| bir::TraitTypeArgument {
                 parameter: parameter.clone(),
-                argument: semantic_type_from_resolved(argument),
+                argument: semantic_type_from_resolved(&argument),
             })
-            .collect(),
-    )
+            .collect();
+        instances.push((key, bindings));
+    }
+    instances
 }
 
 /// Whether the standard protocol a slot belongs to declares its behavior through a Rust derive (`@rust.derive`), as
@@ -708,7 +710,7 @@ pub(super) fn derive_backed_protocol(type_info: &TypeCheckInfo, name: &str, slot
         }
         _ => return false,
     };
-    let trait_name = name.rsplit('.').next().unwrap_or(name);
+    let trait_name = name.rsplit(['.', ':']).next().unwrap_or(name);
     let key = std::iter::once("std")
         .chain(module_path.iter().map(String::as_str))
         .chain(std::iter::once(trait_name))
@@ -721,61 +723,42 @@ pub(super) fn derive_backed_protocol(type_info: &TypeCheckInfo, name: &str, slot
         .is_some_and(|paths| !paths.is_empty())
 }
 
-/// The slots one adopted trait brings, each with the trait key it is recorded under, its spelling and its identity.
-///
-/// A trait brings its own slots. A standard-library protocol also brings the slots of its standard supertraits without
-/// type arguments, which the program need not import: those are recorded under the provider's module-qualified trait
-/// key ([`standard_supertrait_keys`]), with the provider identities the SDK publishes their bodies under.
-pub(super) fn adopted_slots<'facts>(
+/// Match retained method slots with the checked instantiations of their declaring traits.
+fn adopted_slots<'facts>(
     type_info: &'facts TypeCheckInfo,
-    name: &str,
-) -> Vec<(&'facts str, &'facts str, &'facts CanonicalSymbolId)> {
-    let mut keys = vec![name.to_owned()];
-    if type_info.traits.is_standard_trait(name) {
-        keys.extend(standard_supertrait_keys(type_info, name));
-    }
-    let mut slots = type_info
+    instances: &'facts [(String, Vec<bir::TraitTypeArgument>)],
+) -> impl Iterator<
+    Item = (
+        &'facts str,
+        &'facts str,
+        &'facts CanonicalSymbolId,
+        &'facts [bir::TraitTypeArgument],
+    ),
+> {
+    type_info
         .traits
         .method_identities
         .iter()
-        .filter(|((trait_key, _), _)| keys.contains(trait_key))
-        .map(|((trait_key, slot_name), method)| (trait_key.as_str(), slot_name.as_str(), method))
-        .collect::<Vec<_>>();
-    slots.sort_by(|left, right| left.2.cmp(right.2));
-    slots
+        .flat_map(|((key, name), method)| {
+            instances
+                .iter()
+                .filter(move |(instance, _)| instance == key)
+                .map(move |(_, arguments)| (key.as_str(), name.as_str(), method, arguments.as_slice()))
+        })
 }
 
-/// The retained keys of a standard trait's standard supertraits without type arguments, transitively.
-///
-/// Dependency-only slots use their provider-qualified key, while an explicitly imported supertrait can retain only its
-/// visible binding. Both forms must carry the checked standard slot identities from the registry's module. A source
-/// trait with the same spelling grants no inherited standard slots. A supertrait outside the registry, as `Walk` is
-/// for `Reconstruct`, is the one the standard module declaring the subtrait names (#4308).
-pub(super) fn standard_supertrait_keys(type_info: &TypeCheckInfo, name: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut pending = vec![name.to_owned()];
-    let mut seen = std::collections::HashSet::new();
-    while let Some(current) = pending.pop() {
-        if !seen.insert(current.clone()) {
-            continue;
-        }
-        for (supertrait, arguments) in type_info.traits.direct_supertraits.get(&current).into_iter().flatten() {
-            if !arguments.is_empty() {
-                continue;
-            }
-            let Some(segments) = incan_lang::lang::stdlib::trait_method_module_segments(supertrait)
-                .or_else(|| standard_declaring_segments(type_info, &current))
-            else {
-                continue;
-            };
-            let Some(key) = retained_standard_trait_key(type_info, supertrait, &segments) else {
-                continue;
-            };
-            keys.push(key);
-            pending.push(supertrait.clone());
-        }
+/// Published edges already identify the declaring package. A compiler-owned standard edge with no published
+/// owner uses the registry or the checked standard module that declared it.
+fn retained_supertrait_key(type_info: &TypeCheckInfo, child: &str, parent: &str) -> Option<String> {
+    if parent.starts_with("pub::") {
+        return Some(parent.to_owned());
     }
-    keys
+    if !type_info.traits.is_standard_trait(child) {
+        return None;
+    }
+    let module = incan_lang::lang::stdlib::trait_method_module_segments(parent)
+        .or_else(|| standard_declaring_segments(type_info, child))?;
+    retained_standard_trait_key(type_info, parent, &module)
 }
 
 /// The standard module that declares the checked standard slots retained under `key`.

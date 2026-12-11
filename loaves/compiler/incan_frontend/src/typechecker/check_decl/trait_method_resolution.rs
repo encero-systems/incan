@@ -39,7 +39,7 @@ impl TypeChecker {
         }
         let closure = self.semantic_supertrait_closure(adopted_trait);
         let owner = self.lookup_semantic_trait_info(adopted_trait).cloned();
-        self.load_builtin_supertrait_sources(owner.as_ref(), &closure);
+        self.load_supertrait_sources(owner.as_ref(), &closure);
         for (supertrait_name, supertrait_args) in closure {
             let Some(supertrait_info) = self.supertrait_info_for_methods(supertrait_name.as_str()) else {
                 continue;
@@ -121,7 +121,7 @@ impl TypeChecker {
                 });
         }
         let root = self.trait_adoption_root_info(adoption)?;
-        self.load_builtin_supertrait_sources(Some(&root), &root.supertraits);
+        self.load_supertrait_sources(Some(&root), &root.supertraits);
         let instantiated = if adoption.type_args.is_empty() {
             root
         } else {

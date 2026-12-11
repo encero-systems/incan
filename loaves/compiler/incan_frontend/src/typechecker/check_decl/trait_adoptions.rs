@@ -806,7 +806,7 @@ impl TypeChecker {
 
     /// Return the declaration a supertrait name gives method lookup: its visible or semantic declaration, or, when
     /// that is missing or a compiler stub without methods, the builtin trait's standard package declaration
-    /// once [`Self::load_builtin_supertrait_sources`] has loaded it. An adopter of `Ord` that imports only `Ord`
+    /// once [`Self::load_supertrait_sources`] has loaded it. An adopter of `Ord` that imports only `Ord`
     /// reaches the `__ne__` default of its `Eq` supertrait this way (#1561).
     pub(super) fn supertrait_info_for_methods(&self, name: &str) -> Option<TraitInfo> {
         let semantic = self.lookup_semantic_trait_info(name);
@@ -816,13 +816,12 @@ impl TypeChecker {
         self.standard_traits.get(name).cloned().or_else(|| semantic.cloned())
     }
 
-    /// Load the standard package declaration of each builtin trait among `supertraits` and their own
-    /// supertraits, so [`Self::supertrait_info_for_methods`] can read it.
+    /// Admit the exact published declarations reached by the trait hierarchy for method lookup and lowering.
     ///
     /// A standard trait names its other supertraits in the module that declares it, as `Reconstruct` names `Walk`
     /// in `std.reflection`. `owner` is the trait whose supertraits these are; a supertrait that is no builtin trait
     /// loads from its standard namer's module into the same standard trait registry (#4308).
-    pub(super) fn load_builtin_supertrait_sources(
+    pub(in crate::typechecker) fn load_supertrait_sources(
         &mut self,
         owner: Option<&TraitInfo>,
         supertraits: &[(String, Vec<ResolvedType>)],
@@ -837,9 +836,13 @@ impl TypeChecker {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            let standard = self
-                .standard_trait(&name)
-                .or_else(|| named_in.and_then(|module| self.standard_supertrait(&module, &name)));
+            let standard = if name.starts_with("pub::") {
+                self.load_published_supertrait(&name);
+                None
+            } else {
+                self.standard_trait(&name)
+                    .or_else(|| named_in.and_then(|module| self.standard_supertrait(&module, &name)))
+            };
             let semantic = self.lookup_semantic_trait_info(&name).cloned();
             for info in standard.iter().chain(semantic.iter()) {
                 let module = self.standard_trait_declaring_module(info);
@@ -849,6 +852,23 @@ impl TypeChecker {
                         .map(|(supertrait, _)| (supertrait.clone(), module.clone())),
                 );
             }
+        }
+    }
+
+    /// Admit the exact declaration named by an imported trait edge without introducing a lexical binding.
+    fn load_published_supertrait(&mut self, key: &str) {
+        if self.dependency_module_traits.contains_key(key) {
+            return;
+        }
+        let Some((path, name)) = self.resolve_bound_trait_path(key) else {
+            return;
+        };
+        let [_, library, module @ ..] = path.as_slice() else {
+            return;
+        };
+        let declaration = crate::library_manifest::declaration_records::qualified_name(module, &name);
+        if let Some(crate::symbols::SymbolKind::Trait(info)) = self.build_authored_layout(library, &declaration) {
+            self.dependency_module_traits.insert(key.to_owned(), info);
         }
     }
 

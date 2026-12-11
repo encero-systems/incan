@@ -92,7 +92,7 @@ pub trait NumberSource[E]:
     def integer(mut self) -> Result[int, E]
 
 
-pub trait Reconstruct:
+pub trait Reconstruct with WalkValue:
     """Reconstruct an adopter through an associated implementation."""
 
     @staticmethod
