@@ -205,7 +205,11 @@ impl NativeBodySource for CheckedBodyProvider {
                     && declared.return_type == used.return_type
                     && declared.type_arguments == used.type_arguments
             }) {
-                return Err(format!("checked body selected an undeclared native dependency `{}`", used.path).into());
+                return Err(format!(
+                    "checked body selected an undeclared native dependency `{}` at {}:{}:{}",
+                    used.path, used.span.file, used.span.line, used.span.column
+                )
+                .into());
             }
         }
         Ok(placed.share_body())

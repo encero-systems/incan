@@ -192,7 +192,7 @@ fn visit_block<'a>(
     inside_unsafe: bool,
     visit: &mut dyn FnMut(&'a Statement),
 ) -> bool {
-    use incan_semantics_core::body_ir::{Rvalue, StatementKind, TryErrorRouting};
+    use incan_semantics_core::body_ir::{AssertionKind, Rvalue, StatementKind, TryErrorRouting};
 
     for statement in statements {
         match &statement.kind {
@@ -261,6 +261,15 @@ fn visit_block<'a>(
             } => {
                 // The checked error path returns while the success edge falls through without another callee.
             }
+            StatementKind::Assert {
+                kind: AssertionKind::Condition { cond },
+                ..
+            } => {
+                visit(statement);
+                if matches!(cond, Operand::Constant(Constant::Bool(false))) {
+                    return false;
+                }
+            }
             StatementKind::Return { .. } => {
                 visit(statement);
                 return false;
@@ -276,28 +285,62 @@ fn visit_region<'a>(frame: &Body, block: &'a Block, inside_unsafe: bool, visit: 
     visit_block(frame, &block.stmts, Some(block.scope), inside_unsafe, visit)
 }
 
-/// Select a native dependency using the same identity and result slot retained for Rust metadata dispatch.
-pub(crate) fn native_call(callee: &Callee, destination: Option<&Place>, start: usize) -> Option<NativeCallFacts> {
-    let Callee::Function(CallableTarget::Named(call)) = callee else {
-        return None;
+/// Select the checked native dependency independently of its executable operands.
+pub(crate) fn native_call(
+    callee: &Callee,
+    args: &[ArgumentElement],
+    destination: Option<&Place>,
+    start: usize,
+) -> Option<NativeCallFacts> {
+    let (target, arguments, receiver) = match callee {
+        Callee::Function(CallableTarget::Named(call)) => {
+            let target = call.canonical.as_ref()?;
+            let metadata = matches!(target.origin, SymbolOrigin::RustCrate(_));
+            let compiled = matches!(target.origin, SymbolOrigin::Package { .. })
+                && call.type_args.is_empty()
+                && call.receiver_type.is_none();
+            if call.direct_call_id.is_some() || !(metadata || compiled) {
+                return None;
+            }
+            (target, call.type_args.as_slice(), None)
+        }
+        Callee::Method(call) => (call.canonical.as_ref()?, &[][..], Some(compiled_receiver(call, args)?)),
+        _ => return None,
     };
-    let target = call.canonical.as_ref()?;
-    let metadata = matches!(target.origin, SymbolOrigin::RustCrate(_));
-    let compiled = matches!(target.origin, SymbolOrigin::Package { .. })
-        && call.type_args.is_empty()
-        && call.receiver_type.is_none();
-    if call.direct_call_id.is_some() || !(metadata || compiled) {
-        return None;
-    }
     Some(NativeCallFacts {
         target: target.clone(),
-        arguments: call.type_args.clone(),
-        result: destination
-            .filter(|place| place.projection.is_empty())
-            .and_then(Place::local_id)
-            .map(|local| local.index()),
+        arguments: arguments.to_vec(),
+        receiver,
+        result: destination.and_then(whole_slot),
         start,
     })
+}
+
+/// Lend the whole receiver eligible to call a compiled method with its original declaration ABI.
+fn compiled_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Option<usize> {
+    let identity = call.canonical.as_ref()?;
+    if !matches!(identity.origin, SymbolOrigin::Package { .. })
+        || call.operation.is_some()
+        || call.intrinsic_carrier.is_some()
+        || call.loaf_trait.is_some()
+        || call.native_trait_delegation.is_some()
+        || !call.type_args.is_empty()
+    {
+        return None;
+    }
+    let Operand::Place(read) = args.first()?.as_one()? else {
+        return None;
+    };
+    whole_slot(&read.place)
+}
+
+/// Keep only a plain local's declaration index, independently of any projected storage.
+fn whole_slot(place: &Place) -> Option<usize> {
+    place
+        .projection
+        .is_empty()
+        .then_some(place.local_id()?)
+        .map(|local| local.index())
 }
 
 /// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.
@@ -331,7 +374,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
                         None => {}
                     }
-                    native_calls.extend(native_call(callee, destination, start));
+                    native_calls.extend(native_call(callee, args, destination, start));
                 }
             });
             let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {

@@ -9,6 +9,7 @@ use crate::checked_values::{scalar_operand, scalar_place};
 use crate::closures::function_assignment;
 use crate::formatting::display_operand;
 use crate::frame::{Builder, external_call, place_type, read_place, temporary, value_type};
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::matches::bind_enum_payload;
 use crate::options::{carrier_layout, intrinsic_pattern, variant_condition};
 use crate::patterns::has_refutable_payload;
@@ -60,15 +61,7 @@ fn lower_failure(builder: &mut Builder, message: Option<&SourceOperand>, span: &
         None => owned_literal(builder, "", span),
     };
     let destination = temporary(builder, PlanType::Unit, span);
-    external_call(
-        builder,
-        "incan_native_runtime::assert_failure",
-        vec![PlanType::String],
-        PlanType::Unit,
-        vec![read_place(text, true, span)],
-        destination,
-        span,
-    );
+    FrameRuntimeCall::AssertFailure.emit(builder, vec![read_place(text, true, span)], destination, span);
     builder.finish(TerminatorKind::Unreachable, span);
     Ok(())
 }

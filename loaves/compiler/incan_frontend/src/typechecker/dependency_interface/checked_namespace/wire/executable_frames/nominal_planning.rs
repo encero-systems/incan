@@ -15,7 +15,12 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| {
+    let version = if frames
+        .iter()
+        .any(|frame| frame.demands.native_calls.iter().any(|call| call.receiver.is_some()))
+    {
+        NominalFrameVersion::CompiledMethod
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .native_calls
@@ -126,7 +131,10 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             FrameMemberReceiver::Local(slot) => invalid(*slot),
             FrameMemberReceiver::Token(_) => false,
         })
-        || demands.native_calls.iter().any(|call| call.result.is_some_and(invalid))
+        || demands
+            .native_calls
+            .iter()
+            .any(|call| call.result.is_some_and(invalid) || call.receiver.is_some_and(invalid))
         || demands
             .closures
             .iter()
@@ -204,37 +212,54 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
     }
     if version.has_native_calls() {
         fields.push(Cell::List(
-            demands.native_calls.iter().map(project_native_call).collect(),
+            demands
+                .native_calls
+                .iter()
+                .map(|call| project_native_call(call, version))
+                .collect(),
         ));
     }
     Ok(Cell::Tuple(fields))
 }
 
 /// Retain all checked inputs that select a metadata-derived native callable without opening its body.
-fn project_native_call(call: &NativeCallFacts) -> Cell {
-    Cell::Tuple(vec![
+fn project_native_call(call: &NativeCallFacts, version: NominalFrameVersion) -> Cell {
+    let mut fields = vec![
         encode_incan_symbol_identity(&call.target).project(),
         IncanType::project_list(&call.arguments),
         call.result.project(),
         call.start.project(),
-    ])
+    ];
+    if version.has_compiled_methods() {
+        fields.push(call.receiver.project());
+    }
+    Cell::Tuple(fields)
 }
 
 /// Restore the checked native identity before a consumer uses its signature.
-fn restore_native_call(value: Cell, compiled: bool) -> Result<NativeCallFacts, String> {
-    let Cell::Tuple(fields) = value else {
+fn restore_native_call(value: Cell, version: NominalFrameVersion) -> Result<NativeCallFacts, String> {
+    let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native call".into());
+    };
+    let receiver = if version.has_compiled_methods() {
+        Option::<usize>::restore(fields.pop().ok_or("missing namespace native receiver")?)?
+    } else {
+        None
     };
     let [target, arguments, result, start] = fields.try_into().map_err(|_| "invalid namespace native call fields")?;
     let target = restore_identity(&String::restore(target)?)?;
     if !(matches!(target.origin, incan_semantics_core::SymbolOrigin::RustCrate(_))
-        || compiled && matches!(target.origin, incan_semantics_core::SymbolOrigin::Package { .. }))
+        || version.has_compiled_calls() && matches!(target.origin, incan_semantics_core::SymbolOrigin::Package { .. }))
     {
         return Err("namespace native call must select an admitted native item".into());
+    }
+    if receiver.is_some() && !matches!(target.origin, incan_semantics_core::SymbolOrigin::Package { .. }) {
+        return Err("namespace native receiver must select a compiled Loaf method".into());
     }
     Ok(NativeCallFacts {
         target,
         arguments: IncanType::restore_list(arguments)?,
+        receiver,
         result: Option::<usize>::restore(result)?,
         start: usize::restore(start)?,
     })
@@ -426,7 +451,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
             return Err("invalid namespace native call list".into());
         };
         rows.into_iter()
-            .map(|row| restore_native_call(row, version.has_compiled_calls()))
+            .map(|row| restore_native_call(row, version))
             .collect::<Result<_, _>>()?
     } else {
         Vec::new()
@@ -708,6 +733,7 @@ mod tests {
         frame.demands.native_calls.push(super::NativeCallFacts {
             target,
             arguments: vec![IncanType::TypeVar("T".into())],
+            receiver: None,
             result: Some(1),
             start: 20,
         });
@@ -733,11 +759,20 @@ mod tests {
                 ..frame.canonical.clone()
             },
             arguments: Vec::new(),
+            receiver: None,
             result: Some(0),
             start: 22,
         });
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x09"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.native_calls[1].receiver = Some(0);
+        frame.demands.native_calls[1].target.kind = SemanticSourceTargetKind::Method;
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x0a"));
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
