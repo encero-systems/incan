@@ -101,7 +101,7 @@ impl CheckedUnit<'_> {
             .map_or_else(Arc::default, |surface| Arc::new(surface.take_statics()));
         let kind = self.kind.as_str();
         let selected = SourceInputs {
-            sources: program.sources.clone(),
+            sources: Vec::new(),
             files: program.files.clone(),
             tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
             package_versions: program.dependencies.package_versions.clone(),
@@ -118,8 +118,13 @@ impl CheckedUnit<'_> {
             recorded_layouts: recorded,
             dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
         };
-        let mut attempt =
-            PreparedOrdinaryFrames::start(&program.modules, selected, i64::try_from(program.entry)?, kind)?;
+        let mut attempt = PreparedOrdinaryFrames::start_borrowed(
+            &program.modules,
+            selected,
+            &program.sources,
+            i64::try_from(program.entry)?,
+            kind,
+        )?;
         let (mut frames, tables) = loop {
             match attempt {
                 CheckedDeclarationAttempt::Ready(ready) => break *ready,
