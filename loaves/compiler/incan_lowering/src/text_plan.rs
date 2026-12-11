@@ -27,15 +27,7 @@ pub fn clone_text_reference(builder: &mut Builder, reference: Operand, span: &So
         return Err("unsupported Body IR text clone without a shared string reference".into());
     }
     let result = temporary(builder, PlanType::String, span);
-    external_call(
-        builder,
-        "incan_native_runtime::clone_text",
-        vec![PlanType::StringRef],
-        PlanType::String,
-        vec![reference],
-        result.clone(),
-        span,
-    );
+    FrameRuntimeCall::CloneText.emit(builder, vec![reference], result.clone(), span);
     Ok(result)
 }
 

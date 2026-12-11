@@ -233,11 +233,7 @@ pub(crate) fn visit_checked_call_facades(
     let calls = checked_call_facades(callee, arguments);
     if calls == [PRINTLN_TEXT] {
         for value in arguments.iter().filter_map(ArgumentElement::as_one) {
-            if let Some(ty) = scalar_display_type(body, value)
-                && let Some(formatter) = ScalarFormatter::for_type(&ty)
-            {
-                retain(formatter.path());
-            }
+            visit_display_facades(body, value, &mut retain);
         }
     }
     calls.iter().copied().for_each(retain);
@@ -250,19 +246,19 @@ pub(crate) fn visit_checked_text_facades(
     mut retain: impl FnMut(&'static str),
 ) {
     use incan_semantics_core::IncanPrimitiveType;
-    use incan_semantics_core::body_ir::{FormatPart, FormatStyle, Rvalue, StatementKind};
+    use incan_semantics_core::body_ir::{AssertionKind, FormatPart, FormatStyle, Rvalue, StatementKind};
 
     match statement {
         StatementKind::Assign {
             place,
-            rvalue: Rvalue::Use(Operand::Constant(Constant::Str(_))),
+            rvalue: Rvalue::Use(operand),
         } if place.projection.is_empty()
             && place
                 .local_id()
                 .and_then(|local| body.locals.get(local.index()))
                 .is_some_and(|local| local.ty == IncanType::Primitive(IncanPrimitiveType::Str)) =>
         {
-            retain(FrameRuntimeCall::ConcatText.path());
+            visit_display_facades(body, operand, &mut retain);
         }
         StatementKind::Assign {
             rvalue: Rvalue::Format(parts),
@@ -274,23 +270,48 @@ pub(crate) fn visit_checked_text_facades(
                     style: FormatStyle::Display,
                 } = part
                 {
-                    if matches!(operand.as_ref(), Operand::Constant(Constant::Str(_))) {
-                        retain(FrameRuntimeCall::ConcatText.path());
-                    } else if let Some(ty) = scalar_display_type(body, operand)
-                        && let Some(formatter) = ScalarFormatter::for_type(&ty)
-                    {
-                        retain(formatter.path());
-                    }
+                    visit_display_facades(body, operand, &mut retain);
                 }
             }
             retain(FrameRuntimeCall::FormatText.path());
         }
-        StatementKind::Return {
-            value: Some(Operand::Constant(Constant::Str(_))),
-        } if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) => {
-            retain(FrameRuntimeCall::ConcatText.path());
+        StatementKind::Return { value: Some(operand) }
+            if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) && body.returned_view.is_none() =>
+        {
+            visit_display_facades(body, operand, &mut retain);
+        }
+        StatementKind::Assert {
+            kind: AssertionKind::Condition { cond },
+            message,
+            ..
+        } if !matches!(cond, Operand::Constant(Constant::Bool(true))) => {
+            if let Some(message) = message {
+                visit_display_facades(body, message, &mut retain);
+            } else {
+                retain(FrameRuntimeCall::ConcatText.path());
+            }
+            retain(FrameRuntimeCall::AssertFailure.path());
         }
         _ => {}
+    }
+}
+
+/// Lend the fixed display ABI when the checked operand proves it without reading projected storage.
+fn visit_display_facades(body: &Body, value: &Operand, retain: &mut impl FnMut(&'static str)) {
+    use incan_semantics_core::body_ir::OwnershipFact;
+    if matches!(value, Operand::Constant(Constant::Str(_))) {
+        retain(FrameRuntimeCall::ConcatText.path());
+        return;
+    }
+    let Some(ty) = scalar_display_type(body, value) else {
+        return;
+    };
+    if ty == PlanType::String
+        && matches!(value, Operand::Place(read) if matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow))
+    {
+        retain(FrameRuntimeCall::CloneText.path());
+    } else if let Some(formatter) = ScalarFormatter::for_type(&ty) {
+        retain(formatter.path());
     }
 }
 

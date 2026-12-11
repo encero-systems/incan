@@ -17,6 +17,7 @@ const METADATA_FRAME_VERSION: &[u8] = b"NSNT\x06";
 const CLOSURE_FRAME_VERSION: &[u8] = b"NSNT\x07";
 const NATIVE_CALL_FRAME_VERSION: &[u8] = b"NSNT\x08";
 const COMPILED_CALL_FRAME_VERSION: &[u8] = b"NSNT\x09";
+const COMPILED_METHOD_FRAME_VERSION: &[u8] = b"NSNT\x0a";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -86,10 +87,12 @@ pub struct FrameDemandFacts {
 /// A checked native call's declaration selector, with its source site and plain result slot.
 #[derive(Debug, PartialEq)]
 pub struct NativeCallFacts {
-    /// Canonical Rust item selected by the checker.
+    /// Canonical Rust item or compiled Loaf callable selected by the checker.
     pub target: CanonicalSymbolId,
     /// The call's native type arguments in checked declaration order.
     pub arguments: Vec<IncanType>,
+    /// The whole checked receiver local when a compiled method selects the signature.
+    pub receiver: Option<usize>,
     /// The whole checked destination local, when the call directly initializes one.
     pub result: Option<usize>,
     /// Source byte offset for the selected native declaration.
@@ -196,6 +199,8 @@ pub enum NominalFrameVersion {
     NativeCall,
     /// Additionally admits canonical compiled Loaf calls.
     CompiledCall,
+    /// Additionally retains the checked receiver of a direct compiled method.
+    CompiledMethod,
 }
 
 impl NominalFrameVersion {
@@ -208,23 +213,31 @@ impl NominalFrameVersion {
     pub fn has_field_tables(self) -> bool {
         matches!(
             self,
-            Self::Metadata | Self::Closure | Self::NativeCall | Self::CompiledCall
+            Self::Metadata | Self::Closure | Self::NativeCall | Self::CompiledCall | Self::CompiledMethod
         )
     }
 
     /// Whether this row lends checked closure sites before opening executable statements.
     pub fn has_closures(self) -> bool {
-        matches!(self, Self::Closure | Self::NativeCall | Self::CompiledCall)
+        matches!(
+            self,
+            Self::Closure | Self::NativeCall | Self::CompiledCall | Self::CompiledMethod
+        )
     }
 
     /// Whether this row lends native callable selectors independently of executable statements.
     pub fn has_native_calls(self) -> bool {
-        matches!(self, Self::NativeCall | Self::CompiledCall)
+        matches!(self, Self::NativeCall | Self::CompiledCall | Self::CompiledMethod)
     }
 
     /// Whether a native call can select a compiled Loaf declaration.
     pub fn has_compiled_calls(self) -> bool {
-        matches!(self, Self::CompiledCall)
+        matches!(self, Self::CompiledCall | Self::CompiledMethod)
+    }
+
+    /// Whether native call rows can independently admit a checked receiver slot.
+    pub fn has_compiled_methods(self) -> bool {
+        matches!(self, Self::CompiledMethod)
     }
 }
 
@@ -247,6 +260,7 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let closure = "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean>>";
     let callback = "list<tuple<u64,u64,string,u64,u64>>";
     let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
+    let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
     let (version, tail) = match selected {
         NominalFrameVersion::Storage => ("incan.compiler.namespace-nominal-frames/4", String::new()),
         NominalFrameVersion::Foreign => ("incan.compiler.namespace-nominal-frames/5", foreign.to_owned()),
@@ -265,6 +279,10 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         NominalFrameVersion::CompiledCall => (
             "incan.compiler.namespace-nominal-frames/9",
             format!("{foreign},{field_table},{closure},{callback},{native_call}"),
+        ),
+        NominalFrameVersion::CompiledMethod => (
+            "incan.compiler.namespace-nominal-frames/10",
+            format!("{foreign},{field_table},{closure},{callback},{compiled_method}"),
         ),
     };
     descriptions.push(model_description(
@@ -295,6 +313,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::NativeCall));
         static COMPILED_CALL_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::CompiledCall));
+        static COMPILED_METHOD_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::CompiledMethod));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -332,6 +352,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with compiled calls",
             )
         });
+        static COMPILED_METHOD_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &COMPILED_METHOD_DESCRIPTIONS,
+                "namespace nominal frames with compiled methods",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -339,6 +366,7 @@ impl NominalFrameVersion {
             Self::Closure => (&CLOSURE_DESCRIPTIONS, &CLOSURE_READER),
             Self::NativeCall => (&NATIVE_CALL_DESCRIPTIONS, &NATIVE_CALL_READER),
             Self::CompiledCall => (&COMPILED_CALL_DESCRIPTIONS, &COMPILED_CALL_READER),
+            Self::CompiledMethod => (&COMPILED_METHOD_DESCRIPTIONS, &COMPILED_METHOD_READER),
         }
     }
 
@@ -351,6 +379,7 @@ impl NominalFrameVersion {
             Self::Closure => CLOSURE_FRAME_VERSION,
             Self::NativeCall => NATIVE_CALL_FRAME_VERSION,
             Self::CompiledCall => COMPILED_CALL_FRAME_VERSION,
+            Self::CompiledMethod => COMPILED_METHOD_FRAME_VERSION,
         }
     }
 }
@@ -371,7 +400,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(COMPILED_CALL_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(COMPILED_METHOD_FRAME_VERSION) {
+        (NominalFrameVersion::CompiledMethod, row)
+    } else if let Some(row) = encoded.strip_prefix(COMPILED_CALL_FRAME_VERSION) {
         (NominalFrameVersion::CompiledCall, row)
     } else if let Some(row) = encoded.strip_prefix(NATIVE_CALL_FRAME_VERSION) {
         (NominalFrameVersion::NativeCall, row)

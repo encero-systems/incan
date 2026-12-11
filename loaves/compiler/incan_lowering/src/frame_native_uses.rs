@@ -70,7 +70,7 @@ impl FrameSelection<'_> {
                         selected = retain(effect, start);
                     }
                     if selected.is_ok()
-                        && let Some(call) = native_call(callee, destination, start)
+                        && let Some(call) = native_call(callee, arguments, destination, start)
                     {
                         selected = self.metadata_call(&call, intrinsics, location(start)).map(|external| {
                             metadata_calls.extend(external);
@@ -174,32 +174,60 @@ impl FrameSelection<'_> {
         let Some(frame) = declaration.declaration_frame() else {
             return Ok(None);
         };
-        if !call.arguments.is_empty() || !declaration.type_parameters.is_empty() || frame.is_async {
+        if !call.arguments.is_empty()
+            || !declaration.type_parameters.is_empty()
+            || !declaration.native_type_arguments.is_empty()
+            || frame.is_async
+        {
             return Ok(None);
         }
-        let parameters = frame
-            .params
-            .iter()
-            .map(|parameter| {
-                crate::call_arguments::declare_call_parameter_type(
-                    self.program,
-                    frame.into(),
-                    parameter,
-                    self.unions,
-                    intrinsics,
-                    self.file,
-                )
-            })
-            .collect::<Result<_, _>>()?;
-        let result = native_source_type(
-            &self.program.constructors,
-            &self.module.nominal_declarations,
-            &self.module.enum_declarations,
-            self.unions,
-            &declaration.return_type,
-            intrinsics,
-            self.file,
-        )?;
+        let native_type = |ty: &IncanType| {
+            native_source_type(
+                &self.program.constructors,
+                &self.module.nominal_declarations,
+                &self.module.enum_declarations,
+                self.unions,
+                ty,
+                intrinsics,
+                self.file,
+            )
+        };
+        let mut parameters = Vec::with_capacity(frame.params.len());
+        if let Some(receiver) = call.receiver {
+            let expected = frame.declaring_receiver_type();
+            let observed = self
+                .body
+                .locals
+                .get(receiver)
+                .ok_or("compiled call lost its checked receiver")?;
+            let observed = substitute(&observed.ty, &self.body.type_parameters, self.type_arguments)?;
+            if expected != Some(&observed) {
+                return Ok(None);
+            }
+            let declared = declaration
+                .parameters
+                .first()
+                .ok_or("compiled method has no declared receiver loan")?;
+            parameters.push(crate::library_methods::library_receiver_parameter_type(
+                declared,
+                native_type(&observed)?,
+                &self.body.name,
+                &span,
+            )?);
+        } else if frame.declaring_receiver_type().is_some() {
+            return Ok(None);
+        }
+        for parameter in frame.params.iter().skip(parameters.len()) {
+            parameters.push(crate::call_arguments::declare_call_parameter_type(
+                self.program,
+                frame.into(),
+                parameter,
+                self.unions,
+                intrinsics,
+                self.file,
+            )?);
+        }
+        let result = native_type(&declaration.return_type)?;
         let return_type = crate::closures::return_representation(frame, result)?;
         Ok(Some(ExternalFunction {
             path: declaration.item.clone(),

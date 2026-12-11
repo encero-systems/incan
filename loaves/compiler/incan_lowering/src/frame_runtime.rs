@@ -8,6 +8,8 @@ pub(crate) const PRINTLN_TEXT: &str = "incan_native_runtime::println_text";
 pub(crate) const REQUIRE_FINITE_F32: &str = "incan_std_primitives::num::require_finite_f32";
 pub(crate) const CONCAT_TEXT: &str = "incan_std_primitives::strings::str_concat";
 pub(crate) const FORMAT_TEXT: &str = "incan_std_primitives::strings::fstring";
+pub(crate) const CLONE_TEXT: &str = "incan_native_runtime::clone_text";
+pub(crate) const ASSERT_FAILURE: &str = "incan_native_runtime::assert_failure";
 pub(crate) const VALIDATE_RANGE: &str = "incan_native_runtime::validate_range";
 pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::validate_newtype_constraint";
 pub(crate) const MAKE_CODED_VALIDATION_ERROR: &str = "incan_native_runtime::make_coded_validation_error";
@@ -81,10 +83,14 @@ pub(crate) enum FrameRuntimeCall {
     ValidateFloat,
     /// Materialize an owned string from two static string slices.
     ConcatText,
+    /// Create owned text from one already retained shared text value.
+    CloneText,
     /// Print the checked entry effect's owned line.
     PrintLine,
     /// Combine literal fragments and already formatted argument values.
     FormatText,
+    /// Transfer an assertion's materialized failure message to the unwinding runtime.
+    AssertFailure,
     /// Validate the bounds and step of a checked range.
     ValidateRange,
     /// Validate the boolean result of an authored newtype constraint.
@@ -100,6 +106,7 @@ impl FrameRuntimeCall {
             Self::InitializePanicHook => ("incan_native_runtime::initialize_panic_hook", &[], PlanType::Unit),
             Self::ValidateFloat => (REQUIRE_FINITE_F32, &[PlanType::F32], PlanType::F32),
             Self::ConcatText => (CONCAT_TEXT, &[PlanType::StrRef, PlanType::StrRef], PlanType::String),
+            Self::CloneText => (CLONE_TEXT, &[PlanType::StringRef], PlanType::String),
             Self::PrintLine => (PRINTLN_TEXT, &[PlanType::String], PlanType::Unit),
             Self::FormatText => (
                 FORMAT_TEXT,
@@ -111,6 +118,7 @@ impl FrameRuntimeCall {
                 &[PlanType::Int, PlanType::Int, PlanType::Int],
                 PlanType::Unit,
             ),
+            Self::AssertFailure => (ASSERT_FAILURE, &[PlanType::String], PlanType::Unit),
             Self::ValidateNewtype => (
                 VALIDATE_NEWTYPE_CONSTRAINT,
                 &[PlanType::Bool, PlanType::String, PlanType::String],
@@ -132,7 +140,9 @@ impl FrameRuntimeCall {
         match path {
             PRINTLN_TEXT => &[Self::FormatText, Self::PrintLine],
             CONCAT_TEXT => &[Self::ConcatText],
+            CLONE_TEXT => &[Self::CloneText],
             FORMAT_TEXT => &[Self::FormatText],
+            ASSERT_FAILURE => &[Self::AssertFailure],
             VALIDATE_RANGE => &[Self::ValidateRange],
             VALIDATE_NEWTYPE_CONSTRAINT => &[Self::ValidateNewtype],
             MAKE_VALIDATION_ERROR => &[Self::ValidationError { coded: false }],
