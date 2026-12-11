@@ -68,6 +68,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def divide_and_mod(value: int, divisor: int) -> int:\n",
         "    return (value // divisor) + (value % divisor)\n\n",
         "pub def exact_remainder(value: u16, divisor: u16) -> u16:\n    return value % divisor\n\n",
+        "pub model GenericReader:\n    pub tag: int\n",
+        "    pub def read[T](self, value: T) -> T:\n        return value\n",
+        "pub def apply_generic_reader(reader: GenericReader, value: u16) -> u16:\n",
+        "    return reader.read[u16](value)\n",
         "pub def fraction_power(base: float, exponent: int) -> float:\n    return base ** exponent\n\n",
         "pub def spread_list(values: List[int]) -> List[int]:\n    return [1, *values, 2]\n\n",
         "pub def spread_set(values: List[int]) -> Set[int]:\n    return set(values)\n\n",
@@ -198,6 +202,17 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         ..Default::default()
     };
     let (checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
+    let generic_line = SOURCE
+        .lines()
+        .position(|line| line.contains("pub def read[T]"))
+        .ok_or("fixture has no generic method")?;
+    let generic_line = i64::try_from(generic_line)? + 1;
+    let generic_method = placed
+        .functions
+        .iter()
+        .find(|function| function.span.line == generic_line && function.return_type == PlanType::U16)
+        .ok_or("positioned fixture did not close the generic method")?;
+    assert!(checked.owners().any(|owner| owner == generic_method.name));
     for path in [
         "[]::len",
         "[]::to_vec",

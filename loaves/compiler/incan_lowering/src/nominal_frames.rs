@@ -819,7 +819,7 @@ struct ScheduledFrame<'a> {
     decoration: Option<&'a DecoratedBinding>,
 }
 
-/// A checked direct function application that needs no separate callable-storage selection.
+/// A checked callable application that needs no separate receiver or callable-storage selection.
 pub(crate) struct ClosedCallable {
     /// The positioned template declaration selected by the checked call.
     pub(crate) template: CanonicalSymbolId,
@@ -902,7 +902,10 @@ pub(crate) fn instantiated_nominal_frames<'a>(
         let mut ancestry = request.ancestors.clone();
         ancestry.push(identity.render_compact());
         if let Some(callables) = callables.as_deref_mut()
-            && identity.kind == SemanticSourceTargetKind::Function
+            && matches!(
+                identity.kind,
+                SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
+            )
             && request.decoration.is_none()
             && !request
                 .arguments
