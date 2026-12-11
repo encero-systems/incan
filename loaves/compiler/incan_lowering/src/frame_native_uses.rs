@@ -77,6 +77,7 @@ impl FrameSelection<'_> {
             .map(|facts| &facts.storage)
             .or(authored_storage.as_ref())
             .ok_or("checked frame has no storage declaration")?;
+        declaration.text_loops = storage.text_loops.clone();
         let generator = !matches!(&declaration.producer, Ok(None));
         let native = self.declared_native_inputs(
             intrinsics,
@@ -744,6 +745,14 @@ impl FrameSelection<'_> {
         let Some(declaration) = self.metadata_call(call, intrinsics, span, facts)? else {
             return Ok(());
         };
+        crate::frame_method_arguments::declare_indexed_receiver(
+            self,
+            call,
+            intrinsics,
+            &declaration.span,
+            &mut dependencies.externals,
+            &mut dependencies.calls,
+        )?;
         crate::frame_native_operands::declare_native_operands(
             self,
             call.ordinary_operands(),

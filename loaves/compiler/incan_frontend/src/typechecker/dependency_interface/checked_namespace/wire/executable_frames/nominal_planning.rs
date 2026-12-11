@@ -6,7 +6,7 @@ use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, CallableArgumentSource, CheckedSequenceRead, CheckedTextInput, CloneCallFacts,
     CloneReceiverStep, ClosureFrameFacts, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead,
     FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
-    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    TextLoopFacts, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -46,6 +46,26 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame.demands.owned_clones.iter().any(|copy| copy.tuple_slot.is_some())
+            || frame.demands.collection_calls.iter().any(
+                |call| matches!(&call.kind, CollectionCallKind::Method(method) if !method.projected_inputs.is_empty()),
+            )
+    }) {
+        NominalFrameVersion::CollectionOperands
+    } else if frames.iter().any(|frame| {
+        frame.demands.native_calls.iter().any(|call| {
+            call.receiver_operand().is_some_and(|operand| {
+                matches!(
+                    operand.access,
+                    internal_models_native::namespace_nominal_records::CheckedOperandAccess::Index { .. }
+                )
+            })
+        })
+    }) {
+        NominalFrameVersion::IndexedReceivers
+    } else if frames.iter().any(|frame| frame.demands.storage.text_loops.is_some()) {
+        NominalFrameVersion::TextCheckpoints
+    } else if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(&call.kind,
                 CollectionCallKind::Method(method) if method.receiver_index.is_some()
@@ -509,6 +529,14 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 )
             })
     };
+    if demands
+        .storage
+        .text_loops
+        .as_deref()
+        .is_some_and(|loops| loops.iter().any(|facts| facts.roots.iter().copied().any(invalid)))
+    {
+        return Err("invalid namespace text checkpoint root".into());
+    }
     if demands.runtime_calls.iter().any(|call| call.local.is_some_and(invalid))
         || demands.static_writes.iter().any(|write| write.operand.as_ref().is_some_and(invalid_operand))
         || demands.static_collections.iter().any(|read| {
@@ -540,7 +568,8 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                         .and_then(|slot| slot.checked_add(1))
                         .is_none_or(|slot| !demands.storage.taking.contains(&slot))
                 || matches!(&call.kind, CollectionCallKind::Method(method) if method.result.is_some_and(invalid)
-                    || method.receiver_index.iter().chain(&method.inputs).any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
+                    || method.receiver_index.iter().chain(&method.inputs).any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot)))
+                    || method.projected_inputs.iter().any(invalid_operand))
                 || matches!(call.kind, CollectionCallKind::Read {
                     operation: CheckedSequenceRead::Index(CheckedTextInput::Local { slot, .. })
                         | CheckedSequenceRead::BorrowText(CheckedTextInput::Local { slot, .. })
@@ -616,17 +645,34 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
 
 /// Keep frame demands in source traversal order while preserving typed carrier inputs.
 fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> Result<Cell, String> {
+    let mut storage = vec![
+        i64::project_list(&demands.storage.polls),
+        i64::project_list(&demands.storage.taking),
+        i64::project_list(&demands.storage.pairs),
+    ];
+    if version.has_text_checkpoints() {
+        let loops = demands.storage.text_loops.as_deref().map_or(Cell::None, |loops| {
+            let rows = loops
+                .iter()
+                .map(|facts| {
+                    Cell::Tuple(vec![
+                        facts.scope.project(),
+                        facts.start.project(),
+                        usize::project_list(&facts.roots),
+                    ])
+                })
+                .collect();
+            Cell::Some(Box::new(Cell::List(rows)))
+        });
+        storage.push(loops);
+    }
     let mut fields = vec![
         demands.generator.project(),
         <(usize, usize)>::project_list(&demands.receiver_aliases),
         Cell::List(demands.carriers.iter().map(project_carrier_read).collect()),
         Cell::List(demands.members.iter().map(project_member_read).collect()),
         runtime_facts::project(&demands.runtime_calls, version),
-        Cell::Tuple(vec![
-            i64::project_list(&demands.storage.polls),
-            i64::project_list(&demands.storage.taking),
-            i64::project_list(&demands.storage.pairs),
-        ]),
+        Cell::Tuple(storage),
     ];
     if version.has_foreign() {
         fields.push(Cell::List(
@@ -692,7 +738,7 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
         fields.push(collections::project_formats(&demands.formats));
     }
     if version.has_sequence_reads() {
-        fields.push(collections::project_owned_clones(&demands.owned_clones));
+        fields.push(collections::project_owned_clones(&demands.owned_clones, version));
     }
     if version.has_static_methods() {
         fields.push(Cell::List(
@@ -963,7 +1009,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         Vec::new()
     };
     let owned_clones = if version.has_sequence_reads() {
-        collections::restore_owned_clones(fields.pop().ok_or("missing namespace owned copy list")?)?
+        collections::restore_owned_clones(fields.pop().ok_or("missing namespace owned copy list")?, version)?
     } else {
         Vec::new()
     };
@@ -1052,10 +1098,15 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         Cell::List(carriers),
         Cell::List(members),
         runtime_calls,
-        Cell::Tuple(storage),
+        Cell::Tuple(mut storage),
     ]: [_; 6] = fields.try_into().map_err(|_| "invalid namespace frame demand fields")?
     else {
         return Err("invalid namespace frame demand fields".into());
+    };
+    let text_loops = if version.has_text_checkpoints() {
+        restore_text_loops(storage.pop().ok_or("missing namespace text checkpoint storage")?)?
+    } else {
+        None
     };
     let [polls, taking, pairs] = storage
         .try_into()
@@ -1088,6 +1139,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
             polls: i64::restore_list(polls)?,
             taking: i64::restore_list(taking)?,
             pairs: i64::restore_list(pairs)?,
+            text_loops,
         },
     })
 }
@@ -1182,3 +1234,40 @@ use internal_models_native::namespace_nominal_records::{CollectionCallFacts, Ext
 #[cfg(test)]
 #[path = "nominal_planning_tests.rs"]
 mod tests;
+
+/// Restore text loops in stable lexical order and require each root list to be a sorted set of slots.
+fn restore_text_loops(value: Cell) -> Result<Option<std::sync::Arc<[TextLoopFacts]>>, String> {
+    let rows = match value {
+        Cell::None => return Ok(None),
+        Cell::Some(rows) => match *rows {
+            Cell::List(rows) => rows,
+            _ => return Err("invalid namespace text checkpoint rows".into()),
+        },
+        _ => return Err("invalid namespace text checkpoint storage".into()),
+    };
+    let loops = rows
+        .into_iter()
+        .map(|row| {
+            let Cell::Tuple(fields) = row else {
+                return Err("invalid namespace text loop");
+            };
+            let [scope, start, roots] = fields.try_into().map_err(|_| "invalid namespace text loop fields")?;
+            let roots = usize::restore_list(roots).map_err(|_| "invalid namespace text checkpoint roots")?;
+            if roots.is_empty() || !roots.windows(2).all(|pair| pair[0] < pair[1]) {
+                return Err("invalid namespace text checkpoint order");
+            }
+            Ok(TextLoopFacts {
+                scope: usize::restore(scope).map_err(|_| "invalid namespace text loop scope")?,
+                start: usize::restore(start).map_err(|_| "invalid namespace text loop start")?,
+                roots,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !loops
+        .windows(2)
+        .all(|pair| (pair[0].scope, pair[0].start) < (pair[1].scope, pair[1].start))
+    {
+        return Err("invalid namespace text loop order".into());
+    }
+    Ok(Some(std::sync::Arc::from(loops)))
+}

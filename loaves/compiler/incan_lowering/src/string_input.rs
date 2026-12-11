@@ -95,6 +95,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         loops: Vec::new(),
         loop_owners: Vec::new(),
         text_positions: Vec::new(),
+        checked_text_loops: None,
         in_unsafe_region: false,
         externals: Vec::new(),
         owned: frame.owned,

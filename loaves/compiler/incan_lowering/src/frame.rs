@@ -51,6 +51,9 @@ pub struct Builder {
     pub loop_owners: Vec<Vec<i64>>,
     /// String slots and their loop-owned scalar checkpoints, scoped through nested loop lowering.
     pub text_positions: Vec<(i64, i64)>,
+    /// Checked declarations shared with the source frame's loop checkpoint allocation.
+    pub(crate) checked_text_loops:
+        Option<std::sync::Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
     /// An enclosing unsafe region can mutate storage without a checked exclusive lend.
     pub in_unsafe_region: bool,
     pub externals: Vec<ExternalFunction>,

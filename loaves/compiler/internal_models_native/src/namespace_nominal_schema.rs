@@ -15,6 +15,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     } else {
         "list<tuple<string,u64>>"
     };
+    let checkpoints = if selected.has_text_checkpoints() {
+        ",option<list<tuple<u64,u64,list<u64>>>>"
+    } else {
+        ""
+    };
     let common = format!(
         concat!(
             "list<tuple<string,string,u64,",
@@ -22,9 +27,9 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
             "tuple<boolean,list<tuple<u64,u64>>,",
             "list<tuple<i64,option<string>,list<enum@b0e0f36c4c22>,option<u64>,boolean>>,",
             "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>,",
-            "{},tuple<list<i64>,list<i64>,list<i64>>",
+            "{},tuple<list<i64>,list<i64>,list<i64>{}>",
         ),
-        runtime
+        runtime, checkpoints
     );
     let foreign = concat!(
         ",list<tuple<string,string,string,string,string,string,boolean,string,",
@@ -87,6 +92,9 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     if selected.has_projected_comparisons() {
         method_tail.push_str(",option<tuple<list<tuple<string,string>>,list<tuple<string,string>>>>");
     }
+    if selected.has_collection_operands() {
+        method_tail.push_str(&format!(",list<{projected_operand}>"));
+    }
     let method_access = format!(
         concat!(
             "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
@@ -105,7 +113,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     } else {
         "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64>>"
     };
-    let owned_clones = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
+    let owned_clones = if selected.has_collection_operands() {
+        "list<tuple<u64,u64,u64,list<tuple<string,string>>,option<u64>>>"
+    } else {
+        "list<tuple<u64,u64,u64,list<tuple<string,string>>>>"
+    };
     let formatted_closure = if selected.has_capture_sources() {
         format!(
             "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,u64,option<u64>>>,{format_uses},list<tuple<u64,u64,u64>>>>"
@@ -214,7 +226,10 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::CheckedPayloads
         | NominalFrameVersion::OwnedBoundaries
         | NominalFrameVersion::CallableInputs
-        | NominalFrameVersion::IndexedMethods => (
+        | NominalFrameVersion::IndexedMethods
+        | NominalFrameVersion::TextCheckpoints
+        | NominalFrameVersion::IndexedReceivers
+        | NominalFrameVersion::CollectionOperands => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -225,6 +240,9 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::OwnedBoundaries => "incan.compiler.namespace-nominal-frames/43",
                 NominalFrameVersion::CallableInputs => "incan.compiler.namespace-nominal-frames/44",
                 NominalFrameVersion::IndexedMethods => "incan.compiler.namespace-nominal-frames/45",
+                NominalFrameVersion::TextCheckpoints => "incan.compiler.namespace-nominal-frames/46",
+                NominalFrameVersion::IndexedReceivers => "incan.compiler.namespace-nominal-frames/47",
+                NominalFrameVersion::CollectionOperands => "incan.compiler.namespace-nominal-frames/48",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

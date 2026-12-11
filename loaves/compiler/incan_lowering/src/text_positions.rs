@@ -11,7 +11,7 @@ use incan_semantics_core::body_ir::{
     Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue, Statement, StatementKind,
 };
 
-use crate::builtins::list_call;
+use crate::builtins::list_declaration;
 use crate::frame::{Builder, drop_owned, read_place, temporary};
 use crate::plan_indices::table_position;
 
@@ -227,39 +227,75 @@ impl LoopText {
     }
 }
 
+/// Keep the same indexed roots a loop can retain without a replacement or exclusive lend.
+pub(crate) fn invariant_roots(body: &Block) -> Vec<usize> {
+    let mut effects = LoopText::default();
+    effects.statements(&body.stmts);
+    if effects.opaque_mutation {
+        return Vec::new();
+    }
+    effects
+        .indexed
+        .difference(&effects.changed)
+        .map(|local| local.index())
+        .collect()
+}
+
+/// Borrow the exact declaration record for this loop's checked position.
+pub(crate) fn loop_roots(
+    records: &[internal_models_native::namespace_nominal_records::TextLoopFacts],
+    site: (usize, usize),
+) -> &[usize] {
+    records
+        .binary_search_by_key(&site, |record| (record.scope, record.start))
+        .ok()
+        .map_or(&[], |index| &records[index].roots)
+}
+
+/// A loop can store Unicode checkpoints only for an ordinary owned or shared string local.
+pub(crate) fn checkpoint_owner(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::String | PlanType::StringRef)
+}
+
+/// Native identity of the vector seeded for a string's lazy scalar positions.
+pub(crate) const CHECKPOINT_STORAGE_PATH: &str = "incan_native_runtime::empty_list";
+
+/// Allocate one vector whose entries are lazily populated by checked text observations.
+pub(crate) fn checkpoint_declaration(span: &SourceSpan) -> incan_mir_plan_native::ExternalFunction {
+    list_declaration(
+        "empty_list",
+        PlanType::USize,
+        Vec::new(),
+        PlanType::List(ListLeaf::USize, 1),
+        span,
+    )
+}
+
 /// Allocate an empty, lazy index for each invariant string the loop indexes, sharing any enclosing loop's index.
-pub fn enter(builder: &mut Builder, body: &Block, span: &SourceSpan) -> usize {
+pub fn enter(builder: &mut Builder, body: &Block, start: usize, span: &SourceSpan) -> usize {
     let enclosing = builder.text_positions.len();
     if builder.in_unsafe_region {
         return enclosing;
     }
-    let mut effects = LoopText::default();
-    effects.statements(&body.stmts);
-    if effects.opaque_mutation {
-        return enclosing;
-    }
-    for local in effects.indexed.difference(&effects.changed) {
-        let slot = builder.plan_local(*local);
+    let records = builder.checked_text_loops.clone().filter(|_| builder.local_offset == 0);
+    let unrecorded;
+    let roots = if let Some(records) = &records {
+        loop_roots(records, (body.scope.0 as usize, start))
+    } else {
+        unrecorded = invariant_roots(body);
+        &unrecorded
+    };
+    for &local in roots {
+        let slot = crate::plan_indices::plan_index(local) + 1 + builder.local_offset;
         let Some(declaration) = builder.locals.get(table_position(slot)) else {
             continue;
         };
-        if !matches!(declaration.ty, PlanType::String | PlanType::StringRef)
-            || builder.text_positions.iter().any(|&(root, _)| root == slot)
-        {
+        if !checkpoint_owner(&declaration.ty) || builder.text_positions.iter().any(|&(root, _)| root == slot) {
             continue;
         }
-        let ty = PlanType::List(ListLeaf::USize, 1);
-        let positions = temporary(builder, ty.clone(), span);
-        list_call(
-            builder,
-            "empty_list",
-            PlanType::USize,
-            Vec::new(),
-            ty,
-            Vec::new(),
-            positions.clone(),
-            span,
-        );
+        let declaration = checkpoint_declaration(span);
+        let positions = temporary(builder, declaration.return_type.clone(), span);
+        crate::builtins::emit_list_declaration(builder, declaration, Vec::new(), positions.clone(), span);
         builder.text_positions.push((slot, positions.local));
     }
     enclosing

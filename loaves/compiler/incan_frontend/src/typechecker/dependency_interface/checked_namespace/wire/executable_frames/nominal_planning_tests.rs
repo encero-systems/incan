@@ -52,6 +52,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
                 polls: vec![1],
                 taking: vec![1],
                 pairs: vec![2],
+                text_loops: None,
             },
             members: vec![super::FrameMemberRead {
                 target: canonical.generated_member("borrow", SemanticSourceTargetKind::Method),

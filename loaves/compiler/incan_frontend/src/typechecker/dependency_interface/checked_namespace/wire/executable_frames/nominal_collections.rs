@@ -6,8 +6,8 @@ use incan_semantics_core::encode_incan_symbol_identity;
 use internal_models_native::namespace_nominal_records::{
     CarrierReadFacts, CarrierWriteVariant, CheckedCollectionMethod, CheckedComparison, CheckedOperandAccess,
     CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
-    CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion, OwnedCloneFacts,
-    OwnedCloneKind,
+    CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NativeOperandFacts, NominalFrameVersion,
+    OwnedCloneFacts, OwnedCloneKind,
 };
 
 use super::{Cell, Project, native_calls, restore_identity, spread_entries};
@@ -216,6 +216,18 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             _ => Cell::None,
         });
     }
+    if version.has_collection_operands() {
+        let inputs = match &call.kind {
+            CollectionCallKind::Method(method) => method.projected_inputs.as_slice(),
+            _ => &[],
+        };
+        row.push(Cell::List(
+            inputs
+                .iter()
+                .map(|operand| native_calls::project_native_operand(operand, version))
+                .collect(),
+        ));
+    }
     Cell::Tuple(row)
 }
 
@@ -271,6 +283,17 @@ pub(super) fn restore_collection_call(
 ) -> Result<CollectionCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
+    };
+    let mut projected = if version.has_collection_operands() {
+        let Some(Cell::List(inputs)) = fields.pop() else {
+            return Err("invalid namespace projected collection inputs".into());
+        };
+        inputs
+            .into_iter()
+            .map(|input| native_calls::restore_native_operand(input, version))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
     };
     let mut comparison_fields = if version.has_projected_comparisons() {
         restore_comparison_fields(fields.pop().ok_or("missing namespace comparison fields")?)?
@@ -370,6 +393,7 @@ pub(super) fn restore_collection_call(
             method.take().ok_or("missing namespace collection method")?,
             std::mem::take(&mut selectors),
             std::mem::take(&mut inputs),
+            std::mem::take(&mut projected),
             item.take(),
             false,
         )?),
@@ -543,6 +567,7 @@ pub(super) fn restore_collection_call(
             method.take().ok_or("missing namespace indexed collection method")?,
             std::mem::take(&mut selectors),
             std::mem::take(&mut inputs),
+            std::mem::take(&mut projected),
             item.take(),
             true,
         )?),
@@ -559,6 +584,9 @@ pub(super) fn restore_collection_call(
     }
     if !inputs.is_empty() {
         return Err("unexpected indexed collection write inputs".into());
+    }
+    if !projected.is_empty() {
+        return Err("unexpected namespace projected collection inputs".into());
     }
     if !entries.is_empty() {
         return Err("unexpected namespace aggregate spread entries".into());
@@ -634,6 +662,7 @@ fn restore_collection_method(
     name: String,
     fields: Vec<FrameFieldRead>,
     inputs: Vec<Cell>,
+    projected_inputs: Vec<NativeOperandFacts>,
     result: Option<usize>,
     indexed: bool,
 ) -> Result<CollectionMethodFacts, String> {
@@ -668,11 +697,20 @@ fn restore_collection_method(
     } else {
         None
     };
+    if projected_inputs.iter().any(|input| {
+        input.parameter >= inputs.len() || input.access == CheckedOperandAccess::Direct && input.fields.is_empty()
+    }) || projected_inputs
+        .windows(2)
+        .any(|pair| pair[0].parameter >= pair[1].parameter)
+    {
+        return Err("invalid namespace projected collection operand position".into());
+    }
     Ok(CollectionMethodFacts {
         fields,
         receiver_index,
         method,
         inputs,
+        projected_inputs,
         result,
     })
 }
@@ -728,7 +766,7 @@ pub(super) fn restore_formats(value: Cell) -> Result<Vec<FrameFormatFacts>, Stri
 }
 
 /// Write the checked placements of value copies before their owner is opened.
-pub(super) fn project_owned_clones(clones: &[OwnedCloneFacts]) -> Cell {
+pub(super) fn project_owned_clones(clones: &[OwnedCloneFacts], version: NominalFrameVersion) -> Cell {
     Cell::List(
         clones
             .iter()
@@ -738,27 +776,36 @@ pub(super) fn project_owned_clones(clones: &[OwnedCloneFacts]) -> Cell {
                     OwnedCloneKind::Pattern => 1,
                     OwnedCloneKind::DisplayText => 2,
                 };
-                Cell::Tuple(vec![
+                let mut fields = vec![
                     clone.local.project(),
                     clone.start.project(),
                     kind.project(),
                     project_fields(&clone.fields),
-                ])
+                ];
+                if version.has_collection_operands() {
+                    fields.push(clone.tuple_slot.project());
+                }
+                Cell::Tuple(fields)
             })
             .collect(),
     )
 }
 
 /// Read value and pattern copies in checked evaluation order.
-pub(super) fn restore_owned_clones(value: Cell) -> Result<Vec<OwnedCloneFacts>, String> {
+pub(super) fn restore_owned_clones(value: Cell, version: NominalFrameVersion) -> Result<Vec<OwnedCloneFacts>, String> {
     let Cell::List(clones) = value else {
         return Err("invalid namespace owned copy list".into());
     };
     clones
         .into_iter()
         .map(|value| {
-            let Cell::Tuple(fields) = value else {
+            let Cell::Tuple(mut fields) = value else {
                 return Err("invalid namespace owned copy row".into());
+            };
+            let tuple_slot = if version.has_collection_operands() {
+                Option::<usize>::restore(fields.pop().ok_or("missing namespace copied tuple slot")?)?
+            } else {
+                None
             };
             let [local, start, kind, fields] = fields.try_into().map_err(|_| "invalid namespace owned copy fields")?;
             let kind = match usize::restore(kind)? {
@@ -768,7 +815,7 @@ pub(super) fn restore_owned_clones(value: Cell) -> Result<Vec<OwnedCloneFacts>, 
                 _ => return Err("unknown namespace owned copy boundary".into()),
             };
             let fields = restore_fields(fields)?;
-            if kind == OwnedCloneKind::Pattern && !fields.is_empty() {
+            if kind == OwnedCloneKind::Pattern && (!fields.is_empty() || tuple_slot.is_some()) {
                 return Err("namespace payload copy must select a whole local".into());
             }
             Ok(OwnedCloneFacts {
@@ -776,6 +823,7 @@ pub(super) fn restore_owned_clones(value: Cell) -> Result<Vec<OwnedCloneFacts>, 
                 start: usize::restore(start)?,
                 kind,
                 fields,
+                tuple_slot,
             })
         })
         .collect()

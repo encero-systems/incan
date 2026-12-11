@@ -37,6 +37,9 @@ pub use static_records::{
 mod schema;
 use schema::descriptions;
 
+const COLLECTION_OPERAND_FRAME_VERSION: &[u8] = b"NSNT\x30";
+const INDEXED_RECEIVER_FRAME_VERSION: &[u8] = b"NSNT\x2f";
+const TEXT_CHECKPOINT_FRAME_VERSION: &[u8] = b"NSNT\x2e";
 const INDEXED_METHOD_FRAME_VERSION: &[u8] = b"NSNT\x2d";
 const CALLABLE_INPUT_FRAME_VERSION: &[u8] = b"NSNT\x2c";
 const OWNED_BOUNDARY_FRAME_VERSION: &[u8] = b"NSNT\x2b";
@@ -184,6 +187,8 @@ pub struct OwnedCloneFacts {
     pub local: usize,
     /// Canonical prefix of the selected value, empty for an unprojected local or payload slot.
     pub fields: Vec<FrameFieldRead>,
+    /// Structural tuple slot after the canonical prefix, when that slot supplies the owned value.
+    pub tuple_slot: Option<usize>,
     /// Boundary that requests ownership of the selected value.
     pub kind: OwnedCloneKind,
     /// Byte offset of the operation in the checked source.
@@ -491,6 +496,8 @@ pub struct CollectionMethodFacts {
     pub method: CheckedCollectionMethod,
     /// Written inputs after the receiver, in evaluation order.
     pub inputs: Vec<CheckedTextInput>,
+    /// Written inputs whose projections require their own checked acquisition before the method.
+    pub projected_inputs: Vec<NativeOperandFacts>,
     /// Closed result-slot authority for an optional dictionary lookup.
     pub result: Option<usize>,
 }
@@ -568,6 +575,19 @@ pub struct FrameStorageFacts {
     pub taking: Vec<i64>,
     /// Slots whose producer or alias lends a generator of pairs.
     pub pairs: Vec<i64>,
+    /// Checked invariant text roots for each loop, shared through declaration preparation and body opening.
+    pub text_loops: Option<std::sync::Arc<[TextLoopFacts]>>,
+}
+
+/// A loop's invariant source roots, selected in checked slot order before observing their native storage.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TextLoopFacts {
+    /// Checked lexical scope of the loop body.
+    pub scope: usize,
+    /// The loop statement's source byte offset within this owner.
+    pub start: usize,
+    /// Roots whose indexed observations can share one checkpoint vector.
+    pub roots: Vec<usize>,
 }
 
 /// One checked method invocation's receiver selection.
@@ -695,6 +715,12 @@ pub enum NominalFrameVersion {
     CallableInputs,
     /// Typed exclusive collection receivers selected by a checked index.
     IndexedMethods,
+    /// Source-selected invariant text checkpoint storage in reached loops.
+    TextCheckpoints,
+    /// Exact selected element of an indexed nominal receiver.
+    IndexedReceivers,
+    /// Checked operand paths for collection methods and structural tuple copies.
+    CollectionOperands,
 }
 
 impl NominalFrameVersion {
@@ -901,6 +927,21 @@ impl NominalFrameVersion {
         self >= Self::IndexedMethods
     }
 
+    /// Does this record carry checked text checkpoint storage and the corresponding scalar reads?
+    pub fn has_text_checkpoints(self) -> bool {
+        self >= Self::TextCheckpoints
+    }
+
+    /// Does this record carry indexed nominal method receivers?
+    pub fn has_indexed_receivers(self) -> bool {
+        self >= Self::IndexedReceivers
+    }
+
+    /// Whether this row lends projected collection inputs and positional tuple copy slots.
+    pub fn has_collection_operands(self) -> bool {
+        self >= Self::CollectionOperands
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -1036,6 +1077,24 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::CollectionOperands => {
+                prepared_schema!(
+                    CollectionOperands,
+                    "namespace nominal frames with checked collection operands"
+                )
+            }
+            Self::IndexedReceivers => {
+                prepared_schema!(
+                    IndexedReceivers,
+                    "namespace nominal frames with indexed method receivers"
+                )
+            }
+            Self::TextCheckpoints => {
+                prepared_schema!(
+                    TextCheckpoints,
+                    "namespace nominal frames with checked text checkpoints"
+                )
+            }
             Self::IndexedMethods => {
                 prepared_schema!(
                     IndexedMethods,
@@ -1105,6 +1164,9 @@ impl NominalFrameVersion {
             Self::OwnedBoundaries => OWNED_BOUNDARY_FRAME_VERSION,
             Self::CallableInputs => CALLABLE_INPUT_FRAME_VERSION,
             Self::IndexedMethods => INDEXED_METHOD_FRAME_VERSION,
+            Self::TextCheckpoints => TEXT_CHECKPOINT_FRAME_VERSION,
+            Self::IndexedReceivers => INDEXED_RECEIVER_FRAME_VERSION,
+            Self::CollectionOperands => COLLECTION_OPERAND_FRAME_VERSION,
         }
     }
 }
@@ -1125,7 +1187,13 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(INDEXED_METHOD_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(COLLECTION_OPERAND_FRAME_VERSION) {
+        (NominalFrameVersion::CollectionOperands, row)
+    } else if let Some(row) = encoded.strip_prefix(INDEXED_RECEIVER_FRAME_VERSION) {
+        (NominalFrameVersion::IndexedReceivers, row)
+    } else if let Some(row) = encoded.strip_prefix(TEXT_CHECKPOINT_FRAME_VERSION) {
+        (NominalFrameVersion::TextCheckpoints, row)
+    } else if let Some(row) = encoded.strip_prefix(INDEXED_METHOD_FRAME_VERSION) {
         (NominalFrameVersion::IndexedMethods, row)
     } else if let Some(row) = encoded.strip_prefix(CALLABLE_INPUT_FRAME_VERSION) {
         (NominalFrameVersion::CallableInputs, row)

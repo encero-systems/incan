@@ -10,13 +10,22 @@ use super::selected_native_call;
 /// A checked source visitor whose conditional path lends helper identity without retaining the block.
 pub(super) type StatementSites<'body, 'visit> = dyn FnMut(usize, &'body Statement, &[ClosureBranch]) + 'visit;
 
+/// A reached statement's original lexical address and the loops that can lend its text checkpoints.
+#[derive(Clone, Copy)]
+pub(super) struct ReachedStatement<'a> {
+    pub(super) position: usize,
+    pub(super) branches: &'a [ClosureBranch],
+    pub(super) text_loops: &'a [(usize, usize)],
+    pub(super) inside_unsafe: bool,
+}
+
 /// A declaration input and the original statement's position within its active executable.
-pub(super) type DeclarationVisit<'body, 'visit> =
-    dyn FnMut(&'body Statement, Option<(usize, &[ClosureBranch])>) + 'visit;
+pub(super) type DeclarationVisit<'body, 'visit> = dyn FnMut(&'body Statement, Option<ReachedStatement<'_>>) + 'visit;
 
 /// The conditional path shared by reached statements in one checked callable.
 pub(super) struct ReachedSites<'body, 'visit> {
     pub(super) branches: Vec<ClosureBranch>,
+    pub(super) text_loops: Vec<(usize, usize)>,
     pub(super) visit: &'visit mut StatementSites<'body, 'visit>,
 }
 
@@ -84,6 +93,13 @@ pub(super) fn visit_block<'a>(
                 }
             }
             StatementKind::Loop { body } => {
+                visit(
+                    statement,
+                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                );
+                if let Some(sites) = reached.as_deref_mut() {
+                    sites.text_loops.push((body.scope.0 as usize, statement.span.start));
+                }
                 let mut exits = false;
                 visit_branch(
                     frame,
@@ -97,6 +113,9 @@ pub(super) fn visit_block<'a>(
                         region: ClosureRegion::Block,
                     },
                 );
+                if let Some(sites) = reached.as_deref_mut() {
+                    sites.text_loops.pop();
+                }
                 if !exits {
                     return false;
                 }
@@ -108,14 +127,20 @@ pub(super) fn visit_block<'a>(
             StatementKind::IterNext { .. } => {
                 // Polling falls through on a value and selects the enclosing loop's exit on exhaustion.
                 *loop_exit = true;
-                visit(statement, Some((position, lexical_path(reached.as_deref()))));
+                visit(
+                    statement,
+                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                );
             }
             StatementKind::Assign {
                 rvalue: Rvalue::Closure { body, .. },
                 ..
             } => {
                 if crate::function_items::is_named_callable(body) {
-                    visit(statement, Some((position, lexical_path(reached.as_deref()))));
+                    visit(
+                        statement,
+                        Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                    );
                 }
                 visit_evaluator_inputs(frame, &body.stmts, visit);
             }
@@ -123,7 +148,10 @@ pub(super) fn visit_block<'a>(
                 rvalue: Rvalue::Match { arms, .. },
                 ..
             } => {
-                visit(statement, Some((position, lexical_path(reached.as_deref()))));
+                visit(
+                    statement,
+                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                );
                 if !visit_match_arms(
                     frame,
                     arms,
@@ -144,7 +172,10 @@ pub(super) fn visit_block<'a>(
             StatementKind::Call { .. }
             | StatementKind::Assign { .. }
             | StatementKind::Drop { .. }
-            | StatementKind::Expr { .. } => visit(statement, Some((position, lexical_path(reached.as_deref())))),
+            | StatementKind::Expr { .. } => visit(
+                statement,
+                Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+            ),
             StatementKind::TryPropagate {
                 error_routing:
                     TryErrorRouting::SameType { .. }
@@ -154,19 +185,28 @@ pub(super) fn visit_block<'a>(
                     },
                 ..
             } => {
-                visit(statement, Some((position, lexical_path(reached.as_deref()))));
+                visit(
+                    statement,
+                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                );
             }
             StatementKind::Assert {
                 kind: AssertionKind::Condition { cond },
                 ..
             } => {
-                visit(statement, Some((position, lexical_path(reached.as_deref()))));
+                visit(
+                    statement,
+                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                );
                 if matches!(cond, Operand::Constant(Constant::Bool(false))) {
                     return false;
                 }
             }
             StatementKind::Return { .. } => {
-                visit(statement, Some((position, lexical_path(reached.as_deref()))));
+                visit(
+                    statement,
+                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                );
                 return false;
             }
             _ => return false,
@@ -175,9 +215,18 @@ pub(super) fn visit_block<'a>(
     true
 }
 
-/// Lend the current statement's enclosing branch positions without allocating another path.
-fn lexical_path<'site>(reached: Option<&'site ReachedSites<'_, '_>>) -> &'site [ClosureBranch] {
-    reached.map_or(&[], |sites| sites.branches.as_slice())
+/// Lend the active lexical address and nested loop selection without copying either path.
+fn reached_statement<'site>(
+    position: usize,
+    inside_unsafe: bool,
+    reached: Option<&'site ReachedSites<'_, '_>>,
+) -> ReachedStatement<'site> {
+    ReachedStatement {
+        position,
+        branches: reached.map_or(&[], |sites| sites.branches.as_slice()),
+        text_loops: reached.map_or(&[], |sites| sites.text_loops.as_slice()),
+        inside_unsafe,
+    }
 }
 
 /// Visit only the selected literal arm, or both possible runtime arms in their source order.

@@ -85,13 +85,15 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
     }
     if call.uses_method_arguments() {
         let invalid_receiver = call.receiver_operand().is_some_and(|operand| {
-            !version.has_checked_payloads()
-                || !matches!(operand.value, CheckedTextInput::Local { slot, .. } if Some(slot) == call.receiver)
-                || !matches!(
-                    operand.access,
-                    CheckedOperandAccess::Direct | CheckedOperandAccess::Payload
-                )
-                || (operand.fields.is_empty() && operand.payload_steps.is_empty())
+            if !matches!(operand.value, CheckedTextInput::Local { slot, .. } if Some(slot) == call.receiver) {
+                return true;
+            }
+            match operand.access {
+                CheckedOperandAccess::Direct => !version.has_checked_payloads() || operand.fields.is_empty(),
+                CheckedOperandAccess::Payload => !version.has_checked_payloads() || operand.payload_steps.is_empty(),
+                CheckedOperandAccess::Index { .. } => !version.has_indexed_receivers(),
+                _ => true,
+            }
         });
         if !version.has_method_arguments()
             || invalid_receiver

@@ -181,7 +181,7 @@ fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &Sour
             if let Ok(clause) = usize::try_from(later_clause_index(builder, clause_iterator(body))) {
                 return lower_later_clause(module, builder, clause, body, &span);
             }
-            lower_loop(module, builder, body, &span)
+            lower_loop(module, builder, body, statement.span.start, &span)
         }
         SourceStatementKind::Return { value } => lower_return(builder, value.as_ref(), &span),
         SourceStatementKind::Break { value } => match value {
@@ -408,8 +408,14 @@ fn constant_boolean(builder: &Builder, operand: &Operand) -> Option<bool> {
 }
 
 /// Lower a normalized loop, retaining invariant scalar checkpoints across backedges and releasing them on exit.
-fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: &SourceSpan) -> Result<(), String> {
-    let enclosing_positions = text_positions::enter(builder, body, span);
+fn lower_loop(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    body: &Block,
+    start: usize,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let enclosing_positions = text_positions::enter(builder, body, start, span);
     let header = builder.new_block(span);
     let after = builder.new_block(span);
     builder.finish(TerminatorKind::Goto(header), span);

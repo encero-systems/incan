@@ -110,6 +110,13 @@ pub(crate) fn declare(
     span: &SourceSpan,
 ) -> Result<Option<ExternalFunction>, String> {
     let storage = selected_field_type(frame, local, &[], intrinsics)?;
+    if path == crate::text_positions::CHECKPOINT_STORAGE_PATH {
+        return Ok(crate::text_positions::checkpoint_owner(&storage)
+            .then(|| crate::text_positions::checkpoint_declaration(span)));
+    }
+    if let Some(read) = crate::frame_text_reads::TextRead::cached_for_path(path) {
+        return Ok(crate::text_positions::checkpoint_owner(&storage).then(|| read.declare(true, span)));
+    }
     if let Some(operation) = ArithmeticCall::for_path(path) {
         let declaration = operation
             .declare(storage, span)

@@ -38,6 +38,7 @@ pub(crate) fn declare_method_operands(
     if !method.type_parameters.is_empty() || selected.adoption.is_some() {
         return Ok(false);
     }
+    declare_indexed_receiver(frame, call, intrinsics, span, externals, effects)?;
     for input in call.ordinary_operands() {
         let parameter = method
             .params
@@ -68,7 +69,55 @@ pub(crate) fn selected_method_receiver(
         Some(operand) if operand.access == CheckedOperandAccess::Payload => {
             crate::frame_payload_reads::selected_payload_type(frame, receiver, operand, intrinsics)
         }
+        Some(operand) if matches!(operand.access, CheckedOperandAccess::Index { .. }) => {
+            let storage = selected_field_type(frame, receiver, &operand.fields, intrinsics)?;
+            indexed_receiver_carrier(&storage)
+        }
         Some(operand) => selected_field_type(frame, receiver, &operand.fields, intrinsics),
         None => selected_field_type(frame, receiver, &[], intrinsics),
     }
+}
+
+/// Close the receiver selected from a sequence or dictionary without reading its elements.
+fn indexed_receiver_carrier(storage: &PlanType) -> Result<PlanType, String> {
+    if let Some(element) = crate::slice_inputs::slice_element(storage) {
+        return Ok(element);
+    }
+    if let Some((leaf, depth)) = crate::lists::list_shape(storage) {
+        return Ok(crate::lists::list_element(&leaf, depth));
+    }
+    if let Ok([_, value]) = <[PlanType; 2]>::try_from(crate::collections::collection_arguments(storage)) {
+        return Ok(value);
+    }
+    Err("checked indexed method receiver lost its element type".into())
+}
+
+/// Declare the same owned element read shared by a selected ordinary method and a compiled Loaf method.
+pub(crate) fn declare_indexed_receiver(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    use internal_models_native::namespace_nominal_records::CheckedOperandAccess;
+    let Some((slot, input)) = call.receiver.zip(call.receiver_operand()) else {
+        return Ok(());
+    };
+    if matches!(input.access, CheckedOperandAccess::Index { .. }) {
+        let expected = selected_method_receiver(frame, call, slot, intrinsics)?;
+        crate::frame_argument_reads::declare_argument_read(
+            frame,
+            slot,
+            input,
+            input.access,
+            &expected,
+            intrinsics,
+            span,
+            externals,
+            effects,
+        )?;
+    }
+    Ok(())
 }

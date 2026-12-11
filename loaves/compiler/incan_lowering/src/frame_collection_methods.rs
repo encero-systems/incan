@@ -3,10 +3,11 @@
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_lang::lang::surface::set_methods::SetMethodId;
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{Callee, HelperOp, Operand, OwnershipFact, PlaceElem, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::{
-    CheckedCollectionMethod, CheckedTextInput, CollectionCallFacts, CollectionCallKind, CollectionMethodFacts,
+    CheckedCollectionMethod, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
+    CollectionMethodFacts,
 };
 
 use crate::collections::{
@@ -60,6 +61,12 @@ pub(crate) fn checked_collection_method(statement: &Statement) -> Option<Collect
     let Operand::Place(read) = receiver.as_one()? else {
         return None;
     };
+    let projected_inputs = inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, input)| crate::frame_native_operands::checked_operand(slot, input.as_one()?))
+        .filter(|input| input.access != CheckedOperandAccess::Direct || !input.fields.is_empty())
+        .collect();
     let inputs = inputs
         .iter()
         .map(|input| input.as_one().map(checked_text_input))
@@ -80,6 +87,7 @@ pub(crate) fn checked_collection_method(statement: &Statement) -> Option<Collect
             receiver_index,
             method,
             inputs,
+            projected_inputs,
             result,
         }),
         start: statement.span.start,
@@ -95,6 +103,7 @@ pub(crate) fn declare_collection_method(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
 ) -> Result<(), String> {
     let container = selected_field_type(frame, slot, &call.fields, intrinsics)?;
     let storage = match call.receiver_index {
@@ -133,8 +142,15 @@ pub(crate) fn declare_collection_method(
     };
     if let Some(declaration) = declaration {
         let parameters = &declaration.parameters[1..];
-        for (&input, expected) in call.inputs.iter().zip(parameters) {
-            if lent_receiver && *expected == PlanType::StringRef {
+        let mut projected = call.projected_inputs.iter().peekable();
+        for (slot, (&input, expected)) in call.inputs.iter().zip(parameters).enumerate() {
+            if projected.peek().is_some_and(|input| input.parameter == slot) {
+                if let Some(input) = projected.next() {
+                    crate::frame_native_operands::declare_retained_operand(
+                        frame, input, expected, intrinsics, span, externals, effects,
+                    )?;
+                }
+            } else if lent_receiver && *expected == PlanType::StringRef {
                 if matches!(input, CheckedTextInput::Literal | CheckedTextInput::Frozen) {
                     externals.push(crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(span));
                 }

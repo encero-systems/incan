@@ -102,6 +102,8 @@ pub(crate) fn checked_operand(parameter: usize, argument: &Operand) -> Option<Na
                 Some((PlaceElem::Slice { .. }, prefix)) if read.fact != OwnershipFact::MutBorrow => {
                     (prefix, CheckedOperandAccess::Slice)
                 }
+                // A by-value boundary materializes the referent of a checked loan through its retained reference.
+                Some((PlaceElem::Deref, [])) if clone => (&[][..], CheckedOperandAccess::Direct),
                 _ if read.fact == OwnershipFact::Copy => return None,
                 _ => (read.place.projection.as_slice(), CheckedOperandAccess::Direct),
             };

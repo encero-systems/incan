@@ -5,14 +5,14 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, Body, Callee, Operand, OwnershipFact, Pattern, ReflectionOperation, Rvalue,
-    Statement, StatementKind,
+    AggregateKind, ArgumentElement, Body, Callee, Operand, OwnershipFact, Pattern, PlaceElem, ReflectionOperation,
+    Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{CloneCallFacts, OwnedCloneFacts, OwnedCloneKind};
 
 use crate::derived_methods::{clone_referent_type, is_derived_clone, owns_method};
-use crate::frame_collection_uses::{checked_collection_fields, declare_collection_copy, selected_field_type};
+use crate::frame_collection_uses::{checked_collection_fields_in, declare_collection_copy, selected_field_type};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::method_calls::{owner_fills_slot, owner_identity};
@@ -33,10 +33,25 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
         if read.place.projection.is_empty() && !can_own_nominal(body, local) {
             return;
         }
-        if let Some(fields) = checked_collection_fields(&read.place) {
+        let (prefix, tuple_slot) = match read.place.projection.split_last() {
+            Some((
+                PlaceElem::Field {
+                    name,
+                    canonical: None,
+                    structural: true,
+                },
+                prefix,
+            )) => {
+                let Ok(slot) = name.parse::<usize>() else { return };
+                (prefix, Some(slot))
+            }
+            _ => (read.place.projection.as_slice(), None),
+        };
+        if let Some(fields) = checked_collection_fields_in(prefix) {
             retain(OwnedCloneFacts {
                 local,
                 fields,
+                tuple_slot,
                 kind,
                 start,
             });
@@ -135,6 +150,7 @@ fn visit_payload_copies(
                 retain(OwnedCloneFacts {
                     local,
                     fields: Vec::new(),
+                    tuple_slot: None,
                     kind: OwnedCloneKind::Pattern,
                     start,
                 });
@@ -191,7 +207,17 @@ pub(crate) fn declare_owned_clone(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<Option<CalleeKind>, String> {
-    let storage = selected_field_type(frame, clone.local, &clone.fields, intrinsics)?;
+    let mut storage = selected_field_type(frame, clone.local, &clone.fields, intrinsics)?;
+    if let Some(slot) = clone.tuple_slot {
+        let tables = crate::models::PlaceTables {
+            constructors: &frame.program.constructors,
+            declarations: &frame.module.nominal_declarations,
+            enums: &frame.module.enum_declarations,
+            unions: frame.unions,
+            intrinsics,
+        };
+        storage = crate::models::field_step_type(tables, &storage, &PlaceElem::structural_field(slot.to_string()))?;
+    }
     if clone.kind == OwnedCloneKind::Pattern && declare_pattern_copy(&storage, span, externals)? {
         return Ok(None);
     }

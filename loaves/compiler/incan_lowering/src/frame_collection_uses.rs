@@ -499,7 +499,7 @@ pub(crate) fn declare_collection_call(
     }
     if let CollectionCallKind::Method(method) = &call.kind {
         return crate::frame_collection_methods::declare_collection_method(
-            frame, call.local, method, intrinsics, span, externals,
+            frame, call.local, method, intrinsics, span, externals, effects,
         );
     }
     if let CollectionCallKind::Read { fields, operation } = &call.kind {

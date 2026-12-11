@@ -111,6 +111,15 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub const BAKED_PAIR: FrozenList[tuple[str, str]] = [(\"a\", \"b\")]\n",
         "pub def baked_pair_count() -> int:\n    mut count = 0\n",
         "    for left, right in BAKED_PAIR:\n        count += len(left) + len(right)\n    return count\n",
+        "def observe_optional(value: Option[Snapshot]) -> int:\n",
+        "    match value:\n        Some(_) => return 1\n        None => return 0\n",
+        "pub def observe_narrowed(values: List[int]) -> int:\n",
+        "    value = wrap_snapshot(values)\n    if value is not None:\n        return observe_optional(value)\n    return 0\n",
+        "pub def checkpoint_reads(text: str, passes: int) -> str:\n",
+        "    mut result = \"\"\n    for index in range(passes):\n        if index < text.len():\n",
+        "            result += text[index] + text[index:index + 1]\n",
+        "    return result\n",
+        "pub def whitespace_parts(text: str) -> List[str]:\n    return text.split_whitespace()\n",
         "pub model DefaultInventory:\n    pub entries: Dict[str, bool] = {}\n",
         "pub def default_inventory() -> DefaultInventory:\n    return DefaultInventory()\n",
         "def named_source(value: int) -> int:\n    return value\n",
@@ -198,7 +207,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    assert len(value.values) >= 0\n    return result\n",
         "\npub def sum_nested(items: List[List[int]], index: int) -> int:\n    return sum_items(items[index])\n",
         "\n@derive(Clone)\npub model Label:\n    pub value: str\n",
+        "\n    pub def size(self) -> int:\n        return len(self.value)\n",
         "\n    pub def measure(self, item: Borrowed[Snapshot]) -> int:\n        return len(item.values)\n",
+        "\npub def indexed_receiver(labels: Dict[int, Label], key: int) -> int:\n",
+        "    return labels[key].size()\n",
         "\npub def indexed_method(label: Label, entries: Dict[int, Snapshot], key: int) -> int:\n",
         "    return label.measure(entries[key])\n",
         "\npub def label_error(result: Result[int, str], label: Label) -> Result[int, str]:\n",
@@ -229,6 +241,23 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "\npub def configure_counter(name: str) -> CounterConfig:\n    return CounterConfig(name=name)\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
+    let demands = incan_lowering::namespace_nominal_frames(&module);
+    use incan_frontend::typechecker::executable_frames::nominal_planning::{
+        decode_nominal_frames, encode_nominal_frames,
+    };
+    for demand in &demands {
+        let bytes = encode_nominal_frames(std::slice::from_ref(demand))
+            .map_err(|why| format!("encode nominal frame {}: {why}", demand.owner))?;
+        let decoded =
+            decode_nominal_frames(&bytes).map_err(|why| format!("decode nominal frame {}: {why}", demand.owner))?;
+        assert_eq!(decoded.as_slice(), std::slice::from_ref(demand));
+    }
+    let encoded = encode_nominal_frames(&demands).map_err(|why| format!("encode nominal frames: {why}"))?;
+    assert_eq!(
+        decode_nominal_frames(&encoded).map_err(|why| format!("decode nominal frames: {why}"))?,
+        demands
+    );
+
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
@@ -289,6 +318,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "incan_native_runtime::sorted_list",
         "incan_native_runtime::sum_int",
         "incan_native_runtime::frozen_list_text_items",
+        "incan_native_runtime::index_text_cached",
+        "incan_native_runtime::slice_text_cached",
+        "incan_native_runtime::length_text_cached",
+        "incan_native_runtime::split_whitespace_text",
         "incan_native_runtime::slice_text",
         "incan_std_primitives::strings::str_index",
         "incan_std_primitives::collections::dict_get",

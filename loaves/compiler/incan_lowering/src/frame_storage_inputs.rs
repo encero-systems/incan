@@ -1,7 +1,7 @@
 //! Project checked cursor and pair storage before a native frame opens its executable.
 
 use incan_semantics_core::body_ir::{Body, Operand, OwnershipFact, Rvalue, Statement, StatementKind};
-use internal_models_native::namespace_nominal_records::FrameStorageFacts;
+use internal_models_native::namespace_nominal_records::{FrameStorageFacts, TextLoopFacts};
 
 use crate::lists::is_builtin_iteration;
 use crate::pair_generators::observe_pair_slot;
@@ -11,6 +11,7 @@ use crate::pair_generators::observe_pair_slot;
 pub(crate) struct FrameStorageProjection {
     facts: FrameStorageFacts,
     moves: Vec<i64>,
+    text_loops: Vec<TextLoopFacts>,
 }
 
 impl FrameStorageProjection {
@@ -18,7 +19,7 @@ impl FrameStorageProjection {
     pub(crate) fn for_body(body: &Body) -> FrameStorageFacts {
         let mut storage = Self::default();
         let _: Result<(), std::convert::Infallible> = visit_frame_statements(&body.block.stmts, &mut |statement| {
-            storage.observe(body, &statement.kind);
+            storage.observe(body, statement);
             Ok(())
         });
         storage.finish()
@@ -35,9 +36,20 @@ impl FrameStorageProjection {
     }
 
     /// Observe one statement. Nested callables have their own storage and are visited separately.
-    pub(crate) fn observe(&mut self, body: &Body, kind: &StatementKind) {
-        self.observe_cursor(kind);
-        observe_pair_slot(body, kind, &mut self.facts.pairs);
+    pub(crate) fn observe(&mut self, body: &Body, statement: &Statement) {
+        self.observe_cursor(&statement.kind);
+        observe_pair_slot(body, &statement.kind, &mut self.facts.pairs);
+        if let StatementKind::Loop { body: region } = &statement.kind {
+            let mut roots = crate::text_positions::invariant_roots(region);
+            roots.retain(|&slot| crate::frame_text_reads::could_cache_string(body, slot));
+            if !roots.is_empty() {
+                self.text_loops.push(TextLoopFacts {
+                    scope: region.scope.0 as usize,
+                    start: statement.span.start,
+                    roots,
+                });
+            }
+        }
     }
 
     /// Record the builtin cursor's poll slot or checked move into it.
@@ -66,6 +78,10 @@ impl FrameStorageProjection {
     pub(crate) fn finish(mut self) -> FrameStorageFacts {
         self.moves.retain(|local| self.facts.polls.contains(local));
         self.facts.taking = self.moves;
+        if !self.text_loops.is_empty() {
+            self.text_loops.sort_by_key(|facts| (facts.scope, facts.start));
+            self.facts.text_loops = Some(std::sync::Arc::from(self.text_loops));
+        }
         self.facts
     }
 }

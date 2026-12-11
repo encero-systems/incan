@@ -23,8 +23,9 @@ pub(crate) fn boundary_payload_type(
     target: &PlanType,
     intrinsics: &[EnumDeclaration],
 ) -> Option<PlanType> {
-    if matches!(target, PlanType::Enum(owner, _) if is_carrier_index(*owner))
-        && let Some((_, option)) = crate::options::retained_carrier_layout(0, intrinsics, target)
+    if let PlanType::Enum(owner, _) | PlanType::EnumRef(owner, _) = target
+        && is_carrier_index(*owner)
+        && let Some(option) = intrinsics.get(table_position(carrier_position(*owner)))
         && option.carrier == Carrier::Option
         && let Some(some) = option.variants.get(1)
         && some.fields.as_slice() == std::slice::from_ref(source)

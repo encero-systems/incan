@@ -78,6 +78,7 @@ pub(crate) struct FrameDeclaration {
     signature_loans: Result<FrameSignatureLoans, String>,
     locals: Option<CheckedFrameLocals>,
     authored_storage: Option<FrameStorageFacts>,
+    text_loops: Option<Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
     native_effects: Vec<Callee>,
     rust_items: Vec<String>,
     required_methods: Vec<usize>,
@@ -119,6 +120,7 @@ struct FrameStart<'a> {
     initializing_decorator: Option<CanonicalSymbolId>,
     locals: Option<CheckedFrameLocals>,
     authored_storage: Option<FrameStorageFacts>,
+    text_loops: Option<Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
 }
 
 /// Build a concrete frame and retain its instance requests and lifted functions.
@@ -519,6 +521,7 @@ pub(crate) fn prepare_frame_declaration(
         signature_loans: prepare_signature_loans(body, program, module, unions, intrinsics, file, type_arguments),
         locals: None,
         authored_storage: None,
+        text_loops: None,
         native_effects: Vec::new(),
         rust_items: Vec::new(),
         required_methods: Vec::new(),
@@ -575,6 +578,7 @@ pub(crate) fn lower_frame_body(
         signature_loans,
         locals,
         authored_storage,
+        text_loops,
         native_effects: _,
         rust_items: _,
         required_methods: _,
@@ -593,6 +597,7 @@ pub(crate) fn lower_frame_body(
         initializing_decorator,
         locals,
         authored_storage,
+        text_loops,
     };
     let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
     if let Some(access) = direct_view_access(body) {
@@ -803,6 +808,7 @@ fn body_builder(
         ty,
         span: indexed_location(&start.line_starts, span, file),
     };
+    let mut text_loops = start.text_loops;
     let (locals, iteration_locals) = if let Some(CheckedFrameLocals { types, iteration, .. }) = start.locals {
         let spans = std::iter::once(&body.span).chain(body.locals.iter().map(|local| &local.span));
         (
@@ -828,6 +834,9 @@ fn body_builder(
             &storage,
             place_local,
         )?;
+        if text_loops.is_none() {
+            text_loops = storage.text_loops;
+        }
         (locals, storage.polls)
     };
     let module_identity = start.module_identity?;
@@ -847,6 +856,7 @@ fn body_builder(
         loops: Vec::new(),
         loop_owners: Vec::new(),
         text_positions: Vec::new(),
+        checked_text_loops: text_loops,
         in_unsafe_region: false,
         externals: Vec::new(),
         owned: Vec::new(),
@@ -1047,6 +1057,7 @@ fn frame_local_storage<T>(
         polls: iterators,
         taking,
         pairs,
+        ..
     } = storage;
     let mut locals = Vec::with_capacity(body.locals.len() + 1);
     locals.push(finish(return_type.clone(), &body.span));

@@ -30,6 +30,18 @@ pub(crate) struct CheckedTextHelper {
 
 const CHECKED_TEXT_HELPERS: &[CheckedTextHelper] = &[
     CheckedTextHelper {
+        operation: CheckedTextOperation::Predicate(StringMethodId::SplitWhitespace),
+        path: "incan_native_runtime::split_whitespace_text",
+        result: PlanType::List(ListLeaf::Str, 1),
+        parameters: 1,
+    },
+    CheckedTextHelper {
+        operation: CheckedTextOperation::Predicate(StringMethodId::ToString),
+        path: "incan_native_runtime::clone_text",
+        result: PlanType::String,
+        parameters: 1,
+    },
+    CheckedTextHelper {
         operation: CheckedTextOperation::Helper(HelperOp::StrConcat),
         path: "incan_native_runtime::concat_text",
         result: PlanType::String,
@@ -256,15 +268,9 @@ pub fn text_method(method: StringMethodId, receiver: &PlanType) -> Option<(&'sta
     if !matches!(receiver, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
         return None;
     }
-    match method {
-        StringMethodId::ToString => Some(("clone_text", PlanType::String)),
-        StringMethodId::SplitWhitespace => Some(("split_whitespace_text", PlanType::List(ListLeaf::Str, 1))),
-        _ => {
-            let selected = CheckedTextHelper::select(CheckedTextOperation::Predicate(method))?;
-            let name = selected.path.strip_prefix("incan_native_runtime::")?;
-            Some((name, selected.result.clone()))
-        }
-    }
+    let selected = CheckedTextHelper::select(CheckedTextOperation::Predicate(method))?;
+    let name = selected.path.strip_prefix("incan_native_runtime::")?;
+    Some((name, selected.result.clone()))
 }
 
 /// Emit one canonical borrowed-text call and retain its owned result for transfer or discard.
