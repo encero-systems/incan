@@ -86,12 +86,24 @@ pub(crate) fn declare_format_use(
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<Option<CalleeKind>, String> {
     let ty = selected_field_type(frame, usage.local, &usage.fields, intrinsics)?;
-    let debug = usage.style == FormatStyle::Debug;
-    if !debug && let Some(borrow) = crate::formatting::projected_collection_display(&ty, !usage.fields.is_empty()) {
+    declare_format_carrier(frame, ty, !usage.fields.is_empty(), usage.style, span, externals)
+}
+
+/// Use checked storage that has already been resolved at a native value boundary.
+pub(crate) fn declare_format_carrier(
+    frame: &FrameSelection<'_>,
+    ty: PlanType,
+    projected: bool,
+    style: FormatStyle,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<Option<CalleeKind>, String> {
+    let debug = style == FormatStyle::Debug;
+    if !debug && let Some(borrow) = crate::formatting::projected_collection_display(&ty, projected) {
         let carrier = if borrow { shared_receiver_type(ty)? } else { ty };
         return Ok(Some(CalleeKind::FormatValue(carrier, true)));
     }
-    if !debug && usage.fields.is_empty() {
+    if !debug && !projected {
         if crate::call_arguments::owned_collection(&ty) {
             return Ok(Some(CalleeKind::FormatValue(ty, true)));
         }
@@ -131,8 +143,8 @@ pub(crate) fn declare_format_use(
             });
             (native || derives_debug).then(|| PlanType::EnumRef(*owner, name.clone()))
         }
-        PlanType::Float if usage.style == FormatStyle::TypeParameterDisplay => Some(ty),
-        _ if usage.style == FormatStyle::TypeParameterDisplay && has_sized_numeric(&ty) => Some(ty),
+        PlanType::Float if style == FormatStyle::TypeParameterDisplay => Some(ty),
+        _ if style == FormatStyle::TypeParameterDisplay && has_sized_numeric(&ty) => Some(ty),
         _ if debug && has_sized_numeric(&ty) => Some(ty),
         PlanType::Int
         | PlanType::Float

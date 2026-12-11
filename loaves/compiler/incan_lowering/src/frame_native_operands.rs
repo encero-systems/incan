@@ -213,6 +213,27 @@ pub(crate) fn declare_retained_operand(
                 return Ok(());
             }
             let source = selected_field_type(frame, slot, &input.fields, intrinsics)?;
+            if *expected == PlanType::String
+                && matches!(
+                    source,
+                    PlanType::Model(..) | PlanType::ModelRef(..) | PlanType::Enum(..) | PlanType::EnumRef(..)
+                )
+            {
+                if let Some(kind) = crate::frame_format_uses::declare_format_carrier(
+                    frame,
+                    source,
+                    !input.fields.is_empty(),
+                    incan_semantics_core::body_ir::FormatStyle::Display,
+                    span,
+                    externals,
+                )? {
+                    effects.push(Callee {
+                        kind,
+                        span: span.clone(),
+                    });
+                }
+                return Ok(());
+            }
             let payload = boundary_payload_type(&source, expected, intrinsics);
             let expected = payload.as_ref().unwrap_or(expected);
             if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
