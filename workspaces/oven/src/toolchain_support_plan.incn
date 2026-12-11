@@ -26,7 +26,8 @@ pub def support_facets(repository: Path, rustc: str, packages: list[StandardPack
     roots = [package.root for package in packages] + [support_runtime(repository).0, derives.0]
     for root in roots:
         demand = LocalDemand(project=root, domain=DependencyDomain.Target, features=[], defaults=true)
-        for facet in session.facets(demand)?:
+        selected = session.compiled_root(demand)?
+        for facet in session.facets(selected)?:
             if not native_support_owner(native, facet.project)?:
                 continue
             retain_support_facet(facets, facet)?

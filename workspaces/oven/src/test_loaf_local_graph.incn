@@ -15,6 +15,8 @@ from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, Regi
 from rust_registry import bind_standard_registry_facets
 from scratch import scratch_directory
 from toolchain_native import retain_support_facet
+from toolchain import load_toolchain, rust_compiler
+from toolchain_support_plan import support_facets
 from error_text import intake_result, json_result
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract.declared_supply import RegistryOffer
@@ -50,6 +52,11 @@ pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Res
     for facet in local_facets(demand, configuration())?:
         if facet.project == path.0:
             assert facet.domain == DependencyDomain.Target, facet.key()
+    repository = io_result(Path("../..").resolve())?
+    support = support_facets(repository, rust_compiler(load_toolchain()?), [])?
+    derive_root = repository.joinpath("loaves/stdlib/derive/incan_derive").0
+    installed = [facet.domain for facet in support if facet.project == derive_root]
+    assert installed == [DependencyDomain.Host]
     return Ok(None)
 
 

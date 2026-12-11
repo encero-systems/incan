@@ -540,6 +540,10 @@ pub class LocalFacetSession:
             facets.append(choice.facet)
         return Ok(facets)
 
+    pub def compiled_root(self, demand: LocalDemand) -> Result[LocalDemand, str]:
+        """Select a production root's domain against this session's reconciled manifests."""
+        return demand.compiled_domain(self.reader)
+
     def selected_index(mut self, demand: LocalDemand) -> Result[int, str]:
         """Reuse only a structurally equal canonical demand, retaining each distinct feature/default choice once."""
         owner = demand.key()
@@ -568,8 +572,8 @@ pub def local_facets(
 ) -> Result[list[LocalFacet], str]:
     """Select explicit roots in one shared feature graph, retaining the caller's reconciled manifest reader."""
     clock = begin()
-    selected = root.compiled_domain(reader)?
     mut session = local_facet_session(configuration, substitutes, reader, issued)
+    selected = session.compiled_root(root)?
     facets = session.facets(selected, additional_roots)?
     mut domain = "target"
     if selected.domain == DependencyDomain.Host:
