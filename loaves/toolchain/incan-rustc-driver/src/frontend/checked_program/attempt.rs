@@ -620,6 +620,7 @@ struct ProgramBodies {
     package_versions: BTreeMap<String, String>,
     diagnostics: incan_semantics_core::executable_representation::ExecutableDiagnosticFacts,
     layout_admissions: incan_frontend::executable_resolution::LinkedLayoutAdmissions,
+    checked_callables: incan_frontend::executable_resolution::PublishedCallableRanges,
     reached_loaves: BTreeMap<String, Vec<Vec<CanonicalSymbolId>>>,
     namespace_planning: crate::frontend::namespace_preparation::SelectedNamespaces,
 }
@@ -681,6 +682,7 @@ impl ProgramBodies {
             package_versions,
             diagnostics: resolved.diagnostics,
             layout_admissions: resolved.layout_admissions,
+            checked_callables: resolved.checked_callables,
             reached_loaves: resolved.entries,
             namespace_planning: BTreeMap::new(),
         }
@@ -732,6 +734,7 @@ impl ProgramBodies {
             },
         )?;
         self.layout_admissions.extend(resolved.layout_admissions);
+        self.checked_callables = resolved.checked_callables;
         self.package_versions.extend(resolved.package_versions);
         self.diagnostics = resolved.diagnostics;
         self.reached_loaves = resolved.entries;
@@ -1003,6 +1006,7 @@ impl AttemptProducts {
                     package_versions: program.package_versions,
                     diagnostics: std::sync::Arc::new(program.diagnostics),
                     layout_admissions: program.layout_admissions,
+                    checked_callables: program.checked_callables,
                     package: package_identity.to_owned(),
                     layout_modules: Vec::new(),
                 },

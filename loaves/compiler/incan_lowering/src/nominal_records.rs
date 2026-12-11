@@ -80,6 +80,7 @@ pub struct RecordedLayouts {
     models: HashMap<CanonicalSymbolId, (String, String)>,
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
+    dependency_frames: HashMap<String, Arc<RecordedPlanFrames>>,
     pub(crate) executables: HashMap<String, crate::namespace_executable::NamespaceExecutableSources>,
     pub(crate) spool_installed: bool,
     dependencies: Option<Arc<dyn PlanDependencySource>>,
@@ -234,6 +235,31 @@ impl RecordedLayouts {
         )
     }
 
+    /// Install transferred Loaf declaration facts without assigning authored graph or instance-product identity.
+    pub fn install_dependency_frames(
+        &mut self,
+        module: &str,
+        nominals: Vec<NominalFrameFacts>,
+        executable: Arc<dyn crate::namespace_executable::NamespaceExecutableSource>,
+    ) -> Result<(), String> {
+        if self.frames.contains_key(module)
+            || self.dependency_frames.contains_key(module)
+            || self.executables.contains_key(module)
+        {
+            return Err("multiple executable authorities for one selected Loaf module".into());
+        }
+        self.dependency_frames.insert(
+            module.to_owned(),
+            Arc::new(RecordedPlanFrames::Produced {
+                frames: Vec::new(),
+                nominals,
+                revision: None,
+            }),
+        );
+        self.executables.entry(module.to_owned()).or_default().published = Some(executable);
+        Ok(())
+    }
+
     /// Record the layout witness, its specialization and version digests, of the model declared at `canonical`.
     pub fn record_model(&mut self, canonical: CanonicalSymbolId, witness: (String, String)) {
         self.models.insert(canonical, witness);
@@ -361,11 +387,11 @@ impl RecordedLayouts {
         body: &incan_semantics_core::body_ir::Body,
         role: CheckedBodyRole,
     ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
-        if self.frames.is_empty() || body.canonical.is_none() {
+        if (self.frames.is_empty() && self.dependency_frames.is_empty()) || body.canonical.is_none() {
             return Ok(None);
         }
         let owner = body_module_identity(body)?;
-        match self.frames.get(&owner) {
+        match self.frames.get(&owner).or_else(|| self.dependency_frames.get(&owner)) {
             Some(frames) => frames.nominal(body, role),
             None => Ok(None),
         }

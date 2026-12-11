@@ -840,6 +840,7 @@ mod tests {
                 package_versions: Default::default(),
                 diagnostics: Default::default(),
                 layout_admissions: Default::default(),
+                checked_callables: Default::default(),
                 package: String::new(),
                 layout_modules: Vec::new(),
             },
