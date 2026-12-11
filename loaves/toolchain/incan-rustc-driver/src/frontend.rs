@@ -35,8 +35,8 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod callable_crumb;
 mod callable_products;
-pub(crate) mod checked_program;
 pub(crate) mod checked_declaration_archive;
+pub(crate) mod checked_program;
 pub(crate) mod checked_unit_spool;
 mod declaration_validation;
 pub(crate) mod decoded_pages;

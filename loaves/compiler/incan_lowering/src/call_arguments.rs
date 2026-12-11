@@ -184,7 +184,14 @@ pub(crate) fn call_parameter_type(
     frame: CallFrame<'_>,
     parameter: &CallableParam,
 ) -> Result<PlanType, String> {
-    declare_call_parameter_type(&builder.program, frame, parameter, &builder.unions, &builder.intrinsics, &builder.file)
+    declare_call_parameter_type(
+        &builder.program,
+        frame,
+        parameter,
+        &builder.unions,
+        &builder.intrinsics,
+        &builder.file,
+    )
 }
 
 /// Determine an argument's exact native contract without opening the caller or callee's executable.

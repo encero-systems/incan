@@ -21,12 +21,12 @@ use crate::frame::{
     Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call,
     value_type,
 };
+use crate::frame_runtime::ScalarFormatter;
 use crate::list_methods::materialized_receiver;
 use crate::list_values::{element_read, value_operand};
 use crate::lists::{is_list, is_owned_list};
 use crate::model_construction::lower_string_field_assignment;
 use crate::model_values::{debug_model_operand, display_model_place};
-use crate::frame_runtime::ScalarFormatter;
 use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::option_tests::is_union_carrier;
 use crate::options::{clone_tuple_operand, format_carrier};
@@ -501,13 +501,7 @@ pub fn display_plan_value(
     }
     let formatter = ScalarFormatter::for_type(&ty).ok_or("unsupported Body IR display type")?;
     let result = temporary(builder, PlanType::String, span);
-    crate::frame::emit_declared_external(
-        builder,
-        formatter.declare(span),
-        vec![operand],
-        result.clone(),
-        span,
-    );
+    crate::frame::emit_declared_external(builder, formatter.declare(span), vec![operand], result.clone(), span);
     Ok(result)
 }
 

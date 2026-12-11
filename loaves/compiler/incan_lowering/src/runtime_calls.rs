@@ -268,7 +268,11 @@ fn scalar_display_type(body: &Body, value: &Operand) -> Option<PlanType> {
         Operand::Constant(Constant::RustItem(_, IncanType::Primitive(ty))) => primitive_type(ty).ok(),
         Operand::Place(read) if read.place.projection.is_empty() => {
             let local = read.place.local_id()?;
-            if body.params.iter().any(|parameter| parameter.local == local && !parameter.input_access.is_inferred()) {
+            if body
+                .params
+                .iter()
+                .any(|parameter| parameter.local == local && !parameter.input_access.is_inferred())
+            {
                 return None;
             }
             let IncanType::Primitive(ty) = &body.locals.get(local.index())?.ty else {
@@ -1006,7 +1010,11 @@ pub(crate) fn declare_compiled_runtime_frames(
     let mut linked = Vec::new();
     let mut positions = BTreeMap::<String, usize>::new();
     for external in std::mem::take(externals) {
-        if program.runtime.body_position(module, &program.body_indices, &external.path)?.is_some() {
+        if program
+            .runtime
+            .body_position(module, &program.body_indices, &external.path)?
+            .is_some()
+        {
             externals.push(external);
             continue;
         }
@@ -1055,11 +1063,17 @@ fn verify_runtime_adapter(
     signature: crate::OrdinaryFrameSignature<'_>,
 ) -> Result<(), String> {
     if parameters.len() != signature.parameters.len() || result != signature.return_type {
-        return Err(format!("invalid governed runtime adapter signature for {}", signature.name));
+        return Err(format!(
+            "invalid governed runtime adapter signature for {}",
+            signature.name
+        ));
     }
     for (retained, added) in parameters.iter().zip(signature.parameters) {
         if retained.ty != added.ty {
-            return Err(format!("invalid governed runtime adapter parameter for {}", signature.name));
+            return Err(format!(
+                "invalid governed runtime adapter parameter for {}",
+                signature.name
+            ));
         }
     }
     Ok(())

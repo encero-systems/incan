@@ -41,12 +41,18 @@ pub(crate) struct ScalarFormatter(&'static PlanType, &'static str);
 impl ScalarFormatter {
     /// Select the runtime primitive from the proven native carrier of the displayed value.
     pub(crate) fn for_type(ty: &PlanType) -> Option<Self> {
-        SCALAR_FORMATTERS.iter().find(|(carrier, _)| carrier == ty).map(|(ty, path)| Self(ty, path))
+        SCALAR_FORMATTERS
+            .iter()
+            .find(|(carrier, _)| carrier == ty)
+            .map(|(ty, path)| Self(ty, path))
     }
 
     /// Restore the same primitive from its checked runtime declaration fact.
     pub(crate) fn for_path(path: &str) -> Option<Self> {
-        SCALAR_FORMATTERS.iter().find(|(_, candidate)| *candidate == path).map(|(ty, path)| Self(ty, path))
+        SCALAR_FORMATTERS
+            .iter()
+            .find(|(_, candidate)| *candidate == path)
+            .map(|(ty, path)| Self(ty, path))
     }
 
     /// Lend the primitive's canonical facade or native lookup path.

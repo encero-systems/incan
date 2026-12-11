@@ -594,7 +594,9 @@ impl BorrowedCallableForwarder {
             PlanType::ExclusiveClosureRef(signature) => CalleeKind::CallExclusiveClosure(signature.clone()),
             _ => return Err("unsupported Body IR borrowing callable argument".into()),
         };
-        let (result, inputs) = signature.split_last().ok_or("invalid Body IR callable signature without result")?;
+        let (result, inputs) = signature
+            .split_last()
+            .ok_or("invalid Body IR callable signature without result")?;
         let mut parameters = Vec::with_capacity(signature.len());
         parameters.push(Parameter {
             name: "__incan_callable".into(),
@@ -611,7 +613,10 @@ impl BorrowedCallableForwarder {
             parameters,
             result: result.clone(),
             packed_type: PlanType::CallableArguments(closure_arguments(signature)?),
-            callee: Callee { kind, span: span.clone() },
+            callee: Callee {
+                kind,
+                span: span.clone(),
+            },
         })
     }
 
@@ -636,10 +641,19 @@ impl BorrowedCallableForwarder {
 
     /// Forward the declared inputs in their packed order without changing the source view's access.
     pub(crate) fn lower(self) -> Function {
-        let Self { name, parameters, result, packed_type, callee } = self;
+        let Self {
+            name,
+            parameters,
+            result,
+            packed_type,
+            callee,
+        } = self;
         let span = callee.span.clone();
         let mut locals = Vec::with_capacity(parameters.len() + 2);
-        locals.push(Local { ty: result.clone(), span: span.clone() });
+        locals.push(Local {
+            ty: result.clone(),
+            span: span.clone(),
+        });
         locals.extend(parameters.iter().map(|parameter| Local {
             ty: parameter.ty.clone(),
             span: span.clone(),
@@ -650,7 +664,10 @@ impl BorrowedCallableForwarder {
             .map(|(index, parameter)| forwarded_input(&parameter.ty, plan_index(index) + 2, &span))
             .collect();
         let packed = plan_index(locals.len());
-        locals.push(Local { ty: packed_type, span: span.clone() });
+        locals.push(Local {
+            ty: packed_type,
+            span: span.clone(),
+        });
         let pack = assign(plan_place(packed, &span), RvalueKind::Tuple(operands), &span);
         let source = plan_place(1, &span);
         let receiver = if exclusive_capture(&parameters[0].ty) {
@@ -659,8 +676,14 @@ impl BorrowedCallableForwarder {
             OperandKind::Copy(source)
         };
         let arguments = vec![
-            Operand { kind: receiver, span: span.clone() },
-            Operand { kind: OperandKind::Move(plan_place(packed, &span)), span: span.clone() },
+            Operand {
+                kind: receiver,
+                span: span.clone(),
+            },
+            Operand {
+                kind: OperandKind::Move(plan_place(packed, &span)),
+                span: span.clone(),
+            },
         ];
         let call = TerminatorKind::Call(callee, arguments, plan_place(0, &span), 1, Unwind::Continue);
         Function::new(

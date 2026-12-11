@@ -220,8 +220,7 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
             "incan.compiler.namespace-nominal-frames/7",
             format!(
                 "{},list<tuple<string,string,enum@b0e0f36c4c22,u64>>,{},list<tuple<u64,u64,string,u64,u64>>",
-                foreign,
-                "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean>>",
+                foreign, "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean>>",
             ),
         ),
     };

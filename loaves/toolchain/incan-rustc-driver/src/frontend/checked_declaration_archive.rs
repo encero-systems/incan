@@ -73,9 +73,12 @@ impl FrameAuthority {
     /// Rejoin only declaration metadata. The executable stays under its independently issued lease.
     fn restore(self, frame: &mut Body) {
         frame.nominal_instantiation = self.nominal_bindings;
-        frame.trait_default_instantiation = self
-            .default_receiver
-            .map(|(receiver_type, arguments)| TraitDefaultInstantiation { receiver_type, arguments });
+        frame.trait_default_instantiation =
+            self.default_receiver
+                .map(|(receiver_type, arguments)| TraitDefaultInstantiation {
+                    receiver_type,
+                    arguments,
+                });
         frame.native_attributes = self.attributes;
     }
 }
@@ -120,7 +123,11 @@ impl CheckedDeclarationArchive {
         let record = DeclarationRecord {
             source,
             declarations: &declarations,
-            scopes: scopes.values.iter().map(|(digest, bytes)| (digest.as_str(), bytes.as_slice())).collect(),
+            scopes: scopes
+                .values
+                .iter()
+                .map(|(digest, bytes)| (digest.as_str(), bytes.as_slice()))
+                .collect(),
             nominal,
             entrypoints: module.program_entrypoints,
             published: module.published_callables,
@@ -165,7 +172,10 @@ impl CheckedDeclarationArchive {
         let reader = EXECUTABLE_NAMESPACE.as_ref().map_err(Clone::clone)?;
         let namespace = decode_prepared_checked_projection(reader, record.declarations)?;
         let mut module = restore_graph_namespace_declarations(namespace, record.source, |digest| {
-            let scope = record.scopes.get(digest).ok_or("checked declaration scope is missing")?;
+            let scope = record
+                .scopes
+                .get(digest)
+                .ok_or("checked declaration scope is missing")?;
             open_graph_executable_scope(scope, record.source, digest).map_err(|why| why.to_string())
         })?;
         if module.module_id != self.module || module.executable_roles().count() != record.owner_facts.len() {
@@ -178,7 +188,10 @@ impl CheckedDeclarationArchive {
             authority.restore(frame);
         }
         for (position, mut frame, authority) in record.compiled_frames {
-            let callable = module.loaf_callables.get_mut(position).ok_or("compiled frame has no selected callable")?;
+            let callable = module
+                .loaf_callables
+                .get_mut(position)
+                .ok_or("compiled frame has no selected callable")?;
             if callable.declaration_frame.is_some() || frame.canonical.as_ref() != Some(&callable.canonical) {
                 return Err("compiled frame disagrees with its selected declaration".into());
             }

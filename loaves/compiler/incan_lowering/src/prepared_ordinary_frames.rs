@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    Callee, CalleeKind, EnumDeclaration, ExternalFunction, GenericEnumDeclaration, GenericLoan, GenericModelDeclaration,
-    ModelDeclaration, NativeAttribute, Parameter, Plan, PlanExport, PlanType, SourceSpan, StaticCell, ZipCarrier,
-    fold_carrier_positions, fold_native_type, source_span,
+    Callee, CalleeKind, EnumDeclaration, ExternalFunction, GenericEnumDeclaration, GenericLoan,
+    GenericModelDeclaration, ModelDeclaration, NativeAttribute, Parameter, Plan, PlanExport, PlanType, SourceSpan,
+    StaticCell, ZipCarrier, fold_carrier_positions, fold_native_type, source_span,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
@@ -15,8 +15,8 @@ use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
 use super::{
-    Finishing, GeneratedRoot, LibraryDeclarationInputs, LibraryDeclarations, PendingDeclarations,
-    PreparedLowering, UnitContinuation, prepared_lowering, refresh_runtime_inventory, selected_runtime_modules,
+    Finishing, GeneratedRoot, LibraryDeclarationInputs, LibraryDeclarations, PendingDeclarations, PreparedLowering,
+    UnitContinuation, prepared_lowering, refresh_runtime_inventory, selected_runtime_modules,
     validate_conversion_placement, validate_program_entry_selection,
 };
 use crate::async_::{BoxedFutureDeclaration, declare_async_entry, evaluator_name};
@@ -359,7 +359,9 @@ impl PreparedOrdinaryFrames {
         match Self::start(modules, inputs, entry, kind)? {
             CheckedDeclarationAttempt::Ready(ready) => Ok(*ready),
             CheckedDeclarationAttempt::NeedsRuntime(_, requests) => {
-                let path = requests.first().map_or("unknown provider", |request| request.path.as_str());
+                let path = requests
+                    .first()
+                    .map_or("unknown provider", |request| request.path.as_str());
                 Err(format!("checked declarations require a runtime continuation for {path}").into())
             }
         }
@@ -379,7 +381,14 @@ impl PreparedOrdinaryFrames {
         let mut pending = PendingDeclarations::default();
         let prepared = prepared_lowering(modules, &selected, false, Some(&mut pending))?;
         let owner_count = prepared.owners.len();
-        Self::settle(prepared, inputs, pending, RuntimeUsePrefix::default(), owner_count, kind)
+        Self::settle(
+            prepared,
+            inputs,
+            pending,
+            RuntimeUsePrefix::default(),
+            owner_count,
+            kind,
+        )
     }
 
     /// Reuse the settled ordinary prefix while a new runtime generation contributes its own declaration uses.
@@ -992,7 +1001,10 @@ impl PreparedOrdinaryFrames {
         let Some(input) = self.unbound_body_input(selected)? else {
             return Ok(None);
         };
-        let mut bindings = selected.runtime_inputs.iter().filter_map(|input| self.runtime.binding(input));
+        let mut bindings = selected
+            .runtime_inputs
+            .iter()
+            .filter_map(|input| self.runtime.binding(input));
         let Some(first) = bindings.next() else {
             return Ok(Some(input));
         };
@@ -1065,8 +1077,7 @@ impl PreparedOrdinaryFrames {
 
     /// Identify the checked owner of a generated helper before opening their shared executable.
     pub fn executable_owner(&self, position: usize) -> usize {
-        self
-            .pending
+        self.pending
             .get(position)
             .and_then(|frame| match &frame.declaration {
                 Some(OrdinaryRecipe::Lifted { owner, .. }) => Some(*owner),
@@ -1086,7 +1097,10 @@ impl PreparedOrdinaryFrames {
             let selected = runtime_selection(external);
             if self.runtime.binding(&selected).is_some() {
                 if !declared.contains(&selected) {
-                    return Err(format!("checked body selected an undeclared runtime binding `{}`", external.path));
+                    return Err(format!(
+                        "checked body selected an undeclared runtime binding `{}`",
+                        external.path
+                    ));
                 }
                 redirected = true;
             }
@@ -1096,7 +1110,9 @@ impl PreparedOrdinaryFrames {
             for helper in &mut product.3 {
                 self.runtime.redirect_owned(helper)?;
             }
-            product.1.retain(|external| self.runtime.binding(&runtime_selection(external)).is_none());
+            product
+                .1
+                .retain(|external| self.runtime.binding(&runtime_selection(external)).is_none());
         }
         Ok(())
     }

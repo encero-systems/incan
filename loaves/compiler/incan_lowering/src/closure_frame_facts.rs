@@ -34,7 +34,12 @@ impl Projection {
                     self.closures.push(closure);
                 }
             }
-            StatementKind::Call { destination, callee, args, .. } => {
+            StatementKind::Call {
+                destination,
+                callee,
+                args,
+                ..
+            } => {
                 if !self.live.is_empty()
                     && let Callee::Function(CallableTarget::Named(target)) = callee
                     && target.builtin.is_none()

@@ -26,8 +26,8 @@ use crate::checked_values::{builder_location, indexed_location, line_starts};
 use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
 use crate::closure_evaluator::{BorrowedArgumentFrame, LiftedDeclaration};
 use crate::closures::{
-    callable_signature, function_pointer_storage, local_representation, parameter_representation, return_representation,
-    validate_callable_representation,
+    callable_signature, function_pointer_storage, local_representation, parameter_representation,
+    return_representation, validate_callable_representation,
 };
 use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization};
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
@@ -297,7 +297,9 @@ impl<'a> FrameSelection<'a> {
                 declaration.helpers.extend(helpers);
                 final_carriers.insert(slot, carrier);
                 while arguments.peek().is_some_and(|argument| {
-                    sites.get(position + 1).is_none_or(|next| argument.statement < next.statement)
+                    sites
+                        .get(position + 1)
+                        .is_none_or(|next| argument.statement < next.statement)
                 }) {
                     let Some(argument) = arguments.next() else { break };
                     let source = sites
@@ -336,13 +338,21 @@ impl<'a> FrameSelection<'a> {
         if !target.type_parameters.is_empty() || parameter.input_access != IncanInputAccess::Inferred {
             return Ok(());
         }
-        let expected =
-            declare_call_parameter_type(self.program, target.into(), parameter, self.unions, intrinsics, self.file)?;
+        let expected = declare_call_parameter_type(
+            self.program,
+            target.into(),
+            parameter,
+            self.unions,
+            intrinsics,
+            self.file,
+        )?;
         let PlanType::ExclusiveClosure(signature) = expected else {
             return Ok(());
         };
-        if !matches!(carrier, PlanType::Closure(_) | PlanType::ExclusiveClosure(_) | PlanType::BorrowingClosure(_))
-            || callable_signature(carrier)? != signature
+        if !matches!(
+            carrier,
+            PlanType::Closure(_) | PlanType::ExclusiveClosure(_) | PlanType::BorrowingClosure(_)
+        ) || callable_signature(carrier)? != signature
         {
             return Ok(());
         }

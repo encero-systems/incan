@@ -31,8 +31,8 @@ pub(super) fn encode<Body: Deref<Target = Function>>(
     put_count(members.len(), &mut functions);
     for function in members {
         let function = function?;
-        let wire =
-            project_positioned_function(&function, &mut remap).map_err(|error| format!("{}: {error}", function.name))?;
+        let wire = project_positioned_function(&function, &mut remap)
+            .map_err(|error| format!("{}: {error}", function.name))?;
         writer.shape(profile.function, wire, &mut functions)?;
     }
 

@@ -249,12 +249,7 @@ fn prepare_frames(
     let receipt: CheckedFixtureReceipt = postcard::from_bytes(&receipt)?;
     let (module, nominal) = receipt.declarations.open(directory)?;
     let mut layouts = RecordedLayouts::default();
-    layouts.record_plan_frames(
-        module.module_id.path(),
-        Vec::new(),
-        nominal,
-        "test".into(),
-    )?;
+    layouts.record_plan_frames(module.module_id.path(), Vec::new(), nominal, "test".into())?;
     let mut admitted = layouts.clone();
     let source = receipt.executables.install(directory, &mut admitted)?;
     drop(admitted);

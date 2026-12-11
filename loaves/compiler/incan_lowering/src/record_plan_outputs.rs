@@ -350,7 +350,10 @@ fn publish_native_definitions<'a>(
             ),
             None => {
                 let function = functions.open(position)?;
-                ("content".to_owned(), vec!["plan-function".to_owned(), format!("{:?}", function.deref())])
+                (
+                    "content".to_owned(),
+                    vec!["plan-function".to_owned(), format!("{:?}", function.deref())],
+                )
             }
         };
         let digest =

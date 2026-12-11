@@ -56,7 +56,9 @@ fn compare_runtime_declaration_continuation(directory: &std::path::Path) -> Resu
     const FORMAT: &str = "incan_native_runtime::format_int";
     const FACADE: &str = "incan_native_runtime::println_text";
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
-    module.runtime_binding_scopes.push(("incan_native_runtime".into(), vec![FORMAT.into()]));
+    module
+        .runtime_binding_scopes
+        .push(("incan_native_runtime".into(), vec![FORMAT.into()]));
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
     let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
@@ -72,7 +74,10 @@ fn compare_runtime_declaration_continuation(directory: &std::path::Path) -> Resu
     let CheckedDeclarationAttempt::NeedsRuntime(continuation, requests) = before else {
         return Err("checked declaration attempt failed to suspend on its unresolved facade".into());
     };
-    assert_eq!(requests.iter().map(|request| request.path.as_str()).collect::<Vec<_>>(), [FACADE]);
+    assert_eq!(
+        requests.iter().map(|request| request.path.as_str()).collect::<Vec<_>>(),
+        [FACADE]
+    );
     module.runtime_binding_scopes[0].1.push(FACADE.into());
     let modules = [module];
     let resumed = continuation.resume(&RuntimeInputs {
@@ -104,7 +109,8 @@ fn compare_compiled_runtime_frame(directory: &std::path::Path) -> Result<(), Box
     let runtime_source = "pub def forward(value: Borrowed[str]) -> None:\n    pass\n";
     let producer = check_fixture_for(runtime_source, Some("incan_native_runtime"))?;
     let frame = producer.bodies.into_iter().find(|frame| frame.name == "forward");
-    let linked = frame.and_then(|frame| LoafCallable::from_owned_frame(Box::new(frame)))
+    let linked = frame
+        .and_then(|frame| LoafCallable::from_owned_frame(Box::new(frame)))
         .ok_or("missing compiled runtime frame declaration")?;
     let target = linked.item.clone();
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
@@ -130,12 +136,18 @@ fn compare_compiled_runtime_frame(directory: &std::path::Path) -> Result<(), Box
     assert!(tables.externals.iter().any(|external| external.path == target));
     assert!(tables.externals.iter().all(|external| external.path != FACADE));
     assert!(checked.owners().any(|owner| owner.ends_with("__runtime_frame")));
-    assert!(checked.owners().eq(placed.functions.iter().map(|frame| frame.name.as_str())));
+    assert!(
+        checked
+            .owners()
+            .eq(placed.functions.iter().map(|frame| frame.name.as_str()))
+    );
     for (position, expected) in placed.functions.iter().enumerate() {
         assert!(checked.body_input(position)?.is_some());
         let (function, mut externals, instances, helpers) = checked.lower(
             position,
-            NamespaceBodyDemand::OrdinaryFrame { page_miss: "declared runtime fixture" },
+            NamespaceBodyDemand::OrdinaryFrame {
+                page_miss: "declared runtime fixture",
+            },
         )?;
         assert!(instances.is_empty() && helpers.is_empty());
         let product = fold_native_product(function, &mut externals, tables.source_enums)?;

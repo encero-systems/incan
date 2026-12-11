@@ -148,11 +148,15 @@ impl NativeBodySource for CheckedBodyProvider {
             )
             .map_err(|reason| NativeBodyError::Lowering { owner, reason })?;
         if !frames.admits_instances(&instances) {
-            return Err("checked body selected a native instance outside its declared roster".to_owned().into());
+            return Err("checked body selected a native instance outside its declared roster"
+                .to_owned()
+                .into());
         }
         drop(frames);
         if !helpers.is_empty() {
-            return Err("checked body produced a helper outside its declared roster".to_owned().into());
+            return Err("checked body produced a helper outside its declared roster"
+                .to_owned()
+                .into());
         }
         let placed = fold_native_product(function, &mut externals, self.source_enums)?;
         for used in &externals {
@@ -161,11 +165,7 @@ impl NativeBodySource for CheckedBodyProvider {
                     && declared.return_type == used.return_type
                     && declared.type_arguments == used.type_arguments
             }) {
-                return Err(format!(
-                    "checked body selected an undeclared native dependency `{}`",
-                    used.path
-                )
-                .into());
+                return Err(format!("checked body selected an undeclared native dependency `{}`", used.path).into());
             }
         }
         Ok(placed.share_body())

@@ -136,7 +136,10 @@ fn native_session_compiles_the_same_checked_receipt_in_either_process() -> Resul
         String::from_utf8_lossy(&child.stderr),
     );
     assert!(checked == std::fs::read(directory.join("fresh").join(LIBRARY))?);
-    compare_interface_bytes(&report, &directory.join("fresh").join(LIBRARY).with_extension("interface"))?;
+    compare_interface_bytes(
+        &report,
+        &directory.join("fresh").join(LIBRARY).with_extension("interface"),
+    )?;
     Ok(())
 }
 

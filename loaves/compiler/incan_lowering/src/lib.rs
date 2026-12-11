@@ -460,7 +460,9 @@ pub fn publish_plan_records_from(
     admissions: &PlanAdmissions,
 ) -> Result<PublishedPlanAdmissions, LoweringError> {
     if !tables.functions.is_empty() {
-        return Err(LoweringError::Publication("native publication tables contain executable products".into()));
+        return Err(LoweringError::Publication(
+            "native publication tables contain executable products".into(),
+        ));
     }
     record_plan_outputs::publish_records_from_bodies(tables, bodies, products, report, admissions)
         .map_err(LoweringError::Publication)

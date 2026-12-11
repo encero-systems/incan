@@ -158,13 +158,18 @@ pub fn valid_interface_digest(value: &str) -> bool {
 
 /// Partition the assembled slots by source module. Restored slots come from the selected positioned module pages.
 pub fn interface_modules(plan: &Plan) -> BTreeMap<&str, Vec<(usize, &FunctionSlot)>> {
-    interface_module_positions(plan.functions.len(), |position| plan.functions[position].span.file.as_str())
-        .into_iter()
-        .map(|(source, positions)| {
-            let members = positions.into_iter().map(|position| (position, &plan.functions[position])).collect();
-            (source, members)
-        })
-        .collect()
+    interface_module_positions(plan.functions.len(), |position| {
+        plan.functions[position].span.file.as_str()
+    })
+    .into_iter()
+    .map(|(source, positions)| {
+        let members = positions
+            .into_iter()
+            .map(|position| (position, &plan.functions[position]))
+            .collect();
+        (source, members)
+    })
+    .collect()
 }
 
 /// Index module contributions from declaration-owned source files before opening any member product.

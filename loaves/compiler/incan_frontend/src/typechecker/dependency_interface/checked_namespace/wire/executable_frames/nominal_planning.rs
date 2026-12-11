@@ -124,7 +124,10 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             .closures
             .windows(2)
             .any(|pair| pair[0].statement >= pair[1].statement)
-        || demands.callable_arguments.windows(2).any(|pair| pair[0].statement > pair[1].statement)
+        || demands
+            .callable_arguments
+            .windows(2)
+            .any(|pair| pair[0].statement > pair[1].statement)
         || demands.callable_arguments.iter().any(|argument| {
             argument.source >= argument.statement
                 || demands
@@ -180,7 +183,13 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
     }
     if version.has_closures() {
         fields.push(Cell::List(demands.closures.iter().map(project_closure).collect()));
-        fields.push(Cell::List(demands.callable_arguments.iter().map(project_callable_argument).collect()));
+        fields.push(Cell::List(
+            demands
+                .callable_arguments
+                .iter()
+                .map(project_callable_argument)
+                .collect(),
+        ));
     }
     Ok(Cell::Tuple(fields))
 }
@@ -375,7 +384,10 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         };
         (
             rows.into_iter().map(restore_closure).collect::<Result<_, _>>()?,
-            arguments.into_iter().map(restore_callable_argument).collect::<Result<_, _>>()?,
+            arguments
+                .into_iter()
+                .map(restore_callable_argument)
+                .collect::<Result<_, _>>()?,
         )
     } else {
         (Vec::new(), Vec::new())

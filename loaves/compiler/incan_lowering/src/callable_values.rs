@@ -490,13 +490,7 @@ fn borrowed_callable_argument(
 ) -> Result<Operand, String> {
     let source = callable_object(builder, callable, signature, span)?;
     let capture = value_type(builder, &source)?;
-    let frame = BorrowedArgumentFrame::declare(
-        &builder.name,
-        &builder.helper_site_suffix(),
-        capture,
-        signature,
-        span,
-    )?;
+    let frame = BorrowedArgumentFrame::declare(&builder.name, &builder.helper_site_suffix(), capture, signature, span)?;
     synthesize(builder, frame.evaluator.lower());
     let environment = frame.constructor.lower();
     let constructor = environment.name.clone();
