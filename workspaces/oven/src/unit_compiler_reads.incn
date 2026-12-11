@@ -1,5 +1,6 @@
 """Inputs the compiler may read when a native request starts under a process grant."""
 
+from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from compiler_facts import rust_fact_files
 from loaf_sources import unit_source_files
@@ -14,8 +15,13 @@ pub def unit_compiler_reads(unit: UnitDescription, toolchain: Toolchain, descrip
     mut reads = unit_source_files(
         unit.source, unit.source_root, unit.project_root, unit.contract_models + unit.c_headers, ledger,
     )?
-    reads.extend([descriptor.0] + [loaf.dir for loaf in unit.loaves])
-    reads.extend(rust_fact_files(toolchain.rust_abi + unit.rust_abi))
+    reads.append(descriptor.0)
+    mut interfaces = toolchain.rust_abi + unit.rust_abi
+    for loaf in unit.loaves:
+        # A Bakery view can put the interface bytes behind a link out of its own directory.
+        reads.append(loaf.dir)
+        interfaces.append(Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib").0)
+    reads.extend(rust_fact_files(interfaces))
     if unit.graph_rust_cache != "":
         reads.append(unit.graph_rust_cache)
     if unit.graph_rust_slots != "":
