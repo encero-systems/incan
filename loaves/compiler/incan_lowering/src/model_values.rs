@@ -11,6 +11,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::callable_calls::lower_callable_result;
+use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_place;
 use crate::decls::{has_derive, library_item};
 use crate::element_places::{element_place_type, is_element_place};
@@ -20,6 +21,7 @@ use crate::layout_types::native_source_type;
 use crate::list_methods::materialized_receiver;
 use crate::options::carrier_layout;
 use crate::plan_indices::table_position;
+use crate::program_context::ProgramContext;
 use crate::sequence_builtins::text_argument;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::type_parameters::substitute;
@@ -137,8 +139,24 @@ fn compare_places(
     if ty != place_type(&builder.locals, &second) {
         return Err("unsupported Body IR distinct model comparison".into());
     }
+    let declaration = model_comparison_declaration(&builder.program, &ty, operator, span)?;
+    let arguments = vec![
+        borrow_model(builder, first, &ty, span)?,
+        borrow_model(builder, second, &ty, span)?,
+    ];
+    emit_instantiated_external(builder, declaration, arguments, destination)?;
+    Ok(true)
+}
+
+/// Use the same retained nominal trait witness and borrowed ABI for declaration and emission.
+pub(crate) fn model_comparison_declaration(
+    program: &ProgramContext,
+    ty: &PlanType,
+    operator: BinOp,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
     let name = comparison_name(operator)?;
-    let PlanType::Model(owner, _) = &ty else {
+    let PlanType::Model(owner, model_name) = ty else {
         return Err("unsupported Body IR model comparison carrier".into());
     };
     let equality = matches!(operator, BinOp::Eq | BinOp::Ne);
@@ -147,22 +165,24 @@ fn compare_places(
     } else {
         (DeriveId::PartialOrd, 5)
     };
-    let declaration = &builder.nominals()[table_position(*owner)];
+    let slot = table_position(*owner);
+    let declaration = &program.nominals[slot];
     if library_item(declaration).is_empty()
         && !has_derive(&declaration.derives, required)
-        && builder.program.comparison_functions[table_position(*owner)].len() < count
+        && program.comparison_functions[slot].len() < count
     {
         return Err(format!(
             "unsupported Body IR model comparison without derived {}",
             derives::as_str(required)
         ));
     }
-    let arguments = vec![
-        borrow_model(builder, first, &ty, span)?,
-        borrow_model(builder, second, &ty, span)?,
-    ];
-    model_call(builder, name, &ty, PlanType::Bool, arguments, destination, span)?;
-    Ok(true)
+    Ok(ExternalFunction {
+        path: format!("incan_native_runtime::{name}"),
+        type_arguments: vec![ty.clone()],
+        parameters: vec![PlanType::ModelRef(*owner, model_name.clone()); 2],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
 }
 
 /// Use native Rust comparison implementations or retained source derives and implementation frames.

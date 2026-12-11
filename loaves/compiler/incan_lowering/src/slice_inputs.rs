@@ -17,7 +17,7 @@ use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{ArgumentElement, BinOp, Operand as SourceOperand, Place as SourcePlace};
 
 use crate::call_arguments::call_argument_operand;
-use crate::calls::{emit_instantiated_external, instantiated_external_call};
+use crate::calls::emit_instantiated_external;
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, place_type, read_place, temporary, value_type};
 use crate::function_items::function_item_callee;
@@ -99,20 +99,27 @@ pub fn slice_comparison(
     if element != other {
         return Err("unsupported Body IR collection equality across different layouts".into());
     }
-    let slice = PlanType::NativeSlice(vec![element.clone()]);
-    let view = PlanType::SliceRef(vec![element]);
     let output = temporary(builder, PlanType::Bool, span);
-    instantiated_external_call(
+    emit_instantiated_external(
         builder,
-        comparison_trait_path(operator),
-        vec![slice.clone(), slice],
-        vec![view.clone(), view],
-        PlanType::Bool,
+        slice_comparison_declaration(operator, element, span),
         vec![left_view, right_view],
         output.clone(),
-        span,
     )?;
     Ok(read_place(output, false, span))
+}
+
+/// Declare both lifetime-bearing views of the same selected element type.
+pub(crate) fn slice_comparison_declaration(operator: BinOp, element: PlanType, span: &SourceSpan) -> ExternalFunction {
+    let slice = PlanType::NativeSlice(vec![element.clone()]);
+    let view = PlanType::SliceRef(vec![element]);
+    ExternalFunction {
+        path: comparison_trait_path(operator).into(),
+        type_arguments: vec![slice.clone(), slice],
+        parameters: vec![view.clone(), view],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    }
 }
 
 /// The frame place argument `index` reads when it reads a whole lent slice, found before any other route evaluates

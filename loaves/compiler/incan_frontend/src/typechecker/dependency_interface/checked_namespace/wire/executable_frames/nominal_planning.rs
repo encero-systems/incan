@@ -29,6 +29,17 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame.demands.collection_calls.iter().any(|call| {
+            matches!(
+                call.kind,
+                CollectionCallKind::Compare { .. }
+                    | CollectionCallKind::SequenceBuiltin { .. }
+                    | CollectionCallKind::FrozenSnapshot
+            )
+        })
+    }) {
+        NominalFrameVersion::SequenceOperations
+    } else if frames.iter().any(|frame| {
         !frame.demands.rust_items.is_empty()
             || frame
                 .demands
@@ -283,6 +294,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 } if invalid(slot))
                 || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
                     inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
+                || matches!(call.kind, CollectionCallKind::Compare { right, .. } if invalid(right))
                 || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
                     matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot)))
         })

@@ -13,7 +13,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 
 use crate::builtin_calls::{coerce_numeric_operand, validate_exact_float};
-use crate::builtins::{emit_power_operator, list_call, scalar_builtin};
+use crate::builtins::{emit_list_declaration, emit_power_operator, list_call, list_declaration, scalar_builtin};
 use crate::call_arguments::call_argument_operand;
 use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
@@ -113,59 +113,57 @@ pub fn lower_sequence_builtin(
         &place_type(&builder.locals, &receiver),
         "unsupported Body IR sequence builtin type",
     )?;
-    if depth != 1 && builtin == BuiltinFnId::Sum {
-        return Err("unsupported Body IR nested sequence builtin".into());
-    }
     if builtin == BuiltinFnId::Sorted && (leaf != ListLeaf::Float || depth != 1) {
         require_sort_order(builder, &list_element(&leaf, depth))?;
     }
     let reference = list_borrow(builder, receiver, false, span)?;
-    let borrowed = PlanType::ListRef(leaf.clone(), depth);
-    if builtin == BuiltinFnId::Sum {
-        let name = match leaf {
-            ListLeaf::Bool => "sum_bool",
-            ListLeaf::Int => "sum_int",
-            _ => return Err("unsupported Body IR builtin Sum element".into()),
-        };
-        let output = call_destination(builder, destination, PlanType::Int, span)?;
-        external_call(
-            builder,
-            &format!("incan_native_runtime::{name}"),
-            vec![borrowed],
-            PlanType::Int,
-            vec![reference],
-            output,
-            span,
-        );
-        return Ok(());
-    }
-    let result = PlanType::List(leaf.clone(), depth);
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    if leaf == ListLeaf::Float && depth == 1 {
+    let declaration = sequence_builtin_declaration(builtin, leaf, depth, span)?;
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+    if declaration.type_arguments.is_empty() {
         let local = output.local;
-        external_call(
-            builder,
-            "incan_native_runtime::sorted_float",
-            vec![borrowed],
-            result,
-            vec![reference],
-            output,
-            span,
-        );
-        builder.owned.push(local);
+        emit_declared_external(builder, declaration, vec![reference], output, span);
+        if builtin == BuiltinFnId::Sorted {
+            builder.owned.push(local);
+        }
     } else {
-        list_call(
-            builder,
-            "sorted_list",
-            list_element(&leaf, depth),
-            vec![borrowed],
-            result,
-            vec![reference],
-            output,
-            span,
-        );
+        emit_list_declaration(builder, declaration, vec![reference], output, span);
     }
     Ok(())
+}
+
+/// Select the sequence builtin's exact monomorphic or generic vector ABI.
+pub(crate) fn sequence_builtin_declaration(
+    builtin: BuiltinFnId,
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let borrowed = PlanType::ListRef(leaf.clone(), depth);
+    let result = PlanType::List(leaf.clone(), depth);
+    let (path, return_type) = match (builtin, &leaf, depth) {
+        (BuiltinFnId::Sum, ListLeaf::Bool, 1) => ("incan_native_runtime::sum_bool", PlanType::Int),
+        (BuiltinFnId::Sum, ListLeaf::Int, 1) => ("incan_native_runtime::sum_int", PlanType::Int),
+        (BuiltinFnId::Sum, _, 1) => return Err("unsupported Body IR builtin Sum element".into()),
+        (BuiltinFnId::Sum, _, _) => return Err("unsupported Body IR nested sequence builtin".into()),
+        (BuiltinFnId::Sorted, ListLeaf::Float, 1) => ("incan_native_runtime::sorted_float", result),
+        (BuiltinFnId::Sorted, _, _) => {
+            return Ok(list_declaration(
+                "sorted_list",
+                list_element(&leaf, depth),
+                vec![borrowed],
+                result,
+                span,
+            ));
+        }
+        _ => return Err("unsupported Body IR sequence builtin".into()),
+    };
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments: Vec::new(),
+        parameters: vec![borrowed],
+        return_type,
+        span: span.clone(),
+    })
 }
 
 /// Require retained native ordering for new model and compound sorting shapes.

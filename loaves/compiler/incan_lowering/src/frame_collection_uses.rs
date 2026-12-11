@@ -185,7 +185,7 @@ pub(crate) fn checked_collection_call<'a>(
             protocol,
         } if crate::lists::is_builtin_iteration(protocol) => {
             let cursor = whole_slot(&read.place)?;
-            if is_text_cursor(body, cursor) {
+            if is_text_cursor(body, cursor) || crate::frame_sequence_builtins::is_frozen_cursor(body, cursor) {
                 (
                     cursor,
                     CollectionCallKind::BorrowedCursor {
@@ -330,6 +330,36 @@ pub(crate) fn declare_collection_call(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
+    match &call.kind {
+        CollectionCallKind::Compare { right, comparison } => {
+            return crate::frame_comparisons::declare_comparison(
+                frame,
+                call.local,
+                *right,
+                comparison.operator(),
+                intrinsics,
+                span,
+                externals,
+            );
+        }
+        CollectionCallKind::SequenceBuiltin { fields, builtin } => {
+            return crate::frame_sequence_builtins::declare_sequence_builtin(
+                frame,
+                call.local,
+                fields,
+                builtin.builtin(),
+                intrinsics,
+                span,
+                externals,
+            );
+        }
+        CollectionCallKind::FrozenSnapshot => {
+            return crate::frame_sequence_builtins::declare_frozen_cursor(
+                frame, call.local, intrinsics, span, externals,
+            );
+        }
+        _ => {}
+    }
     if let CollectionCallKind::CarrierRead(read) = &call.kind {
         return crate::frame_carrier_methods::declare_carrier_read(
             frame, call.local, read, intrinsics, span, externals,
@@ -541,7 +571,7 @@ fn declare_slice_cursor(
 /// Declare the loan or owned item that the cursor actually reads from its selected storage.
 fn declare_borrowed_cursor(
     frame: &FrameSelection<'_>,
-    storage: PlanType,
+    mut storage: PlanType,
     item: usize,
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
@@ -552,6 +582,9 @@ fn declare_borrowed_cursor(
         externals.push(CollectionPoll::Length.declare(&characters, span)?);
         externals.push(CollectionPoll::Item(PlanType::String).declare(&characters, span)?);
         return Ok(());
+    }
+    if matches!(storage, PlanType::FrozenCollection(..)) {
+        storage = crate::list_iteration::frozen_list_snapshot_type(&storage)?;
     }
     if let Some(element) = slice_element(&storage) {
         let item_type = selected_local_type(frame, item, intrinsics)?;

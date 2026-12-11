@@ -4,9 +4,9 @@ use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
 use incan_semantics_core::body_ir::FormatStyle;
 use incan_semantics_core::encode_incan_symbol_identity;
 use internal_models_native::namespace_nominal_records::{
-    CarrierReadFacts, CheckedCollectionMethod, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts,
-    CollectionCallKind, CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion,
-    OwnedCloneFacts, OwnedCloneKind,
+    CarrierReadFacts, CheckedCollectionMethod, CheckedComparison, CheckedSequenceBuiltin, CheckedSequenceRead,
+    CheckedTextInput, CollectionCallFacts, CollectionCallKind, CollectionMethodFacts, ExternalUseOrder, FrameFieldRead,
+    FrameFormatFacts, NominalFrameVersion, OwnedCloneFacts, OwnedCloneKind,
 };
 
 use super::{Cell, Project, restore_identity};
@@ -70,6 +70,19 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::CarrierRead(ref read) => {
             20 + 2 * usize::from(!read.option) + usize::from(read.fallback.is_some())
         }
+        CollectionCallKind::Compare { comparison, .. } => match comparison {
+            CheckedComparison::Equal => 24,
+            CheckedComparison::Unequal => 25,
+            CheckedComparison::Less => 26,
+            CheckedComparison::LessEqual => 27,
+            CheckedComparison::Greater => 28,
+            CheckedComparison::GreaterEqual => 29,
+        },
+        CollectionCallKind::SequenceBuiltin { builtin, .. } => match builtin {
+            CheckedSequenceBuiltin::Sorted => 30,
+            CheckedSequenceBuiltin::Sum => 31,
+        },
+        CollectionCallKind::FrozenSnapshot => 32,
     };
     let mut row = vec![
         tag.project(),
@@ -86,7 +99,8 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::StoreField { fields, .. }
             | CollectionCallKind::BorrowedCursor { fields, .. }
             | CollectionCallKind::Read { fields, .. }
-            | CollectionCallKind::WriteIndex { fields, .. } => fields.as_slice(),
+            | CollectionCallKind::WriteIndex { fields, .. }
+            | CollectionCallKind::SequenceBuiltin { fields, .. } => fields.as_slice(),
             CollectionCallKind::Method(method) => method.fields.as_slice(),
             CollectionCallKind::CarrierRead(read) => read.fields.as_slice(),
             _ => &[],
@@ -97,6 +111,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         let item = match call.kind {
             CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. } => Some(item),
             CollectionCallKind::Method(ref method) => method.result,
+            CollectionCallKind::Compare { right, .. } => Some(right),
             _ => None,
         };
         row.push(item.project());
@@ -283,6 +298,26 @@ pub(super) fn restore_collection_call(
                 fallback,
             })
         }
+        24..=29 if version.has_sequence_operations() => CollectionCallKind::Compare {
+            right: item.take().ok_or("missing namespace right comparison slot")?,
+            comparison: match tag {
+                24 => CheckedComparison::Equal,
+                25 => CheckedComparison::Unequal,
+                26 => CheckedComparison::Less,
+                27 => CheckedComparison::LessEqual,
+                28 => CheckedComparison::Greater,
+                _ => CheckedComparison::GreaterEqual,
+            },
+        },
+        30..=31 if version.has_sequence_operations() => CollectionCallKind::SequenceBuiltin {
+            fields: std::mem::take(&mut selectors),
+            builtin: if tag == 30 {
+                CheckedSequenceBuiltin::Sorted
+            } else {
+                CheckedSequenceBuiltin::Sum
+            },
+        },
+        32 if version.has_sequence_operations() => CollectionCallKind::FrozenSnapshot,
         _ => return Err("unknown namespace list operation".into()),
     };
     if !selectors.is_empty() {
@@ -334,6 +369,9 @@ pub(super) fn restore_collection_call(
             | CollectionCallKind::Read { .. }
             | CollectionCallKind::Concatenate { .. }
             | CollectionCallKind::CarrierRead(_)
+            | CollectionCallKind::Compare { .. }
+            | CollectionCallKind::SequenceBuiltin { .. }
+            | CollectionCallKind::FrozenSnapshot
     ) && text_literal.is_some()
     {
         return Err("collection operation names a legacy text literal slot".into());

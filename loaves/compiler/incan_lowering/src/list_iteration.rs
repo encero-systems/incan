@@ -2,8 +2,8 @@
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
-    BinaryOp, Constant, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place, tuple_element_type,
+    BinaryOp, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind,
+    SourceSpan, TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, Constant as SourceConstant, IterProtocol, Operand as SourceOperand, OwnershipFact,
@@ -11,7 +11,7 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::builtins::list_call;
-use crate::calls::instantiated_external_call;
+use crate::calls::{emit_instantiated_external, instantiated_external_call};
 use crate::checked_values::scalar_place;
 use crate::collections::{collection_arguments, is_owned_collection};
 use crate::element_borrows::{mutable_element_place, shared_iteration_place, shared_list_element};
@@ -327,6 +327,15 @@ pub fn frozen_list_snapshot_type(ty: &PlanType) -> Result<PlanType, String> {
 /// Materialize an ordered owned snapshot, converting static text and bytes to their owned representations.
 pub fn frozen_list_snapshot(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
     let ty = value_type(builder, &value)?;
+    let declaration = frozen_list_snapshot_declaration(ty, span)?;
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    emit_instantiated_external(builder, declaration, vec![value], output.clone())?;
+    builder.owned.push(output.local);
+    Ok(output)
+}
+
+/// Declare the snapshot which converts a frozen iterable to the vector its consumers read.
+pub(crate) fn frozen_list_snapshot_declaration(ty: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
     let snapshot = frozen_list_snapshot_type(&ty)?;
     let PlanType::FrozenCollection(name, elements) = &ty else {
         return Err("unsupported Body IR nonfrozen snapshot".into());
@@ -343,19 +352,13 @@ pub fn frozen_list_snapshot(builder: &mut Builder, value: Operand, span: &Source
         ("FrozenDict", false) => "incan_native_runtime::frozen_dict_keys",
         _ => "incan_native_runtime::frozen_list_items",
     };
-    let output = temporary(builder, snapshot.clone(), span);
-    instantiated_external_call(
-        builder,
-        path,
-        elements.clone(),
-        vec![ty.clone()],
-        snapshot,
-        vec![value],
-        output.clone(),
-        span,
-    )?;
-    builder.owned.push(output.local);
-    Ok(output)
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments: elements.clone(),
+        parameters: vec![ty],
+        return_type: snapshot,
+        span: span.clone(),
+    })
 }
 
 /// Snapshot frozen source items or consume an owned generator once before constructing the canonical set.

@@ -54,7 +54,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     use std::sync::Arc;
 
     const SOURCE: &str = concat!(
-        "@derive(Clone)\npub model Snapshot:\n    pub values: List[int]\n\n",
+        "@derive(Clone, PartialEq)\npub model Snapshot:\n    pub values: List[int]\n\n",
         "pub def sum_items(items: List[int]) -> int:\n",
         "    mut total = 0\n    for item in items:\n        total += item\n    return total\n\n",
         "pub def set_item(mut items: Dict[str, int], key: str, value: int) -> None:\n",
@@ -85,6 +85,12 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def guarded_slot() -> int:\n    return SLOT_VALUE\n",
         "\npub def selected_snapshot(value: Option[Snapshot]) -> Snapshot:\n",
         "    return value.unwrap_or(Snapshot(values=[]))\n",
+        "\npub def different(left: Snapshot, right: Snapshot) -> bool:\n    return left != right\n",
+        "\npub def sort_values(values: List[int]) -> List[int]:\n    return sorted(values)\n",
+        "\npub def sum_values(values: List[int]) -> int:\n    return sum(values)\n",
+        "\npub const NAMES: FrozenList[str] = [\"one\", \"two\"]\n",
+        "\npub def frozen_count() -> int:\n    mut count = 0\n    for name in NAMES:\n        count += len(name)\n",
+        "    return count\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
@@ -115,6 +121,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "incan_native_runtime::split_default_text",
         "incan_native_runtime::text_items",
         "core::clone::Clone::clone",
+        "incan_native_runtime::unequal_model",
+        "incan_native_runtime::sorted_list",
+        "incan_native_runtime::sum_int",
+        "incan_native_runtime::frozen_list_text_items",
     ] {
         let expected = placed
             .externals

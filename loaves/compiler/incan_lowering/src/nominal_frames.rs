@@ -238,6 +238,17 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             if let Some(read) = crate::frame_carrier_methods::checked_carrier_read(statement) {
                 visit(DeclaredFrameInput::Collection(read), start);
             }
+            if let Some(comparison) = crate::frame_comparisons::checked_comparison(body, statement) {
+                visit(DeclaredFrameInput::Collection(comparison), start);
+            }
+            if let Some(builtin) = crate::frame_sequence_builtins::checked_sequence_builtin(statement) {
+                visit(DeclaredFrameInput::Collection(builtin), start);
+            }
+            if let Some(snapshot) =
+                crate::frame_sequence_builtins::checked_frozen_cursor(body, statement, &storage.polls)
+            {
+                visit(DeclaredFrameInput::Collection(snapshot), start);
+            }
             crate::frame_sequence_reads::visit_sequence_reads(body, statement, |read| {
                 visit(DeclaredFrameInput::Collection(read), start);
             });
