@@ -45,7 +45,15 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| !frame.demands.static_writes.is_empty()) {
+    let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .collection_calls
+            .iter()
+            .any(|call| matches!(call.kind, CollectionCallKind::ProjectedCompare { .. }))
+    }) {
+        NominalFrameVersion::ProjectedComparisons
+    } else if frames.iter().any(|frame| !frame.demands.static_writes.is_empty()) {
         NominalFrameVersion::StaticFieldWrites
     } else if frames.iter().any(|frame| has_indexed_fields(&frame.demands)) {
         NominalFrameVersion::IndexedFields
@@ -425,7 +433,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 } if invalid(slot))
                 || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
                     inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
-                || matches!(call.kind, CollectionCallKind::Compare { right, .. } if invalid(right))
+                || matches!(call.kind, CollectionCallKind::Compare { right, .. } | CollectionCallKind::ProjectedCompare { right, .. } if invalid(right))
                 || matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
                     if entries.iter().flat_map(|entry| entry.operands()).any(invalid_operand))
                 || matches!(&call.kind, CollectionCallKind::IndexedFieldValue { source, .. }

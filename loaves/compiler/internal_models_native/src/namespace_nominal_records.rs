@@ -60,6 +60,7 @@ const AGGREGATE_SPREAD_FRAME_VERSION: &[u8] = b"NSNT\x22";
 const ENUMERATION_AND_SNAPSHOT_FRAME_VERSION: &[u8] = b"NSNT\x23";
 const INDEXED_FIELDS_FRAME_VERSION: &[u8] = b"NSNT\x24";
 const STATIC_WRITES_FRAME_VERSION: &[u8] = b"NSNT\x25";
+const PROJECTED_COMPARE_FRAME_VERSION: &[u8] = b"NSNT\x26";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -477,6 +478,15 @@ pub enum CollectionCallKind {
         /// One of the checked equality or ordering operations.
         comparison: CheckedComparison,
     },
+    /// Compare two checked places selected through canonical field paths.
+    ProjectedCompare {
+        /// Closed right-operand slot.
+        right: usize,
+        /// One of the checked equality or ordering operations.
+        comparison: CheckedComparison,
+        /// Canonical field paths relative to the two checked operands.
+        fields: [Vec<FrameFieldRead>; 2],
+    },
     /// Read a checked indexed field when assigning or returning its selected value.
     IndexedFieldValue {
         /// The selected field projection and its source storage.
@@ -759,6 +769,8 @@ pub enum NominalFrameVersion {
     IndexedFields,
     /// Additionally admits exclusive replacements of checked static fields.
     StaticFieldWrites,
+    /// Typed comparison operands reached through checked nominal fields.
+    ProjectedComparisons,
 }
 
 impl NominalFrameVersion {
@@ -925,6 +937,11 @@ impl NominalFrameVersion {
         self >= Self::StaticFieldWrites
     }
 
+    /// Whether a comparison can retain both canonical operand paths.
+    pub fn has_projected_comparisons(self) -> bool {
+        self >= Self::ProjectedComparisons
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -1039,6 +1056,12 @@ impl NominalFrameVersion {
             Self::StaticFieldWrites => {
                 prepared_schema!(StaticFieldWrites, "namespace nominal frames with static field writers")
             }
+            Self::ProjectedComparisons => {
+                prepared_schema!(
+                    ProjectedComparisons,
+                    "namespace nominal frames with projected comparisons"
+                )
+            }
         }
     }
 
@@ -1079,6 +1102,7 @@ impl NominalFrameVersion {
             Self::EnumerationAndSnapshot => ENUMERATION_AND_SNAPSHOT_FRAME_VERSION,
             Self::IndexedFields => INDEXED_FIELDS_FRAME_VERSION,
             Self::StaticFieldWrites => STATIC_WRITES_FRAME_VERSION,
+            Self::ProjectedComparisons => PROJECTED_COMPARE_FRAME_VERSION,
         }
     }
 }
@@ -1099,7 +1123,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_WRITES_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(PROJECTED_COMPARE_FRAME_VERSION) {
+        (NominalFrameVersion::ProjectedComparisons, row)
+    } else if let Some(row) = encoded.strip_prefix(STATIC_WRITES_FRAME_VERSION) {
         (NominalFrameVersion::StaticFieldWrites, row)
     } else if let Some(row) = encoded.strip_prefix(INDEXED_FIELDS_FRAME_VERSION) {
         (NominalFrameVersion::IndexedFields, row)

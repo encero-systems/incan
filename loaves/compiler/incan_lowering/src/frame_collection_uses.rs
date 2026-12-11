@@ -362,8 +362,21 @@ pub(crate) fn declare_collection_call(
         CollectionCallKind::Compare { right, comparison } => {
             return crate::frame_comparisons::declare_comparison(
                 frame,
-                call.local,
-                *right,
+                [(call.local, &[]), (*right, &[])],
+                comparison.operator(),
+                intrinsics,
+                span,
+                externals,
+            );
+        }
+        CollectionCallKind::ProjectedCompare {
+            right,
+            comparison,
+            fields,
+        } => {
+            return crate::frame_comparisons::declare_comparison(
+                frame,
+                [(call.local, &fields[0]), (*right, &fields[1])],
                 comparison.operator(),
                 intrinsics,
                 span,

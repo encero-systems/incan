@@ -79,14 +79,8 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::CarrierRead(ref read) => {
             20 + 2 * usize::from(!read.option) + usize::from(read.fallback.is_some())
         }
-        CollectionCallKind::Compare { comparison, .. } => match comparison {
-            CheckedComparison::Equal => 24,
-            CheckedComparison::Unequal => 25,
-            CheckedComparison::Less => 26,
-            CheckedComparison::LessEqual => 27,
-            CheckedComparison::Greater => 28,
-            CheckedComparison::GreaterEqual => 29,
-        },
+        CollectionCallKind::Compare { comparison, .. } => 24 + comparison_tag(comparison),
+        CollectionCallKind::ProjectedCompare { comparison, .. } => 42 + comparison_tag(comparison),
         CollectionCallKind::SequenceBuiltin { builtin, .. } => match builtin {
             CheckedSequenceBuiltin::Sorted => 30,
             CheckedSequenceBuiltin::Sum => 31,
@@ -131,7 +125,9 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         let item = match call.kind {
             CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. } => Some(item),
             CollectionCallKind::Method(ref method) => method.result,
-            CollectionCallKind::Compare { right, .. } => Some(right),
+            CollectionCallKind::Compare { right, .. } | CollectionCallKind::ProjectedCompare { right, .. } => {
+                Some(right)
+            }
             _ => None,
         };
         row.push(item.project());
@@ -198,7 +194,60 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         };
         row.push(spread_entries::project(entries, version));
     }
+    if version.has_projected_comparisons() {
+        row.push(match &call.kind {
+            CollectionCallKind::ProjectedCompare {
+                fields: [left, right], ..
+            } => Cell::Some(Box::new(Cell::Tuple(vec![project_fields(left), project_fields(right)]))),
+            _ => Cell::None,
+        });
+    }
     Cell::Tuple(row)
+}
+
+/// Use one stable ordering for both whole-slot and projected comparison tags.
+fn comparison_tag(comparison: CheckedComparison) -> usize {
+    match comparison {
+        CheckedComparison::Equal => 0,
+        CheckedComparison::Unequal => 1,
+        CheckedComparison::Less => 2,
+        CheckedComparison::LessEqual => 3,
+        CheckedComparison::Greater => 4,
+        CheckedComparison::GreaterEqual => 5,
+    }
+}
+
+/// Recover a checked operation from the offset of its assigned tag.
+fn restore_comparison(offset: usize) -> Result<CheckedComparison, String> {
+    match offset {
+        0 => Ok(CheckedComparison::Equal),
+        1 => Ok(CheckedComparison::Unequal),
+        2 => Ok(CheckedComparison::Less),
+        3 => Ok(CheckedComparison::LessEqual),
+        4 => Ok(CheckedComparison::Greater),
+        5 => Ok(CheckedComparison::GreaterEqual),
+        _ => Err("invalid namespace comparison operation".into()),
+    }
+}
+
+/// Restore both canonical paths before a projected comparison consumes them.
+fn restore_comparison_fields(field: Cell) -> Result<Option<[Vec<FrameFieldRead>; 2]>, String> {
+    let pair = match field {
+        Cell::None => return Ok(None),
+        Cell::Some(pair) => pair,
+        _ => return Err("invalid namespace comparison fields".into()),
+    };
+    let Cell::Tuple(fields) = *pair else {
+        return Err("invalid namespace comparison fields".into());
+    };
+    let [left, right] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace comparison operand arity")?;
+    let fields = [restore_fields(left)?, restore_fields(right)?];
+    if fields.iter().all(Vec::is_empty) {
+        return Err("namespace projected comparison lacks a projection".into());
+    }
+    Ok(Some(fields))
 }
 
 /// Restore the checked collection operation before placing its type and runtime signature.
@@ -208,6 +257,11 @@ pub(super) fn restore_collection_call(
 ) -> Result<CollectionCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
+    };
+    let mut comparison_fields = if version.has_projected_comparisons() {
+        restore_comparison_fields(fields.pop().ok_or("missing namespace comparison fields")?)?
+    } else {
+        None
     };
     let mut entries = if version.has_aggregate_spread() {
         spread_entries::restore(fields.pop().ok_or("missing namespace spread entries")?, version)?
@@ -355,14 +409,7 @@ pub(super) fn restore_collection_call(
         }
         24..=29 if version.has_sequence_operations() => CollectionCallKind::Compare {
             right: item.take().ok_or("missing namespace right comparison slot")?,
-            comparison: match tag {
-                24 => CheckedComparison::Equal,
-                25 => CheckedComparison::Unequal,
-                26 => CheckedComparison::Less,
-                27 => CheckedComparison::LessEqual,
-                28 => CheckedComparison::Greater,
-                _ => CheckedComparison::GreaterEqual,
-            },
+            comparison: restore_comparison(tag - 24)?,
         },
         30..=31 if version.has_sequence_operations() => CollectionCallKind::SequenceBuiltin {
             fields: std::mem::take(&mut selectors),
@@ -435,8 +482,18 @@ pub(super) fn restore_collection_call(
                 returned: tag == 41,
             }
         }
+        42..=47 if version.has_projected_comparisons() => CollectionCallKind::ProjectedCompare {
+            right: item.take().ok_or("missing namespace right comparison slot")?,
+            comparison: restore_comparison(tag - 42)?,
+            fields: comparison_fields
+                .take()
+                .ok_or("missing namespace comparison operand projections")?,
+        },
         _ => return Err("unknown namespace list operation".into()),
     };
+    if comparison_fields.is_some() {
+        return Err("unexpected namespace comparison operand projections".into());
+    }
     if !selectors.is_empty() {
         return Err("unexpected namespace list field selections".into());
     }
@@ -495,6 +552,7 @@ pub(super) fn restore_collection_call(
             | CollectionCallKind::CarrierWrite { .. }
             | CollectionCallKind::SpreadLiteral { .. }
             | CollectionCallKind::Compare { .. }
+            | CollectionCallKind::ProjectedCompare { .. }
             | CollectionCallKind::SequenceBuiltin { .. }
             | CollectionCallKind::FrozenSnapshot
     ) && text_literal.is_some()

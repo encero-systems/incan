@@ -70,6 +70,9 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
             ",list<tuple<u64,option<{projected_operand}>,option<{projected_operand}>>>"
         ));
     }
+    if selected.has_projected_comparisons() {
+        method_tail.push_str(",option<tuple<list<tuple<string,string>>,list<tuple<string,string>>>>");
+    }
     let method_access = format!(
         concat!(
             "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
@@ -189,9 +192,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::AggregateSpread
         | NominalFrameVersion::EnumerationAndSnapshot
         | NominalFrameVersion::IndexedFields
-        | NominalFrameVersion::StaticFieldWrites => (
+        | NominalFrameVersion::StaticFieldWrites
+        | NominalFrameVersion::ProjectedComparisons => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
+                NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

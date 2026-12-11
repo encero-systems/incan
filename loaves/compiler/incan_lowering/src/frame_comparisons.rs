@@ -3,17 +3,18 @@
 use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{BinOp, Body, Operand, Rvalue, Statement, StatementKind};
-use internal_models_native::namespace_nominal_records::{CheckedComparison, CollectionCallFacts, CollectionCallKind};
+use internal_models_native::namespace_nominal_records::{
+    CheckedComparison, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
+};
 
 use crate::equality::{collection_equality_declaration, equality_shape};
-use crate::frame_collection_uses::selected_field_type;
+use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
 use crate::function_frames::FrameSelection;
 use crate::lists::{list_element, list_shape};
-use crate::nominal_frames::whole_slot;
 use crate::operand_borrows::list_slice_declaration;
 use crate::slice_inputs::{slice_comparison_declaration, slice_element};
 
-/// Lend both checked local operands of a comparison that can use a native value contract.
+/// Retain canonical operand paths before closing the comparison through the native value contract.
 pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<CollectionCallFacts> {
     let StatementKind::Assign {
         rvalue: Rvalue::BinaryOp(operator, Operand::Place(left), Operand::Place(right)),
@@ -23,8 +24,12 @@ pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<C
         return None;
     };
     let comparison = CheckedComparison::from_operator(*operator)?;
-    let left = whole_slot(&left.place)?;
-    let right = whole_slot(&right.place)?;
+    let fields = [
+        checked_collection_fields(&left.place)?,
+        checked_collection_fields(&right.place)?,
+    ];
+    let left = left.place.local_id()?.index();
+    let right = right.place.local_id()?.index();
     if [left, right].into_iter().any(|slot| {
         !body.locals.get(slot).is_some_and(|local| {
             matches!(
@@ -40,9 +45,18 @@ pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<C
     }) {
         return None;
     }
+    let kind = if fields.iter().all(Vec::is_empty) {
+        CollectionCallKind::Compare { right, comparison }
+    } else {
+        CollectionCallKind::ProjectedCompare {
+            right,
+            comparison,
+            fields,
+        }
+    };
     Some(CollectionCallFacts {
         local: left,
-        kind: CollectionCallKind::Compare { right, comparison },
+        kind,
         text_literal: None,
         start: statement.span.start,
     })
@@ -51,15 +65,15 @@ pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<C
 /// Use both closed carriers to choose a model, sequence, or hash comparison contract.
 pub(crate) fn declare_comparison(
     frame: &FrameSelection<'_>,
-    left: usize,
-    right: usize,
+    inputs: [(usize, &[FrameFieldRead]); 2],
     operator: BinOp,
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
-    let left = comparison_storage(selected_field_type(frame, left, &[], intrinsics)?);
-    let right = comparison_storage(selected_field_type(frame, right, &[], intrinsics)?);
+    let [(left, left_fields), (right, right_fields)] = inputs;
+    let left = comparison_storage(selected_field_type(frame, left, left_fields, intrinsics)?);
+    let right = comparison_storage(selected_field_type(frame, right, right_fields, intrinsics)?);
     if left == right && matches!(left, PlanType::Model(..)) {
         externals.push(crate::model_values::model_comparison_declaration(
             frame.program,
