@@ -1,12 +1,15 @@
 //! Declare operand preparation from a retained Rust call's exact signature and checked source storage.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, Operand, OwnershipFact};
-use internal_models_native::namespace_nominal_records::{CheckedTextInput, NativeOperandFacts, OwnedCloneKind};
+use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, Constant, Operand, OwnershipFact, PlaceElem};
+use internal_models_native::namespace_nominal_records::{
+    CheckedOperandAccess, CheckedTextInput, NativeOperandFacts, OwnedCloneKind,
+};
 
 use crate::call_arguments::owned_collection;
+use crate::frame_argument_reads::{ArgumentRead, declare_argument_read};
 use crate::frame_collection_uses::{
-    checked_collection_fields, checked_text_input, declare_collection_copy, declare_text_input, selected_field_type,
+    checked_collection_fields_in, checked_text_input, declare_collection_copy, declare_text_input, selected_field_type,
 };
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
@@ -34,24 +37,51 @@ pub(crate) fn checked_native_operands(
 
 /// Lend a literal or canonical storage path and its checked copy authority to one typed boundary.
 pub(crate) fn checked_operand(parameter: usize, argument: &Operand) -> Option<NativeOperandFacts> {
-    let (value, fields) = match argument {
+    let (value, fields, access) = match argument {
         Operand::Place(read) => {
-            if matches!(read.fact, OwnershipFact::Copy | OwnershipFact::Unknown) {
+            if read.fact == OwnershipFact::Unknown {
                 return None;
             }
             let slot = read.place.local_id()?.index();
             let clone = matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow);
+            let (prefix, access) = match read.place.projection.split_last() {
+                Some((PlaceElem::Index(_), [])) if read.fact == OwnershipFact::Move && read.last_use => {
+                    // A final taking cursor must settle whether this slot still owns its vector.
+                    return None;
+                }
+                Some((PlaceElem::Index(key), prefix)) if read.fact != OwnershipFact::MutBorrow => (
+                    prefix,
+                    CheckedOperandAccess::Index {
+                        key: checked_text_input(key),
+                        borrowed: read.fact == OwnershipFact::Borrow,
+                    },
+                ),
+                Some((PlaceElem::Slice { .. }, prefix)) if read.fact != OwnershipFact::MutBorrow => {
+                    (prefix, CheckedOperandAccess::Slice)
+                }
+                _ if read.fact == OwnershipFact::Copy => return None,
+                _ => (read.place.projection.as_slice(), CheckedOperandAccess::Direct),
+            };
             (
                 CheckedTextInput::Local { slot, clone },
-                checked_collection_fields(&read.place)?,
+                checked_collection_fields_in(prefix)?,
+                access,
             )
         }
-        _ => (checked_text_input(argument), Vec::new()),
+        Operand::Constant(Constant::Bytes(bytes)) => (
+            CheckedTextInput::Other,
+            Vec::new(),
+            CheckedOperandAccess::BytesLiteral {
+                nonempty: !bytes.is_empty(),
+            },
+        ),
+        _ => (checked_text_input(argument), Vec::new(), CheckedOperandAccess::Direct),
     };
-    (value != CheckedTextInput::Other).then_some(NativeOperandFacts {
+    (value != CheckedTextInput::Other || access != CheckedOperandAccess::Direct).then_some(NativeOperandFacts {
         parameter,
         value,
         fields,
+        access,
     })
 }
 
@@ -84,12 +114,40 @@ pub(crate) fn declare_retained_operand(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<(), String> {
+    if let CheckedOperandAccess::BytesLiteral { nonempty } = input.access {
+        let vector = crate::bytes_plan::empty_bytes_declaration(span);
+        let source = vector.return_type.clone();
+        externals.push(vector);
+        if nonempty {
+            externals.push(crate::bytes_plan::append_byte_declaration(span));
+        }
+        return declare_stored_operand(false, &source, expected, span, externals);
+    }
     match input.value {
         CheckedTextInput::Other => Ok(()),
         CheckedTextInput::Literal | CheckedTextInput::Frozen => {
             declare_literal_operand(frame, input.value, expected, intrinsics, span, externals)
         }
         CheckedTextInput::Local { slot, clone } => {
+            if input.access != CheckedOperandAccess::Direct {
+                let read = declare_argument_read(
+                    frame,
+                    slot,
+                    input,
+                    input.access,
+                    expected,
+                    intrinsics,
+                    span,
+                    externals,
+                    effects,
+                )?;
+                return match read {
+                    ArgumentRead::Owned(source) | ArgumentRead::Shared(source) => {
+                        declare_stored_operand(false, &source, expected, span, externals)
+                    }
+                    ArgumentRead::Unselected => Ok(()),
+                };
+            }
             if !owned_collection(expected)
                 && !matches!(
                     expected,

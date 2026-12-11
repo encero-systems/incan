@@ -2,14 +2,14 @@
 
 use incan_lang::lang::types::collections::{self as collection_types, CollectionTypeId};
 use incan_mir_plan_native::{
-    FieldProjection, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
-    place as plan_place,
+    ExternalFunction, FieldProjection, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
+    assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace, PlaceElem,
 };
 
-use crate::calls::instantiated_external_call;
+use crate::calls::{emit_instantiated_external, instantiated_external_call};
 use crate::checked_values::scalar_operand;
 use crate::collections::{borrow_collection, collection_arguments, is_collection};
 use crate::element_borrows::shared_list_element;
@@ -336,27 +336,45 @@ fn dictionary_element(
     };
     let reference = shared_receiver_type(value.clone())?;
     let output = temporary(builder, reference.clone(), span);
-    let (path, receiver) = if frozen {
-        (
-            "incan_native_runtime::borrow_frozen_dict",
-            borrow_frozen_receiver(builder, container, span)?,
-        )
+    let receiver = if frozen {
+        borrow_frozen_receiver(builder, container, span)?
     } else {
-        (
-            "incan_std_primitives::collections::dict_get",
-            borrow_collection(builder, &container, false, span)?,
-        )
+        borrow_collection(builder, &container, false, span)?
     };
     let receiver_type = value_type(builder, &receiver)?;
-    instantiated_external_call(
-        builder,
-        path,
-        vec![key, probe_type, value.clone()],
-        vec![receiver_type, probe_reference],
-        reference,
-        vec![receiver, probe],
-        output.clone(),
+    let declaration = dictionary_element_declaration(
+        receiver_type,
+        key,
+        probe_type,
+        probe_reference,
+        value.clone(),
+        frozen,
         span,
     )?;
+    emit_instantiated_external(builder, declaration, vec![receiver, probe], output.clone())?;
     dereferenced_place(&output, value, span)
+}
+
+/// Declare the selected stored-value loan with the probe and result kept at their checked carriers.
+pub(crate) fn dictionary_element_declaration(
+    receiver: PlanType,
+    key: PlanType,
+    probe_type: PlanType,
+    probe: PlanType,
+    value: PlanType,
+    frozen: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let path = if frozen {
+        "incan_native_runtime::borrow_frozen_dict"
+    } else {
+        "incan_std_primitives::collections::dict_get"
+    };
+    Ok(ExternalFunction {
+        path: path.into(),
+        type_arguments: vec![key, probe_type, value.clone()],
+        parameters: vec![receiver, probe],
+        return_type: shared_receiver_type(value)?,
+        span: span.clone(),
+    })
 }

@@ -36,6 +36,7 @@ const SOURCE_BOUNDARIES_FRAME_VERSION: &[u8] = b"NSNT\x16";
 const STATIC_METHODS_FRAME_VERSION: &[u8] = b"NSNT\x17";
 const OPERAND_READS_FRAME_VERSION: &[u8] = b"NSNT\x18";
 const SEQUENCE_OPERATIONS_FRAME_VERSION: &[u8] = b"NSNT\x19";
+const OPERAND_PROJECTIONS_FRAME_VERSION: &[u8] = b"NSNT\x1a";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -192,7 +193,6 @@ impl NativeCallFacts {
     pub fn uses_source_boundary(&self) -> bool {
         !self.operands.is_empty()
             && self.receiver.is_none()
-            && self.arguments.is_empty()
             && matches!(
                 self.target.origin,
                 SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
@@ -203,7 +203,17 @@ impl NativeCallFacts {
                     SemanticSourceTargetKind::Model
                         | SemanticSourceTargetKind::Class
                         | SemanticSourceTargetKind::Newtype
-                ) && self.result.is_some())
+                ) && self.arguments.is_empty()
+                    && self.result.is_some())
+    }
+
+    /// Whether this boundary uses an exact generic application or a projected native operand.
+    pub fn uses_operand_projection(&self) -> bool {
+        self.uses_source_boundary() && !self.arguments.is_empty()
+            || self
+                .operands
+                .iter()
+                .any(|operand| operand.access != CheckedOperandAccess::Direct)
     }
 }
 
@@ -216,6 +226,27 @@ pub struct NativeOperandFacts {
     pub value: CheckedTextInput,
     /// Canonical field path from the source local to the stored argument.
     pub fields: Vec<FrameFieldRead>,
+    /// How the checked source selects its stored argument or materializes an exact literal.
+    pub access: CheckedOperandAccess,
+}
+
+/// The selection from a canonical operand prefix needed by a typed call boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckedOperandAccess {
+    /// Pass the retained place or text literal directly through its parameter boundary.
+    #[default]
+    Direct,
+    /// Read one retained sequence element or dictionary key.
+    Index {
+        /// Checked source of key or index, when it needs native materialization.
+        key: CheckedTextInput,
+        /// The checked source can lend this element to a shared argument slot.
+        borrowed: bool,
+    },
+    /// Materialize a new vector for the checked bounds of a slice.
+    Slice,
+    /// Materialize a byte vector, with writes only when the literal supplies bytes.
+    BytesLiteral { nonempty: bool },
 }
 
 /// One checked clone call, independent of the executable operand it borrows.
@@ -648,6 +679,8 @@ pub enum NominalFrameVersion {
     OperandReads,
     /// Additionally admits native sequence builtins, frozen iteration and comparisons.
     SequenceOperations,
+    /// Additionally admits typed generic source and projected argument effects.
+    OperandProjections,
 }
 
 impl NominalFrameVersion {
@@ -749,6 +782,11 @@ impl NominalFrameVersion {
         self >= Self::SequenceOperations
     }
 
+    /// Whether this row admits typed generic source and projected argument effects.
+    pub fn has_operand_projections(self) -> bool {
+        self >= Self::OperandProjections
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -778,10 +816,18 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let callback = "list<tuple<u64,u64,string,u64,u64>>";
     let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
     let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
-    let native_operands = concat!(
-        "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,",
-        "list<tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>>>>>",
-    );
+    let native_operands = if selected.has_operand_projections() {
+        concat!(
+            "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,",
+            "list<tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>,",
+            "tuple<u64,option<tuple<u64,option<u64>,boolean>>,boolean>>>>>",
+        )
+    } else {
+        concat!(
+            "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,",
+            "list<tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>>>>>",
+        )
+    };
     let list_effects = "list<tuple<u64,u64,u64,option<u64>>>,list<u64>";
     let list_field_effects = "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>>>,list<u64>";
     let collection_access = concat!(
@@ -873,8 +919,10 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::SourceBoundaries
         | NominalFrameVersion::StaticMethods
         | NominalFrameVersion::OperandReads
-        | NominalFrameVersion::SequenceOperations => (
+        | NominalFrameVersion::SequenceOperations
+        | NominalFrameVersion::OperandProjections => (
             match selected {
+                NominalFrameVersion::OperandProjections => "incan.compiler.namespace-nominal-frames/26",
                 NominalFrameVersion::SequenceOperations => "incan.compiler.namespace-nominal-frames/25",
                 NominalFrameVersion::OperandReads => "incan.compiler.namespace-nominal-frames/24",
                 NominalFrameVersion::StaticMethods => "incan.compiler.namespace-nominal-frames/23",
@@ -962,6 +1010,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::OperandReads));
         static SEQUENCE_OPERATIONS_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::SequenceOperations));
+        static OPERAND_PROJECTIONS_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::OperandProjections));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -1103,6 +1153,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked sequence operations",
             )
         });
+        static OPERAND_PROJECTIONS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &OPERAND_PROJECTIONS_DESCRIPTIONS,
+                "namespace nominal frames with checked operand projections",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1126,6 +1183,7 @@ impl NominalFrameVersion {
             Self::StaticMethods => (&STATIC_METHODS_DESCRIPTIONS, &STATIC_METHODS_READER),
             Self::OperandReads => (&OPERAND_READS_DESCRIPTIONS, &OPERAND_READS_READER),
             Self::SequenceOperations => (&SEQUENCE_OPERATIONS_DESCRIPTIONS, &SEQUENCE_OPERATIONS_READER),
+            Self::OperandProjections => (&OPERAND_PROJECTIONS_DESCRIPTIONS, &OPERAND_PROJECTIONS_READER),
         }
     }
 
@@ -1154,6 +1212,7 @@ impl NominalFrameVersion {
             Self::StaticMethods => STATIC_METHODS_FRAME_VERSION,
             Self::OperandReads => OPERAND_READS_FRAME_VERSION,
             Self::SequenceOperations => SEQUENCE_OPERATIONS_FRAME_VERSION,
+            Self::OperandProjections => OPERAND_PROJECTIONS_FRAME_VERSION,
         }
     }
 }
@@ -1174,7 +1233,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(SEQUENCE_OPERATIONS_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(OPERAND_PROJECTIONS_FRAME_VERSION) {
+        (NominalFrameVersion::OperandProjections, row)
+    } else if let Some(row) = encoded.strip_prefix(SEQUENCE_OPERATIONS_FRAME_VERSION) {
         (NominalFrameVersion::SequenceOperations, row)
     } else if let Some(row) = encoded.strip_prefix(OPERAND_READS_FRAME_VERSION) {
         (NominalFrameVersion::OperandReads, row)

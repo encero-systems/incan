@@ -87,8 +87,19 @@ pub(crate) fn stored_parameter_type_for_frame(
     ty: PlanType,
     generator: bool,
 ) -> Result<PlanType, String> {
+    stored_parameter_at_result(body, parameter, ty, &body.return_type, generator)
+}
+
+/// Decide the storage once for either an ordinary frame or a selected generic signature's result type.
+fn stored_parameter_at_result(
+    body: &Body,
+    parameter: &CallableParam,
+    ty: PlanType,
+    result: &IncanType,
+    generator: bool,
+) -> Result<PlanType, String> {
     let stored = lent_parameter_type(parameter, ty, generator)?;
-    if lends_list_slice(body, parameter, generator) {
+    if lends_list_slice_at_result(body, parameter, result, generator) {
         return Ok(read_only_list_slot(stored));
     }
     Ok(stored)
@@ -100,6 +111,11 @@ pub(crate) fn stored_parameter_type_for_frame(
 /// may borrow keeps the caller's vector, since a construct without a slice route reads a copy the result cannot
 /// outlive.
 pub fn lends_list_slice(body: &Body, parameter: &CallableParam, generator: bool) -> bool {
+    lends_list_slice_at_result(body, parameter, &body.return_type, generator)
+}
+
+/// Test the same loan policy with the checked result selected for this signature.
+fn lends_list_slice_at_result(body: &Body, parameter: &CallableParam, result: &IncanType, generator: bool) -> bool {
     !body.is_async
         && !generator
         && !parameter.mutable
@@ -110,18 +126,18 @@ pub fn lends_list_slice(body: &Body, parameter: &CallableParam, generator: bool)
             parameter.input_access,
             IncanInputAccess::Inferred | IncanInputAccess::InferredShared | IncanInputAccess::Shared
         )
-        && !result_may_borrow(body, parameter)
+        && !result_may_borrow(body, parameter, result)
 }
 
 /// Whether the body's result may borrow from `parameter`: a returned view names its source, and a result that holds a
 /// reference borrows from the frame's reference inputs, as Rust's lifetime elision ties it to them.
-fn result_may_borrow(body: &Body, parameter: &CallableParam) -> bool {
+fn result_may_borrow(body: &Body, parameter: &CallableParam, result: &IncanType) -> bool {
     let viewed = body
         .returned_view
         .as_ref()
         .and_then(|view| body.params.get(view.slot))
         .is_some_and(|source| source.local == parameter.local);
-    viewed || holds_reference(&body.return_type)
+    viewed || holds_reference(result)
 }
 
 /// Whether `ty` holds a shared or exclusive reference, directly or inside a type argument or tuple element.
@@ -204,6 +220,35 @@ pub(crate) fn declare_call_parameter_type(
     file: &str,
 ) -> Result<PlanType, String> {
     let body = frame.signature;
+    let ty = declared_parameter_representation(program, body, parameter, unions, intrinsics, file)?;
+    stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&program.recorded)?)
+}
+
+/// Settle a generic parameter from its checked binders and result without opening or copying the callee's body.
+pub(crate) fn declare_instantiated_parameter_type(
+    program: &ProgramContext,
+    body: &Body,
+    parameter: &CallableParam,
+    arguments: &[IncanType],
+    result: &IncanType,
+    unions: &[IncanType],
+    intrinsics: &[EnumDeclaration],
+    file: &str,
+) -> Result<PlanType, String> {
+    let parameter = crate::type_parameters::instantiate_declaration_parameter(body, parameter, arguments)?;
+    let ty = declared_parameter_representation(program, body, &parameter, unions, intrinsics, file)?;
+    stored_parameter_at_result(body, &parameter, ty, result, program.recorded.is_generator(body)?)
+}
+
+/// Resolve the parameter's checked type and the representation retained for its original local.
+fn declared_parameter_representation(
+    program: &ProgramContext,
+    body: &Body,
+    parameter: &CallableParam,
+    unions: &[IncanType],
+    intrinsics: &[EnumDeclaration],
+    file: &str,
+) -> Result<PlanType, String> {
     let declared = native_source_type(
         &program.constructors,
         &program.nominals,
@@ -217,7 +262,7 @@ pub(crate) fn declare_call_parameter_type(
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
     }
-    stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&program.recorded)?)
+    Ok(ty)
 }
 
 /// Report whether a resolved call leaves at least one declared slot to its default.

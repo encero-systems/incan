@@ -91,6 +91,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "\npub const NAMES: FrozenList[str] = [\"one\", \"two\"]\n",
         "\npub def frozen_count() -> int:\n    mut count = 0\n    for name in NAMES:\n        count += len(name)\n",
         "    return count\n",
+        "\ndef own_generic[T](value: T) -> T:\n    return value\n",
+        "\npub def copy_snapshot(value: Snapshot) -> Snapshot:\n    result = own_generic(value)\n",
+        "    assert len(value.values) >= 0\n    return result\n",
+        "\npub def sum_nested(items: List[List[int]], index: int) -> int:\n    return sum_items(items[index])\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
@@ -153,6 +157,31 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     let signatures = (0..checked.owners().len())
         .map(|position| checked.signature(position))
         .collect::<Result<Vec<_>, _>>()?;
+    let copy_line = SOURCE
+        .lines()
+        .position(|line| line.contains("result = own_generic(value)"))
+        .ok_or("generic copy fixture has no call site")?;
+    let call_line = i64::try_from(copy_line)? + 1;
+    let copied = placed
+        .functions
+        .iter()
+        .flat_map(|function| function.native_uses())
+        .find_map(|effect| match effect {
+            incan_mir_plan_native::NativeBodyUse::Call(callee)
+                if matches!(callee.kind, incan_mir_plan_native::CalleeKind::CloneModel(..))
+                    && callee.span.line == call_line =>
+            {
+                Some(&callee.kind)
+            }
+            _ => None,
+        })
+        .ok_or("generic call did not copy the live Snapshot argument")?;
+    assert!(
+        signatures
+            .iter()
+            .any(|signature| signature.native_effects.iter().any(|effect| &effect.kind == copied)),
+        "checked generic source boundary omitted the copy"
+    );
     for guard in guards {
         assert!(
             signatures

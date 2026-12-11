@@ -279,8 +279,7 @@ fn instantiate_frame(
         local.ty = instantiated_local_type(body, &local.ty, &storage)?;
     }
     for parameter in &mut result.params {
-        *parameter = instantiate_parameter(parameter, names, &storage)?;
-        parameter.ty = source_nominal_storage(&body.named_type_identities, &parameter.ty)?;
+        *parameter = instantiate_declaration_parameter(body, parameter, &storage)?;
     }
     result.return_type = instantiated_result_type(body, &storage)?;
     close_result_requirements(&mut result, names, &storage)?;
@@ -293,6 +292,23 @@ fn instantiate_frame(
     }
     result.name = name;
     Ok(result)
+}
+
+/// Close one parameter with the same checked nominal and ownership inputs as full frame instantiation.
+pub(crate) fn instantiate_declaration_parameter(
+    body: &Body,
+    parameter: &CallableParam,
+    arguments: &[IncanType],
+) -> Result<CallableParam, String> {
+    let mut resolved = instantiate_parameter(parameter, &body.type_parameters, arguments)?;
+    resolved.ty = source_nominal_storage(&body.named_type_identities, &resolved.ty)?;
+    Ok(resolved)
+}
+
+/// Determine the result type that can affect parameter lending without copying the callee's locals.
+pub(crate) fn instantiated_signature_result(body: &Body, arguments: &[IncanType]) -> Result<IncanType, String> {
+    validate_instantiation(body, arguments)?;
+    instantiated_result_type(body, arguments)
 }
 
 /// Close a checked local type at its original owner, preserving the diagnostic from full instantiation.

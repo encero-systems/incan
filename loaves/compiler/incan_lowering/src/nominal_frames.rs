@@ -619,7 +619,13 @@ pub(crate) fn native_call(
         Callee::Function(CallableTarget::Named(call)) if direct_source_operands(call) => {
             crate::frame_native_operands::checked_native_operands(&call.binding, args)
                 .into_iter()
-                .filter(|input| matches!(input.value, CheckedTextInput::Local { .. }))
+                .filter(|input| {
+                    matches!(input.value, CheckedTextInput::Local { .. })
+                        || matches!(
+                            input.access,
+                            internal_models_native::namespace_nominal_records::CheckedOperandAccess::BytesLiteral { .. }
+                        )
+                })
                 .collect()
         }
         _ => Vec::new(),
@@ -667,7 +673,6 @@ fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTar
             && identity.kind == SemanticSourceTargetKind::Function
     }) && call.builtin.is_none()
         && call.receiver_type.is_none()
-        && call.type_args.is_empty()
         && call.binding.slot_arguments().is_some()
         && !crate::call_arguments::has_defaulted_slots(&call.binding)
 }

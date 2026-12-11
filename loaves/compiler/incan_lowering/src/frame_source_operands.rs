@@ -80,7 +80,14 @@ pub(crate) fn declare_source_operands(
     else {
         return Ok(false);
     };
-    if call.receiver.is_none() && call.arguments.is_empty() && callee.type_parameters.is_empty() {
+    if call.receiver.is_some() {
+        return Ok(true);
+    }
+    if !callee.type_parameters.is_empty() {
+        crate::frame_generic_arguments::declare_generic_source_operands(
+            frame, callee, call, intrinsics, span, externals, effects,
+        )?;
+    } else if call.arguments.is_empty() {
         for input in &call.operands {
             let parameter = callee
                 .params

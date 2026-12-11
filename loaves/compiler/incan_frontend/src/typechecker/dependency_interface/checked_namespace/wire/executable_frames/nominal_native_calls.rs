@@ -2,7 +2,7 @@
 
 use incan_semantics_core::{IncanType, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CheckedTextInput, NativeCallFacts, NativeOperandFacts, NominalFrameVersion,
+    CheckedOperandAccess, CheckedTextInput, NativeCallFacts, NativeOperandFacts, NominalFrameVersion,
 };
 
 use super::{Cell, Project, collections, restore_identity};
@@ -19,7 +19,12 @@ pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameV
         fields.push(call.receiver.project());
     }
     if version.has_native_operands() {
-        fields.push(Cell::List(call.operands.iter().map(project_native_operand).collect()));
+        fields.push(Cell::List(
+            call.operands
+                .iter()
+                .map(|operand| project_native_operand(operand, version))
+                .collect(),
+        ));
     }
     Cell::Tuple(fields)
 }
@@ -35,7 +40,7 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         };
         operands
             .into_iter()
-            .map(restore_native_operand)
+            .map(|operand| restore_native_operand(operand, version))
             .collect::<Result<_, _>>()?
     } else {
         Vec::new()
@@ -54,6 +59,9 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         operands,
         start: usize::restore(start)?,
     };
+    if call.uses_operand_projection() && !version.has_operand_projections() {
+        return Err("native operand boundary requires a projection record".into());
+    }
     if version.has_source_boundaries() && call.uses_source_boundary() {
         return Ok(call);
     }
@@ -73,30 +81,76 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
 }
 
 /// Write a selected Rust argument without serializing its executable expression.
-fn project_native_operand(operand: &NativeOperandFacts) -> Cell {
-    Cell::Tuple(vec![
+fn project_native_operand(operand: &NativeOperandFacts, version: NominalFrameVersion) -> Cell {
+    let mut fields = vec![
         operand.parameter.project(),
         collections::project_text_input(operand.value),
         collections::project_fields(&operand.fields),
-    ])
+    ];
+    if version.has_operand_projections() {
+        let (tag, key, flag) = match operand.access {
+            CheckedOperandAccess::Direct => (0usize, None, false),
+            CheckedOperandAccess::Index { key, borrowed } => (1, Some(collections::project_text_input(key)), borrowed),
+            CheckedOperandAccess::Slice => (2, None, false),
+            CheckedOperandAccess::BytesLiteral { nonempty } => (3, None, nonempty),
+        };
+        let key = key.map_or(Cell::None, |key| Cell::Some(Box::new(key)));
+        fields.push(Cell::Tuple(vec![tag.project(), key, flag.project()]));
+    }
+    Cell::Tuple(fields)
 }
 
-/// Read a Rust argument's retained slot, ownership and canonical storage path.
-fn restore_native_operand(value: Cell) -> Result<NativeOperandFacts, String> {
-    let Cell::Tuple(fields) = value else {
+/// Read a native argument's checked slot, ownership, and canonical storage path.
+fn restore_native_operand(value: Cell, version: NominalFrameVersion) -> Result<NativeOperandFacts, String> {
+    let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native operand".into());
+    };
+    let access = if version.has_operand_projections() {
+        restore_operand_access(fields.pop().ok_or("missing namespace native operand selection")?)?
+    } else {
+        CheckedOperandAccess::Direct
     };
     let [parameter, value, fields] = fields
         .try_into()
         .map_err(|_| "invalid namespace native operand fields")?;
     let value = collections::restore_text_input(value)?;
     let fields = collections::restore_fields(fields)?;
-    if !fields.is_empty() && !matches!(value, CheckedTextInput::Local { .. }) {
-        return Err("native operand field path has no checked local".into());
+    let is_local = matches!(value, CheckedTextInput::Local { .. });
+    if (!fields.is_empty() || matches!(access, CheckedOperandAccess::Index { .. } | CheckedOperandAccess::Slice))
+        && !is_local
+    {
+        return Err("native operand projection has no checked local".into());
+    }
+    if matches!(access, CheckedOperandAccess::BytesLiteral { .. }) && value != CheckedTextInput::Other {
+        return Err("byte literal native operand carries another source".into());
     }
     Ok(NativeOperandFacts {
         parameter: usize::restore(parameter)?,
         value,
         fields,
+        access,
     })
+}
+
+/// Verify the typed selection before turning it into an independent argument fact.
+fn restore_operand_access(value: Cell) -> Result<CheckedOperandAccess, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace operand selection".into());
+    };
+    let [tag, key, flag] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace operand selection arity")?;
+    let key = match key {
+        Cell::None => None,
+        Cell::Some(key) => Some(collections::restore_text_input(*key)?),
+        _ => return Err("invalid namespace operand index key".into()),
+    };
+    let flag = bool::restore(flag)?;
+    match (usize::restore(tag)?, key, flag) {
+        (0, None, false) => Ok(CheckedOperandAccess::Direct),
+        (1, Some(key), borrowed) => Ok(CheckedOperandAccess::Index { key, borrowed }),
+        (2, None, false) => Ok(CheckedOperandAccess::Slice),
+        (3, None, nonempty) => Ok(CheckedOperandAccess::BytesLiteral { nonempty }),
+        _ => Err("invalid namespace operand selection tag".into()),
+    }
 }

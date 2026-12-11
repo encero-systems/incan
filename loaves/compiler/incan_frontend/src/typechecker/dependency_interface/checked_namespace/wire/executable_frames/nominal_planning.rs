@@ -29,6 +29,14 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .native_calls
+            .iter()
+            .any(NativeCallFacts::uses_operand_projection)
+    }) {
+        NominalFrameVersion::OperandProjections
+    } else if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(
                 call.kind,
@@ -276,6 +284,9 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || call.receiver.is_some_and(invalid)
                 || call.operands.iter().any(|operand| {
                     matches!(operand.value, CheckedTextInput::Local { slot, .. } if invalid(slot))
+                        || matches!(operand.access, internal_models_native::namespace_nominal_records::CheckedOperandAccess::Index {
+                            key: CheckedTextInput::Local { slot, .. }, ..
+                        } if invalid(slot))
                 })
         })
         || demands.collection_calls.iter().any(|call| {
@@ -1254,6 +1265,7 @@ mod tests {
             internal_models_native::namespace_nominal_records::NativeOperandFacts {
                 parameter: 0,
                 value: super::CheckedTextInput::Local { slot: 1, clone: true },
+                access: Default::default(),
                 fields: vec![super::FrameFieldRead {
                     name: "items".into(),
                     identity: CanonicalSymbolId {
