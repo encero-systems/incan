@@ -46,6 +46,9 @@ pub const STDLIB_WEB_FROM_REQUEST_PARTS_TRAIT: &str = "FromRequestParts";
 /// The optional application database namespace.
 pub const STDLIB_DB: &str = "db";
 
+/// The typed record source and consumption namespace.
+pub const STDLIB_DATA: &str = "data";
+
 /// `std.reflection` module name.
 pub const STDLIB_REFLECTION: &str = "reflection";
 
