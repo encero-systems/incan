@@ -7,32 +7,35 @@ from std.json import JsonValue
 from compare import compare
 from files import io_result, items, json_text, make_directory, optional_text, parse_json, read, required, string_of, write
 from header import Header
-from run import Outcome, invoke, trace_file, trace_lines, traced_setting
+from run import Outcome, invoke, trace_lines
 
 const CONSUMER: str = "macro_declared_read_consumer"
 
 
 pub def compare_native_macro_load(incan: str, project: Path, header: Header) -> Result[list[str], str]:
-    """Give the ordinary program a fresh native unit identity so a warm Bakery cannot replay its compilation."""
+    """Give the program a fresh native unit identity and trace channel while using the selected Bakery."""
     unique = io_result(TemporaryDirectory.try_new())?
     suffix = unique.path().name().lower().replace(".", "").replace("_", "-")
+    trace = project.joinpath("target").joinpath("incan").joinpath(f"trace-native-load-{suffix}")
+    make_directory(trace)?
     manifest = project.joinpath("loaf.toml")
     original = read(manifest)?
     write(manifest, original.replace('name = "macro_native_load"', f'name = "macro-native-load-{suffix}"'))?
-    checked = check_native_macro_load(incan, project, header)
+    checked = check_native_macro_load(incan, project, header, trace)
     write(manifest, original)?
     return checked
 
 
-def check_native_macro_load(incan: str, project: Path, header: Header) -> Result[list[str], str]:
+def check_native_macro_load(incan: str, project: Path, header: Header, trace: Path) -> Result[list[str], str]:
     """Compile an ordinary Incan program whose selected runtime metadata loads macro libraries before expansion."""
-    first = invoke(incan, ["run", "src/main.incn", "--profile", "release"], project, traced_setting(project)?)?
+    first = invoke(incan, ["run", "src/main.incn", "--profile", "release"], project, [f"INCAN_ENGINE_TRACE={trace.0}"])?
     failures = compare("interop", header, first, project)
     if len(failures) > 0:
         return Ok(failures + [first.stderr])
-    evidence = trace_lines(trace_file(project))
-    if len([line for line in evidence if "native macro compiler settled:" in line and " mechanism=" in line]) != 1:
-        return Ok(["the ordinary native compilation has no unique contained compiler completion"])
+    settled = "native macro compiler settled:"
+    completions = [line for line in trace_lines(trace) if settled in line and " mechanism=" in line]
+    if len(completions) != 1:
+        return Ok([f"expected one contained compiler completion, found {len(completions)}"])
     return Ok([])
 
 
