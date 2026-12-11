@@ -246,7 +246,7 @@ impl PlanDependencySource for NativeModelRecords {
     }
 }
 
-/// An opaque native model can name its slot only once its Rust definition has been admitted.
+/// A provider-backed model needs its admitted definition, while a sysroot model uses its checked path.
 #[test]
 fn native_layout_identity_comes_from_its_record() -> Result<(), String> {
     let mut module = BodyIrModule::declarations_only("app".into());
@@ -271,14 +271,28 @@ fn native_layout_identity_comes_from_its_record() -> Result<(), String> {
     assert!(declaration_module.is_well_formed_nominal_declaration(&layout));
     let reference = NominalReference::unnamed(NominalKind::Model, 0);
     module.nominal_declarations.push(layout);
+    let args = rust_item_identity("std::env::Args").ok_or("missing sysroot path")?;
+    module
+        .nominal_declarations
+        .push(native_opaque_nominal(&args, 0).ok_or("missing sysroot layout")?);
+    let sysroot_reference = NominalReference::unnamed(NominalKind::Model, 1);
     let constructors = Arc::new(constructor_index(&module.nominal_declarations));
     let mut unresolved = synthetic_program_context(&module, Arc::clone(&constructors));
     let unit = unit_product_nominals(&mut unresolved, &[]);
     assert!(describe_nominals(std::slice::from_ref(&reference), &unit).is_err());
+    let sysroot = describe_nominals(std::slice::from_ref(&sysroot_reference), &unit)?;
+    let identity = incan_semantics_core::stable_identity::StableDeclarationId::from_canonical(&args, None, None)
+        .ok_or("missing stable sysroot identity")?;
+    assert!(
+        sysroot[0]
+            .identity
+            .starts_with(&format!("{}#", identity.render_compact()))
+    );
 
     let mut ready = synthetic_program_context(&module, constructors);
     Arc::make_mut(&mut ready.recorded).select_dependencies(Arc::new(NativeModelRecords));
     let admitted = unit_product_nominals(&mut ready, &[]);
+    assert!(describe_nominals(&[sysroot_reference], &admitted)? == sysroot);
     let nominal = describe_nominals(&[reference], &admitted)?;
     let identity =
         incan_semantics_core::semantic_digest::semantic_digest(&("rust", "shapes", "class", "shapes::layout::Shape"))

@@ -9,7 +9,8 @@ use crate::api_metadata::{
     materialize_checked_api_public_namespaces,
 };
 use crate::library_manifest::LibraryManifest;
-use crate::library_manifest::compiler_records::RecordFamily;
+use crate::library_manifest::compiler_records::{REACHABLE_DECLARATION_ORDINAL, RecordFamily, scoped_record_address};
+use crate::library_manifest::declaration_records::DeclarationSource;
 use crate::loaf_index::LoafIndex;
 use crate::test_rows::{MutRow, run_rows};
 use crate::test_rows::{SourceRow, run_source_rows};
@@ -62,6 +63,56 @@ pub(super) fn catalog_with(extra: &str) -> Result<LibraryManifest, Box<dyn std::
     Ok(manifest)
 }
 
+/// Compare the observed member reads with the authenticated addresses published for the selected spelling.
+pub(super) fn check_member_reads(
+    manifest: &LibraryManifest,
+    members: &[(&str, usize)],
+    reads: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let records = manifest.compiler_records(&content_name(b"prices manifest"))?;
+    let mut expected = Vec::new();
+    for &(name, count) in members {
+        let source = records
+            .records
+            .iter()
+            .find(|row| row.family == RecordFamily::DeclarationSource && row.name == name)
+            .ok_or("missing published declaration address")?;
+        let sources: Vec<DeclarationSource> = crate::library_manifest::fact_value::decode(&source.value)?;
+        assert_eq!(
+            sources.len(),
+            count,
+            "the fixture publishes the selected members for {name}"
+        );
+        for source in sources {
+            let DeclarationSource::Scoped(key) = source else {
+                return Err("fixture member has no scoped declaration address".into());
+            };
+            expected.push(format!("loaf/debug/{}/{}", manifest.name, scoped_record_address(&key)));
+        }
+    }
+    for key in &expected {
+        assert_eq!(
+            reads.iter().filter(|read| *read == key).count(),
+            1,
+            "expected {key} once in {reads:?}"
+        );
+    }
+    let declared = records
+        .records
+        .iter()
+        .filter(|row| row.index == REACHABLE_DECLARATION_ORDINAL);
+    for row in declared {
+        let key = format!("loaf/debug/{}/{}", manifest.name, row.key());
+        if !expected.contains(&key) {
+            assert!(
+                !reads.contains(&key),
+                "checking opened unrelated member {key}: {reads:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A program that calls one function of an installed Loaf's module is checked from that function's own records:
 /// checking reads `money::price`'s signature by name, and neither the Loaf's contract metadata nor any record of the
 /// declarations the program does not use.
@@ -69,7 +120,6 @@ pub(super) fn catalog_with(extra: &str) -> Result<LibraryManifest, Box<dyn std::
 fn a_program_checks_an_imported_function_from_its_declaration_records() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let manifest = catalog()?;
-    let named = |declaration: &str| format!("/{}", content_name(declaration.as_bytes()));
     let selection = thread_selection::select(installed_library(root.path(), &manifest)?);
     let index = LoafIndex::deferred([(
         "prices".to_owned(),
@@ -87,25 +137,12 @@ fn a_program_checks_an_imported_function_from_its_declaration_records() -> Resul
         .map_err(|errors| format!("{errors:?}"))?;
     let read = thread_selection::read_keys();
     let reads = selection.0.reads();
-    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-    assert!(
-        read.iter()
-            .any(|key| key.contains(&signature) && key.ends_with(&named("money::price"))),
-        "checking reads `price`'s signature by name; it read {} records, {} bytes: {read:?}",
-        reads.records,
-        reads.bytes
-    );
+    check_member_reads(&manifest, &[("money::price", 1)], &read)?;
     let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
-    let unused = read
-        .iter()
-        .filter(|key| {
-            key.contains(&contract)
-                || (0..OTHER_FUNCTIONS).any(|index| key.ends_with(&named(&format!("money::discount_{index}"))))
-        })
-        .collect::<Vec<_>>();
     assert!(
-        unused.is_empty(),
-        "checking read records the program does not use, {} bytes in all: {unused:?}",
+        read.iter().all(|key| !key.contains(&contract)),
+        "checking opened contract metadata, {} records and {} bytes: {read:?}",
+        reads.records,
         reads.bytes
     );
     Ok(())
@@ -232,12 +269,14 @@ fn a_program_checks_a_function_naming_the_loafs_own_type_from_its_records() -> R
         .map_err(|errors| format!("{errors:?}"))?;
     checker.seal_current_module_dependency_interface("main", &program, exports, true);
     let read = thread_selection::read_keys();
-    let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-    let named = format!("/{}", content_name(b"encoding::base64::b64decode"));
-    assert!(
-        read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
-        "checking reads `b64decode`'s signature by name; it read {read:?}"
-    );
+    check_member_reads(
+        &codecs()?,
+        &[
+            ("encoding::base64::b64decode", 1),
+            ("encoding::base64::EncodingError", 1),
+        ],
+        &read,
+    )?;
     let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
     let whole = read.iter().filter(|key| key.contains(&contract)).collect::<Vec<_>>();
     assert!(
@@ -259,12 +298,7 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
         name: "a_program_checks_an_imported_function_without_parameters_from_its_records",
         source: "from pub::prices import money\n\ndef main() -> int:\n    return money.unit()\n",
         check: |_source, read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-            let named = format!("/{}", content_name(b"money::unit"));
-            assert!(
-                read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
-                "checking reads `unit`'s signature by name; it read {read:?}"
-            );
+            check_member_reads(&catalog()?, &[("money::unit", 1)], &read)?;
             let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
             let whole = read.iter().filter(|key| key.contains(&contract)).collect::<Vec<_>>();
             assert!(
@@ -280,12 +314,7 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
         name: "a_program_checks_an_imported_constant_from_its_declaration_records",
         source: "from pub::prices import money\n\ndef main() -> int:\n    return money.RATE\n",
         check: |_source, read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-            let named = format!("/{}", content_name(b"money::RATE"));
-            assert!(
-                read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
-                "checking reads `RATE`'s signature by name; it read {read:?}"
-            );
+            check_member_reads(&catalog()?, &[("money::RATE", 1)], &read)?;
             let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
             let whole = read.iter().filter(|key| key.contains(&contract)).collect::<Vec<_>>();
             assert!(
@@ -301,12 +330,7 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
         name: "a_program_checks_an_imported_static_from_its_declaration_records",
         source: "from pub::prices import money\n\ndef main() -> int:\n    return money.LIMIT\n",
         check: |_source, read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-            let named = format!("/{}", content_name(b"money::LIMIT"));
-            assert!(
-                read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
-                "checking reads `LIMIT`'s signature by name; it read {read:?}"
-            );
+            check_member_reads(&catalog()?, &[("money::LIMIT", 1)], &read)?;
             let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
             let whole = read.iter().filter(|key| key.contains(&contract)).collect::<Vec<_>>();
             assert!(
@@ -343,12 +367,7 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
         name: "a_program_checks_an_imported_generic_function_from_its_declaration_records",
         source: "from pub::prices import money\n\ndef main() -> int:\n    return money.first([1, 2])\n",
         check: |_source, read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-            let named = format!("/{}", content_name(b"money::first"));
-            assert!(
-                read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
-                "checking reads `first`'s signature by name; it read {read:?}"
-            );
+            check_member_reads(&catalog()?, &[("money::first", 1)], &read)?;
             let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
             let whole = read.iter().filter(|key| key.contains(&contract)).collect::<Vec<_>>();
             assert!(
@@ -378,12 +397,7 @@ const STANDARD_READS_CASES: &[MutRow<Vec<String>>] = &[
     MutRow {
         name: "a_program_checks_a_standard_module_import_from_its_records",
         check: |read| {
-            let signature = format!("/{}/", RecordFamily::DeclarationSource.as_str());
-            let named = format!("/{}", content_name(b"encoding::base64::b64encode"));
-            assert!(
-                read.iter().any(|key| key.contains(&signature) && key.ends_with(&named)),
-                "checking reads `b64encode`'s signature by name; it read {read:?}"
-            );
+            check_member_reads(&codecs()?, &[("encoding::base64::b64encode", 1)], &read)?;
             let contract = format!("/{}/", RecordFamily::ContractMetadata.as_str());
             let whole = read.iter().filter(|key| key.contains(&contract)).collect::<Vec<_>>();
             assert!(
