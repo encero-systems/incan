@@ -19,7 +19,7 @@ from storage_admission import take_decision
 from store_status import parse_status, status_command
 from store_path_conversion import ClientStoreAdmission
 from home import dependency_artifact_dir
-from intake import admission_lines, read_project, source_root_of, entry_source
+from intake import admission_lines, read_project, source_root_of, entry_selection, entry_source
 from files import json_text, read
 from manifest_tolerance import tolerated_warnings
 from unit import describe, project_root_of, retired_refusal, with_c_abi_target
@@ -589,7 +589,8 @@ def records_command(command: str, arguments: list[str]) -> None:
             if command == "build" and (len(passed) > 0 or options.argv0 is not None):
                 syntax_error(command, "program arguments and --argv0 require run")
             mut source = Path(options.path)
-            match entry_source(source, options.manifests):
+            mut view_source: Option[Path] = None
+            match entry_selection(source, options.manifests):
                 Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
                 Ok(None) =>
                     # A Rust project is no Incan unit: its build stays in this process, as it always has.
@@ -598,7 +599,9 @@ def records_command(command: str, arguments: list[str]) -> None:
                         build_rust_project(options)
                         return
                     fail(f"{invoked()} {command}: records engine requires an Incan program", 1)
-                Ok(Some(selected)) => source = selected
+                Ok(Some(selected)) =>
+                    source = selected.source
+                    view_source = selected.view_source
             # The engine describes exactly the unit these options ask for, under their one canonical spelling.
             mut unit_options = ""
             match unit_options_text(options):
@@ -611,8 +614,6 @@ def records_command(command: str, arguments: list[str]) -> None:
                 prepared_lock_with_admission(command, options, admission)
             else:
                 warn_tolerated_entries(command, Path(options.path))
-            # An explicit file keeps its path. A changed spelling here is the entry selected from a Loaf directory.
-            from_directory = source.0 != options.path
             built = execute_records(
                 command,
                 source,
@@ -624,7 +625,7 @@ def records_command(command: str, arguments: list[str]) -> None:
                 admission,
                 unit_options,
                 options.output,
-                from_directory,
+                view_source,
             )
             finish(command, records_library_graph(command, options, source, built), format)
 

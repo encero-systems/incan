@@ -6,6 +6,7 @@ from pub::incan_platform.trace import enter_producer, finish_producer
 from pub::internal_models import CompiledBodyFallback, CompiledNamespaceValue, ProducerRank, ProducerStage
 from pub::internal_models.records import ReadScope, RecordKey, encode_record_key
 from compiler_body_keys import body_key
+from compiler_body_values import CoveredBodyOwners
 from compiler_graph_records import EditCutoff, prepare_evaluation
 from compiler_lowering_order import LoweringOrders
 from compiler_lowering_sources import LoweringBody, lowering_event_source
@@ -40,6 +41,7 @@ pub def stage_scalar_lowering(
     rechecked: list[str],
     fallbacks: list[CompiledBodyFallback],
     namespaces: list[CompiledNamespaceValue],
+    covered: Borrowed[CoveredBodyOwners],
     plan_reads: PlanReads,
 ) -> Result[StagedScalarLowering, str]:
     """Stage scalar suppliers before the entry binding or native interface reads them."""
@@ -70,6 +72,8 @@ pub def stage_scalar_lowering(
             fallbacks,
             namespace_files,
             member_inputs,
+            covered.namespace_demands,
+            plan_reads,
         )?:
             Some(value) => value
             None => continue

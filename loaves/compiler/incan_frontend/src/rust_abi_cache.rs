@@ -438,6 +438,11 @@ impl RustAbiCache {
         }
     }
 
+    /// The encoded input size of an indexed publication's retained tables, excluding unopened record payloads.
+    pub(crate) fn published_index_input_bytes(&self) -> Option<u64> {
+        self.published_facts().map(|reader| reader.index_input_bytes)
+    }
+
     /// Read borrowed cache bytes, retaining an owned copy for on-demand item decoding.
     pub fn decode(bytes: &[u8]) -> Result<Self, RustAbiCacheError> {
         Self::decode_owned(bytes.to_vec())

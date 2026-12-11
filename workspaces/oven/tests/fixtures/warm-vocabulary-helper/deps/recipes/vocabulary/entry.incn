@@ -1,0 +1,30 @@
+"""Register expressions that call the package's public exports."""
+
+import crate.lib as api
+from std.vocab import (
+    DeclarationSurface,
+    DesugarError,
+    DesugarOutput,
+    DesugarRequest,
+    DesugarResponse,
+    DslSurface,
+    IncanExpr,
+    VocabRegistration,
+    VocabSyntaxNode,
+)
+
+
+pub def library_vocab() -> VocabRegistration:
+    """Register the facade expression on import of recipes."""
+    declaration = DeclarationSurface.named("projected").with_statement_body().desugars_to_expression()
+    surface = DslSurface.on_import("recipes").with_declaration(declaration)
+    return VocabRegistration.new().with_surface(surface).with_desugarer()
+
+
+pub def desugar(request: DesugarRequest) -> Result[DesugarResponse, DesugarError]:
+    """Emit a checked helper call for the registered expression."""
+    match request.node:
+        VocabSyntaxNode.Declaration(node) =>
+            callee = IncanExpr.helper(api.projected, node.span)
+            return Ok(DesugarResponse(output=DesugarOutput.Expression(IncanExpr.call(callee, []))))
+        _ => return Err(DesugarError.at(request.node.span(), "expected a recipe expression"))

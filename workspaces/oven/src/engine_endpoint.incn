@@ -455,7 +455,7 @@ pub def stop_engines(root: Path) -> Result[int, Refusal]:
     return Ok(stopped)
 
 
-def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]:
+pub def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]:
     """Read one engine's recorded identity; the store's owner is the only peer an engine admits."""
     text = record.read_text("utf-8", "strict").map_err((error) => transport(error.message()))?
     fields = text.strip().split("\n")
