@@ -240,7 +240,9 @@ fn collect_libraries<'a>(
         if facts.declarations.contains_key(path) {
             continue;
         }
+        // A dynamic receiver's auxiliary method record belongs to the crate of its principal.
         let owner = rust_thread_safety_owner(path).unwrap_or(path);
+        let owner = owner.strip_prefix("dyn ").unwrap_or(owner);
         let library = owner.split("::").next().unwrap_or(owner);
         let library = if !libraries.contains_key(library) && !owner.contains("::") {
             "core"
