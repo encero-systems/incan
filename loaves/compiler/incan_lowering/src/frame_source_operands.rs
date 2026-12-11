@@ -72,6 +72,11 @@ pub(crate) fn declare_source_operands(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<bool, String> {
+    if let Some(receiver) = call.receiver {
+        return crate::frame_method_arguments::declare_method_operands(
+            frame, call, receiver, intrinsics, span, externals, effects,
+        );
+    }
     let Some(callee) = frame
         .program
         .body_indices
@@ -80,9 +85,6 @@ pub(crate) fn declare_source_operands(
     else {
         return Ok(false);
     };
-    if call.receiver.is_some() {
-        return Ok(true);
-    }
     if !callee.type_parameters.is_empty() {
         crate::frame_generic_arguments::declare_generic_source_operands(
             frame, callee, call, intrinsics, span, externals, effects,

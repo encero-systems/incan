@@ -385,6 +385,15 @@ pub(crate) fn native_call(
                 })
                 .collect()
         }
+        Callee::Method(call) if checked_source_method_operands(call, args) => {
+            crate::frame_native_operands::checked_native_operands(&call.binding, &args[1..])
+                .into_iter()
+                .map(|mut operand| {
+                    operand.parameter += 1;
+                    operand
+                })
+                .collect()
+        }
         _ => Vec::new(),
     };
     if matches!(target.origin, SymbolOrigin::Module(_)) && operands.is_empty() {
@@ -417,7 +426,11 @@ fn selected_native_call<'a>(
             }
             (target, call.type_args.as_slice(), None)
         }
-        Callee::Method(call) => (call.canonical.as_ref()?, &[][..], Some(compiled_receiver(call, args)?)),
+        Callee::Method(call) => (
+            call.canonical.as_ref()?,
+            &[][..],
+            Some(source_method_receiver(call, args)?),
+        ),
         _ => return None,
     };
     Some((target, arguments, receiver))
@@ -433,10 +446,10 @@ fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTar
         && call.binding.slot_arguments().is_some()
 }
 
-/// Lend the whole receiver eligible to call a compiled method with its original declaration ABI.
-fn compiled_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Option<usize> {
+/// Lend the whole receiver of an ordinary source or compiled method.
+fn source_method_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Option<usize> {
     let identity = call.canonical.as_ref()?;
-    if !matches!(identity.origin, SymbolOrigin::Package { .. })
+    if !matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
         || call.operation.is_some()
         || call.intrinsic_carrier.is_some()
         || call.loaf_trait.is_some()
@@ -449,6 +462,17 @@ fn compiled_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Option<us
         return None;
     };
     whole_slot(&read.place)
+}
+
+/// Retain written ordinary arguments only when the exact checked method and its slot binding are available.
+fn checked_source_method_operands(call: &MethodTarget, args: &[ArgumentElement]) -> bool {
+    call.canonical.as_ref().is_some_and(|identity| {
+        identity.kind == SemanticSourceTargetKind::Method && identity.declaration_name == call.name
+    }) && call.trait_arguments.is_none()
+        && call
+            .binding
+            .slot_arguments()
+            .is_some_and(|slots| args.len() == slots.len() + 1)
 }
 
 /// Keep only a plain local's declaration index, independently of any projected storage.

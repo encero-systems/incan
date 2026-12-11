@@ -100,6 +100,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    assert len(value.values) >= 0\n    return result\n",
         "\npub def sum_nested(items: List[List[int]], index: int) -> int:\n    return sum_items(items[index])\n",
         "\n@derive(Clone)\npub model Label:\n    pub value: str\n",
+        "\n    pub def measure(self, item: Borrowed[Snapshot]) -> int:\n        return len(item.values)\n",
+        "\npub def indexed_method(label: Label, entries: Dict[int, Snapshot], key: int) -> int:\n",
+        "    return label.measure(entries[key])\n",
         "\npub def label_error(result: Result[int, str], label: Label) -> Result[int, str]:\n",
         "    return result.map_err((error) => f\"{label.value}/{error}\")\n",
         "\npub def label_nested(result: Result[int, str], label: Label) -> Result[int, str]:\n",
@@ -161,6 +164,15 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             "missing checked declaration for {path}"
         );
     }
+    let indexed_method_read = placed
+        .externals
+        .iter()
+        .find(|external| {
+            external.path == "incan_std_primitives::collections::dict_get"
+                && external.type_arguments.first() == Some(&incan_mir_plan_native::PlanType::Int)
+        })
+        .ok_or("fixture did not lower the integer-key method argument")?;
+    assert!(tables.externals.contains(indexed_method_read));
     let guards: Vec<_> = placed
         .functions
         .iter()

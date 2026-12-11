@@ -83,6 +83,7 @@ mod frame_comparisons;
 mod frame_format_uses;
 mod frame_generic_arguments;
 mod frame_instances;
+mod frame_method_arguments;
 mod frame_native_operands;
 mod frame_projected_aliases;
 mod frame_runtime;

@@ -575,23 +575,41 @@ pub fn owner_method_index(
     builder: &Builder,
 ) -> Result<usize, String> {
     let selected = owner_method_implementation(module, target, owner)?;
-    let selected_identity = selected.identity;
-    let candidates = builder.program.body_indices.candidates(&selected_identity);
-    let mut selected_index: Option<usize> = None;
-    for index in &candidates {
-        let body = &module.bodies[*index];
-        if body.canonical.as_ref() != Some(&selected_identity)
+    let position = selected_method_body(module, &builder.program, &selected, owner, &builder.intrinsics)?;
+    position.ok_or_else(|| {
+        missing_loaf_callable(&builder.program, &selected.identity).unwrap_or_else(|| {
+            format!(
+                "cannot execute method `{}`: no executable body matches its checked receiver",
+                target.name
+            )
+        })
+    })
+}
+
+/// Match the exact checked declaration to this method receiver without opening a different executable frame.
+pub(crate) fn selected_method_body(
+    module: &BodyIrModule,
+    program: &crate::program_context::ProgramContext,
+    selected: &crate::owner_implementations::SelectedImplementation,
+    owner: &PlanType,
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+) -> Result<Option<usize>, String> {
+    let identity = &selected.identity;
+    let mut matched = None;
+    for &index in program.body_indices.positions(identity) {
+        let body = &module.bodies[index];
+        if body.canonical.as_ref() != Some(identity)
             || body.params.is_empty()
             || !instantiated_for_adoption(body, selected.adoption.as_deref())
         {
             continue;
         }
         let receiver = frame_type(
-            builder.constructors(),
-            builder.nominals(),
-            builder.enums(),
+            &program.constructors,
+            &program.nominals,
+            &program.enums,
             &body.locals[0],
-            &builder.intrinsics,
+            intrinsics,
             "",
         )?;
         if !receiver_matches(&receiver, owner) {
@@ -600,27 +618,17 @@ pub fn owner_method_index(
         if receiver_mode(&body.locals[0].origin).is_none() {
             return Err("unsupported Body IR Method without receiver".into());
         }
-        match selected_index {
+        match matched {
             Some(previous) => {
-                // Repeated publication of the same checked body is harmless; differing executable facts are ambiguous.
+                // Duplicate publication is harmless if it selects the same checked body.
                 if *body != module.bodies[previous] {
                     return Err("unsupported Body IR conflicting selected method executable bodies".into());
                 }
             }
-            None => selected_index = Some(*index),
+            None => matched = Some(index),
         }
     }
-    if let Some(index) = selected_index {
-        return Ok(index);
-    }
-    Err(
-        missing_loaf_callable(&builder.program, &selected_identity).unwrap_or_else(|| {
-            format!(
-                "cannot execute method `{}`: no executable body matches its checked receiver",
-                target.name
-            )
-        }),
-    )
+    Ok(matched)
 }
 
 /// Match the declared receiver frame against the caller's checked concrete model or enum carrier.

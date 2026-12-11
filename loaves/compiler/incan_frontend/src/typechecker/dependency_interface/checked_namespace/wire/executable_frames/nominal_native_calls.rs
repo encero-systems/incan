@@ -62,6 +62,12 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
     if call.uses_operand_projection() && !version.has_operand_projections() {
         return Err("native operand boundary requires a projection record".into());
     }
+    if call.uses_method_arguments() {
+        if !version.has_method_arguments() || call.operands.iter().any(|operand| operand.parameter == 0) {
+            return Err("invalid namespace checked method operand boundary".into());
+        }
+        return Ok(call);
+    }
     if version.has_source_boundaries() && call.uses_source_boundary() {
         return Ok(call);
     }

@@ -33,6 +33,14 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .native_calls
+            .iter()
+            .any(NativeCallFacts::uses_method_arguments)
+    }) {
+        NominalFrameVersion::MethodArguments
+    } else if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(
                 call.kind,

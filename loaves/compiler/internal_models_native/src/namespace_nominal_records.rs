@@ -49,6 +49,7 @@ const SEQUENCE_OPERATIONS_FRAME_VERSION: &[u8] = b"NSNT\x19";
 const OPERAND_PROJECTIONS_FRAME_VERSION: &[u8] = b"NSNT\x1a";
 const CLOSURE_CAPTURES_FRAME_VERSION: &[u8] = b"NSNT\x1b";
 const PROJECTED_READS_FRAME_VERSION: &[u8] = b"NSNT\x1c";
+const METHOD_ARGUMENTS_FRAME_VERSION: &[u8] = b"NSNT\x1d";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -190,7 +191,7 @@ pub struct NativeCallFacts {
     pub target: CanonicalSymbolId,
     /// The call's native type arguments in checked declaration order.
     pub arguments: Vec<IncanType>,
-    /// The whole checked receiver local when a compiled method selects the signature.
+    /// The whole checked receiver local when a source or compiled method selects the signature.
     pub receiver: Option<usize>,
     /// The whole checked destination local, when the call directly initializes one.
     pub result: Option<usize>,
@@ -217,6 +218,18 @@ impl NativeCallFacts {
                         | SemanticSourceTargetKind::Newtype
                 ) && self.arguments.is_empty()
                     && self.result.is_some())
+    }
+
+    /// Whether this boundary retains the ordinary arguments of a selected source instance method.
+    pub fn uses_method_arguments(&self) -> bool {
+        !self.operands.is_empty()
+            && self.receiver.is_some()
+            && self.arguments.is_empty()
+            && self.target.kind == SemanticSourceTargetKind::Method
+            && matches!(
+                self.target.origin,
+                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
+            )
     }
 
     /// Whether this boundary uses an exact generic application or a projected native operand.
@@ -585,6 +598,8 @@ pub enum NominalFrameVersion {
     ClosureCaptures,
     /// Additionally admits indexed aliases that retain the selected element reference.
     ProjectedReads,
+    /// Additionally admits ordinary operands of a source instance method.
+    MethodArguments,
 }
 
 impl NominalFrameVersion {
@@ -699,6 +714,11 @@ impl NominalFrameVersion {
     /// Whether this row admits the declaration tags for retained indexed alias reads.
     pub fn has_projected_reads(self) -> bool {
         self >= Self::ProjectedReads
+    }
+
+    /// Whether this row admits ordinary operands of a checked source instance method.
+    pub fn has_method_arguments(self) -> bool {
+        self >= Self::MethodArguments
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
@@ -842,8 +862,10 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::SequenceOperations
         | NominalFrameVersion::OperandProjections
         | NominalFrameVersion::ClosureCaptures
-        | NominalFrameVersion::ProjectedReads => (
+        | NominalFrameVersion::ProjectedReads
+        | NominalFrameVersion::MethodArguments => (
             match selected {
+                NominalFrameVersion::MethodArguments => "incan.compiler.namespace-nominal-frames/29",
                 NominalFrameVersion::ProjectedReads => "incan.compiler.namespace-nominal-frames/28",
                 NominalFrameVersion::ClosureCaptures => "incan.compiler.namespace-nominal-frames/27",
                 NominalFrameVersion::OperandProjections => "incan.compiler.namespace-nominal-frames/26",
@@ -940,6 +962,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::ClosureCaptures));
         static PROJECTED_READS_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::ProjectedReads));
+        static METHOD_ARGUMENTS_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::MethodArguments));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -1102,6 +1126,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked indexed aliases",
             )
         });
+        static METHOD_ARGUMENTS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &METHOD_ARGUMENTS_DESCRIPTIONS,
+                "namespace nominal frames with checked method operands",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1128,6 +1159,7 @@ impl NominalFrameVersion {
             Self::OperandProjections => (&OPERAND_PROJECTIONS_DESCRIPTIONS, &OPERAND_PROJECTIONS_READER),
             Self::ClosureCaptures => (&CLOSURE_CAPTURES_DESCRIPTIONS, &CLOSURE_CAPTURES_READER),
             Self::ProjectedReads => (&PROJECTED_READS_DESCRIPTIONS, &PROJECTED_READS_READER),
+            Self::MethodArguments => (&METHOD_ARGUMENTS_DESCRIPTIONS, &METHOD_ARGUMENTS_READER),
         }
     }
 
@@ -1159,6 +1191,7 @@ impl NominalFrameVersion {
             Self::OperandProjections => OPERAND_PROJECTIONS_FRAME_VERSION,
             Self::ClosureCaptures => CLOSURE_CAPTURES_FRAME_VERSION,
             Self::ProjectedReads => PROJECTED_READS_FRAME_VERSION,
+            Self::MethodArguments => METHOD_ARGUMENTS_FRAME_VERSION,
         }
     }
 }
@@ -1179,7 +1212,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(PROJECTED_READS_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(METHOD_ARGUMENTS_FRAME_VERSION) {
+        (NominalFrameVersion::MethodArguments, row)
+    } else if let Some(row) = encoded.strip_prefix(PROJECTED_READS_FRAME_VERSION) {
         (NominalFrameVersion::ProjectedReads, row)
     } else if let Some(row) = encoded.strip_prefix(CLOSURE_CAPTURES_FRAME_VERSION) {
         (NominalFrameVersion::ClosureCaptures, row)
