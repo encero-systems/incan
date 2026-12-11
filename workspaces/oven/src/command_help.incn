@@ -29,7 +29,7 @@ const DESCRIBE_USAGE: str = "oven describe-unit PATH [--unattended] [UNIT OPTION
 const OWNER_USAGE: str = "oven owner stop"
 const BAKERY_USAGE: str = "oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE"
 const DEPENDENCIES_USAGE: str = "oven inspect dependencies PATH [UNIT OPTIONS]"
-const LOCK_USAGE: str = "oven lock [--versions lowest|lowest-direct|newest] [PATH]"
+const LOCK_USAGE: str = "oven lock [--check] [--versions lowest|lowest-direct|newest] [PATH]"
 const ADD_USAGE: str = "oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]"
 const DEPENDENCY_USAGE: str = "oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]"
 const UPDATE_USAGE: str = "oven update [NAME] [--project PATH]"
@@ -119,7 +119,10 @@ pub def command_help(surface: str, command: str, arguments: list[str]) -> Option
         return Some(
             render(
                 LOCK_USAGE,
-                ["  --versions MODE  Select lowest, lowest-direct or newest; an omitted mode remains sticky."],
+                [
+                    "  --check          Report a missing or stale lock without writing it.",
+                    "  --versions MODE  Select lowest, lowest-direct or newest; an omitted mode remains sticky.",
+                ],
                 "oven lock --versions lowest .",
             ),
         )

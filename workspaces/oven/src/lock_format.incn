@@ -427,6 +427,11 @@ pub def published_lock(lock: OvenLock, name: str, version: str) -> Result[OvenLo
 
 pub def graph_identity(lock: OvenLock) -> Result[str, str]:
     """Fold the root's semantic closure independently of table and edge order."""
+    return graph_identity_for_toolchain(lock, lock.toolchain)
+
+
+pub def graph_identity_for_toolchain(lock: OvenLock, toolchain: LockToolchain) -> Result[str, str]:
+    """Fold the same graph with a different compiler stamp while keeping every selected entry and edge exact."""
     mut roots: list[int] = []
     for index in range(len(lock.loaves)):
         if lock.loaves[index].origin == "root":
@@ -437,7 +442,7 @@ pub def graph_identity(lock: OvenLock) -> Result[str, str]:
     if len(reached) != len(lock.loaves):
         return Err(f"oven.lock contains {len(lock.loaves) - len(reached)} Loaf entries outside the root graph")
     mut visiting: set[str] = set()
-    digest = entry_digest(roots[0], lock, visiting)?
+    digest = entry_digest(roots[0], lock, toolchain, visiting)?
     if len(lock.interop) == 0:
         return Ok("sha256:" + digest)
     # A root that declares C interop targets folds their contracts in; a lock without them keeps its identity.
@@ -460,7 +465,7 @@ def reachable_entries(index: int, lock: OvenLock, seen: set[str]) -> Result[set[
     return Ok(reached)
 
 
-def entry_digest(index: int, lock: OvenLock, visiting: set[str]) -> Result[str, str]:
+def entry_digest(index: int, lock: OvenLock, toolchain: LockToolchain, visiting: set[str]) -> Result[str, str]:
     """Hash one entry after the ordered identities of all entries its exact edges reach."""
     entry = lock.loaves[index].clone()
     identity = entry_identity(entry)
@@ -468,7 +473,7 @@ def entry_digest(index: int, lock: OvenLock, visiting: set[str]) -> Result[str, 
         return Err(f"oven.lock dependency cycle reaches {entry.name} {entry.version}")
     mut active = set([value for value in visiting])
     active.add(identity)
-    mut fields = entry_fields(entry, lock.toolchain)
+    mut fields = entry_fields(entry, toolchain)
     mut edges: Dict[str, LockDependency] = {}
     for edge in entry.dependencies:
         edges[edge_order(edge)] = edge
@@ -476,7 +481,7 @@ def entry_digest(index: int, lock: OvenLock, visiting: set[str]) -> Result[str, 
         edge = edges[key].clone()
         child = dependency_index(edge, lock.loaves)?
         fields.append(edge_order(edge))
-        fields.append(entry_digest(child, lock, active)?)
+        fields.append(entry_digest(child, lock, toolchain, active)?)
     digest = hexlify(sha256.digest(length_prefixed(fields).encode("utf-8")))
     return Ok(digest)
 

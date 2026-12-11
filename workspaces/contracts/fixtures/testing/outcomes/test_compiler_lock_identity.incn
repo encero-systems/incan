@@ -1,0 +1,102 @@
+# behavior: Lock inspection and locked commands report an identity change that ordinary commands omit (#3611).
+# expect-stdout-contains:
+#   test_compiler_lock_identity.incn::test_compiler_identity_only PASSED
+
+"""Check compiler identity handling through the installed command surfaces."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+
+
+model Outcome:
+    """The exit status and streams of one toolchain command."""
+
+    succeeded: bool
+    output: str
+    errors: str
+
+
+def test_compiler_identity_only() -> Result[None, str]:
+    """
+    Reconcile a lock from another build of this exact toolchain version.
+
+    1. Lock a project and replace the recorded compiler identity.
+    2. Run, build and test with the modified lock.
+    3. Check and refresh the lock, retaining both identities in the reports.
+    """
+    # 1. Lock the project before simulating a different build of this version.
+    home = Path(get_or("INCAN_HOME", ""))
+    bin = Path(get_or("OVEN_ENGINE_BINARY", home.joinpath("bin/incan").0)).parent()
+    incan = bin.joinpath("incan")
+    oven = bin.joinpath("oven")
+    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    root = scratch.path()
+    project(root)?
+    locked = command(oven, root, ["lock"])?
+    assert locked.succeeded, locked.errors
+    path = root.joinpath("oven.lock")
+    before = read(path)?
+    identity = compiler_identity(before)?
+    prior = "different-build-of-the-same-version"
+    changed = before.replace(identity, prior)
+    write(path, changed)?
+
+    # 2. Ordinary commands stay silent when the recorded resolution is unchanged.
+    for arguments in [["run", "main.incn"], ["build", "main.incn"], ["test", "main.incn", "--fail-on-empty"]]:
+        outcome = command(incan, root, arguments)?
+        assert outcome.succeeded, outcome.errors
+        assert "is stale" not in outcome.errors, outcome.errors
+    # 3. Locked verification refuses the mismatch, and both inspection and refresh name both builds.
+    refusal = command(incan, root, ["run", "main.incn", "--locked"])?
+    assert not refusal.succeeded and prior in refusal.errors and identity in refusal.errors, refusal.errors
+    difference = command(oven, root, ["lock", "--check"])?
+    assert not difference.succeeded and prior in difference.errors and identity in difference.errors, difference.errors
+    assert read(path)? == changed
+    refreshed = command(oven, root, ["lock"])?
+    assert refreshed.succeeded, refreshed.errors
+    assert prior in refreshed.output and identity in refreshed.output, refreshed.output
+    assert read(path)? == before
+    return Ok(None)
+
+
+def project(root: Path) -> Result[None, str]:
+    """Write a project with an executable and an inline test."""
+    manifest = (
+        "[project]\nname = \"lock_probe\"\nversion = \"0.1.0\"\n"
+        + "\n[project.scripts]\nmain = \"main.incn\"\n"
+    )
+    write(root.joinpath("loaf.toml"), manifest)?
+    source = (
+        "def main() -> None:\n    println(\"ready\")\n\n"
+        + "module tests:\n    def test_ready() -> None:\n        assert true\n"
+    )
+    return write(root.joinpath("main.incn"), source)
+
+
+def compiler_identity(lock: str) -> Result[str, str]:
+    """Read the generated lock's compiler identity."""
+    for line in lock.split("\n"):
+        if line.startswith("identity = "):
+            return Ok(line[12:-1])
+    return Err("oven lock did not record the compiler identity")
+
+
+def command(binary: Path, root: Path, arguments: list[str]) -> Result[Outcome, str]:
+    """Return the status and streams of one installed command."""
+    outcome = Command.new(binary.0).current_dir(root.0).args(arguments).output().map_err((error) => str(error))?
+    output = from_utf8(outcome.stdout).map_err((error) => str(error))?
+    errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+    return Ok(Outcome(succeeded=outcome.status.success(), output=str(output), errors=str(errors)))
+
+
+def read(path: Path) -> Result[str, str]:
+    """Read the fixture's UTF-8 text."""
+    return path.read_text("utf-8", "strict").map_err((error) => error.message())
+
+
+def write(path: Path, source: str) -> Result[None, str]:
+    """Write the fixture's UTF-8 text."""
+    return path.write_text(source, "utf-8", "strict", None).map_err((error) => error.message())

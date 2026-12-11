@@ -845,6 +845,7 @@ testing/outcomes/test_assertions
 testing/outcomes/test_async_future
 testing/outcomes/test_discovery
 testing/outcomes/test_example
+testing/outcomes/test_compiler_lock_identity
 testing/outcomes/test_failure
 testing/outcomes/test_helper_failure
 testing/outcomes/test_none_argument

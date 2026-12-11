@@ -29,6 +29,7 @@ from lock_format import (
     LockToolchain,
     OvenLock,
     graph_identity,
+    graph_identity_for_toolchain,
     lock_path,
     lock_text,
     read_lock,
@@ -79,6 +80,8 @@ pub model LockResult:
     # A changed resolution's closure and the first lock dimension it changed, when this command did not publish it.
     pub resolved: Option[OvenLock] = None
     pub difference: str = ""
+    # This difference is retained in the lock and used by explicit lock commands. Ordinary commands stay quiet.
+    pub compiler_only: bool = false
     # One line for each local Loaf this lock admitted by copy from its directory.
     pub admitted: list[str] = []
     # A source query needs today's selection even if the existing lock already agrees with it.
@@ -110,8 +113,11 @@ pub def resolve_source_lock(
 
 
 pub def locked_report(result: LockResult) -> list[str]:
-    """What `oven lock` prints: each local Loaf it admitted, `locked NAME VERSION (MODE)`, then untested bounds."""
-    return result.admitted + [f"locked {result.name} {result.version} ({result.mode})"] + result.untested
+    """Report the selected project, refreshed compiler stamp, and untested bounds."""
+    mut lines = result.admitted + [f"locked {result.name} {result.version} ({result.mode})"]
+    if result.compiler_only:
+        lines.append(result.difference)
+    return lines + result.untested
 
 
 pub model LockCommand:
@@ -119,13 +125,14 @@ pub model LockCommand:
 
     pub path: str
     pub mode: str = ""
+    pub check: bool = false
     # The Git revisions, keyed as `GitRequest.key` keys them, and the admitted local Loaves, keyed by `local_key`,
     # that resolve or are admitted again instead of keeping their lock pins.
     pub moving: list[str] = []
 
 
 pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
-    """Parse `oven lock [--versions MODE] PATH`, defaulting PATH to the current directory."""
+    """Parse `oven lock [--check] [--versions MODE] PATH`, defaulting PATH to the current directory."""
     mut command = LockCommand(path=".")
     mut path_seen = false
     mut index = 0
@@ -136,6 +143,10 @@ pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
                 return Err("`--versions` needs a value")
             command.mode = validate_mode(arguments[index + 1])?
             index += 2
+            continue
+        if argument == "--check":
+            command.check = true
+            index += 1
             continue
         if argument.startswith("-"):
             return Err(refused_option(argument))
@@ -148,14 +159,18 @@ pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
 
 
 pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
-    """Resolve and publish the explicit root project, reporting its selected sticky mode."""
+    """Resolve the root project and publish its lock, or compare the full lock without writing in check mode."""
     mut admission = ClientStoreAdmission()
     match root_project(Path(command.path))?:
         None => return Err(f"{command.path}: no root loaf.toml")
         Some(root) =>
             reader = ManifestReader()
             restrict_git_pins(reader, false, command.moving)
-            mut result = reconcile(root, "debug", FeatureRequest(), {}, reader, command.mode, false, true, admission)?
+            mut result = reconcile(
+                root, "debug", FeatureRequest(), {}, reader, command.mode, false, not command.check, admission,
+            )?
+            if command.check and result.changed:
+                return Err(f"{lock_path(root).0} is stale ({result.difference}); run `oven lock` to update it")
             result.admitted = admission_lines(reader)
             return Ok(result)
 
@@ -186,8 +201,8 @@ pub def ensure_project_lock_with_admission(
     Read a run, build, test or lint root's lock without ever writing it, or prove `--locked` needs no change.
 
     Only `oven lock`, `oven add` and `oven update` write oven.lock. Here a missing or stale lock keeps its file as it
-    is: the command selects the closure resolved in memory, and a stale lock is reported as one notice naming
-    `oven lock`, which this returns.
+    is: the command selects the closure resolved in memory. Report a resolution change as one notice naming
+    `oven lock`. A compiler stamp change alone stays silent.
 
     1. A lock last reconciled to no change, under the same question, is not resolved again while it and the one
        manifest that reconciliation read keep the identities they had.
@@ -215,7 +230,7 @@ pub def ensure_project_lock_with_admission(
                 None => return Ok(None)
                 Some(resolved) =>
                     remember_resolved_lock(reader, lock_path(root).0, lock_text(resolved)?)
-                    if lock == "":
+                    if lock == "" or result.compiler_only:
                         return Ok(None)
                     return Ok(
                         Some(
@@ -388,8 +403,10 @@ def reconcile(
         )
     mut resolved: Option[OvenLock] = None
     mut changed_at = ""
+    mut compiler_only = false
     if changed:
-        changed_at = difference(existing, generated)
+        compiler_only = compiler_stamp_changed_alone(existing, generated)?
+        changed_at = difference(existing, generated, compiler_only)
         if write:
             write_lock(path, generated)?
             trace(f"lock refreshed {path.0} graph={generated.graph}")
@@ -406,6 +423,7 @@ def reconcile(
             untested=untested_bounds(facets, registry.units, selected)?,
             resolved=resolved,
             difference=changed_at,
+            compiler_only=compiler_only,
         ),
     )
 
@@ -789,17 +807,37 @@ def root_loaf(lock: OvenLock) -> Result[LockLoaf, str]:
 
 
 def same_resolution(existing: Option[OvenLock], generated: OvenLock) -> bool:
-    """Compare semantic graph, mode and format independently of generated table order."""
+    """Compare the exact toolchain, graph, mode, and format independently of generated table order."""
     if let Some(known) = existing:
-        return known.format == generated.format and known.mode == generated.mode and known.graph == generated.graph
+        return (
+            known.format == generated.format and known.mode == generated.mode
+            and known.toolchain == generated.toolchain and known.graph == generated.graph
+        )
     return false
 
 
-def difference(existing: Option[OvenLock], generated: OvenLock) -> str:
+def compiler_stamp_changed_alone(existing: Option[OvenLock], generated: OvenLock) -> Result[bool, str]:
+    """Suppress a notice only when the canonical graph still names the same exact producers and selections."""
+    if let Some(known) = existing:
+        if (
+            known.format == generated.format and known.mode == generated.mode
+            and known.toolchain.version == generated.toolchain.version
+            and known.toolchain.identity != generated.toolchain.identity
+        ):
+            if known.graph == generated.graph:
+                return Ok(true)
+            return Ok(graph_identity_for_toolchain(known, generated.toolchain)? == generated.graph)
+    return Ok(false)
+
+
+def difference(existing: Option[OvenLock], generated: OvenLock, compiler_only: bool = false) -> str:
     """Name the first user-actionable lock dimension that changed."""
     if let Some(known) = existing:
-        if known.toolchain != generated.toolchain:
-            return f"toolchain {known.toolchain.version} -> {generated.toolchain.version}"
+        if compiler_only or known.toolchain.version != generated.toolchain.version:
+            return (
+                f"toolchain {known.toolchain.version} ({known.toolchain.identity}) -> "
+                + f"{generated.toolchain.version} ({generated.toolchain.identity})"
+            )
         if known.mode != generated.mode:
             return f"version mode {known.mode} -> {generated.mode}"
         known_root = root_loaf(known)
