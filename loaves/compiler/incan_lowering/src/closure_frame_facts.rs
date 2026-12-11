@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
-    Body, CallableTarget, Callee, Operand, OwnershipFact, Rvalue, Statement, StatementKind,
+    Body, CallableTarget, Callee, LocalOrigin, Operand, OwnershipFact, Rvalue, Statement, StatementKind,
 };
+use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, ClosureFrameFacts};
 
 use crate::call_arguments::has_defaulted_slots;
@@ -88,7 +88,7 @@ impl Projection {
     }
 }
 
-/// Capture the stable helper site and the scalar binding locals. Neither evaluator statements nor operands escape.
+/// Capture the stable helper site and the binding storage. Neither evaluator statements nor operands escape.
 fn project(owner: &Body, statement: &Statement, position: usize) -> Option<ClosureFrameFacts> {
     let StatementKind::Assign {
         place,
@@ -114,11 +114,24 @@ fn project(owner: &Body, statement: &Statement, position: usize) -> Option<Closu
     {
         return None;
     }
-    for (operand, local) in captured_operands.iter().zip(&body.capture_locals) {
+    let mut shared_text = Vec::new();
+    for (ordinal, (operand, local)) in captured_operands.iter().zip(&body.capture_locals).enumerate() {
         let binding = owner.locals.get(local.index())?;
         let IncanType::Primitive(ty) = &binding.ty else {
             return None;
         };
+        if let Operand::Place(read) = operand
+            && read.fact == OwnershipFact::Borrow
+            && *ty == IncanPrimitiveType::Str
+            && !body.consumes_environment
+            && body.native_storage.is_none()
+            && let Some(source) = whole_slot(&read.place).and_then(|slot| owner.locals.get(slot))
+            && source.origin == LocalOrigin::UserBinding
+            && source.ty == binding.ty
+        {
+            shared_text.push(ordinal);
+            continue;
+        }
         if !scalar_capture(&primitive_type(ty).ok()?) {
             return None;
         }
@@ -137,14 +150,16 @@ fn project(owner: &Body, statement: &Statement, position: usize) -> Option<Closu
             }
         }
     }
-    Some(ClosureFrameFacts {
+    let closure = ClosureFrameFacts {
         statement: position,
         start: statement.span.start,
         destination,
         captures: body.capture_locals.iter().map(|local| local.index()).collect(),
+        shared_text,
         defaults: default_flags(params),
         consumes: body.consumes_environment,
         send: body.native_storage.as_ref().is_some_and(|storage| storage.send),
         sync: body.native_storage.as_ref().is_some_and(|storage| storage.sync),
-    })
+    };
+    (!closure.requires_owned_environment() || closure.shared_text.is_empty()).then_some(closure)
 }
