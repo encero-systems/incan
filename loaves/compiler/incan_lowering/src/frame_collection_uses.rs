@@ -1,16 +1,25 @@
 //! Select a checked collection's native operations before executable demand.
 
+use std::collections::BTreeMap;
+
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    AggregateKind, Body, BuiltinFnId, CallableTarget, Callee, Constant, HelperOp, IterProtocol, Operand, OwnershipFact,
+    AggregateKind, Body, BuiltinFnId, CallableTarget, Callee, Constant, DictEntry, HelperOp, Operand, OwnershipFact,
     Place, PlaceElem, Rvalue, Statement, StatementKind,
 };
-use internal_models_native::namespace_nominal_records::{CollectionCallFacts, CollectionCallKind, FrameFieldRead};
+use internal_models_native::namespace_nominal_records::{
+    CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
+};
 
 use crate::builtins::{APPEND_LIST, EMPTY_LIST, list_declaration};
-use crate::collections::{collection_declaration, collection_reference, dictionary_method_signature};
+use crate::call_arguments::{lends_list_slice, stored_parameter_type_for_frame};
+use crate::closures::local_representation;
+use crate::collections::{
+    collection_arguments, collection_declaration, collection_insert_declaration, collection_reference,
+    dictionary_method_signature, empty_collection_declaration,
+};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::layout_types::native_source_type;
@@ -21,6 +30,7 @@ use crate::nominal_frames::whole_slot;
 use crate::operand_borrows::list_slice_declaration;
 use crate::owned_lists::{list_iterator_next, list_iterator_start};
 use crate::plan_indices::plan_index;
+use crate::slice_inputs::{slice_copy_declaration, slice_element, slice_element_declaration, slice_length_declaration};
 use crate::type_parameters::substitute;
 
 /// Retain the checked storage slot and canonical fields that determine the native collection operation.
@@ -28,6 +38,7 @@ pub(crate) fn checked_collection_call(
     body: &Body,
     statement: &Statement,
     taking: &[i64],
+    cursors: &mut BTreeMap<usize, usize>,
 ) -> Option<CollectionCallFacts> {
     let (local, kind, text_literal) = match &statement.kind {
         StatementKind::Assign {
@@ -76,11 +87,21 @@ pub(crate) fn checked_collection_call(
             let Operand::Place(read) = value.as_one()? else {
                 return None;
             };
-            if read.place.projection.is_empty() {
+            let local = read.place.local_id()?.index();
+            let mut ty = &body.locals.get(local)?.ty;
+            while let incan_semantics_core::IncanType::Ref(inner) | incan_semantics_core::IncanType::RefMut(inner) = ty
+            {
+                ty = inner;
+            }
+            if read.place.projection.is_empty()
+                && ![CollectionTypeId::List, CollectionTypeId::Dict, CollectionTypeId::Set]
+                    .into_iter()
+                    .any(|kind| ty.collection_arguments(kind).is_some())
+            {
                 return None;
             }
             let fields = checked_collection_fields(&read.place)?;
-            (read.place.local_id()?.index(), CollectionCallKind::Length(fields), None)
+            (local, CollectionCallKind::Length(fields), None)
         }
         StatementKind::Call {
             callee: Callee::Method(target),
@@ -103,6 +124,53 @@ pub(crate) fn checked_collection_call(
                 literal.map(|index| index + 1),
             )
         }
+        StatementKind::Assign { place, rvalue } if matches!(place.projection.last(), Some(PlaceElem::Index(_))) => {
+            let (PlaceElem::Index(key), fields) = place.projection.split_last()? else {
+                return None;
+            };
+            let value = match rvalue {
+                Rvalue::Use(input) => checked_text_input(input),
+                _ => CheckedTextInput::Other,
+            };
+            let fields = checked_collection_fields_in(fields)?;
+            (
+                place.local_id()?.index(),
+                CollectionCallKind::WriteIndex {
+                    fields,
+                    value,
+                    index: checked_text_input(key),
+                },
+                None,
+            )
+        }
+        StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(input),
+        } if !place.projection.is_empty() => {
+            let value = checked_text_input(input);
+            if value == CheckedTextInput::Other {
+                return None;
+            }
+            (
+                place.local_id()?.index(),
+                CollectionCallKind::StoreField {
+                    fields: checked_collection_fields(place)?,
+                    value,
+                },
+                None,
+            )
+        }
+        StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Place(read)),
+        } if read.fact == OwnershipFact::Borrow => {
+            let cursor = whole_slot(place)?;
+            let source = whole_slot(&read.place)?;
+            if body.params.iter().any(|parameter| parameter.local.index() == source) {
+                cursors.insert(cursor, source);
+            }
+            return None;
+        }
         StatementKind::Assign {
             place,
             rvalue: Rvalue::Use(Operand::Place(read)),
@@ -111,10 +179,19 @@ pub(crate) fn checked_collection_call(
             (local, CollectionCallKind::IteratorStart, None)
         }
         StatementKind::IterNext {
+            destination,
             iterator: Operand::Place(read),
-            protocol: IterProtocol::Builtin,
-            ..
-        } => (whole_slot(&read.place)?, CollectionCallKind::IteratorNext, None),
+            protocol,
+        } if crate::lists::is_builtin_iteration(protocol) => {
+            let cursor = whole_slot(&read.place)?;
+            if taking.contains(&(plan_index(cursor) + 1)) {
+                (cursor, CollectionCallKind::IteratorNext, None)
+            } else {
+                let source = *cursors.get(&cursor)?;
+                let item = whole_slot(destination)?;
+                (source, CollectionCallKind::SliceCursor { item }, None)
+            }
+        }
         _ => return None,
     };
     if kind.uses_iterator() {
@@ -134,10 +211,75 @@ pub(crate) fn checked_collection_call(
     })
 }
 
+/// Retain the checked provenance of a whole local or a literal that an owned text destination can copy.
+fn checked_text_input(input: &Operand) -> CheckedTextInput {
+    match input {
+        Operand::Constant(Constant::Str(_)) => CheckedTextInput::Literal,
+        Operand::Constant(Constant::FrozenStr(_)) => CheckedTextInput::Frozen,
+        Operand::Place(read) => {
+            whole_slot(&read.place).map_or(CheckedTextInput::Other, |slot| CheckedTextInput::Local {
+                slot,
+                clone: matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow),
+            })
+        }
+        _ => CheckedTextInput::Other,
+    }
+}
+
+/// Retain the constructor and each plain literal insertion before its checked owner is opened.
+pub(crate) fn checked_hash_literal(statement: &Statement) -> Option<CollectionCallFacts> {
+    let StatementKind::Assign { place, rvalue } = &statement.kind else {
+        return None;
+    };
+    let mut entries: Vec<_> = match rvalue {
+        Rvalue::Dict(entries) => entries
+            .iter()
+            .filter_map(|entry| match entry {
+                DictEntry::Pair(key, value) => Some((checked_text_input(key), Some(checked_text_input(value)))),
+                DictEntry::Spread(_) => None,
+            })
+            .collect(),
+        Rvalue::Aggregate(AggregateKind::Set, elements) => elements
+            .iter()
+            .filter_map(|element| element.as_one())
+            .map(|value| (checked_text_input(value), None))
+            .collect(),
+        _ => return None,
+    };
+    entries.dedup();
+    let local = place.local_id()?.index();
+    let fields = checked_collection_fields(place)?;
+    Some(CollectionCallFacts {
+        local,
+        kind: CollectionCallKind::HashLiteral { fields, entries },
+        text_literal: None,
+        start: statement.span.start,
+    })
+}
+
+/// Retain a selected copy through a nominal field before evaluating the argument that contains it.
+pub(crate) fn checked_field_clone(input: &Operand, takes_owned: bool, start: usize) -> Option<CollectionCallFacts> {
+    let Operand::Place(read) = input else { return None };
+    let clones = read.fact == OwnershipFact::Clone || (takes_owned && read.fact == OwnershipFact::Borrow);
+    if !clones || read.place.projection.is_empty() {
+        return None;
+    }
+    Some(CollectionCallFacts {
+        local: read.place.local_id()?.index(),
+        kind: CollectionCallKind::ClonePlace(checked_collection_fields(&read.place)?),
+        start,
+        text_literal: None,
+    })
+}
+
 /// Lend each field's checker identity in projection order, leaving other projection kinds to their owner.
 fn checked_collection_fields(place: &Place) -> Option<Vec<FrameFieldRead>> {
-    place
-        .projection
+    checked_collection_fields_in(&place.projection)
+}
+
+/// Retain the checked nominal prefix of a collection receiver or indexed destination.
+fn checked_collection_fields_in(projection: &[PlaceElem]) -> Option<Vec<FrameFieldRead>> {
+    projection
         .iter()
         .map(|projection| match projection {
             PlaceElem::Field {
@@ -161,22 +303,22 @@ pub(crate) fn declare_collection_call(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
-    let local = frame
-        .body
-        .locals
-        .get(call.local)
-        .ok_or("collection declaration lost its checked local")?;
-    let source = substitute(&local.ty, &frame.body.type_parameters, frame.type_arguments)?;
-    let native = native_source_type(
-        &frame.program.constructors,
-        &frame.module.nominal_declarations,
-        &frame.module.enum_declarations,
-        frame.unions,
-        &source,
-        intrinsics,
-        frame.file,
-    )?;
-    if let CollectionCallKind::Length(fields) | CollectionCallKind::DictionaryDefault(fields) = &call.kind {
+    let native = selected_local_type(frame, call.local, intrinsics)?;
+    if let CollectionCallKind::SliceCursor { item } = call.kind {
+        return declare_slice_cursor(frame, call.local, item, native, intrinsics, span, externals);
+    }
+    if let CollectionCallKind::Length(fields)
+    | CollectionCallKind::DictionaryDefault(fields)
+    | CollectionCallKind::ClonePlace(fields)
+    | CollectionCallKind::HashLiteral { fields, .. }
+    | CollectionCallKind::StoreField { fields, .. }
+    | CollectionCallKind::WriteIndex { fields, .. } = &call.kind
+    {
+        let native = if fields.is_empty() && matches!(call.kind, CollectionCallKind::Length(_)) {
+            selected_storage_type(frame, call.local, native)?
+        } else {
+            native
+        };
         let tables = PlaceTables {
             constructors: &frame.program.constructors,
             declarations: &frame.module.nominal_declarations,
@@ -188,22 +330,7 @@ pub(crate) fn declare_collection_call(
             let projection = PlaceElem::field(field.name.clone(), Some(field.identity.clone()));
             field_step_type(tables, &owner, &projection)
         })?;
-        if matches!(call.kind, CollectionCallKind::DictionaryDefault(_)) {
-            if matches!(
-                selected,
-                PlanType::Dict(..) | PlanType::DictRef(..) | PlanType::DictMutRef(..)
-            ) {
-                let (operation, mut parameters, result) = dictionary_method_signature(&selected, DictMethodId::Get, 3)?;
-                parameters.insert(0, collection_reference(&selected, false));
-                if call.text_literal.is_some() {
-                    externals.push(FrameRuntimeCall::ConcatText.declare(span));
-                }
-                externals.push(collection_declaration(&selected, &operation, parameters, result, span)?);
-            }
-        } else if let Some((leaf, depth)) = list_shape(&selected) {
-            externals.push(list_length_declaration(leaf, depth, span));
-        }
-        return Ok(());
+        return declare_collection_access(frame, call, selected, intrinsics, span, externals);
     }
     let PlanType::List(leaf, depth) = &native else {
         return Ok(());
@@ -225,12 +352,14 @@ pub(crate) fn declare_collection_call(
         if literal.is_some() {
             externals.push(FrameRuntimeCall::ConcatText.declare(span));
         }
-        externals.push(list_slice_declaration(
-            PlanType::ListRef(leaf.clone(), *depth),
-            std::slice::from_ref(&element),
-            false,
-            span,
-        )?);
+        if slice_element(&selected_storage_type(frame, call.local, native.clone())?).is_none() {
+            externals.push(list_slice_declaration(
+                PlanType::ListRef(leaf.clone(), *depth),
+                std::slice::from_ref(&element),
+                false,
+                span,
+            )?);
+        }
         externals.push(list_contains_declaration(element, span)?);
         return Ok(());
     }
@@ -257,4 +386,203 @@ pub(crate) fn declare_collection_call(
         }
     }
     Ok(())
+}
+
+/// Close the local's declaration carrier without consulting any emitted operand.
+fn selected_local_type(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    intrinsics: &[EnumDeclaration],
+) -> Result<PlanType, String> {
+    let local = frame
+        .body
+        .locals
+        .get(slot)
+        .ok_or("collection declaration lost its checked local")?;
+    let source = substitute(&local.ty, &frame.body.type_parameters, frame.type_arguments)?;
+    let native = native_source_type(
+        &frame.program.constructors,
+        &frame.module.nominal_declarations,
+        &frame.module.enum_declarations,
+        frame.unions,
+        &source,
+        intrinsics,
+        frame.file,
+    )?;
+    Ok(local_representation(frame.body, slot, native))
+}
+
+/// Close the parameter's storage contract separately from the value type shared by its uses.
+fn selected_storage_type(frame: &FrameSelection<'_>, slot: usize, native: PlanType) -> Result<PlanType, String> {
+    let Some(parameter) = frame
+        .body
+        .params
+        .iter()
+        .find(|parameter| parameter.local.index() == slot)
+    else {
+        return Ok(native);
+    };
+    let generator = frame.program.recorded.is_generator(frame.body)?;
+    stored_parameter_type_for_frame(frame.body, parameter, native, generator)
+}
+
+/// A checked cursor over a lent parameter uses the same slice ABI as the parameter's declaration.
+fn declare_slice_cursor(
+    frame: &FrameSelection<'_>,
+    local: usize,
+    item: usize,
+    source: PlanType,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    let parameter = frame
+        .body
+        .params
+        .iter()
+        .find(|parameter| parameter.local.index() == local)
+        .ok_or("slice cursor lost its checked source parameter")?;
+    let generator = frame.program.recorded.is_generator(frame.body)?;
+    if !lends_list_slice(frame.body, parameter, generator) {
+        return Ok(());
+    }
+    let stored = stored_parameter_type_for_frame(frame.body, parameter, source, generator)?;
+    let Some(element) = slice_element(&stored) else {
+        return Ok(());
+    };
+    externals.push(slice_length_declaration(&element, span));
+    externals.push(slice_element_declaration(&element, span)?);
+    let item_type = selected_local_type(frame, item, intrinsics)?;
+    if element == PlanType::String && item_type == PlanType::String {
+        externals.push(FrameRuntimeCall::CloneText.declare(span));
+    }
+    Ok(())
+}
+
+/// Declare the selected read or replacement against the receiver's checked physical storage.
+fn declare_collection_access(
+    frame: &FrameSelection<'_>,
+    call: &CollectionCallFacts,
+    selected: PlanType,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    let elements = collection_arguments(&selected);
+    match &call.kind {
+        CollectionCallKind::Length(_) => {
+            if let Some(element) = slice_element(&selected) {
+                externals.push(slice_length_declaration(&element, span));
+            } else if let Some((leaf, depth)) = list_shape(&selected) {
+                externals.push(list_length_declaration(leaf, depth, span));
+            } else if !elements.is_empty() {
+                externals.push(crate::hashed_collections::collection_length_declaration(
+                    &selected, span,
+                )?);
+            }
+        }
+        CollectionCallKind::DictionaryDefault(_) if elements.len() == 2 => {
+            let (operation, mut parameters, result) = dictionary_method_signature(&selected, DictMethodId::Get, 3)?;
+            parameters.insert(0, collection_reference(&selected, false));
+            if call.text_literal.is_some() {
+                externals.push(FrameRuntimeCall::ConcatText.declare(span));
+            }
+            externals.push(collection_declaration(&selected, &operation, parameters, result, span)?);
+        }
+        CollectionCallKind::WriteIndex { value, index, .. } if elements.len() == 2 => {
+            for (input, expected) in [(value, &elements[1]), (index, &elements[0])] {
+                externals.extend(declare_text_input(frame, *input, expected, intrinsics, span)?);
+            }
+            externals.push(collection_insert_declaration(&selected, span)?);
+        }
+        CollectionCallKind::WriteIndex { value, .. } => {
+            if let Some((leaf, depth)) = list_shape(&selected) {
+                let element = list_element(&leaf, depth);
+                externals.extend(declare_text_input(frame, *value, &element, intrinsics, span)?);
+                externals.push(list_declaration(
+                    "set_list",
+                    element.clone(),
+                    vec![PlanType::ListMutRef(leaf, depth), PlanType::Int, element],
+                    PlanType::Unit,
+                    span,
+                ));
+            }
+        }
+        CollectionCallKind::ClonePlace(_) => {
+            externals.extend(declare_collection_copy(&selected, span)?);
+        }
+        CollectionCallKind::StoreField { value, .. } => {
+            externals.extend(declare_text_input(frame, *value, &selected, intrinsics, span)?);
+            if let CheckedTextInput::Local { slot, clone } = *value
+                && matches!(selected, PlanType::List(..) | PlanType::Dict(..) | PlanType::Set(_))
+            {
+                let source = selected_local_type(frame, slot, intrinsics)?;
+                let source = selected_storage_type(frame, slot, source)?;
+                if clone || source != selected {
+                    externals.extend(declare_collection_copy(&source, span)?);
+                }
+            }
+        }
+        CollectionCallKind::HashLiteral { entries, .. } if !elements.is_empty() => {
+            externals.push(empty_collection_declaration(&selected, span)?);
+            for (first, second) in entries {
+                if elements.len() != 1 + usize::from(second.is_some()) {
+                    return Err("checked collection literal does not match its stored arity".into());
+                }
+                for (input, expected) in std::iter::once(*first).chain(*second).zip(&elements) {
+                    externals.extend(declare_text_input(frame, input, expected, intrinsics, span)?);
+                }
+                externals.push(collection_insert_declaration(&selected, span)?);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Declare the same owned copy that lowering takes from a slice, vector, dictionary, or set.
+fn declare_collection_copy(ty: &PlanType, span: &SourceSpan) -> Result<Option<ExternalFunction>, String> {
+    if let Some(element) = slice_element(ty) {
+        return slice_copy_declaration(&element, span).map(Some);
+    }
+    if let Some((leaf, depth)) = list_shape(ty) {
+        return Ok(Some(crate::list_values::clone_list_declaration(leaf, depth, span)));
+    }
+    if !collection_arguments(ty).is_empty() {
+        let owned = crate::collections::collection_owned(ty);
+        let reference = collection_reference(ty, false);
+        return collection_declaration(ty, "clone", vec![reference], owned, span).map(Some);
+    }
+    Ok(None)
+}
+
+/// Declare the same owned text coercion as the boundary operand evaluated at the write.
+fn declare_text_input(
+    frame: &FrameSelection<'_>,
+    input: CheckedTextInput,
+    destination: &PlanType,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    use crate::frame_runtime::ScalarFormatter;
+
+    if *destination != PlanType::String {
+        return Ok(None);
+    }
+    let formatter = || ScalarFormatter::for_type(&PlanType::FrozenStr).map(|formatter| formatter.declare(span));
+    Ok(match input {
+        CheckedTextInput::Other => None,
+        CheckedTextInput::Literal => Some(FrameRuntimeCall::ConcatText.declare(span)),
+        CheckedTextInput::Frozen => formatter(),
+        CheckedTextInput::Local { slot, clone } => {
+            let ty = selected_local_type(frame, slot, intrinsics)?;
+            let ty = selected_storage_type(frame, slot, ty)?;
+            match ty {
+                PlanType::StringRef => Some(FrameRuntimeCall::CloneText.declare(span)),
+                PlanType::String if clone => Some(FrameRuntimeCall::CloneText.declare(span)),
+                PlanType::FrozenStr => formatter(),
+                _ => None,
+            }
+        }
+    })
 }

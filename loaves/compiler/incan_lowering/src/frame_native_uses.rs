@@ -59,6 +59,7 @@ impl FrameSelection<'_> {
                         .unique(identity)
                         .and_then(|index| self.module.bodies.get(index))
                 },
+                &self.module.loaf_callables,
                 self.body,
                 None,
                 &[],

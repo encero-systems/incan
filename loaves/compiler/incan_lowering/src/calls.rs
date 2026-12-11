@@ -424,19 +424,32 @@ pub fn instantiated_external_call(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    builder.externals.push(ExternalFunction {
+    let declaration = ExternalFunction {
         path: path.to_string(),
-        type_arguments: type_arguments.clone(),
+        type_arguments,
         parameters,
-        return_type: result.clone(),
+        return_type: result,
         span: span.clone(),
-    });
-    let callee = if type_arguments.is_empty() {
-        CalleeKind::External(path.to_string())
-    } else {
-        CalleeKind::Instantiated(path.to_string(), type_arguments)
     };
-    lower_callable_result(builder, callee, operands, output, result, span)
+    emit_instantiated_external(builder, declaration, operands, output)
+}
+
+/// Emit a prepared external ABI without reselecting its type arguments or result ownership.
+pub(crate) fn emit_instantiated_external(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    operands: Vec<Operand>,
+    output: Place,
+) -> Result<(), String> {
+    let callee = if declaration.type_arguments.is_empty() {
+        CalleeKind::External(declaration.path.clone())
+    } else {
+        CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone())
+    };
+    let span = declaration.span.clone();
+    let result = declaration.return_type.clone();
+    builder.externals.push(declaration);
+    lower_callable_result(builder, callee, operands, output, result, &span)
 }
 
 /// Use the body's parameter types when materializing arguments in source order.

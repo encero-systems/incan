@@ -33,12 +33,24 @@ pub fn list_call(
     destination: Place,
     span: &SourceSpan,
 ) {
-    let owned = matches!(result, PlanType::Model(..) | PlanType::Enum(..))
-        || result == PlanType::String
-        || is_owned_collection(&result)
-        || tuple_has_owners(&result);
-    let local = destination.local;
     let declared = list_declaration(name, element, parameters, result, span);
+    emit_list_declaration(builder, declared, arguments, destination, span);
+}
+
+/// Emit a prepared list ABI and retain its owned result until the caller consumes it.
+pub(crate) fn emit_list_declaration(
+    builder: &mut Builder,
+    declared: ExternalFunction,
+    arguments: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) {
+    let result = &declared.return_type;
+    let owned = matches!(result, PlanType::Model(..) | PlanType::Enum(..))
+        || *result == PlanType::String
+        || is_owned_collection(result)
+        || tuple_has_owners(result);
+    let local = destination.local;
     let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
     builder.externals.push(declared);
     terminate_call(builder, callee, arguments, destination, span);

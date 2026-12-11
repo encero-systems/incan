@@ -19,7 +19,7 @@ use crate::collections::{
     dictionary_method_signature, extend_collection, finish_collection, insert_collection, is_collection,
     is_owned_collection, require_mutable_receiver, transfer_collection,
 };
-use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary};
+use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary, terminate_call};
 use crate::list_iteration::{frozen_dictionary_contains, list_root_place, set_constructor_source};
 use crate::list_methods::{
     argument_place, argument_value, call_destination, lower_list_helper, shared_receiver_place,
@@ -201,16 +201,18 @@ pub fn collection_length(
     let ty = place_type(&builder.locals, &receiver);
     let reference = borrow_collection(builder, &receiver, false, span)?;
     let output = call_destination(builder, destination, PlanType::Int, span)?;
-    collection_call(
-        builder,
-        &ty,
-        "length",
-        vec![collection_reference(&ty, false)],
-        PlanType::Int,
-        vec![reference],
-        output,
-        span,
-    )
+    let declaration = collection_length_declaration(&ty, span)?;
+    let callee = crate::collections::register_collection_declaration(builder, declaration);
+    terminate_call(builder, callee, vec![reference], output, span);
+    Ok(())
+}
+
+/// Declare a shared length read using the exact checked set or dictionary carrier.
+pub(crate) fn collection_length_declaration(
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<incan_mir_plan_native::ExternalFunction, String> {
+    crate::collections::collection_declaration(ty, "length", vec![collection_reference(ty, false)], PlanType::Int, span)
 }
 
 /// Preserve haystack-first membership, copying an indexed collection receiver before its shared read.

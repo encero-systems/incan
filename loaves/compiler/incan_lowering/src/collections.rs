@@ -200,9 +200,14 @@ pub fn declare_collection_runtime(
     span: &SourceSpan,
 ) -> Result<CalleeKind, String> {
     let declared = collection_declaration(ty, operation, parameters, result, span)?;
+    Ok(register_collection_declaration(builder, declared))
+}
+
+/// Register one exact hashed runtime ABI and produce the matching instantiated callee.
+pub(crate) fn register_collection_declaration(builder: &mut Builder, declared: ExternalFunction) -> CalleeKind {
     let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
     builder.externals.push(declared);
-    Ok(callee)
+    callee
 }
 
 /// Declare one hashed collection operation from its checked carrier and exact runtime signature.
@@ -311,12 +316,20 @@ pub fn insert_collection(
         }
     }
     let reference = borrow_collection(builder, receiver, true, span)?;
-    let mut parameters = vec![collection_reference(&ty, true)];
-    parameters.extend(types);
     let mut operands = vec![reference];
     operands.extend(admitted);
     let unit = temporary(builder, PlanType::Unit, span);
-    collection_call(builder, &ty, "insert", parameters, PlanType::Unit, operands, unit, span)
+    let declaration = collection_insert_declaration(&ty, span)?;
+    let callee = register_collection_declaration(builder, declaration);
+    terminate_call(builder, callee, operands, unit, span);
+    Ok(())
+}
+
+/// Declare the insert ABI of the checked set or dictionary, including the exclusive receiver.
+pub(crate) fn collection_insert_declaration(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let mut parameters = vec![collection_reference(ty, true)];
+    parameters.extend(collection_arguments(ty));
+    collection_declaration(ty, "insert", parameters, PlanType::Unit, span)
 }
 
 /// Allocate a typed owner for a checked literal without overwriting a live destination.
@@ -326,17 +339,16 @@ pub fn begin_collection(builder: &mut Builder, destination: &Place, span: &Sourc
         return Err("unsupported Body IR whole borrowed collection assignment".into());
     }
     let output = temporary(builder, ty.clone(), span);
-    collection_call(
-        builder,
-        &ty,
-        "empty",
-        Vec::new(),
-        ty.clone(),
-        Vec::new(),
-        output.clone(),
-        span,
-    )?;
+    let declaration = empty_collection_declaration(&ty, span)?;
+    let callee = register_collection_declaration(builder, declaration);
+    terminate_call(builder, callee, Vec::new(), output.clone(), span);
+    builder.owned.push(output.local);
     Ok(output)
+}
+
+/// Declare the empty owner of a set or dictionary literal from its checked carrier.
+pub(crate) fn empty_collection_declaration(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    collection_declaration(ty, "empty", Vec::new(), ty.clone(), span)
 }
 
 /// Replace a collection binding only after its complete value is initialized.

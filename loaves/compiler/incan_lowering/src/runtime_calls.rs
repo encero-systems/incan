@@ -245,7 +245,9 @@ pub(crate) fn visit_checked_text_facades(
     mut retain: impl FnMut(&'static str),
 ) {
     use incan_semantics_core::IncanPrimitiveType;
-    use incan_semantics_core::body_ir::{AssertionKind, FormatPart, FormatStyle, Rvalue, StatementKind};
+    use incan_semantics_core::body_ir::{
+        AssertionKind, FormatPart, FormatStyle, Rvalue, StatementKind, TryErrorRouting,
+    };
 
     match statement {
         StatementKind::Assign {
@@ -278,6 +280,18 @@ pub(crate) fn visit_checked_text_facades(
             if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) && body.returned_view.is_none() =>
         {
             visit_display_facades(body, operand, &mut retain);
+        }
+        StatementKind::TryPropagate {
+            error_routing:
+                TryErrorRouting::ConversionRequired {
+                    source_error_type: IncanType::Primitive(IncanPrimitiveType::FrozenStr),
+                    destination_error_type: IncanType::Primitive(IncanPrimitiveType::Str),
+                },
+            ..
+        } => {
+            if let Some(formatter) = ScalarFormatter::for_type(&PlanType::FrozenStr) {
+                retain(formatter.path());
+            }
         }
         StatementKind::Assert {
             kind: AssertionKind::Condition { cond },

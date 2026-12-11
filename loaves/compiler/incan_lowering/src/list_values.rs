@@ -10,7 +10,7 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::array_views::borrow_array_slice;
-use crate::builtins::list_call;
+use crate::builtins::{emit_list_declaration, list_call, list_declaration};
 use crate::bytes_plan::bytes_literal;
 use crate::calls::instantiated_external_call;
 use crate::carrier_operands::{boundary_operand, element_operand};
@@ -167,17 +167,24 @@ pub fn cloned_list(builder: &mut Builder, source: Place, span: &SourceSpan) -> R
     )?;
     let reference = list_borrow(builder, source, false, span)?;
     let output = temporary(builder, PlanType::List(leaf.clone(), depth), span);
-    list_call(
-        builder,
+    let declaration = clone_list_declaration(leaf, depth, span);
+    emit_list_declaration(builder, declaration, vec![reference], output.clone(), span);
+    Ok(output)
+}
+
+/// Declare the native copy of a vector from its checked shared storage.
+pub(crate) fn clone_list_declaration(
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    list_declaration(
         "clone_list",
         list_element(&leaf, depth),
         vec![PlanType::ListRef(leaf.clone(), depth)],
         PlanType::List(leaf, depth),
-        vec![reference],
-        output.clone(),
         span,
-    );
-    Ok(output)
+    )
 }
 
 /// Materialize owned list and string values using each checked read's fact.

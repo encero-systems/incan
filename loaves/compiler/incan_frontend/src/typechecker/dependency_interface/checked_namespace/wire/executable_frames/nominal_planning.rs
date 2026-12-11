@@ -3,20 +3,35 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CloneCallFacts, ClosureBranch, ClosureFrameFacts, CollectionCallFacts, CollectionCallKind,
-    ExternalUseOrder, FrameCarrierRead, FrameDemandFacts, FrameFieldRead, FrameMemberRead, FrameMemberReceiver,
-    FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
-    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    CallableArgumentFacts, CloneCallFacts, ClosureBranch, ClosureFrameFacts, CollectionCallKind, FrameCarrierRead,
+    FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, NativeCallFacts,
+    NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
 use super::field;
+
+#[path = "nominal_collections.rs"]
+mod collections;
+use collections::{project_collection_call, project_external_order, restore_collection_call, restore_external_order};
 
 const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame.demands.collection_calls.iter().any(|call| match &call.kind {
+            CollectionCallKind::Length(fields) => fields.is_empty(),
+            CollectionCallKind::WriteIndex { .. }
+            | CollectionCallKind::SliceCursor { .. }
+            | CollectionCallKind::ClonePlace(_)
+            | CollectionCallKind::HashLiteral { .. }
+            | CollectionCallKind::StoreField { .. } => true,
+            _ => false,
+        })
+    }) {
+        NominalFrameVersion::CollectionAccess
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .collection_calls
@@ -334,131 +349,6 @@ fn restore_clone_call(value: Cell) -> Result<CloneCallFacts, String> {
         checked_slot,
         start: usize::restore(start)?,
     })
-}
-
-/// Encode which independently stored declaration follows in checked evaluation order.
-fn project_external_order(order: &ExternalUseOrder) -> Cell {
-    let tag = match order {
-        ExternalUseOrder::Runtime => 0usize,
-        ExternalUseOrder::Native => 1,
-        ExternalUseOrder::Collection => 2,
-    };
-    tag.project()
-}
-
-/// Restore the checked effect family at one position in the declaration merge.
-fn restore_external_order(tag: Cell) -> Result<ExternalUseOrder, String> {
-    match usize::restore(tag)? {
-        0 => Ok(ExternalUseOrder::Runtime),
-        1 => Ok(ExternalUseOrder::Native),
-        2 => Ok(ExternalUseOrder::Collection),
-        _ => Err("unknown namespace external effect order".into()),
-    }
-}
-
-/// Place a typed collection effect at the same slot and byte offset as its checked producer.
-fn project_collection_call(call: &CollectionCallFacts, version: NominalFrameVersion) -> Cell {
-    let tag = match call.kind {
-        CollectionCallKind::Empty => 0usize,
-        CollectionCallKind::Elements => 1,
-        CollectionCallKind::Contains => 2,
-        CollectionCallKind::IteratorStart => 3,
-        CollectionCallKind::IteratorNext => 4,
-        CollectionCallKind::Length(_) => 5,
-        CollectionCallKind::DictionaryDefault(_) => 6,
-    };
-    let mut row = vec![
-        tag.project(),
-        call.local.project(),
-        call.start.project(),
-        call.text_literal.project(),
-    ];
-    if version.has_collection_fields() {
-        let fields = match &call.kind {
-            CollectionCallKind::Length(fields) | CollectionCallKind::DictionaryDefault(fields) => fields.as_slice(),
-            _ => &[],
-        };
-        row.push(Cell::List(
-            fields
-                .iter()
-                .map(|field| {
-                    Cell::Tuple(vec![
-                        field.name.project(),
-                        encode_incan_symbol_identity(&field.identity).project(),
-                    ])
-                })
-                .collect(),
-        ));
-    }
-    Cell::Tuple(row)
-}
-
-/// Restore the checked collection operation before placing its type and runtime signature.
-fn restore_collection_call(value: Cell, version: NominalFrameVersion) -> Result<CollectionCallFacts, String> {
-    let Cell::Tuple(mut fields) = value else {
-        return Err("invalid namespace list operation".into());
-    };
-    let mut selectors = if version.has_collection_fields() {
-        let Some(Cell::List(selectors)) = fields.pop() else {
-            return Err("invalid namespace list field selections".into());
-        };
-        selectors
-            .into_iter()
-            .map(restore_list_field)
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
-    };
-    let [tag, local, start, text_literal] = fields
-        .try_into()
-        .map_err(|_| "invalid namespace list operation fields")?;
-    let kind = match usize::restore(tag)? {
-        0 => CollectionCallKind::Empty,
-        1 => CollectionCallKind::Elements,
-        2 => CollectionCallKind::Contains,
-        3 if version.has_list_iterators() => CollectionCallKind::IteratorStart,
-        4 if version.has_list_iterators() => CollectionCallKind::IteratorNext,
-        5 if version.has_collection_fields() && !selectors.is_empty() => {
-            CollectionCallKind::Length(std::mem::take(&mut selectors))
-        }
-        6 if version.has_dictionary_defaults() => CollectionCallKind::DictionaryDefault(std::mem::take(&mut selectors)),
-        _ => return Err("unknown namespace list operation".into()),
-    };
-    if !selectors.is_empty() {
-        return Err("unexpected namespace list field selections".into());
-    }
-    let text_literal = Option::<usize>::restore(text_literal)?;
-    if matches!(kind, CollectionCallKind::Length(_)) && text_literal.is_some() {
-        return Err("list length operation names a text literal".into());
-    }
-    if kind.uses_iterator() && text_literal.is_some() {
-        return Err("consuming list iterator operation names a text literal".into());
-    }
-    if matches!(kind, CollectionCallKind::DictionaryDefault(_))
-        && text_literal.is_some_and(|position| !(1..=2).contains(&position))
-    {
-        return Err("dictionary default operation has an invalid text literal slot".into());
-    }
-    Ok(CollectionCallFacts {
-        kind,
-        local: usize::restore(local)?,
-        start: usize::restore(start)?,
-        text_literal,
-    })
-}
-
-/// Restore one exact nonstructural field selector without admitting an unproven source spelling.
-fn restore_list_field(value: Cell) -> Result<FrameFieldRead, String> {
-    let Cell::Tuple(fields) = value else {
-        return Err("invalid namespace list field".into());
-    };
-    let [name, identity] = fields.try_into().map_err(|_| "invalid namespace list field tuple")?;
-    let name = String::restore(name)?;
-    let identity = restore_identity(&String::restore(identity)?)?;
-    if name.is_empty() || identity.kind != incan_semantics_core::SemanticSourceTargetKind::Field {
-        return Err("invalid namespace list field authority".into());
-    }
-    Ok(FrameFieldRead { name, identity })
 }
 
 /// Retain all checked inputs that select a metadata-derived native callable without opening its body.
@@ -938,6 +828,11 @@ fn restore_identity(token: &str) -> Result<CanonicalSymbolId, String> {
 }
 
 #[cfg(test)]
+use internal_models_native::namespace_nominal_records::{
+    CheckedTextInput, CollectionCallFacts, ExternalUseOrder, FrameFieldRead,
+};
+
+#[cfg(test)]
 mod tests {
     use super::{GenericCallFacts, NominalFrameFacts, decode_nominal_frames, encode_nominal_frames};
     use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, generic};
@@ -1214,6 +1109,29 @@ mod tests {
         frame.demands.external_order.push(super::ExternalUseOrder::Collection);
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x11"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        for kind in [
+            super::CollectionCallKind::Length(Vec::new()),
+            super::CollectionCallKind::WriteIndex {
+                fields: Vec::new(),
+                value: super::CheckedTextInput::Literal,
+                index: super::CheckedTextInput::Local { slot: 2, clone: false },
+            },
+            super::CollectionCallKind::SliceCursor { item: 2 },
+        ] {
+            frame.demands.collection_calls.push(super::CollectionCallFacts {
+                kind,
+                local: 1,
+                start: 21,
+                text_literal: None,
+            });
+            frame.demands.external_order.push(super::ExternalUseOrder::Collection);
+        }
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x12"));
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)

@@ -45,7 +45,58 @@ fn governed_zip_layouts_are_declared_before_checked_frame_demand() -> Result<(),
     let placed = eager_fixture_plan_for(directory.path(), source, "library", &[], module)?;
     assert_eq!(tables.zip_carriers, placed.zip_carriers);
     compare_compiled_runtime_frame(directory.path())?;
+    compare_checked_collection_access(directory.path())?;
     compare_runtime_declaration_continuation(directory.path())
+}
+
+/// Verify that checked collection declarations match lowering after the executable moves into its lease.
+fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    const SOURCE: &str = concat!(
+        "pub model Snapshot:\n    pub values: List[int]\n\n",
+        "pub def sum_items(items: List[int]) -> int:\n",
+        "    mut total = 0\n    for item in items:\n        total += item\n    return total\n\n",
+        "pub def set_item(mut items: Dict[str, int], key: str, value: int) -> None:\n",
+        "    items[key] = value\n\n",
+        "pub def new_items(key: str) -> Dict[str, int]:\n",
+        "    return {key: 1}\n\n",
+        "pub def copy_items(mut target: Snapshot, items: List[int]) -> int:\n",
+        "    target.values = items\n    return len(items)\n",
+    );
+    let mut module = check_fixture_for(SOURCE, Some("proof"))?;
+    let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
+    let file = directory.join("lease.incn");
+    let mut layouts = RecordedLayouts::default();
+    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
+        .ok_or("missing checked collection caller's spool")?;
+    let _spool = lease.install(directory, &mut layouts)?;
+    let inputs = SourceInputs {
+        sources: vec![SOURCE.into()],
+        files: vec![file.to_str().ok_or("invalid collection fixture path")?.to_owned()],
+        recorded_layouts: Arc::new(layouts),
+        ..Default::default()
+    };
+    let (_, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
+    for path in [
+        "[]::len",
+        "[]::to_vec",
+        "incan_std_primitives::collections::list_get",
+        "incan_native_runtime::empty_dict",
+        "incan_native_runtime::clone_text",
+        "incan_native_runtime::insert_dict",
+    ] {
+        let expected = placed
+            .externals
+            .iter()
+            .find(|external| external.path == path)
+            .ok_or_else(|| format!("fixture did not lower {path}"))?;
+        assert!(
+            tables.externals.contains(expected),
+            "missing checked declaration for {path}"
+        );
+    }
+    Ok(())
 }
 
 /// A newly resolved native facade extends the preserved declaration authority before its checked body opens.
