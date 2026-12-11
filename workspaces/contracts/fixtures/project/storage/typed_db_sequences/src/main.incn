@@ -52,7 +52,7 @@ def main() -> Result[None, str]:
     assert batch.record_count == 2
     assert not batch.records[0].ends_transaction and batch.records[1].ends_transaction
     assert batch.records[0].transaction == batch.records[1].transaction
-    saved = batch.records[1].position
+    saved = batch.records[1].position.clone()
     json = saved.to_json().map_err((error) => error.message())?
     restored = ResumePosition.from_json(json).map_err((error) => error.message())?
     assert restored == saved
