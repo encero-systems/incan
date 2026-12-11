@@ -65,6 +65,23 @@ pub def pinned_reference(pin: BuildToolchainPin, target: str) -> Result[str, str
     return Ok(reference)
 
 
+pub def pinned_seed_source(pin: BuildToolchainPin, target: str, requested: str) -> Result[str, str]:
+    """Resolve the source named in the published host pin and require any explicit override to agree."""
+    reference = pinned_reference(pin, target)?
+    repository = reference.split("@")[0]
+    segments = repository.split("/")
+    tag = segments[len(segments) - 1].split(":")
+    suffix = "-" + target
+    if len(tag) != 2 or not tag[1].endswith(suffix):
+        return Err(f"{PIN_FILE} must name the seed source as <commit>{suffix}: {reference}")
+    revision = tag[1][:len(tag[1]) - len(suffix)]
+    if not full_sha(revision):
+        return Err(f"{PIN_FILE} must name the seed source as <commit>{suffix}: {reference}")
+    if requested != "" and requested != revision:
+        return Err(f"--seed-source {requested} disagrees with the {PIN_FILE} source {revision} for {target}")
+    return Ok(revision)
+
+
 pub def manifest_name(reference: str) -> str:
     """The `repository@digest` form of a pinned `repository:tag@digest`, which fetches the manifest by digest alone."""
     parts = reference.split("@")
