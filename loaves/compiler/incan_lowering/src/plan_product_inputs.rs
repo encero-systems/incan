@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use incan_mir_plan_native::{SourceSpan, native_crate, source_span};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
@@ -13,12 +14,14 @@ use incan_semantics_core::{
     CompilerNodeId, IncanCallableParam, SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity,
 };
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::async_::evaluator_name;
 use crate::body_positions::{body_position_map, indexed_body_positions};
 use crate::checked_values::{indexed_location, line_starts, location};
 use crate::classes::body_module_identity;
+use crate::namespace_executable::CheckedExecutableIdentity;
 use crate::nominal_records::RecordedLayouts;
 use crate::scalar_store::{record_scalar_inputs, scalar_inputs};
 
@@ -250,6 +253,47 @@ pub(crate) fn recorded_frame<'a>(
         return Ok(None);
     }
     records.plan_frame(&body_module_identity(body)?, &body.direct_call_id)
+}
+
+/// Information that identifies the checked executable input to rustc, independent of how it is leased when possible.
+#[derive(Serialize)]
+pub(crate) enum NativeExecutableInput<'a> {
+    /// The authenticated source frame and the checked inputs that authorize its executable.
+    Positioned {
+        witness: &'a str,
+        meaning: Cow<'a, str>,
+        line: i64,
+        column: i64,
+        positions: &'a [(i64, i64)],
+    },
+    /// An exact executable authority for a role or body with no authenticated positioned witness.
+    Lease(Option<&'a str>, CheckedExecutableIdentity<'a>),
+}
+
+/// Prove executable admission before using the positioned input that an authored or retained source frame shares.
+/// An exact lease still supplies the identity for roles whose frame or checked input is unavailable in the graph.
+pub(crate) fn native_executable_input<'a>(
+    records: &'a RecordedLayouts,
+    body: &Body,
+    role: CheckedBodyRole,
+    witness: Option<&'a str>,
+) -> Result<Option<NativeExecutableInput<'a>>, String> {
+    let Some(lease) = records.executable_identity(body, role)? else {
+        return Ok(None);
+    };
+    if role == CheckedBodyRole::Callable
+        && let Some(witness) = witness
+        && let Some(frame) = recorded_frame(records, body)?
+    {
+        return Ok(Some(NativeExecutableInput::Positioned {
+            witness,
+            meaning: recorded_meaning(frame, body)?,
+            line: frame.line,
+            column: frame.column,
+            positions: &frame.positions,
+        }));
+    }
+    Ok(Some(NativeExecutableInput::Lease(witness, lease)))
 }
 
 /// Qualify a source body's recorded executable meaning with the checked types of its closed planning frame.
