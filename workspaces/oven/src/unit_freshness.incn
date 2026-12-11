@@ -201,7 +201,8 @@ pub def unit_key_and_reach(
     """Return the native key and the exact scoped graph used to derive it from the same source ledger."""
     if unit.native_refusal != "":
         return Ok((Key(
-            provenance=[unit.project_root, unit.source], refusal=unit.native_refusal, descriptor=descriptor_digest(unit)?,
+            digest="", parts=[], provenance=[unit.project_root, unit.source], refusal=unit.native_refusal,
+            descriptor=descriptor_digest(unit)?,
         ), None))
     match identified_unit(unit, toolchain, compiler):
         Ok(resolved) => return Ok(resolved)
