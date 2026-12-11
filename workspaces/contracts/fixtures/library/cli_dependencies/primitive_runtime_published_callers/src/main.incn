@@ -1,4 +1,4 @@
-# behavior: primitive callers preserve copies, checked positions, output failures and generated lists (#2501)
+# behavior: primitive callers preserve copies, checked positions, output failures and generated lists (#2501). The published clone_list body returns an independent list (#4307).
 # fresh-project:
 # expect-stdout:
 #   primitive stdout

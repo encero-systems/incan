@@ -8,3 +8,4 @@ main = "src/main.incn"
 [dependencies]
 native_cost = { loaf = "pricing", path = "deps/pricing" }
 cost = { path = "deps/pricing" }
+pricing_native = { loaf = "pricing", path = "deps/pricing" }

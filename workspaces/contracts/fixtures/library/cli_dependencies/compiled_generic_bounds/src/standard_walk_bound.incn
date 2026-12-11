@@ -1,0 +1,56 @@
+"""Walk a model that adopts Reconstruct through a library's generic Walk bound."""
+
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.typed_cells import TypedCellWriter
+from std.primitives.crumb.types import ContainerKind, ScalarKind, TypeNode
+from std.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Source, VariantInfo, Walk, Walker
+
+
+const NO_RENAMES: FrozenList[FrozenStr] = []
+const NO_FIELDS: FrozenList[FieldInfo] = []
+const NO_VARIANTS: FrozenList[VariantInfo] = []
+
+
+model TypedI8 with Reconstruct:
+    """A handwritten exact signed scalar used by the typed model fixture."""
+
+    value: i128
+
+    def __walk__[E, W with Walker[E]](self, mut walker: W) -> Result[None, E]:
+        """Expose the native integer carrier without constructing a Crumb Value."""
+        return walker.integer(self.value)
+
+    @staticmethod
+    def __shape__() -> ShapeInfo:
+        """Describe the scalar spelling used by the caller's field description."""
+        return ShapeInfo(
+            name="TypedI8",
+            identity=b"",
+            renamed_from=NO_RENAMES,
+            renamed_from_lifecycle=None,
+            spelling="i8",
+            fields=NO_FIELDS,
+            variants=NO_VARIANTS,
+        )
+
+    @staticmethod
+    def __reconstruct__[E, S with Source[E]](mut source: S) -> Result[Self, E]:
+        """Restore the exact signed carrier through the format-owned source."""
+        return Ok(TypedI8(value=source.integer()?))
+
+
+
+def encode_value() -> Result[bytes, CrumbError]:
+    """Run the standard Walk slot through a compiled generic body."""
+    mut budget = Budget.create(bytes=1024, elements=16, depth=4)?
+    node = TypeNode.Container(ContainerKind.Option, [TypeNode.Scalar(ScalarKind.I8)])
+    mut writer = TypedCellWriter.create(node, budget)
+    writer.some(TypedI8(value=7i128))?
+    return writer.finish()
+
+
+pub def check_standard_walk_bound() -> bool:
+    """Observe that the adopted implementation produced a cell."""
+    match encode_value():
+        Ok(cell) => return len(cell) > 0
+        Err(_) => return false

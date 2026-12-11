@@ -1,4 +1,4 @@
-# behavior: captured closures retain their environments in callable annotations, arguments, returns and union members; named functions remain callable from union members, lists and fields (#2256)
+# behavior: captured closures retain their environments in callable annotations, arguments, returns and union members; returning a closure over a scalar field keeps the captured value live (#4301); named functions remain callable from union members, lists and fields (#2256)
 # expect-stdout:
 #   6
 #   6
