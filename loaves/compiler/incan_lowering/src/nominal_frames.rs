@@ -120,11 +120,15 @@ impl<'a> NominalFrame<'a> {
 
 /// Visit directly selected runtime calls while checked control flow fixes their order.
 pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize)) {
-    visit_declared_inputs(body, |input, start| {
-        if let DeclaredFrameInput::Runtime(path) = input {
-            visit(path, start);
-        }
-    })
+    visit_declared_inputs(
+        body,
+        |input, start| {
+            if let DeclaredFrameInput::Runtime(path) = input {
+                visit(path, start);
+            }
+        },
+        None,
+    )
 }
 
 /// Exact checked effects that require independently injected native declarations.
@@ -162,7 +166,11 @@ pub(crate) enum DeclaredFrameInput<'a> {
 }
 
 /// Project the native dependencies selected by checked statements, including their operand preparation.
-pub(crate) fn visit_declared_inputs<'a>(body: &'a Body, mut visit: impl FnMut(DeclaredFrameInput<'a>, usize)) {
+pub(crate) fn visit_declared_inputs<'a>(
+    body: &'a Body,
+    mut visit: impl FnMut(DeclaredFrameInput<'a>, usize),
+    top_level: Option<&mut dyn FnMut(usize, &'a Statement)>,
+) {
     visit_block(
         body,
         &body.block.stmts,
@@ -194,6 +202,7 @@ pub(crate) fn visit_declared_inputs<'a>(body: &'a Body, mut visit: impl FnMut(De
                 });
             }
         },
+        top_level,
     );
 }
 
@@ -206,10 +215,14 @@ fn visit_block<'a>(
     inside_unsafe: bool,
     loop_exit: &mut bool,
     visit: &mut dyn FnMut(&'a Statement),
+    mut top_level: Option<&mut dyn FnMut(usize, &'a Statement)>,
 ) -> bool {
     use incan_semantics_core::body_ir::{AssertionKind, Rvalue, StatementKind, TryErrorRouting};
 
-    for statement in statements {
+    for (position, statement) in statements.iter().enumerate() {
+        if let Some(reached) = top_level.as_mut() {
+            reached(position, statement);
+        }
         match &statement.kind {
             StatementKind::Call {
                 callee: Callee::CheckedForeign(_),
@@ -258,19 +271,32 @@ fn visit_block<'a>(
                 *loop_exit = true;
                 return false;
             }
+            StatementKind::IterNext { .. } => {
+                // Polling falls through on a value and selects the enclosing loop's exit on exhaustion.
+                *loop_exit = true;
+                visit(statement);
+            }
             StatementKind::Assign {
                 rvalue: Rvalue::Closure { body, .. },
                 ..
             } => {
                 // A lifted closure owns its control flow and keeps the containing frame's checked local IDs.
                 // Its direct native selections must be declared before the lifted evaluator is opened.
-                visit_block(frame, &body.stmts, None, false, &mut false, &mut |statement| {
-                    if let StatementKind::Call { callee, args, .. } = &statement.kind
-                        && selected_native_call(callee, args).is_some()
-                    {
-                        visit(statement);
-                    }
-                });
+                visit_block(
+                    frame,
+                    &body.stmts,
+                    None,
+                    false,
+                    &mut false,
+                    &mut |statement| {
+                        if let StatementKind::Call { callee, args, .. } = &statement.kind
+                            && selected_native_call(callee, args).is_some()
+                        {
+                            visit(statement);
+                        }
+                    },
+                    None,
+                );
             }
             StatementKind::Assign {
                 rvalue: Rvalue::Match { .. } | Rvalue::Generator { .. },
@@ -279,8 +305,7 @@ fn visit_block<'a>(
             StatementKind::Call { .. }
             | StatementKind::Assign { .. }
             | StatementKind::Drop { .. }
-            | StatementKind::Expr { .. }
-            | StatementKind::IterNext { .. } => visit(statement),
+            | StatementKind::Expr { .. } => visit(statement),
             StatementKind::TryPropagate {
                 error_routing: TryErrorRouting::SameType { .. },
                 ..
@@ -314,7 +339,15 @@ fn visit_region<'a>(
     loop_exit: &mut bool,
     visit: &mut dyn FnMut(&'a Statement),
 ) -> bool {
-    visit_block(frame, &block.stmts, Some(block.scope), inside_unsafe, loop_exit, visit)
+    visit_block(
+        frame,
+        &block.stmts,
+        Some(block.scope),
+        inside_unsafe,
+        loop_exit,
+        visit,
+        None,
+    )
 }
 
 /// Select the checked native dependency independently of its executable operands.
@@ -410,28 +443,38 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut external_order = Vec::new();
             let mut callables = closure_frames::Projection::default();
             let mut storage = FrameStorageProjection::default();
-            visit_declared_inputs(body, |input, start| match input {
-                DeclaredFrameInput::Runtime(path) => {
-                    runtime_calls.push((path.to_owned(), start));
-                    external_order.push(ExternalUseOrder::Runtime);
+            let generator = body.is_generator();
+            let mut visit_statement = |position, statement: &Statement| {
+                if !generator && !body.is_async {
+                    callables.observe(body, statement, position);
                 }
-                DeclaredFrameInput::List(call) => {
-                    list_calls.push(call);
-                    external_order.push(ExternalUseOrder::List);
-                }
-                DeclaredFrameInput::Clone(call) => clone_calls.push(call),
-                DeclaredFrameInput::Call(callee, args, destination) => {
-                    match checked_native_use(callee, args) {
-                        Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), start)),
-                        Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
-                        Some(FrameNativeUse::Clone(_)) | None => {}
+            };
+            visit_declared_inputs(
+                body,
+                |input, start| match input {
+                    DeclaredFrameInput::Runtime(path) => {
+                        runtime_calls.push((path.to_owned(), start));
+                        external_order.push(ExternalUseOrder::Runtime);
                     }
-                    if let Some(call) = native_call(callee, args, destination, start) {
-                        native_calls.push(call);
-                        external_order.push(ExternalUseOrder::Native);
+                    DeclaredFrameInput::List(call) => {
+                        list_calls.push(call);
+                        external_order.push(ExternalUseOrder::List);
                     }
-                }
-            });
+                    DeclaredFrameInput::Clone(call) => clone_calls.push(call),
+                    DeclaredFrameInput::Call(callee, args, destination) => {
+                        match checked_native_use(callee, args) {
+                            Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), start)),
+                            Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
+                            Some(FrameNativeUse::Clone(_)) | None => {}
+                        }
+                        if let Some(call) = native_call(callee, args, destination, start) {
+                            native_calls.push(call);
+                            external_order.push(ExternalUseOrder::Native);
+                        }
+                    }
+                },
+                Some(&mut visit_statement),
+            );
             let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
                 storage.observe(body, &statement.kind);
                 if let incan_semantics_core::body_ir::StatementKind::Call { callee, args, .. } = &statement.kind {
@@ -444,13 +487,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 }
                 Ok::<_, Infallible>(())
             };
-            let generator = body.is_generator();
-            let mut direct = !generator && !body.is_async;
-            for (position, statement) in body.block.stmts.iter().enumerate() {
-                if direct {
-                    callables.observe(body, statement, position);
-                    direct = closure_frames::can_continue(&statement.kind);
-                }
+            for statement in &body.block.stmts {
                 let _ = visit_frame_statements(std::slice::from_ref(statement), &mut project_statement);
             }
             let storage = storage.finish();

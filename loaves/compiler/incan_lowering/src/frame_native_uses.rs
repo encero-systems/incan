@@ -52,32 +52,36 @@ impl FrameSelection<'_> {
         } else {
             let mut selected = Ok(());
             let mut list_calls = false;
-            visit_declared_inputs(self.body, |input, start| {
-                if selected.is_err() {
-                    return;
-                }
-                selected = match input {
-                    DeclaredFrameInput::Runtime(path) => {
-                        declare_fixed_runtime(path, &location(start), &mut externals);
-                        Ok(())
+            visit_declared_inputs(
+                self.body,
+                |input, start| {
+                    if selected.is_err() {
+                        return;
                     }
-                    DeclaredFrameInput::List(call) => {
-                        list_calls = true;
-                        declare_list_call(self, &call, intrinsics, &location(start), &mut externals)
-                    }
-                    DeclaredFrameInput::Clone(call) => retain(FrameNativeUse::Clone(&call), call.start),
-                    DeclaredFrameInput::Call(callee, arguments, destination) => {
-                        if let Some(effect) = checked_native_use(callee, arguments) {
-                            retain(effect, start)
-                        } else if let Some(call) = native_call(callee, arguments, destination, start) {
-                            self.metadata_call(&call, intrinsics, location(start))
-                                .map(|external| externals.extend(external))
-                        } else {
+                    selected = match input {
+                        DeclaredFrameInput::Runtime(path) => {
+                            declare_fixed_runtime(path, &location(start), &mut externals);
                             Ok(())
                         }
-                    }
-                };
-            });
+                        DeclaredFrameInput::List(call) => {
+                            list_calls = true;
+                            declare_list_call(self, &call, intrinsics, &location(start), &mut externals)
+                        }
+                        DeclaredFrameInput::Clone(call) => retain(FrameNativeUse::Clone(&call), call.start),
+                        DeclaredFrameInput::Call(callee, arguments, destination) => {
+                            if let Some(effect) = checked_native_use(callee, arguments) {
+                                retain(effect, start)
+                            } else if let Some(call) = native_call(callee, arguments, destination, start) {
+                                self.metadata_call(&call, intrinsics, location(start))
+                                    .map(|external| externals.extend(external))
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    };
+                },
+                None,
+            );
             selected?;
             if !list_calls {
                 externals.sort_by_key(|external| (external.span.line, external.span.column));
