@@ -33,6 +33,7 @@ use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
+use crate::plan_product_inputs::native_executable_input;
 use crate::program_context::ProgramContext;
 use crate::program_entries::{
     PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames, ordinary_body,
@@ -1053,16 +1054,16 @@ impl PreparedOrdinaryFrames {
         };
         let frame = self.frame(*address, selected.source)?;
         let role = address.role();
-        let Some(identity) = self.program.recorded.executable_identity(frame.body, role)? else {
+        let owner = role.record_node(&frame.body.direct_call_id);
+        let witness = self.checked_witnesses.get(owner.as_ref()).map(String::as_str);
+        let Some(input) = native_executable_input(&self.program.recorded, frame.body, role, witness)? else {
             return Ok(None);
         };
-        let owner = role.record_node(&frame.body.direct_call_id);
         let digest = semantic_digest(&(
-            "incan.checked-native-body/1",
+            "incan.checked-native-body/2",
             &frame.body.canonical,
             owner.as_ref(),
-            self.checked_witnesses.get(owner.as_ref()),
-            identity,
+            input,
             frame.file,
             self.program.overflow_checks,
         ))

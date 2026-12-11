@@ -20,6 +20,7 @@ use crate::generators::declare_generator_constructor;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_frames::ClosedCallable;
+use crate::plan_product_inputs::native_executable_input;
 use crate::program_context::ProgramContext;
 use crate::type_parameters::{Instance, instantiate_declaration};
 
@@ -188,18 +189,19 @@ impl ClosedInstanceFrame {
     /// Bind one instance to the template's executable and the exact arguments that close its declared storage.
     pub(super) fn input(&self, prepared: &PreparedOrdinaryFrames, source: usize) -> Result<Option<String>, String> {
         let template = &prepared.context.bodies[self.template];
-        let Some(identity) = prepared
-            .program
-            .recorded
-            .executable_identity(template, CheckedBodyRole::Callable)?
+        let witness = prepared
+            .checked_witnesses
+            .get(&template.direct_call_id)
+            .map(String::as_str);
+        let Some(input) =
+            native_executable_input(&prepared.program.recorded, template, CheckedBodyRole::Callable, witness)?
         else {
             return Ok(None);
         };
         let digest = semantic_digest(&(
-            "incan.checked-native-instance/1",
+            "incan.checked-native-instance/2",
             &template.canonical,
-            prepared.checked_witnesses.get(&template.direct_call_id),
-            identity,
+            input,
             &*self.arguments,
             &prepared.files[source],
             prepared.program.overflow_checks,
