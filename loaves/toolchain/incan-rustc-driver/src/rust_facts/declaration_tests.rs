@@ -26,9 +26,9 @@ const PATH: &str = "provider_native::native_len";
 const OWN: &str = "#[inline(never)] pub fn native_len(input: &str) -> i64 { input.len() as i64 }";
 const REEXPORT: &str = "pub use other_native::native_len;";
 
-/// Compile the actual metadata artifact used by the extractor, with the fixture's exact extern bindings.
+/// Compile the fixture against the same pinned compiler and sysroot that will read its metadata.
 fn compile(
-    rustc: &Path,
+    sysroot: &Path,
     directory: &Path,
     name: &str,
     source: &str,
@@ -38,8 +38,10 @@ fn compile(
     let input = directory.join("lib.rs");
     let output = directory.join(format!("lib{name}.rlib"));
     fs::write(&input, source)?;
-    let mut command = Command::new(rustc);
+    let mut command = Command::new(sysroot.join("bin/rustc"));
     command
+        .arg("--sysroot")
+        .arg(sysroot)
         .args(["--edition=2024", "--crate-type=rlib", "--crate-name", name, "-o"])
         .arg(&output)
         .arg(input);
@@ -76,26 +78,14 @@ fn provider_facts(sysroot: &Path, provider: PathBuf, other: Option<PathBuf>) -> 
     })?)
 }
 
-/// Resolve the pinned rustc, which also owns the sysroot in a driver test invocation.
-fn rustc_paths() -> TestResult<(PathBuf, PathBuf)> {
-    let rustc = std::env::var_os("RUSTC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("rustc"));
-    let output = Command::new(&rustc).args(["--print", "sysroot"]).output()?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
-    }
-    Ok((rustc, PathBuf::from(String::from_utf8(output.stdout)?.trim())))
-}
-
 /// Complete an admitted public Rust signature's missing storage from the selected archive, then check the same source.
 #[test]
 fn sparse_public_rust_facts_demand_only_missing_storage() -> TestResult {
     let root = tempfile::tempdir()?;
-    let (rustc, sysroot) = rustc_paths()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
     let path = "storage_provider::Carrier";
     let artifact = compile(
-        &rustc,
+        &sysroot,
         root.path(),
         "storage_provider",
         "mod private { pub struct Carrier(i64); } pub use private::Carrier;",
@@ -192,11 +182,11 @@ fn check_storage(root: &Path, sparse: &Path, selected: Option<&Path>) -> TestRes
 fn rust_graph_declarations_share_published_signatures() -> TestResult {
     let root = tempfile::tempdir()?;
     let directory = root.path();
-    let (rustc, sysroot) = rustc_paths()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
     let owner = directory.join("owner");
-    let value = compile(&rustc, &owner, "value_owner", "pub struct Value;", &[])?;
+    let value = compile(&sysroot, &owner, "value_owner", "pub struct Value;", &[])?;
     let bridge = compile(
-        &rustc,
+        &sysroot,
         &directory.join("bridge"),
         "producer_bridge",
         "pub use value_owner::Value;",
@@ -282,12 +272,11 @@ fn check_bound_signatures(
     provider: &Path,
     raw: &incan_frontend::rust_abi_cache::NativeLookup,
 ) -> TestResult {
-    let rustc = sysroot.join("bin/rustc");
     let value = owner.join("libvalue_owner.rlib");
     let mut externs = vec![("value_owner".into(), value.clone())];
     for name in ["z_bridge", "a_bridge"] {
         let artifact = compile(
-            &rustc,
+            sysroot,
             &directory.join(name),
             name,
             "pub use value_owner::Value as Reached; pub use value_owner::Value as Other;",
@@ -387,11 +376,11 @@ fn check_published_derive_macro(directory: &Path, sysroot: &Path) -> TestResult 
 #[test]
 fn extracted_declarations_preserve_the_winning_rust_crate() -> TestResult {
     let root = tempfile::tempdir()?;
-    let (rustc, sysroot) = rustc_paths()?;
-    let own = compile(&rustc, &root.path().join("own"), "provider_native", OWN, &[])?;
-    let other = compile(&rustc, &root.path().join("other"), "other_native", OWN, &[])?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let own = compile(&sysroot, &root.path().join("own"), "provider_native", OWN, &[])?;
+    let other = compile(&sysroot, &root.path().join("other"), "other_native", OWN, &[])?;
     let facade = compile(
-        &rustc,
+        &sysroot,
         &root.path().join("facade"),
         "provider_native",
         REEXPORT,
@@ -470,11 +459,11 @@ fn indexed_loaf(
 #[test]
 fn rust_extraction_ignores_a_non_inlined_body_edit() -> TestResult {
     let root = tempfile::tempdir()?;
-    let (rustc, sysroot) = rustc_paths()?;
-    let first = compile(&rustc, root.path(), "provider_native", OWN, &[])?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let first = compile(&sysroot, root.path(), "provider_native", OWN, &[])?;
     let first = extract_provider(&sysroot, first, None)?;
     let second = compile(
-        &rustc,
+        &sysroot,
         root.path(),
         "provider_native",
         &OWN.replace("as i64", "as i64 + 1"),
@@ -500,8 +489,8 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
         pub const fn compile_time() -> i64 { compile_time_helper() }
     ";
     let root = tempfile::tempdir()?;
-    let (rustc, sysroot) = rustc_paths()?;
-    let artifact = compile(&rustc, root.path(), "provider_native", source, &[])?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let artifact = compile(&sysroot, root.path(), "provider_native", source, &[])?;
     let facts = provider_facts(&sysroot, artifact, None)?;
 
     let definition = |name| {
