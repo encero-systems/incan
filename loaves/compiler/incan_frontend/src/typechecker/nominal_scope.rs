@@ -58,9 +58,8 @@ impl TypeChecker {
         (owner.visibility == incan_lang::interop::RustVisibility::Public).then_some(definition)
     }
 
-    /// Map imported Rust spellings to the producer-selected public carrier per native definition and bound extern.
-    /// The producer's DefId-backed path is independent of the importing module. Only inaccessible or cross-extern
-    /// definitions use the smallest admitted public projection; private paths never become executable identities.
+    /// Map imports to the carrier witnessed for the exact native definition, including cross-crate re-exports.
+    /// Facts without a witnessed public name still use the public projections admitted within their own extern.
     pub(super) fn checked_rust_item_public_paths(&self) -> HashMap<String, String> {
         // ---- Public representatives of native definitions ----
         let mut type_paths: HashMap<(String, String), (String, bool)> = HashMap::new();
@@ -107,12 +106,19 @@ impl TypeChecker {
                 .clone()
                 .or_else(|| self.rust_item_metadata_for_path(info.path.as_str()));
             let domain = public.split("::").next().unwrap_or("").to_owned();
-            let canonical = metadata
-                .as_ref()
-                .filter(|metadata| matches!(metadata.kind, RustItemKind::Type(_)))
-                .map(|metadata| metadata.definition_path.as_ref().unwrap_or(&metadata.canonical_path))
-                .and_then(|definition| type_paths.get(&(domain, definition.clone())))
-                .map(|(public, _)| public.clone())
+            let canonical = self
+                .loaves
+                .projected_rust_type_name(&public)
+                .or_else(|| {
+                    let metadata = metadata.as_ref()?;
+                    if !matches!(metadata.kind, RustItemKind::Type(_)) {
+                        return None;
+                    }
+                    let definition = metadata.definition_path.as_ref().unwrap_or(&metadata.canonical_path);
+                    type_paths
+                        .get(&(domain, definition.clone()))
+                        .map(|(public, _)| public.clone())
+                })
                 .unwrap_or_else(|| public.clone());
             if let Some(definition) = metadata.and_then(|metadata| metadata.definition_path.clone()) {
                 paths.entry(definition).or_insert_with(|| canonical.clone());

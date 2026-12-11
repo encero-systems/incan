@@ -1093,7 +1093,7 @@ impl LoafIndex {
             return Some(RustTypeAliasLookup::from_item(&resolved.item));
         }
         self.resolve_rust_fact(canonical_path, RustTypeAliasLookup::from_item, |cache, path| {
-            cache.get_type_alias_with_type_projection(path, |path, id| self.select_rust_type(path, id))
+            cache.get_type_alias_with_type_projection(path, |path, id| self.preferred_rust_type(path, id))
         })
     }
 

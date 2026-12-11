@@ -13,7 +13,8 @@ use internal_models_native::library_declaration_rows::{
     encode_library_declaration,
 };
 use internal_models_native::library_fact_values::{
-    Metadata, MetadataEntry, encode_embedded, project as project_metadata, read_embedded, restore, restore_projected,
+    Metadata, MetadataEntry, decode_projected, encode_embedded, project as project_metadata, read_embedded, restore,
+    restore_projected,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -631,9 +632,13 @@ impl NativeLibraryReader {
                 .lock()
                 .map_err(|_| invalid("native record set is unavailable"))?;
             let value = self.read_native_value(&mut records, &metadata_address(path, SYNTHETIC_ORDINAL))?;
-            return Ok(Some(NativeLookup::from(fact_value::decode::<RustItemMetadata>(
-                &value,
-            )?)));
+            let mut item: RustItemMetadata = match project {
+                Some(project) => decode_projected(&value, &project).map_err(invalid)?,
+                None => fact_value::decode(&value)?,
+            };
+            // Metadata-only selectors (including enum constructors) still name the path the consumer looked up.
+            item.canonical_path = path.to_owned();
+            return Ok(Some(NativeLookup::from(item)));
         };
         let binding = self.read_definition(defining_library(key)?, key)?;
         let exported = binding.exported;
@@ -926,6 +931,7 @@ fn restore_native(
             fields,
         }),
         defining_kind,
+        public_type: None,
     })
 }
 

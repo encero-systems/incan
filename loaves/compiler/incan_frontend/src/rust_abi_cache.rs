@@ -15,6 +15,7 @@ pub use declaration::{
 
 pub(crate) use public_names::type_paths;
 pub use public_names::{RustPublicRoot, RustTypeIdentity, RustTypeNames, select_rust_type};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -605,7 +606,7 @@ impl RustAbiCache {
     pub(crate) fn get_with_type_projection(
         &self,
         path: &str,
-        select: impl Fn(&str, RustTypeIdentity) -> Option<String>,
+        select: impl for<'a> Fn(&'a str, RustTypeIdentity) -> Option<Cow<'a, str>>,
         keep_signature: bool,
     ) -> Result<Option<NativeLookup>, RustAbiCacheError> {
         if !self.contains(path) {
@@ -613,11 +614,26 @@ impl RustAbiCache {
         }
         let names = self.type_names()?.filter(|names| !names.definitions.is_empty());
         let project = |display: &str| names.and_then(|names| public_names::project(display, names, &select));
-        self.get_projected(
+        let mut lookup = self.get_projected(
             path,
             names.map(|_| &project as &strings::PathProjection),
             keep_signature,
-        )
+        )?;
+        if let Some(item) = &mut lookup
+            && matches!(item.item.kind, RustItemKind::Type(_))
+            && let Some(declaration) = &item.declaration
+            && let Some(names) = names
+        {
+            // Use the defining row's path. A projected display may name another crate in the producer's index.
+            let definition = &declaration.definition.identity;
+            if let Some(identity) = names.definitions.get(definition)
+                && let Some(selected) = select(definition, *identity)
+                && selected != path
+            {
+                item.public_type = Some(selected.into_owned());
+            }
+        }
+        Ok(lookup)
     }
 
     /// Read a path's authoritative record and optionally project its metadata strings for the consumer.
@@ -699,7 +715,7 @@ impl RustAbiCache {
     pub(crate) fn get_type_alias_with_type_projection(
         &self,
         path: &str,
-        select: impl Fn(&str, RustTypeIdentity) -> Option<String>,
+        select: impl for<'a> Fn(&'a str, RustTypeIdentity) -> Option<Cow<'a, str>>,
     ) -> Result<Option<RustTypeAliasLookup>, RustAbiCacheError> {
         let mut alias = self.get_type_alias(path)?;
         if let Some(RustTypeAliasLookup::Alias(alias)) = &mut alias
@@ -750,9 +766,12 @@ impl RustAbiCache {
         let (block, range) = self.record_bytes(location)?;
         let (_, item) = split_record(block.get(range).ok_or_else(malformed_cache)?)?;
         match item.split_first() {
-            Some((&0, projection)) => strings::decode::<RustItemMetadata>(projection, &self.strings)
-                .map(NativeLookup::from)
-                .map_err(RustAbiCacheError::Record),
+            Some((&0, projection)) => {
+                let mut item: RustItemMetadata =
+                    strings::decode_projected(projection, &self.strings, project).map_err(RustAbiCacheError::Record)?;
+                item.canonical_path = path.to_owned();
+                Ok(NativeLookup::from(item))
+            }
             Some((&1, projection)) => {
                 let selected = strings::decode(projection, &self.strings).map_err(RustAbiCacheError::Record)?;
                 self.declaration_item(path, selected, project, keep_signature)
@@ -843,6 +862,7 @@ impl RustAbiCache {
                 fields,
             }),
             defining_kind,
+            public_type: None,
         })
     }
 
