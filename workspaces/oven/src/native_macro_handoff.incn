@@ -13,7 +13,7 @@ from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from apple_sdk import selected_sdk
 from codegen import DARWIN_UUID_SALT
 from compiler_environment_inputs import NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_REPORT
-from compiler_plan_modules import stage_native_plan_frames
+from compiler_plan_frames import stage_native_plan_frames
 from core_process import CompilerContainment, CompilerGrant, CompilerOutput, set_environment
 from files import discard_file, make_directory, open_stream, read_bytes, read_json
 from json_fields import required_flag, required_items, required_text, string_value

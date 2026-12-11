@@ -14,7 +14,7 @@ from scratch import scratch_directory
 from incan_units import obtain_executable
 from compiler_body_values import SelectedBodyPage
 from compiler_body_keys import body_key
-from compiler_plan_modules import stage_native_plan_frames
+from compiler_plan_frames import stage_native_plan_frames
 from files import read, read_bytes, write
 from freshness_fixtures import make_executable
 from unit import UnitDescription

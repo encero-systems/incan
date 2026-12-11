@@ -39,7 +39,7 @@ from request_directory import working_directory
 from request_environment import environment_value, temporary_root
 from unit_freshness import compiler_fingerprint, fingerprint
 from driver_command import driver_command
-from compiler_plan_values import canonical_digest
+from compiler_plan_frames import canonical_digest
 from compiler_environment_inputs import COMPILER_REQUEST_INPUTS
 from c_interop_target import selected_abi_clang
 from engine_wire import joined

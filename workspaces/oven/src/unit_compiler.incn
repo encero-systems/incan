@@ -44,7 +44,7 @@ from compiler_rust_records import bind_request_rust_records, rust_record_digest,
 from compiler_worker import compile_resident, macro_handoff_status, served_resident
 from native_macro_handoff import submitted_handoff
 from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
-pub from compiler_plan_modules import FRAME_LIST
+pub from compiler_plan_frames import FRAME_LIST
 from core_process import wait_for_command
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
 from files import discard_file, json_text, open_stream, read, read_bytes
@@ -64,7 +64,7 @@ from unit_transport import captured_source_arguments, descriptor_path, publish_u
 from unit import UnitDescription, dependency_source_roots
 from unit_freshness import Key, artifact_identity, fingerprint, unit_key
 from compiler_body_values import SelectedBodyPage
-from compiler_plan_values import canonical_digest
+from compiler_plan_frames import canonical_digest
 from error_text import json_result
 from json_fields import required_int, required_text
 from pub::incan_platform.error_text import io_result
