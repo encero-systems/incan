@@ -1,8 +1,26 @@
 """Translate decoder facts to test notation and typed failures to independent corpus categories."""
 
 from std.primitives.crumb.encoding_errors import BinaryFailure
+from std.primitives.crumb import Budget
+from std.json import JsonValue
+from error_text import crumb_result, json_result
 
 
 pub def category(kind: BinaryFailure) -> str:
     """Match typed refusal categories; diagnostic wording is never parsed as a test outcome."""
     return kind.value()
+
+
+pub def row_budget(document: JsonValue) -> Result[Budget, str]:
+    """The row decoder's one allowance, tightened by the case's byte, element and depth limits."""
+    mut bytes = 16777216
+    mut elements = 1048576
+    mut depth = 128
+    if let Some(limits) = document.get("limits"):
+        if let Some(value) = limits.get("bytes"):
+            bytes = json_result(value.expect_int())?
+        if let Some(value) = limits.get("elements"):
+            elements = json_result(value.expect_int())?
+        if let Some(value) = limits.get("depth"):
+            depth = json_result(value.expect_int())?
+    return crumb_result(Budget.create(bytes=bytes, elements=elements, depth=depth))
