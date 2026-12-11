@@ -9,9 +9,10 @@ use crate::checked_values::indexed_location;
 use crate::foreign_calls::checked_foreign_declaration;
 use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::layout_types::native_source_type;
-use crate::nominal_frames::{FrameNativeUse, checked_native_use, native_call, visit_declared_calls};
+use crate::nominal_frames::{
+    DeclaredFrameInput, FrameNativeUse, checked_native_use, native_call, visit_declared_inputs,
+};
 use crate::reflection::field_metadata_carrier;
-use crate::runtime_calls::visit_checked_call_facades;
 use crate::type_metadata::{require_field_table, type_metadata_owner};
 use crate::type_parameters::substitute;
 
@@ -57,21 +58,21 @@ impl FrameSelection<'_> {
             }
         } else {
             let mut selected = Ok(());
-            visit_declared_calls(self.body, |callee, arguments, destination, span| {
-                if selected.is_ok()
-                    && let Some(effect) = checked_native_use(callee, arguments)
-                {
-                    selected = retain(effect, span.start);
-                }
-                visit_checked_call_facades(self.body, callee, arguments, |path| runtime(path, span.start));
-                if selected.is_ok()
-                    && let Some(call) = native_call(callee, destination, span.start)
-                {
-                    selected = self
-                        .metadata_call(&call, intrinsics, location(span.start))
-                        .map(|external| {
+            visit_declared_inputs(self.body, |input, start| match input {
+                DeclaredFrameInput::Runtime(path) => runtime(path, start),
+                DeclaredFrameInput::Call(callee, arguments, destination) => {
+                    if selected.is_ok()
+                        && let Some(effect) = checked_native_use(callee, arguments)
+                    {
+                        selected = retain(effect, start);
+                    }
+                    if selected.is_ok()
+                        && let Some(call) = native_call(callee, destination, start)
+                    {
+                        selected = self.metadata_call(&call, intrinsics, location(start)).map(|external| {
                             metadata_calls.extend(external);
                         });
+                    }
                 }
             });
             selected?;

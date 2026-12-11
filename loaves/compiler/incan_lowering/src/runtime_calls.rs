@@ -18,8 +18,8 @@ use crate::body_index::BodyIndex;
 use crate::classes::function_name;
 use crate::frame_instances::merge_externals;
 use crate::frame_runtime::{
-    MAKE_CODED_VALIDATION_ERROR, MAKE_VALIDATION_ERROR, PRINTLN_TEXT, ScalarFormatter, VALIDATE_NEWTYPE_CONSTRAINT,
-    VALIDATE_RANGE,
+    FrameRuntimeCall, MAKE_CODED_VALIDATION_ERROR, MAKE_VALIDATION_ERROR, PRINTLN_TEXT, ScalarFormatter,
+    VALIDATE_NEWTYPE_CONSTRAINT, VALIDATE_RANGE,
 };
 use crate::function_frames::{frame_parameter_type, frame_parameter_type_for_frame};
 use crate::layout_types::native_source_type;
@@ -227,6 +227,57 @@ pub(crate) fn visit_checked_call_facades(
         }
     }
     calls.iter().copied().for_each(retain);
+}
+
+/// Project the fixed signatures selected by owned text construction and formatted string interpolation.
+pub(crate) fn visit_checked_text_facades(
+    body: &Body,
+    statement: &incan_semantics_core::body_ir::StatementKind,
+    mut retain: impl FnMut(&'static str),
+) {
+    use incan_semantics_core::IncanPrimitiveType;
+    use incan_semantics_core::body_ir::{FormatPart, FormatStyle, Rvalue, StatementKind};
+
+    match statement {
+        StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Constant(Constant::Str(_))),
+        } if place.projection.is_empty()
+            && place
+                .local_id()
+                .and_then(|local| body.locals.get(local.index()))
+                .is_some_and(|local| local.ty == IncanType::Primitive(IncanPrimitiveType::Str)) =>
+        {
+            retain(FrameRuntimeCall::ConcatText.path());
+        }
+        StatementKind::Assign {
+            rvalue: Rvalue::Format(parts),
+            ..
+        } => {
+            for part in parts {
+                if let FormatPart::Expr {
+                    operand,
+                    style: FormatStyle::Display,
+                } = part
+                {
+                    if matches!(operand.as_ref(), Operand::Constant(Constant::Str(_))) {
+                        retain(FrameRuntimeCall::ConcatText.path());
+                    } else if let Some(ty) = scalar_display_type(body, operand)
+                        && let Some(formatter) = ScalarFormatter::for_type(&ty)
+                    {
+                        retain(formatter.path());
+                    }
+                }
+            }
+            retain(FrameRuntimeCall::FormatText.path());
+        }
+        StatementKind::Return {
+            value: Some(Operand::Constant(Constant::Str(_))),
+        } if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) => {
+            retain(FrameRuntimeCall::ConcatText.path());
+        }
+        _ => {}
+    }
 }
 
 /// Select the facade directly named by a checked operation.

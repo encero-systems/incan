@@ -119,9 +119,11 @@ impl<'a> NominalFrame<'a> {
 
 /// Visit directly selected runtime calls while checked control flow fixes their order.
 pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize)) {
-    visit_declared_calls(body, |callee, args, _, span| {
-        crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| visit(path, span.start));
-    });
+    visit_declared_inputs(body, |input, start| {
+        if let DeclaredFrameInput::Runtime(path) = input {
+            visit(path, start);
+        }
+    })
 }
 
 /// Exact checked effects that require independently injected native declarations.
@@ -144,21 +146,44 @@ pub(crate) fn checked_native_use<'a>(callee: &'a Callee, args: &[ArgumentElement
     }
 }
 
-/// Visit checked calls along the frame's statically selected prefix.
-pub(crate) fn visit_declared_calls(
-    body: &Body,
-    mut visit: impl FnMut(&Callee, &[ArgumentElement], Option<&Place>, &incan_semantics_core::HirSourceSpan),
-) {
-    visit_prefix(body, &body.block, false, &mut visit);
+/// The native linkage input selected by a reached checked statement.
+pub(crate) enum DeclaredFrameInput<'a> {
+    /// A fixed runtime signature shared by the declared and emitted operation.
+    Runtime(&'static str),
+    /// An exact checked call whose linkage can depend on its destination and argument contract.
+    Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
 }
 
-/// Continue through literal branches and authorized unsafe regions. Dynamic control flow and deferred executables
-/// end the prefix, so they cannot grant native authority to a statement outside the declared route.
-fn visit_prefix(
+/// Project the native dependencies selected by checked statements, including their operand preparation.
+pub(crate) fn visit_declared_inputs<'a>(body: &'a Body, mut visit: impl FnMut(DeclaredFrameInput<'a>, usize)) {
+    visit_block(body, &body.block, false, &mut |statement| {
+        let start = statement.span.start;
+        if let incan_semantics_core::body_ir::StatementKind::Call {
+            callee,
+            args,
+            destination,
+            ..
+        } = &statement.kind
+        {
+            crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
+                visit(DeclaredFrameInput::Runtime(path), start);
+            });
+            visit(DeclaredFrameInput::Call(callee, args, destination.as_ref()), start);
+        } else {
+            crate::runtime_calls::visit_checked_text_facades(body, &statement.kind, |path| {
+                visit(DeclaredFrameInput::Runtime(path), start);
+            });
+        }
+    });
+}
+
+/// Project literal branches, runtime branches and authorized unsafe regions before opening another executable.
+/// A stopped branch contributes no following statements. A region whose lowering is not yet projected stops here.
+fn visit_block<'a>(
     frame: &Body,
-    block: &Block,
+    block: &'a Block,
     inside_unsafe: bool,
-    visit: &mut impl FnMut(&Callee, &[ArgumentElement], Option<&Place>, &incan_semantics_core::HirSourceSpan),
+    visit: &mut impl FnMut(&'a incan_semantics_core::body_ir::Statement),
 ) -> bool {
     use incan_semantics_core::body_ir::{Rvalue, StatementKind};
 
@@ -168,21 +193,24 @@ fn visit_prefix(
                 callee: Callee::CheckedForeign(_),
                 ..
             } if !inside_unsafe => return false,
-            StatementKind::Call {
-                callee,
-                args,
-                destination,
-                ..
-            } => {
-                visit(callee, args, destination.as_ref(), &statement.span);
-            }
             StatementKind::If {
                 cond: Operand::Constant(Constant::Bool(taken)),
                 then_block,
                 else_block,
             } => {
                 let selected = if *taken { Some(then_block) } else { else_block.as_ref() };
-                if selected.is_some_and(|body| !visit_prefix(frame, body, inside_unsafe, visit)) {
+                if selected.is_some_and(|body| !visit_block(frame, body, inside_unsafe, visit)) {
+                    return false;
+                }
+            }
+            StatementKind::If {
+                then_block, else_block, ..
+            } => {
+                let then_falls_through = visit_block(frame, then_block, inside_unsafe, visit);
+                let else_falls_through = else_block
+                    .as_ref()
+                    .is_none_or(|body| visit_block(frame, body, inside_unsafe, visit));
+                if !then_falls_through && !else_falls_through {
                     return false;
                 }
             }
@@ -192,7 +220,7 @@ fn visit_prefix(
                 };
                 if body.scope != block.scope
                     || !acknowledgment.matches_region(&owner, &statement.span, block.scope)
-                    || !visit_prefix(frame, body, true, visit)
+                    || !visit_block(frame, body, true, visit)
                 {
                     return false;
                 }
@@ -201,7 +229,14 @@ fn visit_prefix(
                 rvalue: Rvalue::Match { .. } | Rvalue::Closure { .. } | Rvalue::Generator { .. },
                 ..
             } => return false,
-            StatementKind::Assign { .. } | StatementKind::Drop { .. } | StatementKind::Expr { .. } => {}
+            StatementKind::Call { .. }
+            | StatementKind::Assign { .. }
+            | StatementKind::Drop { .. }
+            | StatementKind::Expr { .. } => visit(statement),
+            StatementKind::Return { .. } => {
+                visit(statement);
+                return false;
+            }
             _ => return false,
         }
     }
@@ -252,16 +287,16 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut native_calls = Vec::new();
             let mut callables = closure_frames::Projection::default();
             let mut storage = FrameStorageProjection::default();
-            visit_declared_calls(body, |callee, args, destination, span| {
-                match checked_native_use(callee, args) {
-                    Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), span.start)),
-                    Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), span.start)),
-                    None => {}
+            visit_declared_inputs(body, |input, start| match input {
+                DeclaredFrameInput::Runtime(path) => runtime_calls.push((path.to_owned(), start)),
+                DeclaredFrameInput::Call(callee, args, destination) => {
+                    match checked_native_use(callee, args) {
+                        Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), start)),
+                        Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
+                        None => {}
+                    }
+                    native_calls.extend(native_call(callee, destination, start));
                 }
-                crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
-                    runtime_calls.push((path.to_owned(), span.start));
-                });
-                native_calls.extend(native_call(callee, destination, span.start));
             });
             let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
                 storage.observe(body, &statement.kind);
