@@ -204,15 +204,12 @@ pub fn has_adapter_slot(module: &BodyIrModule, slot: &CanonicalSymbolId) -> bool
     })
 }
 
-/// Return whether a retained adoption records this associated target as its checked trait slot.
-fn is_trait_associated_target(module: &BodyIrModule, target: &NamedCallableTarget) -> bool {
-    match &target.canonical {
-        Some(identity) => module
-            .trait_implementations
-            .iter()
-            .any(|implementation| implementation.method == *identity),
-        None => false,
-    }
+/// Return whether a retained adoption records this target as a checked trait slot.
+pub(crate) fn retained_trait_slot(module: &BodyIrModule, identity: &CanonicalSymbolId) -> bool {
+    module
+        .trait_implementations
+        .iter()
+        .any(|implementation| &implementation.method == identity)
 }
 
 /// Close an associated call's checked receiver and return its retained nominal owner when present.
@@ -366,7 +363,11 @@ fn static_receiver_target<'a>(
     target: &'a NamedCallableTarget,
 ) -> Result<(Cow<'a, NamedCallableTarget>, Option<usize>), String> {
     if target.receiver_type.is_none()
-        || (target.trait_arguments.is_none() && !is_trait_associated_target(module, target))
+        || (target.trait_arguments.is_none()
+            && !target
+                .canonical
+                .as_ref()
+                .is_some_and(|identity| retained_trait_slot(module, identity)))
     {
         return Ok((Cow::Borrowed(target), None));
     }

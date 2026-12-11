@@ -378,7 +378,7 @@ fn selected_native_call<'a>(
             let metadata = matches!(target.origin, SymbolOrigin::RustCrate(_));
             let compiled = matches!(target.origin, SymbolOrigin::Package { .. })
                 && call.type_args.is_empty()
-                && call.receiver_type.is_none();
+                && (call.receiver_type.is_none() || call.trait_arguments.is_none());
             if call.direct_call_id.is_some() || !(metadata || compiled) {
                 return None;
             }
