@@ -14,6 +14,7 @@ use crate::nominal_frames::{
     DeclaredFrameInput, FrameNativeUse, checked_native_use, native_call, visit_declared_inputs,
 };
 use crate::reflection::field_metadata_carrier;
+use crate::sequence_builtins::TextJoinInput;
 use crate::strings::CheckedTextHelper;
 use crate::type_metadata::{require_field_table, type_metadata_owner};
 use crate::type_parameters::substitute;
@@ -59,6 +60,7 @@ impl FrameSelection<'_> {
                         .and_then(|index| self.module.bodies.get(index))
                 },
                 self.body,
+                None,
                 &[],
                 |input, start| {
                     if selected.is_err() {
@@ -334,4 +336,5 @@ fn declare_fixed_runtime(path: &str, span: &SourceSpan, externals: &mut Vec<Exte
     externals.extend(calls.iter().map(|call| call.declare(span)));
     externals.extend(ScalarFormatter::for_path(path).map(|formatter| formatter.declare(span)));
     externals.extend(CheckedTextHelper::for_path(path).map(|helper| helper.declare(span)));
+    externals.extend(TextJoinInput::for_path(path).map(|join| join.declare(span)));
 }
