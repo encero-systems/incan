@@ -77,11 +77,12 @@ pub(crate) fn checked_enumeration(statement: &Statement) -> Option<CollectionCal
             value: CheckedTextInput::Local { slot, clone: false },
             fields: checked_collection_fields(&read.place)?,
             access: CheckedOperandAccess::Direct,
+            indexed_field: Vec::new(),
         })
     })?;
     if matches!(
         source.access,
-        CheckedOperandAccess::Index { .. } | CheckedOperandAccess::Slice
+        CheckedOperandAccess::Index { .. } | CheckedOperandAccess::Slice | CheckedOperandAccess::IndexedField { .. }
     ) {
         return None;
     }

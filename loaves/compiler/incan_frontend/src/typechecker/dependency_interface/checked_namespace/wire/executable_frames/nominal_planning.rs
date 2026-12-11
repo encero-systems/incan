@@ -42,7 +42,9 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| {
+    let version = if frames.iter().any(|frame| has_indexed_fields(&frame.demands)) {
+        NominalFrameVersion::IndexedFields
+    } else if frames.iter().any(|frame| {
         !frame.demands.static_accesses.is_empty()
             || frame
                 .demands
@@ -302,6 +304,24 @@ fn project_generic_call(call: &GenericCallFacts) -> Cell {
     ])
 }
 
+/// Whether a frame reaches an indexed field through any of its checked operand boundaries.
+fn has_indexed_fields(demands: &FrameDemandFacts) -> bool {
+    demands
+        .native_calls
+        .iter()
+        .flat_map(|call| &call.operands)
+        .any(|operand| !operand.indexed_field.is_empty())
+        || demands.collection_calls.iter().any(|call| match &call.kind {
+            CollectionCallKind::IndexedFieldValue { .. } => true,
+            CollectionCallKind::SpreadLiteral { entries, .. } => entries
+                .iter()
+                .flat_map(|entry| entry.operands())
+                .any(|operand| !operand.indexed_field.is_empty()),
+            CollectionCallKind::CarrierWrite { payload, .. } => !payload.indexed_field.is_empty(),
+            _ => false,
+        })
+}
+
 /// Decode the exact ordered frame facts of a selected source revision.
 pub fn decode_nominal_frames(bytes: &[u8]) -> Result<Vec<NominalFrameFacts>, String> {
     let (value, version) = decode_nominal_frame_atoms(bytes)?;
@@ -356,6 +376,13 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             || matches!(operand.access, internal_models_native::namespace_nominal_records::CheckedOperandAccess::Index {
                 key: CheckedTextInput::Local { slot, .. }, ..
             } if invalid(slot))
+            || operand.indexed_field.iter().any(|step| {
+                matches!(
+                    step, internal_models_native::namespace_nominal_records::CloneReceiverStep::Index(
+                        CheckedTextInput::Local { slot, .. }
+                    ) if invalid(*slot)
+                )
+            })
     };
     if demands.runtime_calls.iter().any(|call| call.local.is_some_and(invalid))
         || demands
@@ -395,6 +422,8 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(call.kind, CollectionCallKind::Compare { right, .. } if invalid(right))
                 || matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
                     if entries.iter().flat_map(|entry| entry.operands()).any(invalid_operand))
+                || matches!(&call.kind, CollectionCallKind::IndexedFieldValue { source, .. }
+                    if invalid_operand(source))
                 || matches!(&call.kind, CollectionCallKind::Enumerate { source } if invalid_operand(source))
                 || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. } if invalid_operand(payload))
                 || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
@@ -950,348 +979,5 @@ fn restore_identity(token: &str) -> Result<CanonicalSymbolId, String> {
 use internal_models_native::namespace_nominal_records::{CollectionCallFacts, ExternalUseOrder, FrameFieldRead};
 
 #[cfg(test)]
-mod tests {
-    use super::{GenericCallFacts, NominalFrameFacts, decode_nominal_frames, encode_nominal_frames};
-    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, generic};
-
-    /// Preserve checked frame storage and a named member selection without any executable frame.
-    #[test]
-    fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
-        let canonical = CanonicalSymbolId::module_declaration(
-            vec!["frame".into()],
-            "read",
-            SemanticSourceTargetKind::Function,
-            HirSourceSpan::new(1, 21),
-        );
-        let receiver = generic("View".to_owned(), vec![IncanType::TypeVar("T".to_owned())]);
-        let mut frame = NominalFrameFacts {
-            owner: "frame::read@1..21".to_owned(),
-            canonical: canonical.clone(),
-            local_count: 2,
-            generic_calls: vec![GenericCallFacts {
-                target: Some(canonical.clone()),
-                receiver: None,
-                arguments: vec![IncanType::TypeVar("T".to_owned())],
-                rebindable: true,
-            }],
-            demands: super::FrameDemandFacts {
-                generator: true,
-                receiver_aliases: vec![(1, 0)],
-                carriers: vec![
-                    super::FrameCarrierRead::MatchBinding(1),
-                    super::FrameCarrierRead::Argument(IncanType::SelfType),
-                ],
-                runtime_calls: vec![internal_models_native::namespace_nominal_records::RuntimeCallFacts {
-                    path: "incan_stdlib_primitives::decode_utf8".into(),
-                    start: 5,
-                    local: None,
-                }],
-                foreign_calls: Vec::new(),
-                field_tables: Vec::new(),
-                closures: Vec::new(),
-                callable_arguments: Vec::new(),
-                native_calls: Vec::new(),
-                collection_calls: Vec::new(),
-                clone_calls: Vec::new(),
-                external_order: Vec::new(),
-                formats: Vec::new(),
-                owned_clones: Vec::new(),
-                static_methods: Vec::new(),
-                static_accesses: Vec::new(),
-                rust_items: Vec::new(),
-                storage: super::FrameStorageFacts {
-                    polls: vec![1],
-                    taking: vec![1],
-                    pairs: vec![2],
-                },
-                members: vec![super::FrameMemberRead {
-                    target: canonical.generated_member("borrow", SemanticSourceTargetKind::Method),
-                    receiver: super::FrameMemberReceiver::Token(receiver),
-                }],
-            },
-        };
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"CRMB"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-
-        frame.demands.foreign_calls.push((
-            super::CheckedForeignCall {
-                binding: canonical.clone(),
-                member: "fabs".into(),
-                symbol: "fabs".into(),
-                library: "m".into(),
-                clove: String::new(),
-                configuration: String::new(),
-                framework: false,
-                header: "math.h".into(),
-                parameters: vec![IncanType::TypeVar("T".into())],
-                return_type: IncanType::TypeVar("T".into()),
-            },
-            12,
-        ));
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x05"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-
-        frame.demands.field_tables.push((
-            super::TypeMetadataTarget {
-                member: canonical.generated_member("__fields__", SemanticSourceTargetKind::Method),
-                owner: canonical.clone(),
-                receiver_type: IncanType::TypeVar("T".into()),
-                operation: super::TypeMetadataOperation::Fields,
-            },
-            23,
-        ));
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x06"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.closures.push(super::ClosureFrameFacts {
-            branches: Vec::new(),
-            statement: 2,
-            start: 17,
-            destination: 1,
-            captures: vec![0],
-            shared_text: Vec::new(),
-            capture_sources: Vec::new(),
-            defaults: vec![false],
-            consumes: false,
-            send: true,
-            sync: false,
-            formats: Vec::new(),
-        });
-        frame.demands.callable_arguments.push(super::CallableArgumentFacts {
-            statement: 4,
-            start: 19,
-            target: canonical,
-            slot: 2,
-            source: 2,
-        });
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x07"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        let target = CanonicalSymbolId {
-            kind: SemanticSourceTargetKind::Function,
-            ..incan_semantics_core::body_ir::rust_item_identity("std::env::current_exe")
-                .ok_or("test fixture has no native identity")?
-        };
-        frame.demands.native_calls.push(super::NativeCallFacts {
-            target,
-            arguments: vec![IncanType::TypeVar("T".into())],
-            receiver: None,
-            result: Some(1),
-            operands: Vec::new(),
-            start: 20,
-        });
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x08"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.native_calls[0].result = Some(frame.local_count);
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert_eq!(
-            decode_nominal_frames(&encoded).err().as_deref(),
-            Some("namespace demand names a local outside its authored frame")
-        );
-        frame.demands.native_calls[0].result = Some(1);
-        frame.demands.native_calls.push(super::NativeCallFacts {
-            target: CanonicalSymbolId {
-                origin: incan_semantics_core::SymbolOrigin::Package {
-                    library: "fixture".into(),
-                    module_path: vec!["helpers".into()],
-                },
-                ..frame.canonical.clone()
-            },
-            arguments: Vec::new(),
-            receiver: None,
-            result: Some(0),
-            operands: Vec::new(),
-            start: 22,
-        });
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x09"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.native_calls[1].receiver = Some(0);
-        frame.demands.native_calls[1].target.kind = SemanticSourceTargetKind::Method;
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x0a"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.collection_calls.push(super::CollectionCallFacts {
-            kind: super::CollectionCallKind::Elements,
-            local: 1,
-            start: 17,
-            text_literal: Some(0),
-        });
-        frame.demands.external_order = vec![
-            super::ExternalUseOrder::Runtime,
-            super::ExternalUseOrder::Collection,
-            super::ExternalUseOrder::Native,
-            super::ExternalUseOrder::Native,
-        ];
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x0b"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.collection_calls[0].local = frame.local_count;
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert_eq!(
-            decode_nominal_frames(&encoded).err().as_deref(),
-            Some("namespace demand names a local outside its authored frame")
-        );
-        frame.demands.collection_calls[0].local = 1;
-        frame.demands.clone_calls.push(super::CloneCallFacts {
-            local: 1,
-            projection: Vec::new(),
-            trait_slot: None,
-            checked_slot: false,
-            start: 19,
-        });
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x0c"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.collection_calls.push(super::CollectionCallFacts {
-            kind: super::CollectionCallKind::IteratorStart,
-            local: 0,
-            start: 18,
-            text_literal: None,
-        });
-        frame.demands.external_order.push(super::ExternalUseOrder::Collection);
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x0d"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.collection_calls.push(super::CollectionCallFacts {
-            kind: super::CollectionCallKind::Length(vec![super::FrameFieldRead {
-                name: "items".into(),
-                identity: CanonicalSymbolId {
-                    kind: SemanticSourceTargetKind::Field,
-                    ..frame.canonical.clone()
-                },
-            }]),
-            local: 1,
-            start: 20,
-            text_literal: None,
-        });
-        frame.demands.external_order.push(super::ExternalUseOrder::Collection);
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x0e"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.closures[0].shared_text.push(0);
-        frame.demands.closures[0].send = false;
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x0f"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.closures[0].shared_text.push(0);
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert_eq!(
-            decode_nominal_frames(&encoded).err().as_deref(),
-            Some("invalid namespace closure capture loans")
-        );
-        frame.demands.closures[0].shared_text.pop();
-        frame.demands.callable_arguments.clear();
-        frame.demands.closures[0].branches.push(super::ClosureBranch {
-            statement: 1,
-            is_else: false,
-        });
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x10"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.collection_calls.push(super::CollectionCallFacts {
-            kind: super::CollectionCallKind::DictionaryDefault(Vec::new()),
-            local: 1,
-            start: 17,
-            text_literal: Some(1),
-        });
-        frame.demands.external_order.push(super::ExternalUseOrder::Collection);
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x11"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        for kind in [
-            super::CollectionCallKind::Length(Vec::new()),
-            super::CollectionCallKind::WriteIndex {
-                fields: Vec::new(),
-                value: super::CheckedTextInput::Literal,
-                index: super::CheckedTextInput::Local { slot: 2, clone: false },
-            },
-            super::CollectionCallKind::SliceCursor { item: 2 },
-        ] {
-            frame.demands.collection_calls.push(super::CollectionCallFacts {
-                kind,
-                local: 1,
-                start: 21,
-                text_literal: None,
-            });
-            frame.demands.external_order.push(super::ExternalUseOrder::Collection);
-        }
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x12"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.native_calls[0].operands.push(
-            internal_models_native::namespace_nominal_records::NativeOperandFacts {
-                parameter: 0,
-                value: super::CheckedTextInput::Local { slot: 1, clone: true },
-                access: Default::default(),
-                fields: vec![super::FrameFieldRead {
-                    name: "items".into(),
-                    identity: CanonicalSymbolId {
-                        kind: SemanticSourceTargetKind::Field,
-                        ..frame.canonical.clone()
-                    },
-                }],
-            },
-        );
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-        assert!(encoded.starts_with(b"NSNT\x13"));
-        assert_eq!(
-            decode_nominal_frames(&encoded)?.as_slice(),
-            std::slice::from_ref(&frame)
-        );
-        frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
-        assert_eq!(
-            encode_nominal_frames(&[frame]).err().as_deref(),
-            Some("namespace field-table declaration requires the checked fields operation")
-        );
-        Ok(())
-    }
-}
+#[path = "nominal_planning_tests.rs"]
+mod tests;

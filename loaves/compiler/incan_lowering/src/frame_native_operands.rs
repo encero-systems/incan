@@ -45,6 +45,19 @@ pub(crate) fn checked_operand(parameter: usize, argument: &Operand) -> Option<Na
             }
             let slot = read.place.local_id()?.index();
             let clone = matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow);
+            if read.fact != OwnershipFact::MutBorrow
+                && let Some(indexed_field) = crate::frame_indexed_fields::checked_indexed_field(argument)
+            {
+                return Some(NativeOperandFacts {
+                    parameter,
+                    value: CheckedTextInput::Local { slot, clone },
+                    fields: Vec::new(),
+                    access: CheckedOperandAccess::IndexedField {
+                        borrowed: read.fact == OwnershipFact::Borrow,
+                    },
+                    indexed_field,
+                });
+            }
             let (prefix, access) = match read.place.projection.split_last() {
                 Some((PlaceElem::Index(_), [])) if read.fact == OwnershipFact::Move && read.last_use => {
                     // A final taking cursor must settle whether this slot still owns its vector.
@@ -83,6 +96,7 @@ pub(crate) fn checked_operand(parameter: usize, argument: &Operand) -> Option<Na
         value,
         fields,
         access,
+        indexed_field: Vec::new(),
     })
 }
 
@@ -131,6 +145,16 @@ pub(crate) fn declare_retained_operand(
             declare_literal_operand(frame, input.value, expected, intrinsics, span, externals)
         }
         CheckedTextInput::Local { slot, clone } => {
+            if let CheckedOperandAccess::IndexedField { borrowed } = input.access {
+                let Some(source) = crate::frame_indexed_fields::declare_indexed_field(
+                    frame, slot, input, expected, borrowed, intrinsics, span, externals, effects,
+                )?
+                else {
+                    return Ok(());
+                };
+                let payload = boundary_payload_type(&source, expected, intrinsics);
+                return declare_stored_operand(false, &source, payload.as_ref().unwrap_or(expected), span, externals);
+            }
             if input.access != CheckedOperandAccess::Direct {
                 let read = declare_argument_read(
                     frame,

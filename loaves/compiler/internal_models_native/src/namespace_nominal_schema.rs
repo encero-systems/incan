@@ -38,12 +38,17 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let callback = "list<tuple<u64,u64,string,u64,u64>>";
     let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
     let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
-    let projected_operand = concat!(
-        "tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>,",
-        "tuple<u64,option<tuple<u64,option<u64>,boolean>>,boolean>>",
+    let place_steps = "list<tuple<option<tuple<string,string>>,option<tuple<u64,option<u64>,boolean>>>>";
+    let indexed_field = if selected.has_indexed_fields() {
+        format!(",{place_steps}")
+    } else {
+        String::new()
+    };
+    let projected_operand = format!(
+        "tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>,tuple<u64,option<tuple<u64,option<u64>,boolean>>,boolean>{indexed_field}>",
     );
     let operand = if selected.has_operand_projections() {
-        projected_operand
+        projected_operand.as_str()
     } else {
         "tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>>"
     };
@@ -180,8 +185,10 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::ProjectedClone
         | NominalFrameVersion::StaticProjection
         | NominalFrameVersion::AggregateSpread
-        | NominalFrameVersion::EnumerationAndSnapshot => (
+        | NominalFrameVersion::EnumerationAndSnapshot
+        | NominalFrameVersion::IndexedFields => (
             match selected {
+                NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",
                 NominalFrameVersion::StaticProjection => "incan.compiler.namespace-nominal-frames/33",

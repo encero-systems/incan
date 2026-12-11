@@ -182,7 +182,7 @@ fn spread_source_type(prefix: PlanType, access: CheckedOperandAccess) -> Option<
                 let [_, value] = <[PlanType; 2]>::try_from(collection_arguments(&prefix)).ok()?;
                 Some(value)
             }),
-        CheckedOperandAccess::BytesLiteral { .. } => None,
+        CheckedOperandAccess::BytesLiteral { .. } | CheckedOperandAccess::IndexedField { .. } => None,
     }
 }
 

@@ -271,6 +271,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             {
                 visit(DeclaredFrameInput::Collection(snapshot), start);
             }
+            if let Some(value) = crate::frame_indexed_fields::checked_indexed_value(body, statement, &storage.polls) {
+                visit(DeclaredFrameInput::Collection(value), start);
+            }
             if let Some(alias) = crate::frame_projected_aliases::checked_index_alias(body, statement) {
                 visit(DeclaredFrameInput::Collection(alias), start);
             } else {

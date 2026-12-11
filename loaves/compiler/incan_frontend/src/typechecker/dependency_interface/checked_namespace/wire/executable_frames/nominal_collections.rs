@@ -4,9 +4,10 @@ use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
 use incan_semantics_core::body_ir::FormatStyle;
 use incan_semantics_core::encode_incan_symbol_identity;
 use internal_models_native::namespace_nominal_records::{
-    CarrierReadFacts, CarrierWriteVariant, CheckedCollectionMethod, CheckedComparison, CheckedSequenceBuiltin,
-    CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind, CollectionMethodFacts,
-    ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion, OwnedCloneFacts, OwnedCloneKind,
+    CarrierReadFacts, CarrierWriteVariant, CheckedCollectionMethod, CheckedComparison, CheckedOperandAccess,
+    CheckedSequenceBuiltin, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
+    CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion, OwnedCloneFacts,
+    OwnedCloneKind,
 };
 
 use super::{Cell, Project, native_calls, restore_identity, spread_entries};
@@ -51,6 +52,8 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::HashLiteral { .. } => 10,
         CollectionCallKind::SpreadLiteral { .. } => 38,
         CollectionCallKind::Enumerate { .. } => 39,
+        CollectionCallKind::IndexedFieldValue { returned: false, .. } => 40,
+        CollectionCallKind::IndexedFieldValue { returned: true, .. } => 41,
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
         CollectionCallKind::Method(ref method) => match method.method {
@@ -177,7 +180,9 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     }
     if version.has_carrier_write() {
         let payload = match &call.kind {
-            CollectionCallKind::Enumerate { source: payload } | CollectionCallKind::CarrierWrite { payload, .. } => {
+            CollectionCallKind::IndexedFieldValue { source: payload, .. }
+            | CollectionCallKind::Enumerate { source: payload }
+            | CollectionCallKind::CarrierWrite { payload, .. } => {
                 Cell::Some(Box::new(native_calls::project_native_operand(payload, version)))
             }
             _ => Cell::None,
@@ -417,6 +422,16 @@ pub(super) fn restore_collection_call(
                 return Err("invalid namespace enumeration operand".into());
             }
             CollectionCallKind::Enumerate { source }
+        }
+        40..=41 if version.has_indexed_fields() => {
+            let source = payload.take().ok_or("missing namespace indexed field value")?;
+            if source.parameter != 0 || !matches!(source.access, CheckedOperandAccess::IndexedField { .. }) {
+                return Err("invalid namespace indexed field value".into());
+            }
+            CollectionCallKind::IndexedFieldValue {
+                source,
+                returned: tag == 41,
+            }
         }
         _ => return Err("unknown namespace list operation".into()),
     };

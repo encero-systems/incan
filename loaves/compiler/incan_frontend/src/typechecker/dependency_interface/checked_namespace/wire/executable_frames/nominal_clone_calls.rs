@@ -14,26 +14,7 @@ pub(super) fn project_clone_call(call: &CloneCallFacts, version: NominalFrameVer
         call.start.project(),
     ];
     if version.has_projected_clone() {
-        fields.push(Cell::List(
-            call.projection
-                .iter()
-                .map(|step| {
-                    let (field, key) = match step {
-                        CloneReceiverStep::Field(field) => (
-                            Cell::Some(Box::new(Cell::Tuple(vec![
-                                field.name.project(),
-                                encode_incan_symbol_identity(&field.identity).project(),
-                            ]))),
-                            Cell::None,
-                        ),
-                        CloneReceiverStep::Index(key) => {
-                            (Cell::None, Cell::Some(Box::new(collections::project_text_input(*key))))
-                        }
-                    };
-                    Cell::Tuple(vec![field, key])
-                })
-                .collect(),
-        ));
+        fields.push(project_place_steps(&call.projection));
     }
     Cell::Tuple(fields)
 }
@@ -44,10 +25,7 @@ pub(super) fn restore_clone_call(value: Cell, version: NominalFrameVersion) -> R
         return Err("invalid namespace clone operation".into());
     };
     let projection = if version.has_projected_clone() {
-        let Some(Cell::List(steps)) = fields.pop() else {
-            return Err("invalid namespace clone receiver projection".into());
-        };
-        steps.into_iter().map(restore_clone_step).collect::<Result<_, _>>()?
+        restore_place_steps(fields.pop().ok_or("missing namespace clone receiver projection")?)?
     } else {
         Vec::new()
     };
@@ -69,6 +47,38 @@ pub(super) fn restore_clone_call(value: Cell, version: NominalFrameVersion) -> R
         checked_slot,
         start: usize::restore(start)?,
     })
+}
+
+/// Project ordered canonical fields and checked index inputs without evaluating the selected place.
+pub(super) fn project_place_steps(steps: &[CloneReceiverStep]) -> Cell {
+    Cell::List(
+        steps
+            .iter()
+            .map(|step| {
+                let (field, key) = match step {
+                    CloneReceiverStep::Field(field) => (
+                        Cell::Some(Box::new(Cell::Tuple(vec![
+                            field.name.project(),
+                            encode_incan_symbol_identity(&field.identity).project(),
+                        ]))),
+                        Cell::None,
+                    ),
+                    CloneReceiverStep::Index(key) => {
+                        (Cell::None, Cell::Some(Box::new(collections::project_text_input(*key))))
+                    }
+                };
+                Cell::Tuple(vec![field, key])
+            })
+            .collect(),
+    )
+}
+
+/// Restore an ordered checked place path in the same form used by executable declaration selection.
+pub(super) fn restore_place_steps(value: Cell) -> Result<Vec<CloneReceiverStep>, String> {
+    let Cell::List(steps) = value else {
+        return Err("invalid namespace checked place projection".into());
+    };
+    steps.into_iter().map(restore_clone_step).collect()
 }
 
 /// Restore exactly one canonical field or indexed selection in a Clone receiver.

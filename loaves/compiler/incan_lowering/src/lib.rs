@@ -86,6 +86,7 @@ mod frame_collection_uses;
 mod frame_comparisons;
 mod frame_format_uses;
 mod frame_generic_arguments;
+mod frame_indexed_fields;
 mod frame_instances;
 mod frame_literal_spreads;
 mod frame_method_arguments;

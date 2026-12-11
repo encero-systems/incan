@@ -75,6 +75,12 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def enumerate_text() -> int:\n    return len(enumerate(\"éa\"))\n\n",
         "pub def enumerate_bytes() -> int:\n    return len(enumerate(b\"ab\"))\n\n",
         "pub def enumerate_numbers(values: List[u16]) -> int:\n    return len(enumerate(values))\n\n",
+        "pub model IndexedLabel:\n    pub name: str\n\n",
+        "pub model IndexedEntry:\n    pub label: str\n\n",
+        "pub def indexed_model_field(items: Dict[int, IndexedLabel], code: int) -> IndexedEntry:\n",
+        "    return IndexedEntry(label=items[code].name)\n\n",
+        "pub def indexed_local_field(items: Dict[int, IndexedEntry], code: int) -> str:\n",
+        "    label = items[code].label\n    return label\n\n",
         "pub def match_map(result: Result[Dict[int, str], bool]) -> int:\n    mut count = 0\n",
         "    match result:\n        Ok(entries) =>\n            count = len(entries)\n        Err(_) => pass\n",
         "    if result.is_ok():\n        return count\n    return 0\n\n",
@@ -256,6 +262,21 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         })
         .ok_or("fixture did not lower the integer-key method argument")?;
     assert!(tables.externals.contains(indexed_method_read));
+    for source in ["IndexedEntry(label=items[code].name)", "label = items[code].label"] {
+        let line = SOURCE
+            .lines()
+            .position(|line| line.contains(source))
+            .ok_or("missing checked indexed field fixture")?;
+        let line = i64::try_from(line)? + 1;
+        let declaration = placed
+            .externals
+            .iter()
+            .find(|external| {
+                external.path == "incan_std_primitives::collections::dict_get" && external.span.line == line
+            })
+            .ok_or_else(|| format!("{source} did not borrow its dictionary element"))?;
+        assert!(tables.externals.contains(declaration));
+    }
     let projected_collection_clone = placed
         .externals
         .iter()

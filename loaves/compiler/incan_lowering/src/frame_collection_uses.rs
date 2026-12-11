@@ -370,6 +370,11 @@ pub(crate) fn declare_collection_call(
                 externals,
             );
         }
+        CollectionCallKind::IndexedFieldValue { source, returned } => {
+            return crate::frame_indexed_fields::declare_indexed_value(
+                frame, call.local, source, *returned, intrinsics, span, externals, effects,
+            );
+        }
         CollectionCallKind::Enumerate { source } => {
             return crate::frame_sequence_builtins::declare_enumeration(
                 frame, source, intrinsics, span, externals, effects,

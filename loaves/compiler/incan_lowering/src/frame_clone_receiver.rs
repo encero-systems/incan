@@ -92,7 +92,7 @@ fn declare_index(
 }
 
 /// Retain each native copy that transfers a field or slice item into its own storage.
-fn declare_copy(
+pub(crate) fn declare_copy(
     frame: &FrameSelection<'_>,
     ty: &PlanType,
     span: &SourceSpan,

@@ -5,7 +5,7 @@ use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedTextInput, NativeCallFacts, NativeOperandFacts, NominalFrameVersion,
 };
 
-use super::{Cell, Project, collections, restore_identity};
+use super::{Cell, Project, clone_calls, collections, restore_identity};
 
 /// Retain all checked inputs that select a metadata-derived native callable without opening its body.
 pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameVersion) -> Cell {
@@ -99,9 +99,13 @@ pub(super) fn project_native_operand(operand: &NativeOperandFacts, version: Nomi
             CheckedOperandAccess::Index { key, borrowed } => (1, Some(collections::project_text_input(key)), borrowed),
             CheckedOperandAccess::Slice => (2, None, false),
             CheckedOperandAccess::BytesLiteral { nonempty } => (3, None, nonempty),
+            CheckedOperandAccess::IndexedField { borrowed } => (4, None, borrowed),
         };
         let key = key.map_or(Cell::None, |key| Cell::Some(Box::new(key)));
         fields.push(Cell::Tuple(vec![tag.project(), key, flag.project()]));
+    }
+    if version.has_indexed_fields() {
+        fields.push(clone_calls::project_place_steps(&operand.indexed_field));
     }
     Cell::Tuple(fields)
 }
@@ -111,8 +115,16 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native operand".into());
     };
+    let indexed_field = if version.has_indexed_fields() {
+        clone_calls::restore_place_steps(fields.pop().ok_or("missing namespace indexed field selection")?)?
+    } else {
+        Vec::new()
+    };
     let access = if version.has_operand_projections() {
-        restore_operand_access(fields.pop().ok_or("missing namespace native operand selection")?)?
+        restore_operand_access(
+            fields.pop().ok_or("missing namespace native operand selection")?,
+            version,
+        )?
     } else {
         CheckedOperandAccess::Direct
     };
@@ -130,16 +142,31 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
     if matches!(access, CheckedOperandAccess::BytesLiteral { .. }) && value != CheckedTextInput::Other {
         return Err("byte literal native operand carries another source".into());
     }
+    if matches!(access, CheckedOperandAccess::IndexedField { .. }) {
+        use internal_models_native::namespace_nominal_records::CloneReceiverStep;
+        if !is_local
+            || !fields.is_empty()
+            || !matches!(indexed_field.last(), Some(CloneReceiverStep::Field(_)))
+            || !indexed_field
+                .iter()
+                .any(|step| matches!(step, CloneReceiverStep::Index(_)))
+        {
+            return Err("invalid namespace indexed field operand".into());
+        }
+    } else if !indexed_field.is_empty() {
+        return Err("unexpected namespace indexed field projection".into());
+    }
     Ok(NativeOperandFacts {
         parameter: usize::restore(parameter)?,
         value,
         fields,
         access,
+        indexed_field,
     })
 }
 
 /// Verify the typed selection before turning it into an independent argument fact.
-fn restore_operand_access(value: Cell) -> Result<CheckedOperandAccess, String> {
+fn restore_operand_access(value: Cell, version: NominalFrameVersion) -> Result<CheckedOperandAccess, String> {
     let Cell::Tuple(fields) = value else {
         return Err("invalid namespace operand selection".into());
     };
@@ -157,6 +184,7 @@ fn restore_operand_access(value: Cell) -> Result<CheckedOperandAccess, String> {
         (1, Some(key), borrowed) => Ok(CheckedOperandAccess::Index { key, borrowed }),
         (2, None, false) => Ok(CheckedOperandAccess::Slice),
         (3, None, nonempty) => Ok(CheckedOperandAccess::BytesLiteral { nonempty }),
+        (4, None, borrowed) if version.has_indexed_fields() => Ok(CheckedOperandAccess::IndexedField { borrowed }),
         _ => Err("invalid namespace operand selection tag".into()),
     }
 }

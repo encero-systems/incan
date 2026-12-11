@@ -66,7 +66,9 @@ pub(crate) fn declare_argument_read(
             }
             CheckedSequenceRead::Index(key)
         }
-        CheckedOperandAccess::Direct | CheckedOperandAccess::BytesLiteral { .. } => {
+        CheckedOperandAccess::Direct
+        | CheckedOperandAccess::BytesLiteral { .. }
+        | CheckedOperandAccess::IndexedField { .. } => {
             return Ok(ArgumentRead::Unselected);
         }
     };

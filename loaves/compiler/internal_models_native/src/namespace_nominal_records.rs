@@ -58,6 +58,7 @@ const PROJECTED_CLONE_FRAME_VERSION: &[u8] = b"NSNT\x20";
 const STATIC_PROJECTION_FRAME_VERSION: &[u8] = b"NSNT\x21";
 const AGGREGATE_SPREAD_FRAME_VERSION: &[u8] = b"NSNT\x22";
 const ENUMERATION_AND_SNAPSHOT_FRAME_VERSION: &[u8] = b"NSNT\x23";
+const INDEXED_FIELDS_FRAME_VERSION: &[u8] = b"NSNT\x24";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -298,6 +299,8 @@ pub struct NativeOperandFacts {
     pub fields: Vec<FrameFieldRead>,
     /// How the checked source selects its stored argument or materializes an exact literal.
     pub access: CheckedOperandAccess,
+    /// Complete indexed field selection in checked source order, or empty for a direct, indexed, or sliced operand.
+    pub indexed_field: Vec<CloneReceiverStep>,
 }
 
 /// The selection from a canonical operand prefix needed by a typed call boundary.
@@ -311,6 +314,11 @@ pub enum CheckedOperandAccess {
         /// Checked source of key or index, when it needs native materialization.
         key: CheckedTextInput,
         /// The checked source can lend this element to a shared argument slot.
+        borrowed: bool,
+    },
+    /// Borrow intermediate elements and select a field from the final loan.
+    IndexedField {
+        /// The checked source may lend the selected field to a matching reference input.
         borrowed: bool,
     },
     /// Materialize a new vector for the checked bounds of a slice.
@@ -454,6 +462,13 @@ pub enum CollectionCallKind {
         right: usize,
         /// One of the checked equality or ordering operations.
         comparison: CheckedComparison,
+    },
+    /// Read a checked indexed field when assigning or returning its selected value.
+    IndexedFieldValue {
+        /// The selected field projection and its source storage.
+        source: NativeOperandFacts,
+        /// Whether the frame's return carrier determines the value contract.
+        returned: bool,
     },
     /// The builtin's written enumeration input, including a literal without a local carrier.
     Enumerate {
@@ -724,6 +739,8 @@ pub enum NominalFrameVersion {
     AggregateSpread,
     /// Additionally admits typed enumeration inputs and checked static snapshot reads.
     EnumerationAndSnapshot,
+    /// Additionally admits shared indexed paths ending at stored fields.
+    IndexedFields,
 }
 
 impl NominalFrameVersion {
@@ -880,6 +897,11 @@ impl NominalFrameVersion {
         self >= Self::EnumerationAndSnapshot
     }
 
+    /// Whether operands can select an indexed field rather than a whole-element read.
+    pub fn has_indexed_fields(self) -> bool {
+        self >= Self::IndexedFields
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -990,6 +1012,7 @@ impl NominalFrameVersion {
                 EnumerationAndSnapshot,
                 "namespace nominal frames with enumeration and static snapshot facts",
             ),
+            Self::IndexedFields => prepared_schema!(IndexedFields, "namespace nominal frames with indexed fields"),
         }
     }
 
@@ -1028,6 +1051,7 @@ impl NominalFrameVersion {
             Self::StaticProjection => STATIC_PROJECTION_FRAME_VERSION,
             Self::AggregateSpread => AGGREGATE_SPREAD_FRAME_VERSION,
             Self::EnumerationAndSnapshot => ENUMERATION_AND_SNAPSHOT_FRAME_VERSION,
+            Self::IndexedFields => INDEXED_FIELDS_FRAME_VERSION,
         }
     }
 }
@@ -1048,7 +1072,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(ENUMERATION_AND_SNAPSHOT_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(INDEXED_FIELDS_FRAME_VERSION) {
+        (NominalFrameVersion::IndexedFields, row)
+    } else if let Some(row) = encoded.strip_prefix(ENUMERATION_AND_SNAPSHOT_FRAME_VERSION) {
         (NominalFrameVersion::EnumerationAndSnapshot, row)
     } else if let Some(row) = encoded.strip_prefix(AGGREGATE_SPREAD_FRAME_VERSION) {
         (NominalFrameVersion::AggregateSpread, row)
