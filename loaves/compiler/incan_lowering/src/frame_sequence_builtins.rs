@@ -1,15 +1,19 @@
 //! Declare the native operations of checked sequence builtins and frozen iteration.
 
 use incan_lang::lang::types::collections::CollectionTypeId;
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     Body, BuiltinFnId, CallableTarget, Callee, Operand, Rvalue, Statement, StatementKind,
 };
 use internal_models_native::namespace_nominal_records::{
-    CheckedSequenceBuiltin, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
+    CheckedOperandAccess, CheckedSequenceBuiltin, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
+    FrameFieldRead, NativeOperandFacts,
 };
 
+use crate::enumeration::Enumeration;
 use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
+use crate::frame_native_operands::{checked_operand, declare_retained_operand};
+use crate::frame_runtime::ScalarFormatter;
 use crate::function_frames::FrameSelection;
 use crate::list_iteration::frozen_list_snapshot_declaration;
 use crate::nominal_frames::whole_slot;
@@ -44,6 +48,95 @@ pub(crate) fn checked_sequence_builtin(statement: &Statement) -> Option<Collecti
         start: statement.span.start,
         text_literal: None,
     })
+}
+
+/// Retain the checked enumeration's source and its result slot without selecting executable values.
+pub(crate) fn checked_enumeration(statement: &Statement) -> Option<CollectionCallFacts> {
+    let StatementKind::Call {
+        callee: Callee::Function(CallableTarget::Named(target)),
+        args,
+        destination: Some(destination),
+        ..
+    } = &statement.kind
+    else {
+        return None;
+    };
+    if target.builtin != Some(BuiltinFnId::Enumerate) {
+        return None;
+    }
+    let [argument] = args.as_slice() else { return None };
+    let written = argument.as_one()?;
+    let source = checked_operand(0, written).or_else(|| {
+        let Operand::Place(read) = written else { return None };
+        if read.fact != incan_semantics_core::body_ir::OwnershipFact::Copy {
+            return None;
+        }
+        let slot = read.place.local_id()?.index();
+        Some(NativeOperandFacts {
+            parameter: 0,
+            value: CheckedTextInput::Local { slot, clone: false },
+            fields: checked_collection_fields(&read.place)?,
+            access: CheckedOperandAccess::Direct,
+        })
+    })?;
+    if matches!(
+        source.access,
+        CheckedOperandAccess::Index { .. } | CheckedOperandAccess::Slice
+    ) {
+        return None;
+    }
+    Some(CollectionCallFacts {
+        local: whole_slot(destination)?,
+        kind: CollectionCallKind::Enumerate { source },
+        start: statement.span.start,
+        text_literal: None,
+    })
+}
+
+/// Prepare the native view selected by the exact checked enumeration input.
+pub(crate) fn declare_enumeration(
+    frame: &FrameSelection<'_>,
+    source: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<(), String> {
+    let source_type = match source.value {
+        CheckedTextInput::Literal => PlanType::String,
+        CheckedTextInput::Frozen => PlanType::FrozenStr,
+        CheckedTextInput::Local { slot, .. } => selected_field_type(frame, slot, &source.fields, intrinsics)?,
+        CheckedTextInput::Other if matches!(source.access, CheckedOperandAccess::BytesLiteral { .. }) => {
+            PlanType::List(incan_mir_plan_native::ListLeaf::U8, 1)
+        }
+        CheckedTextInput::Other => return Err("unsupported Body IR checked enumeration operand".into()),
+    };
+    let selected = Enumeration::for_source(&source_type)?;
+    let declaration = selected.declare(span)?;
+    declare_retained_operand(
+        frame,
+        source,
+        &declaration.parameters[0],
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )?;
+    match source_type {
+        PlanType::FrozenStr if matches!(source.value, CheckedTextInput::Local { .. }) => {
+            if let Some(formatter) = ScalarFormatter::for_type(&source_type) {
+                externals.push(formatter.declare(span));
+            }
+        }
+        PlanType::FrozenBytes => externals.push(crate::frame_text_reads::copy_frozen_bytes_declaration(span)),
+        _ => {
+            if let Some(element) = slice_element(&source_type) {
+                externals.push(slice_copy_declaration(&element, span)?);
+            }
+        }
+    }
+    externals.push(declaration);
+    Ok(())
 }
 
 /// Select the copy operation only for a frozen source's polled iterator slot.

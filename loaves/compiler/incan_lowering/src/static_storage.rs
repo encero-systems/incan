@@ -7,7 +7,8 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, Body, BodyIrModule, Constant as SourceConstant, GlobalPlace, GlobalWritePolicy,
-    Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue, StaticInitializer,
+    Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue, StaticDeclaration,
+    StaticInitializer,
 };
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 
@@ -591,6 +592,14 @@ fn static_entry_reader(reader: StaticReader, key: &PlanType, span: &SourceSpan) 
     )
 }
 
+/// Select the cell operation owned directly by this native unit, independently of its operands.
+pub(crate) fn local_cell_snapshot(declaration: &StaticDeclaration, slot: usize) -> Option<CalleeKind> {
+    if linked_static(declaration).is_some() {
+        return None;
+    }
+    Some(CalleeKind::StaticLoad(plan_index(slot)))
+}
+
 /// Load a guarded snapshot; only computed storage enters module initialization before the load.
 fn load_computed_static(builder: &mut Builder, slot: usize, ty: &PlanType, span: &SourceSpan) -> Result<Place, String> {
     if is_computed_static(&builder.program.statics[slot]) {
@@ -621,7 +630,7 @@ fn load_computed_static(builder: &mut Builder, slot: usize, ty: &PlanType, span:
     } else {
         terminate_call(
             builder,
-            CalleeKind::StaticLoad(plan_index(slot)),
+            local_cell_snapshot(declaration, slot).ok_or("missing local static snapshot linkage")?,
             Vec::new(),
             snapshot.clone(),
             span,

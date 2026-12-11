@@ -2,14 +2,14 @@
 
 use incan_mir_plan_native::{
     CalleeKind, Carrier, Constant, ExternalFunction, ListLeaf, Operand, Place, PlanType, Projection, RvalueKind,
-    SourceSpan, TerminatorKind, TupleElement, assign as plan_assign, tuple_element_type,
+    SourceSpan, TerminatorKind, assign as plan_assign, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BuiltinFnId, Constant as SourceConstant, HelperOp, Place as SourcePlace,
 };
 
 use crate::arithmetic_abi::ArithmeticCall;
-use crate::builtins::{ScalarBuiltin, emit_boolean_operator, list_call};
+use crate::builtins::{ScalarBuiltin, emit_boolean_operator};
 use crate::call_arguments::function_argument;
 use crate::callable_values::lower_callable_name;
 use crate::checked_values::scalar_operand;
@@ -27,10 +27,9 @@ use crate::generators::generator_shape;
 use crate::hashed_collections::collection_contains;
 use crate::json_builtins::lower_model_json_builtin;
 use crate::list_methods::{
-    argument_place, argument_value, borrowed_list_argument, call_destination, lower_list_builtin, lower_list_helper,
-    shared_receiver_place,
+    argument_value, borrowed_list_argument, call_destination, lower_list_builtin, lower_list_helper,
 };
-use crate::list_values::{list_borrow, sequence_read_storage, value_operand};
+use crate::list_values::value_operand;
 use crate::lists::{list_element, list_shape, require_list_shape};
 use crate::newtype_hooks::{NewtypeExtract, lower_newtype_hook_result};
 use crate::newtype_sums::lower_newtype_sum_add;
@@ -49,7 +48,7 @@ use crate::slice_inputs::require_viewed_list_shape;
 use crate::strings::text_helper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::text_plan::{format_parts, owned_literal};
-use crate::tuple_iterators::{enumerated_element, zip_call, zip_shape};
+use crate::tuple_iterators::{zip_call, zip_shape};
 use crate::validation_errors::lower_validation_error;
 use incan_semantics_core::body_ir::Operand as SourceOperand;
 
@@ -174,7 +173,7 @@ pub fn lower_builtin(
             lower_file_builtin(builder, builtin, arguments, destination, span)
         }
         BuiltinFnId::Zip => lower_zip_builtin(builder, arguments, destination, span),
-        BuiltinFnId::Enumerate => lower_enumerate_builtin(builder, arguments, destination, span),
+        BuiltinFnId::Enumerate => crate::enumeration::lower_enumerate_builtin(builder, arguments, destination, span),
         BuiltinFnId::Len => lower_list_builtin(builder, arguments, destination, span),
         BuiltinFnId::JsonStringify => lower_model_json_builtin(builder, arguments, destination, span),
         BuiltinFnId::Range => lower_range_builtin(builder, arguments, destination, span),
@@ -714,100 +713,6 @@ fn lower_zip_builtin(
     );
     builder.owned.push(local);
     Ok(())
-}
-
-/// Materialize the checked builtin's zero-based tuple list from admitted list or text inputs.
-fn lower_enumerate_builtin(
-    builder: &mut Builder,
-    arguments: &[ArgumentElement],
-    destination: &Option<SourcePlace>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if arguments.len() != 1 {
-        return Err("invalid Body IR enumerate arity".into());
-    }
-    let source_type = argument_type(builder, arguments, 0, span)?;
-    let text_source = matches!(
-        source_type,
-        PlanType::String | PlanType::StringRef | PlanType::FrozenStr
-    );
-    let byte_source = source_type == PlanType::FrozenBytes
-        || matches!(
-            &source_type,
-            PlanType::List(ListLeaf::U8, 1)
-                | PlanType::ListRef(ListLeaf::U8, 1)
-                | PlanType::ListMutRef(ListLeaf::U8, 1)
-        );
-    let element_type = if text_source {
-        PlanType::String
-    } else if byte_source {
-        PlanType::Int
-    } else {
-        let (leaf, depth) =
-            require_viewed_list_shape(&source_type, "unsupported Body IR enumerate non-list or text source")?;
-        list_element(&leaf, depth)
-    };
-    let element = enumerated_element(&element_type)?;
-    let result = PlanType::List(ListLeaf::Tuple(vec![TupleElement::Int, element]), 1);
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    if place_type(&builder.locals, &output) != result {
-        return Err("unsupported Body IR enumerate checked destination".into());
-    }
-    drop_owned(builder, output.local, span);
-    let local = output.local;
-    if text_source {
-        let reference = text_argument(builder, arguments, 0, span)?;
-        let path = "incan_native_runtime::enumerate_text";
-        external_call(
-            builder,
-            path,
-            vec![PlanType::StringRef],
-            result,
-            vec![reference],
-            output,
-            span,
-        );
-        builder.owned.push(local);
-        return Ok(());
-    }
-    if byte_source {
-        let reference = enumerated_byte_argument(builder, arguments, &source_type, span)?;
-        let path = "incan_native_runtime::enumerate_bytes";
-        let parameters = vec![PlanType::ListRef(ListLeaf::U8, 1)];
-        external_call(builder, path, parameters, result, vec![reference], output, span);
-        builder.owned.push(local);
-        return Ok(());
-    }
-    let receiver = shared_receiver_place(builder, arguments, 0, span)?;
-    let (leaf, depth) = require_viewed_list_shape(&source_type, "unsupported Body IR enumerate source layout")?;
-    let reference = list_borrow(builder, receiver, false, span)?;
-    let parameters = vec![PlanType::ListRef(leaf, depth)];
-    list_call(
-        builder,
-        "enumerate_list",
-        element_type,
-        parameters,
-        result,
-        vec![reference],
-        output,
-        span,
-    );
-    Ok(())
-}
-
-/// Borrow owned byte storage or a literal, materializing only a frozen wrapper's immutable bytes.
-fn enumerated_byte_argument(
-    builder: &mut Builder,
-    arguments: &[ArgumentElement],
-    ty: &PlanType,
-    span: &SourceSpan,
-) -> Result<Operand, String> {
-    if *ty != PlanType::FrozenBytes {
-        return borrowed_list_argument(builder, arguments, 0, false, span);
-    }
-    let source = argument_place(builder, arguments, 0, span)?;
-    let snapshot = sequence_read_storage(builder, source, span)?;
-    list_borrow(builder, snapshot, false, span)
 }
 
 /// Construct a checked builtin `range` value as legacy's lazy integer range, rejecting a zero step now.

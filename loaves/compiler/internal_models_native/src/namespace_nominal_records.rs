@@ -57,6 +57,7 @@ const CARRIER_WRITE_FRAME_VERSION: &[u8] = b"NSNT\x1f";
 const PROJECTED_CLONE_FRAME_VERSION: &[u8] = b"NSNT\x20";
 const STATIC_PROJECTION_FRAME_VERSION: &[u8] = b"NSNT\x21";
 const AGGREGATE_SPREAD_FRAME_VERSION: &[u8] = b"NSNT\x22";
+const ENUMERATION_AND_SNAPSHOT_FRAME_VERSION: &[u8] = b"NSNT\x23";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -133,6 +134,8 @@ pub struct FrameDemandFacts {
     pub owned_clones: Vec<OwnedCloneFacts>,
     /// Methods that use a static storage guard instead of holding a local receiver.
     pub static_methods: Vec<StaticMethodFacts>,
+    /// Whole-cell snapshot reads selected independently of the executable payload.
+    pub static_accesses: Vec<StaticAccessFacts>,
     /// Named Rust constant operands used by this checked body.
     pub rust_items: Vec<String>,
 }
@@ -271,6 +274,17 @@ impl NativeCallFacts {
                 .iter()
                 .any(|operand| operand.access != CheckedOperandAccess::Direct)
     }
+}
+
+/// One checked access to whole persistent storage in the selected native unit.
+#[derive(Debug, PartialEq)]
+pub struct StaticAccessFacts {
+    /// Canonical declaration of the cell.
+    pub storage: CanonicalSymbolId,
+    /// Exact checked storage type used together with the identity.
+    pub storage_type: IncanType,
+    /// Source offset of the checked access.
+    pub start: usize,
 }
 
 /// A checked argument's declared slot and source storage, without its executable expression.
@@ -440,6 +454,11 @@ pub enum CollectionCallKind {
         right: usize,
         /// One of the checked equality or ordering operations.
         comparison: CheckedComparison,
+    },
+    /// The builtin's written enumeration input, including a literal without a local carrier.
+    Enumerate {
+        /// The supplied sequence, selected before materializing its value.
+        source: NativeOperandFacts,
     },
     /// Sort or sum the sequence reached through the checked operand.
     SequenceBuiltin {
@@ -703,6 +722,8 @@ pub enum NominalFrameVersion {
     StaticProjection,
     /// Additionally admits ordered aggregate spreads and independent copies into whole collection slots.
     AggregateSpread,
+    /// Additionally admits typed enumeration inputs and checked static snapshot reads.
+    EnumerationAndSnapshot,
 }
 
 impl NominalFrameVersion {
@@ -849,6 +870,16 @@ impl NominalFrameVersion {
         self >= Self::AggregateSpread
     }
 
+    /// Whether the row can select the checked operand of an enumeration.
+    pub fn has_enumeration(self) -> bool {
+        self >= Self::EnumerationAndSnapshot
+    }
+
+    /// Whether the row retains whole-cell reads.
+    pub fn has_static_accesses(self) -> bool {
+        self >= Self::EnumerationAndSnapshot
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -863,304 +894,102 @@ impl NominalFrameVersion {
         &'static [Description],
         &'static LazyLock<Result<PreparedWireReader, String>>,
     ) {
-        static LEGACY_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::Storage));
-        static FOREIGN_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::Foreign));
-        static METADATA_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::Metadata));
-        static CLOSURE_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::Closure));
-        static NATIVE_CALL_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::NativeCall));
-        static COMPILED_CALL_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::CompiledCall));
-        static COMPILED_METHOD_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::CompiledMethod));
-        static LIST_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::List));
-        static CLONE_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::Clone));
-        static LIST_ITERATOR_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::ListIterator));
-        static LIST_FIELD_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::ListField));
-        static SHARED_CLOSURE_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::SharedClosure));
-        static CONDITIONAL_CLOSURE_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::ConditionalClosure));
-        static DICTIONARY_DEFAULT_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::DictionaryDefault));
-        static COLLECTION_ACCESS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::CollectionAccess));
-        static NATIVE_OPERANDS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::NativeOperands));
-        static SELECTED_EFFECTS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::SelectedEffects));
-        static SEQUENCE_READS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::SequenceReads));
-        static SOURCE_BOUNDARIES_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::SourceBoundaries));
-        static STATIC_METHODS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::StaticMethods));
-        static OPERAND_READS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::OperandReads));
-        static SEQUENCE_OPERATIONS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::SequenceOperations));
-        static OPERAND_PROJECTIONS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::OperandProjections));
-        static CLOSURE_CAPTURES_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::ClosureCaptures));
-        static PROJECTED_READS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::ProjectedReads));
-        static METHOD_ARGUMENTS_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::MethodArguments));
-        static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
-            LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
-        static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &FOREIGN_DESCRIPTIONS,
-                "namespace nominal frames with foreign uses",
-            )
-        });
-        static METADATA_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &METADATA_DESCRIPTIONS,
-                "namespace nominal frames with field tables",
-            )
-        });
-        static CLOSURE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &CLOSURE_DESCRIPTIONS,
-                "namespace nominal frames with closure sites",
-            )
-        });
-        static NATIVE_CALL_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &NATIVE_CALL_DESCRIPTIONS,
-                "namespace nominal frames with native calls",
-            )
-        });
-        static COMPILED_CALL_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &COMPILED_CALL_DESCRIPTIONS,
-                "namespace nominal frames with compiled calls",
-            )
-        });
-        static COMPILED_METHOD_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &COMPILED_METHOD_DESCRIPTIONS,
-                "namespace nominal frames with compiled methods",
-            )
-        });
-        static LIST_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(ROOT, &LIST_DESCRIPTIONS, "namespace nominal frames with list uses")
-        });
-        static CLONE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(ROOT, &CLONE_DESCRIPTIONS, "namespace nominal frames with clone uses")
-        });
-        static LIST_ITERATOR_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &LIST_ITERATOR_DESCRIPTIONS,
-                "namespace nominal frames with consuming list iterators",
-            )
-        });
-        static LIST_FIELD_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &LIST_FIELD_DESCRIPTIONS,
-                "namespace nominal frames with checked list fields",
-            )
-        });
-        static SHARED_CLOSURE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &SHARED_CLOSURE_DESCRIPTIONS,
-                "namespace nominal frames with shared closure captures",
-            )
-        });
-        static CONDITIONAL_CLOSURE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &CONDITIONAL_CLOSURE_DESCRIPTIONS,
-                "namespace nominal frames with conditional closure paths",
-            )
-        });
-        static DICTIONARY_DEFAULT_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &DICTIONARY_DEFAULT_DESCRIPTIONS,
-                "namespace nominal frames with dictionary defaults",
-            )
-        });
-        static COLLECTION_ACCESS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &COLLECTION_ACCESS_DESCRIPTIONS,
-                "namespace nominal frames with checked collection access",
-            )
-        });
-        static NATIVE_OPERANDS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &NATIVE_OPERANDS_DESCRIPTIONS,
-                "namespace nominal frames with checked native operands",
-            )
-        });
-        static SELECTED_EFFECTS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &SELECTED_EFFECTS_DESCRIPTIONS,
-                "namespace nominal frames with checked native effects",
-            )
-        });
-        static SEQUENCE_READS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &SEQUENCE_READS_DESCRIPTIONS,
-                "namespace nominal frames with checked sequence reads",
-            )
-        });
-        static SOURCE_BOUNDARIES_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &SOURCE_BOUNDARIES_DESCRIPTIONS,
-                "namespace nominal frames with checked source boundaries",
-            )
-        });
-        static STATIC_METHODS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &STATIC_METHODS_DESCRIPTIONS,
-                "namespace nominal frames with checked static method guards",
-            )
-        });
-        static OPERAND_READS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &OPERAND_READS_DESCRIPTIONS,
-                "namespace nominal frames with checked operand reads",
-            )
-        });
-        static SEQUENCE_OPERATIONS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &SEQUENCE_OPERATIONS_DESCRIPTIONS,
-                "namespace nominal frames with checked sequence operations",
-            )
-        });
-        static OPERAND_PROJECTIONS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &OPERAND_PROJECTIONS_DESCRIPTIONS,
-                "namespace nominal frames with checked operand projections",
-            )
-        });
-        static CLOSURE_CAPTURES_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &CLOSURE_CAPTURES_DESCRIPTIONS,
-                "namespace nominal frames with checked closure captures",
-            )
-        });
-        static PROJECTED_READS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &PROJECTED_READS_DESCRIPTIONS,
-                "namespace nominal frames with checked indexed aliases",
-            )
-        });
-        static METHOD_ARGUMENTS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &METHOD_ARGUMENTS_DESCRIPTIONS,
-                "namespace nominal frames with checked method operands",
-            )
-        });
-        static TYPED_RUNTIME_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::TypedRuntime));
-        static TYPED_RUNTIME_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &TYPED_RUNTIME_DESCRIPTIONS,
-                "namespace nominal frames with checked runtime carriers",
-            )
-        });
-        static CARRIER_WRITE_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::CarrierWrite));
-        static CARRIER_WRITE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &CARRIER_WRITE_DESCRIPTIONS,
-                "namespace nominal frames with checked carrier payload construction",
-            )
-        });
-        static PROJECTED_CLONE_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::ProjectedClone));
-        static PROJECTED_CLONE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &PROJECTED_CLONE_DESCRIPTIONS,
-                "namespace nominal frames with checked projected Clone calls",
-            )
-        });
-        static STATIC_PROJECTION_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::StaticProjection));
-        static STATIC_PROJECTION_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &STATIC_PROJECTION_DESCRIPTIONS,
-                "namespace nominal frames with checked static field methods",
-            )
-        });
-        static AGGREGATE_SPREAD_DESCRIPTIONS: LazyLock<Vec<Description>> =
-            LazyLock::new(|| descriptions(NominalFrameVersion::AggregateSpread));
-        static AGGREGATE_SPREAD_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-            PreparedWireReader::create(
-                ROOT,
-                &AGGREGATE_SPREAD_DESCRIPTIONS,
-                "namespace nominal frames with checked aggregate spreads",
-            )
-        });
+        macro_rules! prepared_schema {
+            ($version:ident, $label:literal $(,)?) => {{
+                static DESCRIPTIONS: LazyLock<Vec<Description>> =
+                    LazyLock::new(|| descriptions(NominalFrameVersion::$version));
+                static READER: LazyLock<Result<PreparedWireReader, String>> =
+                    LazyLock::new(|| PreparedWireReader::create(ROOT, &DESCRIPTIONS, $label));
+                (&DESCRIPTIONS, &READER)
+            }};
+        }
         match self {
-            Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
-            Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
-            Self::Metadata => (&METADATA_DESCRIPTIONS, &METADATA_READER),
-            Self::Closure => (&CLOSURE_DESCRIPTIONS, &CLOSURE_READER),
-            Self::NativeCall => (&NATIVE_CALL_DESCRIPTIONS, &NATIVE_CALL_READER),
-            Self::CompiledCall => (&COMPILED_CALL_DESCRIPTIONS, &COMPILED_CALL_READER),
-            Self::CompiledMethod => (&COMPILED_METHOD_DESCRIPTIONS, &COMPILED_METHOD_READER),
-            Self::List => (&LIST_DESCRIPTIONS, &LIST_READER),
-            Self::Clone => (&CLONE_DESCRIPTIONS, &CLONE_READER),
-            Self::ListIterator => (&LIST_ITERATOR_DESCRIPTIONS, &LIST_ITERATOR_READER),
-            Self::ListField => (&LIST_FIELD_DESCRIPTIONS, &LIST_FIELD_READER),
-            Self::SharedClosure => (&SHARED_CLOSURE_DESCRIPTIONS, &SHARED_CLOSURE_READER),
-            Self::ConditionalClosure => (&CONDITIONAL_CLOSURE_DESCRIPTIONS, &CONDITIONAL_CLOSURE_READER),
-            Self::DictionaryDefault => (&DICTIONARY_DEFAULT_DESCRIPTIONS, &DICTIONARY_DEFAULT_READER),
-            Self::CollectionAccess => (&COLLECTION_ACCESS_DESCRIPTIONS, &COLLECTION_ACCESS_READER),
-            Self::NativeOperands => (&NATIVE_OPERANDS_DESCRIPTIONS, &NATIVE_OPERANDS_READER),
-            Self::SelectedEffects => (&SELECTED_EFFECTS_DESCRIPTIONS, &SELECTED_EFFECTS_READER),
-            Self::SequenceReads => (&SEQUENCE_READS_DESCRIPTIONS, &SEQUENCE_READS_READER),
-            Self::SourceBoundaries => (&SOURCE_BOUNDARIES_DESCRIPTIONS, &SOURCE_BOUNDARIES_READER),
-            Self::StaticMethods => (&STATIC_METHODS_DESCRIPTIONS, &STATIC_METHODS_READER),
-            Self::OperandReads => (&OPERAND_READS_DESCRIPTIONS, &OPERAND_READS_READER),
-            Self::SequenceOperations => (&SEQUENCE_OPERATIONS_DESCRIPTIONS, &SEQUENCE_OPERATIONS_READER),
-            Self::OperandProjections => (&OPERAND_PROJECTIONS_DESCRIPTIONS, &OPERAND_PROJECTIONS_READER),
-            Self::ClosureCaptures => (&CLOSURE_CAPTURES_DESCRIPTIONS, &CLOSURE_CAPTURES_READER),
-            Self::ProjectedReads => (&PROJECTED_READS_DESCRIPTIONS, &PROJECTED_READS_READER),
-            Self::MethodArguments => (&METHOD_ARGUMENTS_DESCRIPTIONS, &METHOD_ARGUMENTS_READER),
-            Self::TypedRuntime => (&TYPED_RUNTIME_DESCRIPTIONS, &TYPED_RUNTIME_READER),
-            Self::CarrierWrite => (&CARRIER_WRITE_DESCRIPTIONS, &CARRIER_WRITE_READER),
-            Self::ProjectedClone => (&PROJECTED_CLONE_DESCRIPTIONS, &PROJECTED_CLONE_READER),
-            Self::StaticProjection => (&STATIC_PROJECTION_DESCRIPTIONS, &STATIC_PROJECTION_READER),
-            Self::AggregateSpread => (&AGGREGATE_SPREAD_DESCRIPTIONS, &AGGREGATE_SPREAD_READER),
+            Self::Storage => prepared_schema!(Storage, "namespace nominal frames"),
+            Self::Foreign => prepared_schema!(Foreign, "namespace nominal frames with foreign uses"),
+            Self::Metadata => prepared_schema!(Metadata, "namespace nominal frames with field tables"),
+            Self::Closure => prepared_schema!(Closure, "namespace nominal frames with closure sites"),
+            Self::NativeCall => prepared_schema!(NativeCall, "namespace nominal frames with native calls"),
+            Self::CompiledCall => prepared_schema!(CompiledCall, "namespace nominal frames with compiled calls"),
+            Self::CompiledMethod => prepared_schema!(CompiledMethod, "namespace nominal frames with compiled methods"),
+            Self::List => prepared_schema!(List, "namespace nominal frames with list uses"),
+            Self::Clone => prepared_schema!(Clone, "namespace nominal frames with clone uses"),
+            Self::ListIterator => {
+                prepared_schema!(ListIterator, "namespace nominal frames with consuming list iterators")
+            }
+            Self::ListField => prepared_schema!(ListField, "namespace nominal frames with checked list fields"),
+            Self::SharedClosure => {
+                prepared_schema!(SharedClosure, "namespace nominal frames with shared closure captures")
+            }
+            Self::ConditionalClosure => prepared_schema!(
+                ConditionalClosure,
+                "namespace nominal frames with conditional closure paths"
+            ),
+            Self::DictionaryDefault => {
+                prepared_schema!(DictionaryDefault, "namespace nominal frames with dictionary defaults")
+            }
+            Self::CollectionAccess => prepared_schema!(
+                CollectionAccess,
+                "namespace nominal frames with checked collection access"
+            ),
+            Self::NativeOperands => {
+                prepared_schema!(NativeOperands, "namespace nominal frames with checked native operands")
+            }
+            Self::SelectedEffects => {
+                prepared_schema!(SelectedEffects, "namespace nominal frames with checked native effects")
+            }
+            Self::SequenceReads => {
+                prepared_schema!(SequenceReads, "namespace nominal frames with checked sequence reads")
+            }
+            Self::SourceBoundaries => prepared_schema!(
+                SourceBoundaries,
+                "namespace nominal frames with checked source boundaries"
+            ),
+            Self::StaticMethods => prepared_schema!(
+                StaticMethods,
+                "namespace nominal frames with checked static method guards"
+            ),
+            Self::OperandReads => prepared_schema!(OperandReads, "namespace nominal frames with checked operand reads"),
+            Self::SequenceOperations => prepared_schema!(
+                SequenceOperations,
+                "namespace nominal frames with checked sequence operations"
+            ),
+            Self::OperandProjections => prepared_schema!(
+                OperandProjections,
+                "namespace nominal frames with checked operand projections"
+            ),
+            Self::ClosureCaptures => prepared_schema!(
+                ClosureCaptures,
+                "namespace nominal frames with checked closure captures"
+            ),
+            Self::ProjectedReads => {
+                prepared_schema!(ProjectedReads, "namespace nominal frames with checked indexed aliases")
+            }
+            Self::MethodArguments => {
+                prepared_schema!(MethodArguments, "namespace nominal frames with checked method operands")
+            }
+            Self::TypedRuntime => {
+                prepared_schema!(TypedRuntime, "namespace nominal frames with checked runtime carriers")
+            }
+            Self::CarrierWrite => prepared_schema!(
+                CarrierWrite,
+                "namespace nominal frames with checked carrier payload construction"
+            ),
+            Self::ProjectedClone => prepared_schema!(
+                ProjectedClone,
+                "namespace nominal frames with checked projected Clone calls"
+            ),
+            Self::StaticProjection => prepared_schema!(
+                StaticProjection,
+                "namespace nominal frames with checked static field methods"
+            ),
+            Self::AggregateSpread => prepared_schema!(
+                AggregateSpread,
+                "namespace nominal frames with checked aggregate spreads"
+            ),
+            Self::EnumerationAndSnapshot => prepared_schema!(
+                EnumerationAndSnapshot,
+                "namespace nominal frames with enumeration and static snapshot facts",
+            ),
         }
     }
 
@@ -1198,6 +1027,7 @@ impl NominalFrameVersion {
             Self::ProjectedClone => PROJECTED_CLONE_FRAME_VERSION,
             Self::StaticProjection => STATIC_PROJECTION_FRAME_VERSION,
             Self::AggregateSpread => AGGREGATE_SPREAD_FRAME_VERSION,
+            Self::EnumerationAndSnapshot => ENUMERATION_AND_SNAPSHOT_FRAME_VERSION,
         }
     }
 }
@@ -1218,7 +1048,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(AGGREGATE_SPREAD_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(ENUMERATION_AND_SNAPSHOT_FRAME_VERSION) {
+        (NominalFrameVersion::EnumerationAndSnapshot, row)
+    } else if let Some(row) = encoded.strip_prefix(AGGREGATE_SPREAD_FRAME_VERSION) {
         (NominalFrameVersion::AggregateSpread, row)
     } else if let Some(row) = encoded.strip_prefix(STATIC_PROJECTION_FRAME_VERSION) {
         (NominalFrameVersion::StaticProjection, row)

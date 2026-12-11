@@ -179,8 +179,10 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::CarrierWrite
         | NominalFrameVersion::ProjectedClone
         | NominalFrameVersion::StaticProjection
-        | NominalFrameVersion::AggregateSpread => (
+        | NominalFrameVersion::AggregateSpread
+        | NominalFrameVersion::EnumerationAndSnapshot => (
             match selected {
+                NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",
                 NominalFrameVersion::StaticProjection => "incan.compiler.namespace-nominal-frames/33",
                 NominalFrameVersion::ProjectedClone => "incan.compiler.namespace-nominal-frames/32",
@@ -198,7 +200,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 _ => "incan.compiler.namespace-nominal-frames/20",
             },
             format!(
-                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}{}",
+                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}{}{}",
                 if selected.has_sequence_reads() {
                     format!(",{owned_clones}")
                 } else {
@@ -211,6 +213,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 },
                 if selected.has_operand_reads() {
                     ",list<string>"
+                } else {
+                    ""
+                },
+                if selected.has_static_accesses() {
+                    ",list<tuple<string,enum@b0e0f36c4c22,u64>>"
                 } else {
                     ""
                 },

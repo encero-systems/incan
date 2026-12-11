@@ -50,6 +50,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::ClonePlace(_) => 9,
         CollectionCallKind::HashLiteral { .. } => 10,
         CollectionCallKind::SpreadLiteral { .. } => 38,
+        CollectionCallKind::Enumerate { .. } => 39,
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
         CollectionCallKind::Method(ref method) => match method.method {
@@ -176,7 +177,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     }
     if version.has_carrier_write() {
         let payload = match &call.kind {
-            CollectionCallKind::CarrierWrite { payload, .. } => {
+            CollectionCallKind::Enumerate { source: payload } | CollectionCallKind::CarrierWrite { payload, .. } => {
                 Cell::Some(Box::new(native_calls::project_native_operand(payload, version)))
             }
             _ => Cell::None,
@@ -409,6 +410,13 @@ pub(super) fn restore_collection_call(
                 fields: std::mem::take(&mut selectors),
                 entries: std::mem::take(&mut entries),
             }
+        }
+        39 if version.has_enumeration() => {
+            let source = payload.take().ok_or("missing namespace enumeration operand")?;
+            if source.parameter != 0 {
+                return Err("invalid namespace enumeration operand".into());
+            }
+            CollectionCallKind::Enumerate { source }
         }
         _ => return Err("unknown namespace list operation".into()),
     };

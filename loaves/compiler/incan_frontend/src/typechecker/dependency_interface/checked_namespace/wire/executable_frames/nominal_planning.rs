@@ -29,7 +29,7 @@ mod spread_entries;
 
 #[path = "nominal_static_methods.rs"]
 mod static_methods;
-use static_methods::{project_static_method, restore_static_method};
+use static_methods::{project_static_access, project_static_method, restore_static_access, restore_static_method};
 
 #[path = "nominal_clone_calls.rs"]
 mod clone_calls;
@@ -43,6 +43,15 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        !frame.demands.static_accesses.is_empty()
+            || frame
+                .demands
+                .collection_calls
+                .iter()
+                .any(|call| matches!(call.kind, CollectionCallKind::Enumerate { .. }))
+    }) {
+        NominalFrameVersion::EnumerationAndSnapshot
+    } else if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(call.kind, CollectionCallKind::SpreadLiteral { .. })
                 || matches!(&call.kind, CollectionCallKind::StoreField { fields, .. } if fields.is_empty())
@@ -386,6 +395,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(call.kind, CollectionCallKind::Compare { right, .. } if invalid(right))
                 || matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
                     if entries.iter().flat_map(|entry| entry.operands()).any(invalid_operand))
+                || matches!(&call.kind, CollectionCallKind::Enumerate { source } if invalid_operand(source))
                 || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. } if invalid_operand(payload))
                 || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
                     matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot)))
@@ -534,6 +544,11 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
     }
     if version.has_operand_reads() {
         fields.push(String::project_list(&demands.rust_items));
+    }
+    if version.has_static_accesses() {
+        fields.push(Cell::List(
+            demands.static_accesses.iter().map(project_static_access).collect(),
+        ));
     }
     Ok(Cell::Tuple(fields))
 }
@@ -685,6 +700,17 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let static_accesses = if version.has_static_accesses() {
+        let Some(Cell::List(accesses)) = fields.pop() else {
+            return Err("invalid namespace static access list".into());
+        };
+        accesses
+            .into_iter()
+            .map(restore_static_access)
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     let rust_items = if version.has_operand_reads() {
         let paths = String::restore_list(fields.pop().ok_or("missing namespace Rust item list")?)?;
         if paths
@@ -826,6 +852,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         formats,
         owned_clones,
         static_methods,
+        static_accesses,
         rust_items,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
@@ -970,6 +997,7 @@ mod tests {
                 formats: Vec::new(),
                 owned_clones: Vec::new(),
                 static_methods: Vec::new(),
+                static_accesses: Vec::new(),
                 rust_items: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],

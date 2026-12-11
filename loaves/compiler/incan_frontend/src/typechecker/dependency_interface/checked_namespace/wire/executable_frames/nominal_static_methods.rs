@@ -2,7 +2,7 @@
 
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    NominalFrameVersion, StaticMethodFacts, StaticReceiverProjection,
+    NominalFrameVersion, StaticAccessFacts, StaticMethodFacts, StaticReceiverProjection,
 };
 
 use super::{Cell, Project, closure_sites, collections, restore_identity};
@@ -99,5 +99,38 @@ fn restore_projection(value: Cell, version: NominalFrameVersion) -> Result<Stati
             .into_iter()
             .map(|row| closure_sites::restore_closure_branch(row, version))
             .collect::<Result<_, _>>()?,
+    })
+}
+
+/// Keep one whole-cell access's identity and checked type independently of the executable value it reads.
+pub(super) fn project_static_access(access: &StaticAccessFacts) -> Cell {
+    Cell::Tuple(vec![
+        encode_incan_symbol_identity(&access.storage).project(),
+        access.storage_type.project(),
+        access.start.project(),
+    ])
+}
+
+/// Admit only a canonical checked cell selected by a read.
+pub(super) fn restore_static_access(value: Cell) -> Result<StaticAccessFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace static access".into());
+    };
+    let [storage, storage_type, start] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace static access fields")?;
+    let storage = restore_identity(&String::restore(storage)?)?;
+    if !matches!(storage.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+        || !matches!(
+            storage.kind,
+            SemanticSourceTargetKind::Static | SemanticSourceTargetKind::Const
+        )
+    {
+        return Err("invalid namespace static access identity".into());
+    }
+    Ok(StaticAccessFacts {
+        storage,
+        storage_type: IncanType::restore(storage_type)?,
+        start: usize::restore(start)?,
     })
 }

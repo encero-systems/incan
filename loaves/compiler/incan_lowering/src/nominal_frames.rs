@@ -136,6 +136,7 @@ pub(crate) fn visit_runtime_calls<'a>(
         body,
         None,
         &FrameStorageFacts::default(),
+        None,
         |input, start| {
             if let DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) = input {
                 visit(path, start);
@@ -193,6 +194,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     OwnedClone(OwnedCloneFacts),
     /// Checked borrower of a whole static model's native guard.
     StaticMethod(StaticMethodFacts),
+    /// Whole checked static snapshot read.
+    StaticAccess(internal_models_native::namespace_nominal_records::StaticAccessFacts),
     /// Path of one directly selected, named Rust constant operand.
     RustItem(&'a str),
 }
@@ -203,6 +206,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
     body: &'a Body,
     generator: Option<bool>,
     storage: &FrameStorageFacts,
+    statics: Option<&[incan_semantics_core::body_ir::StaticDeclaration]>,
     mut visit: impl FnMut(DeclaredFrameInput<'a>, usize),
     reached: Option<&'visit mut StatementSites<'a, 'visit>>,
 ) {
@@ -231,6 +235,11 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                     visit(DeclaredFrameInput::OwnedClone(clone), start);
                 });
             }
+            if let Some(statics) = statics {
+                crate::frame_static_access::visit_checked_accesses(statement, statics, |access| {
+                    visit(DeclaredFrameInput::StaticAccess(access), start);
+                });
+            }
             if let Some(method) = crate::frame_collection_methods::checked_collection_method(statement) {
                 visit(DeclaredFrameInput::Collection(method), start);
             }
@@ -243,7 +252,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             if let Some(comparison) = crate::frame_comparisons::checked_comparison(body, statement) {
                 visit(DeclaredFrameInput::Collection(comparison), start);
             }
-            if let Some(builtin) = crate::frame_sequence_builtins::checked_sequence_builtin(statement) {
+            if let Some(builtin) = crate::frame_sequence_builtins::checked_sequence_builtin(statement)
+                .or_else(|| crate::frame_sequence_builtins::checked_enumeration(statement))
+            {
                 visit(DeclaredFrameInput::Collection(builtin), start);
             }
             if let Some((path, local, finite)) = crate::frame_typed_runtime::checked_arithmetic(body, statement) {
@@ -547,6 +558,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut clone_calls = Vec::new();
             let mut formats = Vec::new();
             let mut owned_clones = Vec::new();
+            let mut static_accesses = Vec::new();
             let mut static_methods = Vec::new();
             let mut rust_items = Vec::new();
             let mut external_order = Vec::new();
@@ -586,6 +598,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 body,
                 Some(generator),
                 &storage,
+                Some(&module.static_declarations),
                 |input, start| match input {
                     DeclaredFrameInput::Runtime(path) | DeclaredFrameInput::TypedRuntime(path, _) => {
                         let local = match input {
@@ -615,6 +628,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         owned_clones.push(clone);
                     }
                     DeclaredFrameInput::StaticMethod(call) => static_methods.push(call),
+                    DeclaredFrameInput::StaticAccess(access) => static_accesses.push(access),
                     DeclaredFrameInput::RustItem(path) => {
                         if !rust_items.iter().any(|item| item == path) {
                             rust_items.push(path.to_owned());
@@ -672,6 +686,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     formats,
                     owned_clones,
                     static_methods,
+                    static_accesses,
                     rust_items,
                     external_order,
                     storage,

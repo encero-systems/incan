@@ -279,6 +279,14 @@ impl FrameSelection<'_> {
             for format in &facts.formats {
                 retain(FrameNativeUse::Format(format), format.start, &mut dependencies)?;
             }
+            for access in &facts.static_accesses {
+                if let Some(kind) = crate::frame_static_access::declare_access(self, access)? {
+                    dependencies.calls.push(Callee {
+                        kind,
+                        span: location(access.start),
+                    });
+                }
+            }
             for call in &facts.static_methods {
                 retain(FrameNativeUse::StaticMethod(call), call.start, &mut dependencies)?;
             }
@@ -301,6 +309,7 @@ impl FrameSelection<'_> {
                 self.body,
                 Some(generator),
                 storage,
+                Some(&self.program.statics),
                 |input, start| {
                     if selected.is_err() {
                         return;
@@ -336,6 +345,16 @@ impl FrameSelection<'_> {
                         }
                         DeclaredFrameInput::Constructor(call) => {
                             self.declare_native_call(&call, intrinsics, location(start), &mut dependencies)
+                        }
+                        DeclaredFrameInput::StaticAccess(access) => {
+                            crate::frame_static_access::declare_access(self, &access).map(|kind| {
+                                if let Some(kind) = kind {
+                                    dependencies.calls.push(Callee {
+                                        kind,
+                                        span: location(access.start),
+                                    });
+                                }
+                            })
                         }
                         DeclaredFrameInput::StaticMethod(call) => {
                             retain(FrameNativeUse::StaticMethod(&call), call.start, &mut dependencies)

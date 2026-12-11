@@ -72,6 +72,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def spread_list(values: List[int]) -> List[int]:\n    return [1, *values, 2]\n\n",
         "pub def spread_set(values: List[int]) -> Set[int]:\n    return set(values)\n\n",
         "pub def spread_dict(values: Dict[int, bool]) -> Dict[int, bool]:\n    return {1: True, **values}\n\n",
+        "pub def enumerate_text() -> int:\n    return len(enumerate(\"éa\"))\n\n",
+        "pub def enumerate_bytes() -> int:\n    return len(enumerate(b\"ab\"))\n\n",
+        "pub def enumerate_numbers(values: List[u16]) -> int:\n    return len(enumerate(values))\n\n",
         "pub def match_map(result: Result[Dict[int, str], bool]) -> int:\n    mut count = 0\n",
         "    match result:\n        Ok(entries) =>\n            count = len(entries)\n        Err(_) => pass\n",
         "    if result.is_ok():\n        return count\n    return 0\n\n",
@@ -107,9 +110,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    if enabled:\n        return COUNTER_ROOT.counter.current()\n    return 0\n",
         "\nenum Level(str):\n    LOW = \"low\"\n    HIGH = \"high\"\n",
         "    pub def rank(self) -> int:\n        return 2\n",
-        "\nmodel Settings:\n    pub level: Level\n",
+        "\n@derive(Clone)\nmodel Settings:\n    pub level: Level\n",
         "static SETTINGS: Settings = Settings(level=Level.HIGH)\n",
         "pub def guarded_projected_enum() -> int:\n    return SETTINGS.level.rank()\n",
+        "def selected_settings(settings: Settings) -> int:\n    return settings.level.rank()\n",
+        "pub def snapshot_settings() -> int:\n    return selected_settings(SETTINGS)\n",
         "\nclass Slot[T]:\n    pub value: T\n\n",
         "    pub def current(self) -> T:\n        return self.value\n\n",
         "static SLOT: Slot[int] = Slot(value=7)\n",
@@ -223,6 +228,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "incan_native_runtime::extend_list",
         "incan_native_runtime::extend_list_set",
         "incan_native_runtime::extend_dict",
+        "incan_native_runtime::enumerate_text",
+        "incan_native_runtime::enumerate_bytes",
+        "incan_native_runtime::enumerate_list",
     ] {
         let expected = placed
             .externals
@@ -331,6 +339,31 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     let signatures = (0..checked.owners().len())
         .map(|position| checked.signature(position))
         .collect::<Result<Vec<_>, _>>()?;
+    let snapshot_line = SOURCE
+        .lines()
+        .position(|line| line.contains("return selected_settings(SETTINGS)"))
+        .ok_or("missing selected static snapshot fixture")?;
+    let snapshot_line = i64::try_from(snapshot_line)? + 1;
+    let snapshot = placed
+        .functions
+        .iter()
+        .flat_map(|function| function.native_uses())
+        .find_map(|effect| match effect {
+            incan_mir_plan_native::NativeBodyUse::Call(callee)
+                if matches!(callee.kind, incan_mir_plan_native::CalleeKind::StaticLoad(_))
+                    && callee.span.line == snapshot_line =>
+            {
+                Some(&callee.kind)
+            }
+            _ => None,
+        })
+        .ok_or("fixture did not select a whole static snapshot")?;
+    assert!(signatures.iter().any(|signature| {
+        signature
+            .native_effects
+            .iter()
+            .any(|declared| &declared.kind == snapshot && declared.span.line == snapshot_line)
+    }));
     let helpers = placed
         .functions
         .iter()

@@ -370,6 +370,11 @@ pub(crate) fn declare_collection_call(
                 externals,
             );
         }
+        CollectionCallKind::Enumerate { source } => {
+            return crate::frame_sequence_builtins::declare_enumeration(
+                frame, source, intrinsics, span, externals, effects,
+            );
+        }
         CollectionCallKind::SequenceBuiltin { fields, builtin } => {
             return crate::frame_sequence_builtins::declare_sequence_builtin(
                 frame,
