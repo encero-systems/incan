@@ -13,7 +13,7 @@ from bakery_roots import register_root
 from callable_products import rust_record_context, select_graph_rust_facts
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import decode_record_key
-from core_process import capture_compiler
+from core_process import CompilerOutput, capture_compiler
 from files import json_text, parse_json, read
 from graph_queries import nested
 from home_paths import bakery
@@ -250,16 +250,7 @@ def extract_records(
         + captured_source_arguments(toolchain) + native_options,
     )
     command.env_remove("RUSTC_BOOTSTRAP")
-    output = match macros:
-        Some(selection) =>
-            project = Path(unit.project_root)
-            settings = {"CARGO_MANIFEST_DIR": project.0}
-            reads = unit_compiler_reads(unit, toolchain, description)?
-            capture_selected_macro_compiler(
-                command, toolchain.driver, ["--out-dir", staged.0], settings, project, unit.package,
-                toolchain, selection, reads, Some(staged.joinpath(MACRO_COMPILER_RECEIPT)),
-            )?
-        None => capture_compiler(command).map_err((error) => f"cannot prepare Rust records: {error}")?
+    output = capture_record_extractor(command, unit, toolchain, description, staged, macros)?
     if not output.terminal.succeeded():
         return Err(decoded(output.stderr))
     if let Some(inputs) = macro_inputs:
@@ -267,6 +258,22 @@ def extract_records(
             return Err("procedural macro inputs changed while extracting Rust records")
     description.unlink().map_err((error) => error.message())?
     return seal(store, identity, staged, "rust-records", "rust-records", [], "bounded Rust declarations")
+
+
+def capture_record_extractor(
+    mut command: BorrowedMut[Command], unit: UnitDescription, toolchain: Toolchain, description: Path, staged: Path,
+    macros: Option[MacroArtifacts],
+) -> Result[CompilerOutput, str]:
+    """Keep the original foreground terminal and confine a record extraction that can load a native macro."""
+    if let Some(selection) = macros:
+        project = Path(unit.project_root)
+        settings = {"CARGO_MANIFEST_DIR": project.0}
+        reads = unit_compiler_reads(unit, toolchain, description)?
+        return capture_selected_macro_compiler(
+            command, toolchain.driver, ["--out-dir", staged.0], settings, project, unit.package,
+            toolchain, selection, reads, Some(staged.joinpath(MACRO_COMPILER_RECEIPT)),
+        )
+    return capture_compiler(command).map_err((error) => f"cannot prepare Rust records: {error}")
 
 
 def required_member(store: Path, fact: Fact, name: str) -> Result[str, str]:
