@@ -243,6 +243,7 @@ pub(crate) fn visit_checked_call_facades(
 pub(crate) fn visit_checked_text_facades(
     body: &Body,
     statement: &incan_semantics_core::body_ir::StatementKind,
+    polls: &[i64],
     mut retain: impl FnMut(&'static str),
 ) {
     use incan_semantics_core::IncanPrimitiveType;
@@ -251,6 +252,18 @@ pub(crate) fn visit_checked_text_facades(
     };
 
     match statement {
+        StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(operand),
+        } if crate::nominal_frames::whole_slot(place).is_some_and(|slot| {
+            polls.contains(&(plan_index(slot) + 1)) && crate::frame_collection_uses::is_text_cursor(body, slot)
+        }) =>
+        {
+            if matches!(operand, Operand::Constant(Constant::Str(_) | Constant::FrozenStr(_))) {
+                retain(FrameRuntimeCall::ConcatText.path());
+            }
+            retain(FrameRuntimeCall::TextItems.path());
+        }
         StatementKind::Assign {
             place,
             rvalue: Rvalue::Use(operand),

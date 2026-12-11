@@ -1,6 +1,6 @@
 //! Declare operand effects at checked source calls and model construction.
 
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{AggregateKind, ArgumentBinding, Rvalue, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::NativeCallFacts;
@@ -70,6 +70,7 @@ pub(crate) fn declare_source_operands(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
 ) -> Result<bool, String> {
     let Some(callee) = frame
         .program
@@ -93,7 +94,7 @@ pub(crate) fn declare_source_operands(
                 intrinsics,
                 frame.file,
             )?;
-            declare_retained_operand(frame, input, &ty, intrinsics, span, externals)?;
+            declare_retained_operand(frame, input, &ty, intrinsics, span, externals, effects)?;
         }
     }
     Ok(true)
@@ -106,6 +107,7 @@ pub(crate) fn declare_constructor_operands(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
 ) -> Result<(), String> {
     let Some(result) = call.result else {
         return Err("checked constructor lost its result slot".into());
@@ -135,7 +137,7 @@ pub(crate) fn declare_constructor_operands(
             PlanType::Boxed(inner) if inner.len() == 1 => &inner[0],
             other => other,
         };
-        declare_retained_operand(frame, input, expected, intrinsics, span, externals)?;
+        declare_retained_operand(frame, input, expected, intrinsics, span, externals, effects)?;
     }
     Ok(())
 }

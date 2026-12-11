@@ -70,7 +70,14 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "\npub def own_items(items: List[int]) -> Snapshot:\n    return Snapshot(values=items)\n\n",
         "pub def local_items() -> int:\n    items = [1, 2]\n    return sum_items(items)\n\n",
         "pub def split_pair(value: str) -> List[str]:\n    return value.split(\",\")\n\n",
-        "pub def split_words(value: str) -> List[str]:\n    return value.split()\n",
+        "pub def split_words(value: str) -> List[str]:\n    return value.split()\n\n",
+        "pub def count_characters(value: str) -> int:\n",
+        "    mut count = 0\n    for character in value:\n        if character != \" \":\n            count += 1\n",
+        "    return count\n\n",
+        "model Counter:\n    value: int\n\n",
+        "    def current(self) -> int:\n        return self.value\n\n",
+        "static COUNTER: Counter = Counter(value=3)\n\n",
+        "pub def guarded_value() -> int:\n    return COUNTER.current()\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
@@ -85,7 +92,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         recorded_layouts: Arc::new(layouts),
         ..Default::default()
     };
-    let (_, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
+    let (checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
     for path in [
         "[]::len",
         "[]::to_vec",
@@ -99,6 +106,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "incan_native_runtime::insert_dict",
         "incan_native_runtime::split_text",
         "incan_native_runtime::split_default_text",
+        "incan_native_runtime::text_items",
     ] {
         let expected = placed
             .externals
@@ -110,7 +118,30 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             "missing checked declaration for {path}"
         );
     }
-    Ok(())
+    let guard = placed
+        .functions
+        .iter()
+        .flat_map(|function| function.native_uses())
+        .find_map(|effect| match effect {
+            incan_mir_plan_native::NativeBodyUse::Call(callee)
+                if matches!(callee.kind, incan_mir_plan_native::CalleeKind::StaticMethod(..)) =>
+            {
+                Some(&callee.kind)
+            }
+            _ => None,
+        })
+        .ok_or("fixture did not lower a computed static guard")?;
+    for position in 0..checked.owners().len() {
+        if checked
+            .signature(position)?
+            .native_effects
+            .iter()
+            .any(|effect| &effect.kind == guard)
+        {
+            return Ok(());
+        }
+    }
+    Err("checked declarations lost the fixture's computed static guard".into())
 }
 
 /// A newly resolved native facade extends the preserved declaration authority before its checked body opens.

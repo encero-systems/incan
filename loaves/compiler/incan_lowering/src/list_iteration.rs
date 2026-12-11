@@ -17,8 +17,7 @@ use crate::collections::{collection_arguments, is_owned_collection};
 use crate::element_borrows::{mutable_element_place, shared_iteration_place, shared_list_element};
 use crate::element_places::is_element_place;
 use crate::frame::{
-    Builder, drop_owned, exhaust_loop, external_call, forget_owned, literal, place_type, read_place, temporary,
-    value_type,
+    Builder, drop_owned, exhaust_loop, forget_owned, literal, place_type, read_place, temporary, value_type,
 };
 use crate::frozen_key_probes::{
     borrow_dictionary_value, borrow_frozen_receiver, borrow_key_probe, contains_dictionary_key, needs_key_predicate,
@@ -104,15 +103,7 @@ pub fn initialize_text_iterator(
     let items = PlanType::List(ListLeaf::Str, 1);
     builder.locals[table_position(target.local)].ty = items.clone();
     let local = target.local;
-    external_call(
-        builder,
-        "incan_native_runtime::text_items",
-        vec![PlanType::StringRef],
-        items,
-        vec![reference],
-        target,
-        span,
-    );
+    crate::frame_runtime::FrameRuntimeCall::TextItems.emit(builder, vec![reference], target, span);
     builder.owned.push(local);
     let cursor = temporary(builder, PlanType::Int, span);
     builder.emit(plan_assign(

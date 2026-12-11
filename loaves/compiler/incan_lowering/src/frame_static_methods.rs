@@ -1,0 +1,123 @@
+//! Declare direct source methods called through a checked whole static receiver.
+
+use incan_mir_plan_native::{CalleeKind, EnumDeclaration, PlanType};
+use incan_semantics_core::body_ir::{ArgumentElement, Callee, Operand, OwnershipFact};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
+use internal_models_native::namespace_nominal_records::StaticMethodFacts;
+
+use crate::classes::{frame_type, function_name};
+use crate::closures::return_representation;
+use crate::computed_statics::{declared_static_guard, is_computed_static};
+use crate::function_frames::FrameSelection;
+use crate::layout_types::native_source_type;
+use crate::owner_implementations::owner_implementation;
+
+/// Retain a resolved non-virtual method and the exact cell that supplies its checked receiver.
+pub(crate) fn checked_static_method(
+    callee: &Callee,
+    arguments: &[ArgumentElement],
+    start: usize,
+) -> Option<StaticMethodFacts> {
+    let Callee::Method(target) = callee else {
+        return None;
+    };
+    let identity = target.canonical.as_ref()?;
+    if identity.kind != SemanticSourceTargetKind::Method
+        || !matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+        || target.operation.is_some()
+        || target.intrinsic_carrier.is_some()
+        || target.loaf_trait.is_some()
+        || target.native_trait_delegation.is_some()
+        || target.trait_arguments.is_some()
+        || !target.type_args.is_empty()
+    {
+        return None;
+    }
+    let Operand::Place(read) = arguments.first()?.as_one()? else {
+        return None;
+    };
+    if !read.place.projection.is_empty() || !matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow) {
+        return None;
+    }
+    let storage = read.place.global()?;
+    if storage.identity.kind != SemanticSourceTargetKind::Static {
+        return None;
+    }
+    Some(StaticMethodFacts {
+        target: identity.clone(),
+        member: target.name.clone(),
+        storage: storage.identity.clone(),
+        storage_type: storage.ty.clone(),
+        mutable: read.fact == OwnershipFact::MutBorrow,
+        start,
+    })
+}
+
+/// Resolve the same checked receiver, source implementation and guard as the executable uses.
+pub(crate) fn declare_static_method(
+    frame: &FrameSelection<'_>,
+    call: &StaticMethodFacts,
+    intrinsics: &[EnumDeclaration],
+) -> Result<Option<CalleeKind>, String> {
+    let slot = crate::decls::static_slot_for(&frame.program.statics, &call.storage, &call.storage_type)?;
+    let storage = &frame.program.statics[slot];
+    if !is_computed_static(storage) {
+        return Ok(None);
+    }
+    let owner = native_source_type(
+        &frame.program.constructors,
+        &frame.program.nominals,
+        &frame.program.enums,
+        frame.unions,
+        &call.storage_type,
+        intrinsics,
+        frame.file,
+    )?;
+    let PlanType::Model(owner_index, _) = owner else {
+        return Ok(None);
+    };
+    let selected = owner_implementation(frame.module, Some(&call.target), Some(&call.member), None, &owner)?;
+    if selected.adoption.is_some() {
+        return Ok(None);
+    }
+    let Some(method) = frame
+        .program
+        .body_indices
+        .unique(&selected.identity)
+        .and_then(|index| frame.module.bodies.get(index))
+    else {
+        return Ok(None);
+    };
+    let Some(receiver) = method.locals.first() else {
+        return Ok(None);
+    };
+    if !method.type_parameters.is_empty() {
+        return Ok(None);
+    }
+    let ty = frame_type(
+        &frame.program.constructors,
+        &frame.program.nominals,
+        &frame.program.enums,
+        receiver,
+        intrinsics,
+        frame.file,
+    )?;
+    match (ty, call.mutable) {
+        (PlanType::ModelRef(actual, _), false) | (PlanType::ModelMutRef(actual, _), true) if actual == owner_index => {}
+        _ => return Ok(None),
+    }
+    let result = native_source_type(
+        &frame.program.constructors,
+        &frame.program.nominals,
+        &frame.program.enums,
+        frame.unions,
+        &method.return_type,
+        intrinsics,
+        frame.file,
+    )?;
+    if !crate::types::static_method_result_type(&return_representation(method, result)?) {
+        return Ok(None);
+    }
+    let name = function_name(frame.module, method);
+    declared_static_guard(storage, slot, name, call.mutable).map(Some)
+}

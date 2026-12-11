@@ -185,7 +185,16 @@ pub(crate) fn checked_collection_call<'a>(
             protocol,
         } if crate::lists::is_builtin_iteration(protocol) => {
             let cursor = whole_slot(&read.place)?;
-            if taking.contains(&(plan_index(cursor) + 1)) {
+            if is_text_cursor(body, cursor) {
+                (
+                    cursor,
+                    CollectionCallKind::BorrowedCursor {
+                        fields: Vec::new(),
+                        item: whole_slot(destination)?,
+                    },
+                    None,
+                )
+            } else if taking.contains(&(plan_index(cursor) + 1)) {
                 (cursor, CollectionCallKind::IteratorNext, None)
             } else {
                 let source = cursors.get(&cursor)?;
@@ -216,6 +225,17 @@ pub(crate) fn checked_collection_call<'a>(
         kind,
         text_literal,
         start: statement.span.start,
+    })
+}
+
+/// Whether the checked slot is the source-language text that a builtin poll materializes as a string vector.
+pub(crate) fn is_text_cursor(body: &Body, slot: usize) -> bool {
+    body.locals.get(slot).is_some_and(|local| {
+        let ty = match &local.ty {
+            incan_semantics_core::IncanType::Ref(inner) => inner.as_ref(),
+            ty => ty,
+        };
+        *ty == incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str)
     })
 }
 
@@ -522,6 +542,12 @@ fn declare_borrowed_cursor(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
+    if matches!(storage, PlanType::String | PlanType::StringRef) {
+        let characters = PlanType::List(incan_mir_plan_native::ListLeaf::Str, 1);
+        externals.push(CollectionPoll::Length.declare(&characters, span)?);
+        externals.push(CollectionPoll::Item(PlanType::String).declare(&characters, span)?);
+        return Ok(());
+    }
     if let Some(element) = slice_element(&storage) {
         let item_type = selected_local_type(frame, item, intrinsics)?;
         return declare_slice_poll(element, &item_type, span, externals);

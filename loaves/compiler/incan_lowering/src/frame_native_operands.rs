@@ -1,8 +1,8 @@
 //! Declare operand preparation from a retained Rust call's exact signature and checked source storage.
 
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, Operand, OwnershipFact};
-use internal_models_native::namespace_nominal_records::{CheckedTextInput, NativeOperandFacts};
+use internal_models_native::namespace_nominal_records::{CheckedTextInput, NativeOperandFacts, OwnedCloneKind};
 
 use crate::call_arguments::owned_collection;
 use crate::frame_collection_uses::{
@@ -63,12 +63,13 @@ pub(crate) fn declare_native_operands(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
 ) -> Result<(), String> {
     for input in inputs {
         let expected = parameters
             .get(input.parameter)
             .ok_or("checked native operand lost its declared parameter slot")?;
-        declare_retained_operand(frame, input, expected, intrinsics, span, externals)?;
+        declare_retained_operand(frame, input, expected, intrinsics, span, externals, effects)?;
     }
     Ok(())
 }
@@ -81,6 +82,7 @@ pub(crate) fn declare_retained_operand(
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
 ) -> Result<(), String> {
     match input.value {
         CheckedTextInput::Other => Ok(()),
@@ -91,12 +93,31 @@ pub(crate) fn declare_retained_operand(
             if !owned_collection(expected)
                 && !matches!(
                     expected,
-                    PlanType::String | PlanType::StrRef | PlanType::SliceRef(_) | PlanType::SliceMutRef(_)
+                    PlanType::String
+                        | PlanType::StrRef
+                        | PlanType::SliceRef(_)
+                        | PlanType::SliceMutRef(_)
+                        | PlanType::Model(..)
+                        | PlanType::Enum(..)
                 )
             {
                 return Ok(());
             }
             let source = selected_field_type(frame, slot, &input.fields, intrinsics)?;
+            if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
+                && ((clone && source == *expected)
+                    || crate::layout_types::shared_receiver_type(expected.clone()).is_ok_and(|loan| loan == source))
+            {
+                if let Some(kind) =
+                    crate::frame_clone_uses::declare_copy_carrier(frame, source, OwnedCloneKind::Value, span, externals)
+                {
+                    effects.push(Callee {
+                        kind,
+                        span: span.clone(),
+                    });
+                }
+                return Ok(());
+            }
             declare_stored_operand(clone, &source, expected, span, externals)
         }
     }

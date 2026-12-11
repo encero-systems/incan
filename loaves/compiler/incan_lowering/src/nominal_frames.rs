@@ -12,7 +12,8 @@ use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType, Sem
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
     CheckedTextInput, CloneCallFacts, ClosureBranch, CollectionCallFacts, ExternalUseOrder, FrameFormatFacts,
-    FrameMemberRead, FrameMemberReceiver, NativeCallFacts, NominalFrameFacts, OwnedCloneFacts,
+    FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, NativeCallFacts, NominalFrameFacts, OwnedCloneFacts,
+    StaticMethodFacts,
 };
 
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
@@ -128,7 +129,7 @@ pub(crate) fn visit_runtime_calls<'a>(
         declarations,
         body,
         None,
-        &[],
+        &FrameStorageFacts::default(),
         |input, start| {
             if let DeclaredFrameInput::Runtime(path) = input {
                 visit(path, start);
@@ -150,6 +151,8 @@ pub(crate) enum FrameNativeUse<'a> {
     Format(&'a FrameFormatFacts),
     /// An implicit nominal copy selected by a value boundary or pattern binding.
     OwnedClone(&'a OwnedCloneFacts),
+    /// An actual native guard needed by a checked static method.
+    StaticMethod(&'a StaticMethodFacts),
 }
 
 /// Select foreign declarations and metadata only from their exact checked operations.
@@ -180,6 +183,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     Format(FrameFormatFacts),
     /// Stored authority for an implicit copy.
     OwnedClone(OwnedCloneFacts),
+    /// Checked borrower of a whole static model's native guard.
+    StaticMethod(StaticMethodFacts),
 }
 
 /// A checked source visitor whose conditional path lends helper identity without retaining the block.
@@ -196,7 +201,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
     declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
     body: &'a Body,
     generator: Option<bool>,
-    taking: &[i64],
+    storage: &FrameStorageFacts,
     mut visit: impl FnMut(DeclaredFrameInput<'a>, usize),
     reached: Option<&'visit mut StatementSites<'a, 'visit>>,
 ) {
@@ -235,7 +240,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 visit(DeclaredFrameInput::Constructor(constructor), start);
             }
             if let Some(list) =
-                crate::frame_collection_uses::checked_collection_call(body, statement, taking, &mut cursors)
+                crate::frame_collection_uses::checked_collection_call(body, statement, &storage.taking, &mut cursors)
             {
                 visit(DeclaredFrameInput::Collection(list), start);
             }
@@ -246,6 +251,11 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 ..
             } = &statement.kind
             {
+                if !nested_callable
+                    && let Some(method) = crate::frame_static_methods::checked_static_method(callee, args, start)
+                {
+                    visit(DeclaredFrameInput::StaticMethod(method), start);
+                }
                 if let Some(join) =
                     crate::sequence_builtins::TextJoinInput::for_checked_call(body, callee, args, || {
                         *generator.get_or_init(|| body.is_generator())
@@ -301,7 +311,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                         start,
                     );
                 }
-                crate::runtime_calls::visit_checked_text_facades(body, &statement.kind, |path| {
+                crate::runtime_calls::visit_checked_text_facades(body, &statement.kind, &storage.polls, |path| {
                     visit(DeclaredFrameInput::Runtime(path), start);
                 });
             }
@@ -704,6 +714,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut clone_calls = Vec::new();
             let mut formats = Vec::new();
             let mut owned_clones = Vec::new();
+            let mut static_methods = Vec::new();
             let mut external_order = Vec::new();
             let mut last_external_start = None;
             let mut nonlexical_external_order = false;
@@ -740,7 +751,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 |identity| declarations.get(identity).copied().flatten(),
                 body,
                 Some(generator),
-                &storage.taking,
+                &storage,
                 |input, start| match input {
                     DeclaredFrameInput::Runtime(path) => {
                         runtime_calls.push((path.to_owned(), start));
@@ -756,6 +767,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         order_external(ExternalUseOrder::OwnedClone, start);
                         owned_clones.push(clone);
                     }
+                    DeclaredFrameInput::StaticMethod(call) => static_methods.push(call),
                     DeclaredFrameInput::Constructor(call) => {
                         order_external(ExternalUseOrder::Native, start);
                         native_calls.push(call);
@@ -765,7 +777,10 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                             Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), start)),
                             Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
                             Some(
-                                FrameNativeUse::Clone(_) | FrameNativeUse::Format(_) | FrameNativeUse::OwnedClone(_),
+                                FrameNativeUse::Clone(_)
+                                | FrameNativeUse::Format(_)
+                                | FrameNativeUse::OwnedClone(_)
+                                | FrameNativeUse::StaticMethod(_),
                             )
                             | None => {}
                         }
@@ -800,6 +815,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     clone_calls,
                     formats,
                     owned_clones,
+                    static_methods,
                     external_order,
                     storage,
                 },

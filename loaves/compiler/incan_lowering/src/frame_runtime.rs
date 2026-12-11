@@ -9,6 +9,7 @@ pub(crate) const REQUIRE_FINITE_F32: &str = "incan_std_primitives::num::require_
 pub(crate) const CONCAT_TEXT: &str = "incan_std_primitives::strings::str_concat";
 pub(crate) const FORMAT_TEXT: &str = "incan_std_primitives::strings::fstring";
 pub(crate) const CLONE_TEXT: &str = "incan_native_runtime::clone_text";
+pub(crate) const TEXT_ITEMS: &str = "incan_native_runtime::text_items";
 pub(crate) const ASSERT_FAILURE: &str = "incan_native_runtime::assert_failure";
 pub(crate) const VALIDATE_RANGE: &str = "incan_native_runtime::validate_range";
 pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::validate_newtype_constraint";
@@ -85,6 +86,8 @@ pub(crate) enum FrameRuntimeCall {
     ConcatText,
     /// Create owned text from one already retained shared text value.
     CloneText,
+    /// Materialize a checked text cursor's Unicode scalar items.
+    TextItems,
     /// Print the checked entry effect's owned line.
     PrintLine,
     /// Combine literal fragments and already formatted argument values.
@@ -107,6 +110,11 @@ impl FrameRuntimeCall {
             Self::ValidateFloat => (REQUIRE_FINITE_F32, &[PlanType::F32], PlanType::F32),
             Self::ConcatText => (CONCAT_TEXT, &[PlanType::StrRef, PlanType::StrRef], PlanType::String),
             Self::CloneText => (CLONE_TEXT, &[PlanType::StringRef], PlanType::String),
+            Self::TextItems => (
+                TEXT_ITEMS,
+                &[PlanType::StringRef],
+                PlanType::List(incan_mir_plan_native::ListLeaf::Str, 1),
+            ),
             Self::PrintLine => (PRINTLN_TEXT, &[PlanType::String], PlanType::Unit),
             Self::FormatText => (
                 FORMAT_TEXT,
@@ -141,6 +149,7 @@ impl FrameRuntimeCall {
             PRINTLN_TEXT => &[Self::FormatText, Self::PrintLine],
             CONCAT_TEXT => &[Self::ConcatText],
             CLONE_TEXT => &[Self::CloneText],
+            TEXT_ITEMS => &[Self::TextItems],
             FORMAT_TEXT => &[Self::FormatText],
             ASSERT_FAILURE => &[Self::AssertFailure],
             VALIDATE_RANGE => &[Self::ValidateRange],

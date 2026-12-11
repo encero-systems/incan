@@ -134,23 +134,32 @@ pub(crate) fn declare_owned_clone(
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<Option<CalleeKind>, String> {
     let storage = selected_field_type(frame, clone.local, &clone.fields, intrinsics)?;
-    if matches!(storage, PlanType::String | PlanType::StringRef) && clone.kind != OwnedCloneKind::Pattern {
+    Ok(declare_copy_carrier(frame, storage, clone.kind, span, externals))
+}
+
+/// Declare ownership transfer from a selected native storage carrier, preserving linked Clone identity.
+pub(crate) fn declare_copy_carrier(
+    frame: &FrameSelection<'_>,
+    storage: PlanType,
+    kind: OwnedCloneKind,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Option<CalleeKind> {
+    if matches!(storage, PlanType::String | PlanType::StringRef) && kind != OwnedCloneKind::Pattern {
         externals.push(FrameRuntimeCall::CloneText.declare(span));
     }
-    if clone.kind == OwnedCloneKind::DisplayText {
-        return Ok(None);
+    if kind == OwnedCloneKind::DisplayText {
+        return None;
     }
-    Ok(match storage {
+    match storage {
         PlanType::Model(owner, name) => Some(CalleeKind::CloneModel(owner, name)),
-        PlanType::ModelRef(owner, name) if clone.kind == OwnedCloneKind::Value => {
-            Some(CalleeKind::CloneModel(owner, name))
-        }
+        PlanType::ModelRef(owner, name) if kind == OwnedCloneKind::Value => Some(CalleeKind::CloneModel(owner, name)),
         PlanType::Enum(owner, name) => declare_enum_clone(frame, owner, name, span, externals),
-        PlanType::EnumRef(owner, name) if clone.kind == OwnedCloneKind::Value => {
+        PlanType::EnumRef(owner, name) if kind == OwnedCloneKind::Value => {
             declare_enum_clone(frame, owner, name, span, externals)
         }
         _ => None,
-    })
+    }
 }
 
 /// A compiled enum takes its Clone implementation through linked Rust metadata.

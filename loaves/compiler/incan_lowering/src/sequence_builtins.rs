@@ -494,8 +494,11 @@ pub fn lower_split_helper(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if arguments.is_empty() || arguments.len() > 2 {
+        return Err("invalid Body IR str_split arity".into());
+    }
     let selected =
-        crate::strings::CheckedTextHelper::for_split(arguments).ok_or("invalid Body IR str_split operand contract")?;
+        crate::strings::CheckedTextHelper::for_split(arguments).ok_or("unsupported Body IR text argument spread")?;
     let operands = (0..selected.arity())
         .map(|index| text_argument(builder, arguments, index, span))
         .collect::<Result<Vec<_>, _>>()?;

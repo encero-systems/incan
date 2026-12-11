@@ -767,13 +767,22 @@ pub fn static_slot(
     declarations: &[incan_semantics_core::body_ir::StaticDeclaration],
     value: &incan_semantics_core::body_ir::GlobalPlace,
 ) -> Result<usize, String> {
+    static_slot_for(declarations, &value.identity, &value.ty)
+}
+
+/// Resolve one checked global receiver using the same cell identity as executable lowering.
+pub(crate) fn static_slot_for(
+    declarations: &[incan_semantics_core::body_ir::StaticDeclaration],
+    identity: &incan_semantics_core::CanonicalSymbolId,
+    ty: &incan_semantics_core::IncanType,
+) -> Result<usize, String> {
     declarations
         .iter()
-        .position(|declaration| declaration.canonical == value.identity && declaration.ty == value.ty)
+        .position(|declaration| &declaration.canonical == identity && &declaration.ty == ty)
         .ok_or_else(|| {
             format!(
                 "unsupported Body IR unretained global storage `{}`",
-                value.identity.declaration_name
+                identity.declaration_name
             )
         })
 }

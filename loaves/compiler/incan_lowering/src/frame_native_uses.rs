@@ -19,6 +19,13 @@ use crate::strings::CheckedTextHelper;
 use crate::type_metadata::{require_field_table, type_metadata_owner};
 use crate::type_parameters::substitute;
 
+/// Native call and linkage declarations emitted from the same checked owner.
+#[derive(Default)]
+struct FrameDependencies {
+    calls: Vec<Callee>,
+    externals: Vec<ExternalFunction>,
+}
+
 impl FrameSelection<'_> {
     /// Resolve native effects and fixed runtime signatures from the selected role's call facts.
     pub(super) fn declared_native_inputs(
@@ -27,30 +34,32 @@ impl FrameSelection<'_> {
         line_starts: &[i64],
         facts: Option<&FrameDemandFacts>,
     ) -> Result<(Vec<Callee>, Vec<ExternalFunction>), String> {
-        let mut effects = Vec::new();
-        let mut externals = Vec::new();
+        let mut dependencies = FrameDependencies::default();
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
-        let mut retain = |effect: FrameNativeUse<'_>, start: usize, externals: &mut Vec<ExternalFunction>| {
+        let mut retain = |effect: FrameNativeUse<'_>, start: usize, dependencies: &mut FrameDependencies| {
             let span = location(start);
-            if let Some(kind) = self.native_use(intrinsics, effect, &span, externals)? {
-                effects.push(Callee { kind, span });
+            if let Some(kind) = self.native_use(intrinsics, effect, &span, &mut dependencies.externals)? {
+                dependencies.calls.push(Callee { kind, span });
             }
             Ok::<_, String>(())
         };
         if let Some(facts) = facts {
             for (target, start) in &facts.foreign_calls {
-                retain(FrameNativeUse::Foreign(target), *start, &mut externals)?;
+                retain(FrameNativeUse::Foreign(target), *start, &mut dependencies)?;
             }
             for (target, start) in &facts.field_tables {
-                retain(FrameNativeUse::FieldTable(target), *start, &mut externals)?;
+                retain(FrameNativeUse::FieldTable(target), *start, &mut dependencies)?;
             }
             for call in &facts.clone_calls {
-                retain(FrameNativeUse::Clone(call), call.start, &mut externals)?;
+                retain(FrameNativeUse::Clone(call), call.start, &mut dependencies)?;
             }
             for format in &facts.formats {
-                retain(FrameNativeUse::Format(format), format.start, &mut externals)?;
+                retain(FrameNativeUse::Format(format), format.start, &mut dependencies)?;
             }
-            self.declare_recorded_external_inputs(facts, intrinsics, location, &mut retain, &mut externals)?;
+            for call in &facts.static_methods {
+                retain(FrameNativeUse::StaticMethod(call), call.start, &mut dependencies)?;
+            }
+            self.declare_recorded_external_inputs(facts, intrinsics, location, &mut retain, &mut dependencies)?;
         } else {
             let mut selected = Ok(());
             visit_declared_inputs(
@@ -62,36 +71,43 @@ impl FrameSelection<'_> {
                 },
                 self.body,
                 None,
-                &[],
+                &crate::frame_storage_inputs::FrameStorageProjection::for_body(self.body),
                 |input, start| {
                     if selected.is_err() {
                         return;
                     }
                     selected = match input {
                         DeclaredFrameInput::Runtime(path) => {
-                            declare_fixed_runtime(path, &location(start), &mut externals);
+                            declare_fixed_runtime(path, &location(start), &mut dependencies.externals);
                             Ok(())
                         }
-                        DeclaredFrameInput::Collection(call) => {
-                            declare_collection_call(self, &call, intrinsics, &location(start), &mut externals)
-                        }
+                        DeclaredFrameInput::Collection(call) => declare_collection_call(
+                            self,
+                            &call,
+                            intrinsics,
+                            &location(start),
+                            &mut dependencies.externals,
+                        ),
                         DeclaredFrameInput::Clone(call) => {
-                            retain(FrameNativeUse::Clone(&call), call.start, &mut externals)
+                            retain(FrameNativeUse::Clone(&call), call.start, &mut dependencies)
                         }
                         DeclaredFrameInput::Format(format) => {
-                            retain(FrameNativeUse::Format(&format), format.start, &mut externals)
+                            retain(FrameNativeUse::Format(&format), format.start, &mut dependencies)
                         }
                         DeclaredFrameInput::OwnedClone(clone) => {
-                            retain(FrameNativeUse::OwnedClone(&clone), clone.start, &mut externals)
+                            retain(FrameNativeUse::OwnedClone(&clone), clone.start, &mut dependencies)
                         }
                         DeclaredFrameInput::Constructor(call) => {
-                            self.declare_native_call(&call, intrinsics, location(start), &mut externals)
+                            self.declare_native_call(&call, intrinsics, location(start), &mut dependencies)
+                        }
+                        DeclaredFrameInput::StaticMethod(call) => {
+                            retain(FrameNativeUse::StaticMethod(&call), call.start, &mut dependencies)
                         }
                         DeclaredFrameInput::Call(callee, arguments, destination) => {
                             if let Some(effect) = checked_native_use(callee, arguments) {
-                                retain(effect, start, &mut externals)
+                                retain(effect, start, &mut dependencies)
                             } else if let Some(call) = native_call(callee, arguments, destination, start) {
-                                self.declare_native_call(&call, intrinsics, location(start), &mut externals)
+                                self.declare_native_call(&call, intrinsics, location(start), &mut dependencies)
                             } else {
                                 Ok(())
                             }
@@ -102,7 +118,7 @@ impl FrameSelection<'_> {
             );
             selected?;
         }
-        Ok((effects, externals))
+        Ok((dependencies.calls, dependencies.externals))
     }
 
     /// Merge positioned selections in checked operand evaluation order. Older records order declarations by location.
@@ -111,8 +127,8 @@ impl FrameSelection<'_> {
         facts: &FrameDemandFacts,
         intrinsics: &[EnumDeclaration],
         location: impl Fn(usize) -> SourceSpan,
-        retain: &mut impl FnMut(FrameNativeUse<'_>, usize, &mut Vec<ExternalFunction>) -> Result<(), String>,
-        externals: &mut Vec<ExternalFunction>,
+        retain: &mut impl FnMut(FrameNativeUse<'_>, usize, &mut FrameDependencies) -> Result<(), String>,
+        dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         let mut runtime = facts.runtime_calls.iter();
         let mut native = facts.native_calls.iter();
@@ -120,12 +136,14 @@ impl FrameSelection<'_> {
         let mut clones = facts.owned_clones.iter();
         if facts.external_order.is_empty() && list.len() == 0 && clones.len() == 0 {
             for (path, start) in runtime {
-                declare_fixed_runtime(path, &location(*start), externals);
+                declare_fixed_runtime(path, &location(*start), &mut dependencies.externals);
             }
             for call in native {
-                self.declare_native_call(call, intrinsics, location(call.start), externals)?;
+                self.declare_native_call(call, intrinsics, location(call.start), dependencies)?;
             }
-            externals.sort_by_key(|external| (external.span.line, external.span.column));
+            dependencies
+                .externals
+                .sort_by_key(|external| (external.span.line, external.span.column));
             return Ok(());
         }
         let mismatch = "namespace external effect order differs from its declared uses";
@@ -133,19 +151,25 @@ impl FrameSelection<'_> {
             match order {
                 ExternalUseOrder::Runtime => {
                     let (path, start) = runtime.next().ok_or(mismatch)?;
-                    declare_fixed_runtime(path, &location(*start), externals);
+                    declare_fixed_runtime(path, &location(*start), &mut dependencies.externals);
                 }
                 ExternalUseOrder::Native => {
                     let call = native.next().ok_or(mismatch)?;
-                    self.declare_native_call(call, intrinsics, location(call.start), externals)?;
+                    self.declare_native_call(call, intrinsics, location(call.start), dependencies)?;
                 }
                 ExternalUseOrder::Collection => {
                     let call = list.next().ok_or(mismatch)?;
-                    declare_collection_call(self, call, intrinsics, &location(call.start), externals)?;
+                    declare_collection_call(
+                        self,
+                        call,
+                        intrinsics,
+                        &location(call.start),
+                        &mut dependencies.externals,
+                    )?;
                 }
                 ExternalUseOrder::OwnedClone => {
                     let clone = clones.next().ok_or(mismatch)?;
-                    retain(FrameNativeUse::OwnedClone(clone), clone.start, externals)?;
+                    retain(FrameNativeUse::OwnedClone(clone), clone.start, dependencies)?;
                 }
             }
         }
@@ -161,15 +185,27 @@ impl FrameSelection<'_> {
         call: &NativeCallFacts,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
-        externals: &mut Vec<ExternalFunction>,
+        dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         if crate::frame_source_operands::constructor_kind(&call.target.kind) {
             return crate::frame_source_operands::declare_constructor_operands(
-                self, call, intrinsics, &span, externals,
+                self,
+                call,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
             );
         }
         if !call.operands.is_empty()
-            && crate::frame_source_operands::declare_source_operands(self, call, intrinsics, &span, externals)?
+            && crate::frame_source_operands::declare_source_operands(
+                self,
+                call,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?
         {
             return Ok(());
         }
@@ -182,9 +218,10 @@ impl FrameSelection<'_> {
             &declaration.parameters,
             intrinsics,
             &declaration.span,
-            externals,
+            &mut dependencies.externals,
+            &mut dependencies.calls,
         )?;
-        externals.push(declaration);
+        dependencies.externals.push(declaration);
         Ok(())
     }
 
@@ -381,6 +418,9 @@ impl FrameSelection<'_> {
             FrameNativeUse::Format(format) => crate::frame_format_uses::declare_format_use(self, format, intrinsics),
             FrameNativeUse::OwnedClone(clone) => {
                 crate::frame_clone_uses::declare_owned_clone(self, clone, intrinsics, span, externals)
+            }
+            FrameNativeUse::StaticMethod(call) => {
+                crate::frame_static_methods::declare_static_method(self, call, intrinsics)
             }
         }
     }

@@ -20,11 +20,17 @@ use collections::{project_collection_call, project_external_order, restore_colle
 mod native_calls;
 use native_calls::{project_native_call, restore_native_call};
 
+#[path = "nominal_static_methods.rs"]
+mod static_methods;
+use static_methods::{project_static_method, restore_static_method};
+
 const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| {
+    let version = if frames.iter().any(|frame| !frame.demands.static_methods.is_empty()) {
+        NominalFrameVersion::StaticMethods
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .native_calls
@@ -386,6 +392,11 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
     if version.has_sequence_reads() {
         fields.push(collections::project_owned_clones(&demands.owned_clones));
     }
+    if version.has_static_methods() {
+        fields.push(Cell::List(
+            demands.static_methods.iter().map(project_static_method).collect(),
+        ));
+    }
     Ok(Cell::Tuple(fields))
 }
 
@@ -670,6 +681,14 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let static_methods = if version.has_static_methods() {
+        let Some(Cell::List(calls)) = fields.pop() else {
+            return Err("invalid namespace guarded method list".into());
+        };
+        calls.into_iter().map(restore_static_method).collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     let owned_clones = if version.has_sequence_reads() {
         collections::restore_owned_clones(fields.pop().ok_or("missing namespace owned copy list")?)?
     } else {
@@ -785,6 +804,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         external_order,
         formats,
         owned_clones,
+        static_methods,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
             taking: i64::restore_list(taking)?,
@@ -923,6 +943,7 @@ mod tests {
                 external_order: Vec::new(),
                 formats: Vec::new(),
                 owned_clones: Vec::new(),
+                static_methods: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],
                     taking: vec![1],

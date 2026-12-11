@@ -50,9 +50,19 @@ pub(crate) fn guarded_static_call(
     method: String,
     mutable: bool,
 ) -> Result<CalleeKind, String> {
-    let declaration = &builder.program.statics[slot];
+    let callee = declared_static_guard(&builder.program.statics[slot], slot, method.clone(), mutable)?;
+    builder.guarded_methods.insert(method);
+    Ok(callee)
+}
+
+/// Select the cell's native guard with the checked mutability and exact method symbol.
+pub(crate) fn declared_static_guard(
+    declaration: &StaticDeclaration,
+    slot: usize,
+    method: String,
+    mutable: bool,
+) -> Result<CalleeKind, String> {
     let Some(accessors) = linked_static(declaration) else {
-        builder.guarded_methods.insert(method.clone());
         return Ok(CalleeKind::StaticMethod(plan_index(slot), method));
     };
     let guard = accessors
@@ -68,7 +78,6 @@ pub(crate) fn guarded_static_call(
         guard.with_ref.as_str()
     };
     let item = linked_static_item(declaration, accessor).ok_or("linked static has no declaring Loaf")?;
-    builder.guarded_methods.insert(method.clone());
     Ok(CalleeKind::LinkedStaticMethod(item, method))
 }
 

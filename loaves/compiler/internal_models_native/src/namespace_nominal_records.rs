@@ -33,6 +33,7 @@ const NATIVE_OPERANDS_FRAME_VERSION: &[u8] = b"NSNT\x13";
 const SELECTED_EFFECTS_FRAME_VERSION: &[u8] = b"NSNT\x14";
 const SEQUENCE_READS_FRAME_VERSION: &[u8] = b"NSNT\x15";
 const SOURCE_BOUNDARIES_FRAME_VERSION: &[u8] = b"NSNT\x16";
+const STATIC_METHODS_FRAME_VERSION: &[u8] = b"NSNT\x17";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -107,6 +108,25 @@ pub struct FrameDemandFacts {
     pub formats: Vec<FrameFormatFacts>,
     /// Checked value boundaries and pattern bindings that can copy an owned nominal.
     pub owned_clones: Vec<OwnedCloneFacts>,
+    /// Methods that use a static storage guard instead of holding a local receiver.
+    pub static_methods: Vec<StaticMethodFacts>,
+}
+
+/// Exact source method and checked storage supplies for a whole static receiver.
+#[derive(Debug, PartialEq)]
+pub struct StaticMethodFacts {
+    /// Checked declaration of the called method.
+    pub target: CanonicalSymbolId,
+    /// Syntactic member retained beside the canonical target to select owner implementations.
+    pub member: String,
+    /// Canonical declaration of the static storage.
+    pub storage: CanonicalSymbolId,
+    /// Checked type belonging to the original static identifier.
+    pub storage_type: IncanType,
+    /// Whether the source may lend the cell's value through its exclusive guard.
+    pub mutable: bool,
+    /// Byte offset of the call in the checked source.
+    pub start: usize,
 }
 
 /// One checked value use whose exact native storage determines its Clone operation.
@@ -526,6 +546,8 @@ pub enum NominalFrameVersion {
     SequenceReads,
     /// Additionally admits operand selectors for source calls and checked constructor fields.
     SourceBoundaries,
+    /// Additionally admits exact checked static method guards.
+    StaticMethods,
 }
 
 impl NominalFrameVersion {
@@ -563,6 +585,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 
@@ -584,6 +607,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 
@@ -604,6 +628,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 
@@ -623,6 +648,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 
@@ -641,6 +667,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 
@@ -658,6 +685,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 
@@ -674,6 +702,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
     /// Whether this row lends the ordinals of checked shared text captures.
@@ -688,6 +717,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
     /// Whether closure declarations retain their checked enclosing branches.
@@ -701,6 +731,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 
@@ -713,6 +744,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 
@@ -720,7 +752,11 @@ impl NominalFrameVersion {
     pub fn has_native_operands(self) -> bool {
         matches!(
             self,
-            Self::NativeOperands | Self::SelectedEffects | Self::SequenceReads | Self::SourceBoundaries
+            Self::NativeOperands
+                | Self::SelectedEffects
+                | Self::SequenceReads
+                | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 
@@ -728,18 +764,23 @@ impl NominalFrameVersion {
     pub fn has_selected_effects(self) -> bool {
         matches!(
             self,
-            Self::SelectedEffects | Self::SequenceReads | Self::SourceBoundaries
+            Self::SelectedEffects | Self::SequenceReads | Self::SourceBoundaries | Self::StaticMethods
         )
     }
 
     /// Whether this row retains exact sequence read projections.
     pub fn has_sequence_reads(self) -> bool {
-        matches!(self, Self::SequenceReads | Self::SourceBoundaries)
+        matches!(self, Self::SequenceReads | Self::SourceBoundaries | Self::StaticMethods)
     }
 
     /// Whether call selectors may describe retained source boundaries.
     pub fn has_source_boundaries(self) -> bool {
-        matches!(self, Self::SourceBoundaries)
+        matches!(self, Self::SourceBoundaries | Self::StaticMethods)
+    }
+
+    /// Whether this row retains native guard selectors for source static methods.
+    pub fn has_static_methods(self) -> bool {
+        matches!(self, Self::StaticMethods)
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
@@ -752,6 +793,7 @@ impl NominalFrameVersion {
                 | Self::SelectedEffects
                 | Self::SequenceReads
                 | Self::SourceBoundaries
+                | Self::StaticMethods
         )
     }
 }
@@ -794,6 +836,7 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         "list<tuple<tuple<u64,option<u64>,boolean>,option<tuple<u64,option<u64>,boolean>>>>,option<string>>>,list<u64>",
     );
     let format_uses = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
+    let static_methods = "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64>>";
     let owned_clones = "list<tuple<u64,u64,boolean,list<tuple<string,string>>>>";
     let formatted_closure = format!(
         "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,boolean>>,{format_uses}>>"
@@ -870,19 +913,26 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         ),
         NominalFrameVersion::SelectedEffects
         | NominalFrameVersion::SequenceReads
-        | NominalFrameVersion::SourceBoundaries => (
+        | NominalFrameVersion::SourceBoundaries
+        | NominalFrameVersion::StaticMethods => (
             match selected {
+                NominalFrameVersion::StaticMethods => "incan.compiler.namespace-nominal-frames/23",
                 NominalFrameVersion::SourceBoundaries => "incan.compiler.namespace-nominal-frames/22",
                 NominalFrameVersion::SequenceReads => "incan.compiler.namespace-nominal-frames/21",
                 _ => "incan.compiler.namespace-nominal-frames/20",
             },
             format!(
-                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}",
+                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}",
                 if selected.has_sequence_reads() {
                     format!(",{owned_clones}")
                 } else {
                     String::new()
                 },
+                if selected.has_static_methods() {
+                    format!(",{static_methods}")
+                } else {
+                    String::new()
+                }
             ),
         ),
     };
@@ -940,6 +990,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::SequenceReads));
         static SOURCE_BOUNDARIES_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::SourceBoundaries));
+        static STATIC_METHODS_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::StaticMethods));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -1060,6 +1112,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked source boundaries",
             )
         });
+        static STATIC_METHODS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &STATIC_METHODS_DESCRIPTIONS,
+                "namespace nominal frames with checked static method guards",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1080,6 +1139,7 @@ impl NominalFrameVersion {
             Self::SelectedEffects => (&SELECTED_EFFECTS_DESCRIPTIONS, &SELECTED_EFFECTS_READER),
             Self::SequenceReads => (&SEQUENCE_READS_DESCRIPTIONS, &SEQUENCE_READS_READER),
             Self::SourceBoundaries => (&SOURCE_BOUNDARIES_DESCRIPTIONS, &SOURCE_BOUNDARIES_READER),
+            Self::StaticMethods => (&STATIC_METHODS_DESCRIPTIONS, &STATIC_METHODS_READER),
         }
     }
 
@@ -1105,6 +1165,7 @@ impl NominalFrameVersion {
             Self::SelectedEffects => SELECTED_EFFECTS_FRAME_VERSION,
             Self::SequenceReads => SEQUENCE_READS_FRAME_VERSION,
             Self::SourceBoundaries => SOURCE_BOUNDARIES_FRAME_VERSION,
+            Self::StaticMethods => STATIC_METHODS_FRAME_VERSION,
         }
     }
 }
@@ -1125,7 +1186,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(SOURCE_BOUNDARIES_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_METHODS_FRAME_VERSION) {
+        (NominalFrameVersion::StaticMethods, row)
+    } else if let Some(row) = encoded.strip_prefix(SOURCE_BOUNDARIES_FRAME_VERSION) {
         (NominalFrameVersion::SourceBoundaries, row)
     } else if let Some(row) = encoded.strip_prefix(SEQUENCE_READS_FRAME_VERSION) {
         (NominalFrameVersion::SequenceReads, row)
