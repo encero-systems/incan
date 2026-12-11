@@ -72,6 +72,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def spread_list(values: List[int]) -> List[int]:\n    return [1, *values, 2]\n\n",
         "pub def spread_set(values: List[int]) -> Set[int]:\n    return set(values)\n\n",
         "pub def spread_dict(values: Dict[int, bool]) -> Dict[int, bool]:\n    return {1: True, **values}\n\n",
+        "pub def match_map(result: Result[Dict[int, str], bool]) -> int:\n    mut count = 0\n",
+        "    match result:\n        Ok(entries) =>\n            count = len(entries)\n        Err(_) => pass\n",
+        "    if result.is_ok():\n        return count\n    return 0\n\n",
         "pub def retain_snapshot(items: List[Snapshot]) -> Snapshot:\n",
         "    for owned_snapshot in items:\n        return owned_snapshot\n    return Snapshot(values=[])\n\n",
         "pub def result_list(flags: List[bool]) -> Result[List[bool], str]:\n    return Ok(flags)\n\n",
@@ -273,6 +276,19 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             .ok_or_else(|| format!("fixture did not materialize {path} at its indexed Clone"))?;
         assert!(tables.externals.contains(expected));
     }
+    let active_payload = placed
+        .externals
+        .iter()
+        .find(|external| {
+            external.path == "incan_native_runtime::clone_dict"
+                && external.type_arguments
+                    == [
+                        incan_mir_plan_native::PlanType::Int,
+                        incan_mir_plan_native::PlanType::String,
+                    ]
+        })
+        .ok_or("fixture did not copy the matched Result dictionary")?;
+    assert!(tables.externals.contains(active_payload));
     for (source, element) in [
         ("return Ok(flags)", incan_mir_plan_native::PlanType::Bool),
         ("return Some(texts)", incan_mir_plan_native::PlanType::String),

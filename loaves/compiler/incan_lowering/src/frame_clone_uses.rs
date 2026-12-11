@@ -12,7 +12,7 @@ use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{CloneCallFacts, OwnedCloneFacts, OwnedCloneKind};
 
 use crate::derived_methods::{clone_referent_type, is_derived_clone, owns_method};
-use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
+use crate::frame_collection_uses::{checked_collection_fields, declare_collection_copy, selected_field_type};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::method_calls::{owner_fills_slot, owner_identity};
@@ -91,7 +91,7 @@ fn visit_payload_copies(body: &Body, pattern: &Pattern, start: usize, retain: &m
                 if let Pattern::Var(binding) = field {
                     let local = binding.local.index();
                     if matches!(binding.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
-                        && can_own_nominal(body, local)
+                        && can_own_payload(body, local)
                     {
                         retain(OwnedCloneFacts {
                             local,
@@ -114,6 +114,17 @@ fn visit_payload_copies(body: &Body, pattern: &Pattern, start: usize, retain: &m
     }
 }
 
+/// Whether a checked value binding can take independent ownership of its payload.
+fn can_own_payload(body: &Body, slot: usize) -> bool {
+    can_own_nominal(body, slot)
+        || body.locals.get(slot).is_some_and(|local| {
+            matches!(
+                &local.ty,
+                IncanType::Primitive(IncanPrimitiveType::Str) | IncanType::Tuple(_)
+            )
+        })
+}
+
 /// Filter source locals that cannot own a nominal value even after closing the frame.
 fn can_own_nominal(body: &Body, slot: usize) -> bool {
     body.locals.get(slot).is_some_and(|local| {
@@ -133,7 +144,28 @@ pub(crate) fn declare_owned_clone(
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<Option<CalleeKind>, String> {
     let storage = selected_field_type(frame, clone.local, &clone.fields, intrinsics)?;
+    if clone.kind == OwnedCloneKind::Pattern && declare_pattern_copy(&storage, span, externals)? {
+        return Ok(None);
+    }
     Ok(declare_copy_carrier(frame, storage, clone.kind, span, externals))
+}
+
+/// Prepare the selected pattern binding's owned payload through the corresponding native copy contract.
+fn declare_pattern_copy(
+    storage: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<bool, String> {
+    if *storage == PlanType::String {
+        externals.push(FrameRuntimeCall::CloneText.declare(span));
+    } else if crate::lists::is_owned_list(storage) || matches!(storage, PlanType::Tuple(_)) {
+        crate::frame_carrier_methods::declare_payload_copy(storage, span, externals)?;
+    } else if crate::collections::is_collection(storage) && crate::collections::collection_owned(storage) == *storage {
+        externals.extend(declare_collection_copy(storage, span)?);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Declare ownership transfer from a selected native storage carrier, preserving linked Clone identity.
