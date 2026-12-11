@@ -78,6 +78,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    def current(self) -> int:\n        return self.value\n\n",
         "static COUNTER: Counter = Counter(value=3)\n\n",
         "pub def guarded_value() -> int:\n    return COUNTER.current()\n",
+        "\nclass Slot[T]:\n    pub value: T\n\n",
+        "    pub def current(self) -> T:\n        return self.value\n\n",
+        "static SLOT: Slot[int] = Slot(value=7)\n",
+        "static SLOT_VALUE: int = SLOT.current()\n\n",
+        "pub def guarded_slot() -> int:\n    return SLOT_VALUE\n",
         "\npub def selected_snapshot(value: Option[Snapshot]) -> Snapshot:\n",
         "    return value.unwrap_or(Snapshot(values=[]))\n",
     );
@@ -121,11 +126,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             "missing checked declaration for {path}"
         );
     }
-    let guard = placed
+    let guards: Vec<_> = placed
         .functions
         .iter()
         .flat_map(|function| function.native_uses())
-        .find_map(|effect| match effect {
+        .filter_map(|effect| match effect {
             incan_mir_plan_native::NativeBodyUse::Call(callee)
                 if matches!(callee.kind, incan_mir_plan_native::CalleeKind::StaticMethod(..)) =>
             {
@@ -133,18 +138,26 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             }
             _ => None,
         })
-        .ok_or("fixture did not lower a computed static guard")?;
-    for position in 0..checked.owners().len() {
-        if checked
-            .signature(position)?
-            .native_effects
-            .iter()
-            .any(|effect| &effect.kind == guard)
-        {
-            return Ok(());
+        .collect();
+    assert_eq!(guards.len(), 2, "fixture did not lower both computed static guards");
+    let signatures = (0..checked.owners().len())
+        .map(|position| checked.signature(position))
+        .collect::<Result<Vec<_>, _>>()?;
+    for guard in guards {
+        assert!(
+            signatures
+                .iter()
+                .any(|signature| signature.native_effects.iter().any(|effect| &effect.kind == guard)),
+            "checked declaration omitted a computed static guard"
+        );
+        if let incan_mir_plan_native::CalleeKind::StaticMethod(_, method) = guard {
+            assert!(
+                checked.owners().any(|owner| owner == method),
+                "guard's exact source method was not declared"
+            );
         }
     }
-    Err("checked declarations lost the fixture's computed static guard".into())
+    Ok(())
 }
 
 /// A newly resolved native facade extends the preserved declaration authority before its checked body opens.

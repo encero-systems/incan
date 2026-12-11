@@ -1,6 +1,6 @@
 //! Declare direct generic applications discovered with the checked nominal layout closure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::ExternalFunction;
@@ -35,9 +35,17 @@ pub(super) struct ClosedInstanceFrame {
 
 /// Stable instance authority, including applications whose executable has already been claimed.
 #[derive(Default)]
-pub(super) struct DeclaredInstances(BTreeMap<CanonicalSymbolId, Vec<Arc<[IncanType]>>>);
+pub(super) struct DeclaredInstances {
+    applications: BTreeMap<CanonicalSymbolId, Vec<Arc<[IncanType]>>>,
+    guarded_methods: BTreeSet<usize>,
+}
 
 impl DeclaredInstances {
+    /// Admit the exact closed body whose ABI was registered for a static guard.
+    pub(super) fn admit_guarded_method(&mut self, position: usize) {
+        self.guarded_methods.insert(position);
+    }
+
     /// Validate the complete checked template shape and storage role, independently of native symbol spelling.
     pub(super) fn contains(&self, module: &BodyIrModule, program: &ProgramContext, request: &Instance) -> bool {
         if request.original_callable || !request.owned_callable_slots.is_empty() {
@@ -46,6 +54,19 @@ impl DeclaredInstances {
         let Some(identity) = &request.body.canonical else {
             return false;
         };
+        if request.arguments.is_empty()
+            && program.body_indices.positions(identity).iter().any(|position| {
+                self.guarded_methods.contains(position)
+                    && module.bodies.get(*position).is_some_and(|body| {
+                        request.body.direct_call_id == body.direct_call_id
+                            && request.body.locals == body.locals
+                            && request.body.nominal_instantiation == body.nominal_instantiation
+                            && request.body.trait_default_instantiation == body.trait_default_instantiation
+                    })
+            })
+        {
+            return true;
+        }
         let Some(position) = program.body_indices.unique(identity) else {
             return false;
         };
@@ -54,7 +75,7 @@ impl DeclaredInstances {
             && request.body.nominal_instantiation == template.nominal_instantiation
             && request.body.trait_default_instantiation == template.trait_default_instantiation
             && self
-                .0
+                .applications
                 .get(identity)
                 .is_some_and(|arguments| arguments.iter().any(|entry| entry.as_ref() == request.arguments))
     }
@@ -64,7 +85,7 @@ impl DeclaredInstances {
         if body
             .canonical
             .as_ref()
-            .and_then(|identity| self.0.get(identity))
+            .and_then(|identity| self.applications.get(identity))
             .is_some_and(|arguments| arguments.len() > 1)
         {
             NamespaceBodyDemand::GenericInstance
@@ -146,7 +167,7 @@ impl PreparedOrdinaryFrames {
             });
             let name = Arc::from(placed.native_owner());
             self.instances
-                .0
+                .applications
                 .entry(callable.template)
                 .or_default()
                 .push(Arc::clone(&arguments));

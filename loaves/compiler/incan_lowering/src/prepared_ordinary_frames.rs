@@ -51,6 +51,8 @@ use crate::{LoweringError, RuntimeInputs, RuntimeRequirement, SourceInputs};
 
 #[path = "prepared_closed_instances.rs"]
 mod closed_instances;
+#[path = "prepared_guarded_methods.rs"]
+mod guarded_methods;
 use closed_instances::{ClosedInstanceFrame, DeclaredInstances};
 
 #[path = "prepared_helper_frames.rs"]
@@ -799,6 +801,7 @@ impl PreparedOrdinaryFrames {
             &mut frame_positions,
             &mut pending,
         )?;
+        self.declare_guarded_methods(owners, &locations, externals, &mut frame_positions, &mut pending)?;
         let mut exports = Vec::new();
         if kind == "library" {
             declare_static_accessors(
@@ -1105,14 +1108,23 @@ impl PreparedOrdinaryFrames {
         let Some(input) = native_executable_input(&self.program.recorded, frame.body, role, witness)? else {
             return Ok(None);
         };
-        let digest = semantic_digest(&(
+        let body_input = (
             "incan.checked-native-body/2",
             &frame.body.canonical,
             owner.as_ref(),
             input,
             frame.file,
             self.program.overflow_checks,
-        ))
+        );
+        let digest = if frame.body.nominal_instantiation.is_empty() {
+            semantic_digest(&body_input)
+        } else {
+            semantic_digest(&(
+                "incan.checked-native-owner-instance/1",
+                body_input,
+                &frame.body.nominal_instantiation,
+            ))
+        }
         .map_err(|why| why.to_string())?;
         Ok(Some(digest))
     }

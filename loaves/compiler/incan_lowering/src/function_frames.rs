@@ -5,29 +5,24 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute,
-    Parameter, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
+    Callee, Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute, Parameter,
+    PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     Block, Body, BodyIrModule, CallableParam, EntrypointEffect, EnumDeclaration as SourceEnumDeclaration, LocalDecl,
     NominalDeclaration,
 };
-use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
-use internal_models_native::namespace_nominal_records::CallableArgumentFacts;
 
 use crate::async_::{AsyncEvaluator, evaluator_name, future_type, is_future};
 use crate::attributes::native_attributes;
-use crate::call_arguments::{
-    declare_call_parameter_type, lacks_exclusive_parameter, owned_collection, stored_parameter_type_for_frame,
-};
-use crate::callable_values::CallableView;
+use crate::call_arguments::{lacks_exclusive_parameter, owned_collection, stored_parameter_type_for_frame};
 use crate::checked_values::{builder_location, indexed_location, line_starts};
 use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
-use crate::closure_evaluator::{BorrowedArgumentFrame, LiftedDeclaration};
+use crate::closure_evaluator::LiftedDeclaration;
 use crate::closures::{
-    callable_signature, function_pointer_storage, local_representation, parameter_representation,
-    return_representation, validate_callable_representation,
+    function_pointer_storage, local_representation, parameter_representation, return_representation,
+    validate_callable_representation,
 };
 use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization};
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
@@ -38,7 +33,6 @@ use crate::frame_instances::{InstanceAbi, entry_result};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_storage_inputs::FrameStorageProjection;
 use crate::generators::{generator_shape, producer_frame, producer_name};
-use crate::helper_sites::HelperSite;
 use crate::layout_types::native_source_type;
 use crate::list_iteration::frozen_list_snapshot_type;
 use crate::lists::list_parameter_type;
@@ -86,6 +80,7 @@ pub(crate) struct FrameDeclaration {
     authored_storage: Option<FrameStorageFacts>,
     native_effects: Vec<Callee>,
     rust_items: Vec<String>,
+    required_methods: Vec<usize>,
     helpers: Vec<LiftedDeclaration>,
 }
 
@@ -241,169 +236,6 @@ impl<'a> FrameSelection<'a> {
         )
     }
 
-    /// Settle checked storage and native call obligations for the selected executable role.
-    /// A storage refusal stays with the body so it can quote the exact checked input.
-    pub(crate) fn declare_inputs(
-        &self,
-        intrinsics: &[EnumDeclaration],
-        role: CheckedBodyRole,
-        declaration: &mut FrameDeclaration,
-    ) -> Result<Vec<ExternalFunction>, String> {
-        if !self.body.nominal_instantiation.is_empty() || self.body.trait_default_instantiation.is_some() {
-            return Ok(Vec::new());
-        }
-        let recorded = if role == CheckedBodyRole::Callable {
-            self.program.recorded.namespace_frame(self.body)?
-        } else {
-            self.program.recorded.namespace_role(self.body, role)?
-        };
-        let demands = recorded.as_ref().map(|record| &record.facts.demands);
-        let authored_storage = demands.is_none().then(|| FrameStorageProjection::for_body(self.body));
-        let storage = demands
-            .map(|facts| &facts.storage)
-            .or(authored_storage.as_ref())
-            .ok_or("checked frame has no storage declaration")?;
-        let (effects, externals, rust_items) =
-            self.declared_native_inputs(intrinsics, &declaration.line_starts, demands, storage)?;
-        declaration.authored_storage = authored_storage;
-        declaration.native_effects = effects;
-        declaration.rust_items = rust_items;
-        let Some(recorded) = recorded else {
-            return Ok(externals);
-        };
-        let storage = &recorded.facts.demands.storage;
-        if let Ok(types) = frame_local_storage(
-            &self.program.constructors,
-            self.module,
-            self.body,
-            &declaration.return_type,
-            self.file,
-            intrinsics,
-            !matches!(&declaration.producer, Ok(None)),
-            storage,
-            |ty, _| ty,
-        ) {
-            let mut final_carriers = BTreeMap::new();
-            let demands = &recorded.facts.demands;
-            let sites = &demands.closures;
-            let mut arguments = demands.callable_arguments.iter().peekable();
-            let pointer_storage = if sites.is_empty() {
-                Vec::new()
-            } else {
-                function_pointer_storage(self.body)
-            };
-            for (position, site) in sites.iter().enumerate() {
-                let slot = site.destination + 1;
-                let mut native_effects = Vec::new();
-                for format in &site.formats {
-                    if let Some(kind) = crate::frame_format_uses::declare_format_use(self, format, intrinsics)? {
-                        native_effects.push(Callee {
-                            kind,
-                            span: crate::checked_values::indexed_location(
-                                &declaration.line_starts,
-                                &incan_semantics_core::HirSourceSpan::new(format.start, format.start),
-                                self.file,
-                            ),
-                        });
-                    }
-                }
-                let (helpers, carrier) = LiftedDeclaration::for_site(
-                    declaration.native_owner(),
-                    &types,
-                    site,
-                    pointer_storage.contains(&plan_index(slot)),
-                    self.file,
-                    &declaration.line_starts,
-                    native_effects,
-                )?;
-                declaration.helpers.extend(helpers);
-                final_carriers.insert(slot, carrier);
-                while arguments.peek().is_some_and(|argument| {
-                    sites
-                        .get(position + 1)
-                        .is_none_or(|next| argument.statement < next.root_statement())
-                }) {
-                    let Some(argument) = arguments.next() else { break };
-                    let source = sites
-                        .binary_search_by_key(&argument.source, |source| source.root_statement())
-                        .ok()
-                        .and_then(|position| sites.get(position))
-                        .filter(|source| source.branches.is_empty());
-                    if let Some(carrier) = source.and_then(|source| final_carriers.get(&(source.destination + 1))) {
-                        self.declare_callable_argument(declaration, argument, carrier, intrinsics)?;
-                    }
-                }
-            }
-            declaration.locals = Some(CheckedFrameLocals {
-                types,
-                final_carriers,
-                iteration: storage.polls.clone(),
-            });
-        }
-        Ok(externals)
-    }
-
-    /// Declare the borrowed envelope only when the exact checked target requires a call-owned callable input.
-    fn declare_callable_argument(
-        &self,
-        declaration: &mut FrameDeclaration,
-        argument: &CallableArgumentFacts,
-        carrier: &PlanType,
-        intrinsics: &[EnumDeclaration],
-    ) -> Result<(), String> {
-        let Some(position) = self.program.body_indices.unique(&argument.target) else {
-            return Ok(());
-        };
-        let target = &self.module.bodies[position];
-        let Some(parameter) = target.params.get(argument.slot) else {
-            return Ok(());
-        };
-        if !target.type_parameters.is_empty() || parameter.input_access != IncanInputAccess::Inferred {
-            return Ok(());
-        }
-        let expected = declare_call_parameter_type(
-            self.program,
-            target.into(),
-            parameter,
-            self.unions,
-            intrinsics,
-            self.file,
-        )?;
-        let PlanType::ExclusiveClosure(signature) = expected else {
-            return Ok(());
-        };
-        if !matches!(
-            carrier,
-            PlanType::Closure(_) | PlanType::ExclusiveClosure(_) | PlanType::BorrowingClosure(_)
-        ) || callable_signature(carrier)? != signature
-        {
-            return Ok(());
-        }
-        let view = CallableView::declare(carrier.clone(), &signature)?;
-        let span = indexed_location(
-            &declaration.line_starts,
-            &HirSourceSpan::new(argument.start, argument.start),
-            self.file,
-        );
-        let site = format!(
-            "{}{}",
-            HelperSite::Statement(argument.statement).suffix(),
-            HelperSite::Input(argument.slot).suffix(),
-        );
-        let borrowed = BorrowedArgumentFrame::declare(
-            declaration.native_owner(),
-            &site,
-            view.carrier().clone(),
-            &signature,
-            &span,
-        )?;
-        declaration.helpers.extend([
-            LiftedDeclaration::BorrowedArgument(borrowed.evaluator),
-            LiftedDeclaration::Constructor(borrowed.constructor),
-        ]);
-        Ok(())
-    }
-
     /// Rejoin the prepared declaration with this exact scope ahead of demand.
     pub(crate) fn with_declaration(
         self,
@@ -493,6 +325,11 @@ impl FrameDeclaration {
             .ok()
             .and_then(Option::as_ref)
             .map_or(self.selected_name.as_str(), |producer| &producer.name)
+    }
+
+    /// Transfer the exact closed methods selected by this frame's declarations to the unit roster.
+    pub(crate) fn take_required_methods(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.required_methods)
     }
 
     /// Lend the checked callable declaration without coupling the consumer to its body.
@@ -684,6 +521,7 @@ pub(crate) fn prepare_frame_declaration(
         authored_storage: None,
         native_effects: Vec::new(),
         rust_items: Vec::new(),
+        required_methods: Vec::new(),
         helpers: Vec::new(),
     })
 }
@@ -739,6 +577,7 @@ pub(crate) fn lower_frame_body(
         authored_storage,
         native_effects: _,
         rust_items: _,
+        required_methods: _,
         helpers: _,
     } = declaration;
     // ---- Executable locals and blocks ----

@@ -1,7 +1,7 @@
 //! Declare direct source methods called through a checked whole static receiver.
 
 use incan_mir_plan_native::{CalleeKind, EnumDeclaration, PlanType};
-use incan_semantics_core::body_ir::{ArgumentElement, Callee, Operand, OwnershipFact};
+use incan_semantics_core::body_ir::{ArgumentElement, Body, Callee, Operand, OwnershipFact};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::StaticMethodFacts;
 
@@ -58,7 +58,7 @@ pub(crate) fn declare_static_method(
     frame: &FrameSelection<'_>,
     call: &StaticMethodFacts,
     intrinsics: &[EnumDeclaration],
-) -> Result<Option<CalleeKind>, String> {
+) -> Result<Option<(CalleeKind, usize)>, String> {
     let slot = crate::decls::static_slot_for(&frame.program.statics, &call.storage, &call.storage_type)?;
     let storage = &frame.program.statics[slot];
     if !is_computed_static(storage) {
@@ -80,32 +80,18 @@ pub(crate) fn declare_static_method(
     if selected.adoption.is_some() {
         return Ok(None);
     }
-    let Some(method) = frame
-        .program
-        .body_indices
-        .unique(&selected.identity)
-        .and_then(|index| frame.module.bodies.get(index))
-    else {
+    let mut matching = None;
+    for &index in frame.program.body_indices.positions(&selected.identity) {
+        let method = &frame.module.bodies[index];
+        if matches_guard_receiver(frame, method, owner_index, call.mutable, intrinsics)? {
+            if matching.replace((index, method)).is_some() {
+                return Err("checked static guard selected several matching method frames".into());
+            }
+        }
+    }
+    let Some((index, method)) = matching else {
         return Ok(None);
     };
-    let Some(receiver) = method.locals.first() else {
-        return Ok(None);
-    };
-    if !method.type_parameters.is_empty() {
-        return Ok(None);
-    }
-    let ty = frame_type(
-        &frame.program.constructors,
-        &frame.program.nominals,
-        &frame.program.enums,
-        receiver,
-        intrinsics,
-        frame.file,
-    )?;
-    match (ty, call.mutable) {
-        (PlanType::ModelRef(actual, _), false) | (PlanType::ModelMutRef(actual, _), true) if actual == owner_index => {}
-        _ => return Ok(None),
-    }
     let result = native_source_type(
         &frame.program.constructors,
         &frame.program.nominals,
@@ -119,5 +105,32 @@ pub(crate) fn declare_static_method(
         return Ok(None);
     }
     let name = function_name(frame.module, method);
-    declared_static_guard(storage, slot, name, call.mutable).map(Some)
+    declared_static_guard(storage, slot, name, call.mutable).map(|call| Some((call, index)))
+}
+
+/// Check the exact closed receiver before making a lazy method available to the static guard.
+fn matches_guard_receiver(
+    frame: &FrameSelection<'_>,
+    method: &Body,
+    owner: i64,
+    mutable: bool,
+    intrinsics: &[EnumDeclaration],
+) -> Result<bool, String> {
+    let Some(receiver) = method.locals.first() else {
+        return Ok(false);
+    };
+    if method.params.is_empty() || !method.type_parameters.is_empty() || method.is_async {
+        return Ok(false);
+    }
+    let ty = frame_type(
+        &frame.program.constructors,
+        &frame.program.nominals,
+        &frame.program.enums,
+        receiver,
+        intrinsics,
+        frame.file,
+    )?;
+    Ok(matches!((ty, mutable),
+        (PlanType::ModelRef(actual, _), false) | (PlanType::ModelMutRef(actual, _), true) if actual == owner
+    ))
 }
