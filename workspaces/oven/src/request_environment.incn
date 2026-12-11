@@ -11,11 +11,11 @@ from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
 pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
 
 # Git's configuration selection belongs to the calling invocation.
-pub const GIT_CONFIG_INPUTS = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+pub const GIT_CONFIG_INPUTS: FrozenList[str] = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
 
 # Values Oven itself reads while settling an Incan request. Native Rust preparation additionally gets the byte
 # environment exchange because code and procedural macros can read arbitrary names.
-const OVEN_INPUTS = [
+const OVEN_INPUTS: FrozenList[str] = [
     STEP_SCRATCH, "TMPDIR", "TMP", "TEMP", "PATH", "HOME", "INCAN_JOBS", "INCAN_STDLIB",
     "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST",
     "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",

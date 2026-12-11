@@ -42,6 +42,8 @@ pub const UNIT_VALUE_OPTIONS: FrozenList[str] = [
     "--program-entry",
     "--argv0",
     "--interop-target",
+    "--allow",
+    "--mode",
 ]
 
 
@@ -281,6 +283,8 @@ def unit_help(surface: str, command: str) -> str:
             f"{surface} {run_operands(surface)}",
             options + direct_options(surface) + [
                 "  --argv0 TEXT          Set the program's argument zero.",
+                "  --mode MODE           Select observe, permissive, or governed (default observe).",
+                "  --allow GRANTS        Request checked capability grants. Repeatable.",
                 "  --program-entry PATH  Add a program entry; repeatable.",
                 "  --engine-report       Retain and print unit counters.",
                 "  --locked              Refuse a missing or stale oven.lock.",
@@ -299,7 +303,11 @@ def unit_help(surface: str, command: str) -> str:
     if command == "test":
         return render(
             f"{surface} {TEST_OPERANDS}",
-            options + ["  --locked              Refuse a missing or stale oven.lock."] + runner_help_lines(),
+            options + [
+                "  --mode MODE           Select observe, permissive, or governed (default governed).",
+                "  --allow GRANTS        Request checked capability grants. Repeatable.",
+                "  --locked              Refuse a missing or stale oven.lock.",
+            ] + runner_help_lines(),
             f"{surface} test tests/test_example.incn",
         )
     if command == "describe-unit":

@@ -122,16 +122,24 @@ pub def carriers_present(store: Path, fact: Fact, binary: Path) -> Result[bool, 
     match fact_file(store, fact, library_witness(Path(binary.name())).0):
         None => return Ok(true)
         Some(witness) =>
-            text = witness.read_text("utf-8", "strict").map_err((error) => f"{witness.0}: {error.message()}")?
-            document = parse(text).map_err((error) => f"{witness.0}: {error.message()}")?
-            schema = document.require("schema").and_then((value) => value.expect_str()).map_err(
-                (error) => f"{witness.0}: {error.message()}",
-            )?
-            if schema not in ["incan.native-shared/1", "incan.native-shared/2"]:
-                return Err(f"{witness.0}: unsupported native shared-library witness {schema}")
-            listed = document.require("libraries").map_err((error) => f"{witness.0}: {error.message()}")?
-            for library in listed.expect_array().map_err((error) => f"{witness.0}: {error.message()}")?:
-                loaded = library.require("path").map_err((error) => f"{witness.0}: {error.message()}")?
-                if not Path(loaded.expect_str().map_err((error) => f"{witness.0}: {error.message()}")?).is_file():
+            for path in carrier_paths(witness)?:
+                if not Path(path).is_file():
                     return Ok(false)
             return Ok(true)
+
+
+pub def carrier_paths(witness: Path) -> Result[list[str], str]:
+    """Read exact loader files from the native compiler's selected witness."""
+    text = witness.read_text("utf-8", "strict").map_err((error) => f"{witness.0}: {error.message()}")?
+    document = parse(text).map_err((error) => f"{witness.0}: {error.message()}")?
+    schema = document.require("schema").and_then((value) => value.expect_str()).map_err(
+        (error) => f"{witness.0}: {error.message()}",
+    )?
+    if schema not in ["incan.native-shared/1", "incan.native-shared/2"]:
+        return Err(f"{witness.0}: unsupported native shared-library witness {schema}")
+    listed = document.require("libraries").map_err((error) => f"{witness.0}: {error.message()}")?
+    mut paths: list[str] = []
+    for library in listed.expect_array().map_err((error) => f"{witness.0}: {error.message()}")?:
+        loaded = library.require("path").map_err((error) => f"{witness.0}: {error.message()}")?
+        paths.append(loaded.expect_str().map_err((error) => f"{witness.0}: {error.message()}")?)
+    return Ok(paths)

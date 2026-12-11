@@ -8,6 +8,7 @@ from rust::std::time import Instant
 from std.datetime.civil import DateTime
 from std.encoding.hex import hexlify
 from std.environ import EnvironError, get_or
+from std.runtime import CapabilityDenied
 from std.fs import IoError, Path
 from std.hash import HashError, file_digest
 from std.json import JsonError, JsonValue
@@ -28,6 +29,14 @@ pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
     match result:
         Ok(value) => return Ok(value)
         Err(error) => return Err(error.message())
+
+
+pub def environ_result[T](result: Result[T, Union[EnvironError, CapabilityDenied]]) -> Result[T, str]:
+    """Render either a host environment error or an authority refusal."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(EnvironError(error)) => return Err(error.message())
+        Err(CapabilityDenied(error)) => return Err(error.message())
 
 
 pub def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:

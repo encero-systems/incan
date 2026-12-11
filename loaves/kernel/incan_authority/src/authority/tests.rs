@@ -68,7 +68,7 @@ fn authority_modes_retain_only_requested_evidence() {
 #[test]
 fn scoped_authority_projects_effective_containment_grants() -> Result<(), Box<dyn std::error::Error>> {
     let mut operation = request();
-    let root = std::path::absolute("granted")?;
+    let root = std::env::current_exe()?.with_file_name("granted");
     let subdirectory = root.join("nested");
     let sibling = root.with_file_name("other");
     let grant = |matcher| ScopedGrant {
@@ -107,7 +107,7 @@ fn scoped_authority_projects_effective_containment_grants() -> Result<(), Box<dy
 #[test]
 fn scoped_authority_matches_a_directory_grant() -> Result<(), Box<dyn std::error::Error>> {
     let mut operation = request();
-    let root = std::path::absolute("granted")?;
+    let root = std::env::current_exe()?.with_file_name("granted");
     let grant = ScopedGrant {
         capability: operation.capability.clone(),
         scope: vec![ScopeConstraint {

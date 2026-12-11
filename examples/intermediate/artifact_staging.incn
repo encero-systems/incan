@@ -27,6 +27,7 @@ from std.compression import CompressionError, gzip
 from std.io import IoError
 from std.tempfile import TemporaryDirectory
 from std.uuid import UUID, UuidError
+from std.runtime import CapabilityDenied
 
 
 enum StageError:
@@ -68,9 +69,11 @@ def stage(payload: bytes) -> Result[Staged, StageError]:
     ))
 
 
-def identity_failed(error: UuidError) -> StageError:
+def identity_failed(error: Union[UuidError, CapabilityDenied]) -> StageError:
     """Report an id that could not be generated as a staging failure."""
-    return StageError.Identity(error.message())
+    match error:
+        UuidError(details) => return StageError.Identity(details.message())
+        CapabilityDenied(denied) => return StageError.Identity(denied.message())
 
 
 def compression_failed(error: CompressionError) -> StageError:

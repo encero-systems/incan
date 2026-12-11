@@ -14,9 +14,11 @@ retryable.
 
 from rust::incan_loaf_names import native_crate_name
 from rust::std::fs import read_link
+from rust::std::env::consts import OS
 from rust::std::os::unix::process import CommandExt, ExitStatusExt
 from trace_adapter import flush as flush_trace
-from rust::std::process import Command
+from rust::std::process import Child, Command, Stdio
+from rust::incan_authority::authority import LaunchAuthority
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from std.primitives.locking import LockGuard
@@ -27,10 +29,12 @@ from pub::internal_models.overload_members import MethodLookup
 from bakery import (
     bakery,
     claim,
+    fact_file,
     fact_member,
     find,
     bind_library_fact,
     find_executable_payload,
+    find_launch_executable_payload,
     find_sole,
     view_directory,
     reached,
@@ -56,7 +60,7 @@ from compiler_worker import relay_console
 from core_process import wait_for_command
 from engine_overlay import EDITOR_DOCUMENT_SCHEMA
 from engine_program_records import NativeUnit
-from observation import trace, trace_launch
+from observation import file_digest, trace, trace_launch
 from project_library import library_loaf, library_output, shared_library
 from provider_body_work import ProviderBodyWork
 from scratch import scratch_directory
@@ -74,18 +78,20 @@ from unit_compiler import (
     run_compiler,
     write_unit,
 )
-from files import discard_file
+from files import discard_file, read
 from files import make_directory
 from publication import place
 from view_directory import replace_view_directory
 from view_lock import write_view_lock
 from unit_freshness import Key, unit_key
 from unit_rust import obtain_library_unit, prepare_native
-from shared_link import carriers_present, development_link, library_witness, linkage_key
+from shared_link import carrier_paths, carriers_present, development_link, library_witness, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import io_result
 from target_selection import cross_target, output_profile
+from program_authority import ProgramPolicy, catalog_path, start_governed, transport_policy
+from pub::incan_platform.children import spawn_unmasked
 
 
 pub model CheckedUnit:
@@ -666,6 +672,9 @@ def publish_execution_aliases(output: Path, selected: Path, fact: Fact, kind: st
     placement = write_view_lock(output)?
     for path in executable_outputs(kind, output, shared):
         publish_execution_alias(path, relative.joinpath(path.name()), false)?
+    authority = catalog_path(output)
+    if fact_member(fact, authority.name()) is not None:
+        publish_execution_alias(authority, relative.joinpath(authority.name()), false)?
     bundle = debug_bundle(output)
     if has_files_under(fact, bundle.name()):
         publish_execution_alias(bundle, relative.joinpath(bundle.name()), true)?
@@ -695,6 +704,9 @@ pub def view_executable(store: Path, fact: Fact, output: Path, kind: str, shared
     placement = write_view_lock(output)?
     for path in executable_outputs(kind, output, shared):
         view(store, fact, path.name(), path)?
+    authority = catalog_path(output)
+    if fact_member(fact, authority.name()) is not None:
+        view(store, fact, authority.name(), authority)?
     bundle = debug_bundle(Path(output.name())).0
     if has_files_under(fact, bundle):
         view_directory(store, fact, debug_bundle(output), bundle)?
@@ -714,6 +726,10 @@ pub class ProgramLaunch:
     lease: Option[ProcessLease]
     scratch: Option[TemporaryDirectory] = None
     temporary: Option[NamedTemporaryFile] = None
+    digest: str = ""
+    baked: Option[tuple[Path, str]] = None
+    authority: Option[Rc[LaunchAuthority]] = None
+    loader_files: list[str] = []
 
     @staticmethod
     pub def rust_harness(program: str, logical: str, temporary: Option[NamedTemporaryFile]) -> ProgramLaunch:
@@ -737,7 +753,68 @@ pub class ProgramLaunch:
         lease = lease_unit(store, identity)?
         program = execution_file(binary, identity, digest).0
         record_work(Operation.ProgramPrepare, program, preparing)
-        return Ok(ProgramLaunch(program=program, logical=binary.0, lease=Some(lease)))
+        return Ok(
+            ProgramLaunch(
+                program=program, logical=binary.0, lease=Some(lease), digest=digest, baked=Some((store, identity)),
+            ),
+        )
+
+    pub def select_authority(mut self, policy: ProgramPolicy, rust_catalog: Option[str] = None) -> Result[None, str]:
+        """Resolve launch-only policy against the selected executable's catalog under its retained lease."""
+        if not policy.requested():
+            return Ok(None)
+        if self.digest == "":
+            self.digest = file_digest(Path(self.program))?
+        fact = self.selected_launch_fact()?
+        catalog = match rust_catalog:
+            Some(document) => document
+            None => self.authority_catalog(fact)?
+        resolved = policy.resolve(catalog, self.digest)?
+        if resolved.contained:
+            if let Some(witness) = self.launch_companion(library_witness(Path(self.program)), fact):
+                self.loader_files = carrier_paths(witness)?
+        self.authority = Some(Rc.new(resolved))
+        return Ok(None)
+
+    def selected_launch_fact(self) -> Result[Option[Fact], str]:
+        """Resolve launch companions within the retained fact for the chosen executable payload."""
+        if let Some((store, identity)) = self.baked:
+            name = Path(self.program).name()
+            return find_launch_executable_payload(store, identity, name, self.digest)
+        return Ok(None)
+
+    def launch_companion(self, path: Path, selected: Borrowed[Option[Fact]]) -> Option[Path]:
+        """Select a producer-owned companion, including one in a private uncacheable compilation."""
+        if let Some((store, _)) = self.baked:
+            if let Some(fact) = selected:
+                return fact_file(store, fact, path.name())
+            return None
+        if self.scratch is not None and path.is_file():
+            return Some(path)
+        return None
+
+    def authority_catalog(self, selected: Borrowed[Option[Fact]]) -> Result[str, str]:
+        """Read the authenticated catalog associated with the selected executable."""
+        if let Some(path) = self.launch_companion(catalog_path(Path(self.program)), selected):
+            return read(path)
+        return Err(f"the selected executable {self.logical} has no admitted authority catalog")
+
+    pub def start(
+        self, mut command: BorrowedMut[Command], stdin: Stdio, stdout: Stdio, stderr: Stdio,
+        cases: Option[str] = None,
+    ) -> Result[Child, str]:
+        """Start the selected program under the same request for CLI runs and both kinds of test harness."""
+        match self.authority:
+            Some(selected) =>
+                if selected.contained:
+                    physical = Path(self.program).resolve().map_err((error) => error.message())?
+                    return start_governed(physical.0, command, selected, self.loader_files, stdin, stdout, stderr, cases)
+                transport_policy(command, Some(selected.policy))
+            None => transport_policy(command, None)
+        if let Some(group) = cases:
+            command.env("INCAN_TEST_CASES", group)
+        command.stdin(stdin).stdout(stdout).stderr(stderr)
+        return spawn_unmasked(command).map_err((error) => f"cannot start {self.logical}: {error}")
 
     pub def run(mut self, arguments: list[str], argv0: Option[str], wait: bool) -> Result[i32, str]:
         """
@@ -753,6 +830,21 @@ pub class ProgramLaunch:
             command.arg(argument)
         trace_launch(self.program)
         trace_failed = flush_trace()
+        match self.authority:
+            Some(selected) =>
+                if selected.contained:
+                    if OS == "macos" and argv0 is not None and argv0 != Some(self.logical):
+                        return Err("governed launch cannot set a custom --argv0 on macOS")
+                    trace(f"program authority {selected.decision} for {self.digest}")
+                    mut child = self.start(command, Stdio.inherit(), Stdio.inherit(), Stdio.inherit())?
+                    terminal = child.wait().map_err((error) => str(error))
+                    self.release_pin()
+                    status = terminal?
+                    if let Some(code) = status.code():
+                        return Ok(code)
+                    return Ok(128i32 + status.signal().unwrap_or(1i32))
+                transport_policy(command, Some(selected.policy))
+            None => transport_policy(command, None)
         # 2. A waiting launcher ends its hold only after the child has exited.
         if wait or trace_failed or self.scratch is not None:
             finished = wait_for_command(command, self.logical)

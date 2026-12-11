@@ -81,6 +81,23 @@ pub model FeatureDeclaration:
 
 
 @derive(Eq)
+pub model AuthorityLayer:
+    """One manifest layer's authority mode and requested grants for a run or test."""
+
+    pub mode: Option[str] = None
+    pub allow: list[str] = []
+
+
+@derive(Eq)
+pub model AuthorityIntent:
+    """Execution-only policy declared by a project, its environments, and its named targets."""
+
+    pub project: AuthorityLayer = AuthorityLayer()
+    pub environments: dict[str, AuthorityLayer] = {}
+    pub targets: dict[str, AuthorityLayer] = {}
+
+
+@derive(Eq)
 pub model ProjectIntent:
     """Supported authored fields, independent of comments and source locations."""
 
@@ -122,6 +139,8 @@ pub model ProjectIntent:
     pub rust_lints: RustLints = RustLints()
     # The `provider`-kind `[dependencies]` entries (RFC 117), by alias.
     pub providers: list[ProviderRequirement] = []
+    # Execution policy is read independently of unit options and has no compiled representation.
+    pub authority: AuthorityIntent = AuthorityIntent()
 
     pub def has_local_dependency_overlay(self, environment: str) -> bool:
         """Whether this environment selected a local list different from production."""

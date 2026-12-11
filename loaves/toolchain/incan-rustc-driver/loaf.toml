@@ -43,3 +43,7 @@ path = "src/link_main.rs"
 # Native runtime code is linked by compiled programs rather than by the compiler binary.
 [tool.incan.codegraph]
 sources = ["../../compiler/incan_native_runtime"]
+
+# Driver tests start the pinned compiler to verify native records and provider artifacts.
+[tool.incan.authority.environments.test]
+mode = "permissive"

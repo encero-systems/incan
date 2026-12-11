@@ -7,6 +7,7 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.encoding import EncodingError
 from std.environ import EnvironError
+from std.runtime import CapabilityDenied
 from std.fs import IoError, Path
 from std.json import JsonError, JsonValue
 from std.regex import Regex, RegexError
@@ -51,6 +52,14 @@ pub def regex_result[T](result: Result[T, RegexError]) -> Result[T, str]:
     match result:
         Ok(value) => return Ok(value)
         Err(error) => return Err(error.message())
+
+
+pub def environ_result[T](result: Result[T, Union[EnvironError, CapabilityDenied]]) -> Result[T, str]:
+    """Render either a host environment error or an authority refusal."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(EnvironError(error)) => return Err(error.message())
+        Err(CapabilityDenied(error)) => return Err(error.message())
 
 
 pub def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:

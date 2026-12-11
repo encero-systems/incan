@@ -18,7 +18,7 @@ The implementation is split into `std.datetime.runtime`, `std.datetime.civil`, a
 
 `Duration` is the elapsed-time value type. It wraps Rust `std::time::Duration`, is nonnegative, and has unit factories such as seconds, milliseconds, microseconds, and nanoseconds.
 
-`Instant` represents a monotonic clock reading for elapsed-time measurement. `SystemTime` represents a host system-clock timestamp. Construction from Unix time can fail when the platform cannot represent the requested timestamp, so Unix factories return `Result`.
+`Instant` represents a monotonic clock reading for elapsed-time measurement. `SystemTime` represents a host system-clock timestamp. `Instant.now()`, `Instant.elapsed()`, and `SystemTime.now()` use `host.clock.read` and stop the current task on refusal. Construction from Unix time can fail when the platform cannot represent the requested timestamp, so Unix factories return `Result`.
 
 ## Civil values
 

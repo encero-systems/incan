@@ -38,3 +38,7 @@ type = "lib"
 byteorder = { loaf = "crates-io/byteorder", version = "1" }
 encoding_rs = { loaf = "crates-io/encoding_rs", version = "0.8" }
 incan_std_primitives = { loaf = "incan_stdlib_primitives", path = "../../stdlib/primitives" }
+
+# Compiler session tests stage fixture projects in a temporary directory.
+[tool.incan.authority.environments.test]
+allow = ["host.fs.read", "host.fs.write", "host.env.read"]

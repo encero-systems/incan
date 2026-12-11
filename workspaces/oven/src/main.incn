@@ -73,6 +73,7 @@ from cli_help import help_hint, unknown_option
 from command_help import UNIT_VALUE_OPTIONS, command_help, usage, version_text
 from command_options import require_command_options
 from unit_options import Options, parse_options, program_arguments
+from program_authority import ProgramPolicy, program_policy
 from surfaces import INSPECT_OVEN_MOVED, INTEROP_BAKE_MOVED, OVEN, invoked, misplaced
 from trust_commands import trust_command
 from project_scaffold import ScaffoldCommand, parse_scaffold, scaffold
@@ -613,6 +614,11 @@ def records_command(command: str, arguments: list[str]) -> None:
                 warn_tolerated_entries(command, Path(options.path))
             # An explicit file keeps its path. A changed spelling here is the entry selected from a Loaf directory.
             from_directory = source.0 != options.path
+            mut authority = ProgramPolicy()
+            if command == "run":
+                match program_policy(options, source, command):
+                    Ok(policy) => authority = policy
+                    Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
             built = execute_records(
                 command,
                 source,
@@ -625,6 +631,7 @@ def records_command(command: str, arguments: list[str]) -> None:
                 unit_options,
                 options.output,
                 from_directory,
+                authority,
             )
             finish(command, records_library_graph(command, options, source, built), format)
 
@@ -838,6 +845,7 @@ def ran(options: Options, passed: list[str]) -> Result[i32, str]:
     if let Some(selected) = options.argv0:
         argv0 = selected
     mut launch = ProgramLaunch.from_compilation(made, binary)?
+    launch.select_authority(program_policy(options, Path(options.path), "run")?)?
     return launch.run(passed, Some(argv0), false)
 
 
@@ -895,8 +903,9 @@ def project_cases(options: Options, runner: RunnerOptions) -> Result[Collected, 
         return Err(f"{options.path}: the Loaf has no test_*.incn modules and no Rust facet tests")
     mut collected = Collected()
     if facet:
+        policy = program_policy(options, Path(options.path), "test")?
         for binary in build_rust_test_units(rust_request(options)?)?:
-            for test_case in selected_rust_cases(binary, Path(options.path))?:
+            for test_case in selected_rust_cases(binary, Path(options.path), policy, options.profile)?:
                 collected.cases.append(test_case)
     modules = module_cases(options, runner, sources, Path(options.path))?
     for test_case in modules.cases:
@@ -933,7 +942,8 @@ def module_cases(options: Options, runner: RunnerOptions, sources: list[Path], r
             found.append([])
             continue
         reported = relative_name(source, here)
-        found.append(selected_cases(made, binary, relative_name(source, root), source.name(), reported)?)
+        policy = program_policy(options, source, "test")?
+        found.append(selected_cases(made, binary, relative_name(source, root), source.name(), reported, policy)?)
     mut batches: list[list[int]] = []
     if runner.jobs == 1 and not runner.list:
         batches = batch_groups(found)
@@ -973,7 +983,8 @@ def batch_cases(
     if made.code != 0:
         return Ok((made.code, []))
     mut cases: list[TestCase] = []
-    for test_case in selected_cases(made, binary, "", "", "")?:
+    policy = program_policy(options, members[0], "test")?
+    for test_case in selected_cases(made, binary, "", "", "", policy)?:
         match module_of(test_case, members, Path(unit.project_root)):
             None => return Err(f"batch unit {binary.0} reports a case of an unknown module {test_case.module}")
             Some(module) =>

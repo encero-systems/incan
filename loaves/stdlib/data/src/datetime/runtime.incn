@@ -15,6 +15,8 @@ println(started.elapsed().whole_seconds())
 """
 
 from rust::std::time import Duration as RustDuration, Instant as RustInstant, SystemTime as RustSystemTime, UNIX_EPOCH
+from rust::incan_std_primitives::errors import raise_value_error
+from std.runtime import CapabilityDenied, host
 pub from std.datetime.error import DateTimeError
 
 const _DAYS_PER_WEEK: int = 7
@@ -236,7 +238,9 @@ pub model Instant:
         Returns:
             Current monotonic instant.
         """
-        return Instant(value=RustInstant.now())
+        match _read_monotonic_clock():
+            Ok(value) => return value
+            Err(denied) => return raise_value_error(denied.message())
 
     pub def elapsed(self) -> Duration:
         """
@@ -245,7 +249,7 @@ pub model Instant:
         Returns:
             Saturating elapsed duration reported by Rust `Instant`.
         """
-        return Duration(value=self.value.elapsed())
+        return Instant.now().duration_since(self)
 
     pub def duration_since(self, earlier: Instant) -> Duration:
         """
@@ -342,7 +346,9 @@ pub model SystemTime:
         Returns:
             Current host system time.
         """
-        return SystemTime(value=RustSystemTime.now())
+        match _read_system_clock():
+            Ok(value) => return value
+            Err(denied) => return raise_value_error(denied.message())
 
     @staticmethod
     pub def from_unix_seconds(seconds: int) -> Result[SystemTime, DateTimeError]:
@@ -522,3 +528,15 @@ def _floor_div(numerator: int, denominator: int) -> int:
     if numerator < 0 and numerator % denominator != 0:
         return quotient - 1
     return quotient
+
+
+@provider_operation(host.clock.read)
+def _read_monotonic_clock() -> Result[Instant, CapabilityDenied]:
+    """Read the monotonic clock under the caller's authority."""
+    return Ok(Instant(value=RustInstant.now()))
+
+
+@provider_operation(host.clock.read)
+pub def _read_system_clock() -> Result[SystemTime, CapabilityDenied]:
+    """Read the wall clock and let other Data operations preserve a typed refusal."""
+    return Ok(SystemTime(value=RustSystemTime.now()))

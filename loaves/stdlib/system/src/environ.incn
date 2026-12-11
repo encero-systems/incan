@@ -19,10 +19,12 @@ Example:
 """
 
 from rust::std::env import args_os
+from rust::incan_std_primitives::errors import raise_value_error
 pub from std.primitives.environ import EnvironErrorKind
 from std.primitives.environ import read as _get_raw
 pub from std.traits.error import Error
 pub from std.traits.convert import TryFrom
+from std.runtime import CapabilityDenied, host
 
 
 @derive(Clone)
@@ -108,7 +110,8 @@ pub class EnvironError with Error:
         return self.detail
 
 
-pub def get(key: str) -> Result[str, EnvironError]:
+@provider_operation(host.env.read)
+pub def get(key: str) -> Result[str, Union[EnvironError, CapabilityDenied]]:
     """
     Return a required current-process environment variable.
 
@@ -116,10 +119,12 @@ pub def get(key: str) -> Result[str, EnvironError]:
         key: Environment key to read. Empty keys and keys containing `=` or NUL are invalid.
 
     Returns:
-        `Ok(value)` when `key` is present and Unicode, or `Err(EnvironError)` for missing, invalid, or non-Unicode
-        variables.
+        `Ok(value)` when `key` is present and Unicode. `CapabilityDenied` reports a refused read and `EnvironError`
+        reports missing, invalid, or non-Unicode variables.
     """
-    return _get_raw(key).map_err((kind) => _error_from_raw_kind(key, kind))
+    match _get_raw(key):
+        Ok(value) => return Ok(value)
+        Err(kind) => return Err(_error_from_raw_kind(key, kind))
 
 
 pub def get_optional(key: str) -> Option[str]:
@@ -131,11 +136,14 @@ pub def get_optional(key: str) -> Option[str]:
 
     Returns:
         `Some(value)` when `key` is present and Unicode. Returns `None` for missing, invalid-key, or non-Unicode
-        reads. Use `get()` when callers need the precise error category.
+        reads. A capability refusal stops the task. Use `get()` to handle the refusal as a value.
     """
-    match _get_raw(key):
+    match get(key):
         Ok(value) => return Some(value)
-        Err(_) => return None
+        Err(error) =>
+            match error:
+                CapabilityDenied(denied) => return raise_value_error(denied.message())
+                EnvironError(_) => return None
 
 
 pub def get_or(key: str, default: str) -> str:
@@ -147,14 +155,15 @@ pub def get_or(key: str, default: str) -> str:
         default: Value returned for every missing, invalid-key, or non-Unicode read.
 
     Returns:
-        The present Unicode value for `key`, or `default` when no Unicode value is available.
+        The present Unicode value for `key`, or `default` when no Unicode value is available. A capability refusal
+        stops the task.
     """
     match get_optional(key):
         Some(value) => return value
         None => return default
 
 
-pub def get_as[T with TryFrom[str]](key: str) -> Result[Option[T], EnvironError]:
+pub def get_as[T with TryFrom[str]](key: str) -> Result[Option[T], Union[EnvironError, CapabilityDenied]]:
     """
     Return an optional current-process environment variable converted through `TryFrom[str]`.
 
@@ -164,7 +173,7 @@ pub def get_as[T with TryFrom[str]](key: str) -> Result[Option[T], EnvironError]
     Returns:
         `Ok(Some(value))` when `key` is present, Unicode, and the target type accepts the string value. Returns
         `Ok(None)` when `key` is absent. Returns `Err(EnvironError)` for invalid keys, non-Unicode values, and target
-        conversion failures.
+        conversion failures. Returns `Err(CapabilityDenied)` when the read is refused.
     """
     match get(key):
         Ok(value) =>
@@ -172,12 +181,15 @@ pub def get_as[T with TryFrom[str]](key: str) -> Result[Option[T], EnvironError]
                 Ok(parsed) => return Ok(Some(parsed))
                 Err(_) => return Err(EnvironError.invalid_value(key, "the requested type"))
         Err(error) =>
-            if error.kind() == EnvironErrorKind.Missing:
-                return Ok(None)
-            return Err(error)
+            match error:
+                EnvironError(missing) =>
+                    if missing.kind() == EnvironErrorKind.Missing:
+                        return Ok(None)
+                    return Err(missing)
+                CapabilityDenied(denied) => return Err(denied)
 
 
-pub def get_as[T with TryFrom[str]](key: str, default: T) -> Result[T, EnvironError]:
+pub def get_as[T with TryFrom[str]](key: str, default: T) -> Result[T, Union[EnvironError, CapabilityDenied]]:
     """
     Return a typed current-process environment value or a default when the key is absent.
 
@@ -187,7 +199,7 @@ pub def get_as[T with TryFrom[str]](key: str, default: T) -> Result[T, EnvironEr
 
     Returns:
         `Ok(value)` when the key is present and converts successfully, or `Ok(default)` when the key is absent.
-        Invalid keys, non-Unicode values, and conversion failures remain errors and never fall back to `default`.
+        Invalid keys, non-Unicode values, conversion failures, and capability refusals remain errors.
     """
     return Ok(get_as[T](key)?.unwrap_or(default))
 

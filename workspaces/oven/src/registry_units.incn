@@ -199,7 +199,7 @@ def resolve(
     """Backtrack exact producer closures, stopping after two distinct solutions prove ambiguity."""
     if index == len(roots):
         return Ok([(chosen, bindings)])
-    demand = roots[index].demand
+    demand: RegistryDemand = roots[index].demand
     groups = candidate_groups(
         [unit for unit in entries.values()],
         roots[index],
@@ -286,7 +286,7 @@ def candidate_groups(
     mode: str,
 ) -> Result[list[list[RegistryUnit]], str]:
     """Honor exact producer records, distinguishing an unavailable request from an incompatible recorded choice."""
-    demand = restricted.demand
+    demand: RegistryDemand = restricted.demand
     if demand.key() in resolved:
         return Ok([[unit for unit in units if unit.identity() == resolved[demand.key()]]])
     loaf = demand.selection.loaf

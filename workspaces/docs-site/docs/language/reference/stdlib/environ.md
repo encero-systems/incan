@@ -19,18 +19,18 @@ from std.primitives.environ import EnvironErrorKind, read
 
 `EnvironErrorKind` is the same declaration exported by `std.environ`. `InvalidValue` is used by the higher-level typed conversion functions, and `Other` remains available for compatibility; `read` does not produce these categories. Error values contain only the category, never the observed environment value. A call observes the process environment at that time; it does not create a configuration snapshot or mutate the environment.
 
-`get` adds the requested key and redacted error context. `get_optional` and `get_or` intentionally collapse all failed observations. `get_as` applies its default only for a missing key. These behaviors are unchanged by the primitive import path.
+`get` checks `host.env.read` for the requested key and returns `CapabilityDenied` on refusal. The typed conversions propagate this error. `get_optional` and `get_or` stop the current task on a refusal.
 
 ## Functions
 
 | Signature | Contract |
 | --- | --- |
-| `args() -> Result[list[str], EnvironError]` | Returns the process argument vector: the program name first, exactly as the host supplied it, then each argument in order. Every entry is Unicode text; the first argument that is not valid Unicode returns `not_unicode` with `key` set to its position, `argv[2]`, and the observed bytes never appear in the error. |
-| `get(key: str) -> Result[str, EnvironError]` | Returns the present Unicode value of `key`. A missing key returns `missing`, an invalid key `invalid_key`, and a non-Unicode host value `not_unicode`. |
-| `get_optional(key: str) -> Option[str]` | Returns `Some(value)` for a present Unicode value and `None` for a missing key, an invalid key, or a non-Unicode value. |
-| `get_or(key: str, default: str) -> str` | Returns the present Unicode value, or `default` whenever `get_optional` would return `None`. |
-| `get_as[T with TryFrom[str]](key: str) -> Result[Option[T], EnvironError]` | Returns `Ok(None)` when `key` is absent. A present value is converted through `TryFrom[str]`; a conversion or validation failure returns `invalid_value`. An invalid key and a non-Unicode value return the errors `get` returns. |
-| `get_as[T with TryFrom[str]](key: str, default: T) -> Result[T, EnvironError]` | Returns `default` only when `key` is absent; the default may be passed positionally or as `default=`. A present value that fails conversion returns `invalid_value` even when a default is supplied. |
+| `args() -> Result[list[str], EnvironError]` | Returns the process argument vector: the program name first, as supplied by the host, then each argument in order. Every entry is Unicode text; the first argument that is not valid Unicode returns `not_unicode` with `key` set to its position, `argv[2]`, and the observed bytes never appear in the error. |
+| `get(key: str) -> Result[str, Union[EnvironError, CapabilityDenied]]` | Returns the present Unicode value of `key`. A missing key returns `missing`, an invalid key `invalid_key`, and a non-Unicode host value `not_unicode`. |
+| `get_optional(key: str) -> Option[str]` | Returns `Some(value)` for a present Unicode value and `None` for a missing key, an invalid key, or a non-Unicode value. An authority refusal stops the task. |
+| `get_or(key: str, default: str) -> str` | Returns the present Unicode value, or `default` whenever `get_optional` would return `None`. An authority refusal stops the task. |
+| `get_as[T with TryFrom[str]](key: str) -> Result[Option[T], Union[EnvironError, CapabilityDenied]]` | Returns `Ok(None)` when `key` is absent. A present value is converted through `TryFrom[str]`; a conversion or validation failure returns `invalid_value`. An invalid key and a non-Unicode value return the errors `get` returns. |
+| `get_as[T with TryFrom[str]](key: str, default: T) -> Result[T, Union[EnvironError, CapabilityDenied]]` | Returns `default` only when `key` is absent; the default may be passed positionally or as `default=`. A present value that fails conversion returns `invalid_value` even when a default is supplied. |
 
 A key is invalid when it is empty or contains `=` or NUL.
 
@@ -40,8 +40,9 @@ For a program started by `incan run`, the first argument names its executable vi
 
 ```incan
 from std.environ import EnvironError, args, get, get_as, get_optional, get_or
+from std.runtime import CapabilityDenied
 
-def main() -> Result[None, EnvironError]:
+def main() -> Result[None, Union[EnvironError, CapabilityDenied]]:
     token = get("API_TOKEN")?
     mode = get_optional("APP_MODE").unwrap_or("dev")
     region = get_or("APP_REGION", "eu-west-1")
@@ -59,6 +60,7 @@ A model, class, enum, or newtype that adopts `TryFrom[str]` can be read with `ge
 
 ```incan
 from std.environ import EnvironError, get_as
+from std.runtime import CapabilityDenied
 from std.traits.convert import TryFrom
 
 model Deployment with TryFrom[str]:
@@ -71,7 +73,7 @@ model Deployment with TryFrom[str]:
         return Ok(Deployment(name=value))
 
 
-def main() -> Result[None, EnvironError]:
+def main() -> Result[None, Union[EnvironError, CapabilityDenied]]:
     match get_as[Deployment]("DEPLOYMENT")?:
         Some(deployment) => println(deployment.name)
         None => println("no deployment")
@@ -82,6 +84,7 @@ A newtype over a convertible underlying type is converted through that type. Whe
 
 ```incan
 from std.environ import EnvironError, get_as
+from std.runtime import CapabilityDenied
 
 type Port = newtype int:
     def from_underlying(value: int) -> Result[Self, ValidationError]:
@@ -90,7 +93,7 @@ type Port = newtype int:
         return Ok(Port(value))
 
 
-def main() -> Result[None, EnvironError]:
+def main() -> Result[None, Union[EnvironError, CapabilityDenied]]:
     port = get_as[Port]("PORT", default=8080)?
     println(port.0)
     return Ok(None)

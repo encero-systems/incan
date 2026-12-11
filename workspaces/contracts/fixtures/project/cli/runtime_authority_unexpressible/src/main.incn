@@ -1,0 +1,12 @@
+# behavior: A governed run whose HTTP host and method cannot be enforced refuses to start.
+# cli-commands:
+#   run src/main.incn --mode governed --allow host.http.request:host=fixture.invalid,method=GET
+# expect-stderr-contains:
+#   governed launch cannot enforce `host.http.request`
+#   host=fixture.invalid
+# expect-exit: 1
+
+
+def main() -> None:
+    """Print only if the host incorrectly admits a launch that cannot enforce its grant."""
+    println("program started")

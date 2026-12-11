@@ -4,13 +4,16 @@ owner enforces and end in one typed terminal.
 """
 
 from rust::std::cell import RefCell
+from rust::std::ffi import OsString
 from rust::std::io import Error
 from rust::std::os::unix::process import CommandExt, ExitStatusExt
-from rust::std::process import Child, Command, ExitStatus, Output
+from rust::std::process import Child, Command, ExitStatus, Output, Stdio
 from rust::std::rc import Rc
 from rust::std::time import Instant
 from rust::incan_platform_clock import (
+    ProgramContainment,
     contained_compiler,
+    contained_program,
     kill_process_group,
     retain_child as native_retain,
     spawn_unmasked as native_spawn,
@@ -227,6 +230,15 @@ pub def capture_contained(
 ) -> Result[tuple[u32, Output, list[str]], Error]:
     """Collect a contained child and the denied paths the OS can attribute to its own execution domain."""
     return contained_compiler(command, read, directories, write, execute)
+
+
+pub def start_contained_program(
+    mut command: BorrowedMut[Command], program: str, read: list[str], write: list[str], execute: list[str],
+    environment: list[tuple[OsString, OsString]], stdin: Stdio, stdout: Stdio, stderr: Stdio,
+) -> Result[Child, Error]:
+    """Start the selected program with its projected physical grant and caller-owned streams."""
+    rights = ProgramContainment(read=read, write=write, execute=execute, environment=environment)
+    return contained_program(command, program, rights, stdin, stdout, stderr)
 
 
 pub def terminal_from_status(status: ExitStatus) -> ChildTerminal:

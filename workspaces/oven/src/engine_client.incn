@@ -27,6 +27,7 @@ pub from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind
 from error_text import json_result
 from incan_units import ProgramLaunch
+from program_authority import ProgramPolicy
 from json_fields import required_text
 from observation import file_metadata, trace
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
@@ -180,6 +181,7 @@ pub def execute(
     unit_options: str = "",
     output: str = "",
     from_directory: bool = false,
+    authority: ProgramPolicy = ProgramPolicy(),
 ) -> Result[i32, str]:
     """
     Build or run one file through the engine.
@@ -202,6 +204,7 @@ pub def execute(
     view = project_view_name(view_scope(bound)?, view_source, view_profile, get_optional("OVEN_BODY_REFUSALS"), unit_options)?
     return execute_in(
         command, absolute, profile, arguments, argv0, format, proofs, view, bound, preflight, unit_options, output,
+        authority,
     )
 
 
@@ -228,6 +231,7 @@ def execute_in(
     mut preflight: BorrowedMut[ClientStoreAdmission],
     unit_options: str = "",
     output: str = "",
+    authority: ProgramPolicy = ProgramPolicy(),
 ) -> Result[i32, str]:
     """Run one records request in `view`, forking it from the home view `bound` names when it does not exist yet."""
     source = absolute
@@ -249,7 +253,7 @@ def execute_in(
         match prepare_local(store, admission, view, compiler.compiler, command, absolute, profile)?:
             LocalExecution.Miss => pass
             LocalExecution.Built => return Ok(0)
-            LocalExecution.Run(mut launch) => return run_selected(launch, absolute, arguments, argv0)
+            LocalExecution.Run(mut launch) => return run_selected(launch, absolute, arguments, argv0, authority)
     identity = identity_for(store, compiler)?
     first = connect(store, identity).map_err(detail)?
     record_work(Operation.EngineConnect, source.0, connecting)
@@ -303,7 +307,7 @@ def execute_in(
     if command == "run":
         mut launch = ProgramLaunch.prepare(store, binary, unit.identity, unit.payload)?
         _ = channel.transport.close()
-        return run_selected(launch, source, arguments, argv0)
+        return run_selected(launch, source, arguments, argv0, authority)
     # A build's output copy remains inside the reader scope.
     delivering = begin_work()
     mut code: Result[i32, str] = Ok(0)
@@ -398,9 +402,12 @@ def prepare_local(
             return Ok(LocalExecution.Built)
 
 
-def run_selected(mut launch: ProgramLaunch, source: Path, arguments: list[str], argv0: Option[str]) -> Result[i32, str]:
+def run_selected(
+    mut launch: ProgramLaunch, source: Path, arguments: list[str], argv0: Option[str], authority: ProgramPolicy,
+) -> Result[i32, str]:
     """Wait through the existing launch owner so cleanup can release its pin without copying it."""
     executing = begin_work()
+    launch.select_authority(authority)?
     code = launch.run(arguments, argv0, true)
     record_work(Operation.EngineChild, source.0, executing)
     return code

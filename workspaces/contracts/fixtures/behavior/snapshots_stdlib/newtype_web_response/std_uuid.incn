@@ -1,5 +1,6 @@
 # Former case std_uuid: std.uuid parses, converts and generates UUIDs of versions 3 to 8 with their variants, and the namespace constants render canonically (RFC 060)
 
+from std.runtime import CapabilityDenied
 from std.uuid import (
     MAX,
     NAMESPACE_DNS,
@@ -12,32 +13,49 @@ from std.uuid import (
 )
 
 
-def exercise_uuid() -> Result[None, UuidError]:
-    parsed = UUID.parse("550e8400-e29b-41d4-a716-446655440000")?
+def exercise_uuid() -> Result[None, str]:
+    parsed = UUID.parse("550e8400-e29b-41d4-a716-446655440000").map_err(_uuid_error)?
     same = UUID.from_int(parsed.to_int())
-    raw = parsed.to_bytes()?
-    roundtrip = UUID.from_bytes(raw)?
+    raw = parsed.to_bytes().map_err(_uuid_error)?
+    roundtrip = UUID.from_bytes(raw).map_err(_uuid_error)?
     assert same == parsed
     assert roundtrip == parsed
     assert NIL == UUID.nil()
     assert MAX == UUID.max()
-    assert parsed.version()? == UuidVersion.V4
-    assert parsed.variant()? == UuidVariant.Rfc9562
+    assert parsed.version().map_err(_uuid_error)? == UuidVersion.V4
+    assert parsed.variant().map_err(_uuid_error)? == UuidVariant.Rfc9562
     assert UUID.from_int(parsed.to_int()) == parsed
-    assert NAMESPACE_DNS.canonical()? == "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
-    assert NAMESPACE_URL.canonical()? == "6ba7b811-9dad-11d1-80b4-00c04fd430c8"
-    assert UUID.v3(NAMESPACE_DNS, "www.example.com")?.version()? == UuidVersion.V3
-    assert UUID.v4()?.version()? == UuidVersion.V4
-    assert UUID.v5(NAMESPACE_DNS, "www.example.com")?.version()? == UuidVersion.V5
-    assert UUID.v7()?.variant()? == UuidVariant.Rfc9562
-    assert UUID.v8(b"abcdefghijklmnop")?.version()? == UuidVersion.V8
-    println(parsed.canonical()?)
-    println(NAMESPACE_DNS.canonical()?)
+    assert NAMESPACE_DNS.canonical().map_err(_uuid_error)? == "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+    assert NAMESPACE_URL.canonical().map_err(_uuid_error)? == "6ba7b811-9dad-11d1-80b4-00c04fd430c8"
+    name_v3 = UUID.v3(NAMESPACE_DNS, "www.example.com").map_err(_uuid_error)?
+    random_v4 = UUID.v4().map_err(_generator_error)?
+    name_v5 = UUID.v5(NAMESPACE_DNS, "www.example.com").map_err(_uuid_error)?
+    time_v7 = UUID.v7().map_err(_generator_error)?
+    custom_v8 = UUID.v8(b"abcdefghijklmnop").map_err(_uuid_error)?
+    assert name_v3.version().map_err(_uuid_error)? == UuidVersion.V3
+    assert random_v4.version().map_err(_uuid_error)? == UuidVersion.V4
+    assert name_v5.version().map_err(_uuid_error)? == UuidVersion.V5
+    assert time_v7.variant().map_err(_uuid_error)? == UuidVariant.Rfc9562
+    assert custom_v8.version().map_err(_uuid_error)? == UuidVersion.V8
+    println(parsed.canonical().map_err(_uuid_error)?)
+    println(NAMESPACE_DNS.canonical().map_err(_uuid_error)?)
     println("uuid ok")
     return Ok(None)
+
+
+def _uuid_error(error: UuidError) -> str:
+    """Render a UUID parsing or assembly error for the contract output."""
+    return error.message()
+
+
+def _generator_error(error: Union[UuidError, CapabilityDenied]) -> str:
+    """Render either a UUID generation failure or a capability refusal."""
+    match error:
+        UuidError(construction) => return construction.message()
+        CapabilityDenied(refusal) => return refusal.message()
 
 
 pub def main() -> None:
     match exercise_uuid():
         Ok(_) => pass
-        Err(err) => println(err.message())
+        Err(error) => println(error)

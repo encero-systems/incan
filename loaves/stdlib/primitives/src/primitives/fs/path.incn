@@ -1,5 +1,6 @@
 """Simple lexical paths for primitive filesystem operations."""
 
+from rust::incan_authority::authority import program_current_dir
 from rust::std::fs import (
     File,
     copy,
@@ -14,8 +15,14 @@ from rust::std::fs import (
     set_permissions,
     write,
 )
-from rust::std::path import Path as RustPath
+from rust::std::io import Error as RustIoError
+from rust::std::path import Path as RustPath, PathBuf
 from rust::rustix::fs import statvfs
+
+
+pub def current_directory() -> Result[PathBuf, RustIoError]:
+    """Read the physical working directory without granting directory enumeration."""
+    return program_current_dir()
 
 
 pub model FilesystemCapacity:

@@ -18,3 +18,7 @@ incan_worker_host = { path = "../../loaves/compiler/incan_worker_host" }
 internal_models = { path = "../../loaves/compiler/internal_models" }
 internal_models_bindings = { path = "../../loaves/compiler/internal_models_bindings" }
 incan_mir_plan = { path = "../../loaves/compiler/incan_mir_plan" }
+
+# Oven integration tests start compiler workers and communicate over local sockets.
+[tool.incan.authority.environments.test]
+mode = "permissive"

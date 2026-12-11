@@ -1,0 +1,127 @@
+"""Select invocation policy at the foreground launch boundary."""
+
+from rust::incan_authority::authority import (
+    AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL,
+    LaunchAuthority, prepare_launch_authority,
+)
+from rust::std::env import vars_os
+from rust::std::ffi import OsString
+from rust::std::process import Child, Command, Stdio
+from pub::incan_platform.children import start_contained_program
+from rust::incan_lang::lang::stdlib import HOST_AUTHORITY_PACKAGE
+from std.environ import get_optional
+from std.fs import Path
+from files import read
+from intake import read_project
+from home import standard_artifact_dir
+from manifest_models import AuthorityLayer
+from unit import project_root_of
+from unit_options import Options
+from target_selection import output_profile, selected_target
+
+
+pub model ProgramPolicy:
+    """Launch-only grants with their physical policy directories and the independent host ceiling."""
+
+    pub mode: str = "observe"
+    pub sources: list[tuple[str, list[str]]] = []
+    pub ceiling: Option[tuple[str, list[str]]] = None
+
+    pub def requested(self) -> bool:
+        """Whether the executable needs an explicit policy transported to its runtime."""
+        return self.mode != "observe" or len(self.sources) != 0 or self.ceiling is not None
+
+    pub def resolve(self, catalog: str, digest: str) -> Result[LaunchAuthority, str]:
+        """Resolve against the executable's admitted catalog after the build or replay selects its payload."""
+        return prepare_launch_authority(catalog, self.mode, digest, self.sources, self.ceiling)
+
+
+pub def program_policy(options: Options, source: Path, command: str) -> Result[ProgramPolicy, str]:
+    """Combine project, environment, target, and explicit CLI choices in their owning directories."""
+    mut policy = ProgramPolicy()
+    if command == "test":
+        policy.mode = "governed"
+    mut project = project_root_of(source)
+    if source.is_dir() and source.joinpath("loaf.toml").is_file():
+        project = Some(source)
+    if not options.direct:
+        if let Some(root) = project:
+            manifest = read_project(root, options.manifests).map_err((error) => error.message())?
+            intent = manifest.intent.authority
+            apply_layer(policy, intent.project, root.0)
+            if command in intent.environments:
+                apply_layer(policy, intent.environments[command], root.0)
+            target = selected_target()
+            if target in intent.targets:
+                apply_layer(policy, intent.targets[target], root.0)
+    if let Some(mode) = options.authority_mode:
+        policy.mode = mode
+    if len(options.allow) > 0:
+        cwd = Path.cwd().map_err((error) => error.message())?
+        policy.sources.append((cwd.0, options.allow))
+    if let Some(file) = get_optional(str(AUTHORITY_CEILING_FILE)):
+        path = Path(file).resolve().map_err((error) => error.message())?
+        grants = [line.strip() for line in read(path)?.split("\n") if line.strip() != ""]
+        policy.ceiling = Some((path.parent().0, grants))
+    return Ok(policy)
+
+
+def apply_layer(mut policy: BorrowedMut[ProgramPolicy], layer: AuthorityLayer, root: str) -> None:
+    """Apply a layer's mode and retain its grant source with the manifest directory."""
+    if let Some(mode) = layer.mode:
+        policy.mode = mode
+    if len(layer.allow) > 0:
+        policy.sources.append((root, layer.allow))
+
+
+pub def catalog_path(program: Path) -> Path:
+    """The compiler-published catalog beside the exact executable selection."""
+    return Path(program.0 + str(AUTHORITY_CATALOG_SUFFIX))
+
+
+pub def rust_harness_catalog(profile: str) -> Result[str, str]:
+    """Read the selected toolchain's checked host declarations for an executable authored in Rust."""
+    package = str(HOST_AUTHORITY_PACKAGE)
+    directory = standard_artifact_dir(package, output_profile(profile))?
+    return read(catalog_path(directory.joinpath(package)))
+
+
+pub def transport_policy(mut command: BorrowedMut[Command], selected: Option[str]) -> None:
+    """Carry a selected policy or discard a reserved channel inherited from a parent invocation."""
+    match selected:
+        Some(policy) => _ = command.env(str(INVOCATION_AUTHORITY_CHANNEL), policy)
+        None => _ = command.env_remove(str(INVOCATION_AUTHORITY_CHANNEL))
+
+
+pub def start_governed(
+    program: str, mut command: BorrowedMut[Command], authority: Borrowed[LaunchAuthority],
+    loader_files: list[str], stdin: Stdio, stdout: Stdio, stderr: Stdio, cases: Option[str] = None,
+) -> Result[Child, str]:
+    """Apply the selected policy through the shared native platform before any authored code can run."""
+    for path in loader_files:
+        if not Path(path).is_file():
+            return Err(f"governed launch loader dependency is not a regular file: {path}")
+    mut environment: list[tuple[OsString, OsString]] = []
+    for key, value in vars_os():
+        if admitted_key(key, authority.environment):
+            environment.append((key, value))
+    environment.append((OsString.from(str(INVOCATION_AUTHORITY_CHANNEL)), OsString.from(authority.policy)))
+    if let Some(group) = cases:
+        environment.append((OsString.from("INCAN_TEST_CASES"), OsString.from(group)))
+    return start_contained_program(
+        command, program, authority.read + loader_files, authority.write, authority.execute,
+        environment, stdin, stdout, stderr,
+    ).map_err(
+        (error) => f"cannot launch governed program: {error}",
+    )
+
+
+def admitted_key(key: Borrowed[OsString], keys: Option[list[str]]) -> bool:
+    """Match granted Unicode names exactly and preserve native bytes under an unscoped environment grant."""
+    if let Some(text) = key.to_str():
+        name = str(text)
+        if name in [str(INVOCATION_AUTHORITY_CHANNEL), str(AUTHORITY_CEILING_FILE), "INCAN_TEST_CASES"]:
+            return false
+        if let Some(selected) = keys:
+            return name in selected
+    return keys is None

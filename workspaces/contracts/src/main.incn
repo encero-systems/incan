@@ -841,7 +841,7 @@ def case_failures(
         mut result: Result[Outcome, str] = Err("case did not run")
         match batched:
             Some(outcome) => result = outcome
-            None => result = invoke(incan, command(fixture, header), project)
+            None => result = invoke(incan, command(fixture, header), project, fixture.launch_environment(project))
         match result:
             Err(reason) => failures.append(reason)
             Ok(outcome) =>

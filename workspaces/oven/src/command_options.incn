@@ -9,6 +9,8 @@ from unit_options import Options
 
 pub def require_command_options(command: str, options: Options) -> Result[None, str]:
     """Each command admits only options it applies, and feature selection requires an owning project."""
+    if (options.authority_mode is not None or len(options.allow) > 0) and command not in ["run", "test"]:
+        return Err("--mode and --allow require run or test")
     if options.codegraph:
         if command != "build":
             return Err("--codegraph requires an Incan library build")

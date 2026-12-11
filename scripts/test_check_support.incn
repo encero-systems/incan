@@ -1,7 +1,7 @@
 """The shared script helpers report a failure as exactly the library's own message."""
 
 from std.encoding.hex import unhexlify
-from std.environ import get
+from std.environ import EnvironError, get
 from std.fs import Path
 from std.json import JsonValue
 from std.regex import Regex
@@ -38,9 +38,11 @@ def test_converters_carry_exactly_the_failure_message() -> Result[None, str]:
         Err(error) =>
             assert refusal(regex_result(Regex("("))) == error.message()
             assert refusal(compile_pattern("(")) == error.message()
-    match get("INCAN_CHECK_SUPPORT_UNSET_VARIABLE"):
+    unset = "INCAN_CHECK_SUPPORT_UNSET_VARIABLE"
+    match get(unset):
         Ok(_) => fail("an unset variable was read")
-        Err(error) => assert refusal(environ_result(get("INCAN_CHECK_SUPPORT_UNSET_VARIABLE"))) == error.message()
+        Err(EnvironError(error)) => assert refusal(environ_result(get(unset))) == error.message()
+        _ => fail("the environment provider refused the fixture capability")
     match unhexlify("zz"):
         Ok(_) => fail("non-hex text decoded")
         Err(error) => assert refusal(encoding_result(unhexlify("zz"))) == error.message()

@@ -37,16 +37,17 @@ For new code, use `UUID.v7()` for sortable generated IDs, `UUID.v4()` for opaque
 ## Generate New IDs
 
 ```incan
+from std.runtime import CapabilityDenied
 from std.uuid import UUID, UuidError
 
-def create_request_id() -> Result[UUID, UuidError]:
+def create_request_id() -> Result[UUID, Union[UuidError, CapabilityDenied]]:
     return UUID.v7()
 
-def create_record_id() -> Result[UUID, UuidError]:
+def create_record_id() -> Result[UUID, Union[UuidError, CapabilityDenied]]:
     return UUID.v4()
 ```
 
-Generation returns `Result` because clock access, randomness, and byte assembly are fallible operations. Use `?` when the caller already returns `Result`.
+Use `?` when the caller can return a UUID construction error or a capability refusal. A governed run that generates a version 7 UUID needs `host.clock.read` and `host.random`.
 
 ## Parse User or Protocol Input
 

@@ -38,7 +38,9 @@ from rust::incan_std_primitives::task import JoinHandle as RustJoinHandle, TaskJ
 from rust::incan_std_primitives::task import RuntimeFuture, RuntimeFnOnce
 from rust::incan_std_primitives::task import spawn as rust_spawn
 from rust::incan_std_primitives::task import spawn_blocking as rust_spawn_blocking
+from rust::incan_std_primitives::task import spawn_blocking_restricted, spawn_restricted
 from rust::incan_std_primitives::task import yield_now as rust_yield_now
+from std.runtime import Restriction
 
 
 pub type JoinHandle[T] = rusttype RustJoinHandle[T]:
@@ -62,6 +64,13 @@ pub def spawn[T with (Send, Static), TaskFuture with RuntimeFuture[T]](task: Tas
     return rust_spawn(task)
 
 
+pub def spawn[T with (Send, Static), TaskFuture with RuntimeFuture[T]](
+    task: TaskFuture, caps: Restriction,
+) -> JoinHandle[T]:
+    """Start a task whose authority is limited by `caps` throughout its execution and descendants."""
+    return spawn_restricted(task, caps.specification())
+
+
 pub def spawn_blocking[T with (Send, Static), TaskFn with RuntimeFnOnce[T]](task: TaskFn) -> JoinHandle[T]:
     """
     Spawn blocking work onto the runtime's blocking pool.
@@ -73,6 +82,13 @@ pub def spawn_blocking[T with (Send, Static), TaskFn with RuntimeFnOnce[T]](task
     has a chance to stop the work if the blocking task is still queued and has not started.
     """
     return rust_spawn_blocking(task)
+
+
+pub def spawn_blocking[T with (Send, Static), TaskFn with RuntimeFnOnce[T]](
+    task: TaskFn, caps: Restriction,
+) -> JoinHandle[T]:
+    """Start blocking work whose authority is limited by `caps` until the work returns."""
+    return spawn_blocking_restricted(task, caps.specification())
 
 
 pub async def yield_now() -> None:
