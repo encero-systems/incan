@@ -1,8 +1,10 @@
 //! Select a plain checked list's native constructors and loans before executable demand.
 
+use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    AggregateKind, Callee, Constant, HelperOp, Operand, Rvalue, Statement, StatementKind,
+    AggregateKind, Body, Callee, Constant, HelperOp, IterProtocol, Operand, OwnershipFact, Rvalue, Statement,
+    StatementKind,
 };
 use internal_models_native::namespace_nominal_records::{ListCallFacts, ListCallKind};
 
@@ -14,10 +16,12 @@ use crate::list_methods::list_contains_declaration;
 use crate::lists::list_element;
 use crate::nominal_frames::whole_slot;
 use crate::operand_borrows::list_slice_declaration;
+use crate::owned_lists::{list_iterator_next, list_iterator_start};
+use crate::plan_indices::plan_index;
 use crate::type_parameters::substitute;
 
 /// Select operations whose native carriers are determined by a whole checked storage slot.
-pub(crate) fn checked_list_call(statement: &Statement) -> Option<ListCallFacts> {
+pub(crate) fn checked_list_call(body: &Body, statement: &Statement, taking: &[i64]) -> Option<ListCallFacts> {
     let (local, kind, text_literal) = match &statement.kind {
         StatementKind::Assign {
             place,
@@ -50,8 +54,29 @@ pub(crate) fn checked_list_call(statement: &Statement) -> Option<ListCallFacts> 
             };
             (whole_slot(&read.place)?, ListCallKind::Contains, literal.then_some(1))
         }
+        StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Place(read)),
+        } if !taking.is_empty() && read.fact == OwnershipFact::Move && whole_slot(&read.place).is_some() => {
+            let local = whole_slot(place)?;
+            (local, ListCallKind::IteratorStart, None)
+        }
+        StatementKind::IterNext {
+            iterator: Operand::Place(read),
+            protocol: IterProtocol::Builtin,
+            ..
+        } => (whole_slot(&read.place)?, ListCallKind::IteratorNext, None),
         _ => return None,
     };
+    if kind.uses_iterator() {
+        if !taking.contains(&(plan_index(local) + 1)) {
+            return None;
+        }
+        body.locals
+            .get(local)?
+            .ty
+            .collection_arguments(CollectionTypeId::List)?;
+    }
     Some(ListCallFacts {
         local,
         kind,
@@ -86,6 +111,17 @@ pub(crate) fn declare_list_call(
     let PlanType::List(leaf, depth) = &native else {
         return Ok(());
     };
+    match call.kind {
+        ListCallKind::IteratorStart => {
+            externals.push(list_iterator_start(leaf, *depth, span));
+            return Ok(());
+        }
+        ListCallKind::IteratorNext => {
+            externals.push(list_iterator_next(leaf, *depth, intrinsics, span)?);
+            return Ok(());
+        }
+        _ => {}
+    }
     let element = list_element(leaf, *depth);
     let literal = call.text_literal.filter(|_| element == PlanType::String);
     if matches!(call.kind, ListCallKind::Contains) {

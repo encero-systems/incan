@@ -15,7 +15,12 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| !frame.demands.clone_calls.is_empty()) {
+    let version = if frames
+        .iter()
+        .any(|frame| frame.demands.list_calls.iter().any(|call| call.kind.uses_iterator()))
+    {
+        NominalFrameVersion::ListIterator
+    } else if frames.iter().any(|frame| !frame.demands.clone_calls.is_empty()) {
         NominalFrameVersion::Clone
     } else if frames.iter().any(|frame| !frame.demands.list_calls.is_empty()) {
         NominalFrameVersion::List
@@ -139,7 +144,14 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             .native_calls
             .iter()
             .any(|call| call.result.is_some_and(invalid) || call.receiver.is_some_and(invalid))
-        || demands.list_calls.iter().any(|call| invalid(call.local))
+        || demands.list_calls.iter().any(|call| {
+            invalid(call.local)
+                || call.kind.uses_iterator()
+                    && i64::try_from(call.local)
+                        .ok()
+                        .and_then(|slot| slot.checked_add(1))
+                        .is_none_or(|slot| !demands.storage.taking.contains(&slot))
+        })
         || demands.clone_calls.iter().any(|call| invalid(call.local))
         || demands
             .closures
@@ -297,6 +309,8 @@ fn project_list_call(call: &ListCallFacts) -> Cell {
         ListCallKind::Empty => 0usize,
         ListCallKind::Elements => 1,
         ListCallKind::Contains => 2,
+        ListCallKind::IteratorStart => 3,
+        ListCallKind::IteratorNext => 4,
     };
     Cell::Tuple(vec![
         tag.project(),
@@ -307,7 +321,7 @@ fn project_list_call(call: &ListCallFacts) -> Cell {
 }
 
 /// Restore the checked list operation before placing its type and runtime signature.
-fn restore_list_call(value: Cell) -> Result<ListCallFacts, String> {
+fn restore_list_call(value: Cell, version: NominalFrameVersion) -> Result<ListCallFacts, String> {
     let Cell::Tuple(fields) = value else {
         return Err("invalid namespace list operation".into());
     };
@@ -318,13 +332,19 @@ fn restore_list_call(value: Cell) -> Result<ListCallFacts, String> {
         0 => ListCallKind::Empty,
         1 => ListCallKind::Elements,
         2 => ListCallKind::Contains,
+        3 if version.has_list_iterators() => ListCallKind::IteratorStart,
+        4 if version.has_list_iterators() => ListCallKind::IteratorNext,
         _ => return Err("unknown namespace list operation".into()),
     };
+    let text_literal = Option::<usize>::restore(text_literal)?;
+    if kind.uses_iterator() && text_literal.is_some() {
+        return Err("consuming list iterator operation names a text literal".into());
+    }
     Ok(ListCallFacts {
         kind,
         local: usize::restore(local)?,
         start: usize::restore(start)?,
-        text_literal: Option::<usize>::restore(text_literal)?,
+        text_literal,
     })
 }
 
@@ -568,7 +588,9 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
             return Err("invalid namespace list operation list".into());
         };
         (
-            rows.into_iter().map(restore_list_call).collect::<Result<_, _>>()?,
+            rows.into_iter()
+                .map(|row| restore_list_call(row, version))
+                .collect::<Result<_, _>>()?,
             order
                 .into_iter()
                 .map(restore_external_order)
@@ -947,6 +969,19 @@ mod tests {
         });
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x0c"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.list_calls.push(super::ListCallFacts {
+            kind: super::ListCallKind::IteratorStart,
+            local: 0,
+            start: 18,
+            text_literal: None,
+        });
+        frame.demands.external_order.push(super::ExternalUseOrder::List);
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x0d"));
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)

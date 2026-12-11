@@ -54,6 +54,7 @@ impl FrameSelection<'_> {
             let mut list_calls = false;
             visit_declared_inputs(
                 self.body,
+                &[],
                 |input, start| {
                     if selected.is_err() {
                         return;
