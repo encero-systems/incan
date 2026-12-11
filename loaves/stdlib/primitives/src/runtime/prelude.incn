@@ -15,3 +15,18 @@ capability load_policy:
     requires = [host.fs.read]
 ```
 """
+
+from std.traits.error import Error
+
+
+@derive(Clone)
+pub model CapabilityDenied with Error:
+    """The selected authority decision refused an operation before it ran."""
+
+    pub capability: str
+    pub operation: str
+    pub reason: str
+
+    def message(self) -> str:
+        """Describe the refusal without exposing operation inputs."""
+        return f"{self.operation} requires {self.capability} ({self.reason})"

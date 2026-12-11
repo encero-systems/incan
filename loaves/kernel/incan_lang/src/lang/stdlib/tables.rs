@@ -208,7 +208,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
         typechecker_only: false,
     },
     StdlibNamespace {
-        name: "runtime",
+        name: super::STDLIB_RUNTIME,
         package: Some("incan_stdlib_primitives"),
         facet: None,
         submodules: &[

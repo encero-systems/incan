@@ -1,5 +1,9 @@
 //! Registry description and provider operation decorators and registry structural values.
 
+use std::collections::BTreeMap;
+
+use incan_lang::lang::stdlib;
+
 use super::{
     CallArg, CanonicalSymbolId, CompileError, ConstructorId, Decorator, DecoratorArg, DecoratorId, DictEntry, Expr,
     FunctionDecl, HashSet, ImportPath, ListEntry, Literal, ProviderOperationDeclarationInfo, RegistryDefinitionInfo,
@@ -175,20 +179,22 @@ impl TypeChecker {
         }
     }
 
-    /// Record the checked capability requirement for one provider operation.
+    /// Resolve a provider operation's capability before entering the callable's generic and parameter scope.
     ///
     /// `@provider_operation(capability.path)` is deliberately a declaration attachment rather than a convention on a
-    /// callable or module name. The typechecker resolves the capability at the producer declaration site and carries
-    /// the resulting canonical identities into provider metadata; later consumers never need to reinterpret the
-    /// decorator or recover meaning from a backend projection.
-    pub(super) fn check_provider_operation_decorators(&mut self, func: &FunctionDecl, decl_span: Span) {
+    /// callable or module name. Only a callable that can carry a denial can publish the resolved requirement.
+    pub(super) fn resolve_provider_operation_decorator(
+        &mut self,
+        func: &FunctionDecl,
+        decl_span: Span,
+    ) -> Option<ProviderOperationDeclarationInfo> {
         let decorators = func
             .decorators
             .iter()
             .filter(|decorator| self.decorator_id(&decorator.node) == Some(DecoratorId::ProviderOperation))
             .collect::<Vec<_>>();
         if decorators.is_empty() {
-            return;
+            return None;
         }
         if decorators.len() > 1 {
             for decorator in decorators {
@@ -197,7 +203,7 @@ impl TypeChecker {
                     decorator.span,
                 ));
             }
-            return;
+            return None;
         }
         let decorator = decorators[0];
         let [DecoratorArg::Positional(capability)] = decorator.node.args.as_slice() else {
@@ -205,7 +211,7 @@ impl TypeChecker {
                 "@provider_operation requires exactly one capability reference".to_string(),
                 decorator.span,
             ));
-            return;
+            return None;
         };
         let Some(path) = dotted_path_segments(&capability.node) else {
             self.errors.push(CompileError::type_error(
@@ -213,11 +219,9 @@ impl TypeChecker {
                     .to_string(),
                 capability.span,
             ));
-            return;
+            return None;
         };
-        let Some(required_capability) = self.provider_operation_capability_identity(&path, capability.span) else {
-            return;
-        };
+        let required_capability = self.provider_operation_capability_identity(&path, capability.span)?;
         self.type_info
             .record_resolved_identity(capability.span, required_capability.clone());
         let Some(module_path) = self.current_module_path.clone() else {
@@ -225,7 +229,7 @@ impl TypeChecker {
                 "@provider_operation requires a compiler-known module identity".to_string(),
                 decorator.span,
             ));
-            return;
+            return None;
         };
         let operation = CanonicalSymbolId::module_declaration(
             module_path,
@@ -233,14 +237,70 @@ impl TypeChecker {
             SemanticSourceTargetKind::Function,
             decl_span,
         );
-        self.type_info.declarations.provider_operations.insert(
-            operation.clone(),
-            ProviderOperationDeclarationInfo {
-                operation,
-                required_capability,
-                runtime_requirements: Vec::new(),
-            },
-        );
+        Some(ProviderOperationDeclarationInfo {
+            operation,
+            required_capability,
+            runtime_requirements: Vec::new(),
+        })
+    }
+
+    /// Publish metadata only after checking that the resolved return type can represent a refusal.
+    pub(super) fn record_provider_operation(
+        &mut self,
+        operation: ProviderOperationDeclarationInfo,
+        return_type: &ResolvedType,
+        return_span: Span,
+    ) {
+        if !self.provider_return_can_deny(return_type) {
+            self.errors.push(CompileError::type_error(
+                format!(
+                    "@provider_operation must return a Result whose error type includes std.{}.{}",
+                    stdlib::STDLIB_RUNTIME,
+                    stdlib::CAPABILITY_DENIED_TYPE_NAME,
+                ),
+                return_span,
+            ));
+            return;
+        }
+        self.type_info
+            .declarations
+            .provider_operations
+            .insert(operation.operation.clone(), operation);
+    }
+
+    /// Resolve the standard error and compare the result against the live checker scope. Alias bindings are only
+    /// published to the declaration artifact after body checking succeeds.
+    fn provider_return_can_deny(&self, return_type: &ResolvedType) -> bool {
+        let Some(error) = return_type.result_err_type() else {
+            return false;
+        };
+        let module = [stdlib::STDLIB_ROOT.to_owned(), stdlib::STDLIB_RUNTIME.to_owned()];
+        let name = stdlib::CAPABILITY_DENIED_TYPE_NAME;
+        let denial = if self.owns_standard_module(&module) {
+            self.dependency_member_identity(&ImportPath::simple(module.to_vec()), name)
+        } else {
+            self.loaf_member_identity(&module, name)
+        };
+        denial.is_some_and(|denial| {
+            Self::error_contains_identity(error, &denial, &self.checked_nominal_type_identities())
+        })
+    }
+
+    /// Direct and union members must carry the selected standard declaration's exact nominal identity.
+    fn error_contains_identity(
+        error: &ResolvedType,
+        denial: &CanonicalSymbolId,
+        names: &BTreeMap<String, CanonicalSymbolId>,
+    ) -> bool {
+        if let Some(alternatives) = error.union_members() {
+            return alternatives
+                .iter()
+                .any(|member| Self::error_contains_identity(member, denial, names));
+        }
+        let ResolvedType::Named(name) = error else {
+            return false;
+        };
+        names.get(name) == Some(denial)
     }
 
     /// Resolve an operation decorator's capability reference to the declaration identity it actually names.

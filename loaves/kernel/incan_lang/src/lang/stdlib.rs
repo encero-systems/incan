@@ -78,6 +78,10 @@ pub const STDLIB_RESULT: &str = "result";
 pub const STDLIB_SERDE: &str = "serde";
 /// The standard-library namespace declaring `Registry` and `RegistryEntry` (RFC 113).
 pub const STDLIB_REGISTRY: &str = "registry";
+/// Standard-library namespace that owns host capability declarations and denial errors.
+pub const STDLIB_RUNTIME: &str = "runtime";
+/// Nominal error that a provider operation must be able to return when authority is refused.
+pub const CAPABILITY_DENIED_TYPE_NAME: &str = "CapabilityDenied";
 /// Dynamic JSON value type exported by `std.json`.
 pub const JSON_VALUE_TYPE_NAME: &str = "JsonValue";
 /// Runtime Rust path carried by `std.json.JsonValue`.

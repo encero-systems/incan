@@ -1,0 +1,18 @@
+# behavior: provider operation results can return the standard denial through an alias or an error union (#3535)
+# expect-accepted:
+
+from std.runtime import CapabilityDenied as Denied
+
+
+capability read:
+    description = "Read one entry"
+
+
+@provider_operation(read)
+def direct_error() -> Result[int, Denied]:
+    return Ok(1)
+
+
+@provider_operation(read)
+def union_error() -> Result[int, Denied | str]:
+    return Ok(1)
