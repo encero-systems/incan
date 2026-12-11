@@ -1,0 +1,287 @@
+"""Finite record sets and continuing streams over one demand-driven source contract."""
+
+from std.derives.collection import FallibleIterator
+from std.primitives.async.time import sleep_ms
+from std.primitives.errors import Error
+
+
+pub model BatchLimits:
+    """Maximum records and encoded bytes delivered by one batch."""
+
+    pub records: int
+    pub bytes: int
+
+
+pub enum ChangeDelivery(str):
+    """The granularity of changes available from a source."""
+
+    EveryChange = "every-change"
+    NetDifference = "net-difference"
+
+
+pub enum PreviousValues(str):
+    """The source's availability guarantee for previous values."""
+
+    Always = "always"
+    WhenRetained = "when-retained"
+    Never = "never"
+
+
+pub model SourceCapabilities:
+    """The ordering, replay, projection and buffering contract of one record source."""
+
+    pub replayable: bool
+    pub resumable: bool = false
+    pub direct_projection: bool = false
+    pub indexed_kinds: bool = false
+    pub order: str
+    pub prefetch: int = 0
+    pub delivery: Option[ChangeDelivery] = None
+    pub previous_values: Option[PreviousValues] = None
+
+
+@derive(Eq)
+pub model ResumePosition:
+    """A source-bound transaction position with progress inside the selected revision."""
+
+    pub source: str
+    pub revision: int
+    pub base: int
+    pub event: int
+
+
+pub type TransactionId = newtype str
+
+
+pub enum Change[K, T]:
+    """The keyed difference between two available record selections."""
+
+    Inserted(K, T)
+    Updated(K, T, Option[T])
+    Deleted(K, Option[T])
+
+
+pub model ChangeEvent[K, T]:
+    """A change, the position after it, and its transaction boundary."""
+
+    pub change: Change[K, T]
+    pub position: ResumePosition
+    pub transaction: Option[TransactionId]
+    pub ends_transaction: bool
+
+
+pub model DataCause:
+    """The adapter's stable operation failure, preserved at the source or item boundary."""
+
+    pub code: str
+    pub operation: str
+    pub object: str
+    pub detail: str = ""
+
+
+pub enum DataError with Error:
+    """An advancement refusal with source, record, limit, or resume evidence."""
+
+    Source(DataCause)
+    Record(int, DataCause)
+    Schema(str)
+    Limit(BatchLimits)
+    ProjectionUnavailable(str)
+    HistoryGap(ResumePosition, Option[ResumePosition])
+    NotReplayable
+
+    def message(self) -> str:
+        """Describe the failing operation, record, or source position."""
+        match self:
+            DataError.Source(cause) => return f"{cause.code} in {cause.operation}: {cause.object} {cause.detail}"
+            DataError.Record(number, cause) => return f"Record {number}: {cause.code} {cause.object} {cause.detail}"
+            DataError.Schema(kind) => return f"Undeclared record kind {kind}"
+            DataError.Limit(limits) => return f"A record does not fit within {limits.records} records and {limits.bytes} bytes"
+            DataError.ProjectionUnavailable(field) => return f"Direct projection is unavailable for {field}"
+            DataError.HistoryGap(requested, _) => return f"Revision {requested.revision} is outside retained history"
+            DataError.NotReplayable => return "The record source can only be read once"
+
+
+pub model RecordBatch[T]:
+    """A bounded ordered set of decoded records and the progress reached while reading it."""
+
+    pub records: list[T]
+    pub record_count: int
+    pub examined_records: int
+    pub decoded_bytes: int
+    pub position: Option[ResumePosition]
+
+
+pub enum SourceStep[T]:
+    """One pull response. A paused or byte-limited source retains its unread position."""
+
+    Item(T, int, int, Option[ResumePosition])
+    Waiting
+    NeedsBytes
+    End
+
+
+type Pull[T] = (int) -> Result[SourceStep[T], DataError]
+type OpenSource[T] = () -> Pull[T]
+const UNBOUNDED_RECORD_BYTES: int = 9223372036854775807
+
+
+pub class RecordSet[T]:
+    """A finite, demand-driven record source with an independent advancement for each open."""
+
+    open_source: OpenSource[T]
+    facts: SourceCapabilities
+
+    @staticmethod
+    pub def from_source(open_source: OpenSource[T], capabilities: SourceCapabilities) -> Self:
+        """Bind a finite adapter supplying a new pull operation for each independent traversal."""
+        return RecordSet(open_source=open_source, facts=capabilities)
+
+    pub def capabilities(self) -> SourceCapabilities:
+        """Return this source's ordering and replay guarantees."""
+        return self.facts
+
+    pub def records(self) -> RecordReader[T]:
+        """Start an independent finite traversal, leaving its first advancement unread."""
+        return RecordReader(cursor=self.open())
+
+    pub def batches(self, limits: BatchLimits) -> BatchReader[T]:
+        """Start an independent traversal using caller-selected record and byte bounds."""
+        return BatchReader(cursor=self.open(), limits=limits)
+
+    pub def stream(self) -> RecordStream[T]:
+        """Expose the same finite source through asynchronous advancement without starting a task."""
+        return RecordStream.from_source(self.open().pull, self.facts)
+
+    def open(self) -> RecordCursor[T]:
+        """Create an independent cursor from the source factory."""
+        open_source = self.open_source
+        return RecordCursor(pull=open_source())
+
+
+pub class RecordReader[T] with FallibleIterator[T, DataError]:
+    """A single finite traversal of one record set."""
+
+    cursor: RecordCursor[T]
+
+    def __next__(mut self) -> Result[Option[T], DataError]:
+        """Read one record or report ordinary exhaustion or failure."""
+        match self.cursor.advance(UNBOUNDED_RECORD_BYTES)?:
+            SourceStep.Item(value, _, _, _) => return Ok(Some(value))
+            SourceStep.End => return Ok(None)
+            SourceStep.NeedsBytes => return Err(DataError.Limit(BatchLimits(records=1, bytes=UNBOUNDED_RECORD_BYTES)))
+            SourceStep.Waiting => return Err(waited())
+
+
+pub class BatchReader[T] with FallibleIterator[RecordBatch[T], DataError]:
+    """A finite traversal that returns records in bounded batches."""
+
+    cursor: RecordCursor[T]
+    limits: BatchLimits
+
+    def __next__(mut self) -> Result[Option[RecordBatch[T]], DataError]:
+        """Read the next batch without consuming the first record of a later batch."""
+        batch, waiting = self.cursor.batch(self.limits)?
+        if waiting:
+            return Err(waited())
+        return Ok(batch)
+
+
+pub class RecordStream[T]:
+    """Single-pass, asynchronously advanced records with optional source-bound progress."""
+
+    cursor: RecordCursor[T]
+    facts: SourceCapabilities
+
+    @staticmethod
+    pub def from_source(
+        pull: Pull[T], capabilities: SourceCapabilities, position: Option[ResumePosition] = None,
+    ) -> Self:
+        """Bind one source without reading or starting a task."""
+        return RecordStream(cursor=RecordCursor(pull=pull, position=position), facts=capabilities)
+
+    pub def capabilities(self) -> SourceCapabilities:
+        """Return the stream's ordering, retention, and buffering guarantees."""
+        return self.facts
+
+    pub def position(self) -> Option[ResumePosition]:
+        """Return the position after the last delivered value, when the source supplies one."""
+        return self.cursor.position
+
+    pub async def next(mut self) -> Result[Option[T], DataError]:
+        """Await the next record. A temporarily quiet source does not signal exhaustion."""
+        loop:
+            match self.cursor.advance(UNBOUNDED_RECORD_BYTES)?:
+                SourceStep.Item(value, _, _, _) => return Ok(Some(value))
+                SourceStep.End => return Ok(None)
+                SourceStep.NeedsBytes => return Err(DataError.Limit(BatchLimits(records=1, bytes=UNBOUNDED_RECORD_BYTES)))
+                SourceStep.Waiting => await sleep_ms(10)
+
+    pub async def batches(mut self, limits: BatchLimits) -> Result[Option[RecordBatch[T]], DataError]:
+        """Await a bounded batch, returning a partial batch when its source pauses."""
+        loop:
+            batch, waiting = self.cursor.batch(limits)?
+            if not waiting:
+                return Ok(batch)
+            await sleep_ms(10)
+
+
+class RecordCursor[T]:
+    """The shared per-traversal source state and demand accounting."""
+
+    pub pull: Pull[T]
+    pub position: Option[ResumePosition] = None
+    ended: bool = false
+
+    pub def advance(mut self, remaining: int) -> Result[SourceStep[T], DataError]:
+        """Ask for bounded work and settle position only when advancement yields a value."""
+        if self.ended:
+            return Ok(SourceStep.End)
+        pull = self.pull
+        match pull(remaining):
+            Err(error) =>
+                self.ended = true
+                return Err(error)
+            Ok(step) =>
+                match step:
+                    SourceStep.Item(_, _, _, position) => self.position = position
+                    SourceStep.End => self.ended = true
+                    _ => pass
+                return Ok(step)
+
+    pub def batch(mut self, limits: BatchLimits) -> Result[tuple[Option[RecordBatch[T]], bool], DataError]:
+        """Pull only the records that fit, retaining exhaustion and a temporary pause as different states."""
+        if limits.records <= 0 or limits.bytes <= 0:
+            return Err(DataError.Limit(limits))
+        mut records: list[T] = []
+        mut examined = 0
+        mut decoded = 0
+        for _ in range(limits.records):
+            remaining = limits.bytes - decoded
+            match self.advance(remaining)?:
+                SourceStep.End => break
+                SourceStep.Waiting =>
+                    if len(records) == 0:
+                        return Ok((None, true))
+                    break
+                SourceStep.NeedsBytes =>
+                    if len(records) == 0:
+                        return Err(DataError.Limit(limits))
+                    break
+                SourceStep.Item(value, visited, size, _) =>
+                    if size < 0 or size > remaining:
+                        return Err(DataError.Limit(limits))
+                    examined += visited
+                    decoded += size
+                    records.append(value)
+        if len(records) == 0:
+            return Ok((None, false))
+        count = len(records)
+        result = RecordBatch(records=records, record_count=count, examined_records=examined, decoded_bytes=decoded,
+            position=self.position)
+        return Ok((Some(result), false))
+
+
+def waited() -> DataError:
+    """Refuse a finite adapter that reports a temporary pause."""
+    return DataError.Source(DataCause(code="data.source", operation="advance", object="finite record source"))

@@ -50,6 +50,33 @@ View names are nonempty. ASCII whitespace and controls and leading or trailing U
 
 `RecordState[T]` is `Present(RecordVersion[T])`, `Deleted(Tombstone)`, or `Absent`. `RecordVersion[T]` has `record: RecordId[T]`, `revision: str`, and `value: T`. `Tombstone` has `revision: str`. Revisions in staged read results use the empty string.
 
+## History and compaction
+
+| Signature | Contract |
+| --- | --- |
+| `Snapshot.revision(self) -> Result[int, DbError]` | Return the pinned view revision. Compaction preserves this identity. |
+| `View.snapshot_at(self, revision: int) -> Result[Snapshot, DbError]` | Lease a readable revision of this view. A released revision returns `db.unavailable`. |
+| `View.set_history(self, policy: HistoryPolicy) -> Result[None, DbError]` | Atomically apply the policy to existing and future history. Live handles retain their selections. Released revisions stay unavailable to new readers. |
+| `View.history(self) -> Result[HistoryReport, DbError]` | Report the view's policy, availability and leases on released revisions. |
+| `Store.compact(self, working_bytes: int = 67108864) -> Result[CompactionReport, DbError]` | Rewrite current selections, preserve values and tombstones, and reclaim layouts outside available history and live leases. A frame exceeding the working budget returns `db.busy`. |
+
+`HistoryPolicy` has `expire_after: Option[std.datetime.runtime.Duration] = Some(Duration.days(1))` and `keep_last: int = 0`. A superseded revision is readable while its age since replacement is below `expire_after` or it is among the `keep_last` most recently superseded revisions. `expire_after=None` keeps revisions regardless of age. The current revision is always readable. Disk views default to `HistoryPolicy()`. Memory views default to `HistoryPolicy(expire_after=Some(Duration.seconds(0)))`. A fork uses the store's default.
+
+`HistoryReport` has `policy: HistoryPolicy`, `oldest_revision: int`, `oldest_expires_in: Option[Duration]`, `readable_revisions: int`, `bytes: int`, and `holders: list[HistoryHolder]`. The expiry is the remaining age allowance of the oldest readable revision if that revision can expire by age. Each holder has `revision: int` and `lease: str`. `bytes` counts layout bytes held exclusively by this view's historical selections relative to the store's current roots.
+
+`CompactionReport` has `files_reclaimed: int`, `bytes_reclaimed: int`, `working_bytes: int`, `peak_working_bytes: int`, `frames: int`, and `segments: int`. The peak reports the rewrite's accounted batch scratch. The frame and segment counts describe the rewrite.
+
+## Record sets and streams
+
+| Signature | Contract |
+| --- | --- |
+| `Snapshot.scan[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[RecordSet[T], DbError]` | Select live family values in record-identity order. The set is finite and replayable. It keeps its lease independently of the snapshot handle. |
+| `View.table[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[Table[T], DbError]` | Bind the declared family and the requested model to this view's head. |
+| `Table[T].changes(self, after: ResumePosition) -> RecordStream[ChangeEvent[str, T]]` | Resume after the saved position for this table and model. The first advancement returns `DataError.HistoryGap` when its required revision is released. |
+| `Table[T].snapshot_then_changes(self) -> Result[RecordStream[ChangeEvent[str, T]], DataError]` | Lease one selection, emit its live records as one transaction group of insertions, then follow later revisions. |
+
+The sequence types belong to `std.data`. Scans support independent `records()` and `batches(limits: BatchLimits)` traversals and `stream()`. Batch limits bound the delivered record count and encoded bytes. A record exceeding the applicable bound returns `DataError.Limit`. Changes deliver `ChangeDelivery.NetDifference` with `PreviousValues.Always`. A change group ends at `ends_transaction`, independently of batch size. `ResumePosition` belongs to the table and selected model and does not retain history.
+
 ## Publication
 
 A successful modifying operation on `Writer` publishes independently. `Transaction` groups operations against one base selection, including reads of its own staged values and tombstones. A changed base view returns `db.conflict` at commit. A commit attempt ends the transaction. An unfinished transaction releases its unpublished changes on abort or scope exit.

@@ -1,0 +1,423 @@
+"""Database adapters for the finite and continuing record sources in std.data."""
+
+from rust::std::cell import RefCell
+from rust::std::mem import take
+from rust::std::rc import Rc
+from pub::incan_platform.store import Lookup, Snapshot, read_frame, snapshot
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import StoreError, decode_text
+from pub::incan_platform.store.history import acquire_revision, current_revision, selected_history
+from pub::incan_platform.store.history_state import HistoryPolicy
+from pub::incan_platform.store.index import Entry, IndexCursor, IndexError, Location
+from pub::incan_platform.store.path import StorePath
+from std.data import (
+    Change, ChangeDelivery, ChangeEvent, DataCause, DataError, PreviousValues, RecordSet, RecordStream,
+    ResumePosition, SourceCapabilities, SourceStep, TransactionId,
+)
+from std.encoding.hex import unhexlify
+from std.primitives.crumb import CrumbError, operation_budget
+from std.primitives.crumb.typed_schema import RowCompatibility
+from std.primitives.crumb.typed_value import decode_view
+from std.primitives.reflection import Reconstruct, Walk
+
+
+pub def scan[T with (Reconstruct, Walk)](
+    view: Snapshot, prefix: str, compatibility: RowCompatibility,
+) -> RecordSet[T]:
+    """Keep the selected lease and open an independent ordered cursor for each demand stream."""
+    return RecordSet.from_source(
+        () => open_scan[T](view, prefix, compatibility),
+        SourceCapabilities(replayable=true, order="record-id"),
+    )
+
+
+def open_scan[T with (Reconstruct, Walk)](
+    view: Snapshot, prefix: str, compatibility: RowCompatibility,
+) -> (int) -> Result[SourceStep[T], DataError]:
+    """Lend one lazy index traversal its own progress and the source's compatibility evidence."""
+    state = Rc.new(RefCell.new(Some(Scan[T](
+        view=view, cursor=IndexCursor.open(view.root, view.index, prefix), compatibility=compatibility,
+    ))))
+    return (remaining) => scan_step[T](state, remaining)
+
+
+def scan_step[T with (Reconstruct, Walk)](
+    held: Rc[RefCell[Option[Scan[T]]]], remaining: int,
+) -> Result[SourceStep[T], DataError]:
+    """Advance and restore the cursor state on both successful and failing reads."""
+    match held.replace(None):
+        None => return Err(operation_failure("data.source", "scan", "reentered record source", ""))
+        Some(selected) =>
+            mut state = selected
+            step = state.pull(remaining)
+            _ = held.replace(Some(state))
+            return step
+
+
+class Scan[T with (Reconstruct, Walk)]:
+    """One traversal of a typed family inside a retained selection."""
+
+    view: Snapshot
+    cursor: IndexCursor
+    compatibility: RowCompatibility
+    pending: Option[Entry] = None
+    number: int = 0
+    examined: int = 0
+
+    pub def pull(mut self, remaining: int) -> Result[SourceStep[T], DataError]:
+        """Locate the next live frame and check its byte bound before decoding the value."""
+        while self.pending is None:
+            match self.cursor.next().map_err(index_error)?:
+                None => return Ok(SourceStep.End)
+                Some(entry) =>
+                    self.examined += 1
+                    if live(entry) is not None:
+                        self.pending = Some(entry)
+        entry = match self.pending:
+            Some(found) => found
+            None => return Ok(SourceStep.End)
+        size = payload_bytes(entry)
+        if size > remaining:
+            return Ok(SourceStep.NeedsBytes)
+        self.number += 1
+        value = restore[T](self.view, entry, self.compatibility, self.number)?
+        examined = self.examined
+        self.examined = 0
+        self.pending = None
+        return Ok(SourceStep.Item(value, examined, size, None))
+
+
+pub class Table[T with (Reconstruct, Walk)]:
+    """One typed family and view whose head supplies a resumable change source."""
+
+    root: StorePath
+    name: str
+    prefix: str
+    source: str
+    policy: HistoryPolicy
+
+    @staticmethod
+    pub def bind(root: StorePath, name: str, prefix: str, source: str, policy: HistoryPolicy) -> Self:
+        """Bind the already authenticated table coordinates without starting a subscription."""
+        return Table(root=root, name=name, prefix=prefix, source=source, policy=policy)
+
+    pub def changes(self, after: ResumePosition) -> RecordStream[ChangeEvent[str, T]]:
+        """Resume the view from the position after the last delivered event."""
+        return self.stream(after, None)
+
+    pub def snapshot_then_changes(self) -> Result[RecordStream[ChangeEvent[str, T]], DataError]:
+        """Lease the current selection before returning its initial insertions and subsequent changes."""
+        current = snapshot(self.root, self.name).map_err(store_error)?
+        initial = self.position(current_revision(current), 0, 0)
+        return Ok(self.stream(initial, Some(current)))
+
+    def stream(self, after: ResumePosition, initial: Option[Snapshot]) -> RecordStream[ChangeEvent[str, T]]:
+        """Keep the first selection and resume token in one demand-driven state cell."""
+        state = ChangeState[T](table=self, position=after, initial=initial, compatibility=RowCompatibility.create())
+        held = Rc.new(RefCell.new(Some(state)))
+        return RecordStream.from_source(
+            (remaining) => change_step[T](held, remaining),
+            SourceCapabilities(
+                replayable=false, resumable=true, order="revision then record-id", prefetch=1,
+                delivery=Some(ChangeDelivery.NetDifference), previous_values=Some(PreviousValues.Always),
+            ),
+            Some(after),
+        )
+
+    def position(self, revision: int, base: int, event: int) -> ResumePosition:
+        """Bind progress to the exact table and requested shape."""
+        return ResumePosition(source=self.source, revision=revision, base=base, event=event)
+
+    def acquire(self, revision: int, after: ResumePosition, oldest: int) -> Result[Snapshot, DataError]:
+        """Report policy expiry distinctly from damage or an I/O failure during lease acquisition."""
+        match acquire_revision(self.root, self.name, revision, self.policy):
+            Ok(selected) => return Ok(selected)
+            Err(error) =>
+                if error.kind == StoreFailure.Expired:
+                    return Err(self.gap(after, oldest))
+                return Err(store_error(error))
+
+    def gap(self, after: ResumePosition, oldest: int) -> DataError:
+        """Identify the unavailable position and the oldest position still available for this table."""
+        return DataError.HistoryGap(after, Some(self.position(oldest, oldest, 0)))
+
+
+def change_step[T with (Reconstruct, Walk)](
+    held: Rc[RefCell[Option[ChangeState[T]]]], remaining: int,
+) -> Result[SourceStep[ChangeEvent[str, T]], DataError]:
+    """Advance one source step and restore its state even when advancement refuses."""
+    match held.replace(None):
+        None => return Err(operation_failure("data.source", "changes", "reentered record source", ""))
+        Some(selected) =>
+            mut state = selected
+            step = state.pull(remaining)
+            _ = held.replace(Some(state))
+            return step
+
+
+class ChangeState[T with (Reconstruct, Walk)]:
+    """Retain the left and right revision until their ordered difference has been consumed."""
+
+    table: Table[T]
+    position: ResumePosition
+    initial: Option[Snapshot]
+    previous: Option[Snapshot] = None
+    active: Option[Difference] = None
+    compatibility: RowCompatibility
+
+    pub def pull(mut self, remaining: int) -> Result[SourceStep[ChangeEvent[str, T]], DataError]:
+        """Deliver one bounded event, or pause at a retained head with no successor yet."""
+        loop:
+            if self.active is None:
+                self.active = self.open_difference()?
+                if self.active is None:
+                    return Ok(SourceStep.Waiting)
+            match take(self.active):
+                None => return Ok(SourceStep.Waiting)
+                Some(selected) =>
+                    mut difference = selected
+                    pair = difference.peek()?
+                    if let Some(changed) = pair:
+                        if changed.bytes() > remaining:
+                            self.active = Some(difference)
+                            return Ok(SourceStep.NeedsBytes)
+                        return self.deliver(difference, changed)
+                    self.finish(difference)
+
+    def open_difference(mut self) -> Result[Option[Difference], DataError]:
+        """Open the initial snapshot, the remainder of an event group, or the next available revision."""
+        after = self.position
+        if after.source != self.table.source or after.revision < 0 or after.base < 0 or after.event < 0:
+            return Err(operation_failure("data.position", "changes", self.table.name, "position belongs to another source"))
+        if let Some(initial) = take(self.initial):
+            return Ok(Some(Difference.open(None, initial, self.table.prefix, 0)))
+        current, history = selected_history(self.table.root, self.table.name, self.table.policy).map_err(store_error)?
+        oldest = history.oldest()
+        if after.event > 0:
+            later = self.table.acquire(after.revision, after, oldest)?
+            mut before: Option[Snapshot] = None
+            if after.base != 0:
+                before = Some(self.table.acquire(after.base, after, oldest)?)
+            mut replay = Difference.open(before, later, self.table.prefix, after.base)
+            for _ in range(after.event):
+                if replay.take_pair()?.is_none():
+                    return Err(operation_failure("data.position", "changes", self.table.name, "event is out of range"))
+            return Ok(Some(replay))
+        if after.revision > history.current:
+            return Err(self.table.gap(after, oldest))
+        previous = match self.previous:
+            Some(known) => known
+            None => self.table.acquire(after.revision, after, oldest)?
+        self.previous = Some(previous)
+        if after.revision == history.current:
+            return Ok(None)
+        for item in history.previous:
+            if item.revision > after.revision:
+                later = self.table.acquire(item.revision, after, oldest)?
+                return Ok(Some(Difference.open(Some(previous), later, self.table.prefix, after.revision)))
+        return Ok(Some(Difference.open(Some(previous), current, self.table.prefix, after.revision)))
+
+    def deliver(
+        mut self, mut difference: Difference, pair: ChangedPair,
+    ) -> Result[SourceStep[ChangeEvent[str, T]], DataError]:
+        """Decode only the selected event and test for a transaction boundary by looking ahead at index metadata."""
+        size = pair.bytes()
+        _ = difference.take_pair()?
+        change = self.change(difference, pair)?
+        last = difference.peek()?.is_none()
+        revision = current_revision(difference.later)
+        position = match last:
+            true => self.table.position(revision, revision, 0)
+            false => self.table.position(revision, difference.base, difference.consumed)
+        event = ChangeEvent(
+            change=change, position=position, transaction=Some(TransactionId(f"{self.table.source}:{revision}")),
+            ends_transaction=last,
+        )
+        self.position = position
+        if last:
+            self.finish(difference)
+        else:
+            self.active = Some(difference)
+        return Ok(SourceStep.Item(event, 1, size, Some(position)))
+
+    def change(self, difference: Difference, pair: ChangedPair) -> Result[Change[str, T], DataError]:
+        """Read both retained values for an update or deletion, or the new value for an insertion."""
+        identifier = record_identity(pair.key, self.table.prefix)?
+        mut previous: Option[T] = None
+        if let Some(prior) = pair.before:
+            left = match difference.before:
+                Some(value) => value
+                None => return Err(operation_failure("db.corruption", "changes", identifier, "missing left snapshot"))
+            previous = Some(restore[T](left, prior, self.compatibility, difference.consumed)?)
+        match pair.after:
+            None => return Ok(Change.Deleted(identifier, previous))
+            Some(entry) =>
+                value = restore[T](difference.later, entry, self.compatibility, difference.consumed)?
+                if previous is None:
+                    return Ok(Change.Inserted(identifier, value))
+                return Ok(Change.Updated(identifier, value, previous))
+
+    def finish(mut self, difference: Difference) -> None:
+        """Release the previous selection and retain this step's right-hand side for the next observed revision."""
+        revision = current_revision(difference.later)
+        self.position = self.table.position(revision, revision, 0)
+        self.previous = Some(difference.later)
+
+
+model ChangedPair:
+    """A changed record's existing frame addresses, with tombstones represented by absence."""
+
+    pub key: str
+    pub before: Option[Entry]
+    pub after: Option[Entry]
+
+    pub def bytes(self) -> int:
+        """Count both selected encoded values before either is decoded."""
+        mut total = 0
+        if let Some(entry) = self.before:
+            total += payload_bytes(entry)
+        if let Some(entry) = self.after:
+            total += payload_bytes(entry)
+        return total
+
+
+class Difference:
+    """Merge two immutable ordered indexes, keeping only their current entries and one selected difference."""
+
+    pub before: Option[Snapshot]
+    pub later: Snapshot
+    pub base: int
+    pub consumed: int = 0
+    left: IndexCursor
+    right: IndexCursor
+    previous: Option[Entry] = None
+    latest: Option[Entry] = None
+    pending: Option[ChangedPair] = None
+
+    @staticmethod
+    pub def open(before: Option[Snapshot], later: Snapshot, prefix: str, base: int) -> Self:
+        """Start without traversing either selected index."""
+        left_root = match before:
+            Some(earlier) => earlier.index
+            None => ""
+        return Difference(
+            before=before, later=later, base=base,
+            left=IndexCursor.open(later.root, left_root, prefix),
+            right=IndexCursor.open(later.root, later.index, prefix),
+        )
+
+    pub def take_pair(mut self) -> Result[Option[ChangedPair], DataError]:
+        """Consume one pending change ordinal without looking at any payload bytes."""
+        selected = self.peek()?
+        if selected is not None:
+            self.consumed += 1
+            self.pending = None
+        return Ok(selected)
+
+    pub def peek(mut self) -> Result[Option[ChangedPair], DataError]:
+        """Skip equal bindings and find the next changed key without decoding the record."""
+        while self.pending is None:
+            if self.previous is None:
+                self.previous = next_live(self.left)?
+            if self.latest is None:
+                self.latest = next_live(self.right)?
+            match (self.previous, self.latest):
+                (None, None) => return Ok(None)
+                (Some(left), None) => self.removed(left)
+                (None, Some(right)) => self.inserted(right)
+                (Some(left), Some(right)) =>
+                    if left.key < right.key:
+                        self.removed(left)
+                    elif right.key < left.key:
+                        self.inserted(right)
+                    else:
+                        self.previous = None
+                        self.latest = None
+                        if revision_at(left) != revision_at(right):
+                            self.pending = Some(ChangedPair(key=left.key, before=Some(left), after=Some(right)))
+        return Ok(self.pending)
+
+    def removed(mut self, entry: Entry) -> None:
+        """Select a deletion while retaining the other index's current position."""
+        self.previous = None
+        self.pending = Some(ChangedPair(key=entry.key, before=Some(entry), after=None))
+
+    def inserted(mut self, entry: Entry) -> None:
+        """Select an insertion while retaining the other index's current position."""
+        self.latest = None
+        self.pending = Some(ChangedPair(key=entry.key, before=None, after=Some(entry)))
+
+
+def next_live(mut cursor: IndexCursor) -> Result[Option[Entry], DataError]:
+    """Skip tombstones and return the next live binding in key order."""
+    while let Some(entry) = cursor.next().map_err(index_error)?:
+        if live(entry) is not None:
+            return Ok(Some(entry))
+    return Ok(None)
+
+
+def live(entry: Entry) -> Option[Location]:
+    """Return a value address only for a live binding."""
+    if let Some(location) = entry.location:
+        if not location.tombstone:
+            return Some(location)
+    return None
+
+
+def revision_at(entry: Entry) -> bytes:
+    """Return the binding's content revision, independent of physical placement."""
+    match live(entry):
+        Some(location) => return location.digest
+        None => return b""
+
+
+def payload_bytes(entry: Entry) -> int:
+    """Count the encoded value, excluding the fixed key-length field and key bytes."""
+    match live(entry):
+        Some(location) => return location.length - 8 - len(entry.key.encode("utf-8"))
+        None => return 0
+
+
+def restore[T with (Reconstruct, Walk)](
+    view: Snapshot, entry: Entry, compatibility: RowCompatibility, number: int,
+) -> Result[T, DataError]:
+    """Verify the selected frame and reconstruct it with the same admitted row mapping as point reads."""
+    if let Some(location) = live(entry):
+        match read_frame(view.root, entry.key, location).map_err(store_error)?:
+            Lookup.Found(value) =>
+                mut budget = operation_budget().map_err((error) => record_error(number, entry.key, error))?
+                return decode_view[T](value.view, budget, compatibility).map_err(
+                    (error) => record_error(number, entry.key, error),
+                )
+            _ => pass
+    return Err(operation_failure("db.corruption", "decode record", entry.key, "live frame unavailable"))
+
+
+def record_identity(key: str, prefix: str) -> Result[str, DataError]:
+    """Read the typed family's original logical key from the selected index coordinates."""
+    value = unhexlify(key[len(prefix):]).map_err(
+        (_) => operation_failure("db.corruption", "record identity", key, "invalid key encoding"),
+    )?
+    match decode_text(value):
+        Some(text) => return Ok(text)
+        None => return Err(operation_failure("db.corruption", "record identity", key, "invalid UTF-8 key"))
+
+
+def index_error(error: IndexError) -> DataError:
+    """Preserve the index failure category and object."""
+    return operation_failure(error.kind.value(), "index", error.object, error.detail)
+
+
+def store_error(error: StoreError) -> DataError:
+    """Preserve the storage failure category and object."""
+    return operation_failure(error.kind.value(), "store", error.object, error.detail)
+
+
+def record_error(number: int, key: str, error: CrumbError) -> DataError:
+    """Keep the decoder failure and its source ordinal in the item error."""
+    return DataError.Record(number, DataCause(code="db.codec", operation="decode record", object=key, detail=error.detail))
+
+
+def operation_failure(code: str, operation: str, object: str, detail: str) -> DataError:
+    """Preserve source failure context in the standard record-source channel."""
+    return DataError.Source(DataCause(code=code, operation=operation, object=object, detail=detail))

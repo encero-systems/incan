@@ -21,6 +21,7 @@ from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.store.path import StorePath
 from pub::incan_platform.store.public_views import ensure_view, fork_snapshot
 from std.fs import Path
+from std.data import RecordSet
 from std.datetime.runtime import Duration
 from std.primitives.crumb import Budget, CrumbError, operation_budget
 from std.primitives.crumb.descriptions import Description
@@ -28,12 +29,14 @@ from std.primitives.crumb.encoding_buffer import EncodingBuffer
 from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
 from std.primitives.crumb.typed_cells import as_crumb, model_key
 from std.primitives.crumb.typed_schema import RowCompatibility
-from std.primitives.crumb.typed_value import decode_view, encode_bytes, model_description
+from std.primitives.crumb.typed_value import decode_view, descriptor_hash, encode_bytes, model_description
 from std.primitives.hex import hexlify
 from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedFile, MappedView
 from crate.schema import check_descriptor, descriptor_bytes
+from crate.sequences import scan as scan_records
+pub from crate.sequences import Table
 
 
 const FORMAT_NAME: str = "DB_FORMAT"
@@ -385,6 +388,19 @@ pub model View:
             readable_revisions=len(selected.previous) + 1, bytes=footprint.bytes, holders=footprint.holders,
         ))
 
+    pub def table[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[Table[T], DbError]:
+        """Bind a typed family to this view's continuing record source."""
+        check_store(self.identity, family.store_identity(), "table", family.name())?
+        selected = self.snapshot()?
+        selected.admit_family(selected.selected("table")?, family)?
+        mut budget = operation_budget().map_err((error) => codec_error("table", family.name(), error))?
+        shape = descriptor_hash(family.descriptor(), budget).map_err((error) => codec_error("table", family.name(), error))?
+        source = self.identity + ":" + hexlify(self.name.encode("utf-8")) + ":" + family.namespace() + ":" + shape
+        return Ok(Table.bind(
+            self.root, self.name, record_prefix(family.namespace()), source,
+            default_policy(self.placement == Placement.Memory),
+        ))
+
     pub def begin(self) -> Result[Transaction, DbError]:
         """Begin a compared transaction on the view's current selection."""
         selected = snapshot_store(self.root, self.name).map_err((error) => store_error("begin", error))?
@@ -447,6 +463,13 @@ pub model Snapshot:
         key = checked_key(self.identity, family, record, "get")?
         self.admit_family(selected, family)?
         return read_selected(selected, key, record, self.compatibility)
+
+    pub def scan[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[RecordSet[T], DbError]:
+        """Lend this leased selection to a lazy, replayable ordered family scan."""
+        check_store(self.identity, family.store_identity(), "scan", family.name())?
+        selected = self.selected("scan")?
+        self.admit_family(selected, family)?
+        return Ok(scan_records[T](selected, record_prefix(family.namespace()), self.compatibility))
 
     pub def grant[T with (Reconstruct, Walk)](
         self, family: Family[T], record: RecordId[T], mut budget: Budget,
@@ -1011,7 +1034,12 @@ def checked_key[T](identity: str, family: Family[T], record: RecordId[T], op: st
 
 def binding_key(family: str, identity: str) -> str:
     """Encode the family and record coordinates for one exact binding lookup."""
-    return "record:" + family + ":" + hexlify(identity.encode("utf-8"))
+    return record_prefix(family) + hexlify(identity.encode("utf-8"))
+
+
+def record_prefix(family: str) -> str:
+    """Select only the bindings of one family in the shared index."""
+    return "record:" + family + ":"
 
 
 def check_store(expected: str, found: str, op: str, object: str) -> Result[None, DbError]:

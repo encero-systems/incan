@@ -1,0 +1,89 @@
+# behavior: A replayable database scan keeps its leased selection and a typed change source resumes or reports a gap
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   typed sequences agree
+
+from std import db
+from std.data import BatchLimits, Change, DataError, RecordSet
+from std.datetime.runtime import Duration
+
+
+pub model Page:
+    pub name: str
+    pub number: int
+
+
+async def main() -> Result[None, str]:
+    """Exercise bounded scan delivery, snapshot handoff, resume and policy release."""
+    database = db.memory()
+    store = database.acquire().map_err(describe_db)?
+    view = store.view("published").map_err(describe_db)?
+    view.set_history(db.HistoryPolicy(expire_after=None)).map_err(describe_db)?
+    pages = store.family[Page]("pages").map_err(describe_db)?
+    mut seed = view.begin().map_err(describe_db)?
+    seed.declare(pages).map_err(describe_db)?
+    alpha = seed.insert(pages, Page(name="alpha", number=1)).map_err(describe_db)?
+    _ = seed.insert(pages, Page(name="beta", number=2)).map_err(describe_db)?
+    _ = seed.commit().map_err(describe_db)?
+
+    mut selected = view.snapshot().map_err(describe_db)?
+    records = selected.scan(pages).map_err(describe_db)?
+    selected.close()
+    assert_scan(records)?
+
+    table = view.table(pages).map_err(describe_db)?
+    mut stream = table.snapshot_then_changes().map_err((error) => error.message())?
+    mut update = view.begin().map_err(describe_db)?
+    update.put(pages, alpha, Page(name="alpha", number=3)).map_err(describe_db)?
+    _ = update.commit().map_err(describe_db)?
+    first = (await stream.batches(BatchLimits(records=2, bytes=8192))).map_err((error) => error.message())?
+    saved = match first:
+        None => return Err("initial selection is missing")
+        Some(batch) =>
+            assert batch.record_count == 2
+            assert not batch.records[0].ends_transaction and batch.records[1].ends_transaction
+            assert batch.records[0].transaction == batch.records[1].transaction
+            batch.records[1].position
+    mut resumed = table.changes(saved)
+    changed = (await resumed.next()).map_err((error) => error.message())?
+    match changed:
+        Some(event) =>
+            assert event.ends_transaction and event.position.revision > saved.revision
+            match event.change:
+                Change.Updated(key, value, Some(previous)) =>
+                    assert key == alpha.identity() and previous.number == 1 and value.number == 3
+                _ => return Err("expected one update and its previous value")
+        None => return Err("updated record is missing")
+
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(describe_db)?
+    mut expired = table.changes(saved)
+    match await expired.next():
+        Err(DataError.HistoryGap(requested, Some(oldest))) =>
+            assert requested == saved and oldest.revision > saved.revision
+        _ => return Err("expired progress did not return a history gap")
+    println("typed sequences agree")
+    return Ok(None)
+
+
+def assert_scan(records: RecordSet[Page]) -> Result[None, str]:
+    """Require byte refusal and replay through separately leased ordered traversals."""
+    assert records.capabilities().replayable
+    mut tiny = records.batches(BatchLimits(records=1, bytes=1))
+    match tiny.__next__():
+        Err(DataError.Limit(_)) => pass
+        _ => return Err("a non-fitting record did not return a limit")
+    for _ in range(2):
+        mut batches = records.batches(BatchLimits(records=1, bytes=8192))
+        mut numbers: list[int] = []
+        while let Some(batch) = batches.__next__().map_err((error) => error.message())?:
+            assert batch.record_count == 1 and batch.decoded_bytes > 0 and batch.decoded_bytes <= 8192
+            numbers.append(batch.records[0].number)
+        assert sorted(numbers) == [1, 2]
+    return Ok(None)
+
+
+def describe_db(error: db.DbError) -> str:
+    """Expose the operation and stable database failure if fixture setup refuses."""
+    return f"{error.operation}: {error.kind.value()} {error.object}"
