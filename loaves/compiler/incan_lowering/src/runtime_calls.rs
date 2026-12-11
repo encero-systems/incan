@@ -35,6 +35,7 @@ use crate::runtime_arguments::{RuntimeTypes, runtime_argument};
 use crate::runtime_frames::RuntimeAdapter;
 use crate::runtime_futures::retain_runtime_future_instances;
 use crate::runtime_requirements::RuntimeRequirement;
+use crate::strings::CheckedTextHelper;
 use crate::text_primitives::checked_text_primitives;
 use crate::type_parameters::{Instance, instantiate_declaration, request_instance};
 use crate::types::primitive_type;
@@ -216,6 +217,19 @@ pub(crate) fn visit_checked_call_facades(
     arguments: &[ArgumentElement],
     mut retain: impl FnMut(&'static str),
 ) {
+    if let CheckedCallee::Helper(operation) = callee
+        && let Some(helper) = CheckedTextHelper::for_operation(*operation)
+        && arguments.len() == helper.arity()
+        && arguments.iter().all(|argument| argument.as_one().is_some())
+    {
+        for value in arguments.iter().filter_map(ArgumentElement::as_one) {
+            if matches!(value, Operand::Constant(Constant::Str(_) | Constant::FrozenStr(_))) {
+                retain(FrameRuntimeCall::ConcatText.path());
+            }
+        }
+        retain(helper.path());
+        return;
+    }
     let calls = checked_call_facades(callee, arguments);
     if calls == [PRINTLN_TEXT] {
         for value in arguments.iter().filter_map(ArgumentElement::as_one) {

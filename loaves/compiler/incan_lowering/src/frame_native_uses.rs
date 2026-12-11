@@ -1,7 +1,7 @@
 //! Native injected declarations selected by one checked executable's projected facts.
 
 use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::{HirSourceSpan, IncanType};
+use incan_semantics_core::{HirSourceSpan, IncanType, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{FrameDemandFacts, NativeCallFacts};
 
 use super::FrameSelection;
@@ -13,6 +13,7 @@ use crate::nominal_frames::{
     DeclaredFrameInput, FrameNativeUse, checked_native_use, native_call, visit_declared_inputs,
 };
 use crate::reflection::field_metadata_carrier;
+use crate::strings::CheckedTextHelper;
 use crate::type_metadata::{require_field_table, type_metadata_owner};
 use crate::type_parameters::substitute;
 
@@ -36,10 +37,12 @@ impl FrameSelection<'_> {
         let mut runtime = |path: &str, start| {
             let calls = FrameRuntimeCall::for_checked_call(path);
             let scalar = ScalarFormatter::for_path(path);
-            if scalar.is_some() || !calls.is_empty() {
+            let text = CheckedTextHelper::for_path(path);
+            if scalar.is_some() || text.is_some() || !calls.is_empty() {
                 let span = location(start);
                 externals.extend(calls.iter().map(|call| call.declare(&span)));
                 externals.extend(scalar.map(|formatter| formatter.declare(&span)));
+                externals.extend(text.map(|helper| helper.declare(&span)));
             }
         };
         let mut metadata_calls = Vec::new();
@@ -89,6 +92,9 @@ impl FrameSelection<'_> {
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
     ) -> Result<Option<ExternalFunction>, String> {
+        if matches!(call.target.origin, SymbolOrigin::Package { .. }) {
+            return self.compiled_call(call, intrinsics, span);
+        }
         let binders = (&self.body.type_parameters[..], self.type_arguments);
         let close = |ty: &IncanType| substitute(ty, binders.0, binders.1);
         let arguments = call.arguments.iter().map(close).collect::<Result<Vec<_>, _>>()?;
@@ -146,6 +152,60 @@ impl FrameSelection<'_> {
                 .collect::<Result<_, _>>()?,
             return_type,
             type_arguments: arguments.iter().map(resolve).collect::<Result<_, _>>()?,
+            span,
+        }))
+    }
+
+    /// Lend the same checked ABI used by a directly linked compiled Loaf call.
+    fn compiled_call(
+        &self,
+        call: &NativeCallFacts,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+    ) -> Result<Option<ExternalFunction>, String> {
+        let Some(declaration) = self
+            .module
+            .loaf_callables
+            .iter()
+            .find(|callable| callable.canonical == call.target)
+        else {
+            return Ok(None);
+        };
+        let Some(frame) = declaration.declaration_frame() else {
+            return Ok(None);
+        };
+        if !call.arguments.is_empty() || !declaration.type_parameters.is_empty() || frame.is_async {
+            return Ok(None);
+        }
+        let parameters = frame
+            .params
+            .iter()
+            .map(|parameter| {
+                crate::call_arguments::declare_call_parameter_type(
+                    self.program,
+                    frame.into(),
+                    parameter,
+                    self.unions,
+                    intrinsics,
+                    self.file,
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let result = native_source_type(
+            &self.program.constructors,
+            &self.module.nominal_declarations,
+            &self.module.enum_declarations,
+            self.unions,
+            &declaration.return_type,
+            intrinsics,
+            self.file,
+        )?;
+        let return_type = crate::closures::return_representation(frame, result)?;
+        Ok(Some(ExternalFunction {
+            path: declaration.item.clone(),
+            parameters,
+            return_type,
+            type_arguments: Vec::new(),
             span,
         }))
     }
