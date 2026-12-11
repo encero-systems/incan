@@ -654,7 +654,7 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
             demands
                 .callable_arguments
                 .iter()
-                .map(project_callable_argument)
+                .map(|argument| project_callable_argument(argument, version))
                 .collect(),
         ));
     }
@@ -733,16 +733,24 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
 }
 
 /// Bind the resolved argument slot to its earlier literal closure site.
-fn project_callable_argument(argument: &CallableArgumentFacts) -> Cell {
+fn project_callable_argument(argument: &CallableArgumentFacts, version: NominalFrameVersion) -> Cell {
+    let source = if version.has_callable_inputs() {
+        let (tag, position) = match argument.source {
+            CallableArgumentSource::Closure(position) => (0usize, position),
+            CallableArgumentSource::Local(position) => (1, position),
+        };
+        Cell::Tuple(vec![tag.project(), position.project()])
+    } else {
+        match argument.source {
+            CallableArgumentSource::Closure(position) | CallableArgumentSource::Local(position) => position.project(),
+        }
+    };
     Cell::Tuple(vec![
         argument.statement.project(),
         argument.start.project(),
         encode_incan_symbol_identity(&argument.target).project(),
         argument.slot.project(),
-        match argument.source {
-            CallableArgumentSource::Closure(position) => position.project(),
-            CallableArgumentSource::Local(slot) => Cell::Some(Box::new(slot.project())),
-        },
+        source,
     ])
 }
 
@@ -754,15 +762,28 @@ fn restore_callable_argument(value: Cell, version: NominalFrameVersion) -> Resul
     let [statement, start, target, slot, source] = fields
         .try_into()
         .map_err(|_| "invalid namespace callable argument fields")?;
+    let source = if version.has_callable_inputs() {
+        let Cell::Tuple(selection) = source else {
+            return Err("invalid namespace callable source".into());
+        };
+        let [tag, position] = selection
+            .try_into()
+            .map_err(|_| "invalid namespace callable source fields")?;
+        let position = usize::restore(position)?;
+        match usize::restore(tag)? {
+            0 => CallableArgumentSource::Closure(position),
+            1 => CallableArgumentSource::Local(position),
+            _ => return Err("invalid namespace callable source kind".into()),
+        }
+    } else {
+        CallableArgumentSource::Closure(usize::restore(source)?)
+    };
     Ok(CallableArgumentFacts {
         statement: usize::restore(statement)?,
         start: usize::restore(start)?,
         target: restore_identity(&String::restore(target)?)?,
         slot: usize::restore(slot)?,
-        source: match source {
-            Cell::Some(slot) if version.has_callable_inputs() => CallableArgumentSource::Local(usize::restore(*slot)?),
-            other => CallableArgumentSource::Closure(usize::restore(other)?),
-        },
+        source,
     })
 }
 

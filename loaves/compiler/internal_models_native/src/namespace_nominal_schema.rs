@@ -35,7 +35,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let shared_closure = "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>>>";
     let conditional_closure =
         "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,boolean>>>>";
-    let callback = "list<tuple<u64,u64,string,u64,u64>>";
+    let callback = if selected.has_callable_inputs() {
+        "list<tuple<u64,u64,string,u64,tuple<u64,u64>>>"
+    } else {
+        "list<tuple<u64,u64,string,u64,u64>>"
+    };
     let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
     let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
     let place_steps = "list<tuple<option<tuple<string,string>>,option<tuple<u64,option<u64>,boolean>>>>";
@@ -101,7 +105,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     } else {
         "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64>>"
     };
-    let owned_clones = "list<tuple<u64,u64,boolean,list<tuple<string,string>>>>";
+    let owned_clones = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
     let formatted_closure = if selected.has_capture_sources() {
         format!(
             "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,u64,option<u64>>>,{format_uses},list<tuple<u64,u64,u64>>>>"
