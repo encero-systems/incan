@@ -76,7 +76,7 @@ pub def bind_program_rust_records(
     mutable_roots = [root for root in roots + unit.rust_crates if root not in ["std", "core", "alloc"]]
     if len(mutable_roots) > 0 or unit.rust_public_records:
         demand = sorted([surface for surface in reach.surfaces.values()])
-        if let Some(records) = prepare_rust_records(store, unit, toolchain, demand, produce=produce)?:
+        if let Some(records) = prepare_rust_records(store, unit, toolchain, demand, roots, produce=produce)?:
             mut selected = unit.clone()
             selected.graph_rust_cache = records.cache
             selected.graph_rust_slots = records.slots
@@ -97,7 +97,7 @@ pub def bind_request_rust_records(
             return Ok(unit)
         mut ready = select_graph_rust_facts(unit, None)?
         if let Some(records) = prepare_rust_records(
-            bakery()?, ready, toolchain, requested, exact=true, produce=produce,
+            bakery()?, ready, toolchain, requested, import_roots(requested), exact=true, produce=produce,
         )?:
             ready.graph_rust_cache = records.cache
             ready.graph_rust_slots = records.slots
@@ -120,22 +120,27 @@ pub def bind_request_rust_records(
         return Ok(unit)
     mut ready = select_graph_rust_facts(unit, None)?
     if let Some(records) = prepare_rust_records(
-        bakery()?, ready, toolchain, requested, exact=true, produce=produce,
+        bakery()?, ready, toolchain, requested, import_roots(requested), exact=true, produce=produce,
     )?:
         ready.graph_rust_cache = records.cache
         ready.graph_rust_slots = records.slots
     return Ok(ready)
 
 
-pub def prepare_rust_records(
-    store: Path, unit: UnitDescription, toolchain: Toolchain, demand: list[str], exact: bool = false,
-    produce: bool = true,
+def import_roots(paths: list[str]) -> list[str]:
+    """Project exact Rust paths to the crate aliases their declarations name."""
+    return [path.split("::")[0] for path in paths]
+
+
+def prepare_rust_records(
+    store: Path, unit: UnitDescription, toolchain: Toolchain, demand: list[str], imported: list[str],
+    exact: bool = false, produce: bool = true,
 ) -> Result[Option[SelectedRustRecords], str]:
     """Select one bounded extraction by its native bindings and import surface. Editor requests read admitted sets."""
     if not supports_rust_records(toolchain) or (len(demand) == 0 and not unit.rust_public_records):
         return Ok(None)
-    # Demand can name an exact root or reach a nominal type through another declared binding.
-    roots = set([item.split("::")[0] for item in demand] + unit.rust_crates)
+    # Program demand contains source surface identities. The graph's imports name the native bindings.
+    roots = set(imported + unit.rust_crates)
     project = Path(unit.project_root)
     externs = [native.path for native in unit.externs if native.name in roots]
     macros = macro_artifacts(project, externs, toolchain)?
@@ -210,7 +215,7 @@ pub def bind_provider_rust_records(
     paths = match rust_record_demand(unit, toolchain)?:
         Some(collected) => collected
         None => return Ok(unit)
-    selection = match prepare_rust_records(store, unit, toolchain, paths, exact=true)?:
+    selection = match prepare_rust_records(store, unit, toolchain, paths, import_roots(paths), exact=true)?:
         Some(records) => records
         None => return Ok(unit)
     signature = own_facet_signature(selection, unit.own_rust_facade)?
