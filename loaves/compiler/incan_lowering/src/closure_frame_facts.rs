@@ -9,11 +9,12 @@ use incan_semantics_core::body_ir::{
 use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, ClosureFrameFacts};
 
 use crate::call_arguments::has_defaulted_slots;
+use crate::nominal_frames::whole_slot;
 use crate::partial_callables::default_flags;
 use crate::shared_callables::scalar_capture;
 use crate::types::primitive_type;
 
-/// Literal callable and argument selections proved by a frame's straight-line checked prefix.
+/// Literal callable and argument selections at reached top-level statements.
 #[derive(Default)]
 pub(super) struct Projection {
     live: BTreeMap<usize, usize>,
@@ -25,13 +26,21 @@ impl Projection {
     /// Keep a callable locally available until its checked destination changes or its value is dropped.
     pub(super) fn observe(&mut self, owner: &Body, statement: &Statement, position: usize) {
         match &statement.kind {
-            StatementKind::Assign { place, .. } => {
+            StatementKind::Assign { place, rvalue } => {
+                let moved = match rvalue {
+                    Rvalue::Use(Operand::Place(read)) if read.fact == OwnershipFact::Move => {
+                        whole_slot(&read.place).and_then(|source| self.live.remove(&source))
+                    }
+                    _ => None,
+                };
                 if let Some(local) = place.local_id() {
                     self.live.remove(&local.index());
                 }
                 if let Some(closure) = project(owner, statement, position) {
                     self.live.insert(closure.destination, position);
                     self.closures.push(closure);
+                } else if let Some((destination, source)) = whole_slot(place).zip(moved) {
+                    self.live.insert(destination, source);
                 }
             }
             StatementKind::Call {
@@ -73,7 +82,8 @@ impl Projection {
             StatementKind::Drop { local } => {
                 self.live.remove(&local.index());
             }
-            _ => {}
+            StatementKind::Expr { .. } => {}
+            _ => self.live.clear(),
         }
     }
 }
@@ -137,19 +147,4 @@ fn project(owner: &Body, statement: &Statement, position: usize) -> Option<Closu
         send: body.native_storage.as_ref().is_some_and(|storage| storage.send),
         sync: body.native_storage.as_ref().is_some_and(|storage| storage.sync),
     })
-}
-
-/// Top-level ABI projection ends where control flow or a nested producer can change checked storage ownership.
-pub(super) fn can_continue(statement: &StatementKind) -> bool {
-    match statement {
-        StatementKind::Assign {
-            rvalue: Rvalue::Match { .. } | Rvalue::Generator { .. },
-            ..
-        } => false,
-        StatementKind::Assign { .. }
-        | StatementKind::Call { .. }
-        | StatementKind::Drop { .. }
-        | StatementKind::Expr { .. } => true,
-        _ => false,
-    }
 }
