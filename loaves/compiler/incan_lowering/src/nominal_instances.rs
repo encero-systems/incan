@@ -12,7 +12,7 @@ use crate::native_type_identity::{
     ConstructorIndex, argument_identities, named_positions, native_owner, representation_arguments,
 };
 use crate::nominal_frames::{
-    NominalFrame, SelectedMember, closed_arguments, computed_static_frames, declaration_storage,
+    MemberReceiverTypes, NominalFrame, SelectedMember, closed_arguments, computed_static_frames, declaration_storage,
     instantiated_nominal_frames,
 };
 use crate::nominal_records::RecordedLayouts;
@@ -148,7 +148,14 @@ pub fn specialize_nominals_with_instances(
     // 2. Close field and method dependencies until their checked instance inventory is complete. An instance lays out
     // its fields once; after a new member is selected, the worklist revisits only owner frames not yet closed.
     let templates = owner_templates(constructors, module)?;
-    close_instance_dependencies(constructors, module, &mut instances, &templates, &mut selected)?;
+    close_instance_dependencies(
+        constructors,
+        module,
+        recorded,
+        &mut instances,
+        &templates,
+        &mut selected,
+    )?;
     // 3. Retain concrete layouts, trait dispatch records and method frames together.
     let mut retained_names: BTreeMap<String, bool> = BTreeMap::new();
     for declaration in &declarations {
@@ -246,14 +253,9 @@ fn discover_frame_layouts(
     let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
     let instantiated_count = instantiated.len();
     let mut visited = 0;
-    let authored = module.bodies.iter().map(|body| {
-        recorded.namespace_frame(body).map(|facts| {
-            facts.map_or(NominalFrame::Authored(body), |selection| {
-                NominalFrame::Projected(body, selection.facts)
-            })
-        })
-    });
+    let authored = module.bodies.iter().map(|body| NominalFrame::checked(body, recorded));
     let statics = computed_static_frames(module).map(|body| Ok(NominalFrame::Authored(body)));
+    let types = MemberReceiverTypes { module, constructors };
     for frame in authored.chain(statics).chain(instantiated.into_iter().map(Ok)) {
         let frame = frame?;
         visited += 1;
@@ -272,7 +274,7 @@ fn discover_frame_layouts(
         if receiver_template(constructors, module, receiver)?.is_none()
             && closed_arguments(std::slice::from_ref(result))
         {
-            frame.retain_called_members(selected);
+            frame.retain_called_members(&types, selected);
         }
         for ty in frame.local_types() {
             collect_nominal_type(constructors, module, ty, instances, &[])?;
@@ -323,10 +325,12 @@ fn collect_declared_instances(
 fn close_instance_dependencies(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
+    recorded: &RecordedLayouts,
     instances: &mut Vec<NominalInstance>,
     templates: &[Option<usize>],
     selected: &mut Vec<SelectedMember>,
 ) -> Result<(), String> {
+    let types = MemberReceiverTypes { module, constructors };
     let mut pending: Vec<Vec<usize>> = Vec::new();
     let mut cursor = 0;
     while cursor < instances.len() {
@@ -344,7 +348,7 @@ fn close_instance_dependencies(
         let previous = selected.len();
         let waiting = std::mem::take(&mut pending[cursor]);
         pending[cursor] =
-            collect_owner_body_types(constructors, module, &instance, &waiting, instances, &lineage, selected)?;
+            collect_owner_body_types(&types, recorded, &instance, &waiting, instances, &lineage, selected)?;
         cursor += 1;
         if selected.len() != previous {
             cursor = 0;
@@ -489,8 +493,8 @@ fn append_closed_implementations(
 
 /// Retain storage from the owner frames among `pending` that a selected member calls; return the rest.
 fn collect_owner_body_types(
-    constructors: &ConstructorIndex,
-    module: &BodyIrModule,
+    types: &MemberReceiverTypes<'_>,
+    recorded: &RecordedLayouts,
     instance: &NominalInstance,
     pending: &[usize],
     instances: &mut Vec<NominalInstance>,
@@ -499,17 +503,23 @@ fn collect_owner_body_types(
 ) -> Result<Vec<usize>, String> {
     let mut waiting = Vec::new();
     for index in pending {
-        let body = &module.bodies[*index];
-        if !selected_owner_body(module, instance, body, selected) {
+        let body = &types.module.bodies[*index];
+        if !selected_owner_body(types.module, instance, body, selected) {
             waiting.push(*index);
             continue;
         }
         let closed = close_owner_body(body, instance)?;
-        NominalFrame::Authored(&closed).retain_called_members(selected);
+        NominalFrame::checked(&closed, recorded)?.retain_called_members(types, selected);
         for local in &closed.locals {
-            collect_nominal_type(constructors, module, &local.ty, instances, ancestors)?;
+            collect_nominal_type(types.constructors, types.module, &local.ty, instances, ancestors)?;
         }
-        collect_nominal_type(constructors, module, &closed.return_type, instances, ancestors)?;
+        collect_nominal_type(
+            types.constructors,
+            types.module,
+            &closed.return_type,
+            instances,
+            ancestors,
+        )?;
     }
     Ok(waiting)
 }

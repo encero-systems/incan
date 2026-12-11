@@ -1,0 +1,24 @@
+from std.data import DataError, RecordSet, RecordSource, SourceCapabilities, SourceStatus, SourceStep
+
+
+pub model Cell[T] with RecordSource[T]:
+    pub pending: Option[T]
+
+    def replay(self) -> Result[Self, DataError]:
+        """Start a traversal at the stored item."""
+        return Ok(Cell(pending=self.pending))
+
+    def pull(mut self, remaining: int) -> Result[SourceStep[T], DataError]:
+        """Deliver the item once when its cost fits the allowance."""
+        if remaining < 1:
+            return Ok(SourceStep(status=SourceStatus.NeedsBytes))
+        match self.pending:
+            Some(item) =>
+                self.pending = None
+                return Ok(SourceStep(status=SourceStatus.Item, value=Some(item), examined=1, bytes=1))
+            None => return Ok(SourceStep(status=SourceStatus.End))
+
+
+pub def make[T](item: T) -> RecordSet[T, Cell[T]]:
+    """Provide one replayable item through the imported generic carrier."""
+    return RecordSet.from_source(Cell(pending=Some(item)), SourceCapabilities(replayable=true, order="sample"))
