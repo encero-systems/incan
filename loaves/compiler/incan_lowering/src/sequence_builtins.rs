@@ -272,20 +272,22 @@ pub fn lower_list_concat(
         borrowed_list_argument(builder, arguments, 0, false, span)?,
         borrowed_list_argument(builder, arguments, 1, false, span)?,
     ];
-    let result = PlanType::List(leaf.clone(), depth);
-    let output = call_destination(builder, destination, result.clone(), span)?;
+    let declaration = list_concat_declaration(leaf, depth, span);
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+    crate::builtins::emit_list_declaration(builder, declaration, operands, output, span);
+    Ok(())
+}
+
+/// Declare the vector concatenation ABI shared by the checked operands and native emission.
+pub(crate) fn list_concat_declaration(leaf: ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
     let borrowed = PlanType::ListRef(leaf.clone(), depth);
-    list_call(
-        builder,
+    crate::builtins::list_declaration(
         "concat_list",
         list_element(&leaf, depth),
         vec![borrowed.clone(), borrowed],
-        result,
-        operands,
-        output,
+        PlanType::List(leaf, depth),
         span,
-    );
-    Ok(())
+    )
 }
 
 /// Preserve builtin truthiness for admitted scalars, lists, and hashed collections.
@@ -534,7 +536,7 @@ pub(crate) enum TextJoinInput {
 }
 
 impl TextJoinInput {
-    /// Determine the call's linkage from a whole checked list parameter, before reading its executable value.
+    /// Determine the call's linkage from a whole checked string list and its parameter storage policy.
     pub(crate) fn for_checked_call(
         body: &Body,
         callee: &Callee,
@@ -549,11 +551,18 @@ impl TextJoinInput {
             return None;
         };
         let local = whole_slot(&read.place)?;
-        let parameter = body.params.iter().find(|parameter| parameter.local.index() == local)?;
-        if parameter.ty.collection_arguments(CollectionTypeId::List)? != [IncanType::Primitive(IncanPrimitiveType::Str)]
+        if body
+            .locals
+            .get(local)?
+            .ty
+            .collection_arguments(CollectionTypeId::List)?
+            != [IncanType::Primitive(IncanPrimitiveType::Str)]
         {
             return None;
         }
+        let Some(parameter) = body.params.iter().find(|parameter| parameter.local.index() == local) else {
+            return Some(Self::List);
+        };
         let native = crate::call_arguments::stored_parameter_type_for_frame(
             body,
             parameter,

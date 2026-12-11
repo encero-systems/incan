@@ -1,16 +1,177 @@
 //! Declare a model's selected clone operation from its checked receiver and layout.
 
 use incan_lang::lang::surface::clone_methods::{CloneMethodId, as_str};
-use incan_mir_plan_native::{CalleeKind, EnumDeclaration, PlanType};
-use incan_semantics_core::body_ir::{ArgumentElement, Callee, Operand, ReflectionOperation};
-use internal_models_native::namespace_nominal_records::CloneCallFacts;
+use incan_mir_plan_native::{CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_semantics_core::body_ir::{
+    AggregateKind, ArgumentElement, Body, Callee, Operand, OwnershipFact, Pattern, ReflectionOperation, Rvalue,
+    Statement, StatementKind,
+};
+use incan_semantics_core::{IncanPrimitiveType, IncanType};
+use internal_models_native::namespace_nominal_records::{CloneCallFacts, OwnedCloneFacts, OwnedCloneKind};
 
 use crate::derived_methods::{is_derived_clone, owns_method};
+use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
 use crate::layout_types::native_source_type;
 use crate::method_calls::{owner_fills_slot, owner_identity};
 use crate::nominal_frames::whole_slot;
 use crate::type_parameters::substitute;
+
+/// Lend each checked copy at an owned value boundary or an enum payload binding.
+pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain: impl FnMut(OwnedCloneFacts)) {
+    let start = statement.span.start;
+    let mut visit = |operand: &Operand, kind| {
+        let Operand::Place(read) = operand else { return };
+        if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) {
+            return;
+        }
+        let Some(local) = read.place.local_id().map(|local| local.index()) else {
+            return;
+        };
+        if read.place.projection.is_empty() && !can_own_nominal(body, local) {
+            return;
+        }
+        if let Some(fields) = checked_collection_fields(&read.place) {
+            retain(OwnedCloneFacts {
+                local,
+                fields,
+                kind,
+                start,
+            });
+        }
+    };
+    match &statement.kind {
+        StatementKind::Assign {
+            rvalue: Rvalue::ResultVariant(variant),
+            ..
+        } if body.returned_view.is_none() => {
+            visit(&variant.payload, OwnedCloneKind::Value);
+        }
+        StatementKind::Assign {
+            rvalue: Rvalue::Aggregate(AggregateKind::OptionSome, operands),
+            ..
+        } if body.returned_view.is_none() => {
+            if let [operand] = operands.as_slice()
+                && let Some(value) = operand.as_one()
+            {
+                visit(value, OwnedCloneKind::Value);
+            }
+        }
+        StatementKind::Assign {
+            rvalue: Rvalue::Use(operand @ Operand::Place(read)),
+            ..
+        } if read.fact == OwnershipFact::Clone => {
+            visit(operand, OwnedCloneKind::Value);
+        }
+        StatementKind::Return { value: Some(operand) } if body.returned_view.is_none() => {
+            let kind = if body.return_type == IncanType::Primitive(IncanPrimitiveType::Str) {
+                OwnedCloneKind::DisplayText
+            } else {
+                OwnedCloneKind::Value
+            };
+            visit(operand, kind);
+        }
+        StatementKind::Assign {
+            rvalue: Rvalue::Match { arms, .. },
+            ..
+        } => {
+            for arm in arms {
+                visit_payload_copies(body, &arm.pattern, start, &mut retain);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Retain the checked local that the enum pattern initializes with a write carrying clone authority.
+fn visit_payload_copies(body: &Body, pattern: &Pattern, start: usize, retain: &mut impl FnMut(OwnedCloneFacts)) {
+    match pattern {
+        Pattern::Enum { fields, .. } | Pattern::Result { fields, .. } | Pattern::UnionMember { fields, .. } => {
+            for field in fields {
+                if let Pattern::Var(binding) = field {
+                    let local = binding.local.index();
+                    if matches!(binding.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
+                        && can_own_nominal(body, local)
+                    {
+                        retain(OwnedCloneFacts {
+                            local,
+                            fields: Vec::new(),
+                            kind: OwnedCloneKind::Pattern,
+                            start,
+                        });
+                    }
+                } else {
+                    visit_payload_copies(body, field, start, retain);
+                }
+            }
+        }
+        Pattern::Or(patterns) => {
+            for pattern in patterns {
+                visit_payload_copies(body, pattern, start, retain);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Filter source locals that cannot own a nominal value even after closing the frame.
+fn can_own_nominal(body: &Body, slot: usize) -> bool {
+    body.locals.get(slot).is_some_and(|local| {
+        matches!(
+            &local.ty,
+            IncanType::Named(_) | IncanType::TypeVar(_) | IncanType::Generic { .. }
+        )
+    })
+}
+
+/// Declare the linked, injected, or text copy selected by the checked boundary's storage.
+pub(crate) fn declare_owned_clone(
+    frame: &FrameSelection<'_>,
+    clone: &OwnedCloneFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<Option<CalleeKind>, String> {
+    let storage = selected_field_type(frame, clone.local, &clone.fields, intrinsics)?;
+    if matches!(storage, PlanType::String | PlanType::StringRef) && clone.kind != OwnedCloneKind::Pattern {
+        externals.push(FrameRuntimeCall::CloneText.declare(span));
+    }
+    if clone.kind == OwnedCloneKind::DisplayText {
+        return Ok(None);
+    }
+    Ok(match storage {
+        PlanType::Model(owner, name) => Some(CalleeKind::CloneModel(owner, name)),
+        PlanType::ModelRef(owner, name) if clone.kind == OwnedCloneKind::Value => {
+            Some(CalleeKind::CloneModel(owner, name))
+        }
+        PlanType::Enum(owner, name) => declare_enum_clone(frame, owner, name, span, externals),
+        PlanType::EnumRef(owner, name) if clone.kind == OwnedCloneKind::Value => {
+            declare_enum_clone(frame, owner, name, span, externals)
+        }
+        _ => None,
+    })
+}
+
+/// A compiled enum takes its Clone implementation through linked Rust metadata.
+fn declare_enum_clone(
+    frame: &FrameSelection<'_>,
+    owner: i64,
+    name: String,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Option<CalleeKind> {
+    let linked = usize::try_from(owner)
+        .ok()
+        .and_then(|owner| frame.module.enum_declarations.get(owner))
+        .is_some_and(|declaration| !crate::decls::library_enum_item(declaration).is_empty());
+    if linked {
+        externals.push(crate::builtin_calls::linked_enum_clone(owner, &name, span));
+        None
+    } else {
+        Some(CalleeKind::CloneEnum(owner, name))
+    }
+}
 
 /// Record only clone selections the ordinary compiler recognizes on a plain local receiver.
 pub(crate) fn checked_clone(callee: &Callee, args: &[ArgumentElement], start: usize) -> Option<CloneCallFacts> {

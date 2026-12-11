@@ -408,21 +408,25 @@ pub fn clone_enum_reference(
         .get(table_position(index))
         .is_some_and(|declaration| !library_enum_item(declaration).is_empty());
     if index >= 0 && native {
-        let owned = PlanType::Enum(index, name.to_string());
-        let borrowed = PlanType::EnumRef(index, name.to_string());
-        let path = "core::clone::Clone::clone";
-        builder.externals.push(ExternalFunction {
-            path: path.to_string(),
-            type_arguments: vec![owned.clone()],
-            parameters: vec![borrowed],
-            return_type: owned.clone(),
-            span: span.clone(),
-        });
-        callee = CalleeKind::Instantiated(path.to_string(), vec![owned]);
+        let declaration = linked_enum_clone(index, name, span);
+        callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+        builder.externals.push(declaration);
     }
     terminate_call(builder, callee, vec![reference], result.clone(), span);
     builder.owned.push(result.local);
     read_place(result, true, span)
+}
+
+/// Declare the concrete Clone implemented by the linked Rust enum's native item.
+pub(crate) fn linked_enum_clone(index: i64, name: &str, span: &SourceSpan) -> ExternalFunction {
+    let owned = PlanType::Enum(index, name.to_owned());
+    ExternalFunction {
+        path: "core::clone::Clone::clone".into(),
+        type_arguments: vec![owned.clone()],
+        parameters: vec![PlanType::EnumRef(index, name.to_owned())],
+        return_type: owned,
+        span: span.clone(),
+    }
 }
 
 /// Dispatch retained runtime helper identities and name unsupported variants without taking their value.

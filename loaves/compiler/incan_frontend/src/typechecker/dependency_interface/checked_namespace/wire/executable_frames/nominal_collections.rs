@@ -4,8 +4,9 @@ use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
 use incan_semantics_core::body_ir::FormatStyle;
 use incan_semantics_core::encode_incan_symbol_identity;
 use internal_models_native::namespace_nominal_records::{
-    CheckedCollectionMethod, CheckedTextInput, CollectionCallFacts, CollectionCallKind, CollectionMethodFacts,
-    ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion,
+    CheckedCollectionMethod, CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
+    CollectionMethodFacts, ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion, OwnedCloneFacts,
+    OwnedCloneKind,
 };
 
 use super::{Cell, Project, restore_identity};
@@ -16,6 +17,7 @@ pub(super) fn project_external_order(order: &ExternalUseOrder) -> Cell {
         ExternalUseOrder::Runtime => 0usize,
         ExternalUseOrder::Native => 1,
         ExternalUseOrder::Collection => 2,
+        ExternalUseOrder::OwnedClone => 3,
     };
     tag.project()
 }
@@ -26,6 +28,7 @@ pub(super) fn restore_external_order(tag: Cell) -> Result<ExternalUseOrder, Stri
         0 => Ok(ExternalUseOrder::Runtime),
         1 => Ok(ExternalUseOrder::Native),
         2 => Ok(ExternalUseOrder::Collection),
+        3 => Ok(ExternalUseOrder::OwnedClone),
         _ => Err("unknown namespace external effect order".into()),
     }
 }
@@ -51,6 +54,15 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             CheckedCollectionMethod::Dictionary(_) => 14,
             CheckedCollectionMethod::Set(_) => 15,
         },
+        CollectionCallKind::Read {
+            operation: CheckedSequenceRead::Index(_),
+            ..
+        } => 16,
+        CollectionCallKind::Read {
+            operation: CheckedSequenceRead::Slice,
+            ..
+        } => 17,
+        CollectionCallKind::Concatenate { .. } => 18,
     };
     let mut row = vec![
         tag.project(),
@@ -66,6 +78,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::HashLiteral { fields, .. }
             | CollectionCallKind::StoreField { fields, .. }
             | CollectionCallKind::BorrowedCursor { fields, .. }
+            | CollectionCallKind::Read { fields, .. }
             | CollectionCallKind::WriteIndex { fields, .. } => fields.as_slice(),
             CollectionCallKind::Method(method) => method.fields.as_slice(),
             _ => &[],
@@ -93,6 +106,11 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
                 .iter()
                 .map(|&input| project_text_inputs(input, None))
                 .collect(),
+            CollectionCallKind::Read {
+                operation: CheckedSequenceRead::Index(input),
+                ..
+            } => vec![project_text_inputs(input, None)],
+            CollectionCallKind::Concatenate { inputs } => vec![project_text_inputs(inputs[0], Some(inputs[1]))],
             _ => Vec::new(),
         };
         row.push(Cell::List(inputs));
@@ -203,6 +221,32 @@ pub(super) fn restore_collection_call(
             std::mem::take(&mut inputs),
             item.take(),
         )?),
+        16 if version.has_sequence_reads() => {
+            let [entry] = std::mem::take(&mut inputs)
+                .try_into()
+                .map_err(|_| "invalid collection index read arity")?;
+            let (index, extra) = restore_text_inputs(entry)?;
+            if extra.is_some() {
+                return Err("unexpected second collection index input".into());
+            }
+            CollectionCallKind::Read {
+                fields: std::mem::take(&mut selectors),
+                operation: CheckedSequenceRead::Index(index),
+            }
+        }
+        17 if version.has_sequence_reads() => CollectionCallKind::Read {
+            fields: std::mem::take(&mut selectors),
+            operation: CheckedSequenceRead::Slice,
+        },
+        18 if version.has_sequence_reads() => {
+            let [entry] = std::mem::take(&mut inputs)
+                .try_into()
+                .map_err(|_| "invalid collection concatenation arity")?;
+            let (left, right) = restore_text_inputs(entry)?;
+            CollectionCallKind::Concatenate {
+                inputs: [left, right.ok_or("missing namespace right concatenation input")?],
+            }
+        }
         _ => return Err("unknown namespace list operation".into()),
     };
     if !selectors.is_empty() {
@@ -248,8 +292,12 @@ pub(super) fn restore_collection_call(
     if matches!(kind, CollectionCallKind::WriteIndex { .. }) && text_literal.is_some() {
         return Err("indexed collection write names a legacy text literal slot".into());
     }
-    if matches!(kind, CollectionCallKind::Method(_)) && text_literal.is_some() {
-        return Err("collection method names a legacy text literal slot".into());
+    if matches!(
+        kind,
+        CollectionCallKind::Method(_) | CollectionCallKind::Read { .. } | CollectionCallKind::Concatenate { .. }
+    ) && text_literal.is_some()
+    {
+        return Err("collection operation names a legacy text literal slot".into());
     }
     Ok(CollectionCallFacts {
         kind,
@@ -343,6 +391,60 @@ pub(super) fn restore_formats(value: Cell) -> Result<Vec<FrameFormatFacts>, Stri
                 start: usize::restore(start)?,
                 style,
                 fields: restore_fields(fields)?,
+            })
+        })
+        .collect()
+}
+
+/// Write the checked placements of value copies before their owner is opened.
+pub(super) fn project_owned_clones(clones: &[OwnedCloneFacts]) -> Cell {
+    Cell::List(
+        clones
+            .iter()
+            .map(|clone| {
+                let kind = match clone.kind {
+                    OwnedCloneKind::Value => 0usize,
+                    OwnedCloneKind::Pattern => 1,
+                    OwnedCloneKind::DisplayText => 2,
+                };
+                Cell::Tuple(vec![
+                    clone.local.project(),
+                    clone.start.project(),
+                    kind.project(),
+                    project_fields(&clone.fields),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// Read value and pattern copies in checked evaluation order.
+pub(super) fn restore_owned_clones(value: Cell) -> Result<Vec<OwnedCloneFacts>, String> {
+    let Cell::List(clones) = value else {
+        return Err("invalid namespace owned copy list".into());
+    };
+    clones
+        .into_iter()
+        .map(|value| {
+            let Cell::Tuple(fields) = value else {
+                return Err("invalid namespace owned copy row".into());
+            };
+            let [local, start, kind, fields] = fields.try_into().map_err(|_| "invalid namespace owned copy fields")?;
+            let kind = match usize::restore(kind)? {
+                0 => OwnedCloneKind::Value,
+                1 => OwnedCloneKind::Pattern,
+                2 => OwnedCloneKind::DisplayText,
+                _ => return Err("unknown namespace owned copy boundary".into()),
+            };
+            let fields = restore_fields(fields)?;
+            if kind == OwnedCloneKind::Pattern && !fields.is_empty() {
+                return Err("namespace payload copy must select a whole local".into());
+            }
+            Ok(OwnedCloneFacts {
+                local: usize::restore(local)?,
+                start: usize::restore(start)?,
+                kind,
+                fields,
             })
         })
         .collect()

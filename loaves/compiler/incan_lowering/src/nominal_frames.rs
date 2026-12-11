@@ -12,7 +12,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType, Sem
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
     CloneCallFacts, ClosureBranch, CollectionCallFacts, ExternalUseOrder, FrameFormatFacts, FrameMemberRead,
-    FrameMemberReceiver, NativeCallFacts, NominalFrameFacts,
+    FrameMemberReceiver, NativeCallFacts, NominalFrameFacts, OwnedCloneFacts,
 };
 
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
@@ -148,6 +148,8 @@ pub(crate) enum FrameNativeUse<'a> {
     Clone(&'a CloneCallFacts),
     /// A native trait formatter selected by checked operand storage.
     Format(&'a FrameFormatFacts),
+    /// An implicit nominal copy selected by a value boundary or pattern binding.
+    OwnedClone(&'a OwnedCloneFacts),
 }
 
 /// Select foreign declarations and metadata only from their exact checked operations.
@@ -174,6 +176,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     Clone(CloneCallFacts),
     /// A formatting site belonging to this executable.
     Format(FrameFormatFacts),
+    /// Stored authority for an implicit copy.
+    OwnedClone(OwnedCloneFacts),
 }
 
 /// A checked source visitor whose conditional path lends helper identity without retaining the block.
@@ -212,10 +216,16 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 crate::frame_format_uses::visit_format_uses(body, statement, |format| {
                     visit(DeclaredFrameInput::Format(format), start);
                 });
+                crate::frame_clone_uses::visit_owned_clones(body, statement, |clone| {
+                    visit(DeclaredFrameInput::OwnedClone(clone), start);
+                });
             }
             if let Some(method) = crate::frame_collection_methods::checked_collection_method(statement) {
                 visit(DeclaredFrameInput::Collection(method), start);
             }
+            crate::frame_sequence_reads::visit_sequence_reads(body, statement, |read| {
+                visit(DeclaredFrameInput::Collection(read), start);
+            });
             if let Some(call) = crate::frame_collection_uses::checked_hash_literal(statement) {
                 visit(DeclaredFrameInput::Collection(call), start);
             }
@@ -452,6 +462,7 @@ fn visit_block<'a>(
                 rvalue: Rvalue::Match { arms, .. },
                 ..
             } => {
+                visit(statement, false);
                 if !visit_match_arms(frame, arms, scope, inside_unsafe, loop_exit, visit) {
                     return false;
                 }
@@ -666,6 +677,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut collection_calls = Vec::new();
             let mut clone_calls = Vec::new();
             let mut formats = Vec::new();
+            let mut owned_clones = Vec::new();
             let mut external_order = Vec::new();
             let mut last_external_start = None;
             let mut nonlexical_external_order = false;
@@ -714,11 +726,18 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     }
                     DeclaredFrameInput::Clone(call) => clone_calls.push(call),
                     DeclaredFrameInput::Format(format) => formats.push(format),
+                    DeclaredFrameInput::OwnedClone(clone) => {
+                        order_external(ExternalUseOrder::OwnedClone, start);
+                        owned_clones.push(clone);
+                    }
                     DeclaredFrameInput::Call(callee, args, destination) => {
                         match checked_native_use(callee, args) {
                             Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), start)),
                             Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
-                            Some(FrameNativeUse::Clone(_) | FrameNativeUse::Format(_)) | None => {}
+                            Some(
+                                FrameNativeUse::Clone(_) | FrameNativeUse::Format(_) | FrameNativeUse::OwnedClone(_),
+                            )
+                            | None => {}
                         }
                         if let Some(call) = native_call(callee, args, destination, start) {
                             native_calls.push(call);
@@ -728,7 +747,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 },
                 Some(&mut visit_statement),
             );
-            if collection_calls.is_empty() && !nonlexical_external_order {
+            if collection_calls.is_empty() && owned_clones.is_empty() && !nonlexical_external_order {
                 external_order.clear();
             }
             Some(NominalFrameFacts {
@@ -750,6 +769,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     collection_calls,
                     clone_calls,
                     formats,
+                    owned_clones,
                     external_order,
                     storage,
                 },

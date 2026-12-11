@@ -78,6 +78,23 @@ pub(crate) fn checked_collection_call<'a>(
             )
         }
         StatementKind::Call {
+            callee: Callee::Helper(HelperOp::ListConcat),
+            args,
+            destination: Some(destination),
+            ..
+        } => {
+            let [left, right] = args.as_slice() else {
+                return None;
+            };
+            (
+                whole_slot(destination)?,
+                CollectionCallKind::Concatenate {
+                    inputs: [checked_text_input(left.as_one()?), checked_text_input(right.as_one()?)],
+                },
+                None,
+            )
+        }
+        StatementKind::Call {
             callee: Callee::Function(CallableTarget::Named(target)),
             args,
             ..
@@ -261,7 +278,7 @@ pub(crate) fn checked_collection_fields(place: &Place) -> Option<Vec<FrameFieldR
 }
 
 /// Retain the checked nominal prefix of a collection receiver or indexed destination.
-fn checked_collection_fields_in(projection: &[PlaceElem]) -> Option<Vec<FrameFieldRead>> {
+pub(crate) fn checked_collection_fields_in(projection: &[PlaceElem]) -> Option<Vec<FrameFieldRead>> {
     projection
         .iter()
         .map(|projection| match projection {
@@ -290,6 +307,26 @@ pub(crate) fn declare_collection_call(
         return crate::frame_collection_methods::declare_collection_method(
             frame, call.local, method, intrinsics, span, externals,
         );
+    }
+    if let CollectionCallKind::Read { fields, operation } = &call.kind {
+        return crate::frame_sequence_reads::declare_sequence_read(
+            frame, call.local, fields, *operation, intrinsics, span, externals,
+        );
+    }
+    if let CollectionCallKind::Concatenate { inputs } = call.kind {
+        let output = selected_local_type(frame, call.local, intrinsics)?;
+        let Some((leaf, depth)) = list_shape(&output) else {
+            return Ok(());
+        };
+        for input in inputs {
+            if let CheckedTextInput::Local { slot, .. } = input
+                && let Some(element) = slice_element(&selected_field_type(frame, slot, &[], intrinsics)?)
+            {
+                externals.push(slice_copy_declaration(&element, span)?);
+            }
+        }
+        externals.push(crate::sequence_builtins::list_concat_declaration(leaf, depth, span));
+        return Ok(());
     }
     let native = selected_local_type(frame, call.local, intrinsics)?;
     if let CollectionCallKind::SliceCursor { item } = call.kind {

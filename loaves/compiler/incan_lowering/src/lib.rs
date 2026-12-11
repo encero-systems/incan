@@ -79,6 +79,7 @@ mod frame_format_uses;
 mod frame_instances;
 mod frame_native_operands;
 mod frame_runtime;
+mod frame_sequence_reads;
 mod frame_storage_inputs;
 mod frozen_equality;
 mod frozen_key_probes;

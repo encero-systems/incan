@@ -31,6 +31,7 @@ const DICTIONARY_DEFAULT_FRAME_VERSION: &[u8] = b"NSNT\x11";
 const COLLECTION_ACCESS_FRAME_VERSION: &[u8] = b"NSNT\x12";
 const NATIVE_OPERANDS_FRAME_VERSION: &[u8] = b"NSNT\x13";
 const SELECTED_EFFECTS_FRAME_VERSION: &[u8] = b"NSNT\x14";
+const SEQUENCE_READS_FRAME_VERSION: &[u8] = b"NSNT\x15";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -103,6 +104,32 @@ pub struct FrameDemandFacts {
     pub storage: FrameStorageFacts,
     /// Typed formatting operations in the callable itself, excluding lifted evaluators.
     pub formats: Vec<FrameFormatFacts>,
+    /// Checked value boundaries and pattern bindings that can copy an owned nominal.
+    pub owned_clones: Vec<OwnedCloneFacts>,
+}
+
+/// One checked value use whose exact native storage determines its Clone operation.
+#[derive(Debug, PartialEq)]
+pub struct OwnedCloneFacts {
+    /// The local supplying the value or selected pattern payload.
+    pub local: usize,
+    /// Canonical prefix of the selected value, empty for an unprojected local or payload slot.
+    pub fields: Vec<FrameFieldRead>,
+    /// Boundary that requests ownership of the selected value.
+    pub kind: OwnedCloneKind,
+    /// Byte offset of the operation in the checked source.
+    pub start: usize,
+}
+
+/// Value and pattern copies select different physical storage at the same checked type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedCloneKind {
+    /// A typed value boundary may copy a borrowed owner into its own storage.
+    Value,
+    /// A pattern copies a selected payload, or forwards an existing reference.
+    Pattern,
+    /// Display already chooses typed formatting for non-text values and copies only existing text.
+    DisplayText,
 }
 
 /// One checked place whose selected formatting can inject a native trait operation.
@@ -234,6 +261,27 @@ pub enum CollectionCallKind {
     },
     /// A typed method or membership helper that uses native collection storage.
     Method(CollectionMethodFacts),
+    /// Read one index or slice from a checked collection place.
+    Read {
+        /// Checked nominal field path leading to the collection.
+        fields: Vec<FrameFieldRead>,
+        /// Exact final projection selected by the source read.
+        operation: CheckedSequenceRead,
+    },
+    /// Concatenate the two checked inputs at the destination's vector ABI.
+    Concatenate {
+        /// Checked source storage of the two operands, in evaluation order.
+        inputs: [CheckedTextInput; 2],
+    },
+}
+
+/// A checked value read whose sequence representation determines the native accessor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckedSequenceRead {
+    /// Copy the element selected by a signed index or an owned dictionary key.
+    Index(CheckedTextInput),
+    /// Copy the selection of a list or slice with its retained bounds.
+    Slice,
 }
 
 /// Checked collection operation independent of the receiver's native carrier.
@@ -290,6 +338,8 @@ pub enum ExternalUseOrder {
     Native,
     /// Selection of a collection declaration.
     Collection,
+    /// A checked copy that may select a linked Clone operation or a text runtime call.
+    OwnedClone,
 }
 
 /// One checked conditional enclosing a literal closure.
@@ -449,6 +499,8 @@ pub enum NominalFrameVersion {
     NativeOperands,
     /// Additionally admits collection methods and native formatting for each declaring role.
     SelectedEffects,
+    /// Additionally admits index and slice reads and selected owned copies.
+    SequenceReads,
 }
 
 impl NominalFrameVersion {
@@ -484,6 +536,7 @@ impl NominalFrameVersion {
                 | Self::CollectionAccess
                 | Self::NativeOperands
                 | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
 
@@ -503,6 +556,7 @@ impl NominalFrameVersion {
                 | Self::CollectionAccess
                 | Self::NativeOperands
                 | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
 
@@ -521,6 +575,7 @@ impl NominalFrameVersion {
                 | Self::CollectionAccess
                 | Self::NativeOperands
                 | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
 
@@ -538,6 +593,7 @@ impl NominalFrameVersion {
                 | Self::CollectionAccess
                 | Self::NativeOperands
                 | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
 
@@ -554,6 +610,7 @@ impl NominalFrameVersion {
                 | Self::CollectionAccess
                 | Self::NativeOperands
                 | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
 
@@ -569,6 +626,7 @@ impl NominalFrameVersion {
                 | Self::CollectionAccess
                 | Self::NativeOperands
                 | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
 
@@ -583,6 +641,7 @@ impl NominalFrameVersion {
                 | Self::CollectionAccess
                 | Self::NativeOperands
                 | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
     /// Whether this row lends the ordinals of checked shared text captures.
@@ -595,6 +654,7 @@ impl NominalFrameVersion {
                 | Self::CollectionAccess
                 | Self::NativeOperands
                 | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
     /// Whether closure declarations retain their checked enclosing branches.
@@ -606,6 +666,7 @@ impl NominalFrameVersion {
                 | Self::CollectionAccess
                 | Self::NativeOperands
                 | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
 
@@ -613,25 +674,34 @@ impl NominalFrameVersion {
     pub fn has_collection_access(self) -> bool {
         matches!(
             self,
-            Self::CollectionAccess | Self::NativeOperands | Self::SelectedEffects
+            Self::CollectionAccess | Self::NativeOperands | Self::SelectedEffects | Self::SequenceReads
         )
     }
 
     /// Whether native calls retain the source operands that need boundary materialization.
     pub fn has_native_operands(self) -> bool {
-        matches!(self, Self::NativeOperands | Self::SelectedEffects)
+        matches!(self, Self::NativeOperands | Self::SelectedEffects | Self::SequenceReads)
     }
 
     /// Whether this row retains typed formatting and collection method selections.
     pub fn has_selected_effects(self) -> bool {
-        matches!(self, Self::SelectedEffects)
+        matches!(self, Self::SelectedEffects | Self::SequenceReads)
+    }
+
+    /// Whether this row retains exact sequence read projections.
+    pub fn has_sequence_reads(self) -> bool {
+        matches!(self, Self::SequenceReads)
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         matches!(
             self,
-            Self::DictionaryDefault | Self::CollectionAccess | Self::NativeOperands | Self::SelectedEffects
+            Self::DictionaryDefault
+                | Self::CollectionAccess
+                | Self::NativeOperands
+                | Self::SelectedEffects
+                | Self::SequenceReads
         )
     }
 }
@@ -674,6 +744,7 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         "list<tuple<tuple<u64,option<u64>,boolean>,option<tuple<u64,option<u64>,boolean>>>>,option<string>>>,list<u64>",
     );
     let format_uses = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
+    let owned_clones = "list<tuple<u64,u64,boolean,list<tuple<string,string>>>>";
     let formatted_closure = format!(
         "list<tuple<u64,u64,u64,list<u64>,list<boolean>,boolean,boolean,boolean,list<u64>,list<tuple<u64,boolean>>,{format_uses}>>"
     );
@@ -747,10 +818,19 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 "{foreign},{field_table},{conditional_closure},{callback},{native_operands},{collection_access},{clones}"
             ),
         ),
-        NominalFrameVersion::SelectedEffects => (
-            "incan.compiler.namespace-nominal-frames/20",
+        NominalFrameVersion::SelectedEffects | NominalFrameVersion::SequenceReads => (
+            if selected.has_sequence_reads() {
+                "incan.compiler.namespace-nominal-frames/21"
+            } else {
+                "incan.compiler.namespace-nominal-frames/20"
+            },
             format!(
-                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}"
+                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}",
+                if selected.has_sequence_reads() {
+                    format!(",{owned_clones}")
+                } else {
+                    String::new()
+                },
             ),
         ),
     };
@@ -804,6 +884,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::NativeOperands));
         static SELECTED_EFFECTS_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::SelectedEffects));
+        static SEQUENCE_READS_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::SequenceReads));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -910,6 +992,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked native effects",
             )
         });
+        static SEQUENCE_READS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &SEQUENCE_READS_DESCRIPTIONS,
+                "namespace nominal frames with checked sequence reads",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -928,6 +1017,7 @@ impl NominalFrameVersion {
             Self::CollectionAccess => (&COLLECTION_ACCESS_DESCRIPTIONS, &COLLECTION_ACCESS_READER),
             Self::NativeOperands => (&NATIVE_OPERANDS_DESCRIPTIONS, &NATIVE_OPERANDS_READER),
             Self::SelectedEffects => (&SELECTED_EFFECTS_DESCRIPTIONS, &SELECTED_EFFECTS_READER),
+            Self::SequenceReads => (&SEQUENCE_READS_DESCRIPTIONS, &SEQUENCE_READS_READER),
         }
     }
 
@@ -951,6 +1041,7 @@ impl NominalFrameVersion {
             Self::CollectionAccess => COLLECTION_ACCESS_FRAME_VERSION,
             Self::NativeOperands => NATIVE_OPERANDS_FRAME_VERSION,
             Self::SelectedEffects => SELECTED_EFFECTS_FRAME_VERSION,
+            Self::SequenceReads => SEQUENCE_READS_FRAME_VERSION,
         }
     }
 }
@@ -971,7 +1062,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(SELECTED_EFFECTS_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(SEQUENCE_READS_FRAME_VERSION) {
+        (NominalFrameVersion::SequenceReads, row)
+    } else if let Some(row) = encoded.strip_prefix(SELECTED_EFFECTS_FRAME_VERSION) {
         (NominalFrameVersion::SelectedEffects, row)
     } else if let Some(row) = encoded.strip_prefix(NATIVE_OPERANDS_FRAME_VERSION) {
         (NominalFrameVersion::NativeOperands, row)

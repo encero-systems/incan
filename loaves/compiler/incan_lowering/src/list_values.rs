@@ -585,13 +585,23 @@ pub fn copy_list_range(
         &place_type(&builder.locals, &place),
         "unsupported Body IR slicing non-list",
     )?;
-    let (view, element) = shared_list_view(builder, place, span)?;
-    let result = PlanType::List(leaf, depth);
-    let output = temporary(builder, result.clone(), span);
+    let (view, _) = shared_list_view(builder, place, span)?;
+    let declaration = list_range_declaration(leaf, depth, span);
+    let output = temporary(builder, declaration.return_type.clone(), span);
     let mut operands = vec![view];
     operands.extend(bounds);
-    list_call(
-        builder,
+    emit_list_declaration(builder, declaration, operands, output.clone(), span);
+    Ok(output)
+}
+
+/// Declare the selected slice-copy ABI with its checked element type and all optional bounds.
+pub(crate) fn list_range_declaration(
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    let element = list_element(&leaf, depth);
+    list_declaration(
         "slice_list_view",
         element.clone(),
         vec![
@@ -603,12 +613,9 @@ pub fn copy_list_range(
             PlanType::Bool,
             PlanType::Int,
         ],
-        result,
-        operands,
-        output.clone(),
+        PlanType::List(leaf, depth),
         span,
-    );
-    Ok(output)
+    )
 }
 
 /// Read a list element field, copying shared references and scalar values while cloning owned values.

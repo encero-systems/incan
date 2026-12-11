@@ -3,10 +3,10 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CheckedTextInput, CloneCallFacts, ClosureBranch, ClosureFrameFacts, CollectionCallKind,
-    FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts,
-    NativeCallFacts, NativeOperandFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
-    encode_nominal_frame_atoms,
+    CallableArgumentFacts, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, ClosureBranch, ClosureFrameFacts,
+    CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts,
+    GenericCallFacts, NativeCallFacts, NativeOperandFacts, NominalFrameFacts, NominalFrameVersion,
+    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -21,6 +21,16 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        !frame.demands.owned_clones.is_empty()
+            || frame.demands.collection_calls.iter().any(|call| {
+                matches!(
+                    call.kind,
+                    CollectionCallKind::Read { .. } | CollectionCallKind::Concatenate { .. }
+                )
+            })
+    }) {
+        NominalFrameVersion::SequenceReads
+    } else if frames.iter().any(|frame| {
         !frame.demands.formats.is_empty()
             || frame.demands.closures.iter().any(|closure| !closure.formats.is_empty())
             || frame
@@ -231,8 +241,14 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                         .is_none_or(|slot| !demands.storage.taking.contains(&slot))
                 || matches!(&call.kind, CollectionCallKind::Method(method) if method.result.is_some_and(invalid)
                     || method.inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
+                || matches!(call.kind, CollectionCallKind::Read {
+                    operation: CheckedSequenceRead::Index(CheckedTextInput::Local { slot, .. }), ..
+                } if invalid(slot))
+                || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
+                    inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
         })
         || demands.formats.iter().any(|format| invalid(format.local))
+        || demands.owned_clones.iter().any(|clone| invalid(clone.local))
         || demands.closures.iter().flat_map(|closure| &closure.formats).any(|format| invalid(format.local))
         || demands.clone_calls.iter().any(|call| invalid(call.local))
         || demands
@@ -344,6 +360,9 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
     }
     if version.has_selected_effects() {
         fields.push(collections::project_formats(&demands.formats));
+    }
+    if version.has_sequence_reads() {
+        fields.push(collections::project_owned_clones(&demands.owned_clones));
     }
     Ok(Cell::Tuple(fields))
 }
@@ -719,6 +738,11 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let owned_clones = if version.has_sequence_reads() {
+        collections::restore_owned_clones(fields.pop().ok_or("missing namespace owned copy list")?)?
+    } else {
+        Vec::new()
+    };
     let formats = if version.has_selected_effects() {
         collections::restore_formats(fields.pop().ok_or("missing namespace format use list")?)?
     } else {
@@ -828,6 +852,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         clone_calls,
         external_order,
         formats,
+        owned_clones,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
             taking: i64::restore_list(taking)?,
@@ -965,6 +990,7 @@ mod tests {
                 clone_calls: Vec::new(),
                 external_order: Vec::new(),
                 formats: Vec::new(),
+                owned_clones: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],
                     taking: vec![1],

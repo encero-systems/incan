@@ -30,29 +30,27 @@ impl FrameSelection<'_> {
         let mut effects = Vec::new();
         let mut externals = Vec::new();
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
-        let mut retain = |effect: FrameNativeUse<'_>, start: usize| -> Result<(), String> {
-            if let Some(kind) = self.native_use(intrinsics, effect)? {
-                effects.push(Callee {
-                    kind,
-                    span: location(start),
-                });
+        let mut retain = |effect: FrameNativeUse<'_>, start: usize, externals: &mut Vec<ExternalFunction>| {
+            let span = location(start);
+            if let Some(kind) = self.native_use(intrinsics, effect, &span, externals)? {
+                effects.push(Callee { kind, span });
             }
-            Ok(())
+            Ok::<_, String>(())
         };
         if let Some(facts) = facts {
             for (target, start) in &facts.foreign_calls {
-                retain(FrameNativeUse::Foreign(target), *start)?;
+                retain(FrameNativeUse::Foreign(target), *start, &mut externals)?;
             }
             for (target, start) in &facts.field_tables {
-                retain(FrameNativeUse::FieldTable(target), *start)?;
+                retain(FrameNativeUse::FieldTable(target), *start, &mut externals)?;
             }
             for call in &facts.clone_calls {
-                retain(FrameNativeUse::Clone(call), call.start)?;
+                retain(FrameNativeUse::Clone(call), call.start, &mut externals)?;
             }
             for format in &facts.formats {
-                retain(FrameNativeUse::Format(format), format.start)?;
+                retain(FrameNativeUse::Format(format), format.start, &mut externals)?;
             }
-            self.declare_recorded_external_inputs(facts, intrinsics, location, &mut externals)?;
+            self.declare_recorded_external_inputs(facts, intrinsics, location, &mut retain, &mut externals)?;
         } else {
             let mut selected = Ok(());
             visit_declared_inputs(
@@ -77,11 +75,18 @@ impl FrameSelection<'_> {
                         DeclaredFrameInput::Collection(call) => {
                             declare_collection_call(self, &call, intrinsics, &location(start), &mut externals)
                         }
-                        DeclaredFrameInput::Clone(call) => retain(FrameNativeUse::Clone(&call), call.start),
-                        DeclaredFrameInput::Format(format) => retain(FrameNativeUse::Format(&format), format.start),
+                        DeclaredFrameInput::Clone(call) => {
+                            retain(FrameNativeUse::Clone(&call), call.start, &mut externals)
+                        }
+                        DeclaredFrameInput::Format(format) => {
+                            retain(FrameNativeUse::Format(&format), format.start, &mut externals)
+                        }
+                        DeclaredFrameInput::OwnedClone(clone) => {
+                            retain(FrameNativeUse::OwnedClone(&clone), clone.start, &mut externals)
+                        }
                         DeclaredFrameInput::Call(callee, arguments, destination) => {
                             if let Some(effect) = checked_native_use(callee, arguments) {
-                                retain(effect, start)
+                                retain(effect, start, &mut externals)
                             } else if let Some(call) = native_call(callee, arguments, destination, start) {
                                 self.declare_native_call(&call, intrinsics, location(start), &mut externals)
                             } else {
@@ -103,12 +108,14 @@ impl FrameSelection<'_> {
         facts: &FrameDemandFacts,
         intrinsics: &[EnumDeclaration],
         location: impl Fn(usize) -> SourceSpan,
+        retain: &mut impl FnMut(FrameNativeUse<'_>, usize, &mut Vec<ExternalFunction>) -> Result<(), String>,
         externals: &mut Vec<ExternalFunction>,
     ) -> Result<(), String> {
         let mut runtime = facts.runtime_calls.iter();
         let mut native = facts.native_calls.iter();
         let mut list = facts.collection_calls.iter();
-        if facts.external_order.is_empty() && facts.collection_calls.is_empty() {
+        let mut clones = facts.owned_clones.iter();
+        if facts.external_order.is_empty() && list.len() == 0 && clones.len() == 0 {
             for (path, start) in runtime {
                 declare_fixed_runtime(path, &location(*start), externals);
             }
@@ -133,9 +140,13 @@ impl FrameSelection<'_> {
                     let call = list.next().ok_or(mismatch)?;
                     declare_collection_call(self, call, intrinsics, &location(call.start), externals)?;
                 }
+                ExternalUseOrder::OwnedClone => {
+                    let clone = clones.next().ok_or(mismatch)?;
+                    retain(FrameNativeUse::OwnedClone(clone), clone.start, externals)?;
+                }
             }
         }
-        if runtime.len() != 0 || native.len() != 0 || list.len() != 0 {
+        if runtime.len() != 0 || native.len() != 0 || list.len() != 0 || clones.len() != 0 {
             return Err(mismatch.into());
         }
         Ok(())
@@ -324,6 +335,8 @@ impl FrameSelection<'_> {
         &self,
         intrinsics: &[EnumDeclaration],
         effect: FrameNativeUse<'_>,
+        span: &SourceSpan,
+        externals: &mut Vec<ExternalFunction>,
     ) -> Result<Option<CalleeKind>, String> {
         let constructors = &self.program.constructors;
         let nominals = &self.module.nominal_declarations;
@@ -353,6 +366,9 @@ impl FrameSelection<'_> {
             }
             FrameNativeUse::Clone(call) => crate::frame_clone_uses::declare_clone(self, call, intrinsics),
             FrameNativeUse::Format(format) => crate::frame_format_uses::declare_format_use(self, format, intrinsics),
+            FrameNativeUse::OwnedClone(clone) => {
+                crate::frame_clone_uses::declare_owned_clone(self, clone, intrinsics, span, externals)
+            }
         }
     }
 }
