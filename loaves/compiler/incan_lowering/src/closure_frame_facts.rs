@@ -6,7 +6,7 @@ use incan_semantics_core::body_ir::{
     Body, CallableTarget, Callee, LocalOrigin, Operand, OwnershipFact, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
-use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, ClosureFrameFacts};
+use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, ClosureBranch, ClosureFrameFacts};
 
 use crate::call_arguments::has_defaulted_slots;
 use crate::nominal_frames::whole_slot;
@@ -24,7 +24,13 @@ pub(super) struct Projection {
 
 impl Projection {
     /// Keep a callable locally available until its checked destination changes or its value is dropped.
-    pub(super) fn observe(&mut self, owner: &Body, statement: &Statement, position: usize) {
+    pub(super) fn observe(&mut self, owner: &Body, statement: &Statement, position: usize, branches: &[ClosureBranch]) {
+        if !branches.is_empty() {
+            if let Some(closure) = project(owner, statement, position, branches) {
+                self.closures.push(closure);
+            }
+            return;
+        }
         match &statement.kind {
             StatementKind::Assign { place, rvalue } => {
                 let moved = match rvalue {
@@ -36,7 +42,7 @@ impl Projection {
                 if let Some(local) = place.local_id() {
                     self.live.remove(&local.index());
                 }
-                if let Some(closure) = project(owner, statement, position) {
+                if let Some(closure) = project(owner, statement, position, branches) {
                     self.live.insert(closure.destination, position);
                     self.closures.push(closure);
                 } else if let Some((destination, source)) = whole_slot(place).zip(moved) {
@@ -89,7 +95,12 @@ impl Projection {
 }
 
 /// Capture the stable helper site and the binding storage. Neither evaluator statements nor operands escape.
-fn project(owner: &Body, statement: &Statement, position: usize) -> Option<ClosureFrameFacts> {
+fn project(
+    owner: &Body,
+    statement: &Statement,
+    position: usize,
+    branches: &[ClosureBranch],
+) -> Option<ClosureFrameFacts> {
     let StatementKind::Assign {
         place,
         rvalue: Rvalue::Closure {
@@ -102,7 +113,8 @@ fn project(owner: &Body, statement: &Statement, position: usize) -> Option<Closu
         return None;
     };
     let destination = place.local_id()?.index();
-    if owner.locals.get(destination).is_none()
+    let local = owner.locals.get(destination)?;
+    if !branches.is_empty() && local.origin != LocalOrigin::Temporary
         || !place.projection.is_empty()
         || body.function_item
         || body.original_callable.is_some()
@@ -151,6 +163,7 @@ fn project(owner: &Body, statement: &Statement, position: usize) -> Option<Closu
         }
     }
     let closure = ClosureFrameFacts {
+        branches: branches.to_vec(),
         statement: position,
         start: statement.span.start,
         destination,

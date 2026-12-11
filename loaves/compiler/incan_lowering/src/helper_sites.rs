@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use internal_models_native::namespace_nominal_records::ClosureBranch;
+
 use crate::computed_statics::static_binding_suffix;
 use crate::frame::Builder;
 
@@ -34,6 +36,18 @@ impl HelperSite {
             Self::Default(index) => write!(name, "_d{index}"),
             Self::Variant(index) => write!(name, "_v{index}"),
         };
+    }
+
+    /// Name a checked literal closure through the same conditional path used by native emission.
+    pub(crate) fn closure_suffix(branches: &[ClosureBranch], position: usize) -> String {
+        let mut suffix = String::new();
+        for branch in branches {
+            Self::Statement(branch.statement).append(&mut suffix);
+            let arm = if branch.is_else { Self::Else } else { Self::Then };
+            arm.append(&mut suffix);
+        }
+        Self::Statement(position).append(&mut suffix);
+        suffix
     }
 
     /// Name a helper belonging to one direct statement, before its enclosing frame emits native storage.
