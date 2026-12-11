@@ -82,6 +82,9 @@ pub use generators::{
     str_callable_step_generator, sum_int_generator, take_generator, take_while_int_generator, zip_generators,
 };
 pub use generic_decorators::{callable_name, initialize_binding, register_callable_name};
+pub use incan_std_primitives::authority::{
+    authority_scope_text, initialize_invocation, provider_refusal, restriction_specification,
+};
 pub use incan_std_primitives::frozen::{FrozenBytes as FrozenBytesCarrier, FrozenStr as FrozenCarrier};
 pub use incan_std_primitives::num::Decimal128 as DecimalCarrier;
 pub use incan_std_primitives::validation::ValidationError as ValidationErrorCarrier;

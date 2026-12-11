@@ -1,19 +1,81 @@
 //! Task-local authority reductions for standard runtime dispatch boundaries (RFC 104, #3535).
 
 use std::future::Future;
+use std::sync::OnceLock;
 
 use incan_authority::authority::{
-    AuthorityRequest, AuthorityRestrictions, OperationAuthority, ScopedGrant, StaticAuthority,
+    AuthorityRequest, AuthorityRestrictions, INVOCATION_AUTHORITY_CHANNEL, InvocationAuthority, OperationAuthority,
+    ScopedGrant, StaticAuthority, program_current_dir, resolve_restriction,
 };
 
 tokio::task_local! {
     static RESTRICTIONS: AuthorityRestrictions;
 }
 
+static INVOCATION: OnceLock<StaticAuthority> = OnceLock::new();
+
+/// Bind the launcher policy once, before the executable enters authored code.
+pub fn initialize_invocation() {
+    invocation();
+}
+
+/// Read the launcher's immutable authority source, or use ordinary observe mode for a standalone executable.
+fn invocation() -> &'static StaticAuthority {
+    INVOCATION.get_or_init(|| match std::env::var(INVOCATION_AUTHORITY_CHANNEL) {
+        Ok(encoded) => match serde_json::from_str::<InvocationAuthority>(&encoded) {
+            Ok(policy) => policy.into_source(Some(InvocationAuthority::decision_link(&encoded))),
+            Err(error) => panic!("invalid launcher authority: {error}"),
+        },
+        Err(std::env::VarError::NotPresent) => StaticAuthority::default(),
+        Err(error) => panic!("cannot read launcher authority: {error}"),
+    })
+}
+
+/// Decide a compiler-projected provider invocation before its code runs. An empty reason denotes acceptance.
+pub fn provider_refusal(encoded: &str, scope: &[&str]) -> String {
+    let mut request: AuthorityRequest = match serde_json::from_str(encoded) {
+        Ok(request) => request,
+        Err(error) => panic!("invalid checked provider request: {error}"),
+    };
+    request.requested_scope.extend(
+        scope
+            .chunks_exact(2)
+            .map(|pair| (pair[0].to_owned(), pair[1].to_owned())),
+    );
+    authorize(invocation(), &request)
+        .denial_reason()
+        .map_or_else(String::new, |reason| reason.as_str().to_owned())
+}
+
+/// Borrow the exact string carrier native scope projections already hold without moving the provider's input.
+pub fn authority_scope_text(value: &String) -> &str {
+    value.as_str()
+}
+
+/// Bind evaluated source scopes to a checked capability for a standard dispatch boundary.
+pub fn restriction_specification(declaration: &str, values: &[&str]) -> String {
+    let result = (|| -> Result<String, Box<dyn std::error::Error>> {
+        let declaration = serde_json::from_str(declaration)?;
+        let selected = resolve_restriction(declaration, values, &program_current_dir()?)?;
+        Ok(serde_json::to_string(&selected)?)
+    })();
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("invalid capability restriction: {error}"),
+    }
+}
+
 /// A checked capability with the scoped grant a dispatcher may apply as a ceiling for one call.
 pub struct Restriction(ScopedGrant);
 
 impl Restriction {
+    /// Decode the checked specification carried by the source restriction value.
+    pub(crate) fn from_specification(specification: &str) -> Self {
+        match serde_json::from_str(specification) {
+            Ok(grant) => Self::from_checked_grant(grant),
+            Err(error) => panic!("invalid capability restriction: {error}"),
+        }
+    }
     /// Carry one resolved grant into a call boundary. The grant's identity and scope are supplied by the checker.
     pub fn from_checked_grant(grant: ScopedGrant) -> Self {
         Self(grant)

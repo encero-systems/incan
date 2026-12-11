@@ -450,12 +450,24 @@ fn initialize_body_frame(
             builder.owned.push(plan_index(index) + 1);
         }
     }
+    let entry = is_program_entry(module, body);
+    if entry {
+        let initialized = temporary(builder, PlanType::Unit, span);
+        external_call(
+            builder,
+            "incan_native_runtime::initialize_invocation",
+            Vec::new(),
+            PlanType::Unit,
+            Vec::new(),
+            initialized,
+            span,
+        );
+    }
     // Computed statics initialize on module entry (RFC 052), before a program entry installs the panic hook.
     if enters_module_initialization(body) {
         initialize_module_statics(builder, &body_module_identity(body)?, span);
     }
     // Only the checked program entry requests panic initialization; other functions named main remain ordinary calls.
-    let entry = is_program_entry(module, body);
     if entry {
         let initialized = temporary(builder, PlanType::Unit, span);
         external_call(

@@ -921,5 +921,27 @@ impl TypeChecker {
             .contract_metadata
             .identity_graph
             .canonical_for_public_path(&public_path)
+            .or_else(|| {
+                let [_, module @ .., name] = public_path.as_slice() else {
+                    return None;
+                };
+                manifest
+                    .contract_metadata
+                    .provider
+                    .capability_declarations
+                    .iter()
+                    .find_map(|declaration| {
+                        let identity = &declaration.identity;
+                        let incan_semantics_core::SymbolOrigin::Package { library, module_path } = &identity.origin
+                        else {
+                            return None;
+                        };
+                        let published = module_path
+                            .strip_prefix(&[incan_lang::lang::stdlib::STDLIB_ROOT.to_owned()])
+                            .unwrap_or(module_path);
+                        (library == &manifest.name && published == module && &identity.declaration_name == name)
+                            .then(|| identity.clone())
+                    })
+            })
     }
 }

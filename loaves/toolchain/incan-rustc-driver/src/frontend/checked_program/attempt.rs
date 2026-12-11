@@ -110,6 +110,11 @@ pub(super) fn checked_attempt(
         }
         SettledReads::Settled(reads, inputs) => (reads, inputs),
     };
+    let capabilities = if library {
+        Vec::new()
+    } else {
+        executable_capabilities(&modules, &analysis, &session)
+    };
     let body_evaluations = observers.body_evaluations;
     let CheckedPublication {
         cacheable_bodies,
@@ -150,10 +155,55 @@ pub(super) fn checked_attempt(
         manifest,
         graph,
         tests,
+        capabilities,
     };
     let program = checked.into_program(program, &session, requested, &checked_local, package_identity)?;
     session.loaves().validate_demands().map_err(|error| error.to_string())?;
     Ok(CheckedAttempt::Complete(program))
+}
+
+/// Retain the checked declarations of the selected unit and its admitted providers for policy resolution.
+fn executable_capabilities(
+    modules: &[incan_frontend::parsed_module::ParsedModule],
+    analysis: &CompilationAnalysis,
+    session: &CompilationSession,
+) -> Vec<incan_semantics_core::authority::CapabilityGrantDeclaration> {
+    let loaves = session.loaves();
+    let runtime_package = incan_lang::lang::stdlib::STDLIB_NAMESPACES
+        .iter()
+        .find(|entry| entry.name == incan_lang::lang::stdlib::STDLIB_RUNTIME)
+        .and_then(|entry| entry.package);
+    let runtime = runtime_package.and_then(|package| loaves.manifest(package));
+    let manifests = runtime.into_iter().chain(
+        loaves
+            .provider_operation_entries()
+            .map(|entry| entry.artifact.manifest.as_ref()),
+    );
+    let mut selected = BTreeMap::new();
+    for manifest in manifests {
+        for checked in &manifest.contract_metadata.provider.capability_declarations {
+            selected
+                .entry(checked.identity.clone())
+                .or_insert_with(|| checked.clone());
+        }
+        for operation in &manifest.contract_metadata.provider.operation_descriptors {
+            if let Some(checked) = loaves.capability_declaration(&operation.required_capability) {
+                selected
+                    .entry(checked.identity.clone())
+                    .or_insert_with(|| checked.clone());
+            }
+        }
+    }
+    for module in modules {
+        if let Some(info) = analysis.type_info_for_path(&module.file_path) {
+            for checked in info.declarations.capabilities.values() {
+                selected
+                    .entry(checked.capability.clone())
+                    .or_insert_with(|| checked.grant_declaration(checked.capability.clone()));
+            }
+        }
+    }
+    selected.into_values().collect()
 }
 
 /// Resolve checked package roots and validate inherited receiver uses against the same reached declarations.
@@ -959,6 +1009,7 @@ fn checked_codegraph(
 
 /// What a complete attempt produced besides its Body IR modules.
 struct AttemptProducts {
+    capabilities: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
     body_evaluations: usize,
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     member_owners: BTreeMap<CanonicalSymbolId, String>,
@@ -1017,6 +1068,7 @@ impl AttemptProducts {
                 manifest: self.manifest,
                 graph: self.graph,
                 tests: self.tests,
+                capabilities: self.capabilities,
             },
             session.loaves(),
             requested,

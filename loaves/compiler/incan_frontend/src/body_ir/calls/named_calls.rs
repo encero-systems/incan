@@ -37,6 +37,24 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if let Some(declaration) = self.type_info.expressions.restriction_declarations.get(&span) {
+            let mut attributes = vec![bir::Operand::Constant(bir::Constant::Str(declaration.clone()))];
+            for argument in args.iter().skip(1) {
+                if let ast::CallArg::Named(name, value) = argument {
+                    attributes.push(bir::Operand::Constant(bir::Constant::Str(name.node.clone())));
+                    attributes.push(self.lower_expr_to_operand(value, scope, out));
+                }
+            }
+            return self.push_call_temp(
+                bir::Callee::Helper(bir::HelperOp::BuildRestriction),
+                attributes.into_iter().map(bir::ArgumentElement::One).collect(),
+                self.resolve_ty(span),
+                scope,
+                hir_span(span),
+                false,
+                out,
+            );
+        }
         let (callee, type_args) = match self.type_info.checked_call_target(callee) {
             CheckedCallTarget::Direct(callee) => (callee, type_args),
             CheckedCallTarget::Indexed(callee) => (callee, &[][..]),
@@ -523,6 +541,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if let Some(operation) = declaration.canonical.clone()
             && let Some(record) = self.provider_operation_record(&operation)
         {
+            if !resolved_type_args.is_empty() || declaration.is_async {
+                return self.unsupported_operand(
+                    format!("provider operation `{name}` requires a concrete synchronous function"),
+                    scope,
+                    hir_span_value,
+                    out,
+                );
+            }
             return self.lower_provider_operation(&name, &operation, record, declaration, args, span, scope, out);
         }
 

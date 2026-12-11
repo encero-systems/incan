@@ -148,7 +148,7 @@ fn lower_with_namespaces(
     let authored_start = bodies.len();
     let dependency_calls = DependencyCallTargets::new(bodies);
     let restored = namespace_bodies.iter().map(Option::is_some).collect::<Vec<_>>();
-    let provider_operations = ProviderOperationCatalog::from_loaves(session.loaves())?;
+    let mut provider_operations = ProviderOperationCatalog::from_loaves(session.loaves())?;
     let unit = session.unit();
     let library_package = (unit.kind == UnitKind::Library).then_some(unit.package.as_str());
     let imports = &analysis.imports;
@@ -161,6 +161,9 @@ fn lower_with_namespaces(
                 .ok_or(BodyIrError::MissingAnalysis)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    for checked in &type_infos {
+        provider_operations.add_source_operations(checked, session.loaves())?;
+    }
     let components = authored_components(imports, cycle_peers);
     let waves = component_waves(&components, modules.len())?;
     let mut authored = (0..modules.len()).map(|_| None).collect::<Vec<Option<BodyIrModule>>>();

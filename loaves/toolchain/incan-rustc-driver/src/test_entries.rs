@@ -512,7 +512,7 @@ impl<'a> EntryWriter<'a> {
         }
         if uses.group {
             imports.push(format!("from rust::std::time import Instant as {PREFIX}_clock"));
-            imports.push(format!("from std.environ import get_or as {PREFIX}_get_or"));
+            imports.push(format!("from rust::std::env import var as {PREFIX}_read_selection"));
         }
         if uses.threads {
             imports.push(format!("from rust::std::thread import spawn as {PREFIX}_spawn"));

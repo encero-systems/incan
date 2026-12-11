@@ -67,6 +67,8 @@ pub(crate) struct RustcHandoff {
     pub(crate) plan_record_products: Option<PlanRecordProducts>,
     /// A test unit's collected tests, written beside the executable once it links.
     pub(crate) tests: Option<Vec<u8>>,
+    /// Capability catalog written into the executable's authenticated output set after linking succeeds.
+    pub(crate) capability_catalog: Option<Vec<u8>>,
     /// A library unit's Loaf and the directory it is published in once the rlib exists (DD-0007).
     pub(crate) publication: Option<(PathBuf, PreparedLoafPublication)>,
     /// The test files checked with generated case entries, each with the text it was checked as: the plan's spans
@@ -122,6 +124,11 @@ impl RustcHandoff {
         drop(native);
         if let Some(tests) = self.tests {
             std::fs::write(self.output.with_extension("tests.json"), tests)?;
+        }
+        if let Some(catalog) = self.capability_catalog {
+            let mut catalog_path = self.output.as_os_str().to_os_string();
+            catalog_path.push(incan_semantics_core::authority::AUTHORITY_CATALOG_SUFFIX);
+            std::fs::write(PathBuf::from(catalog_path), catalog)?;
         }
         if let Some((directory, publication)) = self.publication {
             publication.write(&directory).map_err(|error| error.to_string())?;
@@ -306,6 +313,7 @@ mod tests {
                 compact_notes: None,
             }),
             tests: None,
+            capability_catalog: None,
             publication: None,
             checked_sources: Vec::new(),
             captured_sources: None,

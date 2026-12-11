@@ -5,7 +5,7 @@ use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::authority::{active_restrictions, inherit, inherit_blocking};
+use crate::authority::{Restriction, active_restrictions, inherit, inherit_blocking};
 
 /// The Rust realization of the RFC 039 `Awaitable[T]` protocol: a value that `await` turns into `T`.
 ///
@@ -143,6 +143,26 @@ where
         None => tokio::task::spawn_blocking(task),
     };
     JoinHandle(task)
+}
+
+/// Intersect the checked source restriction with inherited authority throughout the spawned future.
+pub fn spawn_restricted<T, TaskFuture>(task: TaskFuture, specification: String) -> JoinHandle<T>
+where
+    TaskFuture: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let restriction = Restriction::from_specification(&specification);
+    spawn(async move { restriction.during(task).await })
+}
+
+/// Intersect the checked source restriction with inherited authority throughout the blocking work.
+pub fn spawn_blocking_restricted<T, TaskFn>(task: TaskFn, specification: String) -> JoinHandle<T>
+where
+    TaskFn: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let restriction = Restriction::from_specification(&specification);
+    spawn_blocking(move || restriction.during_blocking(task))
 }
 
 /// Yield execution back to the scheduler.

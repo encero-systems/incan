@@ -83,7 +83,7 @@ from release_registry_supply import complete_registry_supply, refresh_registry_p
 from rust_std_dispatch import build_rust_std_dispatch
 from relink_source import record_oven_source, require_oven_sources
 from release_helpers import (
-    SEED_GENERATION_SOURCES,
+    seed_generation_paths,
     command_text,
     host_target,
     install_program,
@@ -648,10 +648,10 @@ def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
     require_release_step(run, release_step(run, "seed-tool-clone", "git", clone, run.root, {}))?
     checkout = ["-C", root.0, "checkout", "--detach", selected_source]
     require_release_step(run, release_step(run, "seed-tool-checkout", "git", checkout, run.root, {}))?
-    mut restore = ["-C", root.0, "restore", f"--source={run.options.seed_source}", "--staged", "--worktree", "--"]
-    for path in SEED_GENERATION_SOURCES:
-        restore.append(path)
-    require_release_step(run, release_step(run, "seed-tool-generation", "git", restore, run.root, {}))?
+    restore = ["-C", root.0, "restore", f"--source={run.options.seed_source}", "--staged", "--worktree", "--"]
+    paths = seed_generation_paths(run.root, run.options.seed_source)?
+    if len(paths) > 0:
+        require_release_step(run, release_step(run, "seed-tool-generation", "git", restore + paths, run.root, {}))?
     return Ok(root)
 
 

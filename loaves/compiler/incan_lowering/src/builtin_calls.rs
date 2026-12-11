@@ -453,6 +453,9 @@ pub fn lower_runtime_helper(
         HelperOp::InstallPanicHook => return install_panic_hook(builder, arguments, destination, span),
         HelperOp::RaiseValueError => return lower_raise_value_error(builder, arguments, destination, span),
         HelperOp::CallableName => return lower_callable_name(builder, arguments, destination, span),
+        HelperOp::BuildRestriction => {
+            return crate::provider_calls::lower_restriction(builder, arguments, destination, span);
+        }
         HelperOp::SetContains | HelperOp::DictContainsKey => {
             return collection_contains(builder, false, arguments, destination, span);
         }

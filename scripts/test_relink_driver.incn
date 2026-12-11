@@ -684,13 +684,15 @@ end
 
 if entry.end_with?("/src/toolchain_native.incn")
   language = File.binread("../../loaves/kernel/incan_lang/relink-marker")
+  authority = File.binread("../../loaves/kernel/incan_authority/relink-marker")
   FileUtils.mkdir_p("target/incan/release/bin")
   File.binwrite("target/incan/release/bin/oven", language)
-  observation = ["helper", language]
+  observation = ["helper", language, authority]
 elsif entry == "loaves/toolchain/incan-rustc-driver"
   language = File.binread("loaves/kernel/incan_lang/relink-marker")
+  authority = File.binread("loaves/kernel/incan_authority/relink-marker")
   driver = File.binread(File.join(entry, "relink-marker"))
-  observation = ["driver", language, driver]
+  observation = ["driver", language, authority, driver]
 else
   abort "unexpected relink entry: #{entry}"
 end
@@ -727,7 +729,7 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
             Ok(_) => assert false, "the fixture supplies no installable driver"
             Err(reason) => assert reason.startswith("driver build must report one incan-rustc-driver"), reason
     actual = read(root.joinpath("requests"))?
-    expected = "helper:seed\ndriver:candidate:candidate\n" + "helper:seed\ndriver:candidate:candidate\n"
+    expected = "helper:seed:seed\ndriver:candidate:candidate:candidate\n" * 2
     assert actual == expected, f"source generations observed by relink children:\n{actual}"
     helper = lane.joinpath("out/native-builds/toolchain-native")
     assert io_result(helper.read_bytes())? == b"seed", "the helper published other source bytes"
@@ -758,7 +760,16 @@ def seeded_repository(root: Path) -> Result[tuple[Path, str], str]:
         language = repo.joinpath("loaves/kernel/incan_lang")
         make_directory(language)?
         write(language.joinpath("loaf.toml"), f"[project]\nversion = \"{version}\"\n[rust]\nname = \"incan_lang\"\n")?
-        for loaf in ["loaves/kernel/incan_lang", "loaves/toolchain/incan-rustc-driver"]:
+        authority = repo.joinpath("loaves/kernel/incan_authority")
+        make_directory(authority)?
+        authority_manifest = f"[project]\nversion = \"{version}\"\n[rust]\nname = \"incan_authority\"\n"
+        write(authority.joinpath("loaf.toml"), authority_manifest)?
+        seed_loaves = [
+            "loaves/kernel/incan_lang",
+            "loaves/kernel/incan_authority",
+            "loaves/toolchain/incan-rustc-driver",
+        ]
+        for loaf in seed_loaves:
             package = repo.joinpath(loaf)
             make_directory(package)?
             io_result(package.joinpath("relink-marker").write_bytes(generation.encode("utf-8")))?

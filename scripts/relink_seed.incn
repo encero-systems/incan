@@ -88,13 +88,16 @@ def installed_proofs(repo: Path, toolchain: Path, require_all: bool = true) -> R
         return Ok([])
     mut proofs: list[NativeSourceProof] = []
     for project in SEED_GENERATION_SOURCES:
-        text = read(repo.joinpath(project).joinpath("loaf.toml"))?
+        path = repo.joinpath(project).joinpath("loaf.toml")
+        if not path.is_file() and project != "loaves/kernel/incan_lang":
+            continue
+        text = read(path)?
         crate_name = manifest_field(text, "rust.name")?
         mut artifacts: list[Path] = []
         for entry in externs:
             if required_text(entry, "name")? == crate_name:
                 artifacts.append(toolchain.joinpath(required_text(entry, "path")?))
-        if len(artifacts) == 0 and not require_all:
+        if len(artifacts) == 0 and (not require_all or crate_name != "incan_lang"):
             continue
         if len(artifacts) != 1:
             return Err(f"expected one installed native producer for {crate_name} in {toolchain.0}")
@@ -137,7 +140,7 @@ def matching_ancestor(repo: Path, previous: str, proofs: list[NativeSourceProof]
     while index < len(queue):
         commit = queue[index]
         index += 1
-        trees = commit_trees(repo, commit)?
+        trees = commit_trees(repo, commit, proofs)?
         if len(trees) != len(proofs):
             continue
         state = " ".join(trees)
@@ -157,13 +160,14 @@ def matching_ancestor(repo: Path, previous: str, proofs: list[NativeSourceProof]
     return Ok(None)
 
 
-def commit_trees(repo: Path, commit: str) -> Result[list[str], str]:
+def commit_trees(repo: Path, commit: str, proofs: list[NativeSourceProof]) -> Result[list[str], str]:
     """Read the native project tree IDs at a commit, in overlay order."""
     mut arguments = ["ls-tree", "-z", commit, "--"]
-    for project in SEED_GENERATION_SOURCES:
+    projects = [proof.project for proof in proofs]
+    for project in projects:
         arguments.append(project)
     found = tree_entries(git_text(repo, arguments)?, "tree")
-    return Ok([found[project] for project in SEED_GENERATION_SOURCES if project in found])
+    return Ok([found[project] for project in projects if project in found])
 
 
 def matches_proofs(repo: Path, trees: list[str], proofs: list[NativeSourceProof]) -> Result[bool, str]:

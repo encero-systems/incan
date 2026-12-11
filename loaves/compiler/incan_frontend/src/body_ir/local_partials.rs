@@ -229,15 +229,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             });
         }
         let mut statements = Vec::new();
-        let result = self.push_call_temp(
-            target.callee,
-            fixed_elements(arguments),
-            result,
-            frame.scope,
-            span,
-            false,
-            &mut statements,
-        );
+        let result = match self.guard_provider_forwarding(target.callee, &params, span) {
+            Ok(callee) => self.push_call_temp(
+                callee,
+                fixed_elements(arguments),
+                result,
+                frame.scope,
+                span,
+                false,
+                &mut statements,
+            ),
+            Err(reason) => self.unsupported_operand(reason, frame.scope, span, &mut statements),
+        };
 
         // ---- Restore enclosing bindings before assigning the completed closure ----
         for (name, previous) in frame.saved.into_iter().rev() {

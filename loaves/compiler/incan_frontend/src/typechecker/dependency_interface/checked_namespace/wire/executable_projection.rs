@@ -541,6 +541,7 @@ sum! { HelperOp {
     NewtypeSumAdd = 0xcfef0332a350,
     NewtypeSumExtract = 0x88619c6e6023,
     CallableName = 0xef2a85512645,
+    BuildRestriction = 0x54861889ea48,
     RaiseValueError = 0x9625db3f8ea0,
     TextCodecEncodingValid = 0xf2110dafbf90,
     TextCodecErrorsValid = 0x249203949f1f,
@@ -900,6 +901,7 @@ model! { ProviderOperationInput {
     written_position: 0x4e4e06b077a7,
     ty: 0x4f9db7f8e506,
     span: 0x37a0025aa1f2,
+    scope_dimension: 0xfa00afc294c1,
 } }
 
 model! { ProviderOperationPlan {

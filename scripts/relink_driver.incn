@@ -37,7 +37,7 @@ from native_build import (
 )
 from oven_tests import default_jobs, host_memory, shared_memory
 from registry_checksums import prepare_seed_registry, read_registry_supply
-from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target
+from release_helpers import command_text, host_target
 from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
@@ -351,7 +351,7 @@ def prepare_relink_build(
             mut bootstrap = context.clone()
             bootstrap.home = scratch
             bootstrap.seed_driver_home = relink.toolchain_home.0
-            match publish_relink_providers(bootstrap, toolchain, seed_version, support, source_helper):
+            match publish_relink_providers(bootstrap, toolchain, seed_version, seed, support, source_helper):
                 Ok(_) => return Ok(bootstrap)
                 Err(reason) =>
                     remove_resident_scratch(Path(context.builder), scratch)?
@@ -359,7 +359,7 @@ def prepare_relink_build(
 
 
 def publish_relink_providers(
-    context: NativeContext, seed: Path, seed_version: str, support: Path, source_helper: Path,
+    context: NativeContext, seed: Path, seed_version: str, seed_source: str, support: Path, source_helper: Path,
 ) -> Result[None, str]:
     """Build the candidate's native support, then qualify the seed compiler's standard Loaf publications."""
     toolchain = context.toolchain_directory()
@@ -370,7 +370,26 @@ def publish_relink_providers(
     publish_support(context, support)?
     require_unique_runtime_root(context)?
     profiles = standard_profiles(StandardGeneration.SourceClosure)
-    return build_standard_packages(context, source_helper, "relink-bootstrap-", profiles)
+    if seed_source == "":
+        return build_standard_packages(context, source_helper, "relink-bootstrap-", profiles)
+    standards = seed_standard_context(context, seed_source)?
+    return build_standard_packages(standards, source_helper, "relink-bootstrap-", profiles)
+
+
+def seed_standard_context(context: NativeContext, seed: str) -> Result[NativeContext, str]:
+    """Use the seed's Incan standard modules with the candidate's source-matched Rust support."""
+    revision = command_text("git", ["-C", context.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
+    root = context.lane.joinpath("seed-standard-source").joinpath(revision).joinpath(seed)
+    pathspec = ":(glob)loaves/stdlib/*/src/**"
+    if not root.exists():
+        make_directory(root.parent())?
+        clone_relink_source(context.repo, root, revision)?
+        arguments = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--", pathspec]
+        _ = command_text("git", arguments)?
+    _ = command_text("git", ["-C", root.0, "diff", "--exit-code", seed, "--", pathspec])?
+    mut standards = context.with_repo(root)
+    standards.stdlib = root.joinpath("loaves/stdlib").0
+    return Ok(standards)
 
 
 def compile_relink(
@@ -584,20 +603,15 @@ pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
 
 def seed_tool_source(relink: Relink, seed: str) -> Result[Path, str]:
     """
-    Check out the candidate's commit with the seed generation's sources for the native crates the seed installs.
+    Check out the helper and its dependencies at the authenticated seed commit.
 
-    The seed refuses a build whose sources for such a crate differ from those it was built from, so the helper takes
-    them from the seed's commit, as a release's seed tool source does. Each relink checks the source out again.
+    The seed's native generation and its consumers must agree on their API. The candidate builds its native support
+    after the helper exists. Each relink checks the helper source out again.
     """
-    candidate = command_text("git", ["-C", relink.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
     root = relink.bootstrap.parent().joinpath("seed-tool-source")
     if root.exists():
         io_result(root.remove_tree())?
-    clone_relink_source(relink.repo, root, candidate)?
-    mut restore = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--"]
-    for path in SEED_GENERATION_SOURCES:
-        restore.append(path)
-    _ = command_text("git", restore)?
+    clone_relink_source(relink.repo, root, seed)?
     return Ok(root)
 
 

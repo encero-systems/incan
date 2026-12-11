@@ -44,6 +44,7 @@ mod function_overloads;
 mod generic_bounds;
 mod module_calls;
 mod open_values;
+mod restriction;
 mod rust_boundary;
 mod rust_callable_bounds;
 mod rust_layouts;

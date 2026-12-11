@@ -224,19 +224,14 @@ impl TypeChecker {
         let required_capability = self.provider_operation_capability_identity(&path, capability.span)?;
         self.type_info
             .record_resolved_identity(capability.span, required_capability.clone());
-        let Some(module_path) = self.current_module_path.clone() else {
+        let Some(binding) = self.type_info.declarations.function_bindings_by_span.get(&decl_span) else {
             self.errors.push(CompileError::type_error(
                 "@provider_operation requires a compiler-known module identity".to_string(),
                 decorator.span,
             ));
             return None;
         };
-        let operation = CanonicalSymbolId::module_declaration(
-            module_path,
-            func.name.clone(),
-            SemanticSourceTargetKind::Function,
-            decl_span,
-        );
+        let operation = binding.identity.clone()?;
         Some(ProviderOperationDeclarationInfo {
             operation,
             required_capability,

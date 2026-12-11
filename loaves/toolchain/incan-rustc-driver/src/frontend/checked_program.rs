@@ -105,10 +105,14 @@ fn retained_body_call_requirements<'a>(
         } else {
             for body in &module.bodies {
                 super::namespace_preparation::find_checked_call(&body.block.stmts, &mut |callee, _| {
-                    if let Callee::Function(CallableTarget::Named(target)) = callee
-                        && let Some(identity) = &target.canonical
-                    {
-                        retain(identity);
+                    match callee {
+                        Callee::Function(CallableTarget::Named(target)) => {
+                            if let Some(identity) = &target.canonical {
+                                retain(identity);
+                            }
+                        }
+                        Callee::ProviderOperation(plan) => retain(&plan.operation),
+                        _ => {}
                     }
                     None::<()>
                 });
@@ -845,6 +849,7 @@ mod tests {
             manifest: None,
             graph: None,
             tests: Vec::new(),
+            capabilities: Vec::new(),
         };
         return_retained_namespaces(&mut program, &GraphBodyRecords::default());
         assert!(program.modules[2].loaf_callables.is_empty());

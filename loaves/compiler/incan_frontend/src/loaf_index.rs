@@ -1043,6 +1043,30 @@ impl LoafIndex {
         Some((entry, export))
     }
 
+    /// Read the checked policy declaration from its selected package, including dependencies indexed under an alias.
+    pub fn capability_declaration(
+        &self,
+        capability: &CanonicalSymbolId,
+    ) -> Option<&incan_semantics_core::authority::CapabilityGrantDeclaration> {
+        let SymbolOrigin::Package { library, .. } = &capability.origin else {
+            return None;
+        };
+        self.entries
+            .values()
+            .filter(|entry| &entry.name == library)
+            .filter_map(|entry| entry.demand().ok())
+            .find_map(|entry| {
+                entry
+                    .artifact
+                    .manifest
+                    .contract_metadata
+                    .provider
+                    .capability_declarations
+                    .iter()
+                    .find(|declaration| &declaration.identity == capability)
+            })
+    }
+
     /// The manifest of the Loaf indexed as `key`.
     #[track_caller]
     pub fn manifest(&self, key: &str) -> Option<&LibraryManifest> {

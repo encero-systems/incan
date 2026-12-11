@@ -35,8 +35,8 @@ use incan_frontend::library_manifest::fact_set::FACT_SET_EXTENSION;
 use incan_frontend::library_manifest::install_record::LoafInstallRecord;
 use incan_frontend::library_manifest::public_identities::public_executable_identities;
 use incan_frontend::library_manifest::{
-    ExecutableRepresentationExport, LibraryManifest, LibraryRustAbi, MadePrivateTypeExport, NativeUnionExport,
-    NativeUnionOwnerExport, PackageInternalExports, TypeRef,
+    CanonicalIdentityExport, ExecutableRepresentationExport, LibraryManifest, LibraryRustAbi, MadePrivateTypeExport,
+    NativeUnionExport, NativeUnionOwnerExport, PackageInternalExports, ProviderOperationMetadata, TypeRef,
 };
 use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
 use incan_frontend::parsed_module::ParsedModule;
@@ -47,6 +47,7 @@ use incan_frontend::registry_metadata::{
 use incan_frontend::rust_abi_cache::NativeDeclaration;
 use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_lang::interop::{RustItemKind, RustItemMetadata};
+use incan_semantics_core::authority::CapabilityGrantDeclaration;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::body_ir::NativeUnionDeclaration;
 use incan_semantics_core::executable_representation::{
@@ -72,6 +73,8 @@ pub struct PreparedLoafPublication {
     facts: Vec<u8>,
     fact_set: Vec<u8>,
     manifest: Vec<u8>,
+    /// The standard host catalog available to native Rust harnesses that cannot publish Incan declarations.
+    host_catalog: Option<Vec<u8>>,
 }
 
 impl PreparedLoafPublication {
@@ -111,6 +114,10 @@ impl PreparedLoafPublication {
             &self.fact_set,
         )?;
         write(format!("{}.incnfacts", artifact_stem(&self.name)), &self.facts)?;
+        if let Some(host_catalog) = self.host_catalog {
+            let suffix = incan_semantics_core::authority::AUTHORITY_CATALOG_SUFFIX;
+            write(format!("{}{suffix}", artifact_stem(&self.name)), &host_catalog)?;
+        }
         write(format!("{}.incnlib", artifact_stem(&self.name)), &self.manifest)
     }
 }
@@ -131,6 +138,10 @@ pub struct PublicationFacts {
     alias_modules: Vec<CheckedApiMetadata>,
     /// Checked registries and entries, one per module.
     registry_modules: Vec<CheckedRegistryMetadataModule>,
+    /// Checked provider operations, projected to the compiled package identity domain.
+    provider_operations: BTreeMap<CanonicalSymbolId, ProviderOperationMetadata>,
+    /// Public capability declarations in the same resolved package domain as operation requirements.
+    capability_declarations: BTreeMap<CanonicalSymbolId, CapabilityGrantDeclaration>,
     /// Whether the manifest describes the source package for inspection rather than publication: it keeps the
     /// unit's non-public registries and names the entry module's registries by its source file (`lib` for `lib.incn`,
     /// `main` for `main.incn`), as RFC 113's source-package inspection does.
@@ -155,6 +166,8 @@ impl PublicationFacts {
             api_modules: Vec::new(),
             alias_modules: Vec::new(),
             registry_modules: Vec::new(),
+            provider_operations: BTreeMap::new(),
+            capability_declarations: BTreeMap::new(),
             rust_items: BTreeMap::new(),
             rust_declarations: BTreeMap::new(),
             retained_thread_safety: false,
@@ -187,6 +200,8 @@ impl PublicationFacts {
     /// because that is where consumers import its former name.
     pub fn visit(&mut self, module: &ParsedModule, checker: &TypeChecker, entry: bool) {
         self.collect_native_rust_items(module, checker);
+        self.collect_provider_operations(checker.type_info());
+        self.collect_capability_declarations(checker.type_info());
         let exports = collect_checked_public_exports(&module.ast, checker);
         let published_module_path = if entry {
             Vec::new()
@@ -221,6 +236,48 @@ impl PublicationFacts {
             .push((module.path_segments.clone(), exports.clone()));
         self.exports_by_module
             .insert(module_key(&module.path_segments), checked_exports_by_name(exports));
+    }
+
+    /// Publish grant scope from checked declarations; the provider's source spelling does not select grant authority.
+    fn collect_capability_declarations(&mut self, info: &TypeCheckInfo) {
+        for checked in info
+            .declarations
+            .capabilities
+            .values()
+            .filter(|checked| checked.is_public)
+        {
+            if let Some(identity) = CanonicalIdentityExport::from_canonical(&self.package, &checked.capability)
+                .and_then(|identity| identity.hydrate())
+            {
+                self.capability_declarations
+                    .entry(identity.clone())
+                    .or_insert_with(|| checked.grant_declaration(identity));
+            }
+        }
+    }
+
+    /// Collect checked authority requirements in the same identity domain as the manifest's public API.
+    fn collect_provider_operations(&mut self, info: &TypeCheckInfo) {
+        for checked in info.declarations.provider_operations.values() {
+            let Some(operation) = CanonicalIdentityExport::from_canonical(&self.package, &checked.operation)
+                .and_then(|identity| identity.hydrate())
+            else {
+                continue;
+            };
+            let Some(required_capability) =
+                CanonicalIdentityExport::from_canonical(&self.package, &checked.required_capability)
+                    .and_then(|identity| identity.hydrate())
+            else {
+                continue;
+            };
+            self.provider_operations
+                .entry(operation.clone())
+                .or_insert_with(|| ProviderOperationMetadata {
+                    operation,
+                    required_capability,
+                    runtime_requirements: checked.runtime_requirements.clone(),
+                });
+        }
     }
 
     /// Retain each exact queried native surface once across checked modules, sharing its inspected metadata until the
@@ -378,6 +435,20 @@ impl PublicationFacts {
             .identity_graph
             .extend_checked_api_exports(&self.package, &api, &self.exports_by_source_module)
             .map_err(|error| CliError::failure(format!("failed to publish checked module identities: {error}")))?;
+        let provider_operations = &mut manifest.contract_metadata.provider.operation_descriptors;
+        for export in &manifest.contract_metadata.identity_graph.exports {
+            if self.provider_operations.is_empty() {
+                break;
+            }
+            if let Some(identity) = export.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate)
+                && let Some(descriptor) = self.provider_operations.remove(&identity)
+            {
+                provider_operations.push(descriptor);
+            }
+        }
+        provider_operations.sort_unstable_by(|left, right| left.operation.cmp(&right.operation));
+        manifest.contract_metadata.provider.capability_declarations =
+            self.capability_declarations.into_values().collect();
         if self.inspection && self.readable_api {
             for module in &mut api.modules {
                 let checked = checked_api_module(analysis, &module.module_path)?;
@@ -628,6 +699,10 @@ pub fn prepare_loaf_publication(
             rust_records,
         )
         .map_err(|error| CliError::failure(format!("cannot encode the facts of {name}: {error}")))?;
+    let host_catalog = (manifest.name == incan_lang::lang::stdlib::HOST_AUTHORITY_PACKAGE)
+        .then(|| serde_json::to_vec(&manifest.contract_metadata.provider.capability_declarations))
+        .transpose()
+        .map_err(|error| CliError::failure(format!("cannot encode the authority catalog of {name}: {error}")))?;
     Ok(PreparedLoafPublication {
         name,
         surface,
@@ -637,6 +712,7 @@ pub fn prepare_loaf_publication(
         manifest: encoded,
         facts: facts.receipt,
         fact_set: facts.records,
+        host_catalog,
     })
 }
 

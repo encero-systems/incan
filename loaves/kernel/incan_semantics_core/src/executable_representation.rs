@@ -125,7 +125,7 @@ use crate::body_ir::{
 /// Version 64 publishes every owned checked callable in the implementation section with authenticated references.
 /// Version 65 includes the shared input decisions for tuples, dictionaries, sets, Option, and Result.
 /// Version 66 publishes executable indexes and checked declarations as compiler-owned Crumb rows.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 66;
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 67;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

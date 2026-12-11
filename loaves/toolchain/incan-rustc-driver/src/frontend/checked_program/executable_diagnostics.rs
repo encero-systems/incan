@@ -280,6 +280,7 @@ fn call_in_module(module: &BodyIrModule, target: &CanonicalSymbolId) -> Option<S
             let identity = match callee {
                 Callee::Function(CallableTarget::Named(call)) => call.canonical.as_ref(),
                 Callee::Method(call) => call.canonical.as_ref(),
+                Callee::ProviderOperation(call) => Some(&call.operation),
                 _ => None,
             };
             (identity == Some(target)).then_some(span)

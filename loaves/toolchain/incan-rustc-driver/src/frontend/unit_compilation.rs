@@ -303,6 +303,7 @@ impl CheckedUnit<'_> {
         )
         .entered();
         let body_evaluations = self.program.body_evaluations;
+        let capabilities = std::mem::take(&mut self.program.capabilities);
         let captured_texts = checked_program::take_captured_texts(&mut self.program);
         drop(self.program);
         drop(dependencies.graph_body_records);
@@ -354,6 +355,9 @@ impl CheckedUnit<'_> {
             plan_record_products,
             tests: (kind == UnitKind::Test)
                 .then(|| serde_json::to_vec(&tests))
+                .transpose()?,
+            capability_catalog: (kind != UnitKind::Library)
+                .then(|| serde_json::to_vec(&capabilities))
                 .transpose()?,
             publication,
             checked_sources: Vec::new(),

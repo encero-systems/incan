@@ -340,6 +340,9 @@ pub struct ProviderOperationInput {
     pub ty: IncanType,
     /// Span of the argument expression itself.
     pub span: HirSourceSpan,
+    /// Checked capability dimension supplied by this declared slot, if the slot carries a scope attribute.
+    #[serde(default)]
+    pub scope_dimension: Option<String>,
 }
 
 impl ProviderOperationInput {
@@ -401,7 +404,7 @@ impl ProviderOperationPlan {
             operation: self.operation.clone(),
             request_span: self.call_span,
             requested_scope: Vec::new(),
-            suggested_grant: render_symbol_path(&self.required_capability),
+            suggested_grant: crate::authority::capability_policy_path(&self.required_capability),
         }
     }
 
