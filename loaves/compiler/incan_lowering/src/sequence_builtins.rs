@@ -254,10 +254,10 @@ pub fn lower_list_repeat(
         &place_type(&builder.locals, &output),
         "unsupported Body IR list_repeat type",
     )?;
-    let element = list_element(&leaf, depth);
-    let types = [element.clone(), PlanType::Int];
+    let declaration = list_repeat_declaration(leaf, depth, span);
+    let types = &declaration.parameters;
     let mut operands = Vec::with_capacity(2);
-    for (argument, ty) in arguments.iter().zip(&types) {
+    for (argument, ty) in arguments.iter().zip(types) {
         match argument.as_one() {
             Some(value) => operands.push(call_argument_operand(
                 builder,
@@ -270,17 +270,20 @@ pub fn lower_list_repeat(
             None => return Err("unsupported Body IR list_repeat spread".into()),
         }
     }
-    list_call(
-        builder,
+    crate::builtins::emit_list_declaration(builder, declaration, operands, output, span);
+    Ok(())
+}
+
+/// Declare the selected owned item and the vector it repeats into.
+pub(crate) fn list_repeat_declaration(leaf: ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
+    let element = list_element(&leaf, depth);
+    list_declaration(
         "repeat_list",
         element.clone(),
         vec![element, PlanType::Int],
         PlanType::List(leaf, depth),
-        operands,
-        output,
         span,
-    );
-    Ok(())
+    )
 }
 
 /// Classify both input carriers without reading them, then borrow each value once for concatenation. A lent slice is

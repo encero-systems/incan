@@ -46,6 +46,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
             static_methods: Vec::new(),
             static_accesses: Vec::new(),
             static_writes: Vec::new(),
+            static_collections: Vec::new(),
             rust_items: Vec::new(),
             storage: super::FrameStorageFacts {
                 polls: vec![1],

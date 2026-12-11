@@ -30,8 +30,8 @@ mod spread_entries;
 #[path = "nominal_static_methods.rs"]
 mod static_methods;
 use static_methods::{
-    project_static_access, project_static_method, project_static_write, restore_static_access, restore_static_method,
-    restore_static_write,
+    project_static_access, project_static_collection_read, project_static_method, project_static_write,
+    restore_static_access, restore_static_collection_read, restore_static_method, restore_static_write,
 };
 
 #[path = "nominal_clone_calls.rs"]
@@ -46,6 +46,15 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        !frame.demands.static_collections.is_empty()
+            || frame
+                .demands
+                .collection_calls
+                .iter()
+                .any(|call| matches!(call.kind, CollectionCallKind::Repeat(_)))
+    }) {
+        NominalFrameVersion::StaticCollectionReads
+    } else if frames.iter().any(|frame| {
         use internal_models_native::namespace_nominal_records::CheckedSequenceBuiltin;
         frame
             .demands
@@ -417,6 +426,9 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
     };
     if demands.runtime_calls.iter().any(|call| call.local.is_some_and(invalid))
         || demands.static_writes.iter().any(|write| write.operand.as_ref().is_some_and(invalid_operand))
+        || demands.static_collections.iter().any(|read| {
+            read.result.is_some_and(invalid) || read.operands.iter().any(invalid_operand)
+        })
         || demands
         .receiver_aliases
         .iter()
@@ -457,7 +469,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(&call.kind, CollectionCallKind::IndexedFieldValue { source, .. }
                     if invalid_operand(source))
                 || matches!(&call.kind, CollectionCallKind::Enumerate { source } if invalid_operand(source))
-                || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. } if invalid_operand(payload))
+                || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. } | CollectionCallKind::Repeat(Some(payload)) if invalid_operand(payload))
                 || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
                     matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot)))
         })
@@ -620,6 +632,15 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
                 .collect(),
         ));
     }
+    if version.has_static_collection_reads() {
+        fields.push(Cell::List(
+            demands
+                .static_collections
+                .iter()
+                .map(|read| project_static_collection_read(read, version))
+                .collect(),
+        ));
+    }
     Ok(Cell::Tuple(fields))
 }
 
@@ -769,6 +790,17 @@ fn project_carrier_read(read: &FrameCarrierRead) -> Cell {
 fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDemandFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
+    };
+    let static_collections = if version.has_static_collection_reads() {
+        let Some(Cell::List(reads)) = fields.pop() else {
+            return Err("invalid namespace guarded collection reads".into());
+        };
+        reads
+            .into_iter()
+            .map(|read| restore_static_collection_read(read, version))
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
     };
     let static_writes = if version.has_static_field_writes() {
         let Some(Cell::List(writes)) = fields.pop() else {
@@ -935,6 +967,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         static_methods,
         static_accesses,
         static_writes,
+        static_collections,
         rust_items,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,

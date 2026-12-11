@@ -99,6 +99,7 @@ mod frame_sequence_builtins;
 mod frame_sequence_reads;
 mod frame_source_operands;
 mod frame_static_access;
+mod frame_static_collections;
 mod frame_static_methods;
 mod frame_static_projection;
 mod frame_static_writer;

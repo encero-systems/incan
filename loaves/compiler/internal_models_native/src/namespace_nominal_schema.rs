@@ -194,11 +194,13 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::IndexedFields
         | NominalFrameVersion::StaticFieldWrites
         | NominalFrameVersion::ProjectedComparisons
-        | NominalFrameVersion::ScalarSelections => (
+        | NominalFrameVersion::ScalarSelections
+        | NominalFrameVersion::StaticCollectionReads => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
                 NominalFrameVersion::ScalarSelections => "incan.compiler.namespace-nominal-frames/39",
+                NominalFrameVersion::StaticCollectionReads => "incan.compiler.namespace-nominal-frames/40",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",
@@ -240,7 +242,13 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                     String::new()
                 },
                 if selected.has_static_field_writes() {
-                    format!(",list<tuple<{static_access},{static_projection},option<{operand}>>>")
+                    let mut writes = format!(",list<tuple<{static_access},{static_projection},option<{operand}>>>");
+                    if selected.has_static_collection_reads() {
+                        writes.push_str(&format!(
+                            ",list<tuple<{static_access},{static_projection},option<string>,u64,option<u64>,list<{projected_operand}>>>"
+                        ));
+                    }
+                    writes
                 } else {
                     String::new()
                 },

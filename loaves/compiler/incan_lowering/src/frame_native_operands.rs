@@ -1,7 +1,10 @@
 //! Declare operand preparation from a retained Rust call's exact signature and checked source storage.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
-use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, Constant, Operand, OwnershipFact, PlaceElem};
+use incan_semantics_core::body_ir::{
+    ArgumentBinding, ArgumentElement, Body, Constant, Operand, OwnershipFact, PlaceElem,
+};
+use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedTextInput, NativeOperandFacts, OwnedCloneKind,
 };
@@ -19,6 +22,7 @@ use crate::operand_borrows::list_slice_declaration;
 
 /// Retain the checked source storage before the owning module's Rust catalog is merged.
 pub(crate) fn checked_native_operands(
+    body: &Body,
     binding: &ArgumentBinding,
     arguments: &[ArgumentElement],
 ) -> Vec<NativeOperandFacts> {
@@ -31,9 +35,27 @@ pub(crate) fn checked_native_operands(
                 Some(slots) => slots.get(index)?.slot,
                 None => index,
             };
-            checked_operand(parameter, argument.as_one()?)
+            checked_body_operand(body, parameter, argument.as_one()?)
         })
         .collect()
+}
+
+/// Preserve a typed frozen byte operand whose checked Copy read may require an owned native vector.
+fn checked_body_operand(body: &Body, parameter: usize, input: &Operand) -> Option<NativeOperandFacts> {
+    if let Operand::Place(read) = input
+        && read.fact == OwnershipFact::Copy
+        && let Some(slot) = crate::nominal_frames::whole_slot(&read.place)
+        && body.locals.get(slot)?.ty == IncanType::Primitive(IncanPrimitiveType::FrozenBytes)
+    {
+        return Some(NativeOperandFacts {
+            parameter,
+            value: CheckedTextInput::Local { slot, clone: false },
+            fields: Vec::new(),
+            access: CheckedOperandAccess::Direct,
+            indexed_field: Vec::new(),
+        });
+    }
+    checked_operand(parameter, input)
 }
 
 /// Lend a literal or canonical storage path and its checked copy authority to one typed boundary.
@@ -183,6 +205,7 @@ pub(crate) fn declare_retained_operand(
                         | PlanType::StrRef
                         | PlanType::SliceRef(_)
                         | PlanType::SliceMutRef(_)
+                        | PlanType::ListRef(incan_mir_plan_native::ListLeaf::U8, 1)
                         | PlanType::Model(..)
                         | PlanType::Enum(..)
                 )
@@ -247,6 +270,26 @@ fn declare_stored_operand(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
+    if *source == PlanType::FrozenBytes {
+        use incan_mir_plan_native::ListLeaf;
+        let byte_storage = match expected {
+            PlanType::List(ListLeaf::U8, 1) | PlanType::ListRef(ListLeaf::U8, 1) => true,
+            PlanType::SliceRef(elements) => elements.as_slice() == [PlanType::U8],
+            _ => false,
+        };
+        if byte_storage {
+            externals.push(crate::frame_text_reads::copy_frozen_bytes_declaration(span));
+            if let PlanType::SliceRef(elements) = expected {
+                externals.push(list_slice_declaration(
+                    PlanType::ListRef(ListLeaf::U8, 1),
+                    elements,
+                    false,
+                    span,
+                )?);
+            }
+            return Ok(());
+        }
+    }
     if owned_collection(expected) && (clone || source != expected) {
         externals.extend(declare_collection_copy(source, span)?);
     } else if let PlanType::SliceRef(elements) | PlanType::SliceMutRef(elements) = expected {

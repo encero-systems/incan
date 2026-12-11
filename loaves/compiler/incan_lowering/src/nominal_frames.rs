@@ -198,6 +198,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     StaticAccess(internal_models_native::namespace_nominal_records::StaticAccessFacts),
     /// A structural field written under the owning static cell's exclusive guard.
     StaticWrite(internal_models_native::namespace_nominal_records::StaticFieldWriteFacts),
+    /// A shared guarded call on a dictionary or set retained by the static.
+    StaticCollectionRead(internal_models_native::namespace_nominal_records::StaticCollectionReadFacts),
     /// Path of one directly selected, named Rust constant operand.
     RustItem(&'a str),
 }
@@ -313,6 +315,20 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 {
                     visit(DeclaredFrameInput::StaticMethod(method), start);
                 }
+                if let Some((position, branches)) = site
+                    && let Some(statics) = statics
+                    && let Some(read) = crate::frame_static_collections::checked_read(
+                        callee,
+                        args,
+                        destination.as_ref(),
+                        statics,
+                        start,
+                        position,
+                        branches,
+                    )
+                {
+                    visit(DeclaredFrameInput::StaticCollectionRead(read), start);
+                }
                 if let Some(join) =
                     crate::sequence_builtins::TextJoinInput::for_checked_call(body, callee, args, || {
                         *generator.get_or_init(|| body.is_generator())
@@ -415,6 +431,7 @@ pub(crate) fn closure_format_uses(owner: &Body, statements: &[Statement]) -> Vec
 
 /// Select the checked native dependency independently of its executable operands.
 pub(crate) fn native_call(
+    body: &Body,
     callee: &Callee,
     args: &[ArgumentElement],
     destination: Option<&Place>,
@@ -423,13 +440,13 @@ pub(crate) fn native_call(
     let (target, arguments, receiver) = selected_native_call(callee, args)?;
     let operands = match callee {
         Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
-            crate::frame_native_operands::checked_native_operands(&call.binding, args)
+            crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
         }
         Callee::Function(CallableTarget::Named(call)) if direct_source_operands(call) => {
             let needs_literal_selection = crate::call_arguments::has_defaulted_slots(&call.binding)
                 || !call.type_args.is_empty()
                 || call.direct_call_id.is_none();
-            crate::frame_native_operands::checked_native_operands(&call.binding, args)
+            crate::frame_native_operands::checked_native_operands(body, &call.binding, args)
                 .into_iter()
                 .filter(|input| {
                     needs_literal_selection
@@ -442,7 +459,7 @@ pub(crate) fn native_call(
                 .collect()
         }
         Callee::Method(call) if checked_source_method_operands(call, args) => {
-            crate::frame_native_operands::checked_native_operands(&call.binding, &args[1..])
+            crate::frame_native_operands::checked_native_operands(body, &call.binding, &args[1..])
                 .into_iter()
                 .map(|mut operand| {
                     operand.parameter += 1;
@@ -576,6 +593,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut owned_clones = Vec::new();
             let mut static_accesses = Vec::new();
             let mut static_writes = Vec::new();
+            let mut static_collections = Vec::new();
             let mut static_methods = Vec::new();
             let mut rust_items = Vec::new();
             let mut external_order = Vec::new();
@@ -650,6 +668,10 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         order_external(ExternalUseOrder::StaticWrite, start);
                         static_writes.push(write);
                     }
+                    DeclaredFrameInput::StaticCollectionRead(read) => {
+                        order_external(ExternalUseOrder::StaticCollectionRead, start);
+                        static_collections.push(read);
+                    }
                     DeclaredFrameInput::RustItem(path) => {
                         if !rust_items.iter().any(|item| item == path) {
                             rust_items.push(path.to_owned());
@@ -671,7 +693,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                             )
                             | None => {}
                         }
-                        if let Some(call) = native_call(callee, args, destination, start) {
+                        if let Some(call) = native_call(body, callee, args, destination, start) {
                             native_calls.push(call);
                             order_external(ExternalUseOrder::Native, start);
                         }
@@ -682,6 +704,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             if collection_calls.is_empty()
                 && owned_clones.is_empty()
                 && static_writes.is_empty()
+                && static_collections.is_empty()
                 && clone_calls.iter().all(|call| call.projection.is_empty())
                 && !nonlexical_external_order
             {
@@ -710,6 +733,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     static_methods,
                     static_accesses,
                     static_writes,
+                    static_collections,
                     rust_items,
                     external_order,
                     storage,

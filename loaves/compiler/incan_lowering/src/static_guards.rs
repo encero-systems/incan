@@ -281,15 +281,12 @@ pub fn guarded_collection_call(
         }
     }
     let reference = collection_reference(&receiver.collection, false);
-    let mut declared = vec![reference.clone()];
-    declared.extend(parameters.iter().cloned());
-    let callee = declare_collection_runtime(builder, &receiver.collection, operation, declared, result.clone(), span)?;
-    let name = format!(
-        "{}__incan_static_call{}",
-        builder.name,
-        builder.static_helper_suffix(receiver.slot)
-    );
-    let accessor = collection_accessor(&name, receiver, reference, callee, &parameters, &result, span);
+    let native = guarded_collection_declaration(&receiver.collection, operation, &parameters, &result, span)?;
+    let callee = crate::collections::register_collection_declaration(builder, native);
+    let name = GuardedCollectionSignature::name(&builder.name, &builder.static_helper_suffix(receiver.slot));
+    let signature =
+        GuardedCollectionSignature::new(name.clone(), receiver.root.clone(), &parameters, result.clone(), span);
+    let accessor = collection_accessor(signature, receiver, reference, callee);
     builder.synthesized.push(accessor);
     let declaration = &builder.program.statics[receiver.slot];
     if is_computed_static(declaration) {
@@ -305,23 +302,90 @@ pub fn guarded_collection_call(
     Ok(())
 }
 
-/// The accessor of one guarded collection operation: it borrows the collection out of its receiver (or receives the
-/// dictionary itself) and calls the runtime operation with the forwarded operands.
-fn collection_accessor(
-    name: &str,
-    receiver: &GuardedCollection,
-    reference: PlanType,
-    callee: CalleeKind,
+/// Declare the native collection operation forwarded by both the guard header and emitted helper.
+pub(crate) fn guarded_collection_declaration(
+    collection: &PlanType,
+    operation: &str,
     inputs: &[PlanType],
     result: &PlanType,
     span: &SourceSpan,
-) -> Function {
-    let mut parameters = vec![parameter("__incan_receiver", &receiver.root, span)];
-    let mut locals = vec![local(result, span), local(&receiver.root, span)];
-    for (index, input) in inputs.iter().enumerate() {
-        parameters.push(parameter(&format!("__incan_argument_{index}"), input, span));
-        locals.push(local(input, span));
+) -> Result<ExternalFunction, String> {
+    let parameters = std::iter::once(collection_reference(collection, false))
+        .chain(inputs.iter().cloned())
+        .collect();
+    crate::collections::collection_declaration(collection, operation, parameters, result.clone(), span)
+}
+
+/// The signature already fixed by a checked guarded collection read.
+pub(crate) struct GuardedCollectionSignature {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    span: SourceSpan,
+}
+
+impl GuardedCollectionSignature {
+    /// Match the exact name the caller's guarded read will publish.
+    pub(crate) fn name(owner: &str, suffix: &str) -> String {
+        format!("{owner}__incan_static_call{suffix}")
     }
+
+    /// Declare the checked root loan followed by the forwarded operation inputs.
+    pub(crate) fn new(name: String, root: PlanType, inputs: &[PlanType], result: PlanType, span: &SourceSpan) -> Self {
+        let parameters = std::iter::once(parameter("__incan_receiver", &root, span))
+            .chain(
+                inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, input)| parameter(&format!("__incan_argument_{index}"), input, span)),
+            )
+            .collect();
+        Self {
+            name,
+            parameters,
+            result,
+            span: span.clone(),
+        }
+    }
+
+    /// Lend the helper's signature independently of its selected field projections.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: &[],
+            rust_items: &[],
+            future_callee: None,
+        }
+    }
+}
+
+/// Emit the accessor for the exact prepared root and forward the operation's inputs after borrowing the selected field.
+fn collection_accessor(
+    signature: GuardedCollectionSignature,
+    receiver: &GuardedCollection,
+    reference: PlanType,
+    callee: CalleeKind,
+) -> Function {
+    let GuardedCollectionSignature {
+        name,
+        parameters,
+        result,
+        span,
+    } = signature;
+    let span = &span;
+    let mut locals = std::iter::once(local(&result, span))
+        .chain(parameters.iter().map(|parameter| local(&parameter.ty, span)))
+        .collect::<Vec<_>>();
     let mut statements = Vec::new();
     let collection = if receiver.fields.is_empty() {
         plan_place(1, span)
@@ -337,17 +401,17 @@ fn collection_accessor(
         borrowed
     };
     let mut arguments = vec![read_place(collection, false, span)];
-    for (index, input) in inputs.iter().enumerate() {
+    for (index, input) in parameters.iter().skip(1).enumerate() {
         arguments.push(read_place(
             plan_place(plan_index(index) + 2, span),
-            snapshot_owns(input),
+            snapshot_owns(&input.ty),
             span,
         ));
     }
     Function::new(
-        name.to_string(),
+        name,
         parameters,
-        result.clone(),
+        result,
         locals,
         vec![
             plan_block(statements, call(callee, arguments, span), span),

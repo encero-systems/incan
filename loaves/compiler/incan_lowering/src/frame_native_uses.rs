@@ -371,6 +371,13 @@ impl FrameSelection<'_> {
                             &location(start),
                             &mut dependencies,
                         ),
+                        DeclaredFrameInput::StaticCollectionRead(read) => self.declare_static_collection_read(
+                            &read,
+                            native_owner,
+                            intrinsics,
+                            &location(start),
+                            &mut dependencies,
+                        ),
                         DeclaredFrameInput::StaticMethod(call) => {
                             retain(FrameNativeUse::StaticMethod(&call), call.start, &mut dependencies)
                         }
@@ -383,7 +390,7 @@ impl FrameSelection<'_> {
                         DeclaredFrameInput::Call(callee, arguments, destination) => {
                             if let Some(effect) = checked_native_use(callee, arguments) {
                                 retain(effect, start, &mut dependencies)
-                            } else if let Some(call) = native_call(callee, arguments, destination, start) {
+                            } else if let Some(call) = native_call(self.body, callee, arguments, destination, start) {
                                 self.declare_native_call(&call, intrinsics, location(start), &mut dependencies)
                             } else {
                                 Ok(())
@@ -414,6 +421,7 @@ impl FrameSelection<'_> {
         let mut list = facts.collection_calls.iter();
         let mut clones = facts.owned_clones.iter();
         let mut writes = facts.static_writes.iter();
+        let mut reads = facts.static_collections.iter();
         let mut projected = facts
             .clone_calls
             .iter()
@@ -423,6 +431,7 @@ impl FrameSelection<'_> {
             && list.len() == 0
             && clones.len() == 0
             && writes.len() == 0
+            && reads.len() == 0
             && projected.peek().is_none()
         {
             for call in runtime {
@@ -477,6 +486,16 @@ impl FrameSelection<'_> {
                         dependencies,
                     )?;
                 }
+                ExternalUseOrder::StaticCollectionRead => {
+                    let read = reads.next().ok_or(mismatch)?;
+                    self.declare_static_collection_read(
+                        read,
+                        native_owner,
+                        intrinsics,
+                        &location(read.storage.start),
+                        dependencies,
+                    )?;
+                }
                 ExternalUseOrder::ProjectedClone => {
                     let call = projected.next().ok_or(mismatch)?;
                     retain(FrameNativeUse::Clone(call), call.start, dependencies)?;
@@ -488,9 +507,39 @@ impl FrameSelection<'_> {
             || list.len() != 0
             || clones.len() != 0
             || writes.len() != 0
+            || reads.len() != 0
             || projected.next().is_some()
         {
             return Err(mismatch.into());
+        }
+        Ok(())
+    }
+
+    /// Admit the helper signature and static guard for a checked shared collection read.
+    fn declare_static_collection_read(
+        &self,
+        read: &internal_models_native::namespace_nominal_records::StaticCollectionReadFacts,
+        native_owner: &str,
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        if let Some((header, kind)) = crate::frame_static_collections::declare_read(
+            self,
+            read,
+            native_owner,
+            intrinsics,
+            span,
+            &mut dependencies.externals,
+            &mut dependencies.calls,
+        )? {
+            dependencies
+                .guarded_helpers
+                .push(LiftedDeclaration::StaticCollectionRead(header));
+            dependencies.calls.push(Callee {
+                kind,
+                span: span.clone(),
+            });
         }
         Ok(())
     }

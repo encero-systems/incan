@@ -57,6 +57,23 @@ pub(crate) fn checked_collection_call<'a>(
                 .position(|element| matches!(element.as_one(), Some(Operand::Constant(Constant::Str(_)))));
             (whole_slot(place)?, kind, literal)
         }
+        StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Constant(Constant::Bytes(bytes))),
+        } => {
+            let slot = whole_slot(place)?;
+            if body.locals.get(slot)?.ty
+                != incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Bytes)
+            {
+                return None;
+            }
+            let kind = if bytes.is_empty() {
+                CollectionCallKind::Empty
+            } else {
+                CollectionCallKind::Elements
+            };
+            (slot, kind, None)
+        }
         StatementKind::Call {
             callee: Callee::Helper(HelperOp::ListContains | HelperOp::ListNotContains),
             args,
@@ -76,6 +93,20 @@ pub(crate) fn checked_collection_call<'a>(
                 whole_slot(&read.place)?,
                 CollectionCallKind::Contains,
                 literal.then_some(1),
+            )
+        }
+        StatementKind::Call {
+            callee: Callee::Helper(HelperOp::ListRepeat),
+            args,
+            destination: Some(destination),
+            ..
+        } => {
+            let [value, count] = args.as_slice() else { return None };
+            count.as_one()?;
+            (
+                whole_slot(destination)?,
+                CollectionCallKind::Repeat(crate::frame_native_operands::checked_operand(0, value.as_one()?)),
+                None,
             )
         }
         StatementKind::Call {
@@ -121,6 +152,7 @@ pub(crate) fn checked_collection_call<'a>(
                     incan_semantics_core::IncanType::Primitive(
                         incan_semantics_core::IncanPrimitiveType::Str
                             | incan_semantics_core::IncanPrimitiveType::FrozenStr
+                            | incan_semantics_core::IncanPrimitiveType::Bytes
                     )
                 )
             {
@@ -441,6 +473,26 @@ pub(crate) fn declare_collection_call(
         return crate::frame_sequence_reads::declare_sequence_read(
             frame, call.local, fields, *operation, intrinsics, span, externals,
         );
+    }
+    if let CollectionCallKind::Repeat(payload) = &call.kind {
+        let output = selected_local_type(frame, call.local, intrinsics)?;
+        let Some((leaf, depth)) = list_shape(&output) else {
+            return Ok(());
+        };
+        let declaration = crate::sequence_builtins::list_repeat_declaration(leaf, depth, span);
+        if let Some(payload) = payload {
+            crate::frame_native_operands::declare_retained_operand(
+                frame,
+                payload,
+                &declaration.parameters[0],
+                intrinsics,
+                span,
+                externals,
+                effects,
+            )?;
+        }
+        externals.push(declaration);
+        return Ok(());
     }
     if let CollectionCallKind::Concatenate { inputs } = call.kind {
         let output = selected_local_type(frame, call.local, intrinsics)?;
@@ -814,6 +866,9 @@ fn declare_collection_access(
 
 /// Declare the same owned copy that lowering takes from a slice, vector, dictionary, or set.
 pub(crate) fn declare_collection_copy(ty: &PlanType, span: &SourceSpan) -> Result<Option<ExternalFunction>, String> {
+    if *ty == PlanType::FrozenBytes {
+        return Ok(Some(crate::frame_text_reads::copy_frozen_bytes_declaration(span)));
+    }
     if let Some(element) = slice_element(ty) {
         return slice_copy_declaration(&element, span).map(Some);
     }

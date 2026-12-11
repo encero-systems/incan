@@ -22,6 +22,13 @@ pub use closure_records::{
 mod sequence_records;
 pub use sequence_records::{CheckedComparison, CheckedSequenceBuiltin};
 
+#[path = "namespace_static_records.rs"]
+mod static_records;
+pub use static_records::{
+    StaticAccessFacts, StaticCollectionOperation, StaticCollectionReadFacts, StaticFieldWriteFacts, StaticMethodFacts,
+    StaticReceiverProjection,
+};
+
 #[path = "namespace_nominal_schema.rs"]
 mod schema;
 use schema::descriptions;
@@ -62,6 +69,7 @@ const INDEXED_FIELDS_FRAME_VERSION: &[u8] = b"NSNT\x24";
 const STATIC_WRITES_FRAME_VERSION: &[u8] = b"NSNT\x25";
 const PROJECTED_COMPARE_FRAME_VERSION: &[u8] = b"NSNT\x26";
 const SCALAR_SELECTION_FRAME_VERSION: &[u8] = b"NSNT\x27";
+const STATIC_COLLECTION_READ_FRAME_VERSION: &[u8] = b"NSNT\x28";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -142,6 +150,8 @@ pub struct FrameDemandFacts {
     pub static_accesses: Vec<StaticAccessFacts>,
     /// Exclusive guarded field replacements in checked statement order.
     pub static_writes: Vec<StaticFieldWriteFacts>,
+    /// Checked reads that execute under a static collection's shared guard.
+    pub static_collections: Vec<StaticCollectionReadFacts>,
     /// Named Rust constant operands used by this checked body.
     pub rust_items: Vec<String>,
 }
@@ -155,36 +165,6 @@ pub struct RuntimeCallFacts {
     pub start: usize,
     /// Checked storage needed by this facade when its ABI depends on a local carrier.
     pub local: Option<usize>,
-}
-
-/// Exact source method and checked storage supplies for a whole static receiver.
-#[derive(Debug, PartialEq)]
-pub struct StaticMethodFacts {
-    /// Checked declaration of the called method.
-    pub target: CanonicalSymbolId,
-    /// Syntactic member retained beside the canonical target to select owner implementations.
-    pub member: String,
-    /// Canonical declaration of the static storage.
-    pub storage: CanonicalSymbolId,
-    /// Checked type belonging to the original static identifier.
-    pub storage_type: IncanType,
-    /// Whether the source may lend the cell's value through its exclusive guard.
-    pub mutable: bool,
-    /// Byte offset of the call in the checked source.
-    pub start: usize,
-    /// Field storage and lexical forwarder site for a method that borrows a projected receiver.
-    pub projection: Option<StaticReceiverProjection>,
-}
-
-/// The exact guarded field and native helper site of a checked method call.
-#[derive(Debug, PartialEq)]
-pub struct StaticReceiverProjection {
-    /// Canonical field path from the guarded root to its method receiver.
-    pub fields: Vec<FrameFieldRead>,
-    /// Checked statement ordinal within the lexical block.
-    pub statement: usize,
-    /// Enclosing checked branches from the callable root.
-    pub branches: Vec<ClosureBranch>,
 }
 
 /// One checked value use whose exact native storage determines its Clone operation.
@@ -321,28 +301,6 @@ impl NativeCallFacts {
                 .iter()
                 .any(|operand| operand.access != CheckedOperandAccess::Direct)
     }
-}
-
-/// One checked access to whole persistent storage in the selected native unit.
-#[derive(Debug, PartialEq)]
-pub struct StaticAccessFacts {
-    /// Canonical declaration of the cell.
-    pub storage: CanonicalSymbolId,
-    /// Exact checked storage type used together with the identity.
-    pub storage_type: IncanType,
-    /// Source offset of the checked access.
-    pub start: usize,
-}
-
-/// A checked value committed through a structural field under its static cell's exclusive guard.
-#[derive(Debug, PartialEq)]
-pub struct StaticFieldWriteFacts {
-    /// Canonical cell and the write's source location.
-    pub storage: StaticAccessFacts,
-    /// Structural field path and the guard helper's lexical address.
-    pub field: StaticReceiverProjection,
-    /// A written value that needs native preparation before the replacement.
-    pub operand: Option<NativeOperandFacts>,
 }
 
 /// A checked argument's declared slot and source storage, without its executable expression.
@@ -502,6 +460,8 @@ pub enum CollectionCallKind {
         /// Checked source storage of the two operands, in evaluation order.
         inputs: [CheckedTextInput; 2],
     },
+    /// Repeat one checked value into the selected destination vector.
+    Repeat(Option<NativeOperandFacts>),
     /// Materialize a checked Option or Result payload.
     CarrierRead(CarrierReadFacts),
     /// Prepare a checked payload at the exact intrinsic carrier it initializes.
@@ -674,6 +634,8 @@ pub enum ExternalUseOrder {
     ProjectedClone,
     /// Guarded field replacement after its checked value has been prepared.
     StaticWrite,
+    /// A shared guard forwards a checked collection read.
+    StaticCollectionRead,
 }
 
 /// A checked argument and the earlier closure site that supplies its callable carrier.
@@ -815,6 +777,8 @@ pub enum NominalFrameVersion {
     ProjectedComparisons,
     /// Registry-selected scalar helper calls and sequence extrema.
     ScalarSelections,
+    /// Read-only operations that forward through a guarded static collection.
+    StaticCollectionReads,
 }
 
 impl NominalFrameVersion {
@@ -991,6 +955,11 @@ impl NominalFrameVersion {
         self >= Self::ScalarSelections
     }
 
+    /// Whether a checked static read records the collection operation and its exact guard.
+    pub fn has_static_collection_reads(self) -> bool {
+        self >= Self::StaticCollectionReads
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -1114,6 +1083,12 @@ impl NominalFrameVersion {
             Self::ScalarSelections => {
                 prepared_schema!(ScalarSelections, "namespace nominal frames with scalar selections")
             }
+            Self::StaticCollectionReads => {
+                prepared_schema!(
+                    StaticCollectionReads,
+                    "namespace nominal frames with guarded collection reads"
+                )
+            }
         }
     }
 
@@ -1156,6 +1131,7 @@ impl NominalFrameVersion {
             Self::StaticFieldWrites => STATIC_WRITES_FRAME_VERSION,
             Self::ProjectedComparisons => PROJECTED_COMPARE_FRAME_VERSION,
             Self::ScalarSelections => SCALAR_SELECTION_FRAME_VERSION,
+            Self::StaticCollectionReads => STATIC_COLLECTION_READ_FRAME_VERSION,
         }
     }
 }
@@ -1176,7 +1152,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(SCALAR_SELECTION_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_COLLECTION_READ_FRAME_VERSION) {
+        (NominalFrameVersion::StaticCollectionReads, row)
+    } else if let Some(row) = encoded.strip_prefix(SCALAR_SELECTION_FRAME_VERSION) {
         (NominalFrameVersion::ScalarSelections, row)
     } else if let Some(row) = encoded.strip_prefix(PROJECTED_COMPARE_FRAME_VERSION) {
         (NominalFrameVersion::ProjectedComparisons, row)

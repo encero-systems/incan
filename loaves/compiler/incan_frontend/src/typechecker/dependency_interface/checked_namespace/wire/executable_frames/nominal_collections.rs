@@ -21,6 +21,7 @@ pub(super) fn project_external_order(order: &ExternalUseOrder) -> Cell {
         ExternalUseOrder::OwnedClone => 3,
         ExternalUseOrder::ProjectedClone => 4,
         ExternalUseOrder::StaticWrite => 5,
+        ExternalUseOrder::StaticCollectionRead => 6,
     };
     tag.project()
 }
@@ -34,6 +35,7 @@ pub(super) fn restore_external_order(tag: Cell, version: NominalFrameVersion) ->
         3 => Ok(ExternalUseOrder::OwnedClone),
         4 if version.has_projected_clone() => Ok(ExternalUseOrder::ProjectedClone),
         5 if version.has_static_field_writes() => Ok(ExternalUseOrder::StaticWrite),
+        6 if version.has_static_collection_reads() => Ok(ExternalUseOrder::StaticCollectionRead),
         _ => Err("unknown namespace external effect order".into()),
     }
 }
@@ -53,6 +55,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::ClonePlace(_) => 9,
         CollectionCallKind::HashLiteral { .. } => 10,
         CollectionCallKind::SpreadLiteral { .. } => 38,
+        CollectionCallKind::Repeat(_) => 50,
         CollectionCallKind::Enumerate { .. } => 39,
         CollectionCallKind::IndexedFieldValue { returned: false, .. } => 40,
         CollectionCallKind::IndexedFieldValue { returned: true, .. } => 41,
@@ -180,7 +183,8 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     }
     if version.has_carrier_write() {
         let payload = match &call.kind {
-            CollectionCallKind::IndexedFieldValue { source: payload, .. }
+            CollectionCallKind::Repeat(Some(payload))
+            | CollectionCallKind::IndexedFieldValue { source: payload, .. }
             | CollectionCallKind::Enumerate { source: payload }
             | CollectionCallKind::CarrierWrite { payload, .. } => {
                 Cell::Some(Box::new(native_calls::project_native_operand(payload, version)))
@@ -499,6 +503,12 @@ pub(super) fn restore_collection_call(
                 CheckedSequenceBuiltin::Maximum
             },
         },
+        50 if version.has_static_collection_reads() => {
+            if payload.as_ref().is_some_and(|payload| payload.parameter != 0) {
+                return Err("invalid namespace list repeat operand".into());
+            }
+            CollectionCallKind::Repeat(payload.take())
+        }
         _ => return Err("unknown namespace list operation".into()),
     };
     if comparison_fields.is_some() {
@@ -558,6 +568,7 @@ pub(super) fn restore_collection_call(
         CollectionCallKind::Method(_)
             | CollectionCallKind::Read { .. }
             | CollectionCallKind::Concatenate { .. }
+            | CollectionCallKind::Repeat(_)
             | CollectionCallKind::CarrierRead(_)
             | CollectionCallKind::CarrierWrite { .. }
             | CollectionCallKind::SpreadLiteral { .. }

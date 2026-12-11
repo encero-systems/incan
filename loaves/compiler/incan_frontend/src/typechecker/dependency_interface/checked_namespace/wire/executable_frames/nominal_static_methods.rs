@@ -2,7 +2,8 @@
 
 use incan_semantics_core::{IncanType, SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    NominalFrameVersion, StaticAccessFacts, StaticFieldWriteFacts, StaticMethodFacts, StaticReceiverProjection,
+    NominalFrameVersion, StaticAccessFacts, StaticCollectionOperation, StaticCollectionReadFacts,
+    StaticFieldWriteFacts, StaticMethodFacts, StaticReceiverProjection,
 };
 
 use super::{Cell, Project, closure_sites, collections, native_calls, restore_identity};
@@ -35,7 +36,7 @@ pub(super) fn restore_static_method(value: Cell, version: NominalFrameVersion) -
     let projection = if version.has_static_projection() {
         match fields.pop().ok_or("missing namespace static receiver projection")? {
             Cell::None => None,
-            Cell::Some(projection) => Some(restore_projection(*projection, version)?),
+            Cell::Some(projection) => Some(restore_projection(*projection, version, false)?),
             _ => return Err("invalid namespace static receiver projection".into()),
         }
     } else {
@@ -84,7 +85,11 @@ fn project_projection(projection: &StaticReceiverProjection, version: NominalFra
 }
 
 /// Restore the guarded fields with the exact lexical branch path that names the native forwarder.
-fn restore_projection(value: Cell, version: NominalFrameVersion) -> Result<StaticReceiverProjection, String> {
+fn restore_projection(
+    value: Cell,
+    version: NominalFrameVersion,
+    accepts_whole: bool,
+) -> Result<StaticReceiverProjection, String> {
     let Cell::Tuple(fields) = value else {
         return Err("invalid namespace static receiver projection".into());
     };
@@ -95,7 +100,7 @@ fn restore_projection(value: Cell, version: NominalFrameVersion) -> Result<Stati
         return Err("invalid namespace static receiver projection source".into());
     };
     let fields = collections::restore_fields(fields)?;
-    if fields.is_empty() {
+    if fields.is_empty() && !accepts_whole {
         return Err("namespace static receiver projection has no selected field".into());
     }
     Ok(StaticReceiverProjection {
@@ -174,7 +179,76 @@ pub(super) fn restore_static_write(value: Cell, version: NominalFrameVersion) ->
     }
     Ok(StaticFieldWriteFacts {
         storage,
-        field: restore_projection(field, version)?,
+        field: restore_projection(field, version, false)?,
         operand,
+    })
+}
+
+/// Preserve a guarded collection operation and its checked receiver, inputs and destination.
+pub(super) fn project_static_collection_read(read: &StaticCollectionReadFacts, version: NominalFrameVersion) -> Cell {
+    let method = match read.operation {
+        StaticCollectionOperation::Membership => None,
+        StaticCollectionOperation::Dictionary(method) => {
+            Some(incan_lang::lang::surface::dict_methods::as_str(method).to_owned())
+        }
+    };
+    Cell::Tuple(vec![
+        project_static_access(&read.storage),
+        project_projection(&read.receiver, version),
+        method.project(),
+        read.arity.project(),
+        read.result.project(),
+        Cell::List(
+            read.operands
+                .iter()
+                .map(|operand| native_calls::project_native_operand(operand, version))
+                .collect(),
+        ),
+    ])
+}
+
+/// Admit only receiver selections that can forward the checked operation through their shared static guard.
+pub(super) fn restore_static_collection_read(
+    value: Cell,
+    version: NominalFrameVersion,
+) -> Result<StaticCollectionReadFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace guarded collection read".into());
+    };
+    let [access, receiver, method, arity, result, Cell::List(operands)]: [_; 6] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace guarded collection read fields")?
+    else {
+        return Err("invalid namespace guarded collection operands".into());
+    };
+    let storage = restore_static_access(access)?;
+    let method = Option::<String>::restore(method)?;
+    let operation = match method {
+        None => StaticCollectionOperation::Membership,
+        Some(method) => StaticCollectionOperation::Dictionary(
+            incan_lang::lang::surface::dict_methods::from_str(&method)
+                .ok_or("invalid namespace guarded dictionary method")?,
+        ),
+    };
+    let arity = usize::restore(arity)?;
+    let result = Option::<usize>::restore(result)?;
+    let operands = operands
+        .into_iter()
+        .map(|operand| native_calls::restore_native_operand(operand, version))
+        .collect::<Result<Vec<_>, _>>()?;
+    if storage.storage.kind != SemanticSourceTargetKind::Static
+        || !operation.accepts_arity(arity)
+        || operands.iter().any(|operand| operand.parameter >= arity)
+        || operands.windows(2).any(|pair| pair[0].parameter >= pair[1].parameter)
+    {
+        return Err("invalid namespace guarded collection selection".into());
+    }
+    Ok(StaticCollectionReadFacts {
+        storage,
+        receiver: restore_projection(receiver, version, true)?,
+        operation,
+        arity,
+        result,
+        operands,
     })
 }
