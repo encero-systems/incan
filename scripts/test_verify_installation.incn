@@ -79,7 +79,9 @@ def test_the_language_server_contract_runs_once_inside_the_installed_census() ->
     names = verification_phase_names(2)
     assert "lsp" not in names
     assert "census" in names
-    assert names == ["relocation", "oven", "rust-facets", "driver-integration", "census", "memory"]
+    assert names == [
+        "relocation", "oven", "rust-facets", "driver-integration", "census", "memory", "release-script-tests",
+    ]
     return Ok(None)
 
 
@@ -163,6 +165,10 @@ def test_every_installed_gate_starts_at_once_and_bounds_its_own_children() -> Re
     io_result(cause.write_bytes(mixed_endings.encode("utf-8")))?
     assert installed_verification_failure(run, failures) == aggregate + "\n" + mixed_endings
     assert installed_verification_failure(run, ["oven"]) == "installed verification phase failures: oven"
+    script_log = run.joinpath("phase-release-script-tests.log")
+    assert installed_verification_failure(run, ["release-script-tests"]) == (
+        f"installed verification phase failures: release-script-tests\nRelease-script test phase log: {script_log.0}"
+    )
     phase_log = run.joinpath("phase-census.log")
     fallback = aggregate + f"\nCensus phase log: {phase_log.0}"
     io_result(cause.write_bytes(b"\xff"))?

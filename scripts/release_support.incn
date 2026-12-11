@@ -120,8 +120,8 @@ pub model ReleaseTermination:
     """
     The release root, the confirmable identities of the processes observed under it, and any degraded census evidence.
 
-    The root is an unreaped child, so its pid and the group it leads stay the release's until it is reaped. Every other
-    member is signaled only while the kernel still reports its recorded start time for its pid.
+    Until the root is reaped, its pid and group stay the release's. Other processes are signaled only while the
+    kernel still reports the recorded identity of a member.
     """
 
     pub root: int
@@ -134,6 +134,7 @@ model ReleaseSignal:
 
     pid: int
     group: bool
+    group_only: bool = false
 
 
 @derive(Clone, Eq)
@@ -909,10 +910,12 @@ pub def release_process_census(
     census: Result[list[ProcessResource], str],
     identities: Result[Dict[int, ProcessIdentity], str],
     root: int,
+    include_group: bool = false,
 ) -> ReleaseTermination:
     """
     Record the root's observed tree with each member's start time. A descendant whose identity could not be read is not
-    recorded, and a failed probe keeps only the unreaped root's custody.
+    recorded, and a failed probe keeps only the unreaped root's custody. Include the root's process group when the
+    caller owns it and needs to find live members reparented after the root's exit.
     """
     match census:
         Err(message) => return ReleaseTermination(root=root, members=[], census_error=Some(message))
@@ -921,15 +924,18 @@ pub def release_process_census(
                 Err(message) => return ReleaseTermination(root=root, members=[], census_error=Some(message))
                 Ok(known) =>
                     mut members: list[ReleaseMember] = []
-                    for pid in release_process_tree(rows, root):
+                    mut roots = [root]
+                    if include_group:
+                        roots += [row.pid for row in rows if row.pid in known and known[row.pid].group == root]
+                    for pid in release_descendant_pids([(row.pid, row.parent) for row in rows], roots):
                         if pid in known:
                             members.append(ReleaseMember(pid=pid, started=known[pid].started))
                     return ReleaseTermination(root=root, members=members, census_error=None)
 
 
-pub def observe_release_processes(root: int) -> ReleaseTermination:
-    """Read both process probes now and record the root's observed tree."""
-    return release_process_census(process_table(), process_identities(), root)
+pub def observe_release_processes(root: int, include_group: bool = false) -> ReleaseTermination:
+    """Read both process probes and record the root's tree and any requested process-group members."""
+    return release_process_census(process_table(), process_identities(), root, include_group)
 
 
 pub def merge_release_terminations(known: ReleaseTermination, observed: ReleaseTermination) -> ReleaseTermination:
@@ -956,30 +962,37 @@ def terminate_release_process_tree(root: int) -> ReleaseTermination:
 def confirmed_signals(
     termination: Borrowed[ReleaseTermination],
     identities: Result[Dict[int, ProcessIdentity], str],
+    root_reaped: bool,
 ) -> list[ReleaseSignal]:
     """
-    The root always, by pid and group: it is unreaped, so neither can name another process yet. Every other member only
-    while its pid still names the recorded process, and its group only when that confirmed member leads it.
+    Signal the unreaped root by pid and group. After reap, only a confirmed member can establish ownership of its old
+    group. Signal other members by their recorded identity and their groups when they lead them.
     """
-    mut signals = [ReleaseSignal(pid=termination.root, group=true)]
+    mut signals: list[ReleaseSignal] = []
+    if not root_reaped:
+        signals.append(ReleaseSignal(pid=termination.root, group=true))
     match identities:
         # Without the process table no member is confirmed, and an unconfirmed pid may name another process by now.
         Err(_) => return signals
         Ok(known) =>
+            mut owns_group = false
             for member in termination.members:
                 if member.pid == termination.root or member.pid not in known:
                     continue
                 if known[member.pid].started == member.started:
+                    owns_group = owns_group or known[member.pid].group == termination.root
                     signals.append(ReleaseSignal(pid=member.pid, group=known[member.pid].group == member.pid))
+            if root_reaped and owns_group:
+                signals = [ReleaseSignal(pid=termination.root, group=true, group_only=true)] + signals
     return signals
 
 
-pub def signal_release_termination(termination: Borrowed[ReleaseTermination]) -> None:
+pub def signal_release_termination(termination: Borrowed[ReleaseTermination], root_reaped: bool = false) -> None:
     """Signal the root and every confirmed member, then escalate those the kernel still confirms."""
-    for target in confirmed_signals(termination, process_identities()):
+    for target in confirmed_signals(termination, process_identities(), root_reaped):
         signal_release_process(target, "TERM")
     sleep(Duration.from_millis(100))
-    for target in confirmed_signals(termination, process_identities()):
+    for target in confirmed_signals(termination, process_identities(), root_reaped):
         signal_release_process(target, "KILL")
 
 
@@ -988,13 +1001,14 @@ pub def stop_child_process_tree(
     observed: ReleaseTermination,
     name: str,
     spared: Result[list[int], str] = Ok([]),
+    root_reaped: bool = false,
 ) -> Result[None, str]:
     """Reap the child and stop confirmed descendants outside `spared`. An unknown exclusion leaves descendants alone."""
     root = int(child.borrow().id())
     termination = match spared:
-        Ok(protected) => unprotected_termination(observed, root, protected)
+        Ok(protected) => unprotected_termination(observed, root, protected, root_reaped)
         Err(message) => ReleaseTermination(root=root, members=[], census_error=Some(message))
-    signal_release_termination(termination)
+    signal_release_termination(termination, root_reaped)
     reap_error = match child.borrow_mut().wait():
         Ok(_) => None
         Err(error) => Some(f"cannot reap {name}: {error}")
@@ -1003,11 +1017,19 @@ pub def stop_child_process_tree(
     return Ok(None)
 
 
-def unprotected_termination(observed: ReleaseTermination, root: int, spared: list[int]) -> ReleaseTermination:
-    """Merge in the current process tree and exclude known protected processes and their descendants."""
-    merged = merge_release_terminations(observed, observe_release_processes(root))
-    kept = [member for member in merged.members if member.pid not in spared]
-    return ReleaseTermination(root=root, members=kept, census_error=merged.census_error)
+def unprotected_termination(
+    observed: ReleaseTermination, root: int, spared: list[int], root_reaped: bool,
+) -> ReleaseTermination:
+    """Refresh custody before reap and exclude known protected processes and their descendants."""
+    if root_reaped:
+        return exclude_residents(observed, spared)
+    return exclude_residents(merge_release_terminations(observed, observe_release_processes(root)), spared)
+
+
+def exclude_residents(observed: ReleaseTermination, spared: list[int]) -> ReleaseTermination:
+    """Keep confirmable member identities outside the resident scopes."""
+    kept = [member for member in observed.members if member.pid not in spared]
+    return ReleaseTermination(root=observed.root, members=kept, census_error=observed.census_error.clone())
 
 
 def signal_release_process(target: ReleaseSignal, signal: str) -> None:
@@ -1016,9 +1038,10 @@ def signal_release_process(target: ReleaseSignal, signal: str) -> None:
         mut group = Command.new("/bin/kill")
         group.arg(f"-{signal}").arg("--").arg(f"-{target.pid}")
         _ = group.status()
-    mut process = Command.new("/bin/kill")
-    process.arg(f"-{signal}").arg("--").arg(str(target.pid))
-    _ = process.status()
+    if not target.group_only:
+        mut process = Command.new("/bin/kill")
+        process.arg(f"-{signal}").arg("--").arg(str(target.pid))
+        _ = process.status()
 
 
 def surviving_members(termination: Borrowed[ReleaseTermination], known: Dict[int, ProcessIdentity]) -> list[int]:
@@ -1028,6 +1051,13 @@ def surviving_members(termination: Borrowed[ReleaseTermination], known: Dict[int
         if member.pid != termination.root and member.pid in known and known[member.pid].started == member.started:
             remaining.append(member.pid)
     return remaining
+
+
+pub def live_invocation_children(termination: ReleaseTermination, spared: list[int]) -> Result[list[str], str]:
+    """Name currently live, identity-confirmed children outside the release's resident scopes."""
+    remaining = surviving_members(termination, process_identities()?)
+    rows = process_table()?
+    return Ok([f"PID {row.pid} {row.name}" for row in rows if row.pid in remaining and row.pid not in spared])
 
 
 def require_release_processes_stopped(termination: Borrowed[ReleaseTermination]) -> Result[None, str]:

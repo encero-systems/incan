@@ -17,6 +17,7 @@ def test_a_stat_record_gives_its_group_and_start_time() -> Result[None, str]:
     assert identity_row("7", "7 (cut") is None
     assert identity_row("7", "7 (short) S 1 7") is None
     assert identity_row("7", "7 (bad) S 1 seven 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5") is None
+    assert identity_row("4242", stat.replace(") S ", ") Z ")) is None
     identities = parse_process_identities("4242 4200 98765\n")
     assert identities[4242].group == 4200 and identities[4242].started == "98765"
     return Ok(None)

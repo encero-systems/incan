@@ -62,6 +62,7 @@ from release_support import (
     ReleaseSpan,
     ReleaseTermination,
     ReleaseTrace,
+    live_invocation_children,
     merge_release_terminations,
     observe_release_processes,
     stop_child_process_tree,
@@ -119,6 +120,7 @@ pub model Invocation:
     pub log: Path
     # Explicit additions to this invocation's inherited environment.
     pub environment: Dict[str, str] = {}
+    pub remove_environment: list[str] = []
     # Each invocation's deadline starts at spawn, independent of other invocations or the inventory.
     pub timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
     pub name: str = ""
@@ -133,6 +135,8 @@ pub model Invocation:
     pub shared: list[str] = []
     # For a Loaf's own tests, the Loaf they build in place; empty for any other invocation.
     pub loaf: str = ""
+    # A private per-file scratch tree, retired at settlement. Live children outside resident scopes fail the file.
+    pub scratch: str = ""
 
 
 pub model Summary:
@@ -178,6 +182,14 @@ model Running:
     trace_span: Option[ReleaseSpan] = None
     # The stores and homes whose residents its end leaves running, as its invocation names them.
     shared: list[str] = []
+    scratch: str = ""
+
+
+model InvocationSettlement:
+    """Whether an exited test left live children and any failure that prevents further admission."""
+
+    leaked: bool
+    errors: list[str]
 
 
 model ActiveSettlement:
@@ -640,7 +652,7 @@ pub def log_name(position: int, source: Borrowed[Path]) -> str:
     return f"{number}-{source.stem()}.log"
 
 
-def listed_tests(directory: Path) -> Result[list[Path], str]:
+pub def listed_tests(directory: Path) -> Result[list[Path], str]:
     """The `test_*.incn` entries of `directory` in byte order, as a shell glob lists them."""
     if not directory.is_dir():
         return Ok([])
@@ -718,7 +730,7 @@ def run_pool(
     pool_started = Instant.now()
     guarded_memory = guarded_release_memory(host_memory())
     while len(waiting) > 0 or len(active) > 0:
-        settled = settle_active(active, ignored_prefix, trace)
+        settled = settle_active(oven, active, ignored_prefix, trace)
         for position in settled.failed:
             failed.append(position)
         if len(settled.errors) > 0:
@@ -747,12 +759,14 @@ def run_pool(
     return Ok(PoolOutcome(started=[index for index in range(len(planned)) if index not in waiting], failed=sorted(failed)))
 
 
-def settle_active(active: list[Running], ignored_prefix: int, trace: Option[ReleaseTrace]) -> ActiveSettlement:
+def settle_active(
+    oven: str, active: list[Running], ignored_prefix: int, trace: Option[ReleaseTrace],
+) -> ActiveSettlement:
     """Poll to a stable pass before admission, draining every owned tree after a failure or custody error."""
     mut running = active.clone()
     mut failed: list[int] = []
     while len(running) > 0:
-        polled = poll_active_once(running, ignored_prefix, trace)
+        polled = poll_active_once(oven, running, ignored_prefix, trace)
         for position in polled.failed:
             failed.append(position)
         if polled.stopped or len(polled.errors) > 0:
@@ -769,7 +783,9 @@ def settle_active(active: list[Running], ignored_prefix: int, trace: Option[Rele
     return ActiveSettlement(running=running, failed=failed, stopped=false, errors=[], completed=false)
 
 
-def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[ReleaseTrace]) -> ActiveSettlement:
+def poll_active_once(
+    oven: str, active: list[Running], ignored_prefix: int, trace: Option[ReleaseTrace],
+) -> ActiveSettlement:
     """Take one prompt status pass, retaining live custody and recording rather than short-circuiting cleanup errors."""
     mut running: list[Running] = []
     mut failed: list[int] = []
@@ -778,23 +794,23 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
     mut completed = false
     for item in active:
         if stopped:
-            errors += settle_invocation(item, trace, true, "cancelled", None)
+            errors += settle_invocation(oven, item, trace, true, "cancelled", None).errors
             completed = true
             continue
         match item.child.borrow_mut().try_wait():
             Err(error) =>
                 errors.append(f"cannot poll Oven test invocation {item.position}: {error}")
-                errors += settle_invocation(item, trace, true, "poll-error", None)
+                errors += settle_invocation(oven, item, trace, true, "poll-error", None).errors
                 stopped = true
                 completed = true
             Ok(Some(status)) =>
                 # The root has exited, so a probe now reaches nothing through it: the members observed stand.
                 succeeded = status.success()
-                termination_errors = match status.code():
-                    Some(code) => settle_invocation(item, trace, false, "exited", Some(int(code)))
-                    None => settle_invocation(item, trace, false, "signaled", None)
-                errors += termination_errors
-                if not succeeded:
+                ended = match status.code():
+                    Some(code) => settle_invocation(oven, item, trace, false, "exited", Some(int(code)))
+                    None => settle_invocation(oven, item, trace, false, "signaled", None)
+                errors += ended.errors
+                if not succeeded or ended.leaked:
                     failed.append(item.position)
                     if item.position >= ignored_prefix:
                         stopped = true
@@ -802,7 +818,7 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                 completed = true
             Ok(None) =>
                 if item.timeout_seconds > 0 and item.started.elapsed().as_secs() >= item.timeout_seconds:
-                    errors += settle_invocation(item, trace, true, "timeout", None)
+                    errors += settle_invocation(oven, item, trace, true, "timeout", None).errors
                     if let Err(message) = record_timeout(item):
                         errors.append(message)
                     failed.append(item.position)
@@ -830,10 +846,11 @@ def poll_active_once(active: list[Running], ignored_prefix: int, trace: Option[R
                             probed_ms=probed_ms,
                             trace_span=item.trace_span,
                             shared=item.shared,
+                            scratch=item.scratch,
                         ),
                     )
     if stopped or len(errors) > 0:
-        errors += stop_owned_children(running, trace)
+        errors += stop_owned_children(oven, running, trace)
         running = []
         stopped = true
     return ActiveSettlement(running=running, failed=failed, stopped=stopped, errors=errors, completed=completed)
@@ -893,12 +910,13 @@ def start_waiting(
                         worker=worker,
                         trace_span=span,
                         shared=planned[index].shared,
+                        scratch=planned[index].scratch,
                     ),
                 )
                 if len(errors) > 0:
                     break
     if len(errors) > 0:
-        errors += stop_owned_children(running, trace)
+        errors += stop_owned_children(oven, running, trace)
         running = []
     remaining = [index for index in waiting if index not in started]
     return Admission(active=running, waiting=remaining, errors=errors)
@@ -938,8 +956,9 @@ def begin_invocation_trace(
 
 
 def settle_invocation(
-    item: Borrowed[Running], trace: Option[ReleaseTrace], probe: bool, disposition: str, exit_code: Option[int],
-) -> list[str]:
+    oven: str, item: Running, trace: Option[ReleaseTrace], probe: bool, disposition: str,
+    exit_code: Option[int],
+) -> InvocationSettlement:
     """Record the root outcome and attempt custody cleanup even when writing the trace fails."""
     mut errors: list[str] = []
     if let (Some(selected), Some(span)) = (trace, item.trace_span):
@@ -949,12 +968,30 @@ def settle_invocation(
         match selected.finish(span, {"disposition": JsonValue.string(disposition), "exit_code": code}):
             Ok(_) => None
             Err(message) => errors.append(message)
-    custody = running_custody(item, probe)
+    mut custody = running_custody(item, probe)
+    # The owned process group can still hold children reparented before the first or last periodic probe.
+    if item.scratch != "":
+        custody = merge_release_terminations(custody, observe_release_processes(custody.root, true))
     # Residents stay under their owning step or home, with their records available for ordinary retirement.
     spared = spared_members(custody, item.shared)
-    if let Some(message) = stop_owned_child(item.child.clone(), custody, item.position, spared):
-        errors.append(message)
-    return errors
+    mut leaked = false
+    if item.scratch != "" and not probe:
+        match spared.and_then((pids) => live_invocation_children(custody, pids)):
+            Ok(children) =>
+                leaked = len(children) > 0
+                if leaked:
+                    message = f"{item.name} left child processes alive: {"; ".join(children)}; log: {item.log.0}"
+                    if let Err(failure) = append_invocation_issue(item.log, message):
+                        errors.append(failure)
+            Err(message) => errors.append(message)
+    root_reaped = item.scratch != "" and not probe
+    match stop_owned_child(item.child.clone(), custody, item.position, spared, root_reaped):
+        Some(message) => errors.append(message)
+        None =>
+            if item.scratch != "":
+                if let Err(message) = remove_resident_scratch(Path(oven), Path(item.scratch)):
+                    errors.append(message)
+    return InvocationSettlement(leaked=leaked, errors=errors)
 
 
 def record_timeout(item: Borrowed[Running]) -> Result[None, str]:
@@ -963,18 +1000,23 @@ def record_timeout(item: Borrowed[Running]) -> Result[None, str]:
     if name == "":
         name = item.log.stem()
     message = f"{TIMEOUT_LOG_PREFIX}{name} after {item.timeout_seconds}s; log: {item.log.0}"
+    return append_invocation_issue(item.log, message)
+
+
+def append_invocation_issue(path: Path, message: str) -> Result[None, str]:
+    """Retain a supervisor's diagnostic beside the command's own output."""
     write_stderr(message + "\n")
     mut options = OpenOptions.new()
     options.append(true)
-    mut log = options.open(item.log.0).map_err((error) => f"cannot open timeout log {item.log.0}: {error}")?
-    return log.write_all(("\n" + message + "\n").encode()).map_err((error) => f"cannot write timeout log: {error}")
+    mut log = options.open(path.0).map_err((error) => f"cannot open invocation log {path.0}: {error}")?
+    return log.write_all(("\n" + message + "\n").encode()).map_err((error) => f"cannot write invocation log: {error}")
 
 
-def stop_owned_children(active: list[Running], trace: Option[ReleaseTrace]) -> list[str]:
+def stop_owned_children(oven: str, active: list[Running], trace: Option[ReleaseTrace]) -> list[str]:
     """Attempt to stop every owned invocation, retaining all cleanup failures instead of abandoning later children."""
     mut errors: list[str] = []
     for item in active:
-        errors += settle_invocation(item, trace, true, "cancelled", None)
+        errors += settle_invocation(oven, item, trace, true, "cancelled", None).errors
     return errors
 
 
@@ -983,9 +1025,10 @@ def stop_owned_child(
     custody: ReleaseTermination,
     position: int,
     spared: Result[list[int], str],
+    root_reaped: bool,
 ) -> Option[str]:
     """Stop one owned process tree but `spared`, and convert its cleanup result into an accumulable diagnostic."""
-    match stop_child_process_tree(child, custody, f"Oven test invocation {position}", spared):
+    match stop_child_process_tree(child, custody, f"Oven test invocation {position}", spared, root_reaped):
         Ok(_) => return None
         Err(message) => return Some(message)
 
@@ -1032,6 +1075,8 @@ def start(oven: str, planned: Invocation, worker: str, observe_timing: bool) -> 
         command.current_dir(planned.directory)
     for name in sorted([name for name in planned.environment.keys()]):
         command.env(name, planned.environment[name])
+    for name in planned.remove_environment:
+        command.env_remove(name)
     if observe_timing:
         directory = planned.log.parent().joinpath(f"{planned.log.stem()}-trace")
         io_result(directory.mkdir(true, false))?

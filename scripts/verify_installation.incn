@@ -29,6 +29,7 @@ from oven_tests import (
     shared_memory,
 )
 from release_memory import guarded_release_memory
+from release_script_tests import GATE as RELEASE_SCRIPT_TESTS, ScriptTests
 from release_support import (
     FAMILIES,
     BaselineReport,
@@ -80,6 +81,7 @@ pub enum VerificationPhase(str):
     DriverIntegration = "driver-integration"
     Census = "census"
     Memory = "memory"
+    ReleaseScripts = "release-script-tests"
 
 
 pub model VerificationPhasePlan:
@@ -128,7 +130,7 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
 
     1. Select only shipped standard packages and check the pristine installation and shared Rust library.
     2. Audit relocation and run Oven, every Rust facet, direct-driver integration, the census (which builds
-       its own runner and checks the installed language server live), and memory.
+       its own runner and checks the installed language server live), memory, and the release-script tests.
     3. Preserve every committed PASS key, require the language-server case, and keep all per-phase evidence.
     """
     installation = prepare(output, jobs, timeout_seconds)?
@@ -232,8 +234,10 @@ pub def verification_invocations(
 
 
 pub def installed_verification_failure(run: Path, names: list[str]) -> str:
-    """Describe every failed phase and carry the original runner-build cause when Census refused."""
-    summary = "installed verification phase failures: " + ", ".join(names)
+    """Name every failed phase and locate the detailed script-test or Census refusal."""
+    mut summary = "installed verification phase failures: " + ", ".join(names)
+    if RELEASE_SCRIPT_TESTS in names:
+        summary += f"\nRelease-script test phase log: {run.joinpath("phase-" + RELEASE_SCRIPT_TESTS + ".log").0}"
     if "census" not in names:
         return summary
     if let Ok(reason) = read_census_runner_failure(run):
@@ -290,6 +294,9 @@ pub def verification_phase_plans(jobs: int) -> list[VerificationPhasePlan]:
             reservation=census_jobs(jobs) * CENSUS_WORKER_RESERVATION_BYTES,
         ),
         VerificationPhasePlan(phase=VerificationPhase.Memory, reservation=LOWERING_RESERVATION_BYTES),
+        VerificationPhasePlan(
+            phase=VerificationPhase.ReleaseScripts, reservation=workers * OVEN_PROJECT_RESERVATION_BYTES,
+        ),
     ]
 
 
@@ -356,6 +363,7 @@ def verification_phase_name(phase: VerificationPhase) -> str:
         VerificationPhase.DriverIntegration => return "driver-integration"
         VerificationPhase.Census => return "census"
         VerificationPhase.Memory => return "memory"
+        VerificationPhase.ReleaseScripts => return str(RELEASE_SCRIPT_TESTS)
 
 
 def run_phase(arguments: list[str]) -> Result[None, str]:
@@ -366,7 +374,7 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
     run = io_result(Path(arguments[PHASE_RUN_ARGUMENT]).resolve())?
     jobs = phase_positive(arguments[PHASE_JOBS_ARGUMENT], "jobs")?
     timeout_seconds = phase_positive(arguments[PHASE_TIMEOUT_ARGUMENT], "timeout")?
-    installation = phase_installation(run, jobs, timeout_seconds)?
+    installation = phase_installation(run, jobs, timeout_seconds, phase != VerificationPhase.ReleaseScripts)?
     started = Instant.now()
     trace = verification_release_trace()?
     name = verification_phase_name(phase)
@@ -404,11 +412,20 @@ def run_selected_phase(
             runner = build_census_runner(installation, trace)?
             _ = run_contracts(installation, runner)?
         VerificationPhase.Memory => measure_memory(installation)?
+        VerificationPhase.ReleaseScripts =>
+            gate = ScriptTests(
+                root=installation.root,
+                oven=installation.oven,
+                evidence=installation.run,
+                jobs=installation.jobs,
+                timeout_seconds=installation.timeout_seconds,
+            )
+            gate.run()?
     return Ok(None)
 
 
 def parse_verification_phase(text: str) -> Result[VerificationPhase, str]:
-    """Parse only the six internal verification phase spellings."""
+    """Resolve the stable internal name of one installed gate."""
     match text:
         "relocation" => return Ok(VerificationPhase.Relocation)
         "oven" => return Ok(VerificationPhase.Oven)
@@ -416,6 +433,7 @@ def parse_verification_phase(text: str) -> Result[VerificationPhase, str]:
         "driver-integration" => return Ok(VerificationPhase.DriverIntegration)
         "census" => return Ok(VerificationPhase.Census)
         "memory" => return Ok(VerificationPhase.Memory)
+        "release-script-tests" => return Ok(VerificationPhase.ReleaseScripts)
         _ => return Err(f"unknown verification phase `{text}`")
 
 
@@ -432,7 +450,7 @@ def phase_positive(text: str, name: str) -> Result[int, str]:
     return Ok(value)
 
 
-def phase_installation(run: Path, jobs: int, timeout_seconds: int) -> Result[Installation, str]:
+def phase_installation(run: Path, jobs: int, timeout_seconds: int, needs_lsp: bool) -> Result[Installation, str]:
     """Resolve the checkout from the directory the parent assigned to the pinned verifier process."""
     directory = io_result(Path(".").resolve())?
     root = repository_above(directory)?
@@ -442,8 +460,10 @@ def phase_installation(run: Path, jobs: int, timeout_seconds: int) -> Result[Ins
     home = io_result(Path(home_text).resolve())?
     oven = home.joinpath("bin/incan")
     lsp = Path(get_or("INCAN_LSP", home.joinpath("bin/incan-lsp").0))
-    if not oven.is_file() or not lsp.is_file():
-        return Err("the installed Oven and language server are required")
+    if not oven.is_file():
+        return Err("the installed Oven is required")
+    if needs_lsp and not lsp.is_file():
+        return Err("the installed language server is required")
     return Ok(
         Installation(root=root, home=home, oven=oven, lsp=lsp, run=run, jobs=jobs, timeout_seconds=timeout_seconds),
     )

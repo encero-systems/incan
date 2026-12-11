@@ -1,0 +1,151 @@
+"""Verify the exact release-script test inventory with the installed compiler."""
+
+from rust::std::env import temp_dir
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.resident_processes import remove_resident_scratch
+from check_support import io_result, make_directory, read, write
+from oven_tests import (
+    Invocation, PROJECT_RESERVATION_BYTES, file_lines, host_memory, listed_tests,
+    release_builder_bakery, run_all_failures, shared_memory,
+)
+from shared_residents import shared_places
+
+pub const INVENTORY: str = "release-script-tests.tsv"
+pub const GATE: str = "release-script-tests"
+
+
+pub model ScriptTests:
+    """Run the checkout's release-script tests through the selected installed command."""
+
+    pub root: Path
+    pub oven: Path
+    pub evidence: Path
+    pub jobs: int
+    pub timeout_seconds: int
+
+    pub def run(self) -> Result[None, str]:
+        """
+        1. Check both directions of the inventory before starting any command.
+        2. Run every listed file with bounded jobs, memory, process custody, and private scratch.
+        3. Keep the individual logs and file verdicts before refusing a failed inventory run.
+        """
+        # 1. Require one inventory entry and one prerequisite record for every test file.
+        scripts = self.root.joinpath("scripts")
+        sources = inventory(scripts)?
+        memory = shared_memory(host_memory())
+        if self.jobs < 1 or self.timeout_seconds < 1 or memory < 1:
+            return Err(f"{GATE}: positive jobs, per-file timeout and host memory budget are required")
+        logs = self.evidence.joinpath(GATE)
+        io_result(logs.mkdir(false, false))?
+
+        # 2. Per-file settlement drains the command and retires its scratch before admitting more work.
+        inherited = io_result(Path(str(temp_dir().display())).resolve())?
+        temporary = io_result(TemporaryDirectory.try_new_with("rt-", "", Some(inherited)))?
+        scratch = temporary.path()
+        planned = self.plan(sources, logs, scratch)?
+        _ = io_result(temporary.persist())?
+        failed = match run_all_failures(self.oven.0, planned, self.jobs, memory, len(planned)):
+            Ok(positions) => positions
+            Err(message) =>
+                return Err(f"{GATE}: {message}; logs: {logs.0}; scratch retained at {scratch.0}")
+
+        # 3. Write results in inventory order before propagating a test refusal.
+        written = retain_results(logs, planned, failed)
+        remove_resident_scratch(self.oven, scratch)?
+        return written
+
+    def plan(self, sources: list[Path], logs: Path, scratch: Path) -> Result[list[Invocation], str]:
+        """One installed compiler command, one test worker, one deadline and one scratch directory per test file."""
+        bakery = release_builder_bakery()
+        mut environment = {
+            "INCAN": self.oven.0,
+            "OVEN_ENGINE_BINARY": self.oven.0,
+            "INCAN_STDLIB": "",
+            "PATH": self.oven.parent().0 + ":" + get_or("PATH", ""),
+        }
+        if bakery != "":
+            environment["INCAN_BAKERY"] = bakery
+        shared = shared_places(get_or("INCAN_HOME", ""), bakery)
+        mut planned: list[Invocation] = []
+        for source in sources:
+            private = scratch.joinpath(str(len(planned)))
+            make_directory(private)?
+            mut selected = environment.clone()
+            selected["TMPDIR"] = private.0
+            selected["OVEN_TEST_SCRATCH"] = private.0
+            planned.append(
+                Invocation(
+                    arguments=["test", source.0, "--profile", "release", "--fail-on-empty", "-j", "1", "--nocapture"],
+                    directory=self.root.0,
+                    reservation=PROJECT_RESERVATION_BYTES,
+                    log=logs.joinpath(source.stem() + ".log"),
+                    environment=selected,
+                    # The files own their traces, and this outer pool applies the release memory guard.
+                    remove_environment=[
+                        "INCAN_RELEASE_TRACE_DIR", "INCAN_RELEASE_TRACE_PARENT",
+                        "INCAN_ENGINE_TRACE", "INCAN_NATIVE_TIMING", "INCAN_RELEASE_ARCHIVE", "RUSTC_BOOTSTRAP",
+                    ],
+                    timeout_seconds=self.timeout_seconds,
+                    name=source.name(),
+                    shared=shared + [private.0],
+                    scratch=private.0,
+                ),
+            )
+        return Ok(planned)
+
+
+def inventory(scripts: Path) -> Result[list[Path], str]:
+    """Check that the inventory covers exactly the test files present, with no duplicates or empty prerequisites."""
+    manifest = scripts.joinpath(INVENTORY)
+    declared = inventory_names(manifest)?
+    sources = listed_tests(scripts)?
+    present = [source.name() for source in sources if source.is_file()]
+    missing = [source for source in present if source not in declared]
+    stale = [source for source in declared if source not in present]
+    mut errors: list[str] = []
+    if len(missing) > 0:
+        errors.append("missing inventory entries for " + ", ".join(missing))
+    if len(stale) > 0:
+        errors.append("inventory entries name no test file: " + ", ".join(stale))
+    if len(errors) > 0:
+        return Err(f"{manifest.0}: {"; ".join(errors)}")
+    if len(present) == 0:
+        return Err(f"{manifest.0}: no release-script test files")
+    return Ok([source for source in sources if source.name() in present])
+
+
+def inventory_names(manifest: Path) -> Result[list[str], str]:
+    """Read the explicit file, shared, macOS and Linux columns of each unique inventory entry."""
+    mut names: list[str] = []
+    lines = file_lines(read(manifest)?)
+    for index in range(len(lines)):
+        text = lines[index]
+        if text.startswith("#"):
+            continue
+        fields = text.split("\t")
+        if len(fields) != 4 or len([field for field in fields if field.strip() == ""]) > 0:
+            return Err(f"{manifest.0}:{index + 1}: expected a test file and three host-prerequisite fields")
+        name = fields[0]
+        if name in names:
+            return Err(f"{manifest.0}:{index + 1}: duplicate inventory entry for {name}")
+        names.append(name)
+    return Ok(names)
+
+
+def retain_results(logs: Path, planned: list[Invocation], failed: list[int]) -> Result[None, str]:
+    """Keep PASS or FAIL and the corresponding log for every file this run settled."""
+    mut rows = "file\tresult\tlog\n"
+    for index in range(len(planned)):
+        item = planned[index]
+        verdict = match index in failed:
+            true => "FAIL"
+            false => "PASS"
+        rows += f"{item.name}\t{verdict}\t{item.log.name()}\n"
+    write(logs.joinpath("results.tsv"), rows)?
+    println(f"{GATE}: {len(planned) - len(failed)} files passed, {len(failed)} failed")
+    if len(failed) > 0:
+        paths = ", ".join([planned[index].log.0 for index in failed])
+        return Err(f"{GATE}: failed files, see logs: {paths}")
+    return Ok(None)

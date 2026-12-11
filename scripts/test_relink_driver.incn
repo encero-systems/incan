@@ -33,6 +33,7 @@ from relink_home import require_one_generation
 from relink_seed import native_sources_changed, select_seed_source
 from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
 from relink_test_rust import fixture_record_path, fixture_standard_abi, fixture_sysroot, selected_abi
+from release_residents import ReleaseResidents
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 
@@ -188,6 +189,14 @@ def test_release_driver_build_uses_the_readmitted_predecessor() -> Result[None, 
     mut manifest = json_result(JsonValue.parse(read(seed.joinpath("toolchain.json"))?))?
     _ = json_result(manifest.remove("compiler_records"))?
     # 2. Each probe checks the manifest and the driver selected by the ordinary build route.
+    residents = ReleaseResidents(
+        oven=root.joinpath("oven"), home=relink.compiler_home(), bakery=root.joinpath("bakery").0,
+    )
+    return residents.finish(exercise_handoff(relink, toolchain, manifest))
+
+
+def exercise_handoff(relink: Relink, toolchain: Path, manifest: JsonValue) -> Result[None, str]:
+    """Observe both admitted predecessors through builds in the same fixture compiler home."""
     for generation in ["stage", "candidate"]:
         require_handoff_driver(relink, toolchain, manifest, generation)?
     return Ok(None)
@@ -220,16 +229,17 @@ def require_handoff_driver(relink: Relink, toolchain: Path, manifest: JsonValue,
 const HANDOFF_BUILDER: str = """#!/bin/sh
 root=$(dirname "$0")
 if [ "$1" = --internal-readmit ]; then exec "$root/oven" "$@"; fi
-export HANDOFF_OBSERVATION="$root/used"
-OVEN_ENGINE_BINARY="$root/oven" "$root/oven" build "$root/probe.incn" --profile release || exit 1
+export INCAN_BAKERY="$root/bakery" OVEN_ENGINE_BINARY="$root/oven"
+"$root/oven" build "$root/probe.incn" --profile release || exit 1
 echo 'handoff probe built'
 exit 1
 """
 
 
 const HANDOFF_DRIVER: str = """#!/bin/sh
-if [ -n "$HANDOFF_OBSERVATION" ]; then printf '%s\n' GENERATION > "$HANDOFF_OBSERVATION"; fi
-exec "$(dirname "$0")/real-driver" "$@"
+root=$(dirname "$0")
+if [ "$1" = --resident ]; then printf '%s\n' GENERATION > "$root/used"; fi
+exec "$root/real-driver" "$@"
 """
 
 
@@ -673,7 +683,7 @@ def test_a_candidate_withdraws_its_seeds_providers_and_removes_no_standard_loaf(
 
 # Records each child a standard relink runs: the helper build reads its project's linked Loaves, the driver build the
 # candidate's own. The driver arm writes no driver, so the relink stops before it installs one.
-const RELINK_OBSERVER: str = """#!/usr/bin/ruby
+const RELINK_OBSERVER: str = """#!/usr/bin/env ruby
 require "fileutils"
 
 exit if ARGV == ["--internal-readmit"]
@@ -789,7 +799,7 @@ def observed_relink(repo: Path, lane: Path, home: Path, builder: Path, seed: str
 # The home's own Oven in a home relink. It builds the helper and a driver whose `--unit-schema` names DRIVER_SCHEMA and
 # whose identity check fails, so a relink that reaches the driver's installation stops there. It refuses to build this
 # tree's Oven, so a relink that needs it stops there. Each request is recorded with the sources it read.
-const HOME_OVEN_OBSERVER: str = """#!/usr/bin/ruby
+const HOME_OVEN_OBSERVER: str = """#!/usr/bin/env ruby
 require "fileutils"
 
 exit if ARGV == ["--internal-readmit"]
