@@ -326,6 +326,7 @@ impl FrameSelection<'_> {
                             intrinsics,
                             location(start),
                             native_owner,
+                            None,
                             &mut dependencies,
                         ),
                         DeclaredFrameInput::StaticAccess(access) => {
@@ -370,6 +371,7 @@ impl FrameSelection<'_> {
                                     intrinsics,
                                     location(start),
                                     native_owner,
+                                    None,
                                     &mut dependencies,
                                 )
                             } else {
@@ -466,7 +468,14 @@ impl FrameSelection<'_> {
                 self.declare_recorded_runtime(call, intrinsics, &location(call.start), &mut dependencies.externals)?;
             }
             for call in native {
-                self.declare_native_call(call, intrinsics, location(call.start), native_owner, dependencies)?;
+                self.declare_native_call(
+                    call,
+                    intrinsics,
+                    location(call.start),
+                    native_owner,
+                    Some(facts),
+                    dependencies,
+                )?;
             }
             dependencies
                 .externals
@@ -487,7 +496,14 @@ impl FrameSelection<'_> {
                 }
                 ExternalUseOrder::Native => {
                     let call = native.next().ok_or(mismatch)?;
-                    self.declare_native_call(call, intrinsics, location(call.start), native_owner, dependencies)?;
+                    self.declare_native_call(
+                        call,
+                        intrinsics,
+                        location(call.start),
+                        native_owner,
+                        Some(facts),
+                        dependencies,
+                    )?;
                 }
                 ExternalUseOrder::Collection => {
                     let call = list.next().ok_or(mismatch)?;
@@ -638,6 +654,7 @@ impl FrameSelection<'_> {
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
         native_owner: &str,
+        facts: Option<&FrameDemandFacts>,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         if call.uses_variant_operands() {
@@ -676,7 +693,7 @@ impl FrameSelection<'_> {
         {
             return Ok(());
         }
-        let Some(declaration) = self.metadata_call(call, intrinsics, span)? else {
+        let Some(declaration) = self.metadata_call(call, intrinsics, span, facts)? else {
             return Ok(());
         };
         crate::frame_native_operands::declare_native_operands(
@@ -754,6 +771,7 @@ impl FrameSelection<'_> {
         call: &NativeCallFacts,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
+        facts: Option<&FrameDemandFacts>,
     ) -> Result<Option<ExternalFunction>, String> {
         if let Some((policy, source)) = call.numeric_resize() {
             return crate::frame_resize::declare_resize(self, call, policy, source, intrinsics, &span).map(Some);
@@ -787,10 +805,7 @@ impl FrameSelection<'_> {
             return Ok(None);
         };
         // These ABIs require additional selections at the call's checked operand or trait boundary.
-        if !declaration.native_callable_parameters.is_empty()
-            || !declaration.type_parameters.is_empty()
-            || declaration.declaration_frame().is_some()
-        {
+        if !declaration.type_parameters.is_empty() || declaration.declaration_frame().is_some() {
             return Ok(None);
         }
         let resolve = |ty: &IncanType| {
@@ -809,15 +824,30 @@ impl FrameSelection<'_> {
         if matches!(return_type, PlanType::Future(_)) {
             return Ok(None);
         }
+        let parameters = declaration
+            .parameters
+            .iter()
+            .map(declared_type)
+            .collect::<Result<Vec<_>, _>>()?;
+        let type_arguments = arguments.iter().map(resolve).collect::<Result<Vec<_>, _>>()?;
+        if !declaration.native_callable_parameters.is_empty()
+            && !crate::native_callables::declares_pointer_callbacks(
+                self,
+                call,
+                declaration,
+                facts,
+                &parameters,
+                &type_arguments,
+                intrinsics,
+            )?
+        {
+            return Ok(None);
+        }
         Ok(Some(ExternalFunction {
             path: declaration.item.clone(),
-            parameters: declaration
-                .parameters
-                .iter()
-                .map(declared_type)
-                .collect::<Result<_, _>>()?,
+            parameters,
             return_type,
-            type_arguments: arguments.iter().map(resolve).collect::<Result<_, _>>()?,
+            type_arguments,
             span,
         }))
     }

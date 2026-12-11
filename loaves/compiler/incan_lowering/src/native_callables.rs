@@ -1,9 +1,13 @@
 //! Preserve checked callback environments in their exact native generic argument positions.
 
-use incan_mir_plan_native::PlanType;
+use incan_mir_plan_native::{EnumDeclaration, PlanType};
 use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, BoundArgument, LoafCallable};
 
+use internal_models_native::namespace_nominal_records::{FrameDemandFacts, NativeCallFacts};
+
 use crate::frame::Builder;
+use crate::frame_collection_uses::selected_field_type;
+use crate::function_frames::FrameSelection;
 use crate::generic_callables::argument_storage;
 
 /// Keep the environment representation chosen by checking at each native callback boundary.
@@ -42,6 +46,63 @@ pub fn native_callable_storage(
         generics[generic].clone_from(held);
     }
     Ok((inputs, generics))
+}
+
+/// Verify a metadata-selected callback uses its declared function-pointer ABI.
+pub(crate) fn declares_pointer_callbacks(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    declaration: &LoafCallable,
+    facts: Option<&FrameDemandFacts>,
+    parameters: &[PlanType],
+    type_arguments: &[PlanType],
+    intrinsics: &[EnumDeclaration],
+) -> Result<bool, String> {
+    let Some(facts) = facts else {
+        return Ok(false);
+    };
+    for positions in &declaration.native_callable_parameters {
+        let parameter = positions.parameter_slot;
+        let argument = facts.callable_arguments.iter().find(|argument| {
+            argument.target == call.target && argument.start == call.start && argument.slot == parameter
+        });
+        let Some(argument) = argument else {
+            return Ok(false);
+        };
+        let site = facts
+            .closures
+            .iter()
+            .find(|site| site.branches.is_empty() && site.statement == argument.source);
+        let Some(site) = site else {
+            return Ok(false);
+        };
+        if !site.captures.is_empty()
+            || site.requires_owned_environment()
+            || frame
+                .body
+                .callable_representation
+                .as_ref()
+                .is_some_and(|representation| {
+                    representation
+                        .closure_holding_locals
+                        .iter()
+                        .any(|local| local.index() == site.destination)
+                })
+        {
+            return Ok(false);
+        }
+        let source = selected_field_type(frame, site.destination, &[], intrinsics)?;
+        let Some(destination @ PlanType::FunctionPointer(signature)) = parameters.get(parameter) else {
+            return Ok(false);
+        };
+        if crate::closures::callable_signature(&source)? != *signature
+            || type_arguments.get(positions.type_argument_slot) != Some(destination)
+            || crate::statements::is_owned_callable(&source)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Lend the unchanged call signature of an owned environment.

@@ -60,26 +60,29 @@ impl Projection {
                 if !self.live.is_empty()
                     && let Callee::Function(CallableTarget::Named(target)) = callee
                     && target.builtin.is_none()
-                    && target.type_args.is_empty()
-                    && target.receiver_type.is_none()
                     && let Some(identity) = &target.canonical
                     && !has_defaulted_slots(&target.binding)
-                    && let Some(arguments) = target.binding.slot_arguments()
-                    && args.len() == arguments.len()
                 {
-                    for (element, bound) in args.iter().zip(arguments) {
-                        if let Some(Operand::Place(read)) = element.as_one()
-                            && read.place.projection.is_empty()
-                            && let Some(local) = read.place.local_id()
-                            && let Some(&source) = self.live.get(&local.index())
-                        {
-                            self.arguments.push(CallableArgumentFacts {
-                                statement: position,
-                                start: statement.span.start,
-                                target: identity.clone(),
-                                slot: bound.slot,
-                                source,
-                            });
+                    let rust = matches!(identity.origin, incan_semantics_core::SymbolOrigin::RustCrate(_));
+                    if rust || target.type_args.is_empty() && target.receiver_type.is_none() {
+                        let binding = target.binding.slot_arguments();
+                        if binding.is_some_and(|slots| args.len() == slots.len()) || rust && binding.is_none() {
+                            for (position_in_call, element) in args.iter().enumerate() {
+                                let slot = binding.map_or(position_in_call, |slots| slots[position_in_call].slot);
+                                if let Some(Operand::Place(read)) = element.as_one()
+                                    && read.place.projection.is_empty()
+                                    && let Some(local) = read.place.local_id()
+                                    && let Some(&source) = self.live.get(&local.index())
+                                {
+                                    self.arguments.push(CallableArgumentFacts {
+                                        statement: position,
+                                        start: statement.span.start,
+                                        target: identity.clone(),
+                                        slot,
+                                        source,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
