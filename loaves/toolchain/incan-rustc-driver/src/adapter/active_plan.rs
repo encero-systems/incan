@@ -142,6 +142,11 @@ pub(super) trait NativeBodySource: Send + Sync {
         Ok(None)
     }
 
+    /// Move any compact module admissions into the request's ordered publication.
+    fn take_plan_admissions(&self) -> Result<incan_lowering::PlanAdmissions, String> {
+        Ok(incan_lowering::PlanAdmissions::default())
+    }
+
     /// Claim one body for MIR conversion without retaining a source lock across rustc queries.
     fn claim(
         &self,

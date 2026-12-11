@@ -407,7 +407,7 @@ fn validate_event_role(role: &str, demand: &str) -> Result<(), String> {
 }
 
 /// Read an authenticated positioned event's native fingerprint while its product bytes remain in the parent page.
-pub(crate) fn projected_definition(
+pub fn projected_definition(
     view: &MappedView,
     module: &str,
     function: &str,

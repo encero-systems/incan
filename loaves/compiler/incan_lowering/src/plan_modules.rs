@@ -14,7 +14,8 @@ use incan_mir_plan_native::{
     PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleMember, PlanModuleReuse,
     PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE,
     WholeModuleAdmission, decode_plan_module, decode_plan_module_selection, encode_module_note,
-    encode_whole_module_admission, read_plan_module_directory, read_plan_module_reuse, write_module_placement,
+    encode_whole_module_admission, projected_definition, read_plan_module_directory, read_plan_module_reuse,
+    write_module_placement,
 };
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
@@ -338,6 +339,18 @@ impl ModulePage {
             i64::try_from(member.event.len()).ok()?,
         )?;
         Some(view)
+    }
+
+    /// Project one native fingerprint from the same authenticated backing as the admitted page directory.
+    pub(crate) fn definition(&self, function: &str) -> Result<AdmittedDefinition, String> {
+        let selected = self
+            .resident
+            .event(function)
+            .ok_or("positioned module omits a selected definition")?;
+        let view = self
+            .event_view(function)
+            .ok_or("positioned module definition has no authenticated backing")?;
+        projected_definition(&view, &self.module, function, &selected.symbol, &selected.key)
     }
 
     /// This request's page bytes, when they match the page's content digest.

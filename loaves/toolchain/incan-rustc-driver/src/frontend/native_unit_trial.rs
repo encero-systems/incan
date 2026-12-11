@@ -120,7 +120,7 @@ impl CheckedUnit<'_> {
         };
         let mut attempt =
             PreparedOrdinaryFrames::start(&program.modules, selected, i64::try_from(program.entry)?, kind)?;
-        let (frames, tables) = loop {
+        let (mut frames, tables) = loop {
             match attempt {
                 CheckedDeclarationAttempt::Ready(ready) => break *ready,
                 CheckedDeclarationAttempt::NeedsRuntime(continuation, requests) => {
@@ -139,6 +139,11 @@ impl CheckedUnit<'_> {
                 }
             }
         };
+        if self.kind == UnitKind::Program
+            && let Some(selection) = self.selection.take()
+        {
+            frames.select_plan_pages(selection, &tables)?;
+        }
         let published_unions = if program.manifest.is_some() {
             frames.published_unions()?
         } else {

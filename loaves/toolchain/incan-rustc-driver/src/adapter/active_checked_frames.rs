@@ -171,6 +171,15 @@ impl NativeBodySource for CheckedBodyProvider {
         self.pending.lock().map_err(|why| why.to_string())?.body_input(position)
     }
 
+    /// Preserve the same already settled module notes after either native driver placement.
+    fn take_plan_admissions(&self) -> Result<incan_lowering::PlanAdmissions, String> {
+        Ok(self
+            .pending
+            .lock()
+            .map_err(|why| why.to_string())?
+            .take_plan_admissions())
+    }
+
     /// Consume the selected owner, release checked storage, and verify its native declaration requirements.
     fn claim(
         &self,
@@ -178,6 +187,9 @@ impl NativeBodySource for CheckedBodyProvider {
         declarations: &DeclarationInputs<'_>,
     ) -> Result<Arc<PositionedFunction>, NativeBodyError> {
         let mut frames = self.pending.lock().map_err(|why| why.to_string())?;
+        if let Some(positioned) = frames.claim_positioned(position)? {
+            return Ok(positioned.share_body());
+        }
         let owner = frames.executable_owner(position);
         let (function, mut externals, instances, helpers) = frames
             .lower(
