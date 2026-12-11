@@ -267,15 +267,21 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                     visit(DeclaredFrameInput::Collection(read), start);
                 });
             }
-            if let Some(call) = crate::frame_collection_uses::checked_hash_literal(statement) {
+            if let Some(call) = crate::frame_literal_spreads::checked_spread_literal(statement)
+                .or_else(|| crate::frame_collection_uses::checked_hash_literal(statement))
+            {
                 visit(DeclaredFrameInput::Collection(call), start);
             }
             if let Some(constructor) = crate::frame_source_operands::checked_constructor_inputs(statement) {
                 visit(DeclaredFrameInput::Constructor(constructor), start);
             }
-            if let Some(list) =
-                crate::frame_collection_uses::checked_collection_call(body, statement, &storage.taking, &mut cursors)
-            {
+            if let Some(list) = crate::frame_collection_uses::checked_collection_call(
+                body,
+                statement,
+                &storage.taking,
+                &storage.polls,
+                &mut cursors,
+            ) {
                 visit(DeclaredFrameInput::Collection(list), start);
             }
             if let incan_semantics_core::body_ir::StatementKind::Call {

@@ -477,18 +477,8 @@ pub fn extend_collection(
     };
     let ty = builder.locals[table_position(destination.local)].ty.clone();
     let source_type = builder.locals[table_position(source_place.local)].ty.clone();
-    let mut operation = "extend";
-    let mut source_reference_type = collection_reference(&source_type, false);
-    if source_type != collection_owned(&ty) {
-        let PlanType::Set(leaf) = &ty else {
-            return Err("unsupported Body IR dictionary spread source".into());
-        };
-        if source_type != PlanType::List(leaf.clone(), 1) {
-            return Err("unsupported Body IR set constructor source".into());
-        }
-        operation = "extend_list";
-        source_reference_type = PlanType::ListRef(leaf.clone(), 1);
-    }
+    let (operation, declaration) = collection_extension(&ty, &source_type, span)?;
+    let source_reference_type = declaration.parameters[1].clone();
     let reference = temporary(builder, source_reference_type.clone(), span);
     builder.emit(plan_assign(
         reference.clone(),
@@ -497,16 +487,42 @@ pub fn extend_collection(
     ));
     let receiver = borrow_collection(builder, destination, true, span)?;
     let output = temporary(builder, PlanType::Unit, span);
-    collection_call(
+    emit_collection_declaration(
         builder,
         &ty,
         operation,
-        vec![collection_reference(&ty, true), source_reference_type],
-        PlanType::Unit,
+        declaration,
         vec![receiver, read_place(reference, false, span)],
         output,
         span,
     )?;
     drop_owned(builder, source_place.local, span);
     Ok(())
+}
+
+/// Declare a checked set or dictionary splice through the same borrowed source ABI as emission.
+pub(crate) fn collection_extension(
+    target: &PlanType,
+    source: &PlanType,
+    span: &SourceSpan,
+) -> Result<(&'static str, ExternalFunction), String> {
+    let (operation, reference) = if *source == collection_owned(target) {
+        ("extend", collection_reference(source, false))
+    } else {
+        let PlanType::Set(leaf) = target else {
+            return Err("unsupported Body IR dictionary spread source".into());
+        };
+        if *source != PlanType::List(leaf.clone(), 1) {
+            return Err("unsupported Body IR set constructor source".into());
+        }
+        ("extend_list", PlanType::ListRef(leaf.clone(), 1))
+    };
+    let declaration = collection_declaration(
+        target,
+        operation,
+        vec![collection_reference(target, true), reference],
+        PlanType::Unit,
+        span,
+    )?;
+    Ok((operation, declaration))
 }

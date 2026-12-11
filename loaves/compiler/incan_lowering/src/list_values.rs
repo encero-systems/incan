@@ -867,20 +867,32 @@ pub fn append_list_value(
     depth: i64,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let element = list_element(leaf, depth);
     let reference = list_borrow(builder, output.clone(), true, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
-    list_call(
+    emit_list_declaration(
         builder,
-        crate::builtins::APPEND_LIST,
-        element.clone(),
-        vec![PlanType::ListMutRef(leaf.clone(), depth), element],
-        PlanType::Unit,
+        append_list_declaration(leaf, depth, span),
         vec![reference, value],
         unit,
         span,
     );
     Ok(())
+}
+
+/// Declare one append against a list literal's exact element and exclusive vector carrier.
+pub(crate) fn append_list_declaration(
+    leaf: &ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    let element = list_element(leaf, depth);
+    list_declaration(
+        crate::builtins::APPEND_LIST,
+        element.clone(),
+        vec![PlanType::ListMutRef(leaf.clone(), depth), element],
+        PlanType::Unit,
+        span,
+    )
 }
 
 /// Freeze a list literal: build the list, then keep it for the program as the frozen list's storage.
@@ -893,24 +905,35 @@ pub fn frozen_list_assignment(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, &target);
-    let snapshot = frozen_list_snapshot_type(&ty)?;
-    let values = temporary(builder, snapshot.clone(), span);
+    let declaration = freeze_list_declaration(&ty, span)?;
+    let values = temporary(builder, declaration.parameters[0].clone(), span);
     list_assignment(builder, values.clone(), value, span)?;
-    let PlanType::FrozenCollection(_, elements) = &ty else {
-        return Err("unsupported Body IR frozen list assignment".into());
-    };
-    instantiated_external_call(
+    emit_instantiated_external(
         builder,
-        "incan_native_runtime::freeze_list",
-        elements.clone(),
-        vec![snapshot],
-        ty.clone(),
+        declaration,
         vec![read_place(values.clone(), true, span)],
         target,
-        span,
     )?;
     forget_owned(builder, values.local);
     Ok(())
+}
+
+/// Declare the transfer of an owned list into the frozen result's program storage.
+pub(crate) fn freeze_list_declaration(
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<incan_mir_plan_native::ExternalFunction, String> {
+    let snapshot = frozen_list_snapshot_type(ty)?;
+    let PlanType::FrozenCollection(_, elements) = &ty else {
+        return Err("unsupported Body IR frozen list assignment".into());
+    };
+    Ok(incan_mir_plan_native::ExternalFunction {
+        path: "incan_native_runtime::freeze_list".to_owned(),
+        type_arguments: elements.clone(),
+        parameters: vec![snapshot],
+        return_type: ty.clone(),
+        span: span.clone(),
+    })
 }
 
 /// Append a `*source` spread to a list literal at its written position.
@@ -945,8 +968,24 @@ fn splice_list_spread(
     let target = list_borrow(builder, output.clone(), true, span)?;
     let reference = list_borrow(builder, place, false, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
-    list_call(
+    emit_list_declaration(
         builder,
+        extend_list_declaration(leaf, depth, span),
+        vec![target, reference],
+        unit,
+        span,
+    );
+    drop_owned(builder, local, span);
+    Ok(())
+}
+
+/// Declare a list splice using the independent checked source after it becomes owned.
+pub(crate) fn extend_list_declaration(
+    leaf: &ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    list_declaration(
         "extend_list",
         list_element(leaf, depth),
         vec![
@@ -954,12 +993,8 @@ fn splice_list_spread(
             PlanType::ListRef(leaf.clone(), depth),
         ],
         PlanType::Unit,
-        vec![target, reference],
-        unit,
         span,
-    );
-    drop_owned(builder, local, span);
-    Ok(())
+    )
 }
 
 /// Select a spread source that is a whole tuple local; every other source splices as a list.

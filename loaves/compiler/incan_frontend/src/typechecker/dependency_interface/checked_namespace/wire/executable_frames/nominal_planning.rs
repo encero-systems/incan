@@ -24,6 +24,9 @@ use collections::{project_collection_call, project_external_order, restore_colle
 mod native_calls;
 use native_calls::{project_native_call, restore_native_call};
 
+#[path = "nominal_spread_entries.rs"]
+mod spread_entries;
+
 #[path = "nominal_static_methods.rs"]
 mod static_methods;
 use static_methods::{project_static_method, restore_static_method};
@@ -40,6 +43,13 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame.demands.collection_calls.iter().any(|call| {
+            matches!(call.kind, CollectionCallKind::SpreadLiteral { .. })
+                || matches!(&call.kind, CollectionCallKind::StoreField { fields, .. } if fields.is_empty())
+        })
+    }) {
+        NominalFrameVersion::AggregateSpread
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .static_methods
@@ -374,6 +384,8 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
                     inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
                 || matches!(call.kind, CollectionCallKind::Compare { right, .. } if invalid(right))
+                || matches!(&call.kind, CollectionCallKind::SpreadLiteral { entries, .. }
+                    if entries.iter().flat_map(|entry| entry.operands()).any(invalid_operand))
                 || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. } if invalid_operand(payload))
                 || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
                     matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot)))

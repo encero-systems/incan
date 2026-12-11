@@ -39,6 +39,7 @@ pub(crate) fn checked_collection_call<'a>(
     body: &Body,
     statement: &'a Statement,
     taking: &[i64],
+    polls: &[i64],
     cursors: &mut BTreeMap<usize, &'a Place>,
 ) -> Option<CollectionCallFacts> {
     let (local, kind, text_literal) = match &statement.kind {
@@ -150,7 +151,7 @@ pub(crate) fn checked_collection_call<'a>(
         StatementKind::Assign {
             place,
             rvalue: Rvalue::Use(input),
-        } if !place.projection.is_empty() => {
+        } if !place.projection.is_empty() || copies_whole_collection(body, place, input, polls) => {
             let value = checked_text_input(input);
             if value == CheckedTextInput::Other {
                 return None;
@@ -237,6 +238,30 @@ pub(crate) fn is_text_cursor(body: &Body, slot: usize) -> bool {
         };
         *ty == incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str)
     })
+}
+
+/// Retain a whole collection assignment only when the checked source may require its own storage.
+fn copies_whole_collection(body: &Body, place: &Place, input: &Operand, polls: &[i64]) -> bool {
+    let (Some(local), Operand::Place(read)) = (place.local_id(), input) else {
+        return false;
+    };
+    let Some(source) = read.place.local_id() else {
+        return false;
+    };
+    if !read.place.projection.is_empty() || polls.contains(&(plan_index(local.index()) + 1)) {
+        return false;
+    }
+    let owns_collection = body.locals.get(local.index()).is_some_and(|local| {
+        [CollectionTypeId::List, CollectionTypeId::Dict, CollectionTypeId::Set]
+            .into_iter()
+            .any(|collection| local.ty.collection_arguments(collection).is_some())
+    });
+    owns_collection
+        && match read.fact {
+            OwnershipFact::Clone | OwnershipFact::Borrow => true,
+            OwnershipFact::Move => body.params.iter().any(|parameter| parameter.local == source),
+            _ => false,
+        }
 }
 
 /// Retain the checked provenance of a whole local or a literal that an owned text destination can copy.
@@ -363,6 +388,12 @@ pub(crate) fn declare_collection_call(
         }
         _ => {}
     }
+    if let CollectionCallKind::SpreadLiteral { fields, entries } = &call.kind {
+        let output = selected_field_type(frame, call.local, fields, intrinsics)?;
+        return crate::frame_literal_spreads::declare_literal(
+            frame, output, entries, intrinsics, span, externals, effects,
+        );
+    }
     if let CollectionCallKind::CarrierRead(read) = &call.kind {
         return crate::frame_carrier_methods::declare_carrier_read(
             frame, call.local, read, intrinsics, span, externals,
@@ -419,7 +450,11 @@ pub(crate) fn declare_collection_call(
     | CollectionCallKind::StoreField { fields, .. }
     | CollectionCallKind::WriteIndex { fields, .. } = &call.kind
     {
-        let native = if fields.is_empty() && matches!(call.kind, CollectionCallKind::Length(_)) {
+        let native = if fields.is_empty()
+            && matches!(
+                call.kind,
+                CollectionCallKind::Length(_) | CollectionCallKind::StoreField { .. }
+            ) {
             selected_storage_type(frame, call.local, native)?
         } else {
             native

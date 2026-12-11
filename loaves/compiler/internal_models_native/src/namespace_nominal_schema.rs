@@ -55,11 +55,16 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
         "list<tuple<tuple<u64,option<u64>,boolean>,option<tuple<u64,option<u64>,boolean>>>>>>,list<u64>",
     );
-    let method_tail = if selected.has_carrier_write() {
+    let mut method_tail = if selected.has_carrier_write() {
         format!(",option<{projected_operand}>")
     } else {
         String::new()
     };
+    if selected.has_aggregate_spread() {
+        method_tail.push_str(&format!(
+            ",list<tuple<u64,option<{projected_operand}>,option<{projected_operand}>>>"
+        ));
+    }
     let method_access = format!(
         concat!(
             "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
@@ -173,8 +178,10 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::TypedRuntime
         | NominalFrameVersion::CarrierWrite
         | NominalFrameVersion::ProjectedClone
-        | NominalFrameVersion::StaticProjection => (
+        | NominalFrameVersion::StaticProjection
+        | NominalFrameVersion::AggregateSpread => (
             match selected {
+                NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",
                 NominalFrameVersion::StaticProjection => "incan.compiler.namespace-nominal-frames/33",
                 NominalFrameVersion::ProjectedClone => "incan.compiler.namespace-nominal-frames/32",
                 NominalFrameVersion::CarrierWrite => "incan.compiler.namespace-nominal-frames/31",

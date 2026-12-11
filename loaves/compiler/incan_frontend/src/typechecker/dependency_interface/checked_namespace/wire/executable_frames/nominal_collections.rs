@@ -9,7 +9,7 @@ use internal_models_native::namespace_nominal_records::{
     ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion, OwnedCloneFacts, OwnedCloneKind,
 };
 
-use super::{Cell, Project, native_calls, restore_identity};
+use super::{Cell, Project, native_calls, restore_identity, spread_entries};
 
 /// Encode which independently stored declaration follows in checked evaluation order.
 pub(super) fn project_external_order(order: &ExternalUseOrder) -> Cell {
@@ -49,6 +49,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::SliceCursor { .. } => 8,
         CollectionCallKind::ClonePlace(_) => 9,
         CollectionCallKind::HashLiteral { .. } => 10,
+        CollectionCallKind::SpreadLiteral { .. } => 38,
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
         CollectionCallKind::Method(ref method) => match method.method {
@@ -107,6 +108,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::DictionaryDefault(fields)
             | CollectionCallKind::ClonePlace(fields)
             | CollectionCallKind::HashLiteral { fields, .. }
+            | CollectionCallKind::SpreadLiteral { fields, .. }
             | CollectionCallKind::StoreField { fields, .. }
             | CollectionCallKind::BorrowedCursor { fields, .. }
             | CollectionCallKind::Read { fields, .. }
@@ -181,6 +183,13 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         };
         row.push(payload);
     }
+    if version.has_aggregate_spread() {
+        let entries = match &call.kind {
+            CollectionCallKind::SpreadLiteral { entries, .. } => entries.as_slice(),
+            _ => &[],
+        };
+        row.push(spread_entries::project(entries, version));
+    }
     Cell::Tuple(row)
 }
 
@@ -191,6 +200,11 @@ pub(super) fn restore_collection_call(
 ) -> Result<CollectionCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
+    };
+    let mut entries = if version.has_aggregate_spread() {
+        spread_entries::restore(fields.pop().ok_or("missing namespace spread entries")?, version)?
+    } else {
+        Vec::new()
     };
     let mut payload = if version.has_carrier_write() {
         match fields.pop().ok_or("missing namespace carrier write field")? {
@@ -258,12 +272,12 @@ pub(super) fn restore_collection_call(
                 .map(restore_text_inputs)
                 .collect::<Result<_, _>>()?,
         },
-        11 if version.has_collection_access() && !selectors.is_empty() => {
+        11 if version.has_collection_access() && (!selectors.is_empty() || version.has_aggregate_spread()) => {
             let [entry] = std::mem::take(&mut inputs)
                 .try_into()
                 .map_err(|_| "invalid collection field store arity")?;
             let (value, extra) = restore_text_inputs(entry)?;
-            if extra.is_some() {
+            if extra.is_some() || (selectors.is_empty() && !matches!(value, CheckedTextInput::Local { .. })) {
                 return Err("unexpected second collection field input".into());
             }
             CollectionCallKind::StoreField {
@@ -382,6 +396,20 @@ pub(super) fn restore_collection_call(
                 payload,
             }
         }
+        38 if version.has_aggregate_spread() => {
+            if !entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    internal_models_native::namespace_nominal_records::CheckedLiteralEntry::Spread(_)
+                )
+            }) {
+                return Err("namespace aggregate splice is missing its spread".into());
+            }
+            CollectionCallKind::SpreadLiteral {
+                fields: std::mem::take(&mut selectors),
+                entries: std::mem::take(&mut entries),
+            }
+        }
         _ => return Err("unknown namespace list operation".into()),
     };
     if !selectors.is_empty() {
@@ -392,6 +420,9 @@ pub(super) fn restore_collection_call(
     }
     if !inputs.is_empty() {
         return Err("unexpected indexed collection write inputs".into());
+    }
+    if !entries.is_empty() {
+        return Err("unexpected namespace aggregate spread entries".into());
     }
     if payload.is_some() {
         return Err("unexpected namespace carrier write payload".into());
@@ -437,6 +468,7 @@ pub(super) fn restore_collection_call(
             | CollectionCallKind::Concatenate { .. }
             | CollectionCallKind::CarrierRead(_)
             | CollectionCallKind::CarrierWrite { .. }
+            | CollectionCallKind::SpreadLiteral { .. }
             | CollectionCallKind::Compare { .. }
             | CollectionCallKind::SequenceBuiltin { .. }
             | CollectionCallKind::FrozenSnapshot

@@ -69,6 +69,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    return (value // divisor) + (value % divisor)\n\n",
         "pub def exact_remainder(value: u16, divisor: u16) -> u16:\n    return value % divisor\n\n",
         "pub def fraction_power(base: float, exponent: int) -> float:\n    return base ** exponent\n\n",
+        "pub def spread_list(values: List[int]) -> List[int]:\n    return [1, *values, 2]\n\n",
+        "pub def spread_set(values: List[int]) -> Set[int]:\n    return set(values)\n\n",
+        "pub def spread_dict(values: Dict[int, bool]) -> Dict[int, bool]:\n    return {1: True, **values}\n\n",
         "pub def retain_snapshot(items: List[Snapshot]) -> Snapshot:\n",
         "    for owned_snapshot in items:\n        return owned_snapshot\n    return Snapshot(values=[])\n\n",
         "pub def result_list(flags: List[bool]) -> Result[List[bool], str]:\n    return Ok(flags)\n\n",
@@ -214,6 +217,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "incan_std_primitives::num::py_mod_i64",
         "incan_native_runtime::py_mod_u16",
         "f64::powf",
+        "incan_native_runtime::extend_list",
+        "incan_native_runtime::extend_list_set",
+        "incan_native_runtime::extend_dict",
     ] {
         let expected = placed
             .externals
@@ -222,7 +228,12 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             .ok_or_else(|| format!("fixture did not lower {path}"))?;
         assert!(
             tables.externals.contains(expected),
-            "missing checked declaration for {path}"
+            "missing checked declaration {expected:?}; selected declarations for the same path: {:?}",
+            tables
+                .externals
+                .iter()
+                .filter(|external| external.path == path)
+                .collect::<Vec<_>>(),
         );
     }
     let indexed_method_read = placed

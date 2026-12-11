@@ -56,6 +56,7 @@ const TYPED_RUNTIME_FRAME_VERSION: &[u8] = b"NSNT\x1e";
 const CARRIER_WRITE_FRAME_VERSION: &[u8] = b"NSNT\x1f";
 const PROJECTED_CLONE_FRAME_VERSION: &[u8] = b"NSNT\x20";
 const STATIC_PROJECTION_FRAME_VERSION: &[u8] = b"NSNT\x21";
+const AGGREGATE_SPREAD_FRAME_VERSION: &[u8] = b"NSNT\x22";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -387,7 +388,14 @@ pub enum CollectionCallKind {
         /// Checked text inputs in literal entry order. A set has only the first input in each entry.
         entries: Vec<(CheckedTextInput, Option<CheckedTextInput>)>,
     },
-    /// Store an operand in a checked field, owning the collection or text that field holds.
+    /// One list, set or dictionary literal with a checked spread in its ordered entries.
+    SpreadLiteral {
+        /// Checked destination projection of the literal.
+        fields: Vec<FrameFieldRead>,
+        /// The written elements, pairs and splices in evaluation order.
+        entries: Vec<CheckedLiteralEntry>,
+    },
+    /// Store an operand in a checked field or an owned whole collection slot.
     StoreField {
         /// Checked destination projection.
         fields: Vec<FrameFieldRead>,
@@ -453,6 +461,28 @@ pub enum CarrierWriteVariant {
     Ok,
     /// A failed Result value.
     Err,
+}
+
+/// A typed literal input that can select ownership effects before its collection stores it.
+#[derive(Debug, PartialEq)]
+pub enum CheckedLiteralEntry {
+    /// One list or set element with its checked preparation, when needed.
+    Value(Option<NativeOperandFacts>),
+    /// A dictionary key and value in evaluation order.
+    Pair([Option<NativeOperandFacts>; 2]),
+    /// A separately evaluated source to splice into the literal.
+    Spread(Option<NativeOperandFacts>),
+}
+
+impl CheckedLiteralEntry {
+    /// Lend the retained operand facts in written order to the frame's slot validator.
+    pub fn operands(&self) -> impl Iterator<Item = &NativeOperandFacts> {
+        let operands: &[Option<NativeOperandFacts>] = match self {
+            Self::Value(value) | Self::Spread(value) => std::slice::from_ref(value),
+            Self::Pair(pair) => pair,
+        };
+        operands.iter().filter_map(Option::as_ref)
+    }
 }
 
 /// One eager carrier read, preserving its receiver storage and optional fallback.
@@ -671,6 +701,8 @@ pub enum NominalFrameVersion {
     ProjectedClone,
     /// Additionally admits native forwarders for checked static field methods.
     StaticProjection,
+    /// Additionally admits ordered aggregate spreads and independent copies into whole collection slots.
+    AggregateSpread,
 }
 
 impl NominalFrameVersion {
@@ -810,6 +842,11 @@ impl NominalFrameVersion {
     /// Whether a checked static method may select a field and its lexical forwarder site.
     pub fn has_static_projection(self) -> bool {
         self >= Self::StaticProjection
+    }
+
+    /// Whether the row can select an ordered splice or an independent whole-collection copy.
+    pub fn has_aggregate_spread(self) -> bool {
+        self >= Self::AggregateSpread
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
@@ -1083,6 +1120,15 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked static field methods",
             )
         });
+        static AGGREGATE_SPREAD_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::AggregateSpread));
+        static AGGREGATE_SPREAD_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &AGGREGATE_SPREAD_DESCRIPTIONS,
+                "namespace nominal frames with checked aggregate spreads",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1114,6 +1160,7 @@ impl NominalFrameVersion {
             Self::CarrierWrite => (&CARRIER_WRITE_DESCRIPTIONS, &CARRIER_WRITE_READER),
             Self::ProjectedClone => (&PROJECTED_CLONE_DESCRIPTIONS, &PROJECTED_CLONE_READER),
             Self::StaticProjection => (&STATIC_PROJECTION_DESCRIPTIONS, &STATIC_PROJECTION_READER),
+            Self::AggregateSpread => (&AGGREGATE_SPREAD_DESCRIPTIONS, &AGGREGATE_SPREAD_READER),
         }
     }
 
@@ -1150,6 +1197,7 @@ impl NominalFrameVersion {
             Self::CarrierWrite => CARRIER_WRITE_FRAME_VERSION,
             Self::ProjectedClone => PROJECTED_CLONE_FRAME_VERSION,
             Self::StaticProjection => STATIC_PROJECTION_FRAME_VERSION,
+            Self::AggregateSpread => AGGREGATE_SPREAD_FRAME_VERSION,
         }
     }
 }
@@ -1170,7 +1218,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_PROJECTION_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(AGGREGATE_SPREAD_FRAME_VERSION) {
+        (NominalFrameVersion::AggregateSpread, row)
+    } else if let Some(row) = encoded.strip_prefix(STATIC_PROJECTION_FRAME_VERSION) {
         (NominalFrameVersion::StaticProjection, row)
     } else if let Some(row) = encoded.strip_prefix(PROJECTED_CLONE_FRAME_VERSION) {
         (NominalFrameVersion::ProjectedClone, row)
