@@ -439,16 +439,21 @@ def native_search_inputs(
 
 def own_facet_archive(unit: UnitDescription, locations: LoafLocations, path: Path) -> Result[bool, str]:
     """Identify the exact own archive named by the prepared unit."""
+    # The 0.6.0-dev.14 seed builds Oven, and its installed `Path` is not comparable, so compare the paths' text.
     for native in unit.externs:
-        if native.name == unit.own_rust_facade and locations.physical(Path(native.path))? == locations.physical(path)?:
+        if (
+            native.name == unit.own_rust_facade
+            and locations.physical(Path(native.path))?.0 == locations.physical(path)?.0
+        ):
             return Ok(true)
     return Ok(false)
 
 
 def own_facet_search(unit: UnitDescription, locations: LoafLocations, path: Path) -> Result[bool, str]:
     """Normalize only the search directory that belongs to the unit's own admitted artifact."""
+    # The 0.6.0-dev.14 seed builds Oven, and its installed `Path` is not comparable, so compare the paths' text.
     for native in unit.externs:
-        if native.name == unit.own_rust_facade and locations.physical(Path(native.path).parent())? == path:
+        if native.name == unit.own_rust_facade and locations.physical(Path(native.path).parent())?.0 == path.0:
             return Ok(true)
     return Ok(false)
 

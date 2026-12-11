@@ -29,22 +29,24 @@ pub model ReleaseResidents:
         """Use the same Bakery override the release's build children inherit."""
         return ReleaseResidents(oven=oven, home=home, bakery=get_or("INCAN_BAKERY", ""))
 
-    pub def finish[T](self, outcome: Result[T, str]) -> Result[T, str]:
+    pub def finish[T](self, outcome: Result[T, str], phase_bakeries: list[Path] = []) -> Result[T, str]:
         """Retire the phase's residents even on refusal and preserve both failures if retirement also fails."""
-        match self.retire():
+        match self.retire(phase_bakeries):
             Ok(_) => return outcome
             Err(message) =>
                 match outcome:
                     Ok(_) => return Err(message)
                     Err(reason) => return Err(reason + "\n" + message)
 
-    pub def retire(self) -> Result[None, str]:
+    pub def retire(self, phase_bakeries: list[Path] = []) -> Result[None, str]:
         """
         1. Find the phase's Bakeries and ask Oven to stop their engines and withdraw the home's compiler sockets.
         2. Wait for the process census to clear, refusing with the home and each remaining process if it does not.
         """
         # 1. A private installation also owns the stores its executable served in nested verification.
-        scope = ResidentScope.locate(self).map_err((error) => f"cannot locate residents of {self.home.0}: {error}")?
+        scope = ResidentScope.locate(self, phase_bakeries).map_err(
+            (error) => f"cannot locate residents of {self.home.0}: {error}",
+        )?
         mut failures: list[str] = []
         for bakery in scope.bakeries:
             if bakery in scope.stores and not Path(bakery).is_dir():
@@ -71,7 +73,7 @@ model ResidentScope:
     ovens: list[str]
 
     @staticmethod
-    def locate(residents: ReleaseResidents) -> Result[ResidentScope, str]:
+    def locate(residents: ReleaseResidents, phase_bakeries: list[Path]) -> Result[ResidentScope, str]:
         """Resolve the Bakery selection and collect any nested stores of the private installed executable."""
         home = io_result(residents.home.resolve())?
         oven = residents.oven
@@ -85,6 +87,11 @@ model ResidentScope:
             named => Path(named)
         if path.exists():
             stores.append(io_result(path.resolve())?.0)
+        for bakery in phase_bakeries:
+            physical = io_result(bakery.resolve())?.0
+            if physical not in stores:
+                stores.append(physical)
+                bakeries.append(physical)
         for bakery in nested_stores(residents, home)?:
             if bakery not in stores:
                 stores.append(bakery)

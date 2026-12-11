@@ -143,3 +143,13 @@ pub def environment_value(name: str) -> Result[Option[str], str]:
 pub def get_or(name: str, default: str) -> str:
     """Read an optional text setting with the foreground command's default behavior."""
     return environment_value(name).unwrap_or(None).unwrap_or(default)
+
+
+pub def seed_driver_selected() -> bool:
+    """
+    Whether a release still selects the driver its seed installed; the release names that seed's home while it does.
+
+    The 0.6.0-dev.14 seed's driver predates parts of what this Oven sends a driver, so the callers that ask keep the
+    form dev.14 reads while it is selected. From dev.16 on, once the dev.15 bundle is the seed, this question goes.
+    """
+    return get_or("SELFBUILD_SEED_DRIVER_HOME", "") != ""
