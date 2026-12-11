@@ -13,7 +13,7 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::builtin_methods::lower_generator_member;
-use crate::builtins::list_call;
+use crate::builtins::{list_call, list_declaration};
 use crate::call_arguments::call_argument_operand;
 use crate::callable_calls::lower_callable_result;
 use crate::calls::instantiated_external_call;
@@ -744,17 +744,22 @@ fn list_length(
 ) -> Result<(), String> {
     let (leaf, depth) = require_list_shape(&value_type(builder, &reference)?, "unsupported Body IR len on non-list")?;
     let output = call_destination(builder, destination, PlanType::Int, span)?;
-    list_call(
-        builder,
+    let declared = list_length_declaration(leaf, depth, span);
+    let callee = CalleeKind::Instantiated(declared.path.clone(), declared.type_arguments.clone());
+    builder.externals.push(declared);
+    terminate_call(builder, callee, vec![reference], output, span);
+    Ok(())
+}
+
+/// Select the length ABI from the exact list element representation and its shared input.
+pub(crate) fn list_length_declaration(leaf: ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
+    list_declaration(
         "length_list",
         list_element(&leaf, depth),
         vec![PlanType::ListRef(leaf, depth)],
         PlanType::Int,
-        vec![reference],
-        output,
         span,
-    );
-    Ok(())
+    )
 }
 
 /// Borrow both operands for native PartialEq, retaining haystack-first order and explicit negation.
