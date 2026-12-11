@@ -15,7 +15,7 @@ from bakery_roots import register_root
 from files import make_directory
 from observation import trace
 from rust_build import BuiltUnit
-from rust_macro_compiler import MACRO_COMPILER_RECEIPT
+from rust_macro_files import macro_receipt_name
 from rust_freshness import has_macro_grant
 from unit_freshness import Key
 from unit_freshness import fingerprint
@@ -75,7 +75,7 @@ pub def view_prior_evidence(
                 None => false
             if fact.identity != identity or fact.name != name or fact.kind != "rust binary" or len(fact.reaches) != 0:
                 return Err(f"bakery {identity[:12]}: invalid binary evidence identity for {name}")
-            receipt = fact_member(fact, f"{binary}.{MACRO_COMPILER_RECEIPT}")
+            receipt = fact_member(fact, f"{binary}.{macro_receipt_name()}")
             expected = match receipt:
                 Some(_) => 3
                 None => 2
@@ -94,7 +94,7 @@ pub def baked_rust(
     match find(store, identity)?:
         None => return Ok(false)
         Some(fact) =>
-            if requires_macro_receipt and fact_member(fact, MACRO_COMPILER_RECEIPT) is None:
+            if requires_macro_receipt and fact_member(fact, macro_receipt_name()) is None:
                 return Err(f"{name}: governed Rust product has no procedural macro compiler receipt")
             register_root(store, project, name, [identity])?
             view_directory(store, fact, directory)?
@@ -150,7 +150,7 @@ pub def macro_library_evidence(directory: Path, key: Key, producer: Path) -> Res
     """Seal the original governed compiler receipt beside the Rust producer proof."""
     if not has_macro_grant(key):
         return Ok([producer])
-    receipt = directory.joinpath(MACRO_COMPILER_RECEIPT)
+    receipt = directory.joinpath(macro_receipt_name())
     if not receipt.is_file():
         return Err(f"{directory.0}: governed Rust producer has no procedural macro compiler receipt")
     return Ok([producer, receipt])

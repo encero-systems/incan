@@ -19,7 +19,7 @@ from rust_freshness import (
 )
 from rust_library_identity import rust_library_producer_key
 from rust_library_items import publish_rust_graph
-from rust_macro_compiler import MACRO_COMPILER_RECEIPT
+from rust_macro_files import macro_receipt_name
 from rust_manifest import RustFacet
 from rust_publisher_inputs import publisher_paths
 from toolchain import Toolchain
@@ -69,7 +69,7 @@ pub def compile_rust_producer(
     graph_arguments = ["--rust-compile-codegraph", pending.0, facet.project] + scope + session + [
         "--sysroot", toolchain.sysroot,
     ] + incremental + materialized_arguments(invocation, identified)
-    receipt = output.joinpath(MACRO_COMPILER_RECEIPT)
+    receipt = output.joinpath(macro_receipt_name())
     invoke_rustc(
         toolchain.driver, graph_arguments, environment, false, declared.crate_name, Some(toolchain), Some(receipt),
     )?

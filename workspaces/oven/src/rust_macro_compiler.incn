@@ -18,9 +18,6 @@ from scratch import scratch_directory
 from toolchain import Toolchain, load_toolchain
 from unit_freshness import fingerprint
 
-pub const MACRO_COMPILER_RECEIPT: str = "macro-compiler.json"
-
-
 pub def capture_rust_compiler(
     mut command: BorrowedMut[Command], program: str, arguments: list[str], environment: Dict[str, str],
     unit: str, selected: Option[Toolchain] = None, extra_reads: list[str] = [], receipt_path: Option[Path] = None,

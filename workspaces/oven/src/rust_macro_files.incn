@@ -1,7 +1,12 @@
-"""Validate Loaf-owned paths declared as procedural macro inputs."""
+"""Name procedural macro evidence and validate the Loaf's declared file inputs."""
 
 from std.fs import Path
 from source_archive_codec import path_problem
+
+
+pub def macro_receipt_name() -> str:
+    """The compiler receipt member retained beside a selected macro product."""
+    return "macro-compiler.json"
 
 
 pub def checked_macro_inputs(project: Path, names: list[str]) -> Result[list[str], str]:

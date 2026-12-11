@@ -18,7 +18,7 @@ from observation import trace, trace_boundary
 from publication import place
 from unit_freshness import Key, fingerprint
 from rust_freshness import has_macro_grant
-from rust_macro_compiler import MACRO_COMPILER_RECEIPT
+from rust_macro_files import macro_receipt_name
 from rust_freshness import compilation_observations, dependency_arguments, inputs_unchanged, library_key
 from rust_freshness import relocate_dependencies
 from rust_bakery import claim_rust, rust_claim, rust_store, rust_unit_name, view_prior_evidence
@@ -157,7 +157,7 @@ pub def compile_binary(
         unstable,
         name,
         toolchain,
-        Some(staged.joinpath(f"{output_name}.{MACRO_COMPILER_RECEIPT}")),
+        Some(staged.joinpath(f"{output_name}.{macro_receipt_name()}")),
     )?
     trace_boundary(f"rust-binary.{output_name}.emitted-linked")
     normalize_release_executable(staged_binary, request.profile)?
@@ -169,7 +169,7 @@ pub def compile_binary(
         staged_dependencies, observations, Some(Path(facet.project)), arguments,
     )?:
         return Err(f"Rust producer inputs changed while compiling {name}")
-    receipt = staged.joinpath(f"{output_name}.{MACRO_COMPILER_RECEIPT}")
+    receipt = staged.joinpath(f"{output_name}.{macro_receipt_name()}")
     if current.refusal != "":
         if receipt.is_file():
             place(receipt, directory.joinpath(receipt.name()))?
@@ -216,7 +216,7 @@ def view_baked_binary(
     match find(store, key.digest)?:
         None => return Ok(None)
         Some(fact) =>
-            if has_macro_grant(key) and fact_member(fact, f"{output_name}.{MACRO_COMPILER_RECEIPT}") is None:
+            if has_macro_grant(key) and fact_member(fact, f"{output_name}.{macro_receipt_name()}") is None:
                 return Err(f"{name}: governed Rust binary has no procedural macro compiler receipt")
             register_root(store, project, rust_unit_name("binary", output_name, ""), [key.digest])?
             result = view_binary(store, fact, output_name, directory, key.provenance, execute)?
@@ -242,7 +242,7 @@ def view_binary(
     view(store, fact, output, launch, Some(origins))?
     dependencies = f"{output}.d"
     view(store, fact, dependencies, directory.joinpath(dependencies), Some(origins))?
-    receipt = f"{output}.{MACRO_COMPILER_RECEIPT}"
+    receipt = f"{output}.{macro_receipt_name()}"
     if fact_member(fact, receipt) is not None:
         view(store, fact, receipt, directory.joinpath(receipt))?
     return Ok(BuiltBinary(view=binary.0, launch=launch.0))

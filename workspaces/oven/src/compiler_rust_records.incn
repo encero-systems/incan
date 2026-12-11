@@ -26,7 +26,8 @@ from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_r
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
 from rust_freshness import recorded_sources
-from rust_macro_compiler import MACRO_COMPILER_RECEIPT, capture_selected_macro_compiler
+from rust_macro_compiler import capture_selected_macro_compiler
+from rust_macro_files import macro_receipt_name
 from rust_macro_inputs import MacroArtifacts, declared_macro_inputs, macro_artifacts
 from rust_target import decoded
 from toolchain import Toolchain
@@ -271,7 +272,7 @@ def capture_record_extractor(
         reads = unit_compiler_reads(unit, toolchain, description)?
         return capture_selected_macro_compiler(
             command, toolchain.driver, ["--out-dir", staged.0], settings, project, unit.package,
-            toolchain, selection, reads, Some(staged.joinpath(MACRO_COMPILER_RECEIPT)),
+            toolchain, selection, reads, Some(staged.joinpath(macro_receipt_name())),
         )
     return capture_compiler(command).map_err((error) => f"cannot prepare Rust records: {error}")
 

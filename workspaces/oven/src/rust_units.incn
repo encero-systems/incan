@@ -38,7 +38,7 @@ from toolchain import NativeCrate, Toolchain
 from unit_freshness import Key, artifact_identity, fingerprint, record, reusable, staleness
 from rust_freshness import RELAXED_MACRO_REFUSAL, has_macro_grant
 from unit_publication import record_payload
-from rust_macro_compiler import MACRO_COMPILER_RECEIPT
+from rust_macro_files import macro_receipt_name
 from rust_freshness import (
     compilation_observations,
     graph_arguments,
@@ -1056,7 +1056,7 @@ def refresh_baked_rust_graph(
     )?
     if native.refusal != "" or not portable_reusable(directory, native, prior_outputs)?:
         return Ok(None)
-    if has_macro_grant(native) and not directory.joinpath(MACRO_COMPILER_RECEIPT).is_file():
+    if has_macro_grant(native) and not directory.joinpath(macro_receipt_name()).is_file():
         return Ok(None)
 
     written = retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, native)?

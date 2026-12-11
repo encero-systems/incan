@@ -3,7 +3,8 @@
 from rust::std::process import Command
 from std.fs import Path
 from core_process import CompilerOutput, capture_compiler
-from rust_macro_compiler import MACRO_COMPILER_RECEIPT, capture_rust_compiler
+from rust_macro_compiler import capture_rust_compiler
+from rust_macro_files import macro_receipt_name
 from rust_macro_inputs import macro_artifacts
 from rust_manifest import RustFacet, package_environment
 from target_selection import cross_target
@@ -35,7 +36,7 @@ pub def capture_mixed_compiler(
             settings = package_environment(unit.project_root, selected, selected.crate_name)
             return capture_rust_compiler(
                 command, toolchain.driver, flags, settings, unit.package, Some(toolchain), extra_reads=reads,
-                receipt_path=Some(output.parent().joinpath(MACRO_COMPILER_RECEIPT)),
+                receipt_path=Some(output.parent().joinpath(macro_receipt_name())),
                 unit_driver=true,
             )
     return capture_compiler(command).map_err((error) => str(error))
