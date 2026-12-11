@@ -39,6 +39,8 @@ pub enum LibraryDeclarationKind {
     Const,
     Static,
     MadePrivateType,
+    /// A native trait implementation referenced by its trait and self type.
+    TraitImplementation,
 }
 
 use LibraryDeclarationKind::{
@@ -68,7 +70,7 @@ pub struct LibraryDeclarationRow {
 }
 
 /// Stable model slots used by the declaration set's storage profiles.
-pub const LIBRARY_DECLARATION_KINDS: [LibraryDeclarationKind; 12] = [
+pub const LIBRARY_DECLARATION_KINDS: [LibraryDeclarationKind; 13] = [
     Alias,
     Partial,
     Model,
@@ -81,6 +83,7 @@ pub const LIBRARY_DECLARATION_KINDS: [LibraryDeclarationKind; 12] = [
     Const,
     Static,
     MadePrivateType,
+    LibraryDeclarationKind::TraitImplementation,
 ];
 
 impl LibraryDeclarationKind {
@@ -114,6 +117,7 @@ impl LibraryDeclarationKind {
             Const => "const",
             Static => "static",
             MadePrivateType => "made-private-type",
+            Self::TraitImplementation => "trait-implementation",
         }
     }
 }

@@ -27,8 +27,9 @@ from rust_library_identity import rust_library_producer_key
 from unadmitted_rust import RustInputKind, UnadmittedReason, UnadmittedRust, input_kind
 from json_fields import required_items, required_text, string_value
 from toolchain import NativeCrate, Toolchain
-from unit import GRAPH_RUST_RECORDS, UnitDescription
+from unit import UnitDescription
 from unit_compiler import crate_name, write_unit
+from unit_reading import selected_rust_cache
 from unit_transport import read_unit_document
 from rust_build import selected_toolchain
 from view_lock import read_existing_view_lock
@@ -274,7 +275,7 @@ def admitted_record_set(unit: UnitDescription) -> Result[Option[str], str]:
         document = match read_unit_document(Path(entry)):
             Ok(value) => value
             Err(_) => continue
-        if let Ok(cache) = required_text(document, GRAPH_RUST_RECORDS):
+        if let Ok(Some(cache)) = selected_rust_cache(document):
             if required_text(document, "search_index").unwrap_or("") == selected.search_index:
                 if selected.extra_bindings(document)? is not None:
                     return Ok(Some(cache))

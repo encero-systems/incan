@@ -1,11 +1,15 @@
 """Store admitted sealed-set membership and revisions as typed records in a local bakery."""
 
+from std.io import BytesIO
+from std.primitives.crumb.budget import Budget as CrumbFrameBudget
 from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.framing import Reader as CrumbFrameReader
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import (
     decode_graph_field, decode_graph_row, encode_graph_row, integer as signed, items, number, text, tuple_items,
 )
+from record_pages import PAGE_ROWS, PageLane, encode_pages
 from sealed_set_types import (
     ENTRY_EXTERNAL_PART,
     ENTRY_KEY_PART,
@@ -31,6 +35,8 @@ from sealed_set_types import (
 
 const ENVELOPE: bytes = b"sealen\x00"
 const RECEIPT: bytes = b"sealrc\x00"
+const RECEIPT_PAGE: bytes = b"sealpg\x00"
+const CRUMB_FRAME_HEADER_BYTES: int = 7
 const STRINGS: str = "list<string>"
 const PROFILE: str = "tuple<string,string,string>"
 const MEMBER: str = "tuple<string,string,string,list<string>,list<string>,list<tuple<string,string,string,string>>>"
@@ -45,6 +51,9 @@ const RECEIPT_PRODUCER_FIELD: int = 6
 const RECEIPT_PROFILE_FIELD: int = 7
 const RECEIPT_RECEIPT_FIELD: int = 8
 const RECEIPT_ROOT_FIELD: int = 9
+const PAGE_ENTRIES_FIELD: int = 0
+const PAGE_OBJECTS_FIELD: int = 1
+const PAGE_NUMBER_FIELD: int = 2
 
 
 def envelope_description() -> Description:
@@ -61,7 +70,7 @@ def envelope_description() -> Description:
 
 
 def receipt_description() -> Description:
-    """Describe the verified membership and transport identifiers retained for a sealed set."""
+    """Describe the sealed receipt header. Earlier single-frame receipts also carry their members in this row."""
     return model_description(RECEIPT, "incan.sealed.receipt/1", [
         ModelField(identity=b"deps__", name="set_dependencies", storage=STRINGS),
         ModelField(identity=b"entrie", name="entries", storage=f"list<{MEMBER}>"),
@@ -73,6 +82,15 @@ def receipt_description() -> Description:
         ModelField(identity=b"profil", name="profile", storage=PROFILE),
         ModelField(identity=b"receip", name="receipt", storage="string"),
         ModelField(identity=b"setroo", name="transport_root", storage="string"),
+    ])
+
+
+def receipt_page_description() -> Description:
+    """Name an ordered portion of the verified entries and objects without repeating the receipt metadata."""
+    return model_description(RECEIPT_PAGE, "incan.sealed.receipt.page/1", [
+        ModelField(identity=b"entrie", name="entries", storage=f"list<{MEMBER}>"),
+        ModelField(identity=b"files_", name="objects", storage="list<tuple<string,i64>>"),
+        ModelField(identity=b"number", name="page_number", storage="i64"),
     ])
 
 
@@ -125,26 +143,90 @@ def member(item: Entry) -> Value:
 
 
 pub def local_receipt(root: str, supplied: VerifiedSet) -> Result[bytes, str]:
-    """Retain the complete verified membership and object inventory independently of the transport serialization."""
-    spec = supplied.spec.clone()
-    return encode_graph_row(RECEIPT, receipt_description(), [
+    """Store the receipt metadata once and write the two ordered membership lanes in bounded Crumb rows."""
+    spec: Borrowed[SetSpec] = supplied.spec
+    header = encode_graph_row(RECEIPT, receipt_description(), [
         required_value(b"deps__", strings(spec.dependencies)),
-        required_value(b"entrie", Value.List([member(item) for item in supplied.entries])),
+        required_value(b"entrie", Value.List([])),
         required_value(b"index_", Value.Text(supplied.index)), required_value(b"namesp", strings(spec.namespaces)),
-        required_value(b"object", Value.List([Value.Tuple([Value.Text(item.digest), signed(item.length)]) for item in supplied.objects])),
-        required_value(b"origin", Value.Text(spec.origin)), required_value(b"produc", Value.Text(spec.producer)),
-        required_value(b"profil", profile_value(spec.profile)), required_value(b"receip", Value.Text(spec.receipt)),
+        required_value(b"object", Value.List([])),
+        required_value(b"origin", Value.Text(spec.origin.clone())),
+        required_value(b"produc", Value.Text(spec.producer.clone())),
+        required_value(b"profil", profile_value(spec.profile)),
+        required_value(b"receip", Value.Text(spec.receipt.clone())),
         required_value(b"setroo", Value.Text(root)),
-    ])
+    ])?
+    lanes = [
+        PageLane(identity=b"entrie", rows=[member(item) for item in supplied.entries]),
+        PageLane(identity=b"files_", rows=[
+            Value.Tuple([Value.Text(item.digest), signed(item.length)]) for item in supplied.objects
+        ]),
+    ]
+    output = BytesIO()
+    _ = output.write_bytes(header).map_err((error) => error.message())?
+    for page in encode_pages(root, RECEIPT_PAGE, receipt_page_description(), lanes)?:
+        _ = output.write_bytes(page).map_err((error) => error.message())?
+    return Ok(output.getvalue())
+
+
+def frame_end(data: bytes, offset: int) -> Result[int, str]:
+    """Select one complete standard Crumb envelope without copying the remainder of the receipt."""
+    start = offset + CRUMB_FRAME_HEADER_BYTES
+    if start > len(data) or data[offset:start] != b"CRMB\x01\x01\x00":
+        return Err("invalid sealed receipt frame header")
+    mut reader = CrumbFrameReader.from_bytes(data[start:min([start + 10, len(data)])])
+    mut budget = CrumbFrameBudget.create(10, 10, 1).map_err((error) => error.message())?
+    length = reader.read_length(budget).map_err((error) => error.message())?
+    amount: int = match length.try_resize[int]():
+        Some(size) => size
+        None => return Err("invalid sealed receipt frame length")
+    body = start + reader.position()
+    if amount > len(data) - body:
+        return Err("truncated sealed receipt frame")
+    return Ok(body + amount)
 
 
 pub def read_local_receipt(root: str, data: bytes) -> Result[VerifiedSet, str]:
     """Reconstruct the exact admitted facts used to authenticate the portable set root."""
-    f = decode_graph_row(data, RECEIPT, receipt_description(), 10)?
+    mut offset = frame_end(data, 0)?
+    f = decode_graph_row(data[:offset], RECEIPT, receipt_description(), 10)?
     if text(f[RECEIPT_ROOT_FIELD].value)? != root:
         return Err("sealed receipt names another transport root")
+    mut entries = read_members(f[RECEIPT_ENTRIES_FIELD].value)?
+    mut objects = read_objects(f[RECEIPT_OBJECTS_FIELD].value)?
+    description = receipt_page_description()
+    mut ordinal = 0
+    while offset < len(data):
+        end = frame_end(data, offset)?
+        page = decode_graph_row(data[offset:end], RECEIPT_PAGE, description, 3)?
+        if number(page[PAGE_NUMBER_FIELD].value)? != ordinal:
+            return Err("sealed receipt pages are out of order")
+        members = read_members(page[PAGE_ENTRIES_FIELD].value)?
+        contents = read_objects(page[PAGE_OBJECTS_FIELD].value)?
+        width = max([len(members), len(contents)])
+        if width == 0 or width > PAGE_ROWS:
+            return Err("invalid sealed receipt page membership")
+        entries.extend(members)
+        objects.extend(contents)
+        offset = end
+        ordinal += 1
+    contract = tuple_items(f[RECEIPT_PROFILE_FIELD].value, 3)?
+    profile = Profile(
+        identity=text(contract[PROFILE_IDENTITY_PART])?, schema=text(contract[PROFILE_SCHEMA_PART])?,
+        codec=text(contract[PROFILE_CODEC_PART])?,
+    )
+    spec = SetSpec(profile=profile, origin=text(f[RECEIPT_ORIGIN_FIELD].value)?,
+        producer=text(f[RECEIPT_PRODUCER_FIELD].value)?, receipt=text(f[RECEIPT_RECEIPT_FIELD].value)?,
+        namespaces=read_strings(f[RECEIPT_NAMESPACES_FIELD].value)?,
+        dependencies=read_strings(f[RECEIPT_DEPENDENCIES_FIELD].value)?, records=[item.record for item in entries])
+    index = text(f[RECEIPT_INDEX_FIELD].value)?
+    return Ok(VerifiedSet(spec=spec, entries=entries, objects=objects, index=index, document=b""))
+
+
+def read_members(value: Value) -> Result[list[Entry], str]:
+    """Restore one bounded lane of selected revisions, including their original reference order."""
     mut entries: list[Entry] = []
-    for item in items(f[RECEIPT_ENTRIES_FIELD].value)?:
+    for item in items(value)?:
         values = tuple_items(item, 6)?
         mut external: list[ExternalReference] = []
         for reference in items(values[ENTRY_EXTERNAL_PART])?:
@@ -160,21 +242,16 @@ pub def read_local_receipt(root: str, data: bytes) -> Result[VerifiedSet, str]:
             external=external,
         )
         entries.append(Entry(record=record, value=text(values[ENTRY_VALUE_PART])?))
+    return Ok(entries)
+
+
+def read_objects(value: Value) -> Result[list[Object], str]:
+    """Restore the exact declared content lengths from one receipt lane."""
     mut objects: list[Object] = []
-    for object_value in items(f[RECEIPT_OBJECTS_FIELD].value)?:
+    for object_value in items(value)?:
         parts = tuple_items(object_value, 2)?
         length = number(parts[1])?
         if length < 0:
             return Err("negative sealed object length")
         objects.append(Object(digest=text(parts[0])?, length=length))
-    contract = tuple_items(f[RECEIPT_PROFILE_FIELD].value, 3)?
-    profile = Profile(
-        identity=text(contract[PROFILE_IDENTITY_PART])?, schema=text(contract[PROFILE_SCHEMA_PART])?,
-        codec=text(contract[PROFILE_CODEC_PART])?,
-    )
-    spec = SetSpec(profile=profile, origin=text(f[RECEIPT_ORIGIN_FIELD].value)?,
-        producer=text(f[RECEIPT_PRODUCER_FIELD].value)?, receipt=text(f[RECEIPT_RECEIPT_FIELD].value)?,
-        namespaces=read_strings(f[RECEIPT_NAMESPACES_FIELD].value)?,
-        dependencies=read_strings(f[RECEIPT_DEPENDENCIES_FIELD].value)?, records=[item.record for item in entries])
-    index = text(f[RECEIPT_INDEX_FIELD].value)?
-    return Ok(VerifiedSet(spec=spec, entries=entries, objects=objects, index=index, document=b""))
+    return Ok(objects)

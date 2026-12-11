@@ -39,8 +39,11 @@ from scratch import scratch_directory
 pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, str]:
     """A matching extraction answers demanded slots from its snapshot and proves absence from the key index."""
     scratch = scratch_directory()?
-    path: Path = scratch.path().joinpath("slots.jsonl")
-    write(path, '{"path":"example::call","item":{},"identity":"entry","kind":"function","declaration_record":"616263"}\n')?
+    path: Path = scratch.path().joinpath("selectors.jsonl")
+    digest = hexlify(sha256.digest(b"function signature"))
+    write(path, '{"path":"example::call","identity":"entry","kind":"function",'
+        + '"item_digest":"' + digest + '","definition_digest":"' + digest + '"}\n'
+        + '{"path":"example::missing","item_digest":null}\n')?
     selection = SelectedRustRecords(cache="", slots=path.0)
     graph = store_result(store_snapshot(memory_root()))?
     mut staged = begin(graph)
@@ -54,6 +57,7 @@ pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, s
     source.bind_rust_selection(Some(committed), origin, selection)?
     slot = rust_slot_key(origin, "example::call")
     declaration = [key for key in written if key.family == LIBRARY_DECLARATION][0]
+    assert store_result(get(committed, encode_record_key(declaration)?))? == Some(sha256.digest(b"function signature"))
     missing = rust_slot_key(origin, "example::missing")
     before = read_counts()
     assert source.holds_rust(slot)? and source.holds_rust(declaration)?

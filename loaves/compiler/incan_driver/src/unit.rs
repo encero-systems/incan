@@ -167,7 +167,12 @@ pub struct UnitDescription {
     pub rust_abi: Vec<PathBuf>,
     /// The selected graph's bounded Rust declaration set. When present it supplies the extraction for this
     /// activation, including the absent import slots.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "graph_rust_witnesses",
+        alias = "graph_rust_records",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub graph_rust_records: Option<PathBuf>,
     /// The rustc-internal access the unit's Loaf declares; a description names it only when there is some, and the
     /// compiler grants nothing else.

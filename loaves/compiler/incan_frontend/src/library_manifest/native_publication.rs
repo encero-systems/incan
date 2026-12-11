@@ -1,5 +1,7 @@
 //! Publish rustc's extraction as the same declaration models used by Incan Loaves.
 
+mod implementation_spellings;
+
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -7,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use incan_lang::interop::metadata::rust_thread_safety_owner;
-use incan_lang::interop::{RustItemKind, RustItemMetadata, RustVisibility};
+use incan_lang::interop::{RustAutoTraitImpl, RustImplementedTrait, RustItemKind, RustItemMetadata, RustVisibility};
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
     encode_library_declaration,
@@ -21,11 +23,15 @@ use sha2::{Digest, Sha256};
 use super::compiler_records::{CompilerRecord, REACHABLE_DECLARATION_ORDINAL, RecordFamily, record_address};
 use super::{LibraryManifest, LibraryManifestError, LibraryRustAbi, fact_set::PublishedFactSet, fact_value};
 use crate::rust_abi_cache::{
-    NativeDeclaration, NativeFacts, NativeLookup, RustPublicRoot, RustTypeAlias, RustTypeAliasLookup, RustTypeIdentity,
-    RustTypeNames,
+    ImplementationRows, Implementations, NativeDeclaration, NativeFacts, NativeLookup, RustPublicRoot, RustTypeAlias,
+    RustTypeAliasLookup, RustTypeIdentity, RustTypeNames, address_implementation, attach_implementations,
+    implementation_templates,
 };
+use implementation_spellings::{SpellingAliases, Substitutions};
 
-const PATH_INDEX: &str = "native-paths/3";
+const PATH_INDEX: &str = "native-paths/4";
+const IMPLEMENTATION_SLOTS: &str = "implementation_slots";
+const STRUCTURAL_IMPLEMENTATIONS: &str = "structural_implementations";
 /// Digest prefix that selects a native record directory within a mixed Loaf.
 pub(crate) const NATIVE_RECORD_REVISION: &str = "crumb:sha256:";
 const TYPE_INDEX: &str = "native-type-names";
@@ -43,9 +49,19 @@ struct Definition<'a> {
 struct NativeLibrary<'a> {
     definitions: BTreeMap<&'a LibraryDeclarationKey, Definition<'a>>,
     thread_safety: BTreeMap<&'a LibraryDeclarationKey, &'a RustItemMetadata>,
+    implementations: Implementations<'a>,
+    implementation_aliases: SpellingAliases,
+    implementation_keys: BTreeMap<&'a LibraryDeclarationKey, ImplementationKeys>,
     aliases: BTreeMap<&'a LibraryDeclarationKey, Definition<'a>>,
     paths: BTreeMap<&'a str, &'a LibraryDeclarationKey>,
     metadata: BTreeMap<&'a str, &'a RustItemMetadata>,
+}
+
+/// Ordered implementation dependencies of the normal signature and the structural proof.
+#[derive(Default)]
+struct ImplementationKeys {
+    signature: Vec<LibraryDeclarationKey>,
+    structural: Vec<LibraryDeclarationKey>,
 }
 
 /// Checked Rust fields shared by a definition and each of its public bindings.
@@ -134,6 +150,12 @@ pub(crate) fn prepare_mixed_records(abi: &mut LibraryRustAbi) -> Result<Vec<Comp
         } else {
             library.paths.insert(path, &declaration.definition);
         }
+    }
+    let mut implementations = Implementations::default();
+    library.bind_implementations(&mut implementations, true)?;
+    for (key, template) in implementations.0 {
+        embedded.insert(defining_library(&key)?.to_owned());
+        library.implementations.0.insert(key, template);
     }
     let records = library.into_records(None, embedded.into_iter().collect(), None, true)?;
     let index = records
@@ -253,6 +275,30 @@ fn collect_libraries<'a>(
             library.metadata.insert(path, item);
         }
     }
+    let mut implementations = Implementations::default();
+    for library in libraries.values_mut() {
+        library.bind_implementations(&mut implementations, false)?;
+    }
+    for (key, template) in implementations.0 {
+        let (defining, _) = template
+            .definition
+            .as_deref()
+            .unwrap_or("synthetic::")
+            .split_once("::")
+            .ok_or_else(|| invalid("native impl lacks a defining crate"))?;
+        let physical = if standard && !requested.contains(defining) {
+            embedded.insert(defining.to_owned());
+            "std"
+        } else {
+            defining
+        };
+        libraries
+            .entry(physical)
+            .or_default()
+            .implementations
+            .0
+            .insert(key, template);
+    }
     Ok((libraries, embedded.into_iter().collect()))
 }
 
@@ -284,6 +330,37 @@ impl<'a> NativeLibrary<'a> {
         }
     }
 
+    /// Bind each signature to its ordered candidates. Mixed Loaves may retain names from independent extractions.
+    fn bind_implementations(
+        &mut self,
+        implementations: &mut Implementations<'a>,
+        mixed: bool,
+    ) -> Result<(), LibraryManifestError> {
+        for (&key, definition) in &self.definitions {
+            let signature = implementation_spellings::select(
+                implementations,
+                mixed.then_some(&mut self.implementation_aliases),
+                implementation_templates(&definition.item.kind),
+            )?;
+            let structural = self
+                .thread_safety
+                .get(key)
+                .and_then(|item| match &item.kind {
+                    RustItemKind::ThreadSafety(evidence) => Some(evidence.implementations.as_slice()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let structural = implementation_spellings::select(
+                implementations,
+                mixed.then_some(&mut self.implementation_aliases),
+                structural.iter().map(|implementation| &implementation.template),
+            )?;
+            self.implementation_keys
+                .insert(key, ImplementationKeys { signature, structural });
+        }
+        Ok(())
+    }
+
     /// Encode each defining declaration and re-export once, with a separate index for source spellings.
     fn into_records(
         self,
@@ -308,7 +385,20 @@ impl<'a> NativeLibrary<'a> {
         }
         for (key, definition) in self.definitions {
             let evidence = self.thread_safety.get(key).copied();
-            records.push(native_record(key, definition.definition_row(evidence)?)?);
+            let implementations = self
+                .implementation_keys
+                .get(key)
+                .ok_or_else(|| invalid("native declaration has no implementation inventory"))?;
+            records.push(native_record(
+                key,
+                definition.definition_row(evidence, implementations)?,
+            )?);
+        }
+        for (key, template) in self.implementations.0 {
+            records.push(native_record(&key, implementation_row(&key, template)?)?);
+        }
+        for (key, alias) in self.implementation_aliases {
+            records.push(native_record(&key, alias)?);
         }
         for (key, binding) in self.aliases {
             records.push(native_record(key, binding.alias_row()?)?);
@@ -349,21 +439,23 @@ impl Definition<'_> {
     fn definition_row(
         &self,
         evidence: Option<&RustItemMetadata>,
+        implementations: &ImplementationKeys,
     ) -> Result<LibraryDeclarationRow, LibraryManifestError> {
+        let mut references = self.declaration.references.clone();
+        references.extend_from_slice(&implementations.signature);
+        references.extend_from_slice(&implementations.structural);
+        references.sort_unstable();
+        references.dedup();
+        let signature_slots = reference_slots(&references, &implementations.signature)?;
+        let structural_slots = reference_slots(&references, &implementations.structural)?;
         let signature = NativeSignature {
             path: self.item.definition_path.as_deref(),
             kind: (!matches!(self.item.kind, RustItemKind::ThreadSafety(_))).then_some(&self.item.kind),
         };
         let mut signature = project_metadata(&signature).map_err(invalid)?;
+        replace_implementation_templates(&mut signature, &self.item.kind, &signature_slots)?;
         if let Some(item) = evidence {
-            let thread_safety = NativeSignature {
-                path: item.definition_path.as_deref(),
-                kind: &item.kind,
-            };
-            signature_fields(&mut signature)?.push(MetadataEntry {
-                key: THREAD_SAFETY_FIELD.into(),
-                value: project_metadata(&thread_safety).map_err(invalid)?,
-            });
+            write_structural_evidence(&mut signature, item, &structural_slots)?;
         }
         let storage = if self.declaration.definition.kind == LibraryDeclarationKind::TypeAlias {
             let fields = type_signature_fields(&mut signature)?;
@@ -388,7 +480,7 @@ impl Definition<'_> {
             exported: self.item.visibility == RustVisibility::Public,
             signature: encode_embedded(&signature).map_err(invalid)?,
             signature_positions: None,
-            references: self.declaration.references.clone(),
+            references,
             storage,
             body_digest: self.declaration.body_digest.clone(),
         })
@@ -412,6 +504,113 @@ impl Definition<'_> {
             body_digest: None,
         })
     }
+}
+
+/// Keep the checker order as ordinal references into the common declaration's sorted, distinct reference set.
+fn reference_slots(
+    references: &[LibraryDeclarationKey],
+    keys: &[LibraryDeclarationKey],
+) -> Result<Vec<u32>, LibraryManifestError> {
+    keys.iter()
+        .map(|key| {
+            let index = references
+                .binary_search(key)
+                .map_err(|_| invalid("missing native implementation reference"))?;
+            u32::try_from(index).map_err(|error| invalid(error.to_string()))
+        })
+        .collect()
+}
+
+/// Store structural proof flags and ordered reference slots beside its signature. An implementation selected
+/// by both the signature and the proof still occupies one declaration reference.
+fn write_structural_evidence(
+    signature: &mut Metadata,
+    item: &RustItemMetadata,
+    slots: &[u32],
+) -> Result<(), LibraryManifestError> {
+    let RustItemKind::ThreadSafety(evidence) = &item.kind else {
+        return Err(invalid("expected native structural evidence"));
+    };
+    if slots.len() != evidence.implementations.len() {
+        return Err(invalid(
+            "native structural evidence has a mismatched implementation inventory",
+        ));
+    }
+    let bindings = slots
+        .iter()
+        .zip(&evidence.implementations)
+        .map(|(&slot, implementation)| (slot, implementation.negative, implementation.complete))
+        .collect::<Vec<_>>();
+    let mut projected = project_metadata(&NativeSignature {
+        path: item.definition_path.as_deref(),
+        kind: &item.kind,
+    })
+    .map_err(invalid)?;
+    clear_template_list(&mut projected, "ThreadSafety", "implementations")?;
+    let fields = signature_fields(signature)?;
+    fields.push(MetadataEntry {
+        key: THREAD_SAFETY_FIELD.into(),
+        value: projected,
+    });
+    fields.push(MetadataEntry {
+        key: STRUCTURAL_IMPLEMENTATIONS.into(),
+        value: project_metadata(&bindings).map_err(invalid)?,
+    });
+    Ok(())
+}
+
+/// Retain the signature's ordered selectors even when the common declaration sorts and deduplicates references.
+fn replace_implementation_templates(
+    signature: &mut Metadata,
+    kind: &RustItemKind,
+    slots: &[u32],
+) -> Result<(), LibraryManifestError> {
+    let (variant, field) = match kind {
+        RustItemKind::Type(_) => ("Type", "implemented_traits"),
+        RustItemKind::Trait(_) => ("Trait", "implementations"),
+        _ => return Ok(()),
+    };
+    clear_template_list(signature, variant, field)?;
+    signature_fields(signature)?.push(MetadataEntry {
+        key: IMPLEMENTATION_SLOTS.into(),
+        value: project_metadata(slots).map_err(invalid)?,
+    });
+    Ok(())
+}
+
+/// Replace an inline metadata list with the empty checker field that the reader will fill from references.
+fn clear_template_list(signature: &mut Metadata, variant: &str, field: &str) -> Result<(), LibraryManifestError> {
+    let kind = signature_fields(signature)?
+        .iter_mut()
+        .find(|field| field.key == "kind")
+        .ok_or_else(|| invalid("native signature lacks its kind"))?;
+    let alternative = signature_fields(&mut kind.value)?
+        .iter_mut()
+        .find(|field| field.key == variant)
+        .ok_or_else(|| invalid("native signature lacks its declared alternative"))?;
+    let retained = signature_fields(&mut alternative.value)?
+        .iter_mut()
+        .find(|entry| entry.key == field)
+        .ok_or_else(|| invalid("native signature lacks its implementation list"))?;
+    retained.value = Metadata::List(Vec::new());
+    Ok(())
+}
+
+/// Publish a single native template in its defining library, independently of any one type or trait signature.
+fn implementation_row(
+    key: &LibraryDeclarationKey,
+    template: &RustImplementedTrait,
+) -> Result<LibraryDeclarationRow, LibraryManifestError> {
+    Ok(LibraryDeclarationRow {
+        language: "rust".into(),
+        library: defining_library(key)?.to_owned(),
+        exported: false,
+        signature: fact_value::encode_embedded(template)?,
+        signature_positions: None,
+        references: Vec::new(),
+        storage: None,
+        body_digest: None,
+    })
 }
 
 /// Borrow the checked signature's fields before choosing the declaration projection that consumes them.
@@ -547,6 +746,7 @@ pub(crate) struct NativeLibraryReader {
     records: Mutex<PublishedFactSet>,
     dependencies: Mutex<BTreeMap<String, PublishedFactSet>>,
     names: OnceLock<Result<Option<Arc<RustTypeNames>>, String>>,
+    implementations: ImplementationRows<Metadata>,
 }
 
 type RetainedTypeNames = Mutex<BTreeMap<String, Weak<RustTypeNames>>>;
@@ -584,6 +784,7 @@ impl NativeLibraryReader {
             records: Mutex::new(records),
             dependencies: Mutex::default(),
             names: OnceLock::new(),
+            implementations: ImplementationRows::default(),
         })
     }
 
@@ -649,7 +850,12 @@ impl NativeLibraryReader {
         } else {
             (key.clone(), binding, None)
         };
-        restore_native(path, key, row, exported, alias, project, keep_signature).map(Some)
+        let templates = |keys: &[LibraryDeclarationKey], project: &dyn Fn(&str) -> Option<String>| {
+            keys.iter()
+                .map(|key| self.read_implementation(key, project))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        restore_native(path, key, row, exported, alias, project, keep_signature, templates).map(Some)
     }
 
     /// Resolve a checked alias's small target payload without restoring the definition's full signature.
@@ -732,6 +938,44 @@ impl NativeLibraryReader {
             )));
         }
         Ok(row)
+    }
+
+    /// Restore one addressed template and its admitted spellings before projecting names for the consuming unit.
+    fn read_implementation(
+        &self,
+        key: &LibraryDeclarationKey,
+        project: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<RustImplementedTrait, LibraryManifestError> {
+        let target;
+        let spellings;
+        let key = if implementation_spellings::is_alias(key) {
+            let row = self.read_definition(defining_library(key)?, key)?;
+            target = alias_target(row.references)?;
+            spellings = Some(fact_value::decode_embedded::<Substitutions>(row.signature)?);
+            &target
+        } else {
+            spellings = None;
+            key
+        };
+        if key.kind != LibraryDeclarationKind::TraitImplementation {
+            return Err(invalid("native signature selected a non-implementation record"));
+        }
+        let retained = self.implementations.retain(
+            key,
+            || invalid("implementation row store is unavailable"),
+            || {
+                let signature = self.read_definition(defining_library(key)?, key)?.signature;
+                let source_bytes = signature.len();
+                Ok((read_embedded(signature).map_err(invalid)?, source_bytes))
+            },
+        )?;
+        // The name projection owns its copy. The memo retains the authenticated names for other consumers.
+        let mut metadata = Arc::unwrap_or_clone(retained);
+        if let Some(spellings) = spellings {
+            implementation_spellings::restore(&mut metadata, &spellings)?;
+        }
+        let template = restore_projected(metadata, &project).map_err(invalid)?;
+        Ok(address_implementation(template, key))
     }
 
     /// Verify the selected range against the native index authenticated by the mixed Loaf's metadata.
@@ -838,15 +1082,63 @@ fn defining_library(key: &LibraryDeclarationKey) -> Result<&str, LibraryManifest
         .ok_or_else(|| invalid("native definition has no crate identity"))
 }
 
+/// Admit only explicit implementation slots of the checked reference directory before opening their records.
+fn implementation_references(
+    references: &[LibraryDeclarationKey],
+    slots: &[u32],
+) -> Result<Vec<LibraryDeclarationKey>, LibraryManifestError> {
+    slots
+        .iter()
+        .map(|&slot| {
+            let index = usize::try_from(slot).map_err(|error| invalid(error.to_string()))?;
+            references
+                .get(index)
+                .filter(|key| {
+                    key.kind == LibraryDeclarationKind::TraitImplementation || implementation_spellings::is_alias(key)
+                })
+                .cloned()
+                .ok_or_else(|| invalid("invalid native implementation reference"))
+        })
+        .collect()
+}
+
+/// Restore the same template rows into either the normal signature or the structural proof's explicit edges.
+fn restore_implementations(
+    mut kind: RustItemKind,
+    implementations: Vec<RustImplementedTrait>,
+    flags: &[(bool, bool)],
+) -> Result<RustItemKind, LibraryManifestError> {
+    if let RustItemKind::ThreadSafety(evidence) = &mut kind {
+        if !evidence.implementations.is_empty() || flags.len() != implementations.len() {
+            return Err(invalid("invalid native structural implementation list"));
+        }
+        evidence.implementations = implementations
+            .into_iter()
+            .zip(flags)
+            .map(|(template, &(negative, complete))| RustAutoTraitImpl {
+                template,
+                negative,
+                complete,
+            })
+            .collect();
+        return Ok(kind);
+    }
+    attach_implementations(kind, implementations).map_err(|error| invalid(error.to_string()))
+}
+
 /// Move the selected signature or thread-safety projection and layout into the checked Rust lookup.
 fn restore_native(
     path: &str,
     key: LibraryDeclarationKey,
-    row: LibraryDeclarationRow,
+    mut row: LibraryDeclarationRow,
     exported: bool,
     alias: Option<NativeAliasBinding>,
     project: Option<&dyn Fn(&str) -> Option<String>>,
     keep_signature: bool,
+    templates: impl Fn(
+        &[LibraryDeclarationKey],
+        &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<RustImplementedTrait>, LibraryManifestError>,
 ) -> Result<NativeLookup, LibraryManifestError> {
     let changed = Cell::new(false);
     let display = |text: &str| {
@@ -857,6 +1149,31 @@ fn restore_native(
     let thread_lookup = rust_thread_safety_owner(path).is_some();
     let mut metadata = read_embedded(row.signature).map_err(invalid)?;
     let fields = signature_fields(&mut metadata)?;
+    let slots: Vec<u32> = fields
+        .iter()
+        .position(|field| field.key == IMPLEMENTATION_SLOTS)
+        .map(|index| restore(fields.remove(index).value).map_err(invalid))
+        .transpose()?
+        .unwrap_or_default();
+    let bindings: Vec<(u32, bool, bool)> = fields
+        .iter()
+        .position(|field| field.key == STRUCTURAL_IMPLEMENTATIONS)
+        .map(|index| restore(fields.remove(index).value).map_err(invalid))
+        .transpose()?
+        .unwrap_or_default();
+    let selecting = if thread_lookup {
+        bindings.iter().map(|&(slot, _, _)| slot).collect::<Vec<_>>()
+    } else {
+        slots
+    };
+    let keys = implementation_references(&row.references, &selecting)?;
+    row.references.retain(|key| {
+        key.kind != LibraryDeclarationKind::TraitImplementation && !implementation_spellings::is_alias(key)
+    });
+    let flags = bindings
+        .into_iter()
+        .map(|(_, negative, complete)| (negative, complete))
+        .collect::<Vec<_>>();
     let evidence = fields
         .iter()
         .position(|field| field.key == THREAD_SAFETY_FIELD)
@@ -877,13 +1194,18 @@ fn restore_native(
     };
     // The defining form is needed only for a checked publication that also projects consumer-visible names.
     let defining = (keep_signature && project.is_some()).then(|| metadata.clone());
-    let signature: NativeSignature<Option<String>, RustItemKind> =
+    let mut signature: NativeSignature<Option<String>, RustItemKind> =
         restore_projected(metadata, &display).map_err(invalid)?;
+    signature.kind = restore_implementations(signature.kind, templates(&keys, &display)?, &flags)?;
     let defining_kind = if keep_signature && changed.get() {
         let defining: NativeSignature<Option<String>, RustItemKind> =
             restore(defining.ok_or_else(|| invalid("native signature projection lost its defining facts"))?)
                 .map_err(invalid)?;
-        Some(defining.kind)
+        Some(restore_implementations(
+            defining.kind,
+            templates(&keys, &|_| None)?,
+            &flags,
+        )?)
     } else {
         None
     };

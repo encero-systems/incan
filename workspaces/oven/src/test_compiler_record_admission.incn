@@ -177,6 +177,13 @@ pub def test_typed_and_predecessor_compiler_indexes_seal_the_identical_membershi
     assert encode_compiler_export([member, member]).is_err(), "duplicate key accepted"
     bad = CompilerExportMember(key="key", revision="not sha256")
     assert encode_compiler_export([bad]).is_err(), "bad revision accepted"
+    mut paged = [CompilerExportMember(key=f"member/{index + 10000}", revision=revision) for index in range(4097)]
+    roster = encode_compiler_export(paged)?
+    assert decode_compiler_export(roster)? == paged, "the typed roster lost members across pages"
+    assert decode_compiler_export(roster[:len(roster) - 1]).is_err(), "truncated membership page accepted"
+    repeated_key = paged[4095].key.clone()
+    paged[4096] = CompilerExportMember(key=repeated_key, revision=revision)
+    assert encode_compiler_export(paged).is_err(), "duplicate key at the page boundary accepted"
     index = current.joinpath(SHIPPED_RECORDS).joinpath("index.crumb")
     io_result(index.write_bytes(frame[:16]))?
     assert convert(driver.0, current, current, true).is_err(), "corrupt typed index fell back to legacy"
