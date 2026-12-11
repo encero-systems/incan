@@ -11,7 +11,8 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
-    ExternalUseOrder, FrameMemberRead, FrameMemberReceiver, ListCallFacts, NativeCallFacts, NominalFrameFacts,
+    CloneCallFacts, ExternalUseOrder, FrameMemberRead, FrameMemberReceiver, ListCallFacts, NativeCallFacts,
+    NominalFrameFacts,
 };
 
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
@@ -132,6 +133,8 @@ pub(crate) enum FrameNativeUse<'a> {
     Foreign(&'a incan_semantics_core::body_ir::CheckedForeignCall),
     /// A pure type-level field-table operation.
     FieldTable(&'a incan_semantics_core::body_ir::TypeMetadataTarget),
+    /// A clone selected for a checked whole receiver.
+    Clone(&'a CloneCallFacts),
 }
 
 /// Select foreign declarations and metadata only from their exact checked operations.
@@ -154,6 +157,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
     /// Checked plain-local list operation and the type slot that determines its native declaration.
     List(ListCallFacts),
+    /// Checked plain-local clone whose native carrier is selected after closing its receiver.
+    Clone(CloneCallFacts),
 }
 
 /// Project the native dependencies selected by checked statements, including their operand preparation.
@@ -179,6 +184,9 @@ pub(crate) fn visit_declared_inputs<'a>(body: &'a Body, mut visit: impl FnMut(De
                 crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
                     visit(DeclaredFrameInput::Runtime(path), start);
                 });
+                if let Some(clone) = crate::frame_clone_uses::checked_clone(callee, args, start) {
+                    visit(DeclaredFrameInput::Clone(clone), start);
+                }
                 visit(DeclaredFrameInput::Call(callee, args, destination.as_ref()), start);
             } else {
                 crate::runtime_calls::visit_checked_text_facades(body, &statement.kind, |path| {
@@ -390,6 +398,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut field_tables = Vec::new();
             let mut native_calls = Vec::new();
             let mut list_calls = Vec::new();
+            let mut clone_calls = Vec::new();
             let mut external_order = Vec::new();
             let mut callables = closure_frames::Projection::default();
             let mut storage = FrameStorageProjection::default();
@@ -402,11 +411,12 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     list_calls.push(call);
                     external_order.push(ExternalUseOrder::List);
                 }
+                DeclaredFrameInput::Clone(call) => clone_calls.push(call),
                 DeclaredFrameInput::Call(callee, args, destination) => {
                     match checked_native_use(callee, args) {
                         Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), start)),
                         Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
-                        None => {}
+                        Some(FrameNativeUse::Clone(_)) | None => {}
                     }
                     if let Some(call) = native_call(callee, args, destination, start) {
                         native_calls.push(call);
@@ -456,6 +466,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     callable_arguments: callables.arguments,
                     native_calls,
                     list_calls,
+                    clone_calls,
                     external_order,
                     storage,
                 },

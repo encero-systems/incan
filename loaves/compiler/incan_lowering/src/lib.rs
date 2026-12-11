@@ -72,6 +72,7 @@ mod fallible_methods;
 mod foreign_calls;
 mod formatting;
 mod frame;
+mod frame_clone_uses;
 mod frame_instances;
 mod frame_list_uses;
 mod frame_runtime;

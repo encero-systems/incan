@@ -476,7 +476,7 @@ fn declares_own_method(
 }
 
 /// Whether a body inside the owner's declaration, or a trait slot recorded for it, has one of `names`.
-fn owns_method(module: &BodyIrModule, owner: &CanonicalSymbolId, names: &[&str]) -> bool {
+pub(crate) fn owns_method(module: &BodyIrModule, owner: &CanonicalSymbolId, names: &[&str]) -> bool {
     let named = |name: &str| names.contains(&name);
     let declared = module.bodies.iter().any(|body| {
         body.canonical.as_ref().is_some_and(|identity| {

@@ -3,9 +3,9 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, ClosureFrameFacts, ExternalUseOrder, FrameCarrierRead, FrameDemandFacts, FrameMemberRead,
-    FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, ListCallFacts, ListCallKind, NativeCallFacts,
-    NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    CallableArgumentFacts, CloneCallFacts, ClosureFrameFacts, ExternalUseOrder, FrameCarrierRead, FrameDemandFacts,
+    FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, ListCallFacts, ListCallKind,
+    NativeCallFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -15,7 +15,9 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames.iter().any(|frame| !frame.demands.list_calls.is_empty()) {
+    let version = if frames.iter().any(|frame| !frame.demands.clone_calls.is_empty()) {
+        NominalFrameVersion::Clone
+    } else if frames.iter().any(|frame| !frame.demands.list_calls.is_empty()) {
         NominalFrameVersion::List
     } else if frames
         .iter()
@@ -138,6 +140,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             .iter()
             .any(|call| call.result.is_some_and(invalid) || call.receiver.is_some_and(invalid))
         || demands.list_calls.iter().any(|call| invalid(call.local))
+        || demands.clone_calls.iter().any(|call| invalid(call.local))
         || demands
             .closures
             .iter()
@@ -228,7 +231,44 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
             demands.external_order.iter().map(project_external_order).collect(),
         ));
     }
+    if version.has_clone_calls() {
+        fields.push(Cell::List(demands.clone_calls.iter().map(project_clone_call).collect()));
+    }
     Ok(Cell::Tuple(fields))
+}
+
+/// Retain the checked clone selection's whole receiver and exact slot, without its executable operand.
+fn project_clone_call(call: &CloneCallFacts) -> Cell {
+    Cell::Tuple(vec![
+        call.local.project(),
+        call.trait_slot.as_ref().map(encode_incan_symbol_identity).project(),
+        call.checked_slot.project(),
+        call.start.project(),
+    ])
+}
+
+/// Reopen the checked facts used to select the clone ABI.
+fn restore_clone_call(value: Cell) -> Result<CloneCallFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace clone operation".into());
+    };
+    let [local, trait_slot, checked_slot, start] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace clone operation fields")?;
+    let trait_slot = Option::<String>::restore(trait_slot)?
+        .as_deref()
+        .map(restore_identity)
+        .transpose()?;
+    let checked_slot = bool::restore(checked_slot)?;
+    if checked_slot && trait_slot.is_none() {
+        return Err("checked clone slot has no standard declaration".into());
+    }
+    Ok(CloneCallFacts {
+        local: usize::restore(local)?,
+        trait_slot,
+        checked_slot,
+        start: usize::restore(start)?,
+    })
 }
 
 /// Encode which independently stored declaration follows in checked evaluation order.
@@ -512,6 +552,14 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let clone_calls = if version.has_clone_calls() {
+        let Some(Cell::List(rows)) = fields.pop() else {
+            return Err("invalid namespace clone operation list".into());
+        };
+        rows.into_iter().map(restore_clone_call).collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     let (list_calls, external_order) = if version.has_list_calls() {
         let Some(Cell::List(order)) = fields.pop() else {
             return Err("invalid namespace external effect order".into());
@@ -601,6 +649,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         callable_arguments,
         native_calls,
         list_calls,
+        clone_calls,
         external_order,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
@@ -733,6 +782,7 @@ mod tests {
                 callable_arguments: Vec::new(),
                 native_calls: Vec::new(),
                 list_calls: Vec::new(),
+                clone_calls: Vec::new(),
                 external_order: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],
@@ -889,6 +939,18 @@ mod tests {
             Some("namespace demand names a local outside its authored frame")
         );
         frame.demands.list_calls[0].local = 1;
+        frame.demands.clone_calls.push(super::CloneCallFacts {
+            local: 1,
+            trait_slot: None,
+            checked_slot: false,
+            start: 19,
+        });
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x0c"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
         frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
         assert_eq!(
             encode_nominal_frames(&[frame]).err().as_deref(),

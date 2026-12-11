@@ -30,9 +30,12 @@ impl FrameSelection<'_> {
         let mut externals = Vec::new();
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
         let mut retain = |effect: FrameNativeUse<'_>, start: usize| -> Result<(), String> {
-            let kind = self.native_use(intrinsics, effect)?;
-            let span = indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
-            effects.push(Callee { kind, span });
+            if let Some(kind) = self.native_use(intrinsics, effect)? {
+                effects.push(Callee {
+                    kind,
+                    span: location(start),
+                });
+            }
             Ok(())
         };
         if let Some(facts) = facts {
@@ -41,6 +44,9 @@ impl FrameSelection<'_> {
             }
             for (target, start) in &facts.field_tables {
                 retain(FrameNativeUse::FieldTable(target), *start)?;
+            }
+            for call in &facts.clone_calls {
+                retain(FrameNativeUse::Clone(call), call.start)?;
             }
             self.declare_recorded_external_inputs(facts, intrinsics, location, &mut externals)?;
         } else {
@@ -59,6 +65,7 @@ impl FrameSelection<'_> {
                         list_calls = true;
                         declare_list_call(self, &call, intrinsics, &location(start), &mut externals)
                     }
+                    DeclaredFrameInput::Clone(call) => retain(FrameNativeUse::Clone(&call), call.start),
                     DeclaredFrameInput::Call(callee, arguments, destination) => {
                         if let Some(effect) = checked_native_use(callee, arguments) {
                             retain(effect, start)
@@ -277,7 +284,11 @@ impl FrameSelection<'_> {
     }
 
     /// Build the native bridge or metadata requirement from checked identities and the declared layout tables.
-    fn native_use(&self, intrinsics: &[EnumDeclaration], effect: FrameNativeUse<'_>) -> Result<CalleeKind, String> {
+    fn native_use(
+        &self,
+        intrinsics: &[EnumDeclaration],
+        effect: FrameNativeUse<'_>,
+    ) -> Result<Option<CalleeKind>, String> {
         let constructors = &self.program.constructors;
         let nominals = &self.module.nominal_declarations;
         match effect {
@@ -292,7 +303,7 @@ impl FrameSelection<'_> {
                     "",
                 )
             })
-            .map(CalleeKind::Foreign),
+            .map(|native| Some(CalleeKind::Foreign(native))),
             FrameNativeUse::FieldTable(target) => {
                 let owner = type_metadata_owner(
                     constructors,
@@ -302,8 +313,9 @@ impl FrameSelection<'_> {
                 )?;
                 require_field_table(target)?;
                 let (info, _) = field_metadata_carrier(nominals, owner)?;
-                Ok(CalleeKind::FieldMetadata(owner, info))
+                Ok(Some(CalleeKind::FieldMetadata(owner, info)))
             }
+            FrameNativeUse::Clone(call) => crate::frame_clone_uses::declare_clone(self, call, intrinsics),
         }
     }
 }

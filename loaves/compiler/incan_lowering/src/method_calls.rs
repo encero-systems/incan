@@ -494,9 +494,19 @@ fn receiver_fills_source_slot(
         return Ok(true);
     }
     let identity = owner_identity(module, &owner)?;
-    Ok(module.trait_implementations.iter().any(|implementation| {
-        implementation.owner == identity && Some(&implementation.method) == target.canonical.as_ref()
-    }))
+    Ok(owner_fills_slot(module, &identity, target.canonical.as_ref()))
+}
+
+/// Check the same retained adopter binding when a declaration already names the concrete receiver.
+pub(crate) fn owner_fills_slot(
+    module: &BodyIrModule,
+    owner: &CanonicalSymbolId,
+    slot: Option<&CanonicalSymbolId>,
+) -> bool {
+    module
+        .trait_implementations
+        .iter()
+        .any(|implementation| &implementation.owner == owner && Some(&implementation.method) == slot)
 }
 
 /// A checked source child selects the receiver-specialized body for the ancestor slot or its already selected
