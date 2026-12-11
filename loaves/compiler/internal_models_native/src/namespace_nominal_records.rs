@@ -70,6 +70,7 @@ const STATIC_WRITES_FRAME_VERSION: &[u8] = b"NSNT\x25";
 const PROJECTED_COMPARE_FRAME_VERSION: &[u8] = b"NSNT\x26";
 const SCALAR_SELECTION_FRAME_VERSION: &[u8] = b"NSNT\x27";
 const STATIC_COLLECTION_READ_FRAME_VERSION: &[u8] = b"NSNT\x28";
+const CONSTRUCTOR_DEFAULT_FRAME_VERSION: &[u8] = b"NSNT\x29";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -217,11 +218,29 @@ pub struct NativeCallFacts {
     pub result: Option<usize>,
     /// Written operands that can require boundary effects once the selected ABI is available.
     pub operands: Vec<NativeOperandFacts>,
+    /// Omitted constructor slots that select declaration-owned computations in order.
+    pub defaults: Vec<usize>,
     /// Source byte offset for the selected native declaration.
     pub start: usize,
 }
 
 impl NativeCallFacts {
+    /// Whether the call selects omissions on a bound model or class constructor.
+    pub fn uses_constructor_defaults(&self) -> bool {
+        !self.defaults.is_empty()
+            && matches!(
+                self.target.kind,
+                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class
+            )
+            && matches!(
+                self.target.origin,
+                SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
+            )
+            && self.arguments.is_empty()
+            && self.receiver.is_none()
+            && self.result.is_some()
+    }
+
     /// Validate the builtin identity and exact scalar source of a native numeric resize.
     pub fn numeric_resize(
         &self,
@@ -265,7 +284,7 @@ impl NativeCallFacts {
 
     /// Determine whether the checked selector uses source operands beyond the original Rust-item format.
     pub fn uses_source_boundary(&self) -> bool {
-        !self.operands.is_empty()
+        (!self.operands.is_empty() || !self.defaults.is_empty())
             && self.receiver.is_none()
             && matches!(
                 self.target.origin,
@@ -779,6 +798,8 @@ pub enum NominalFrameVersion {
     ScalarSelections,
     /// Read-only operations that forward through a guarded static collection.
     StaticCollectionReads,
+    /// A constructor retains the slots selecting declaration-owned defaults.
+    ConstructorDefaults,
 }
 
 impl NominalFrameVersion {
@@ -960,6 +981,11 @@ impl NominalFrameVersion {
         self >= Self::StaticCollectionReads
     }
 
+    /// Whether a checked constructor records its selected omitted slots.
+    pub fn has_constructor_defaults(self) -> bool {
+        self >= Self::ConstructorDefaults
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -1089,6 +1115,12 @@ impl NominalFrameVersion {
                     "namespace nominal frames with guarded collection reads"
                 )
             }
+            Self::ConstructorDefaults => {
+                prepared_schema!(
+                    ConstructorDefaults,
+                    "namespace nominal frames with constructor defaults"
+                )
+            }
         }
     }
 
@@ -1132,6 +1164,7 @@ impl NominalFrameVersion {
             Self::ProjectedComparisons => PROJECTED_COMPARE_FRAME_VERSION,
             Self::ScalarSelections => SCALAR_SELECTION_FRAME_VERSION,
             Self::StaticCollectionReads => STATIC_COLLECTION_READ_FRAME_VERSION,
+            Self::ConstructorDefaults => CONSTRUCTOR_DEFAULT_FRAME_VERSION,
         }
     }
 }
@@ -1152,7 +1185,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(STATIC_COLLECTION_READ_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(CONSTRUCTOR_DEFAULT_FRAME_VERSION) {
+        (NominalFrameVersion::ConstructorDefaults, row)
+    } else if let Some(row) = encoded.strip_prefix(STATIC_COLLECTION_READ_FRAME_VERSION) {
         (NominalFrameVersion::StaticCollectionReads, row)
     } else if let Some(row) = encoded.strip_prefix(SCALAR_SELECTION_FRAME_VERSION) {
         (NominalFrameVersion::ScalarSelections, row)

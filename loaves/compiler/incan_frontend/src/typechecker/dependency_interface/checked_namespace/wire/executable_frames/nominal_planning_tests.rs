@@ -141,6 +141,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         receiver: None,
         result: Some(1),
         operands: Vec::new(),
+        defaults: Vec::new(),
         start: 20,
     });
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
@@ -168,6 +169,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         receiver: None,
         result: Some(0),
         operands: Vec::new(),
+        defaults: Vec::new(),
         start: 22,
     });
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;

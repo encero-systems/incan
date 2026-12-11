@@ -52,8 +52,13 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     } else {
         "tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>>"
     };
+    let defaults = if selected.has_constructor_defaults() {
+        ",list<u64>"
+    } else {
+        ""
+    };
     let native_operands =
-        format!("list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,list<{operand}>>>");
+        format!("list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,list<{operand}>{defaults}>>");
     let list_effects = "list<tuple<u64,u64,u64,option<u64>>>,list<u64>";
     let list_field_effects = "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>>>,list<u64>";
     let collection_access = concat!(
@@ -195,12 +200,14 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::StaticFieldWrites
         | NominalFrameVersion::ProjectedComparisons
         | NominalFrameVersion::ScalarSelections
-        | NominalFrameVersion::StaticCollectionReads => (
+        | NominalFrameVersion::StaticCollectionReads
+        | NominalFrameVersion::ConstructorDefaults => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
                 NominalFrameVersion::ScalarSelections => "incan.compiler.namespace-nominal-frames/39",
                 NominalFrameVersion::StaticCollectionReads => "incan.compiler.namespace-nominal-frames/40",
+                NominalFrameVersion::ConstructorDefaults => "incan.compiler.namespace-nominal-frames/41",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

@@ -31,18 +31,26 @@ pub(crate) fn checked_constructor_inputs(statement: &Statement) -> Option<Native
     let identity = target.canonical.as_ref()?;
     if !constructor_kind(&identity.kind)
         || target.direct_declaration_id.is_none()
-        || !defaulted_slots.is_empty()
         || arguments.len() != elements.len()
-        || target.canonical_field_layout.as_ref()?.len() != elements.len()
+        || target.canonical_field_layout.as_ref()?.len() != elements.len() + defaulted_slots.len()
+        || elements.iter().any(|element| element.as_one().is_none())
     {
         return None;
     }
-    let operands = elements
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, input)| checked_operand(slot, input.as_one()?))
-        .collect::<Vec<_>>();
-    if operands.is_empty() || elements.iter().any(|element| element.as_one().is_none()) {
+    let operands = if defaulted_slots.is_empty() {
+        elements
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, input)| checked_operand(slot, input.as_one()?))
+            .collect::<Vec<_>>()
+    } else {
+        arguments
+            .iter()
+            .zip(elements)
+            .filter_map(|(bound, input)| checked_operand(bound.slot, input.as_one()?))
+            .collect::<Vec<_>>()
+    };
+    if operands.is_empty() && defaulted_slots.is_empty() {
         return None;
     }
     Some(NativeCallFacts {
@@ -51,6 +59,7 @@ pub(crate) fn checked_constructor_inputs(statement: &Statement) -> Option<Native
         receiver: None,
         result: Some(whole_slot(place)?),
         operands,
+        defaults: defaulted_slots.clone(),
         start: statement.span.start,
     })
 }
@@ -109,20 +118,20 @@ pub(crate) fn declare_source_operands(
     Ok(true)
 }
 
-/// Declare copies selected by the destination's exact closed model fields.
-pub(crate) fn declare_constructor_operands(
-    frame: &FrameSelection<'_>,
+/// Declare written constructor operands and lend their exact model declaration for omitted fields.
+pub(crate) fn declare_constructor_operands<'a>(
+    frame: &FrameSelection<'a>,
     call: &NativeCallFacts,
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
-) -> Result<(), String> {
+) -> Result<Option<&'a incan_semantics_core::body_ir::NominalDeclaration>, String> {
     let Some(result) = call.result else {
         return Err("checked constructor lost its result slot".into());
     };
     let PlanType::Model(owner, _) = selected_field_type(frame, result, &[], intrinsics)? else {
-        return Ok(());
+        return Ok(None);
     };
     let declaration = frame
         .program
@@ -130,7 +139,7 @@ pub(crate) fn declare_constructor_operands(
         .get(crate::plan_indices::table_position(owner))
         .ok_or("checked constructor result lost its retained owner")?;
     if declaration.canonical != call.target {
-        return Ok(());
+        return Ok(None);
     }
     for input in &call.operands {
         let expected = stored_field_type(
@@ -148,5 +157,5 @@ pub(crate) fn declare_constructor_operands(
         };
         declare_retained_operand(frame, input, expected, intrinsics, span, externals, effects)?;
     }
-    Ok(())
+    Ok(Some(declaration))
 }

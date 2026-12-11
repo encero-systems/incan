@@ -26,6 +26,9 @@ pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameV
                 .collect(),
         ));
     }
+    if version.has_constructor_defaults() {
+        fields.push(usize::project_list(&call.defaults));
+    }
     Cell::Tuple(fields)
 }
 
@@ -33,6 +36,11 @@ pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameV
 pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> Result<NativeCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native call".into());
+    };
+    let defaults = if version.has_constructor_defaults() {
+        usize::restore_list(fields.pop().ok_or("missing namespace constructor omissions")?)?
+    } else {
+        Vec::new()
     };
     let operands = if version.has_native_operands() {
         let Some(Cell::List(operands)) = fields.pop() else {
@@ -57,8 +65,17 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         receiver,
         result: Option::<usize>::restore(result)?,
         operands,
+        defaults,
         start: usize::restore(start)?,
     };
+    if !call.defaults.is_empty()
+        && (!call.uses_constructor_defaults()
+            || call.defaults.iter().enumerate().any(|(index, slot)| {
+                call.defaults[..index].contains(slot) || call.operands.iter().any(|operand| operand.parameter == *slot)
+            }))
+    {
+        return Err("invalid namespace checked constructor omissions".into());
+    }
     if call.uses_operand_projection() && !version.has_operand_projections() {
         return Err("native operand boundary requires a projection record".into());
     }

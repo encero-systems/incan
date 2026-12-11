@@ -157,7 +157,7 @@ impl RecordedPlanFrames {
     fn nominal(
         &self,
         body: &incan_semantics_core::body_ir::Body,
-        role: CheckedBodyRole,
+        owner: &str,
     ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
         let (rows, rebound_calls): (&[NominalFrameFacts], _) = match self {
             Self::Produced { nominals, .. } => (nominals, None),
@@ -174,8 +174,7 @@ impl RecordedPlanFrames {
                 (!rebound_calls.is_empty()).then_some(rebound_calls.as_ref()),
             ),
         };
-        let owner = role.record_owner(&body.direct_call_id);
-        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(owner.as_ref()));
+        let index = rows.binary_search_by(|row| row.owner.as_str().cmp(owner));
         let available = index
             .ok()
             .map(|position| &rows[position])
@@ -467,12 +466,30 @@ impl RecordedLayouts {
         body: &incan_semantics_core::body_ir::Body,
         role: CheckedBodyRole,
     ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        self.nominal_record(body, &role.record_owner(&body.direct_call_id))
+    }
+
+    /// Borrow the declaration-side demands of the exact selected model field default.
+    pub(crate) fn namespace_model_default(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        slot: usize,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
+        self.nominal_record(body, &crate::nominal_frames::model_default_owner(body, slot))
+    }
+
+    /// Resolve a checked record from its module and exact address within the shared planning rows.
+    fn nominal_record(
+        &self,
+        body: &incan_semantics_core::body_ir::Body,
+        record: &str,
+    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
         if (self.frames.is_empty() && self.dependency_frames.is_empty()) || body.canonical.is_none() {
             return Ok(None);
         }
         let owner = body_module_identity(body)?;
         match self.frames.get(&owner).or_else(|| self.dependency_frames.get(&owner)) {
-            Some(frames) => frames.nominal(body, role),
+            Some(frames) => frames.nominal(body, record),
             None => Ok(None),
         }
     }

@@ -95,6 +95,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub model RegistryFields:\n    pub entries: Dict[str, int]\n",
         "pub def has_new_registry(value: RegistryFields, incoming: Dict[str, int]) -> bool:\n",
         "    return value.entries != incoming\n\n",
+        "pub model DefaultInventory:\n    pub entries: Dict[str, bool] = {}\n",
+        "pub def default_inventory() -> DefaultInventory:\n    return DefaultInventory()\n",
         "def named_source(value: int) -> int:\n    return value\n",
         "pub def named_callback(value: int) -> int:\n    callback = named_source\n    return callback(value)\n",
         "pub def format_diagnostic_fields(value: DiagnosticFields) -> str:\n    return f\"missing {value.keys}\"\n\n",
@@ -215,6 +217,15 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         ..Default::default()
     };
     let (checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
+    let default_dictionary = placed
+        .externals
+        .iter()
+        .find(|external| {
+            external.path == "incan_native_runtime::empty_dict"
+                && external.type_arguments == [PlanType::String, PlanType::Bool]
+        })
+        .ok_or("positioned fixture did not construct the default dictionary")?;
+    assert!(tables.externals.contains(default_dictionary));
     let generic_line = SOURCE
         .lines()
         .position(|line| line.contains("pub def read[T]"))

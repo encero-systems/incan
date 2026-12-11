@@ -41,6 +41,7 @@ struct FrameDependencies {
     required_methods: Vec<usize>,
     guarded_helpers: Vec<LiftedDeclaration>,
     authored_callables: closure_frames::Projection,
+    active_defaults: Vec<(incan_semantics_core::CompilerNodeId, usize)>,
 }
 
 impl FrameSelection<'_> {
@@ -267,38 +268,7 @@ impl FrameSelection<'_> {
             Ok::<_, String>(())
         };
         if let Some(facts) = facts {
-            dependencies.rust_items.clone_from(&facts.rust_items);
-            for (target, start) in &facts.foreign_calls {
-                retain(FrameNativeUse::Foreign(target), *start, &mut dependencies)?;
-            }
-            for (target, start) in &facts.field_tables {
-                retain(FrameNativeUse::FieldTable(target), *start, &mut dependencies)?;
-            }
-            for call in facts.clone_calls.iter().filter(|call| call.projection.is_empty()) {
-                retain(FrameNativeUse::Clone(call), call.start, &mut dependencies)?;
-            }
-            for format in &facts.formats {
-                retain(FrameNativeUse::Format(format), format.start, &mut dependencies)?;
-            }
-            for access in &facts.static_accesses {
-                if let Some(kind) = crate::frame_static_access::declare_access(self, access)? {
-                    dependencies.calls.push(Callee {
-                        kind,
-                        span: location(access.start),
-                    });
-                }
-            }
-            for call in &facts.static_methods {
-                retain(FrameNativeUse::StaticMethod(call), call.start, &mut dependencies)?;
-            }
-            self.declare_recorded_external_inputs(
-                facts,
-                intrinsics,
-                location,
-                native_owner,
-                &mut retain,
-                &mut dependencies,
-            )?;
+            self.declare_retained_native_inputs(facts, intrinsics, location, native_owner, &mut dependencies)?;
         } else {
             let mut selected = Ok(());
             let mut callables = closure_frames::Projection::default();
@@ -314,7 +284,7 @@ impl FrameSelection<'_> {
                         .unique(identity)
                         .and_then(|index| self.module.bodies.get(index))
                 },
-                self.body,
+                (self.body, &self.body.block.stmts),
                 Some(generator),
                 storage,
                 Some(&self.program.statics),
@@ -351,9 +321,13 @@ impl FrameSelection<'_> {
                         DeclaredFrameInput::OwnedClone(clone) => {
                             retain(FrameNativeUse::OwnedClone(&clone), clone.start, &mut dependencies)
                         }
-                        DeclaredFrameInput::SelectedCall(call) => {
-                            self.declare_native_call(&call, intrinsics, location(start), &mut dependencies)
-                        }
+                        DeclaredFrameInput::SelectedCall(call) => self.declare_native_call(
+                            &call,
+                            intrinsics,
+                            location(start),
+                            native_owner,
+                            &mut dependencies,
+                        ),
                         DeclaredFrameInput::StaticAccess(access) => {
                             crate::frame_static_access::declare_access(self, &access).map(|kind| {
                                 if let Some(kind) = kind {
@@ -391,7 +365,13 @@ impl FrameSelection<'_> {
                             if let Some(effect) = checked_native_use(callee, arguments) {
                                 retain(effect, start, &mut dependencies)
                             } else if let Some(call) = native_call(self.body, callee, arguments, destination, start) {
-                                self.declare_native_call(&call, intrinsics, location(start), &mut dependencies)
+                                self.declare_native_call(
+                                    &call,
+                                    intrinsics,
+                                    location(start),
+                                    native_owner,
+                                    &mut dependencies,
+                                )
                             } else {
                                 Ok(())
                             }
@@ -404,6 +384,54 @@ impl FrameSelection<'_> {
             dependencies.authored_callables = callables;
         }
         Ok(dependencies)
+    }
+
+    /// Close checked declarations without opening the executable that named them.
+    fn declare_retained_native_inputs(
+        &self,
+        facts: &FrameDemandFacts,
+        intrinsics: &[EnumDeclaration],
+        location: impl Fn(usize) -> SourceSpan + Copy,
+        native_owner: &str,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        let mut retain = |effect: FrameNativeUse<'_>, start: usize, dependencies: &mut FrameDependencies| {
+            let span = location(start);
+            if let Some(kind) = self.native_use(intrinsics, effect, &span, dependencies, native_owner)? {
+                dependencies.calls.push(Callee { kind, span });
+            }
+            Ok::<_, String>(())
+        };
+        for item in &facts.rust_items {
+            if !dependencies.rust_items.contains(item) {
+                dependencies.rust_items.push(item.clone());
+            }
+        }
+        for (target, start) in &facts.foreign_calls {
+            retain(FrameNativeUse::Foreign(target), *start, dependencies)?;
+        }
+        for (target, start) in &facts.field_tables {
+            retain(FrameNativeUse::FieldTable(target), *start, dependencies)?;
+        }
+        for call in facts.clone_calls.iter().filter(|call| call.projection.is_empty()) {
+            retain(FrameNativeUse::Clone(call), call.start, dependencies)?;
+        }
+        for format in &facts.formats {
+            retain(FrameNativeUse::Format(format), format.start, dependencies)?;
+        }
+        for access in &facts.static_accesses {
+            if let Some(kind) = crate::frame_static_access::declare_access(self, access)? {
+                dependencies.calls.push(Callee {
+                    kind,
+                    span: location(access.start),
+                });
+            }
+        }
+        for call in &facts.static_methods {
+            retain(FrameNativeUse::StaticMethod(call), call.start, dependencies)?;
+        }
+        self.declare_recorded_external_inputs(facts, intrinsics, location, native_owner, &mut retain, dependencies)?;
+        Ok(())
     }
 
     /// Merge positioned selections in checked operand evaluation order. Older records order declarations by location.
@@ -438,7 +466,7 @@ impl FrameSelection<'_> {
                 self.declare_recorded_runtime(call, intrinsics, &location(call.start), &mut dependencies.externals)?;
             }
             for call in native {
-                self.declare_native_call(call, intrinsics, location(call.start), dependencies)?;
+                self.declare_native_call(call, intrinsics, location(call.start), native_owner, dependencies)?;
             }
             dependencies
                 .externals
@@ -459,7 +487,7 @@ impl FrameSelection<'_> {
                 }
                 ExternalUseOrder::Native => {
                     let call = native.next().ok_or(mismatch)?;
-                    self.declare_native_call(call, intrinsics, location(call.start), dependencies)?;
+                    self.declare_native_call(call, intrinsics, location(call.start), native_owner, dependencies)?;
                 }
                 ExternalUseOrder::Collection => {
                     let call = list.next().ok_or(mismatch)?;
@@ -609,17 +637,22 @@ impl FrameSelection<'_> {
         call: &NativeCallFacts,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
+        native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         if crate::frame_source_operands::constructor_kind(&call.target.kind) {
-            return crate::frame_source_operands::declare_constructor_operands(
+            let model = crate::frame_source_operands::declare_constructor_operands(
                 self,
                 call,
                 intrinsics,
                 &span,
                 &mut dependencies.externals,
                 &mut dependencies.calls,
-            );
+            )?;
+            if let Some(model) = model {
+                self.declare_model_defaults(model, &call.defaults, intrinsics, &span, native_owner, dependencies)?;
+            }
+            return Ok(());
         }
         if !call.operands.is_empty()
             && crate::frame_source_operands::declare_source_operands(
@@ -646,6 +679,62 @@ impl FrameSelection<'_> {
             &mut dependencies.calls,
         )?;
         dependencies.externals.push(declaration);
+        Ok(())
+    }
+
+    /// Declare each selected field computation under its original owner and the caller's source anchor.
+    fn declare_model_defaults(
+        &self,
+        model: &incan_semantics_core::body_ir::NominalDeclaration,
+        slots: &[usize],
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        native_owner: &str,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        use incan_semantics_core::body_ir::CallableParamDefault;
+
+        for &slot in slots {
+            let body = crate::defaults::field_default_frame(&self.program.nominals, model, slot)?
+                .ok_or("checked construction lost its selected field default")?;
+            let CallableParamDefault::Source(computation) = &body.params[slot].default else {
+                continue;
+            };
+            let recorded = self.program.recorded.namespace_model_default(body, slot)?;
+            let fallback = if recorded.is_none() {
+                crate::nominal_frames::project_model_default(self.module, body, computation, slot)
+            } else {
+                None
+            };
+            let facts = recorded
+                .as_ref()
+                .map(|record| record.facts)
+                .or(fallback.as_ref())
+                .ok_or("checked construction lost its selected default demands")?;
+            let key = (body.direct_call_id.clone(), slot);
+            if dependencies.active_defaults.contains(&key) {
+                return Err("unsupported recursive checked default arguments".into());
+            }
+            dependencies.active_defaults.push(key);
+            let default = FrameSelection {
+                module: self.module,
+                program: self.program,
+                body,
+                unions: self.unions,
+                file: self.file,
+                type_arguments: &[],
+                role: self.role,
+            };
+            let result = default.declare_retained_native_inputs(
+                &facts.demands,
+                intrinsics,
+                |_| span.clone(),
+                native_owner,
+                dependencies,
+            );
+            dependencies.active_defaults.pop();
+            result?;
+        }
         Ok(())
     }
 
