@@ -1,6 +1,7 @@
 """Replay published executable-fragment requirements from canonical dependency roots for the hello read census."""
 
-from rust::incan_semantics_core import CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, decode_incan_symbol_identity, encode_incan_symbol_identity
+from rust::incan_authority import CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin
+from rust::incan_semantics_core import decode_incan_symbol_identity, encode_incan_symbol_identity
 from rust::incan_semantics_core::executable_representation import DeclarationCoverage, ExecutableDeclaration, SurfaceIndex
 from std.fs import MappedView, Path
 from pub::incan_platform.store.index import view_digest
