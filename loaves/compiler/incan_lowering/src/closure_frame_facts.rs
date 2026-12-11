@@ -173,6 +173,7 @@ fn project(
         consumes: body.consumes_environment,
         send: body.native_storage.as_ref().is_some_and(|storage| storage.send),
         sync: body.native_storage.as_ref().is_some_and(|storage| storage.sync),
+        formats: crate::nominal_frames::closure_format_uses(owner, &body.stmts),
     };
     (!closure.requires_owned_environment() || closure.shared_text.is_empty()).then_some(closure)
 }

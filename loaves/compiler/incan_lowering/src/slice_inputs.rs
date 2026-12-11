@@ -266,30 +266,50 @@ pub fn lower_slice_method(
             let Some(value) = arguments[1].as_one() else {
                 return Err("unsupported Body IR list method spread argument".into());
             };
-            let needle_type = shared_receiver_type(element.clone())?;
-            let needle = call_argument_operand(builder, value, &needle_type, span, false, IncanInputAccess::Inferred)?;
-            let helper = if method == ListMethodId::Count {
-                "incan_std_primitives::collections::list_count"
-            } else {
-                "incan_std_primitives::collections::list_index"
-            };
-            let output = call_destination(builder, destination, PlanType::Int, span)?;
-            instantiated_external_call(
+            let declaration = declare_slice_method(method, arguments.len(), &element, span)?
+                .ok_or("unsupported Body IR slice method")?;
+            let needle = call_argument_operand(
                 builder,
-                helper,
-                vec![element.clone()],
-                vec![PlanType::SliceRef(vec![element]), needle_type],
-                PlanType::Int,
-                vec![view, needle],
-                output,
+                value,
+                &declaration.parameters[1],
                 span,
-            )
+                false,
+                IncanInputAccess::Inferred,
+            )?;
+            let output = call_destination(builder, destination, PlanType::Int, span)?;
+            emit_instantiated_external(builder, declaration, vec![view, needle], output)
         }
         _ => Err(format!(
             "unsupported Body IR list Method {method:?} on a shared list parameter in {}",
             builder.name
         )),
     }
+}
+
+/// Declare the method that reads or copies a checked lent slice.
+pub(crate) fn declare_slice_method(
+    method: ListMethodId,
+    arity: usize,
+    element: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    let operation = match (method, arity) {
+        (ListMethodId::Clone, 1) => return slice_copy_declaration(element, span).map(Some),
+        (ListMethodId::Count, 1) => return Ok(Some(slice_length_declaration(element, span))),
+        (ListMethodId::Count, 2) => "incan_std_primitives::collections::list_count",
+        (ListMethodId::Index, 2) => "incan_std_primitives::collections::list_index",
+        _ => return Ok(None),
+    };
+    Ok(Some(ExternalFunction {
+        path: operation.into(),
+        type_arguments: vec![element.clone()],
+        parameters: vec![
+            PlanType::SliceRef(vec![element.clone()]),
+            shared_receiver_type(element.clone())?,
+        ],
+        return_type: PlanType::Int,
+        span: span.clone(),
+    }))
 }
 
 /// Adapt a function item whose frame lends slices to a function-pointer signature that lends vectors.

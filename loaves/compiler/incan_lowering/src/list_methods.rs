@@ -337,6 +337,33 @@ fn list_method_signature(
     })
 }
 
+/// Declare the selected vector method's exact ABI and receiver loan.
+pub(crate) fn declare_list_method(
+    method: ListMethodId,
+    leaf: &ListLeaf,
+    depth: i64,
+    arity: usize,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let (path, mutable, result, inputs) = list_method_signature(method, leaf, depth, arity)?;
+    if arity != inputs.len() + 1 {
+        return Err(format!("unsupported Body IR list Method arity {method:?}"));
+    }
+    let receiver = if mutable {
+        PlanType::ListMutRef(leaf.clone(), depth)
+    } else {
+        PlanType::ListRef(leaf.clone(), depth)
+    };
+    let parameters = std::iter::once(receiver).chain(inputs).collect();
+    Ok(crate::builtins::list_declaration(
+        path,
+        list_element(leaf, depth),
+        parameters,
+        result,
+        span,
+    ))
+}
+
 /// Move the selected child out of an owned list at its final read. The checked index keeps ordinary list bounds and
 /// negative-index behavior. No remaining observer can see the order of the unselected children.
 pub fn take_ended_list_item(
@@ -417,11 +444,11 @@ pub fn lower_list_method(
     );
     let source_location = format!("{}:{}:{}", span.file, span.line, span.column);
     let (leaf, depth) = require_list_shape(&receiver_type, &format!("{description} at {source_location}"))?;
-    let element = list_element(&leaf, depth);
-    let (name, mutable, result, parameters) = list_method_signature(method, &leaf, depth, arguments.len())?;
-    if arguments.len() != parameters.len() + 1 {
-        return Err(format!("unsupported Body IR list Method arity {method:?}"));
-    }
+    let declaration = declare_list_method(method, &leaf, depth, arguments.len(), span)?;
+    let [receiver, parameters @ ..] = declaration.parameters.as_slice() else {
+        return Err("unsupported Body IR list method receiver".into());
+    };
+    let mutable = matches!(receiver, PlanType::ListMutRef(..));
     let mut operands = Vec::with_capacity(parameters.len());
     for (index, parameter) in parameters.iter().enumerate() {
         if method == ListMethodId::Extend {
@@ -435,14 +462,7 @@ pub fn lower_list_method(
             }
         }
     }
-    let receiver_type = if mutable {
-        PlanType::ListMutRef(leaf, depth)
-    } else {
-        PlanType::ListRef(leaf, depth)
-    };
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    let mut all_parameters = vec![receiver_type];
-    all_parameters.extend(parameters);
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
     if mutable && let Some(source) = static_projections::mutable_receiver(arguments)? {
         return static_projections::mutate_collection(
             builder,
@@ -453,7 +473,7 @@ pub fn lower_list_method(
             |frame, receiver, mut operands, output| {
                 let reference = list_borrow(frame, receiver, true, span)?;
                 operands.insert(0, reference);
-                list_call(frame, name, element, all_parameters, result, operands, output, span);
+                crate::builtins::emit_list_declaration(frame, declaration, operands, output, span);
                 Ok(())
             },
         );
@@ -461,16 +481,7 @@ pub fn lower_list_method(
     let (reference, cell) = list_method_receiver(builder, arguments, mutable, span)?;
     let mut all_operands = vec![reference];
     all_operands.extend(operands);
-    list_call(
-        builder,
-        name,
-        element,
-        all_parameters,
-        result,
-        all_operands,
-        output,
-        span,
-    );
+    crate::builtins::emit_list_declaration(builder, declaration, all_operands, output, span);
     if mutable && let Some((global, receiver)) = cell {
         persist_static_value(builder, &global, receiver, span)?;
     }

@@ -286,6 +286,19 @@ impl<'a> FrameSelection<'a> {
             };
             for (position, site) in sites.iter().enumerate() {
                 let slot = site.destination + 1;
+                let mut native_effects = Vec::new();
+                for format in &site.formats {
+                    if let Some(kind) = crate::frame_format_uses::declare_format_use(self, format, intrinsics)? {
+                        native_effects.push(Callee {
+                            kind,
+                            span: crate::checked_values::indexed_location(
+                                &declaration.line_starts,
+                                &incan_semantics_core::HirSourceSpan::new(format.start, format.start),
+                                self.file,
+                            ),
+                        });
+                    }
+                }
                 let (helpers, carrier) = LiftedDeclaration::for_site(
                     declaration.native_owner(),
                     &types,
@@ -293,6 +306,7 @@ impl<'a> FrameSelection<'a> {
                     pointer_storage.contains(&plan_index(slot)),
                     self.file,
                     &declaration.line_starts,
+                    native_effects,
                 )?;
                 declaration.helpers.extend(helpers);
                 final_carriers.insert(slot, carrier);

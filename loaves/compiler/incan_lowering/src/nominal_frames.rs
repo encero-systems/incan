@@ -11,8 +11,8 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
-    CloneCallFacts, ClosureBranch, CollectionCallFacts, ExternalUseOrder, FrameMemberRead, FrameMemberReceiver,
-    NativeCallFacts, NominalFrameFacts,
+    CloneCallFacts, ClosureBranch, CollectionCallFacts, ExternalUseOrder, FrameFormatFacts, FrameMemberRead,
+    FrameMemberReceiver, NativeCallFacts, NominalFrameFacts,
 };
 
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
@@ -146,6 +146,8 @@ pub(crate) enum FrameNativeUse<'a> {
     FieldTable(&'a incan_semantics_core::body_ir::TypeMetadataTarget),
     /// A clone selected for a checked whole receiver.
     Clone(&'a CloneCallFacts),
+    /// A native trait formatter selected by checked operand storage.
+    Format(&'a FrameFormatFacts),
 }
 
 /// Select foreign declarations and metadata only from their exact checked operations.
@@ -170,6 +172,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     Collection(CollectionCallFacts),
     /// Checked plain-local clone whose native carrier is selected after closing its receiver.
     Clone(CloneCallFacts),
+    /// A formatting site belonging to this executable.
+    Format(FrameFormatFacts),
 }
 
 /// A checked source visitor whose conditional path lends helper identity without retaining the block.
@@ -202,8 +206,16 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         Some(body.block.scope),
         false,
         &mut false,
-        &mut |statement| {
+        &mut |statement, nested_callable| {
             let start = statement.span.start;
+            if !nested_callable {
+                crate::frame_format_uses::visit_format_uses(body, statement, |format| {
+                    visit(DeclaredFrameInput::Format(format), start);
+                });
+            }
+            if let Some(method) = crate::frame_collection_methods::checked_collection_method(statement) {
+                visit(DeclaredFrameInput::Collection(method), start);
+            }
             if let Some(call) = crate::frame_collection_uses::checked_hash_literal(statement) {
                 visit(DeclaredFrameInput::Collection(call), start);
             }
@@ -283,6 +295,25 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
     );
 }
 
+/// Project the lifted evaluator's formatting uses from its own reached statements.
+pub(crate) fn closure_format_uses(owner: &Body, statements: &[Statement]) -> Vec<FrameFormatFacts> {
+    let mut formats = Vec::new();
+    visit_block(
+        owner,
+        statements,
+        None,
+        false,
+        &mut false,
+        &mut |statement, nested_callable| {
+            if !nested_callable {
+                crate::frame_format_uses::visit_format_uses(owner, statement, |format| formats.push(format));
+            }
+        },
+        None,
+    );
+    formats
+}
+
 /// Project literal branches, runtime branches and authorized unsafe regions before opening another executable.
 /// A stopped branch contributes no following statements. A region whose lowering is not yet projected stops here.
 fn visit_block<'a>(
@@ -291,7 +322,7 @@ fn visit_block<'a>(
     scope: Option<ScopeId>,
     inside_unsafe: bool,
     loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement),
+    visit: &mut dyn FnMut(&'a Statement, bool),
     mut reached: Option<&mut ReachedSites<'a, '_>>,
 ) -> bool {
     use incan_semantics_core::body_ir::{AssertionKind, Rvalue, StatementKind, TryErrorRouting};
@@ -387,7 +418,7 @@ fn visit_block<'a>(
             StatementKind::IterNext { .. } => {
                 // Polling falls through on a value and selects the enclosing loop's exit on exhaustion.
                 *loop_exit = true;
-                visit(statement);
+                visit(statement, false);
             }
             StatementKind::Assign {
                 rvalue: Rvalue::Closure { body, .. },
@@ -401,30 +432,38 @@ fn visit_block<'a>(
                     None,
                     false,
                     &mut false,
-                    &mut |statement| match &statement.kind {
+                    &mut |statement, _| match &statement.kind {
                         StatementKind::Call { callee, args, .. }
                             if selected_native_call(callee, args).is_some()
                                 || crate::strings::CheckedTextHelper::for_call(callee).is_some() =>
                         {
-                            visit(statement);
+                            visit(statement, true);
                         }
                         StatementKind::Assign {
                             rvalue: Rvalue::Format(_) | Rvalue::Use(_),
                             ..
-                        } => visit(statement),
+                        } => visit(statement, true),
                         _ => {}
                     },
                     None,
                 );
             }
             StatementKind::Assign {
-                rvalue: Rvalue::Match { .. } | Rvalue::Generator { .. },
+                rvalue: Rvalue::Match { arms, .. },
+                ..
+            } => {
+                if !visit_match_arms(frame, arms, scope, inside_unsafe, loop_exit, visit) {
+                    return false;
+                }
+            }
+            StatementKind::Assign {
+                rvalue: Rvalue::Generator { .. },
                 ..
             } => return false,
             StatementKind::Call { .. }
             | StatementKind::Assign { .. }
             | StatementKind::Drop { .. }
-            | StatementKind::Expr { .. } => visit(statement),
+            | StatementKind::Expr { .. } => visit(statement, false),
             StatementKind::TryPropagate {
                 error_routing:
                     TryErrorRouting::SameType { .. }
@@ -434,19 +473,19 @@ fn visit_block<'a>(
                     },
                 ..
             } => {
-                visit(statement);
+                visit(statement, false);
             }
             StatementKind::Assert {
                 kind: AssertionKind::Condition { cond },
                 ..
             } => {
-                visit(statement);
+                visit(statement, false);
                 if matches!(cond, Operand::Constant(Constant::Bool(false))) {
                     return false;
                 }
             }
             StatementKind::Return { .. } => {
-                visit(statement);
+                visit(statement, false);
                 return false;
             }
             _ => return false,
@@ -455,13 +494,32 @@ fn visit_block<'a>(
     true
 }
 
+/// Visit each emitted arm's guard before its body and continue only if an arm reaches the join.
+fn visit_match_arms<'a>(
+    frame: &Body,
+    arms: &'a [incan_semantics_core::body_ir::MatchArm],
+    scope: Option<ScopeId>,
+    inside_unsafe: bool,
+    loop_exit: &mut bool,
+    visit: &mut dyn FnMut(&'a Statement, bool),
+) -> bool {
+    let mut reaches_join = false;
+    for arm in arms {
+        if arm.guard.is_some() && !visit_block(frame, &arm.guard_stmts, scope, inside_unsafe, loop_exit, visit, None) {
+            return false;
+        }
+        reaches_join |= visit_block(frame, &arm.body_stmts, scope, inside_unsafe, loop_exit, visit, None);
+    }
+    reaches_join
+}
+
 /// Carry the declaring statement and arm through a branch in the same order used to emit its bodies.
 fn visit_conditional_branch<'a>(
     frame: &Body,
     block: &'a Block,
     inside_unsafe: bool,
     loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement),
+    visit: &mut dyn FnMut(&'a Statement, bool),
     reached: Option<&mut ReachedSites<'a, '_>>,
     branch: ClosureBranch,
 ) -> bool {
@@ -488,7 +546,7 @@ fn visit_region<'a>(
     block: &'a Block,
     inside_unsafe: bool,
     loop_exit: &mut bool,
-    visit: &mut dyn FnMut(&'a Statement),
+    visit: &mut dyn FnMut(&'a Statement, bool),
 ) -> bool {
     visit_block(
         frame,
@@ -607,6 +665,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut native_calls = Vec::new();
             let mut collection_calls = Vec::new();
             let mut clone_calls = Vec::new();
+            let mut formats = Vec::new();
             let mut external_order = Vec::new();
             let mut last_external_start = None;
             let mut nonlexical_external_order = false;
@@ -654,11 +713,12 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                         order_external(ExternalUseOrder::Collection, start);
                     }
                     DeclaredFrameInput::Clone(call) => clone_calls.push(call),
+                    DeclaredFrameInput::Format(format) => formats.push(format),
                     DeclaredFrameInput::Call(callee, args, destination) => {
                         match checked_native_use(callee, args) {
                             Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), start)),
                             Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
-                            Some(FrameNativeUse::Clone(_)) | None => {}
+                            Some(FrameNativeUse::Clone(_) | FrameNativeUse::Format(_)) | None => {}
                         }
                         if let Some(call) = native_call(callee, args, destination, start) {
                             native_calls.push(call);
@@ -689,6 +749,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     native_calls,
                     collection_calls,
                     clone_calls,
+                    formats,
                     external_order,
                     storage,
                 },

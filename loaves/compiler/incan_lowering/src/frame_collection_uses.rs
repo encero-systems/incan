@@ -104,27 +104,6 @@ pub(crate) fn checked_collection_call<'a>(
             let fields = checked_collection_fields(&read.place)?;
             (local, CollectionCallKind::Length(fields), None)
         }
-        StatementKind::Call {
-            callee: Callee::Method(target),
-            args,
-            ..
-        } if target.builtin_dict() == Some(DictMethodId::Get) => {
-            let [receiver, key, default] = args.as_slice() else {
-                return None;
-            };
-            let Operand::Place(read) = receiver.as_one()? else {
-                return None;
-            };
-            let fields = checked_collection_fields(&read.place)?;
-            let literal = [key.as_one()?, default.as_one()?]
-                .iter()
-                .position(|value| matches!(value, Operand::Constant(Constant::Str(_))));
-            (
-                read.place.local_id()?.index(),
-                CollectionCallKind::DictionaryDefault(fields),
-                literal.map(|index| index + 1),
-            )
-        }
         StatementKind::Assign { place, rvalue } if matches!(place.projection.last(), Some(PlaceElem::Index(_))) => {
             let (PlaceElem::Index(key), fields) = place.projection.split_last()? else {
                 return None;
@@ -307,6 +286,11 @@ pub(crate) fn declare_collection_call(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
+    if let CollectionCallKind::Method(method) = &call.kind {
+        return crate::frame_collection_methods::declare_collection_method(
+            frame, call.local, method, intrinsics, span, externals,
+        );
+    }
     let native = selected_local_type(frame, call.local, intrinsics)?;
     if let CollectionCallKind::SliceCursor { item } = call.kind {
         return declare_slice_cursor(frame, call.local, item, native, intrinsics, span, externals);

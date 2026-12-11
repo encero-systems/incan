@@ -1,6 +1,6 @@
 //! The native declaration of a lifted checked closure evaluator.
 
-use incan_mir_plan_native::{BasicBlock, Function, Local, Parameter, PlanType, SourceSpan};
+use incan_mir_plan_native::{BasicBlock, Callee, Function, Local, Parameter, PlanType, SourceSpan};
 use incan_semantics_core::HirSourceSpan;
 use internal_models_native::namespace_nominal_records::ClosureFrameFacts;
 
@@ -31,6 +31,7 @@ impl LiftedDeclaration {
         pointer_storage: bool,
         file: &str,
         line_starts: &[i64],
+        native_effects: Vec<Callee>,
     ) -> Result<(Vec<Self>, PlanType), String> {
         let carrier = |position: usize| {
             locals
@@ -65,7 +66,8 @@ impl LiftedDeclaration {
         }
         let name = lifted_closure_name(owner, &HelperSite::closure_suffix(&site.branches, site.statement));
         let span = indexed_location(line_starts, &HirSourceSpan::new(site.start, site.start), file);
-        let evaluator = ClosureEvaluator::checked(&name, &captures, &signature, &site.defaults, &span)?;
+        let mut evaluator = ClosureEvaluator::checked(&name, &captures, &signature, &site.defaults, &span)?;
+        evaluator.native_effects = native_effects;
         let mut declarations = vec![Self::Evaluator(evaluator)];
         let carrier = if !captures.is_empty() || is_owned_callable(target) {
             closure_arguments(&signature)?;
@@ -140,6 +142,7 @@ pub(crate) struct ClosureEvaluator {
     parameters: Vec<Parameter>,
     result: PlanType,
     span: SourceSpan,
+    native_effects: Vec<Callee>,
 }
 
 impl ClosureEvaluator {
@@ -173,6 +176,7 @@ impl ClosureEvaluator {
             parameters,
             result: result.clone(),
             span: span.clone(),
+            native_effects: Vec::new(),
         })
     }
 
@@ -190,7 +194,7 @@ impl ClosureEvaluator {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: &[],
+            native_effects: &self.native_effects,
             future_callee: None,
         }
     }

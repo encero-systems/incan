@@ -21,6 +21,16 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        !frame.demands.formats.is_empty()
+            || frame.demands.closures.iter().any(|closure| !closure.formats.is_empty())
+            || frame
+                .demands
+                .collection_calls
+                .iter()
+                .any(|call| matches!(call.kind, CollectionCallKind::Method(_)))
+    }) {
+        NominalFrameVersion::SelectedEffects
+    } else if frames.iter().any(|frame| {
         frame.demands.native_calls.iter().any(|call| !call.operands.is_empty())
             || frame
                 .demands
@@ -219,7 +229,11 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                         .ok()
                         .and_then(|slot| slot.checked_add(1))
                         .is_none_or(|slot| !demands.storage.taking.contains(&slot))
+                || matches!(&call.kind, CollectionCallKind::Method(method) if method.result.is_some_and(invalid)
+                    || method.inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
         })
+        || demands.formats.iter().any(|format| invalid(format.local))
+        || demands.closures.iter().flat_map(|closure| &closure.formats).any(|format| invalid(format.local))
         || demands.clone_calls.iter().any(|call| invalid(call.local))
         || demands
             .closures
@@ -327,6 +341,9 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
     }
     if version.has_clone_calls() {
         fields.push(Cell::List(demands.clone_calls.iter().map(project_clone_call).collect()));
+    }
+    if version.has_selected_effects() {
+        fields.push(collections::project_formats(&demands.formats));
     }
     Ok(Cell::Tuple(fields))
 }
@@ -507,6 +524,9 @@ fn project_closure(closure: &ClosureFrameFacts, version: NominalFrameVersion) ->
                 .collect(),
         ));
     }
+    if version.has_selected_effects() {
+        fields.push(collections::project_formats(&closure.formats));
+    }
     Cell::Tuple(fields)
 }
 
@@ -514,6 +534,11 @@ fn project_closure(closure: &ClosureFrameFacts, version: NominalFrameVersion) ->
 fn restore_closure(value: Cell, version: NominalFrameVersion) -> Result<ClosureFrameFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace closure site".into());
+    };
+    let formats = if version.has_selected_effects() {
+        collections::restore_formats(fields.pop().ok_or("missing namespace closure format use list")?)?
+    } else {
+        Vec::new()
     };
     let branches = if version.has_closure_branches() {
         let Some(Cell::List(branches)) = fields.pop() else {
@@ -546,6 +571,7 @@ fn restore_closure(value: Cell, version: NominalFrameVersion) -> Result<ClosureF
         consumes: bool::restore(consumes)?,
         send: bool::restore(send)?,
         sync: bool::restore(sync)?,
+        formats,
     };
     if !closure.shared_text.is_empty()
         && (closure.requires_owned_environment()
@@ -693,6 +719,11 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let formats = if version.has_selected_effects() {
+        collections::restore_formats(fields.pop().ok_or("missing namespace format use list")?)?
+    } else {
+        Vec::new()
+    };
     let clone_calls = if version.has_clone_calls() {
         let Some(Cell::List(rows)) = fields.pop() else {
             return Err("invalid namespace clone operation list".into());
@@ -796,6 +827,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         collection_calls,
         clone_calls,
         external_order,
+        formats,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
             taking: i64::restore_list(taking)?,
@@ -932,6 +964,7 @@ mod tests {
                 collection_calls: Vec::new(),
                 clone_calls: Vec::new(),
                 external_order: Vec::new(),
+                formats: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],
                     taking: vec![1],
@@ -998,6 +1031,7 @@ mod tests {
             consumes: false,
             send: true,
             sync: false,
+            formats: Vec::new(),
         });
         frame.demands.callable_arguments.push(super::CallableArgumentFacts {
             statement: 4,

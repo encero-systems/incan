@@ -49,6 +49,9 @@ impl FrameSelection<'_> {
             for call in &facts.clone_calls {
                 retain(FrameNativeUse::Clone(call), call.start)?;
             }
+            for format in &facts.formats {
+                retain(FrameNativeUse::Format(format), format.start)?;
+            }
             self.declare_recorded_external_inputs(facts, intrinsics, location, &mut externals)?;
         } else {
             let mut selected = Ok(());
@@ -75,6 +78,7 @@ impl FrameSelection<'_> {
                             declare_collection_call(self, &call, intrinsics, &location(start), &mut externals)
                         }
                         DeclaredFrameInput::Clone(call) => retain(FrameNativeUse::Clone(&call), call.start),
+                        DeclaredFrameInput::Format(format) => retain(FrameNativeUse::Format(&format), format.start),
                         DeclaredFrameInput::Call(callee, arguments, destination) => {
                             if let Some(effect) = checked_native_use(callee, arguments) {
                                 retain(effect, start)
@@ -348,6 +352,7 @@ impl FrameSelection<'_> {
                 Ok(Some(CalleeKind::FieldMetadata(owner, info)))
             }
             FrameNativeUse::Clone(call) => crate::frame_clone_uses::declare_clone(self, call, intrinsics),
+            FrameNativeUse::Format(format) => crate::frame_format_uses::declare_format_use(self, format, intrinsics),
         }
     }
 }

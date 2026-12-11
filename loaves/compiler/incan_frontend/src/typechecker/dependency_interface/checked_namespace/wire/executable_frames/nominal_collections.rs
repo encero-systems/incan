@@ -1,8 +1,11 @@
 //! Encode checked collection declaration facts beside a namespace's executable owners.
 
+use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
+use incan_semantics_core::body_ir::FormatStyle;
 use incan_semantics_core::encode_incan_symbol_identity;
 use internal_models_native::namespace_nominal_records::{
-    CheckedTextInput, CollectionCallFacts, CollectionCallKind, ExternalUseOrder, FrameFieldRead, NominalFrameVersion,
+    CheckedCollectionMethod, CheckedTextInput, CollectionCallFacts, CollectionCallKind, CollectionMethodFacts,
+    ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion,
 };
 
 use super::{Cell, Project, restore_identity};
@@ -43,6 +46,11 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::HashLiteral { .. } => 10,
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
+        CollectionCallKind::Method(ref method) => match method.method {
+            CheckedCollectionMethod::List(_) => 13,
+            CheckedCollectionMethod::Dictionary(_) => 14,
+            CheckedCollectionMethod::Set(_) => 15,
+        },
     };
     let mut row = vec![
         tag.project(),
@@ -59,6 +67,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::StoreField { fields, .. }
             | CollectionCallKind::BorrowedCursor { fields, .. }
             | CollectionCallKind::WriteIndex { fields, .. } => fields.as_slice(),
+            CollectionCallKind::Method(method) => method.fields.as_slice(),
             _ => &[],
         };
         row.push(project_fields(fields));
@@ -66,6 +75,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     if version.has_collection_access() {
         let item = match call.kind {
             CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. } => Some(item),
+            CollectionCallKind::Method(ref method) => method.result,
             _ => None,
         };
         row.push(item.project());
@@ -78,9 +88,28 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
                 .map(|&(first, second)| project_text_inputs(first, second))
                 .collect(),
             CollectionCallKind::StoreField { value, .. } => vec![project_text_inputs(value, None)],
+            CollectionCallKind::Method(ref method) => method
+                .inputs
+                .iter()
+                .map(|&input| project_text_inputs(input, None))
+                .collect(),
             _ => Vec::new(),
         };
         row.push(Cell::List(inputs));
+    }
+    if version.has_selected_effects() {
+        let name = match call.kind {
+            CollectionCallKind::Method(ref method) => Some(
+                match method.method {
+                    CheckedCollectionMethod::List(id) => list_methods::as_str(id),
+                    CheckedCollectionMethod::Dictionary(id) => dict_methods::as_str(id),
+                    CheckedCollectionMethod::Set(id) => set_methods::as_str(id),
+                }
+                .to_owned(),
+            ),
+            _ => None,
+        };
+        row.push(name.project());
     }
     Cell::Tuple(row)
 }
@@ -92,6 +121,11 @@ pub(super) fn restore_collection_call(
 ) -> Result<CollectionCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
+    };
+    let mut method = if version.has_selected_effects() {
+        Option::<String>::restore(fields.pop().ok_or("missing namespace method selector")?)?
+    } else {
+        None
     };
     let (mut item, mut inputs) = if version.has_collection_access() {
         let Some(Cell::List(inputs)) = fields.pop() else {
@@ -110,7 +144,8 @@ pub(super) fn restore_collection_call(
     let [tag, local, start, text_literal] = fields
         .try_into()
         .map_err(|_| "invalid namespace list operation fields")?;
-    let kind = match usize::restore(tag)? {
+    let tag = usize::restore(tag)?;
+    let kind = match tag {
         0 => CollectionCallKind::Empty,
         1 => CollectionCallKind::Elements,
         2 => CollectionCallKind::Contains,
@@ -161,6 +196,13 @@ pub(super) fn restore_collection_call(
             fields: std::mem::take(&mut selectors),
             item: item.take().ok_or("missing namespace borrowed cursor item slot")?,
         },
+        13..=15 if version.has_selected_effects() => CollectionCallKind::Method(restore_collection_method(
+            tag,
+            method.take().ok_or("missing namespace collection method")?,
+            std::mem::take(&mut selectors),
+            std::mem::take(&mut inputs),
+            item.take(),
+        )?),
         _ => return Err("unknown namespace list operation".into()),
     };
     if !selectors.is_empty() {
@@ -171,6 +213,9 @@ pub(super) fn restore_collection_call(
     }
     if !inputs.is_empty() {
         return Err("unexpected indexed collection write inputs".into());
+    }
+    if method.is_some() {
+        return Err("unexpected namespace collection method selector".into());
     }
     let text_literal = Option::<usize>::restore(text_literal)?;
     if matches!(kind, CollectionCallKind::Length(_)) && text_literal.is_some() {
@@ -203,12 +248,104 @@ pub(super) fn restore_collection_call(
     if matches!(kind, CollectionCallKind::WriteIndex { .. }) && text_literal.is_some() {
         return Err("indexed collection write names a legacy text literal slot".into());
     }
+    if matches!(kind, CollectionCallKind::Method(_)) && text_literal.is_some() {
+        return Err("collection method names a legacy text literal slot".into());
+    }
     Ok(CollectionCallFacts {
         kind,
         local: usize::restore(local)?,
         start: usize::restore(start)?,
         text_literal,
     })
+}
+
+/// Restore the checked method using its registry identity and ordered input carriers.
+fn restore_collection_method(
+    tag: usize,
+    name: String,
+    fields: Vec<FrameFieldRead>,
+    inputs: Vec<Cell>,
+    result: Option<usize>,
+) -> Result<CollectionMethodFacts, String> {
+    let method = match tag {
+        13 => list_methods::from_str(&name)
+            .filter(|&id| list_methods::as_str(id) == name)
+            .map(CheckedCollectionMethod::List),
+        14 => dict_methods::from_str(&name)
+            .filter(|&id| dict_methods::as_str(id) == name)
+            .map(CheckedCollectionMethod::Dictionary),
+        15 => set_methods::from_str(&name)
+            .filter(|&id| set_methods::as_str(id) == name)
+            .map(CheckedCollectionMethod::Set),
+        _ => None,
+    }
+    .ok_or("invalid namespace collection method")?;
+    let inputs = inputs
+        .into_iter()
+        .map(|cell| {
+            let (input, extra) = restore_text_inputs(cell)?;
+            if extra.is_some() {
+                return Err("unexpected second collection method input".into());
+            }
+            Ok(input)
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(CollectionMethodFacts {
+        fields,
+        method,
+        inputs,
+        result,
+    })
+}
+
+/// Retain the local, field path and exact selection of each formatting site.
+pub(super) fn project_formats(formats: &[FrameFormatFacts]) -> Cell {
+    Cell::List(
+        formats
+            .iter()
+            .map(|format| {
+                let style = match format.style {
+                    FormatStyle::Display => 0usize,
+                    FormatStyle::Debug => 1,
+                    FormatStyle::TypeParameterDisplay => 2,
+                };
+                Cell::Tuple(vec![
+                    format.local.project(),
+                    format.start.project(),
+                    style.project(),
+                    project_fields(&format.fields),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// Read format sites owned by just the enclosing callable or lifted evaluator.
+pub(super) fn restore_formats(value: Cell) -> Result<Vec<FrameFormatFacts>, String> {
+    let Cell::List(formats) = value else {
+        return Err("invalid namespace format list".into());
+    };
+    formats
+        .into_iter()
+        .map(|value| {
+            let Cell::Tuple(fields) = value else {
+                return Err("invalid namespace format row".into());
+            };
+            let [local, start, style, fields] = fields.try_into().map_err(|_| "invalid namespace format fields")?;
+            let style = match usize::restore(style)? {
+                0 => FormatStyle::Display,
+                1 => FormatStyle::Debug,
+                2 => FormatStyle::TypeParameterDisplay,
+                _ => return Err("unknown namespace format style".into()),
+            };
+            Ok(FrameFormatFacts {
+                local: usize::restore(local)?,
+                start: usize::restore(start)?,
+                style,
+                fields: restore_fields(fields)?,
+            })
+        })
+        .collect()
 }
 
 /// Project the first evaluated input and the optional second input of an entry.
