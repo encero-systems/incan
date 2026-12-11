@@ -20,6 +20,7 @@ use crate::generators::declare_generator_constructor;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_frames::ClosedCallable;
+use crate::options::retain_instance_carriers;
 use crate::plan_product_inputs::native_executable_input;
 use crate::program_context::ProgramContext;
 use crate::type_parameters::{Instance, instantiate_declaration};
@@ -107,6 +108,16 @@ impl PreparedOrdinaryFrames {
             let arguments: Arc<[_]> = callable.arguments.into();
             let body = instantiate_declaration(declaration, &arguments, &[])?;
             let file = &self.files[source];
+            retain_instance_carriers(
+                &self.program.constructors,
+                &self.context,
+                &mut self.intrinsics,
+                &body,
+                declaration,
+                file,
+                &self.program.recorded,
+                CheckedBodyRole::Callable,
+            )?;
             let selection = self.instance_selection(&body, &arguments, source);
             let mut placed = selection
                 .declare(locations[source].shared(), &self.intrinsics)
@@ -139,6 +150,8 @@ impl PreparedOrdinaryFrames {
                 .entry(callable.template)
                 .or_default()
                 .push(Arc::clone(&arguments));
+            let helpers = placed.take_lifted_declarations();
+            let owner = pending.len();
             let instance = ClosedInstanceFrame {
                 template,
                 arguments,
@@ -152,6 +165,7 @@ impl PreparedOrdinaryFrames {
                 declaration: Some(OrdinaryRecipe::Instance(Box::new(instance))),
             }
             .admit(positions, pending)?;
+            self.lifted.declare(owner, source, helpers, positions, pending)?;
             if let Some(constructor) = constructor {
                 let constructor = constructor?;
                 PendingFrame {
