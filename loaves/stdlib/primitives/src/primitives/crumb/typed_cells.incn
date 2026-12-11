@@ -765,8 +765,8 @@ pub class TypedCellSource with Source[CrumbError]:
 
     def takes_default(self, info: FieldInfo) -> bool:
         """Permit only the checked empty-value policy of the reader's field."""
-        identity = hexlify(copy_frozen_bytes(info.identity))
-        return identity in self.fields.as_ref() and self.fields.as_ref()[identity].requested.absent == AbsentPolicy.Empty
+        key = hexlify(copy_frozen_bytes(info.identity))
+        return key in self.fields.as_ref() and self.fields.as_ref()[key].requested.absent == AbsentPolicy.Empty
 
     def invalid(mut self, error: ValidationError) -> CrumbError:
         """Preserve a validation failure's text in Crumb's typed failure channel."""
