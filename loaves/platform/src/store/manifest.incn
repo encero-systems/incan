@@ -70,7 +70,7 @@ pub def checked_manifest(root: Path, generation: int, digest: str, view: str) ->
                 else:
                     return Err(failure(StoreFailure.Integrity, path.value, f"malformed manifest line {line}"))
             if len(histories) > 0:
-                view_names = {item.view for item in views}
+                view_names = set([item.view for item in views])
                 for name in histories:
                     if name not in view_names:
                         return Err(failure(StoreFailure.Integrity, path.value, "history has no corresponding view"))
