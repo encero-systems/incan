@@ -45,12 +45,12 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
             pending = private.path().joinpath("inputs.d")
             description = descriptor_path(private.path(), "mixed", toolchain.typed_unit_descriptions())
             publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
+            reads = unit_compiler_reads(unit, toolchain, description)?
             _ = discover(
                 project, private.path(), arguments, environment, false, toolchain, selected.source_root,
                 incan_declarations=[description.0] + captured_source_arguments(toolchain),
-                extra_reads=unit_compiler_reads(unit, toolchain, description)? + [
-                    native.path for native in toolchain.externs
-                ],
+                extra_reads=reads.files + [native.path for native in toolchain.externs],
+                extra_directories=reads.directories,
             )?
             key = observed(unit, toolchain, selected, pending, arguments, environment, compiler)?
             if key.refusal != "" and not key.refusal.startswith(RELAXED_MACRO_REFUSAL):

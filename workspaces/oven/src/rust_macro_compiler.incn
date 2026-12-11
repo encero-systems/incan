@@ -22,7 +22,7 @@ from unit_freshness import fingerprint
 pub def capture_rust_compiler(
     mut command: BorrowedMut[Command], program: str, arguments: list[str], environment: Dict[str, str],
     unit: str, selected: Option[Toolchain] = None, extra_reads: list[str] = [], receipt_path: Option[Path] = None,
-    unit_driver: bool = false,
+    unit_driver: bool = false, extra_directories: list[str] = [],
 ) -> Result[CompilerOutput, str]:
     """
     Start rustc, a scoped driver or Clippy under one process-wide decision when its exact externs name native macros.
@@ -43,14 +43,14 @@ pub def capture_rust_compiler(
         Some(value) => value
     return capture_selected_macro_compiler(
         command, program, arguments, environment, project, unit, toolchain, selection, extra_reads, receipt_path,
-        unit_driver,
+        unit_driver, extra_directories,
     )
 
 
 pub def capture_selected_macro_compiler(
     mut command: BorrowedMut[Command], program: str, arguments: list[str], environment: Dict[str, str],
     project: Path, unit: str, toolchain: Toolchain, selection: MacroArtifacts, extra_reads: list[str],
-    receipt_path: Option[Path], unit_driver: bool = false,
+    receipt_path: Option[Path], unit_driver: bool = false, extra_directories: list[str] = [],
 ) -> Result[CompilerOutput, str]:
     """Apply the exact artifact and mode selection already used to identify a compiler's products."""
     if project.0 == "":
@@ -105,7 +105,7 @@ pub def capture_selected_macro_compiler(
             runtime = Path(executable).parent().parent().joinpath("lib")
             if runtime.is_dir() and runtime.0 not in inputs:
                 inputs.append(runtime.0)
-    directories = [Path(path).parent().0 for path in selection.native_reads]
+    directories = [Path(path).parent().0 for path in selection.native_reads] + extra_directories
     grant = CompilerGrant(read=inputs, directories=directories, write=writes, execute=execution)
     result = capture_compiler(command, Some(grant)).map_err(
         (error) => f"{unit}: cannot start a governed procedural macro compiler: {error}",

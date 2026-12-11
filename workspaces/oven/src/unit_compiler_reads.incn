@@ -9,7 +9,16 @@ from toolchain import Toolchain
 from unit import UnitDescription
 
 
-pub def unit_compiler_reads(unit: UnitDescription, toolchain: Toolchain, descriptor: Path) -> Result[list[str], str]:
+pub model UnitCompilerReads:
+    """Files and directory listings the compiler uses to assemble the selected unit."""
+
+    pub files: list[str]
+    pub directories: list[str]
+
+
+pub def unit_compiler_reads(
+    unit: UnitDescription, toolchain: Toolchain, descriptor: Path,
+) -> Result[UnitCompilerReads, str]:
     """Grant the authored Incan inputs, bound interfaces, and exact records of this compiler request."""
     mut ledger = load_ledger(Path(""))
     mut reads = unit_source_files(
@@ -33,4 +42,4 @@ pub def unit_compiler_reads(unit: UnitDescription, toolchain: Toolchain, descrip
     if let Some(records) = toolchain.compiler_records:
         if records.directory != "":
             reads.append(records.directory)
-    return Ok(reads)
+    return Ok(UnitCompilerReads(files=reads, directories=ledger.source_directories()))

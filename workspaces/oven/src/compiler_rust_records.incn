@@ -272,7 +272,8 @@ def capture_record_extractor(
         reads = unit_compiler_reads(unit, toolchain, description)?
         return capture_selected_macro_compiler(
             command, toolchain.driver, ["--out-dir", staged.0], settings, project, unit.package,
-            toolchain, selection, reads, Some(staged.joinpath(macro_receipt_name())),
+            toolchain, selection, reads.files, Some(staged.joinpath(macro_receipt_name())),
+            extra_directories=reads.directories,
         )
     return capture_compiler(command).map_err((error) => f"cannot prepare Rust records: {error}")
 

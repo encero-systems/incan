@@ -68,6 +68,7 @@ pub def discover(
     source_root: str,
     incan_declarations: list[str] = [],
     extra_reads: list[str] = [],
+    extra_directories: list[str] = [],
 ) -> Result[bool, str]:
     """Obtain rustc's real dep-info before naming an export; a normal refusal still receives its graph diagnostic."""
     mut program = rust_compiler(toolchain)
@@ -90,6 +91,7 @@ pub def discover(
         settings["RUSTC_BOOTSTRAP"] = "1"
     result = capture_rust_compiler(
         command, program, invocation, settings, project.0, Some(toolchain), extra_reads=extra_reads,
+        extra_directories=extra_directories,
     )?
     if not result.exited():
         return Err(f"Rust graph dependency discovery of {project.0} was interrupted ({result.terminal.describe()})")

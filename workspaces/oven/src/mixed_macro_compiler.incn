@@ -29,15 +29,16 @@ pub def capture_mixed_compiler(
     """Start an integrated Rust and Incan compilation under the same macro grant as its dependency discovery."""
     if let Some(selected) = unit.mixed_rust:
         if mixed_macro_process(unit, toolchain)?:
-            reads = unit_compiler_reads(unit, toolchain, descriptor)? + [native.path for native in toolchain.externs]
+            reads = unit_compiler_reads(unit, toolchain, descriptor)?
             mut flags = selection_arguments(unit, selected) + ["--out-dir", output.parent().0]
             if analysis_only:
                 flags.extend(["--emit", "metadata"])
             settings = package_environment(unit.project_root, selected, selected.crate_name)
             return capture_rust_compiler(
-                command, toolchain.driver, flags, settings, unit.package, Some(toolchain), extra_reads=reads,
+                command, toolchain.driver, flags, settings, unit.package, Some(toolchain),
+                extra_reads=reads.files + [native.path for native in toolchain.externs],
                 receipt_path=Some(output.parent().joinpath(macro_receipt_name())),
-                unit_driver=true,
+                unit_driver=true, extra_directories=reads.directories,
             )
     return capture_compiler(command).map_err((error) => str(error))
 
