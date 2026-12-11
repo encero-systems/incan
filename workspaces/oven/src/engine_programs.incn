@@ -1,6 +1,8 @@
 """The E1a unit-record producer: obtain today's whole native unit and select its exact payload in a project view."""
 
 from pub::incan_platform.store import stage_put
+from pub::incan_platform.ipc import session_id
+from std.encoding.hex import hexlify
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from request_environment import get_or
@@ -66,6 +68,7 @@ from unit_freshness import Key, descriptor_digest, fingerprint, unit_key, unit_k
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
 from shared_link import development_link, linkage_key
+from rust_freshness import RELAXED_MACRO_REFUSAL
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
@@ -645,14 +648,17 @@ pub def prepare_program(
         keying = begin_work()
         keyed, graph = unit_key_and_reach(ready, toolchain)?
         record_work(Operation.EngineGraphStaging, "program-source-key", keying)
-        selecting_facts = begin_work()
-        ready = select_graph_rust_facts(ready, graph)?
-        record_work(Operation.EngineGraphStaging, "program-select-rust-facts", selecting_facts)
-        registering_facts = begin_work()
-        ready = bind_program_rust_records(selected_bakery()?, ready, toolchain, graph)?
-        record_work(Operation.EngineGraphStaging, "program-register-rust-extraction", registering_facts)
-        key = Some(keyed)
-        reach = graph
+        if keyed.refusal.startswith(RELAXED_MACRO_REFUSAL):
+            whole = keyed.refusal
+        else:
+            selecting_facts = begin_work()
+            ready = select_graph_rust_facts(ready, graph)?
+            record_work(Operation.EngineGraphStaging, "program-select-rust-facts", selecting_facts)
+            registering_facts = begin_work()
+            ready = bind_program_rust_records(selected_bakery()?, ready, toolchain, graph)?
+            record_work(Operation.EngineGraphStaging, "program-register-rust-extraction", registering_facts)
+            key = Some(keyed)
+            reach = graph
         record_work(Operation.EngineGraphStaging, "program-rust-reach", selecting_rust)
     record_work(Operation.EnginePrepare, epoch.roots[0], preparing)
     return Ok(PreparedProgram(
@@ -770,10 +776,17 @@ def whole_unit_program(
                 library=true,
             ),
         )
-    compiled_key = unit_key(ready, toolchain)?
-    if compiled_key.refusal != "":
+    mut compiled_key = unit_key(ready, toolchain)?
+    transient = compiled_key.refusal.startswith(RELAXED_MACRO_REFUSAL)
+    if transient:
+        # Seal an execution payload for this request's lease without giving it a reusable producer identity.
+        nonce = hexlify(session_id()?)
+        compiled_key.digest = "sha256:" + fingerprint(["incan.oven.macro-launch/1", nonce])?
+        compiled_key.refusal = ""
+    elif compiled_key.refusal != "":
         return Err(compiled_key.refusal)
-    key = linkage_key(compiled_key, development_link(ready, true))?
+    shared = development_link(ready, not transient)
+    key = linkage_key(compiled_key, shared)?
     binary = program_binary(ready)
     report_attempt = whole_plan_report(ready, toolchain, compiled_key, report_lowering)?
     let report_lease: Borrowed[Option[TemporaryDirectory]] = report_attempt
@@ -783,7 +796,7 @@ def whole_unit_program(
     if let Some(report) = report_directory:
         ask_installed_read_report(report)?
     produced = obtain_executable(
-        ready, toolchain, binary, compiled_key, true, Some(store), true,
+        ready, toolchain, binary, compiled_key, not transient, Some(store), true,
         report_directory=report_directory,
         retry=program_retry(view_retry, indexed_retry, key.digest),
         for_execution=for_execution,
@@ -805,11 +818,14 @@ def whole_unit_program(
     )
     mut sealed: Option[SealedProgram] = None
     if produced.transaction is not None:
-        sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=development_link(ready, true)))
-    indexed = index_program(store, selector, unit, produced.transaction)?
+        sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=shared))
+    indexed = match transient:
+        true => produced.transaction
+        false => index_program(store, selector, unit, produced.transaction)?
     mut outcome = ProgramOutcome(
         code=0,
         unit=Some(unit),
+        transient=transient,
         evaluations=produced.evaluations,
         native_bakes=produced.native_bakes,
         console=console,

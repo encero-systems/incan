@@ -36,7 +36,8 @@ from rust_target import target_configuration
 from toml_fields import read_manifest, required_string
 from toolchain import NativeCrate, Toolchain
 from unit_freshness import Key, artifact_identity, fingerprint, record, reusable, staleness
-from rust_freshness import has_macro_grant
+from rust_freshness import RELAXED_MACRO_REFUSAL, has_macro_grant
+from unit_publication import record_payload
 from rust_macro_compiler import MACRO_COMPILER_RECEIPT
 from rust_freshness import (
     compilation_observations,
@@ -996,6 +997,8 @@ def compile_local_rust_library(
             facet.project,
             linked,
         )?
+    elif key.refusal.startswith(RELAXED_MACRO_REFUSAL):
+        record_payload(artifact, "", key.provenance, key.refusal)?
     match library_artifact(directory, declared.crate_name, context, declared.kind)?:
         None => return Err(f"rustc wrote no library for {declared.crate_name} into {directory.0}")
         Some(viewed) =>

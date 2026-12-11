@@ -219,6 +219,8 @@ pub model ProgramOutcome:
 
     pub code: i32
     pub unit: Option[NativeUnit] = None
+    # A request-specific launch payload from a deliberately uncacheable native compiler mode.
+    pub transient: bool = false
     pub evaluations: int = 0
     pub body_evaluations: int = 0
     pub incomplete_provider_proof: str = ""
