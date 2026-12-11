@@ -351,7 +351,7 @@ impl FrameSelection<'_> {
                         DeclaredFrameInput::OwnedClone(clone) => {
                             retain(FrameNativeUse::OwnedClone(&clone), clone.start, &mut dependencies)
                         }
-                        DeclaredFrameInput::Constructor(call) => {
+                        DeclaredFrameInput::SelectedCall(call) => {
                             self.declare_native_call(&call, intrinsics, location(start), &mut dependencies)
                         }
                         DeclaredFrameInput::StaticAccess(access) => {
@@ -607,6 +607,9 @@ impl FrameSelection<'_> {
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
     ) -> Result<Option<ExternalFunction>, String> {
+        if let Some((policy, source)) = call.numeric_resize() {
+            return crate::frame_resize::declare_resize(self, call, policy, source, intrinsics, &span).map(Some);
+        }
         if matches!(call.target.origin, SymbolOrigin::Package { .. }) {
             return self.compiled_call(call, intrinsics, span);
         }

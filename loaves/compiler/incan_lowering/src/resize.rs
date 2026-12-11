@@ -2,7 +2,8 @@
 
 use incan_lang::lang::types::numerics::NumericResizeMethodId;
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+    CalleeKind, Carrier, EnumDeclaration, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan,
+    assign as plan_assign,
 };
 
 use crate::frame::{Builder, place_type, terminate_call};
@@ -19,22 +20,12 @@ pub fn emit_resize(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let result = place_type(&builder.locals, &output);
-    let mut target = result.clone();
-    if policy == NumericResizeMethodId::Try {
-        let (_, declaration) = carrier_layout(builder, &result)?;
-        if declaration.carrier != Carrier::Option || declaration.variants.len() != 2 {
-            return Err("invalid Body IR checked resize carrier".into());
-        }
-        // An Option carrier lays out None then Some, so the payload is the second variant's.
-        let payloads = &declaration.variants[1].fields;
-        if payloads.len() != 1 {
-            return Err("invalid Body IR checked resize payload".into());
-        }
-        target = payloads[0].clone();
-    }
-    if !numeric_carrier(&target) {
-        return Err("unsupported Body IR resize destination outside numeric carriers".into());
-    }
+    let carrier = if policy == NumericResizeMethodId::Try {
+        Some(carrier_layout(builder, &result)?.1)
+    } else {
+        None
+    };
+    let target = resize_destination(policy, &result, carrier.as_ref())?;
     if matches!(
         policy,
         NumericResizeMethodId::Lossless | NumericResizeMethodId::Wrapping
@@ -46,25 +37,55 @@ pub fn emit_resize(
         ));
         return Ok(());
     }
+    let declaration = resize_declaration(policy, source, target, result, span)?;
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    builder.externals.push(declaration);
+    terminate_call(builder, callee, vec![operand], output, span);
+    Ok(())
+}
+
+/// Check the native destination, including the sole present payload for a checked resize.
+pub(crate) fn resize_destination(
+    policy: NumericResizeMethodId,
+    result: &PlanType,
+    carrier: Option<&EnumDeclaration>,
+) -> Result<PlanType, String> {
+    let target = if policy == NumericResizeMethodId::Try {
+        let carrier = carrier
+            .filter(|carrier| carrier.carrier == Carrier::Option && carrier.variants.len() == 2)
+            .ok_or("invalid Body IR checked resize carrier")?;
+        let [payload] = carrier.variants[1].fields.as_slice() else {
+            return Err("invalid Body IR checked resize payload".into());
+        };
+        payload
+    } else {
+        result
+    };
+    if !numeric_carrier(target) {
+        return Err("unsupported Body IR resize destination outside numeric carriers".into());
+    }
+    Ok(target.clone())
+}
+
+/// Declare the exact native helper for a resize with a checking or clamping policy.
+pub(crate) fn resize_declaration(
+    policy: NumericResizeMethodId,
+    source: PlanType,
+    target: PlanType,
+    result: PlanType,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
     let policy_name = match policy {
-        NumericResizeMethodId::Try => "try_resize",
-        NumericResizeMethodId::Saturating => "saturating_resize",
+        NumericResizeMethodId::Try | NumericResizeMethodId::Saturating => {
+            incan_lang::lang::types::numerics::resize_method_as_str(policy)
+        }
         _ => return Err("unsupported Body IR numeric resize policy".into()),
     };
-    let path = format!("incan_std_primitives::num::{policy_name}");
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: vec![source.clone(), target.clone()],
-        parameters: vec![source.clone()],
+    Ok(ExternalFunction {
+        path: format!("incan_std_primitives::num::{policy_name}"),
+        type_arguments: vec![source.clone(), target],
+        parameters: vec![source],
         return_type: result,
         span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path, vec![source, target]),
-        vec![operand],
-        output,
-        span,
-    );
-    Ok(())
+    })
 }

@@ -84,6 +84,8 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::SequenceBuiltin { builtin, .. } => match builtin {
             CheckedSequenceBuiltin::Sorted => 30,
             CheckedSequenceBuiltin::Sum => 31,
+            CheckedSequenceBuiltin::Minimum => 48,
+            CheckedSequenceBuiltin::Maximum => 49,
         },
         CollectionCallKind::FrozenSnapshot => 32,
         CollectionCallKind::Read {
@@ -488,6 +490,14 @@ pub(super) fn restore_collection_call(
             fields: comparison_fields
                 .take()
                 .ok_or("missing namespace comparison operand projections")?,
+        },
+        48..=49 if version.has_scalar_selections() => CollectionCallKind::SequenceBuiltin {
+            fields: std::mem::take(&mut selectors),
+            builtin: if tag == 48 {
+                CheckedSequenceBuiltin::Minimum
+            } else {
+                CheckedSequenceBuiltin::Maximum
+            },
         },
         _ => return Err("unknown namespace list operation".into()),
     };

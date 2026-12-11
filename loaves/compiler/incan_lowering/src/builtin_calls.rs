@@ -551,36 +551,11 @@ fn lower_extrema_builtin(
     }
     let source_type = argument_type(builder, arguments, 0, span)?;
     let (leaf, depth) = require_viewed_list_shape(&source_type, "unsupported Body IR extrema builtin type")?;
-    if depth != 1 {
-        return Err("unsupported Body IR nested extrema list".into());
-    }
-    let (suffix, result) = match leaf {
-        ListLeaf::Int => ("int", PlanType::Int),
-        ListLeaf::Float => ("float", PlanType::Float),
-        ListLeaf::Bool => ("bool", PlanType::Bool),
-        ListLeaf::Str => ("text", PlanType::String),
-        _ => return Err("unsupported Body IR extrema list element".into()),
-    };
-    let name = if builtin == BuiltinFnId::Max {
-        "maximum"
-    } else {
-        "minimum"
-    };
+    let declaration = crate::sequence_builtins::sequence_builtin_declaration(builtin, leaf, depth, span)?;
+    let result = declaration.return_type.clone();
     let output = call_destination(builder, destination, result.clone(), span)?;
     let reference = borrowed_list_argument(builder, arguments, 0, false, span)?;
-    let local = output.local;
-    external_call(
-        builder,
-        &format!("incan_native_runtime::{name}_{suffix}"),
-        vec![PlanType::ListRef(leaf, depth)],
-        result.clone(),
-        vec![reference],
-        output,
-        span,
-    );
-    if result == PlanType::String {
-        builder.owned.push(local);
-    }
+    crate::frame::emit_declared_external(builder, declaration, vec![reference], output, span);
     Ok(())
 }
 

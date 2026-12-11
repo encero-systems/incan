@@ -20,7 +20,7 @@ use crate::nominal_frames::whole_slot;
 use crate::plan_indices::plan_index;
 use crate::slice_inputs::{slice_copy_declaration, slice_element, viewed_list_shape};
 
-/// Retain a length-preserving sorted read or a supported numeric reduction on a checked sequence.
+/// Retain sorting, reduction or an extremum on a checked sequence.
 pub(crate) fn checked_sequence_builtin(statement: &Statement) -> Option<CollectionCallFacts> {
     let StatementKind::Call {
         callee: Callee::Function(CallableTarget::Named(target)),
@@ -33,6 +33,8 @@ pub(crate) fn checked_sequence_builtin(statement: &Statement) -> Option<Collecti
     let builtin = match target.builtin? {
         BuiltinFnId::Sorted => CheckedSequenceBuiltin::Sorted,
         BuiltinFnId::Sum => CheckedSequenceBuiltin::Sum,
+        BuiltinFnId::Min => CheckedSequenceBuiltin::Minimum,
+        BuiltinFnId::Max => CheckedSequenceBuiltin::Maximum,
         _ => return None,
     };
     let [argument] = args.as_slice() else { return None };

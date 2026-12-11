@@ -139,6 +139,9 @@ pub(crate) fn sequence_builtin_declaration(
     depth: i64,
     span: &SourceSpan,
 ) -> Result<ExternalFunction, String> {
+    if matches!(builtin, BuiltinFnId::Min | BuiltinFnId::Max) {
+        return extrema_declaration(builtin, leaf, depth, span);
+    }
     let borrowed = PlanType::ListRef(leaf.clone(), depth);
     let result = PlanType::List(leaf.clone(), depth);
     let (path, return_type) = match (builtin, &leaf, depth) {
@@ -162,6 +165,37 @@ pub(crate) fn sequence_builtin_declaration(
         path: path.into(),
         type_arguments: Vec::new(),
         parameters: vec![borrowed],
+        return_type,
+        span: span.clone(),
+    })
+}
+
+/// Classify a supported scalar sequence and its exact vector borrowing ABI.
+fn extrema_declaration(
+    builtin: BuiltinFnId,
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    if depth != 1 {
+        return Err("unsupported Body IR nested extrema list".into());
+    }
+    let (suffix, return_type) = match leaf {
+        ListLeaf::Int => ("int", PlanType::Int),
+        ListLeaf::Float => ("float", PlanType::Float),
+        ListLeaf::Bool => ("bool", PlanType::Bool),
+        ListLeaf::Str => ("text", PlanType::String),
+        _ => return Err("unsupported Body IR extrema list element".into()),
+    };
+    let name = if builtin == BuiltinFnId::Max {
+        "maximum"
+    } else {
+        "minimum"
+    };
+    Ok(ExternalFunction {
+        path: format!("incan_native_runtime::{name}_{suffix}"),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::ListRef(leaf, depth)],
         return_type,
         span: span.clone(),
     })

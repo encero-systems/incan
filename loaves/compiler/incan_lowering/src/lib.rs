@@ -92,6 +92,7 @@ mod frame_literal_spreads;
 mod frame_method_arguments;
 mod frame_native_operands;
 mod frame_projected_aliases;
+mod frame_resize;
 mod frame_runtime;
 mod frame_rust_items;
 mod frame_sequence_builtins;

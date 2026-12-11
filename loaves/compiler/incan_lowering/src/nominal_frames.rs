@@ -182,8 +182,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     TypedRuntime(&'static str, usize),
     /// An exact checked call whose linkage can depend on its destination and argument contract.
     Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
-    /// Checked inputs assigned to a canonical constructor's fields.
-    Constructor(NativeCallFacts),
+    /// A canonical call whose checked operands and result have already been selected.
+    SelectedCall(NativeCallFacts),
     /// Checked collection operation and the slot that determines its native declaration.
     Collection(CollectionCallFacts),
     /// Checked plain-local clone whose native carrier is selected after closing its receiver.
@@ -289,7 +289,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 visit(DeclaredFrameInput::Collection(call), start);
             }
             if let Some(constructor) = crate::frame_source_operands::checked_constructor_inputs(statement) {
-                visit(DeclaredFrameInput::Constructor(constructor), start);
+                visit(DeclaredFrameInput::SelectedCall(constructor), start);
             }
             if let Some(list) = crate::frame_collection_uses::checked_collection_call(
                 body,
@@ -340,6 +340,10 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                         visit(DeclaredFrameInput::Runtime(FrameRuntimeCall::ConcatText.path()), start);
                     }
                     visit(DeclaredFrameInput::TypedRuntime(kind.path(), local), start);
+                }
+                if let Some(call) = crate::frame_resize::checked_resize(body, callee, args, destination.as_ref(), start)
+                {
+                    visit(DeclaredFrameInput::SelectedCall(call), start);
                 }
                 crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
                     visit(DeclaredFrameInput::Runtime(path), start);
@@ -651,7 +655,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                             rust_items.push(path.to_owned());
                         }
                     }
-                    DeclaredFrameInput::Constructor(call) => {
+                    DeclaredFrameInput::SelectedCall(call) => {
                         order_external(ExternalUseOrder::Native, start);
                         native_calls.push(call);
                     }

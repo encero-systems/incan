@@ -61,6 +61,7 @@ const ENUMERATION_AND_SNAPSHOT_FRAME_VERSION: &[u8] = b"NSNT\x23";
 const INDEXED_FIELDS_FRAME_VERSION: &[u8] = b"NSNT\x24";
 const STATIC_WRITES_FRAME_VERSION: &[u8] = b"NSNT\x25";
 const PROJECTED_COMPARE_FRAME_VERSION: &[u8] = b"NSNT\x26";
+const SCALAR_SELECTION_FRAME_VERSION: &[u8] = b"NSNT\x27";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -241,6 +242,47 @@ pub struct NativeCallFacts {
 }
 
 impl NativeCallFacts {
+    /// Validate the builtin identity and exact scalar source of a native numeric resize.
+    pub fn numeric_resize(
+        &self,
+    ) -> Option<(
+        incan_lang::lang::types::numerics::NumericResizeMethodId,
+        &incan_semantics_core::IncanPrimitiveType,
+    )> {
+        use incan_lang::lang::builtins::{BuiltinMethodId, method_from_parts};
+        use incan_lang::lang::types::numerics::{NumericResizeMethodId, NumericTypeId};
+        use incan_semantics_core::{HirSourceSpan, IncanPrimitiveType, SymbolNamespace};
+
+        let target = &self.target;
+        if target.origin != SymbolOrigin::Builtin
+            || target.namespace != SymbolNamespace::Member
+            || target.kind != SemanticSourceTargetKind::Method
+            || target.scope_discriminant.is_some()
+            || target.declaration_span != HirSourceSpan::new(0, 0)
+            || self.receiver.is_some()
+            || self.result.is_none()
+            || self.operands.iter().any(|operand| operand.parameter != 0)
+            || self.operands.len() > 1
+        {
+            return None;
+        }
+        let (owner, member) = target.declaration_name.split_once('.')?;
+        let BuiltinMethodId::NumericResize(number, policy) = method_from_parts(owner, member)? else {
+            return None;
+        };
+        let [IncanType::Primitive(source)] = self.arguments.as_slice() else {
+            return None;
+        };
+        let source_matches = match source {
+            IncanPrimitiveType::Int => number == NumericTypeId::I64,
+            IncanPrimitiveType::Float => number == NumericTypeId::F64,
+            IncanPrimitiveType::Numeric(kind) => *kind == number && number != NumericTypeId::Bool,
+            _ => false,
+        };
+        (source_matches && matches!(policy, NumericResizeMethodId::Try | NumericResizeMethodId::Saturating))
+            .then_some((policy, source))
+    }
+
     /// Determine whether the checked selector uses source operands beyond the original Rust-item format.
     pub fn uses_source_boundary(&self) -> bool {
         !self.operands.is_empty()
@@ -771,6 +813,8 @@ pub enum NominalFrameVersion {
     StaticFieldWrites,
     /// Typed comparison operands reached through checked nominal fields.
     ProjectedComparisons,
+    /// Registry-selected scalar helper calls and sequence extrema.
+    ScalarSelections,
 }
 
 impl NominalFrameVersion {
@@ -942,6 +986,11 @@ impl NominalFrameVersion {
         self >= Self::ProjectedComparisons
     }
 
+    /// Whether a checked builtin can select an exact scalar helper or sequence extremum.
+    pub fn has_scalar_selections(self) -> bool {
+        self >= Self::ScalarSelections
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -1062,6 +1111,9 @@ impl NominalFrameVersion {
                     "namespace nominal frames with projected comparisons"
                 )
             }
+            Self::ScalarSelections => {
+                prepared_schema!(ScalarSelections, "namespace nominal frames with scalar selections")
+            }
         }
     }
 
@@ -1103,6 +1155,7 @@ impl NominalFrameVersion {
             Self::IndexedFields => INDEXED_FIELDS_FRAME_VERSION,
             Self::StaticFieldWrites => STATIC_WRITES_FRAME_VERSION,
             Self::ProjectedComparisons => PROJECTED_COMPARE_FRAME_VERSION,
+            Self::ScalarSelections => SCALAR_SELECTION_FRAME_VERSION,
         }
     }
 }
@@ -1123,7 +1176,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(PROJECTED_COMPARE_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(SCALAR_SELECTION_FRAME_VERSION) {
+        (NominalFrameVersion::ScalarSelections, row)
+    } else if let Some(row) = encoded.strip_prefix(PROJECTED_COMPARE_FRAME_VERSION) {
         (NominalFrameVersion::ProjectedComparisons, row)
     } else if let Some(row) = encoded.strip_prefix(STATIC_WRITES_FRAME_VERSION) {
         (NominalFrameVersion::StaticFieldWrites, row)

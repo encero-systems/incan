@@ -193,10 +193,12 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::EnumerationAndSnapshot
         | NominalFrameVersion::IndexedFields
         | NominalFrameVersion::StaticFieldWrites
-        | NominalFrameVersion::ProjectedComparisons => (
+        | NominalFrameVersion::ProjectedComparisons
+        | NominalFrameVersion::ScalarSelections => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
+                NominalFrameVersion::ScalarSelections => "incan.compiler.namespace-nominal-frames/39",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

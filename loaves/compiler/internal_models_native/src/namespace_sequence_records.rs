@@ -53,6 +53,10 @@ pub enum CheckedSequenceBuiltin {
     Sorted,
     /// Sum.
     Sum,
+    /// Minimum.
+    Minimum,
+    /// Maximum.
+    Maximum,
 }
 
 impl CheckedSequenceBuiltin {
@@ -61,6 +65,8 @@ impl CheckedSequenceBuiltin {
         match self {
             Self::Sorted => BuiltinFnId::Sorted,
             Self::Sum => BuiltinFnId::Sum,
+            Self::Minimum => BuiltinFnId::Min,
+            Self::Maximum => BuiltinFnId::Max,
         }
     }
 }

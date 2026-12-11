@@ -46,6 +46,24 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        use internal_models_native::namespace_nominal_records::CheckedSequenceBuiltin;
+        frame
+            .demands
+            .native_calls
+            .iter()
+            .any(|call| call.numeric_resize().is_some())
+            || frame.demands.collection_calls.iter().any(|call| {
+                matches!(
+                    call.kind,
+                    CollectionCallKind::SequenceBuiltin {
+                        builtin: CheckedSequenceBuiltin::Minimum | CheckedSequenceBuiltin::Maximum,
+                        ..
+                    }
+                )
+            })
+    }) {
+        NominalFrameVersion::ScalarSelections
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .collection_calls
