@@ -53,8 +53,6 @@ from observation import trace
 from unit import project_root_of
 from error_text import intake_result
 
-# The most settlement processes the engine keeps. A full pool records a SettlementSlots wait and leaves callers attached.
-const MAX_SETTLEMENTS: int = 16
 # The OS does not signal when a descriptor becomes available, and a queued caller keeps the listener readable.
 const ACCEPT_RETRY_MS: int = 25
 # How long a retiring settlement process has to exit on its own before it is ended, in milliseconds.
@@ -600,7 +598,8 @@ class Coordinator:
         if not self.slot_available():
             return Ok(Some(WaitReason.SettlementSlots))
         # 3. Resources to run it with.
-        demand = self.resources.limits.activation()
+        workload = (work.submit.view, work.submit.command, work.submit.unit_options)
+        demand = self.resources.activation(workload)
         waited = self.now - work.queued
         admission = self.resources.reserve(work.token, Purpose.Activation, demand, self.now, work.waits, waited)
         match admission.map_err(transport)?:
@@ -631,7 +630,8 @@ class Coordinator:
         for slot in self.slots:
             if slot.active is None and slot.releasing is None:
                 return true
-        return len(self.slots) < MAX_SETTLEMENTS
+        # If host sizing refused, let reservation admission deliver its reason to the caller.
+        return len(self.slots) < max([1, self.resources.limits.settlements()])
 
     def take_slot(mut self) -> Result[int, Refusal]:
         """Reuse an idle settlement process first; otherwise start one in the room `slot_available` found."""
