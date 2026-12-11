@@ -33,6 +33,18 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame.demands.collection_calls.iter().any(|call| {
+            matches!(
+                call.kind,
+                CollectionCallKind::Read {
+                    operation: CheckedSequenceRead::BorrowElement { .. },
+                    ..
+                }
+            )
+        })
+    }) {
+        NominalFrameVersion::ProjectedReads
+    } else if frames.iter().any(|frame| {
         frame
             .demands
             .closures
@@ -313,7 +325,8 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                     || method.inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
                 || matches!(call.kind, CollectionCallKind::Read {
                     operation: CheckedSequenceRead::Index(CheckedTextInput::Local { slot, .. })
-                        | CheckedSequenceRead::BorrowText(CheckedTextInput::Local { slot, .. }), ..
+                        | CheckedSequenceRead::BorrowText(CheckedTextInput::Local { slot, .. })
+                        | CheckedSequenceRead::BorrowElement { key: CheckedTextInput::Local { slot, .. }, .. }, ..
                 } if invalid(slot))
                 || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
                     inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))

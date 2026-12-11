@@ -662,6 +662,10 @@ impl FrameSelection<'_> {
 
 /// Retain fixed runtime contracts at their original ordinal and source location.
 fn declare_fixed_runtime(path: &str, span: &SourceSpan, externals: &mut Vec<ExternalFunction>) {
+    if path == crate::frame_text_reads::STRING_SLICE_BOUNDS {
+        externals.push(crate::frame_text_reads::TextRead::Bounds.declare(false, span));
+        return;
+    }
     let calls = FrameRuntimeCall::for_checked_call(path);
     externals.extend(calls.iter().map(|call| call.declare(span)));
     externals.extend(ScalarFormatter::for_path(path).map(|formatter| formatter.declare(span)));

@@ -158,25 +158,66 @@ pub fn collection_call(
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let admitted = admit_runtime_operands(builder, ty, operation, &parameters, operands, span)?;
+    let declaration = collection_declaration(ty, operation, parameters, result, span)?;
+    emit_collection_result(builder, declaration, admitted, destination, span);
+    Ok(())
+}
+
+/// Admit operands and emit a selected hashed ABI without recomputing its generic signature.
+pub(crate) fn emit_collection_declaration(
+    builder: &mut Builder,
+    ty: &PlanType,
+    operation: &str,
+    declaration: ExternalFunction,
+    operands: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let admitted = admit_runtime_operands(builder, ty, operation, &declaration.parameters, operands, span)?;
+    emit_collection_result(builder, declaration, admitted, destination, span);
+    Ok(())
+}
+
+/// Enforce the runtime's key and carrier rules before registering the external call.
+fn admit_runtime_operands(
+    builder: &mut Builder,
+    ty: &PlanType,
+    operation: &str,
+    parameters: &[PlanType],
+    operands: Vec<Operand>,
+    span: &SourceSpan,
+) -> Result<Vec<Operand>, String> {
     if parameters.len() != operands.len() {
         return Err("unsupported Body IR collection runtime arity".into());
     }
     refuse_undisplayed_key(builder, ty, operation)?;
     let mut admitted = Vec::with_capacity(operands.len());
-    for (operand, parameter) in operands.into_iter().zip(&parameters) {
+    for (operand, parameter) in operands.into_iter().zip(parameters) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection runtime argument coercion".into()),
         }
     }
-    let owned_result = result == PlanType::String || is_owned_collection(&result);
+    Ok(admitted)
+}
+
+/// Register the already selected ABI and retain any owned runtime result.
+fn emit_collection_result(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    admitted: Vec<Operand>,
+    destination: Place,
+    span: &SourceSpan,
+) {
+    let result = &declaration.return_type;
+    let owned_result = *result == PlanType::String || is_owned_collection(result);
     let local = destination.local;
-    let callee = declare_collection_runtime(builder, ty, operation, parameters, result, span)?;
+    let callee = register_collection_declaration(builder, declaration);
     terminate_call(builder, callee, admitted, destination, span);
     if owned_result {
         builder.owned.push(local);
     }
-    Ok(())
 }
 
 /// Refuse a keyed dictionary lookup whose missing-key diagnostic cannot display its key.

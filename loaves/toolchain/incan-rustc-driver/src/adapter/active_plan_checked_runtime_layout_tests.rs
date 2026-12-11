@@ -102,6 +102,12 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    for item in [0]:\n        if item == 0:\n",
         "            return result.map_err((error) => f\"{label.value}/{error}\")\n",
         "    return result\n",
+        "\npub def label_slice(label: Label) -> str:\n    return label.value[0:2]\n",
+        "\npub def label_index(label: Label) -> str:\n    return label.value[0]\n",
+        "\npub def read_snapshot(entries: Dict[str, Snapshot], key: str) -> int:\n",
+        "    let item: Borrowed[Snapshot] = entries[key]\n    return len(item.values)\n",
+        "\npub def add_entry(mut entries: Dict[str, int], key: str) -> None:\n",
+        "    mut item = entries[key]\n    item += 1\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
@@ -136,6 +142,10 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "incan_native_runtime::sorted_list",
         "incan_native_runtime::sum_int",
         "incan_native_runtime::frozen_list_text_items",
+        "incan_native_runtime::slice_text",
+        "incan_std_primitives::strings::str_index",
+        "incan_std_primitives::collections::dict_get",
+        "incan_native_runtime::borrow_mut_dict",
     ] {
         let expected = placed
             .externals

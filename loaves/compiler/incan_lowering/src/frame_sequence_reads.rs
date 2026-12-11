@@ -1,10 +1,12 @@
 //! Declare exact reads of checked list, slice, and dictionary storage.
 
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_lang::lang::types::collections::CollectionTypeId;
+use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, ListLeaf, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     Body, Callee, FormatPart, FormatStyle, HelperOp, Operand, OwnershipFact, PlaceElem, Rvalue, Statement,
     StatementKind,
 };
+use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
     CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
 };
@@ -23,7 +25,7 @@ use crate::slice_inputs::{slice_element, slice_element_declaration, viewed_list_
 /// Visit operands that materialize an indexed element or slice before the statement's own operation.
 pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retain: impl FnMut(CollectionCallFacts)) {
     let mut visit = |operand, text_input| {
-        if let Some(read) = selected_read(operand, statement.span.start, text_input) {
+        if let Some(read) = selected_read(body, operand, statement.span.start, text_input) {
             retain(read);
         }
     };
@@ -71,6 +73,10 @@ pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retai
                 for value in args.iter().take(helper.arity()).filter_map(|arg| arg.as_one()) {
                     visit(value, true);
                 }
+            } else if crate::frame_text_reads::is_checked_slice(callee, args)
+                && let Some(value) = args[0].as_one()
+            {
+                visit(value, true);
             }
         }
         _ => {}
@@ -78,18 +84,31 @@ pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retai
 }
 
 /// Retain a value read with one final index or slice and a canonical nominal prefix.
-fn selected_read(operand: &Operand, start: usize, text_input: bool) -> Option<CollectionCallFacts> {
+fn selected_read(body: &Body, operand: &Operand, start: usize, text_input: bool) -> Option<CollectionCallFacts> {
     let Operand::Place(read) = operand else {
         return None;
     };
     if matches!(read.fact, OwnershipFact::MutBorrow | OwnershipFact::Unknown) {
         return None;
     }
+    let local = read.place.local_id()?.index();
     let (last, prefix) = read.place.projection.split_last()?;
     let operation = match last {
         PlaceElem::Index(key) => {
             // An owned vector's last-use move can swap and pop rather than copy.
-            if prefix.is_empty() && read.fact == OwnershipFact::Move && read.last_use {
+            if prefix.is_empty()
+                && read.fact == OwnershipFact::Move
+                && read.last_use
+                && body.locals.get(local).is_some_and(|local| {
+                    local.ty.collection_arguments(CollectionTypeId::List).is_some()
+                        || matches!(
+                            &local.ty,
+                            IncanType::Primitive(IncanPrimitiveType::Bytes)
+                                | IncanType::TypeVar(_)
+                                | IncanType::SelfType
+                        )
+                })
+            {
                 return None;
             }
             let key = checked_text_input(key);
@@ -103,7 +122,7 @@ fn selected_read(operand: &Operand, start: usize, text_input: bool) -> Option<Co
         _ => return None,
     };
     Some(CollectionCallFacts {
-        local: read.place.local_id()?.index(),
+        local,
         kind: CollectionCallKind::Read {
             fields: checked_collection_fields_in(prefix)?,
             operation,
@@ -124,7 +143,30 @@ pub(crate) fn declare_sequence_read(
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
     let storage = selected_field_type(frame, local, fields, intrinsics)?;
+    let storage = sequence_value_storage(storage, operation, span, externals);
+    if matches!(storage, PlanType::String | PlanType::StringRef | PlanType::StringMutRef) {
+        let read = match operation {
+            CheckedSequenceRead::Index(_) | CheckedSequenceRead::BorrowText(_) => {
+                crate::frame_text_reads::TextRead::Index
+            }
+            CheckedSequenceRead::Slice => crate::frame_text_reads::TextRead::Slice,
+            CheckedSequenceRead::BorrowElement { .. } => return Ok(()),
+        };
+        externals.push(read.declare(false, span));
+        return Ok(());
+    }
     match operation {
+        CheckedSequenceRead::BorrowElement { key, mutable } => {
+            if mutable {
+                crate::frame_projected_aliases::declare_exclusive_index(
+                    frame, &storage, key, intrinsics, span, externals,
+                )?;
+            } else {
+                crate::frame_projected_aliases::declare_shared_index(
+                    frame, &storage, key, intrinsics, span, externals,
+                )?;
+            }
+        }
         CheckedSequenceRead::Slice => {
             if let Some((leaf, depth)) = viewed_list_shape(&storage) {
                 let element = list_element(&leaf, depth);
@@ -165,6 +207,31 @@ pub(crate) fn declare_sequence_read(
         }
     }
     Ok(())
+}
+
+/// Match the owned scalar or byte vector materialized before the sequence's native read.
+fn sequence_value_storage(
+    storage: PlanType,
+    operation: CheckedSequenceRead,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> PlanType {
+    if matches!(operation, CheckedSequenceRead::BorrowElement { .. }) {
+        return storage;
+    }
+    match storage {
+        PlanType::FrozenStr => {
+            externals.extend(
+                crate::frame_runtime::ScalarFormatter::for_type(&storage).map(|formatter| formatter.declare(span)),
+            );
+            PlanType::String
+        }
+        PlanType::FrozenBytes => {
+            externals.push(crate::frame_text_reads::copy_frozen_bytes_declaration(span));
+            PlanType::List(ListLeaf::U8, 1)
+        }
+        other => other,
+    }
 }
 
 /// Close the dictionary accessor's owned key and result after selecting the checked receiver fields.

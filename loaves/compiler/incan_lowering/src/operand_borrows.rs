@@ -214,16 +214,24 @@ pub fn lower_text_helper(
             None => return Err("unsupported Body IR spread string helper argument".into()),
         }
     }
-    let mut helper = name;
+    let mut cached = false;
     if name == "length_text"
         && let Some(receiver) = arguments.first().and_then(ArgumentElement::as_one)
         && let Some(positions) = crate::text_positions::borrow_source(builder, receiver, span)
     {
-        parameters.push(crate::text_positions::reference_type());
         operands.push(positions);
-        helper = "length_text_cached";
+        cached = true;
     }
-    let text = emit_text_helper(builder, helper, result.clone(), parameters, operands, span);
+    let text = if cached {
+        crate::frame_text_reads::emit_text_read(
+            builder,
+            crate::frame_text_reads::TextRead::Length.declare(true, span),
+            operands,
+            span,
+        )
+    } else {
+        emit_text_helper(builder, name, result.clone(), parameters, operands, span)
+    };
     // Literal arguments belong to this call, including when its source branch is skipped elsewhere.
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
     match destination {

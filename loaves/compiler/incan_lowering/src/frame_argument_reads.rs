@@ -5,15 +5,14 @@ use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedSequenceRead, CheckedTextInput, NativeOperandFacts, OwnedCloneKind,
 };
 
-use crate::collections::{collection_arguments, collection_reference};
+use crate::collections::collection_arguments;
 use crate::frame_collection_uses::selected_field_type;
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::frame_sequence_reads::declare_sequence_read;
 use crate::function_frames::FrameSelection;
 use crate::layout_types::shared_receiver_type;
 use crate::lists::{list_element, list_shape};
-use crate::operand_borrows::list_slice_declaration;
-use crate::slice_inputs::{slice_element, slice_element_declaration, viewed_list_shape};
+use crate::slice_inputs::{slice_element, viewed_list_shape};
 
 /// The carrier the projected argument gives to its boundary after preparing its storage.
 pub(crate) enum ArgumentRead {
@@ -60,15 +59,9 @@ pub(crate) fn declare_argument_read(
         }
         CheckedOperandAccess::Index { key, borrowed, .. } => {
             if borrowed && accepts_element_loan(expected, &element) {
-                if !lent_slice {
-                    externals.push(list_slice_declaration(
-                        PlanType::ListRef(leaf, depth),
-                        std::slice::from_ref(&element),
-                        false,
-                        span,
-                    )?);
-                }
-                externals.push(slice_element_declaration(&element, span)?);
+                crate::frame_projected_aliases::declare_shared_index(
+                    frame, &storage, key, intrinsics, span, externals,
+                )?;
                 return Ok(ArgumentRead::Shared(element));
             }
             CheckedSequenceRead::Index(key)
@@ -124,28 +117,13 @@ fn declare_argument_dictionary(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<ArgumentRead, String> {
-    let (CheckedOperandAccess::Index { key, borrowed }, Ok([key_type, value])) =
+    let (CheckedOperandAccess::Index { key, borrowed }, Ok([_, value])) =
         (access, <[PlanType; 2]>::try_from(collection_arguments(&storage)))
     else {
         return Ok(ArgumentRead::Unselected);
     };
     if borrowed && accepts_element_loan(expected, &value) {
-        let (probe_type, probe) = if key_type == PlanType::String {
-            declare_string_probe(frame, key, intrinsics, span, externals)?;
-            (PlanType::NativeStr, PlanType::StrRef)
-        } else {
-            let probe = shared_receiver_type(key_type.clone())?;
-            (key_type.clone(), probe)
-        };
-        externals.push(crate::display_projections::dictionary_element_declaration(
-            collection_reference(&storage, false),
-            key_type,
-            probe_type,
-            probe,
-            value.clone(),
-            false,
-            span,
-        )?);
+        crate::frame_projected_aliases::declare_shared_index(frame, &storage, key, intrinsics, span, externals)?;
         return Ok(ArgumentRead::Shared(value));
     }
     declare_sequence_read(
@@ -161,7 +139,7 @@ fn declare_argument_dictionary(
 }
 
 /// Select the String-to-str probe conversion only for text that is not already a literal or a native slice.
-fn declare_string_probe(
+pub(crate) fn declare_string_probe(
     frame: &FrameSelection<'_>,
     key: CheckedTextInput,
     intrinsics: &[EnumDeclaration],

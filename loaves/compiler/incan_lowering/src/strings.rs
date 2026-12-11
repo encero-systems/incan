@@ -8,7 +8,6 @@ use incan_semantics_core::body_ir::{
 
 use crate::frame::{Builder, external_call, temporary};
 use crate::lists::is_list;
-use crate::text_positions;
 
 /// The checked operation that selects a borrowed text ABI.
 #[derive(PartialEq)]
@@ -302,24 +301,9 @@ pub fn emit_text_slice(
     cached: Option<Operand>,
     span: &SourceSpan,
 ) -> Place {
-    let mut parameters = vec![
-        PlanType::StringRef,
-        PlanType::Bool,
-        PlanType::Int,
-        PlanType::Bool,
-        PlanType::Int,
-        PlanType::Bool,
-        PlanType::Int,
-    ];
+    let declaration = crate::frame_text_reads::TextRead::Slice.declare(cached.is_some(), span);
     let mut operands = vec![text];
     operands.extend(bounds);
-    let name = match cached {
-        Some(positions) => {
-            parameters.push(text_positions::reference_type());
-            operands.push(positions);
-            "slice_text_cached"
-        }
-        None => "slice_text",
-    };
-    emit_text_helper(builder, name, PlanType::String, parameters, operands, span)
+    operands.extend(cached);
+    crate::frame_text_reads::emit_text_read(builder, declaration, operands, span)
 }

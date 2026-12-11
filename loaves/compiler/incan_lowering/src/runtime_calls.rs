@@ -230,6 +230,16 @@ pub(crate) fn visit_checked_call_facades(
         retain(helper.path());
         return;
     }
+    if crate::frame_text_reads::is_checked_slice(callee, arguments) {
+        if matches!(
+            arguments[0].as_one(),
+            Some(Operand::Constant(Constant::Str(_) | Constant::FrozenStr(_)))
+        ) {
+            retain(FrameRuntimeCall::ConcatText.path());
+        }
+        retain(crate::frame_text_reads::STRING_SLICE_BOUNDS);
+        return;
+    }
     let calls = checked_call_facades(callee, arguments);
     if calls == [PRINTLN_TEXT] {
         for value in arguments.iter().filter_map(ArgumentElement::as_one) {

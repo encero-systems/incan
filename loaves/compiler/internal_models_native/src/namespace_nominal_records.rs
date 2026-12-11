@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_lang::lang::surface::set_methods::SetMethodId;
-use incan_semantics_core::body_ir::{BinOp, BuiltinFnId, CheckedForeignCall, FormatStyle, TypeMetadataTarget};
+use incan_semantics_core::body_ir::{CheckedForeignCall, FormatStyle, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_bindings::Description;
 
@@ -19,6 +19,10 @@ mod closure_records;
 pub use closure_records::{
     ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts, ClosureRegion,
 };
+
+#[path = "namespace_sequence_records.rs"]
+mod sequence_records;
+pub use sequence_records::{CheckedComparison, CheckedSequenceBuiltin};
 
 const ROOT: &[u8] = b"nstype\x00";
 const FOREIGN_FRAME_VERSION: &[u8] = b"NSNT\x05";
@@ -44,6 +48,7 @@ const OPERAND_READS_FRAME_VERSION: &[u8] = b"NSNT\x18";
 const SEQUENCE_OPERATIONS_FRAME_VERSION: &[u8] = b"NSNT\x19";
 const OPERAND_PROJECTIONS_FRAME_VERSION: &[u8] = b"NSNT\x1a";
 const CLOSURE_CAPTURES_FRAME_VERSION: &[u8] = b"NSNT\x1b";
+const PROJECTED_READS_FRAME_VERSION: &[u8] = b"NSNT\x1c";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -376,69 +381,6 @@ pub enum CollectionCallKind {
     FrozenSnapshot,
 }
 
-/// Binary operations that may select a collection or model's native comparison trait.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckedComparison {
-    /// Equality.
-    Equal,
-    /// Inequality.
-    Unequal,
-    /// Strict ascending order.
-    Less,
-    /// Ascending order including equality.
-    LessEqual,
-    /// Strict descending order.
-    Greater,
-    /// Descending order including equality.
-    GreaterEqual,
-}
-
-impl CheckedComparison {
-    /// Classify checked equality and ordering without attaching collection effects to scalar arithmetic.
-    pub fn from_operator(operator: BinOp) -> Option<Self> {
-        match operator {
-            BinOp::Eq => Some(Self::Equal),
-            BinOp::Ne => Some(Self::Unequal),
-            BinOp::Lt => Some(Self::Less),
-            BinOp::Le => Some(Self::LessEqual),
-            BinOp::Gt => Some(Self::Greater),
-            BinOp::Ge => Some(Self::GreaterEqual),
-            _ => None,
-        }
-    }
-
-    /// The original checked operation used to select its native trait method.
-    pub fn operator(self) -> BinOp {
-        match self {
-            Self::Equal => BinOp::Eq,
-            Self::Unequal => BinOp::Ne,
-            Self::Less => BinOp::Lt,
-            Self::LessEqual => BinOp::Le,
-            Self::Greater => BinOp::Gt,
-            Self::GreaterEqual => BinOp::Ge,
-        }
-    }
-}
-
-/// Checked builtins whose native implementation borrows a typed vector.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckedSequenceBuiltin {
-    /// Sort.
-    Sorted,
-    /// Sum.
-    Sum,
-}
-
-impl CheckedSequenceBuiltin {
-    /// The checked source builtin that uses this vector ABI.
-    pub fn builtin(self) -> BuiltinFnId {
-        match self {
-            Self::Sorted => BuiltinFnId::Sorted,
-            Self::Sum => BuiltinFnId::Sum,
-        }
-    }
-}
-
 /// One eager carrier read, preserving its receiver storage and optional fallback.
 #[derive(Debug, PartialEq)]
 pub struct CarrierReadFacts {
@@ -457,6 +399,13 @@ pub enum CheckedSequenceRead {
     Index(CheckedTextInput),
     /// Lend an indexed text value to the checked text operation that borrows it.
     BorrowText(CheckedTextInput),
+    /// Lend the indexed element to its checked reference binding.
+    BorrowElement {
+        /// The checked index or key at this projection.
+        key: CheckedTextInput,
+        /// Whether the alias may write through its loan.
+        mutable: bool,
+    },
     /// Copy the selection of a list or slice with its retained bounds.
     Slice,
 }
@@ -634,6 +583,8 @@ pub enum NominalFrameVersion {
     OperandProjections,
     /// Additionally admits wider closure captures in their checked nested regions.
     ClosureCaptures,
+    /// Additionally admits indexed aliases that retain the selected element reference.
+    ProjectedReads,
 }
 
 impl NominalFrameVersion {
@@ -743,6 +694,11 @@ impl NominalFrameVersion {
     /// Whether this row admits retained capture sources and all supported nested closure roles.
     pub fn has_capture_sources(self) -> bool {
         self >= Self::ClosureCaptures
+    }
+
+    /// Whether this row admits the declaration tags for retained indexed alias reads.
+    pub fn has_projected_reads(self) -> bool {
+        self >= Self::ProjectedReads
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
@@ -885,8 +841,10 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::OperandReads
         | NominalFrameVersion::SequenceOperations
         | NominalFrameVersion::OperandProjections
-        | NominalFrameVersion::ClosureCaptures => (
+        | NominalFrameVersion::ClosureCaptures
+        | NominalFrameVersion::ProjectedReads => (
             match selected {
+                NominalFrameVersion::ProjectedReads => "incan.compiler.namespace-nominal-frames/28",
                 NominalFrameVersion::ClosureCaptures => "incan.compiler.namespace-nominal-frames/27",
                 NominalFrameVersion::OperandProjections => "incan.compiler.namespace-nominal-frames/26",
                 NominalFrameVersion::SequenceOperations => "incan.compiler.namespace-nominal-frames/25",
@@ -980,6 +938,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::OperandProjections));
         static CLOSURE_CAPTURES_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::ClosureCaptures));
+        static PROJECTED_READS_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::ProjectedReads));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -1135,6 +1095,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked closure captures",
             )
         });
+        static PROJECTED_READS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &PROJECTED_READS_DESCRIPTIONS,
+                "namespace nominal frames with checked indexed aliases",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1160,6 +1127,7 @@ impl NominalFrameVersion {
             Self::SequenceOperations => (&SEQUENCE_OPERATIONS_DESCRIPTIONS, &SEQUENCE_OPERATIONS_READER),
             Self::OperandProjections => (&OPERAND_PROJECTIONS_DESCRIPTIONS, &OPERAND_PROJECTIONS_READER),
             Self::ClosureCaptures => (&CLOSURE_CAPTURES_DESCRIPTIONS, &CLOSURE_CAPTURES_READER),
+            Self::ProjectedReads => (&PROJECTED_READS_DESCRIPTIONS, &PROJECTED_READS_READER),
         }
     }
 
@@ -1190,6 +1158,7 @@ impl NominalFrameVersion {
             Self::SequenceOperations => SEQUENCE_OPERATIONS_FRAME_VERSION,
             Self::OperandProjections => OPERAND_PROJECTIONS_FRAME_VERSION,
             Self::ClosureCaptures => CLOSURE_CAPTURES_FRAME_VERSION,
+            Self::ProjectedReads => PROJECTED_READS_FRAME_VERSION,
         }
     }
 }
@@ -1210,7 +1179,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(CLOSURE_CAPTURES_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(PROJECTED_READS_FRAME_VERSION) {
+        (NominalFrameVersion::ProjectedReads, row)
+    } else if let Some(row) = encoded.strip_prefix(CLOSURE_CAPTURES_FRAME_VERSION) {
         (NominalFrameVersion::ClosureCaptures, row)
     } else if let Some(row) = encoded.strip_prefix(OPERAND_PROJECTIONS_FRAME_VERSION) {
         (NominalFrameVersion::OperandProjections, row)

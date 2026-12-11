@@ -12,7 +12,7 @@ use incan_semantics_core::body_ir::{
 use crate::array_views::borrow_array_slice;
 use crate::builtins::{emit_list_declaration, list_call, list_declaration};
 use crate::bytes_plan::bytes_literal;
-use crate::calls::instantiated_external_call;
+use crate::calls::{emit_instantiated_external, instantiated_external_call};
 use crate::carrier_operands::{boundary_operand, element_operand};
 use crate::checked_values::{
     clone_nominal_operand, reference_value_read, scalar_operand, scalar_place, validate_callback_place,
@@ -45,7 +45,6 @@ use crate::slice_inputs::{
 };
 use crate::statements::is_nominal_type;
 use crate::static_storage::read_static;
-use crate::strings::emit_text_helper;
 use crate::text_plan::{clone_text, clone_text_reference, owned_literal};
 use crate::text_positions;
 use crate::tuple_iterators::{clone_zip, zip_shape};
@@ -383,14 +382,10 @@ pub fn sequence_read_storage(builder: &mut Builder, source: Place, span: &Source
         return display_plan_operand(builder, read_place(source, false, span), span);
     }
     if ty == PlanType::FrozenBytes {
-        let output = temporary(builder, PlanType::List(ListLeaf::U8, 1), span);
-        external_call(
+        let output = crate::frame_text_reads::emit_text_read(
             builder,
-            "incan_native_runtime::copy_frozen_bytes",
-            vec![ty],
-            PlanType::List(ListLeaf::U8, 1),
+            crate::frame_text_reads::copy_frozen_bytes_declaration(span),
             vec![read_place(source, false, span)],
-            output.clone(),
             span,
         );
         builder.owned.push(output.local);
@@ -466,29 +461,21 @@ fn read_native_array(
 /// Borrow retained String storage for a Unicode-scalar read, using the loop's checkpoints for invariant text.
 fn read_text_element(builder: &mut Builder, place: Place, index: Operand, span: &SourceSpan) -> Result<Place, String> {
     let cached = text_positions::borrow(builder, &place, span);
+    let declaration = crate::frame_text_reads::TextRead::Index.declare(cached.is_some(), span);
     let reference = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
+    let mut operands = vec![read_place(reference, false, span), index];
     if let Some(positions) = cached {
-        return Ok(emit_text_helper(
+        operands.push(positions);
+        return Ok(crate::frame_text_reads::emit_text_read(
             builder,
-            "index_text_cached",
-            PlanType::String,
-            vec![PlanType::StringRef, PlanType::Int, text_positions::reference_type()],
-            vec![read_place(reference, false, span), index, positions],
+            declaration,
+            operands,
             span,
         ));
     }
     let output = temporary(builder, PlanType::String, span);
-    instantiated_external_call(
-        builder,
-        "incan_std_primitives::strings::str_index",
-        vec![PlanType::StringRef],
-        vec![PlanType::StringRef, PlanType::Int],
-        PlanType::String,
-        vec![read_place(reference, false, span), index],
-        output.clone(),
-        span,
-    )?;
+    emit_instantiated_external(builder, declaration, operands, output.clone())?;
     Ok(output)
 }
 

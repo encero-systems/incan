@@ -83,6 +83,10 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             CheckedSequenceBuiltin::Sum => 31,
         },
         CollectionCallKind::FrozenSnapshot => 32,
+        CollectionCallKind::Read {
+            operation: CheckedSequenceRead::BorrowElement { mutable, .. },
+            ..
+        } => 33 + usize::from(mutable),
     };
     let mut row = vec![
         tag.project(),
@@ -130,7 +134,10 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
                 .map(|&input| project_text_inputs(input, None))
                 .collect(),
             CollectionCallKind::Read {
-                operation: CheckedSequenceRead::Index(input) | CheckedSequenceRead::BorrowText(input),
+                operation:
+                    CheckedSequenceRead::Index(input)
+                    | CheckedSequenceRead::BorrowText(input)
+                    | CheckedSequenceRead::BorrowElement { key: input, .. },
                 ..
             } => vec![project_text_inputs(input, None)],
             CollectionCallKind::Concatenate { inputs } => vec![project_text_inputs(inputs[0], Some(inputs[1]))],
@@ -318,6 +325,22 @@ pub(super) fn restore_collection_call(
             },
         },
         32 if version.has_sequence_operations() => CollectionCallKind::FrozenSnapshot,
+        33..=34 if version.has_projected_reads() => {
+            let [entry] = std::mem::take(&mut inputs)
+                .try_into()
+                .map_err(|_| "invalid indexed alias arity")?;
+            let (key, extra) = restore_text_inputs(entry)?;
+            if extra.is_some() {
+                return Err("unexpected second indexed alias input".into());
+            }
+            CollectionCallKind::Read {
+                fields: std::mem::take(&mut selectors),
+                operation: CheckedSequenceRead::BorrowElement {
+                    key,
+                    mutable: tag == 34,
+                },
+            }
+        }
         _ => return Err("unknown namespace list operation".into()),
     };
     if !selectors.is_empty() {

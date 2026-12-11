@@ -4,7 +4,8 @@
 //! A `mut self` method or a field write changes the stored element. Field projections follow the resulting loan.
 
 use incan_mir_plan_native::{
-    Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign, place as plan_place,
+    ExternalFunction, ListLeaf, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
+    place as plan_place,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -12,12 +13,12 @@ use incan_semantics_core::body_ir::{
     PlaceOperand,
 };
 
-use crate::builtins::list_call;
 use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_operand;
 use crate::classes::frame_type;
 use crate::collections::{
-    borrow_collection, collection_arguments, collection_call, collection_owned, collection_reference, is_collection,
+    borrow_collection, collection_arguments, collection_owned, collection_reference, emit_collection_declaration,
+    is_collection,
 };
 use crate::display_projections::shared_dictionary_element;
 use crate::element_places::{element_place_type, element_prefix_type, is_element_place};
@@ -331,21 +332,28 @@ pub fn borrow_element_mut(
     let site = format!("{}:{}:{} in {}", builder.file, span.line, span.column, builder.name);
     let refusal = format!("unsupported Body IR indexing non-list at {site}; type {ty:?}; exclusive element borrow");
     let (leaf, depth) = require_list_shape(&ty, &refusal)?;
+    let declaration = mutable_list_element_declaration(leaf, depth, span)?;
+    let reference = list_borrow(builder, receiver, true, span)?;
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    crate::builtins::emit_list_declaration(builder, declaration, vec![reference, index], output.clone(), span);
+    Ok(output)
+}
+
+/// Declare the list's native exclusive element selector with its exact referent.
+pub(crate) fn mutable_list_element_declaration(
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
     let element = list_element(&leaf, depth);
     let result = mutable_reference_type(&element)?;
-    let reference = list_borrow(builder, receiver, true, span)?;
-    let output = temporary(builder, result.clone(), span);
-    list_call(
-        builder,
+    Ok(crate::builtins::list_declaration(
         "borrow_list_mut",
         element,
         vec![PlanType::ListMutRef(leaf, depth), PlanType::Int],
         result,
-        vec![reference, index],
-        output.clone(),
         span,
-    );
-    Ok(output)
+    ))
 }
 
 /// Reborrow what an exclusive reference stored as a list element borrows (RFC 164): an exclusive borrow of
@@ -367,8 +375,7 @@ pub fn reborrow_stored_element(
     let Ok((leaf, depth)) = require_list_shape(&ty, "") else {
         return Ok(None);
     };
-    let element = list_element(&leaf, depth);
-    let Some(referent) = exclusive_referent(&element) else {
+    let Some(declaration) = stored_list_reborrow_declaration(leaf, depth, span) else {
         return Ok(None);
     };
     let container = if prefix.is_empty() {
@@ -383,18 +390,26 @@ pub fn reborrow_stored_element(
     require_writable_path(&builder.locals, &container)?;
     let argument = scalar_operand(builder, index, span)?;
     let reference = list_borrow(builder, container, true, span)?;
-    let output = temporary(builder, element.clone(), span);
-    list_call(
-        builder,
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    crate::builtins::emit_list_declaration(builder, declaration, vec![reference, argument], output.clone(), span);
+    Ok(Some(output))
+}
+
+/// Declare the native reborrow of an exclusive reference already stored as a list element.
+pub(crate) fn stored_list_reborrow_declaration(
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> Option<ExternalFunction> {
+    let element = list_element(&leaf, depth);
+    let referent = exclusive_referent(&element)?;
+    Some(crate::builtins::list_declaration(
         "reborrow_list_mut",
         referent,
         vec![PlanType::ListMutRef(leaf, depth), PlanType::Int],
         element,
-        vec![reference, argument],
-        output.clone(),
         span,
-    );
-    Ok(Some(output))
+    ))
 }
 
 /// The value an exclusive reference names, for the reference kinds a list stores.
@@ -482,21 +497,37 @@ fn borrow_dictionary_value(
         PlanType::Unit => return Err("unit dictionary keys cannot satisfy the lookup's Display requirement".into()),
         _ => {}
     }
-    let result = mutable_reference_type(&types[1])?;
+    let declaration = mutable_dictionary_element_declaration(&ty, types[0].clone(), types[1].clone(), span)?;
     let key = value_operand(builder, index, span)?;
     let reference = borrow_collection(builder, &container, true, span)?;
-    let output = temporary(builder, result.clone(), span);
-    collection_call(
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    emit_collection_declaration(
         builder,
         &ty,
         "borrow_mut",
-        vec![collection_reference(&ty, true), types[0].clone()],
-        result,
+        declaration,
         vec![reference, key],
         output.clone(),
         span,
     )?;
     Ok(output)
+}
+
+/// Declare the writable dictionary value without evaluating the exact checked key.
+pub(crate) fn mutable_dictionary_element_declaration(
+    storage: &PlanType,
+    key: PlanType,
+    value: PlanType,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let result = mutable_reference_type(&value)?;
+    crate::collections::collection_declaration(
+        storage,
+        "borrow_mut",
+        vec![collection_reference(storage, true), key],
+        result,
+        span,
+    )
 }
 
 /// The exclusive reference a reborrowed element takes, retaining a stored reference's own carrier.

@@ -244,9 +244,13 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             {
                 visit(DeclaredFrameInput::Collection(snapshot), start);
             }
-            crate::frame_sequence_reads::visit_sequence_reads(body, statement, |read| {
-                visit(DeclaredFrameInput::Collection(read), start);
-            });
+            if let Some(alias) = crate::frame_projected_aliases::checked_index_alias(body, statement) {
+                visit(DeclaredFrameInput::Collection(alias), start);
+            } else {
+                crate::frame_sequence_reads::visit_sequence_reads(body, statement, |read| {
+                    visit(DeclaredFrameInput::Collection(read), start);
+                });
+            }
             if let Some(call) = crate::frame_collection_uses::checked_hash_literal(statement) {
                 visit(DeclaredFrameInput::Collection(call), start);
             }

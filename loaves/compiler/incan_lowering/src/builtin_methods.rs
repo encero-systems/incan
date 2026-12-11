@@ -39,7 +39,7 @@ use crate::options::{assign_carrier, carrier_layout, lower_option_as_mut, replac
 use crate::plan_indices::table_position;
 use crate::resize::emit_resize;
 use crate::sequence_builtins::{argument_type, text_argument};
-use crate::strings::{emit_text_helper, emit_text_slice, text_method};
+use crate::strings::{emit_text_slice, text_method};
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::text_plan::owned_slice_text;
 use crate::text_positions;
@@ -394,11 +394,9 @@ fn lower_string_slice(
         ];
         emit_text_slice(builder, text, bounds, Some(positions), span)
     } else {
-        emit_text_helper(
+        crate::frame_text_reads::emit_text_read(
             builder,
-            "slice_text_bounds",
-            PlanType::String,
-            vec![PlanType::StringRef, PlanType::Int, PlanType::Int],
+            crate::frame_text_reads::TextRead::Bounds.declare(false, span),
             operands,
             span,
         )
