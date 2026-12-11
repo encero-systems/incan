@@ -77,6 +77,14 @@ pub def capture_rust_compiler(
                     execution.append(path)
     if len(execution) == 1 and links_executable(arguments):
         execution.extend(select_host_linker(command, toolchain.sysroot, unit_driver)?)
+    if unit_driver:
+        # The installed driver verifies the exact rustc even when its optional proof needs refreshing.
+        execution.append(Path(toolchain.sysroot).joinpath("bin/rustc").0)
+        installation = Path(program).parent().parent()
+        for name in ["driver-compiler.proof", "driver-library.proof"]:
+            proof = installation.joinpath(name)
+            if proof.is_file():
+                inputs.append(proof.0)
     if OS == "macos":
         # Xcode’s linker maps its own libraries from the selected toolchain beside its executable.
         for executable in execution[1:]:
