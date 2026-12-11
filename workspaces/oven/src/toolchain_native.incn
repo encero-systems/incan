@@ -252,7 +252,8 @@ def prepared_source_unit(
                 source_edges.append(loaf.key.replace("-", "_"))
                 unit.loaves[index] = loaf
             index += 1
-        unit.loaves = [loaf for loaf in unit.loaves if not loaf.standard or loaf.name in allowed]
+        # A carried release provider is not admitted for a new debug publication until its own wave completes.
+        unit.loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() or loaf.name in allowed]
     # Remaining native edges bind their Rust facet and drop the duplicate source facet.
     mut native_edges: list[str] = []
     for facet in facets:
