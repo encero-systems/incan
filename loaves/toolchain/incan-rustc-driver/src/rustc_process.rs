@@ -241,6 +241,9 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     )
     .entered();
     let encoded = std::fs::read(path)?;
+    if let Some(result) = crate::frontend::try_native_handoff(path, &encoded) {
+        return result;
+    }
     let handoff: RustcHandoff = postcard::from_bytes(&encoded)?;
     if timing.observes_handoff() {
         handoff.record_packet("reader", path, (encoded.len(), Sha256::digest(&encoded).into()));

@@ -210,6 +210,30 @@ impl RecordedLayouts {
         }
     }
 
+    /// Lend the exact declaration facts already produced for a module that has no selected graph companion.
+    pub fn authored_nominals(&self, module: &str) -> Option<&[NominalFrameFacts]> {
+        match self.frames.get(module)?.as_ref() {
+            RecordedPlanFrames::Produced {
+                nominals,
+                revision: None,
+                ..
+            } => Some(nominals),
+            _ => None,
+        }
+    }
+
+    /// Restore a source declaration's nominal facts after its executable moved to an independent archive.
+    pub fn install_authored_nominals(&mut self, module: &str, nominals: Vec<NominalFrameFacts>) -> Result<(), String> {
+        self.add_plan_frames(
+            module,
+            RecordedPlanFrames::Produced {
+                frames: Vec::new(),
+                nominals,
+                revision: None,
+            },
+        )
+    }
+
     /// Record the layout witness, its specialization and version digests, of the model declared at `canonical`.
     pub fn record_model(&mut self, canonical: CanonicalSymbolId, witness: (String, String)) {
         self.models.insert(canonical, witness);

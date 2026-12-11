@@ -12,8 +12,11 @@ use incan_semantics_core::executable_representation::CompiledSurfaceBodies;
 
 use super::checked_unit_spool::CheckedUnitSpool;
 
+#[path = "native_trial_receipt.rs"]
+mod native_trial_receipt;
 #[path = "native_unit_trial.rs"]
 mod native_unit_trial;
+pub(crate) use native_trial_receipt::try_native_handoff;
 
 /// Compile one unit with the invocation's immutable-input retention policy; source checking and native execution
 /// remain fresh for both short-lived and resident callers. A leading `--certify PATH` option names where a refusal
@@ -33,7 +36,9 @@ pub(super) fn compile_unit(
         );
     }
     let mut timing = crate::native_timing::Timing::requested();
-    let unit = UnitDescription::read(Path::new(&arguments[0])).map_err(|error| error.message)?;
+    let unit_path = Path::new(&arguments[0]);
+    let description = std::fs::read(unit_path)?;
+    let unit = UnitDescription::parse(&description, unit_path).map_err(|error| error.message)?;
     timing.mark("unit_descriptor");
     let source_path = unit.source.clone();
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::compile_unit", input = %source_path.display()).entered();
@@ -48,8 +53,12 @@ pub(super) fn compile_unit(
         return Ok(UnitCompiled::InProcess);
     }
     installed_reads.finish()?;
-    let _ = hands_off;
-    checked.compile_native_trial(arguments)
+    if hands_off.is_some_and(|handoff| handoff()) {
+        checked.hand_off_native_trial(arguments, &description)
+    } else {
+        drop(description);
+        checked.compile_native_trial(arguments)
+    }
 }
 
 /// One unit checked for native compilation: the native inputs its description grants, its dependencies, and its

@@ -1,0 +1,284 @@
+//! Reopen checked declaration and executable leases in the driver process that owns rustc.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use incan_driver::session::CompilationSession;
+use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
+use incan_lowering::RecordedLayouts;
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{CheckedUnit, UnitDescription, UnitKind, callable_products, native_crate_name, parse_dependencies};
+use crate::frontend::checked_declaration_archive::CheckedDeclarationArchive;
+use crate::frontend::checked_unit_spool::CheckedUnitSpool;
+use crate::frontend::{
+    CheckedProgram, RefusalReceipt, RuntimeDependencyContext, UnitCompiled, prepare_runtime_layouts,
+};
+
+const MAGIC: &[u8] = b"incan.checked-native-handoff/1\n";
+
+/// A checked program's exact input handles and the metadata needed to restore its declaration scope.
+#[derive(Serialize, Deserialize)]
+struct NativeTrialReceipt {
+    arguments: Vec<String>,
+    description: [u8; 32],
+    staging: PathBuf,
+    modules: Vec<CheckedDeclarationArchive>,
+    spool: Option<CheckedUnitSpool>,
+    sources: Vec<String>,
+    files: Vec<String>,
+    captured_source_paths: BTreeSet<String>,
+    entry: usize,
+    own: usize,
+    dependency_modules: usize,
+    cacheable_bodies: Vec<(CompilerNodeId, String)>,
+    member_owners: BTreeMap<CanonicalSymbolId, String>,
+    checked_local: BTreeSet<CanonicalSymbolId>,
+    package_versions: BTreeMap<String, String>,
+    reached_loaves: BTreeMap<String, Vec<Vec<CanonicalSymbolId>>>,
+}
+
+impl CheckedUnit<'_> {
+    /// Stage the program's already checked declarations and executable archive before the worker retires.
+    pub(super) fn hand_off_native_trial(
+        mut self,
+        arguments: &[String],
+        description: &[u8],
+    ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
+        let program = &mut self.program;
+        let file = program
+            .files
+            .get(program.entry)
+            .ok_or("selected Body IR entry source is missing")?
+            .clone();
+        let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file);
+        prepare_runtime_layouts(program, layouts)?;
+        if self.kind != UnitKind::Program || program.manifest.is_some() || !program.tests.is_empty() {
+            return Err("checked native handoff still requires the library or test publication receipt".into());
+        }
+        if self.dependencies.namespace_pages.is_some() || !program.deferred_namespaces.is_empty() {
+            return Err("checked native handoff still requires the graph namespace receipt".into());
+        }
+        if !program.dependencies.requested.is_empty()
+            || !program.dependencies.diagnostics.sources.is_empty()
+            || !program.dependencies.diagnostics.uncovered.is_empty()
+            || !program.dependencies.layout_modules.is_empty()
+        {
+            return Err("checked native handoff still requires the selected dependency receipt".into());
+        }
+        if program.modules[..program.own]
+            .iter()
+            .any(|module| module.executable_roles().next().is_some())
+        {
+            return Err("checked native handoff still requires an executable lease for dependency owners".into());
+        }
+        let parent = self
+            .output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let staging = tempfile::Builder::new().prefix("checked-unit-").tempdir_in(parent)?;
+        let mut recorded = RecordedLayouts::default();
+        let spool = CheckedUnitSpool::issue(staging.path(), &mut recorded, program.modules[program.own..].iter_mut())?;
+        let modules = std::mem::take(&mut program.modules)
+            .into_iter()
+            .zip(&program.files)
+            .map(|(module, source)| {
+                let facts = recorded.authored_nominals(module.module_id.path()).unwrap_or_default();
+                let encoded = encode_nominal_frames(facts)?;
+                CheckedDeclarationArchive::stage(staging.path(), source, module, &encoded)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let receipt = NativeTrialReceipt {
+            arguments: arguments.to_vec(),
+            description: Sha256::digest(description).into(),
+            staging: staging.path().to_owned(),
+            modules,
+            spool,
+            sources: std::mem::take(&mut program.sources),
+            files: std::mem::take(&mut program.files),
+            captured_source_paths: std::mem::take(&mut program.captured_source_paths),
+            entry: program.entry,
+            own: program.own,
+            dependency_modules: program.dependency_modules,
+            cacheable_bodies: std::mem::take(&mut program.cacheable_bodies),
+            member_owners: std::mem::take(&mut program.member_owners),
+            checked_local: std::mem::take(&mut program.dependencies.checked_local),
+            package_versions: std::mem::take(&mut program.dependencies.package_versions),
+            reached_loaves: std::mem::take(&mut program.reached_loaves),
+        };
+        let path = self.output.with_extension("rustc-handoff");
+        receipt.write(&path)?;
+        staging.keep();
+        Ok(UnitCompiled::HandedOff(path))
+    }
+}
+
+impl NativeTrialReceipt {
+    /// Issue the native-ready handles with a distinct version and flush before the worker sends the path.
+    fn write(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let output = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut writer = BufWriter::new(output);
+        writer.write_all(MAGIC)?;
+        let mut writer = postcard::to_io(self, writer)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Resume the actual checked unit with its existing declaration and body authority, without source checking.
+    fn compile(mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let arguments = std::mem::take(&mut self.arguments);
+        let [descriptor, _crate_name, output, sysroot, options @ ..] = arguments.as_slice() else {
+            return Err("checked native handoff omitted its unit arguments".into());
+        };
+        let origin = Path::new(descriptor);
+        let bytes = std::fs::read(origin)?;
+        let observed: [u8; 32] = Sha256::digest(&bytes).into();
+        if observed != self.description {
+            return Err("checked native handoff changed its selected unit description".into());
+        }
+        let unit = UnitDescription::parse(&bytes, origin).map_err(|why| why.message)?;
+        let identity = crate::identity::verify(Path::new(sysroot))?;
+        let (certificate, options) = crate::certified_options(options);
+        let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
+        let dependencies = parse_dependencies(&unit, options, false, true)?;
+        let session = CompilationSession::for_native_program(&unit).map_err(|why| why.message)?;
+        let mut recorded = RecordedLayouts::default();
+        let modules = self.read_modules(&mut recorded)?;
+        let spool = self
+            .spool
+            .take()
+            .map(|lease| lease.install(&self.staging, &mut recorded))
+            .transpose()?;
+        let native_products = dependencies
+            .plan_products()
+            .map(|path| path.to_string_lossy().into_owned())
+            .or_else(|| callable_products::native_directory(&unit));
+        let program = self.program(modules, Arc::clone(session.loaves()), &unit.package);
+        let checked = CheckedUnit {
+            timing: crate::native_timing::Timing::requested(),
+            source_path: unit.source,
+            identity,
+            output: Path::new(output),
+            receipt: RefusalReceipt(certificate.map(Path::to_owned)),
+            dependencies,
+            selection: None,
+            kind: UnitKind::Program,
+            project_root: unit.project_root,
+            overflow_checks: unit.profile != "release",
+            published_search: unit.own_search,
+            loaf_links: unit.loaves.iter().map(|loaf| native_crate_name(&loaf.name)).collect(),
+            loaves: unit.loaves,
+            access: unit.toolchain_access,
+            cloves: unit.cloves,
+            native_products,
+            captured_sources: captured_sources.map(Path::to_path_buf),
+            program,
+        };
+        checked.compile_leased_native_trial(&arguments, Arc::new(recorded), spool.as_deref(), None)?;
+        Ok(())
+    }
+
+    /// Reopen checked storage with its exact module order before attaching any executable lease.
+    fn read_modules(
+        &self,
+        recorded: &mut RecordedLayouts,
+    ) -> Result<Vec<incan_semantics_core::body_ir::BodyIrModule>, String> {
+        let count = self.modules.len();
+        if self.sources.len() != count
+            || self.files.len() != count
+            || self.dependency_modules > self.own
+            || self.own > self.entry
+            || self.entry >= count
+        {
+            return Err("checked native handoff has an invalid module roster".into());
+        }
+        self.modules
+            .iter()
+            .enumerate()
+            .map(|(position, receipt)| {
+                let (module, facts) = receipt.open(&self.staging)?;
+                if position >= self.own {
+                    recorded.install_authored_nominals(module.module_id.path(), facts)?;
+                }
+                Ok(module)
+            })
+            .collect()
+    }
+
+    /// Move the invocation's checked values into the same owned program used by in-process native compilation.
+    fn program(
+        self,
+        modules: Vec<incan_semantics_core::body_ir::BodyIrModule>,
+        loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
+        package: &str,
+    ) -> CheckedProgram {
+        CheckedProgram {
+            body_evaluations: 0,
+            cacheable_bodies: self.cacheable_bodies,
+            member_owners: self.member_owners,
+            retained_namespaces: Vec::new(),
+            namespace_planning: BTreeMap::new(),
+            rebound_calls: Default::default(),
+            deferred_namespaces: BTreeMap::new(),
+            authored_callable_start: None,
+            dependencies: RuntimeDependencyContext {
+                loaves,
+                requested: BTreeSet::new(),
+                origins: BTreeMap::new(),
+                checked_local: self.checked_local,
+                package_versions: self.package_versions,
+                diagnostics: Arc::default(),
+                layout_admissions: Default::default(),
+                package: package.to_owned(),
+                layout_modules: Vec::new(),
+            },
+            modules,
+            sources: self.sources,
+            files: self.files,
+            captured_source_paths: self.captured_source_paths,
+            entry: self.entry,
+            own: self.own,
+            dependency_modules: self.dependency_modules,
+            reached_loaves: self.reached_loaves,
+            manifest: None,
+            graph: None,
+            tests: Vec::new(),
+        }
+    }
+}
+
+/// Recognize a checked handoff and retire its request-owned files after the native reader completes.
+pub(crate) fn try_native_handoff(path: &Path, encoded: &[u8]) -> Option<Result<(), Box<dyn std::error::Error>>> {
+    let payload = encoded.strip_prefix(MAGIC)?;
+    Some((|| {
+        let receipt: NativeTrialReceipt = postcard::from_bytes(payload)?;
+        let output = receipt
+            .arguments
+            .get(2)
+            .map(Path::new)
+            .ok_or("checked native handoff has no output")?;
+        if path != output.with_extension("rustc-handoff")
+            || receipt.staging.parent() != path.parent()
+            || !receipt
+                .staging
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("checked-unit-"))
+        {
+            return Err("checked native handoff is outside its issued staging directory".into());
+        }
+        let staging = receipt.staging.clone();
+        std::fs::remove_file(path)?;
+        let result = receipt.compile();
+        let retired = std::fs::remove_dir_all(staging);
+        result?;
+        retired?;
+        Ok(())
+    })())
+}
