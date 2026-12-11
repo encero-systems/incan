@@ -15,6 +15,7 @@ from crate.store.path import StorePath as Path
 
 pub const COMPACTION_BYTES: int = 67108864
 const BATCH_FRAMES: int = 256
+const MAX_IO_BUFFER: int = 1048576
 
 
 pub model RewriteReport:
@@ -41,6 +42,9 @@ class CompactionWriter:
     pub root: Path
     pub staged: Path
     pub ceiling: int
+    pub frame_limit: int
+    pub io_buffer: int
+    pub pack_limit: int
     pub roots: dict[str, str] = {}
     pending: list[PendingFrame] = []
     buffered: int = 0
@@ -54,10 +58,10 @@ class CompactionWriter:
             Some(found) => found
             None => return Err(failure(StoreFailure.Integrity, entry.key, "an index leaf has no frame"))
         overhead = 4096 + len(entry.key) * 8
-        if overhead > self.ceiling or location.length > (self.ceiling - overhead) // 4:
+        if overhead > self.frame_limit or location.length > (self.frame_limit - overhead) // 4:
             return Err(failure(StoreFailure.Busy, entry.key, "frame exceeds the compaction working budget"))
         cost = overhead + location.length * 4
-        if cost > self.ceiling - self.buffered or len(self.pending) == BATCH_FRAMES:
+        if cost > self.frame_limit - self.buffered or len(self.pending) == BATCH_FRAMES:
             self.flush()?
         write = self.read(entry.key, location)?
         self.pending.append(PendingFrame(view=view, revision=hexlify(location.digest), write=Rc.new(write)))
@@ -71,7 +75,8 @@ class CompactionWriter:
         """Install one segment and its affected index pages, then release the batch before reading more values."""
         if len(self.pending) == 0:
             return Ok(None)
-        data, encoded = encoded_frames([frame.write.clone() for frame in self.pending])?
+        mut data, encoded = encoded_frames([frame.write.clone() for frame in self.pending])?
+        data.buffer_bytes = self.io_buffer.saturating_resize[usize]()
         name = install_segment(self.root, self.staged.joinpath("base.seg"), data)?
         mut by_binding: dict[str, Entry] = {}
         for entry in leaf_entries(encoded, name):
@@ -85,9 +90,12 @@ class CompactionWriter:
             if frame.view not in batches:
                 batches[frame.view] = []
             batches[frame.view].append(by_binding[key])
-        writer = PageWriter()
+        writer = PageWriter(byte_limit=Some(self.pack_limit))
         for view in sorted([view for view in batches.keys()]):
             self.roots[view] = insert(self.root, self.roots[view], writer, batches[view]).map_err(index_failure)?
+        scratch = self.buffered + self.io_buffer + writer.bytes() * 3
+        if scratch > self.peak:
+            self.peak = scratch
         pack = install_pack(self.root, writer, self.staged.joinpath("pages")).map_err(index_failure)?
         for view in batches.keys():
             self.roots[view] = installed_reference(self.roots[view], pack)
@@ -119,7 +127,13 @@ pub def compact_bounded(root: Path, working_bytes: int) -> Result[RewriteReport,
     latest = snapshot(root)?
     staged = root.joinpath("staging").joinpath(f"compact-{id()}")
     ensure_directory(page_directory(root))?
-    mut writer = CompactionWriter(root=root, staged=staged, ceiling=working_bytes)
+    frame_limit = working_bytes // 2
+    io_buffer = min(working_bytes // 8, MAX_IO_BUFFER)
+    pack_limit = (working_bytes - frame_limit - io_buffer) // 3
+    mut writer = CompactionWriter(
+        root=root, staged=staged, ceiling=working_bytes, frame_limit=frame_limit,
+        io_buffer=io_buffer, pack_limit=pack_limit,
+    )
     result = rewrite(latest, writer)
     remove_tree(staged)
     return result

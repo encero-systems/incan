@@ -112,6 +112,14 @@ def verify_crumb_conversion() -> Result[None, db.DbError]:
     """Convert a declared model through both automatic Crumb members."""
     original = Invoice(customer="Ada", amount=37)
     encoded = original.crumble().map_err(codec_failure)?
+    mut cold = operation_budget().map_err(codec_failure)?
+    _ = encoded.reconstruct[Invoice](cold).map_err(codec_failure)?
+    mut warm = operation_budget().map_err(codec_failure)?
+    again = encoded.reconstruct[Invoice](warm).map_err(codec_failure)?
+    cold_bytes, cold_elements = cold.codec_allowance()
+    warm_bytes, warm_elements = warm.codec_allowance()
+    assert warm_bytes > cold_bytes and warm_elements > cold_elements
+    assert again.customer == "Ada" and again.amount == 37
     restored = Invoice.from_crumb(encoded).map_err(codec_failure)?
     assert restored.customer == "Ada" and restored.amount == 37
     return Ok(None)

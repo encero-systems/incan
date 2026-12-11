@@ -331,7 +331,7 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
     println(f"S2 canonical compaction: equal_base={left_segments[0]} equal_index={left.index}")
     assert text(lookup(right, "b")) == "y"
     assert text(lookup(right, "c")) == "<deleted>"
-    narrow = store_result(compact_bounded(store_path(one), 4300))?
+    narrow = store_result(compact_bounded(store_path(one), 15000))?
     assert narrow.frames == 3 and narrow.segments == 3
     assert narrow.peak_working_bytes <= narrow.working_bytes
     assert text(lookup(narrow.snapshot, "a")) == "x"

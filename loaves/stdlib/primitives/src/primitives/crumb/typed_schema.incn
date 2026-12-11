@@ -7,6 +7,7 @@ from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.descriptions import Description, StoredDescription
 from crate.primitives.crumb.errors import CrumbError, CrumbFailure
 from crate.primitives.crumb.identity import closed_selector
+from crate.primitives.crumb.metadata_values import charge_copy
 from crate.primitives.crumb.selectors import parse_type
 from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, TypeNode
 from crate.primitives.hex import hexlify
@@ -15,6 +16,9 @@ from crate.primitives.text import copy_frozen_bytes
 
 
 pub type FieldPlans = Rc[dict[str, FieldPlan]]
+
+const MAX_PLANNED_BYTES: int = 67108864
+const MAX_PLANNED_ELEMENTS: int = 1048576
 
 
 model PlannedShape:
@@ -25,41 +29,58 @@ model PlannedShape:
     pub fields: FieldPlans
 
 
+model CompatibilityState:
+    """The exact admitted pairs and their accumulated retention charges."""
+
+    pub entries: dict[str, list[PlannedShape]] = {}
+    pub bytes: int = 0
+    pub elements: int = 0
+
+
 pub class RowCompatibility:
     """Keep row compatibility evidence for the lifetime of an encoded reader or snapshot."""
 
-    plans: Rc[RefCell[dict[str, list[PlannedShape]]]]
+    plans: Rc[RefCell[CompatibilityState]]
 
     @staticmethod
     pub def create() -> Self:
         """Start without any admitted descriptor pairs."""
-        return RowCompatibility(plans=Rc.new(RefCell.new({})))
+        return RowCompatibility(plans=Rc.new(RefCell.new(CompatibilityState())))
 
     pub def prepare(
         self, written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo], mut budget: Budget,
     ) -> Result[FieldPlans, CrumbError]:
         """Resolve one pair by digest and verify exact metadata before reusing its field map."""
-        mut known = self.plans.replace({})
+        mut known = self.plans.replace(CompatibilityState())
         result = prepare_known(known, written, shape, budget)
         _ = self.plans.replace(known)
         return result
 
 
 def prepare_known(
-    mut known: dict[str, list[PlannedShape]], written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo],
+    mut known: CompatibilityState, written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo],
     mut budget: Budget,
 ) -> Result[FieldPlans, CrumbError]:
     """Reuse a verified mapping or keep one newly admitted pair in the caller's cache."""
     digest = hexlify(written.digest)
-    if digest in known:
-        for entry in known[digest]:
+    if digest in known.entries:
+        for entry in known.entries[digest]:
             if entry.written.metadata == written.source.metadata and same_reader(entry.requested, shape):
                 return Ok(entry.fields.clone())
+    bytes_before, elements_before = budget.codec_allowance()
+    charge_copy(written.source.metadata, budget)?
     fields = prepare_fields(written, shape, budget)?
+    bytes_left, elements_left = budget.codec_allowance()
+    bytes = bytes_before - bytes_left
+    elements = elements_before - elements_left
+    if bytes > MAX_PLANNED_BYTES - known.bytes or elements > MAX_PLANNED_ELEMENTS - known.elements:
+        return Err(CrumbError.limit("row compatibility cache"))
     entry = PlannedShape(written=written.source, requested=shape, fields=fields.clone())
-    if digest not in known:
-        known[digest] = []
-    known[digest].append(entry)
+    if digest not in known.entries:
+        known.entries[digest] = []
+    known.entries[digest].append(entry)
+    known.bytes += bytes
+    known.elements += elements
     return Ok(fields)
 
 

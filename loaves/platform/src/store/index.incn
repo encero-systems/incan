@@ -130,11 +130,17 @@ pub model PageWriter:
     """
 
     pub state: Rc[RefCell[PackState]] = Rc.new(RefCell.new(PackState()))
+    pub byte_limit: Option[int] = None
 
-    pub def place(self, data: bytes) -> str:
+    pub def place(self, data: bytes) -> Result[str, IndexError]:
         """Place one encoded page and return its reference inside the pack, `:offset:length:digest`."""
         mut held = self.state.as_ref().borrow_mut()
-        return placed_page(data, held.deref_mut())
+        return placed_page(data, held.deref_mut(), self.byte_limit)
+
+    pub def bytes(self) -> int:
+        """Return the bytes retained by the pack before installation."""
+        held = self.state.as_ref().borrow()
+        return held.deref().size
 
 
 model PackState:
@@ -399,6 +405,8 @@ pub class IndexCursor:
     def descend(mut self, reference: str, seek: bool) -> Result[None, IndexError]:
         """Select the first child that may reach the prefix, or start a subsequent page from its first entry."""
         page = mapped_page(self.root, reference, false)?
+        if page.level > 63:
+            return Err(malformed_at(reference, "index depth exceeds its supported range"))
         if len(self.stack) > 0 and self.stack[len(self.stack) - 1].layout.level != page.level + 1:
             return Err(malformed_at(reference, "a child has the wrong index level"))
         mut position = 0
@@ -916,20 +924,23 @@ def write_page(writer: PageWriter, page: Page) -> Result[str, IndexError]:
     data = encode_page(page).map_err(
         (detail) => IndexError(kind=StoreFailure.Format, object="index page", detail=detail),
     )?
-    return Ok(writer.place(data))
+    return writer.place(data)
 
 
-def placed_page(data: bytes, mut state: BorrowedMut[PackState]) -> str:
+def placed_page(data: bytes, mut state: BorrowedMut[PackState], limit: Option[int]) -> Result[str, IndexError]:
     """Append a page to the pack unless equal bytes already lie in it; returns its reference inside the pack."""
     digest = hexlify(sha256.digest(data))
     if digest in state.placed:
-        return state.placed[digest]
+        return Ok(state.placed[digest])
+    if let Some(ceiling) = limit:
+        if len(data) > ceiling - state.size:
+            return Err(IndexError(kind=StoreFailure.Busy, object="index pack", detail="compaction pack budget"))
     reference = f":{state.size}:{len(data)}:{digest}"
     state.pages.append(data)
     state.size += len(data)
     state.placed[digest] = reference
     pages_read["written"] = pages_read.get("written", 0) + 1
-    return reference
+    return Ok(reference)
 
 
 pub def install_pack(root: Path, writer: PageWriter, staged: Path) -> Result[str, IndexError]:

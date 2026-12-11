@@ -41,6 +41,7 @@ pub model SourceCapabilities:
     pub previous_values: Option[PreviousValues] = None
 
 
+@derive(Eq)
 pub type TransactionId = newtype str
 
 

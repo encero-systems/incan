@@ -472,7 +472,7 @@ pub model Snapshot:
         selected = self.selected("get")?
         key = checked_key(self.identity, family, record, "get")?
         self.admit_family(selected, family)?
-        return read_selected(selected, key, record, self.compatibility)
+        return read_selected[T](selected, key, record, self.compatibility)
 
     pub def scan[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[RecordSet[T, Scan[T]], DbError]:
         """Lend this leased selection to a lazy, replayable ordered family scan."""
@@ -715,9 +715,10 @@ pub model Transaction:
             if staged.as_ref().kind == KIND_TOMBSTONE:
                 return Ok(RecordState.Deleted(Tombstone(revision="")))
             raw = view_bytes(staged.as_ref().value, "get", key)?
-            value = decode_row[T](raw, key)?
+            value = decode_row[T](raw, key, RowCompatibility.create())?
             return Ok(RecordState.Present(RecordVersion(record=record, revision="", value=value)))
-        return read_selected(self.selected("get")?, key, record)
+        selected = self.selected("get")?
+        return read_selected[T](selected, key, record, RowCompatibility.create())
 
     pub def commit(mut self) -> Result[CommitReceipt, DbError]:
         """Publish every staged operation together if this view's base is still current."""
@@ -870,7 +871,7 @@ class RevisionPermit:
         match lookup_binding(self.snapshot, key).map_err((error) => store_error("reference", error))?:
             BindingLookup.Present(found) =>
                 if found.revision == self.coordinates.revision:
-                    return decode_binding(found, key, record)
+                    return decode_binding[T](found, key, record, RowCompatibility.create())
             _ => pass
         return Err(failure(DbFailure.Unavailable, "reference", identity))
 
@@ -1093,21 +1094,26 @@ def view_bytes(data: bytes, op: str, key: str) -> Result[MappedView, DbError]:
 
 def read_selected[T with (Reconstruct, Walk)](
     selected: StoreSnapshot, key: str, record: RecordId[T],
-    compatibility: RowCompatibility = RowCompatibility.create(),
+    compatibility: RowCompatibility,
 ) -> Result[RecordState[T], DbError]:
     """Return the exact committed state at an authenticated binding."""
-    state = lookup_binding(selected, key).map_err((error) => store_error("get", error))?
+    state = select_row(selected, key)?
     match state:
         BindingLookup.Absent(_) => return Ok(RecordState.Absent)
         BindingLookup.Deleted(tombstone) => return Ok(RecordState.Deleted(Tombstone(revision=tombstone.revision)))
         BindingLookup.Present(found) =>
-            decoded = decode_binding(found, key, record, compatibility)?
+            decoded = decode_binding[T](found, key, record, compatibility)?
             return Ok(RecordState.Present(decoded))
+
+
+def select_row(selected: StoreSnapshot, key: str) -> Result[BindingLookup, DbError]:
+    """Authenticate the storage binding before choosing any typed reconstruction."""
+    return lookup_binding(selected, key).map_err((error) => store_error("get", error))
 
 
 def decode_binding[T with (Reconstruct, Walk)](
     found: PresentBinding, key: str, record: RecordId[T],
-    compatibility: RowCompatibility = RowCompatibility.create(),
+    compatibility: RowCompatibility,
 ) -> Result[RecordVersion[T], DbError]:
     """Decode the authenticated present binding and retain its exact revision."""
     value = decode_row[T](view_bytes(found.value, "get", key)?, key, compatibility)?
@@ -1115,7 +1121,7 @@ def decode_binding[T with (Reconstruct, Walk)](
 
 
 def decode_row[T with (Reconstruct, Walk)](
-    data: MappedView, key: str, compatibility: RowCompatibility = RowCompatibility.create(),
+    data: MappedView, key: str, compatibility: RowCompatibility,
 ) -> Result[T, DbError]:
     """Reconstruct one complete value using the checked model's Crumb codec."""
     mut budget = operation_budget().map_err((error) => codec_error("get", key, error))?
