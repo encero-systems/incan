@@ -20,7 +20,7 @@ use crate::frame::{
     Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, temporary, terminate_call,
     value_type,
 };
-use crate::frame_runtime::{FrameRuntimeCall, PRINTLN_TEXT};
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::generator_adapters::zip_generators;
 use crate::generators::generator_shape;
 use crate::hashed_collections::collection_contains;
@@ -51,9 +51,6 @@ use crate::text_plan::{format_parts, owned_literal};
 use crate::tuple_iterators::{enumerated_element, zip_call, zip_shape};
 use crate::validation_errors::lower_validation_error;
 use incan_semantics_core::body_ir::Operand as SourceOperand;
-
-pub(crate) const VALIDATE_RANGE: &str = "incan_native_runtime::validate_range";
-pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::validate_newtype_constraint";
 
 /// Keep exact f32 values finite at assignment and parameter boundaries, as legacy does.
 pub fn validate_exact_float(builder: &mut Builder, target: &Place, span: &SourceSpan) {
@@ -228,16 +225,7 @@ fn lower_print(
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
     }
-    let path = PRINTLN_TEXT;
-    external_call(
-        builder,
-        path,
-        vec![PlanType::String],
-        PlanType::Unit,
-        vec![read_place(text, true, span)],
-        output,
-        span,
-    );
+    FrameRuntimeCall::PrintLine.emit(builder, vec![read_place(text, true, span)], output, span);
     Ok(())
 }
 
@@ -483,16 +471,7 @@ pub fn lower_runtime_helper(
             }
             let output = temporary(builder, PlanType::Unit, span);
             let operands = fixed_arguments(builder, arguments, span)?;
-            let int_triple = vec![PlanType::Int, PlanType::Int, PlanType::Int];
-            external_call(
-                builder,
-                VALIDATE_RANGE,
-                int_triple,
-                PlanType::Unit,
-                operands,
-                output,
-                span,
-            );
+            FrameRuntimeCall::ValidateRange.emit(builder, operands, output, span);
             Ok(())
         }
         HelperOp::NewtypeConstraintValidate => {
@@ -501,15 +480,7 @@ pub fn lower_runtime_helper(
             }
             let output = call_destination(builder, destination, PlanType::Unit, span)?;
             let operands = fixed_arguments(builder, arguments, span)?;
-            external_call(
-                builder,
-                VALIDATE_NEWTYPE_CONSTRAINT,
-                vec![PlanType::Bool, PlanType::String, PlanType::String],
-                PlanType::Unit,
-                operands,
-                output,
-                span,
-            );
+            FrameRuntimeCall::ValidateNewtype.emit(builder, operands, output, span);
             Ok(())
         }
         HelperOp::NewtypeHookExtract => lower_newtype_hook_result(builder, arguments, destination, false, span),

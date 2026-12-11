@@ -7,8 +7,13 @@ use crate::frame::{Builder, emit_declared_external};
 pub(crate) const PRINTLN_TEXT: &str = "incan_native_runtime::println_text";
 pub(crate) const REQUIRE_FINITE_F32: &str = "incan_std_primitives::num::require_finite_f32";
 pub(crate) const CONCAT_TEXT: &str = "incan_std_primitives::strings::str_concat";
+pub(crate) const FORMAT_TEXT: &str = "incan_std_primitives::strings::fstring";
+pub(crate) const VALIDATE_RANGE: &str = "incan_native_runtime::validate_range";
+pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::validate_newtype_constraint";
+pub(crate) const MAKE_CODED_VALIDATION_ERROR: &str = "incan_native_runtime::make_coded_validation_error";
+pub(crate) const MAKE_VALIDATION_ERROR: &str = "incan_native_runtime::make_validation_error";
 
-/// A preamble operation whose ABI is independent of every emitted operand.
+/// A checked runtime operation whose ABI is independent of every emitted operand.
 #[derive(Clone, Copy)]
 pub(crate) enum FrameRuntimeCall {
     /// Install the process panic hook for a selected entry.
@@ -19,6 +24,14 @@ pub(crate) enum FrameRuntimeCall {
     ConcatText,
     /// Print the checked entry effect's owned line.
     PrintLine,
+    /// Combine literal fragments and already formatted argument values.
+    FormatText,
+    /// Validate the bounds and step of a checked range.
+    ValidateRange,
+    /// Validate the boolean result of an authored newtype constraint.
+    ValidateNewtype,
+    /// Construct the checked validation error carrier, with or without a code.
+    ValidationError { coded: bool },
 }
 
 impl FrameRuntimeCall {
@@ -29,6 +42,41 @@ impl FrameRuntimeCall {
             Self::ValidateFloat => (REQUIRE_FINITE_F32, &[PlanType::F32], PlanType::F32),
             Self::ConcatText => (CONCAT_TEXT, &[PlanType::StrRef, PlanType::StrRef], PlanType::String),
             Self::PrintLine => (PRINTLN_TEXT, &[PlanType::String], PlanType::Unit),
+            Self::FormatText => (
+                FORMAT_TEXT,
+                &[PlanType::StrSlice, PlanType::StringSlice],
+                PlanType::String,
+            ),
+            Self::ValidateRange => (
+                VALIDATE_RANGE,
+                &[PlanType::Int, PlanType::Int, PlanType::Int],
+                PlanType::Unit,
+            ),
+            Self::ValidateNewtype => (
+                VALIDATE_NEWTYPE_CONSTRAINT,
+                &[PlanType::Bool, PlanType::String, PlanType::String],
+                PlanType::Unit,
+            ),
+            Self::ValidationError { coded: false } => {
+                (MAKE_VALIDATION_ERROR, &[PlanType::String], PlanType::ValidationError)
+            }
+            Self::ValidationError { coded: true } => (
+                MAKE_CODED_VALIDATION_ERROR,
+                &[PlanType::String, PlanType::String],
+                PlanType::ValidationError,
+            ),
+        }
+    }
+
+    /// Lend the fixed declarations contributed by a selected ordinary call in its internal emission order.
+    pub(crate) fn for_checked_call(path: &str) -> &'static [Self] {
+        match path {
+            PRINTLN_TEXT => &[Self::FormatText, Self::PrintLine],
+            VALIDATE_RANGE => &[Self::ValidateRange],
+            VALIDATE_NEWTYPE_CONSTRAINT => &[Self::ValidateNewtype],
+            MAKE_VALIDATION_ERROR => &[Self::ValidationError { coded: false }],
+            MAKE_CODED_VALIDATION_ERROR => &[Self::ValidationError { coded: true }],
+            _ => &[],
         }
     }
 

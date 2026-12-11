@@ -118,8 +118,9 @@ impl PreparedOrdinaryFrames {
                 &self.intrinsics,
             )?;
             placed.include_instance_abi(abi);
-            selection.declare_inputs(&self.intrinsics, CheckedBodyRole::Callable, &mut placed)?;
+            let runtime = selection.declare_inputs(&self.intrinsics, CheckedBodyRole::Callable, &mut placed)?;
             merge_externals(externals, placed.prologue_externals(&self.context, file))?;
+            merge_externals(externals, runtime)?;
             let constructor = placed.has_generator_constructor().then(|| {
                 declare_generator_constructor(
                     &self.program.constructors,

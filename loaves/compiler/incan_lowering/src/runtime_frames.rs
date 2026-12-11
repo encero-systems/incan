@@ -10,165 +10,247 @@ use crate::frame::read_place;
 use crate::layout_types::{native_alias_boundary, shared_receiver_type};
 use crate::plan_indices::plan_index;
 
-/// Forward a runtime call: 1. Retain its inputs. 2. Adapt declared storage. 3. Clean up borrowed owners.
-///
-/// Runtime operations describe their owned native inputs. A published Incan value parameter can instead receive a
-/// shared view of that owner. The declaration's frame supplies every target type; this forwarder adds no body
-/// semantics and never infers a signature from an operand.
-pub fn runtime_frame_adapter(
-    module: &BodyIrModule,
-    external: &ExternalFunction,
-    parameters: &[PlanType],
-    result: &PlanType,
-    target: &str,
-    callee: &CalleeKind,
-) -> Result<Option<Function>, String> {
-    // 1. A direct ABI needs no adapter; an arity mismatch grants no forwarding contract.
-    if parameters == external.parameters.as_slice() && *result == external.return_type {
-        return Ok(None);
-    }
-    if parameters.len() != external.parameters.len() {
-        return Err(format!("invalid governed runtime frame arity for {}", external.path));
-    }
-    // 2. Owned input slots stay alive until every declared shared view is no longer in use.
-    let span = &external.span;
-    let nominals = &module.nominal_declarations;
-    let mut locals = vec![Local {
-        ty: external.return_type.clone(),
-        span: span.clone(),
-    }];
-    let mut inputs = Vec::with_capacity(parameters.len());
-    for (index, ty) in external.parameters.iter().enumerate() {
-        inputs.push(Parameter {
-            name: format!("__incan_argument_{index}"),
-            ty: ty.clone(),
-            span: span.clone(),
-        });
-        locals.push(Local {
-            ty: ty.clone(),
-            span: span.clone(),
-        });
-    }
-    // 2. Adapt only declared borrowing and exact native aliases.
-    let mut statements: Vec<Statement> = Vec::new();
-    let mut operands: Vec<Operand> = Vec::new();
-    let mut owners: Vec<Place> = Vec::new();
-    for (index, expected) in parameters.iter().enumerate() {
-        let source = plan_place(plan_index(index) + 1, span);
-        let actual = &external.parameters[index];
-        if actual == expected {
-            operands.push(read_place(source, true, span));
-            continue;
+/// A checked forwarding frame, including every conversion its runtime facade has authorized.
+#[derive(serde::Serialize)]
+pub(crate) struct RuntimeAdapter {
+    name: String,
+    parameters: Vec<Parameter>,
+    result: PlanType,
+    target: Callee,
+    arguments: Vec<RuntimeArgument>,
+    result_alias: Option<PlanType>,
+}
+
+/// One forwarded argument's storage operation, established independently of its executable operand.
+#[derive(serde::Serialize)]
+enum RuntimeArgument {
+    Move,
+    Alias(PlanType),
+    Shared {
+        borrowed: PlanType,
+        alias: Option<PlanType>,
+    },
+}
+
+impl RuntimeAdapter {
+    /// Choose the shared or aliased ABI from the exact declared runtime equation. Direct calls need no adapter.
+    pub(crate) fn declare(
+        module: &BodyIrModule,
+        external: &ExternalFunction,
+        parameters: &[PlanType],
+        result: &PlanType,
+        target: &str,
+        callee: &CalleeKind,
+    ) -> Result<Option<Self>, String> {
+        if parameters == external.parameters.as_slice() && *result == external.return_type {
+            return Ok(None);
         }
-        if native_alias_boundary(nominals, actual, expected) {
-            let alias = plan_place(plan_index(locals.len()), span);
-            locals.push(Local {
-                ty: expected.clone(),
-                span: span.clone(),
-            });
-            let aliased = RvalueKind::NativeAlias(read_place(source, true, span), actual.clone(), expected.clone());
-            statements.push(plan_assign(alias.clone(), aliased, span));
-            operands.push(read_place(alias, true, span));
-            continue;
+        if parameters.len() != external.parameters.len() {
+            return Err(format!("invalid governed runtime frame arity for {}", external.path));
         }
-        operands.push(lend_runtime_argument(
-            nominals,
-            external,
-            actual,
-            expected,
-            &source,
-            &mut locals,
-            &mut statements,
-        )?);
-        owners.push(source);
-    }
-    // 3. Both completion paths release only owners whose views were lent to the target frame.
-    let mut blocks: Vec<BasicBlock> = vec![plan_block(Vec::new(), TerminatorKind::Unreachable, span)];
-    let mut output = plan_place(0, span);
-    let mut normal = owner_cleanup(&mut blocks, &owners, false, span);
-    if *result != external.return_type {
-        if !native_alias_boundary(nominals, result, &external.return_type) {
+        let nominals = &module.nominal_declarations;
+        let arguments = external
+            .parameters
+            .iter()
+            .zip(parameters)
+            .map(|(actual, expected)| RuntimeArgument::declare(nominals, &external.path, actual, expected))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result_alias = if *result == external.return_type {
+            None
+        } else if native_alias_boundary(nominals, result, &external.return_type) {
+            Some(result.clone())
+        } else {
             return Err(format!(
                 "unsupported governed runtime result alias for {}",
                 external.path
             ));
-        }
-        output = plan_place(plan_index(locals.len()), span);
-        locals.push(Local {
-            ty: result.clone(),
-            span: span.clone(),
-        });
-        let cleanup = normal;
-        normal = plan_index(blocks.len());
-        let aliased = RvalueKind::NativeAlias(
-            read_place(output.clone(), true, span),
-            result.clone(),
-            external.return_type.clone(),
-        );
-        blocks.push(plan_block(
-            vec![plan_assign(plan_place(0, span), aliased, span)],
-            TerminatorKind::Goto(cleanup),
-            span,
-        ));
+        };
+        let parameters = external
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| Parameter {
+                name: format!("__incan_argument_{index}"),
+                ty: ty.clone(),
+                span: external.span.clone(),
+            })
+            .collect();
+        Ok(Some(Self {
+            name: format!("{target}__runtime_frame"),
+            parameters,
+            result: external.return_type.clone(),
+            target: Callee {
+                kind: callee.clone(),
+                span: external.span.clone(),
+            },
+            arguments,
+            result_alias,
+        }))
     }
-    let cleanup = owner_cleanup(&mut blocks, &owners, true, span);
-    let call = TerminatorKind::Call(
-        Callee {
-            kind: callee.clone(),
-            span: span.clone(),
-        },
-        operands,
-        output,
-        normal,
-        Unwind::Cleanup(cleanup),
-    );
-    blocks[0] = plan_block(statements, call, span);
-    Ok(Some(Function::new(
-        format!("{target}__runtime_frame"),
-        inputs,
-        external.return_type.clone(),
-        locals,
-        blocks,
-        span.clone(),
-    )))
+
+    /// Lend the native helper's independently declared header and exact input order.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &self.parameters,
+            yield_parameter: None,
+            return_type: &self.result,
+            span: &self.target.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: &[],
+            future_callee: None,
+        }
+    }
+
+    /// Lower the already declared adapter and release only the owners that it lends to the target.
+    pub(crate) fn lower(self) -> Function {
+        let Self {
+            name,
+            parameters,
+            result,
+            target,
+            arguments,
+            result_alias,
+        } = self;
+        let span = target.span.clone();
+        let mut frame = AdapterBody::new(&span, &result, &parameters);
+        for (index, (argument, parameter)) in arguments.into_iter().zip(&parameters).enumerate() {
+            let source = plan_place(plan_index(index) + 1, &span);
+            let operand = frame.argument(argument, source, &parameter.ty);
+            frame.operands.push(operand);
+        }
+        let (locals, blocks) = frame.finish(&result, result_alias, target);
+        Function::new(name, parameters, result, locals, blocks, span)
+    }
 }
 
-/// Lend an owned runtime input to a declared shared-view slot: borrow it, then alias the borrow to the exact native
-/// type the slot declares when it differs. Returns the operand the target frame reads; the owner stays alive.
-fn lend_runtime_argument(
-    nominals: &[NominalDeclaration],
-    external: &ExternalFunction,
-    actual: &PlanType,
-    expected: &PlanType,
-    source: &Place,
-    locals: &mut Vec<Local>,
-    statements: &mut Vec<Statement>,
-) -> Result<Operand, String> {
-    let span = &external.span;
-    let borrowed = shared_receiver_type(actual.clone())?;
-    if borrowed != *expected && !native_alias_boundary(nominals, &borrowed, expected) {
-        return Err(format!(
-            "unsupported governed runtime frame argument {actual:?} to {expected:?} for {}",
-            external.path
-        ));
+impl RuntimeArgument {
+    /// Resolve an exact alias or checked shared view without materializing any native locals.
+    fn declare(
+        nominals: &[NominalDeclaration],
+        path: &str,
+        actual: &PlanType,
+        expected: &PlanType,
+    ) -> Result<Self, String> {
+        if actual == expected {
+            return Ok(Self::Move);
+        }
+        if native_alias_boundary(nominals, actual, expected) {
+            return Ok(Self::Alias(expected.clone()));
+        }
+        let borrowed = shared_receiver_type(actual.clone())?;
+        let alias = if borrowed == *expected {
+            None
+        } else if native_alias_boundary(nominals, &borrowed, expected) {
+            Some(expected.clone())
+        } else {
+            return Err(format!(
+                "unsupported governed runtime frame argument {actual:?} to {expected:?} for {path}"
+            ));
+        };
+        Ok(Self::Shared { borrowed, alias })
     }
-    let reference = plan_place(plan_index(locals.len()), span);
-    locals.push(Local {
-        ty: borrowed.clone(),
-        span: span.clone(),
-    });
-    statements.push(plan_assign(reference.clone(), RvalueKind::Borrow(source.clone()), span));
-    let mut argument = reference.clone();
-    if borrowed != *expected {
-        argument = plan_place(plan_index(locals.len()), span);
-        locals.push(Local {
-            ty: expected.clone(),
-            span: span.clone(),
+}
+
+/// Build one adapter's slots, argument conversions and cleanup at its previously selected source location.
+struct AdapterBody<'a> {
+    span: &'a SourceSpan,
+    locals: Vec<Local>,
+    statements: Vec<Statement>,
+    operands: Vec<Operand>,
+    owners: Vec<Place>,
+}
+
+impl<'a> AdapterBody<'a> {
+    /// Retain the output and all ABI inputs in their exact native positions.
+    fn new(span: &'a SourceSpan, result: &PlanType, parameters: &[Parameter]) -> Self {
+        let locals = std::iter::once(result)
+            .chain(parameters.iter().map(|parameter| &parameter.ty))
+            .map(|ty| Local {
+                ty: ty.clone(),
+                span: span.clone(),
+            })
+            .collect();
+        Self {
+            span,
+            locals,
+            statements: Vec::new(),
+            operands: Vec::new(),
+            owners: Vec::new(),
+        }
+    }
+
+    /// Prepare one native slot under the adapter's source span before lending it to rustc.
+    fn slot(&mut self, ty: PlanType) -> Place {
+        let place = plan_place(plan_index(self.locals.len()), self.span);
+        self.locals.push(Local {
+            ty,
+            span: self.span.clone(),
         });
-        let aliased = RvalueKind::NativeAlias(read_place(reference, false, span), borrowed, expected.clone());
-        statements.push(plan_assign(argument.clone(), aliased, span));
+        place
     }
-    Ok(read_place(argument, false, span))
+
+    /// Emit one declared transfer, retaining an owned argument only when the target borrows it.
+    fn argument(&mut self, argument: RuntimeArgument, source: Place, actual: &PlanType) -> Operand {
+        match argument {
+            RuntimeArgument::Move => read_place(source, true, self.span),
+            RuntimeArgument::Alias(target) => {
+                let aliased = self.slot(target.clone());
+                let value = RvalueKind::NativeAlias(read_place(source, true, self.span), actual.clone(), target);
+                self.statements.push(plan_assign(aliased.clone(), value, self.span));
+                read_place(aliased, true, self.span)
+            }
+            RuntimeArgument::Shared { borrowed, alias } => {
+                let reference = self.slot(borrowed.clone());
+                self.statements.push(plan_assign(
+                    reference.clone(),
+                    RvalueKind::Borrow(source.clone()),
+                    self.span,
+                ));
+                self.owners.push(source);
+                let Some(alias) = alias else {
+                    return read_place(reference, false, self.span);
+                };
+                let argument = self.slot(alias.clone());
+                let value = RvalueKind::NativeAlias(read_place(reference, false, self.span), borrowed, alias);
+                self.statements.push(plan_assign(argument.clone(), value, self.span));
+                read_place(argument, false, self.span)
+            }
+        }
+    }
+
+    /// Complete the target call and its existing normal and unwind paths in their original order.
+    fn finish(
+        mut self,
+        result: &PlanType,
+        result_alias: Option<PlanType>,
+        target: Callee,
+    ) -> (Vec<Local>, Vec<BasicBlock>) {
+        let span = self.span;
+        let mut blocks = vec![plan_block(Vec::new(), TerminatorKind::Unreachable, span)];
+        let mut normal = owner_cleanup(&mut blocks, &self.owners, false, span);
+        let mut output = plan_place(0, span);
+        if let Some(alias) = result_alias {
+            output = self.slot(alias.clone());
+            let convert = plan_assign(
+                plan_place(0, span),
+                RvalueKind::NativeAlias(read_place(output.clone(), true, span), alias, result.clone()),
+                span,
+            );
+            let cleanup = normal;
+            normal = plan_index(blocks.len());
+            blocks.push(plan_block(vec![convert], TerminatorKind::Goto(cleanup), span));
+        }
+        let cleanup = owner_cleanup(&mut blocks, &self.owners, true, span);
+        let call = TerminatorKind::Call(target, self.operands, output, normal, Unwind::Cleanup(cleanup));
+        blocks[0] = plan_block(self.statements, call, span);
+        (self.locals, blocks)
+    }
 }
 
 /// Release only the owners borrowed by the forwarder; transferred arguments belong to the target frame.

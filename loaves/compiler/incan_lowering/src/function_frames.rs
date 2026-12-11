@@ -235,22 +235,23 @@ impl<'a> FrameSelection<'a> {
         intrinsics: &[EnumDeclaration],
         role: CheckedBodyRole,
         declaration: &mut FrameDeclaration,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<ExternalFunction>, String> {
         if !self.body.nominal_instantiation.is_empty() || self.body.trait_default_instantiation.is_some() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let recorded = if role == CheckedBodyRole::Callable {
             self.program.recorded.namespace_frame(self.body)?
         } else {
             self.program.recorded.namespace_role(self.body, role)?
         };
-        declaration.native_effects = self.declared_native_uses(
+        let (effects, externals) = self.declared_native_inputs(
             intrinsics,
             &declaration.line_starts,
             recorded.as_ref().map(|record| &record.facts.demands),
         )?;
+        declaration.native_effects = effects;
         let Some(recorded) = recorded else {
-            return Ok(());
+            return Ok(externals);
         };
         let storage = &recorded.facts.demands.storage;
         if let Ok(types) = frame_local_storage(
@@ -269,7 +270,7 @@ impl<'a> FrameSelection<'a> {
                 iteration: storage.polls.clone(),
             });
         }
-        Ok(())
+        Ok(externals)
     }
 
     /// Rejoin the prepared declaration with this exact scope ahead of demand.

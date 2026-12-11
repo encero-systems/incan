@@ -88,16 +88,7 @@ pub fn format_parts(builder: &mut Builder, destination: Place, parts: &[String],
         read_place(literal_slice, false, span),
         read_place(string_slice, false, span),
     ];
-    let path = "incan_std_primitives::strings::fstring";
-    external_call(
-        builder,
-        path,
-        vec![PlanType::StrSlice, PlanType::StringSlice],
-        PlanType::String,
-        slices,
-        destination,
-        span,
-    );
+    FrameRuntimeCall::FormatText.emit(builder, slices, destination, span);
     drop_owned(builder, strings.local, span);
 }
 

@@ -129,17 +129,8 @@ pub(crate) enum FrameNativeUse<'a> {
     FieldTable(&'a incan_semantics_core::body_ir::TypeMetadataTarget),
 }
 
-/// Visit checked native effects before opening any published executable row.
-pub(crate) fn visit_native_uses(body: &Body, mut visit: impl FnMut(FrameNativeUse<'_>, usize)) {
-    visit_declared_calls(body, |callee, args, span| {
-        if let Some(effect) = native_use(callee, args) {
-            visit(effect, span.start);
-        }
-    });
-}
-
 /// Select foreign declarations and metadata only from their exact checked operations.
-fn native_use<'a>(callee: &'a Callee, args: &[ArgumentElement]) -> Option<FrameNativeUse<'a>> {
+pub(crate) fn checked_native_use<'a>(callee: &'a Callee, args: &[ArgumentElement]) -> Option<FrameNativeUse<'a>> {
     use incan_semantics_core::body_ir::TypeMetadataOperation;
     match callee {
         Callee::CheckedForeign(target) => Some(FrameNativeUse::Foreign(target)),
@@ -151,7 +142,7 @@ fn native_use<'a>(callee: &'a Callee, args: &[ArgumentElement]) -> Option<FrameN
 }
 
 /// Visit checked calls along the frame's statically selected prefix.
-fn visit_declared_calls(
+pub(crate) fn visit_declared_calls(
     body: &Body,
     mut visit: impl FnMut(&Callee, &[ArgumentElement], &incan_semantics_core::HirSourceSpan),
 ) {
@@ -229,7 +220,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut field_tables = Vec::new();
             let mut storage = FrameStorageProjection::default();
             visit_declared_calls(body, |callee, args, span| {
-                match native_use(callee, args) {
+                match checked_native_use(callee, args) {
                     Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), span.start)),
                     Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), span.start)),
                     None => {}

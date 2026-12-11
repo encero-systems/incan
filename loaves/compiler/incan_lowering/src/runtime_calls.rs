@@ -13,10 +13,11 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin};
 
 use crate::body_index::BodyIndex;
-use crate::builtin_calls::{VALIDATE_NEWTYPE_CONSTRAINT, VALIDATE_RANGE};
 use crate::classes::function_name;
 use crate::frame_instances::merge_externals;
-use crate::frame_runtime::PRINTLN_TEXT;
+use crate::frame_runtime::{
+    MAKE_CODED_VALIDATION_ERROR, MAKE_VALIDATION_ERROR, PRINTLN_TEXT, VALIDATE_NEWTYPE_CONSTRAINT, VALIDATE_RANGE,
+};
 use crate::function_frames::{frame_parameter_type, frame_parameter_type_for_frame};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
@@ -27,13 +28,12 @@ use crate::options::retain_instance_carriers;
 use crate::plan_indices::plan_index;
 use crate::program_context::{ProgramContext, retain_nominal_tables};
 use crate::runtime_arguments::{RuntimeTypes, runtime_argument};
-use crate::runtime_frames::runtime_frame_adapter;
+use crate::runtime_frames::RuntimeAdapter;
 use crate::runtime_futures::retain_runtime_future_instances;
 use crate::runtime_requirements::RuntimeRequirement;
 use crate::text_primitives::checked_text_primitives;
 use crate::type_parameters::{Instance, instantiate_declaration, request_instance};
 use crate::unions::collect_unions;
-use crate::validation_errors::{MAKE_CODED_VALIDATION_ERROR, MAKE_VALIDATION_ERROR};
 
 /// Runtime facade declarations captured before executable frames are opened.
 #[derive(Clone, Debug, Default)]
@@ -765,8 +765,8 @@ fn retain_governed_body(
     )?;
     let mut called = symbol.clone();
     let callee = CalleeKind::Planned(symbol.clone());
-    if let Some(adapter) = runtime_frame_adapter(module, external, &parameters, &result, &symbol, &callee)? {
-        called = adapter.name.clone();
+    if let Some(adapter) = RuntimeAdapter::declare(module, external, &parameters, &result, &symbol, &callee)? {
+        called = adapter.signature().name.to_owned();
         retain_runtime_adapter(functions, adapter)?;
     }
     // Register the checked call selection; the completed queue rewrites each block once.
@@ -864,8 +864,8 @@ fn retain_runtime_frame_call(
     let symbol = function_name(module, frame);
     // 2. Adapt declared storage; an exact ABI calls the compiled item directly.
     let mut target = callee.clone();
-    if let Some(adapter) = runtime_frame_adapter(module, external, &parameters, &result, &symbol, &callee)? {
-        target = CalleeKind::Planned(adapter.name.clone());
+    if let Some(adapter) = RuntimeAdapter::declare(module, external, &parameters, &result, &symbol, &callee)? {
+        target = CalleeKind::Planned(adapter.signature().name.to_owned());
         retain_runtime_adapter(functions, adapter)?;
     }
     // 3. Retain compiled callees for metadata verification; a producer's own frame already compiles here.
@@ -884,28 +884,29 @@ fn retain_runtime_frame_call(
 }
 
 /// Reuse one canonical forwarder across call-site spans, refusing conflicting parameter or result storage.
-fn retain_runtime_adapter(functions: &mut Vec<FunctionSlot>, adapter: Function) -> Result<(), String> {
+fn retain_runtime_adapter(functions: &mut Vec<FunctionSlot>, adapter: RuntimeAdapter) -> Result<(), String> {
+    let signature = adapter.signature();
     for function in functions.iter() {
-        if function.name != adapter.name {
+        if function.name != signature.name {
             continue;
         }
-        if function.parameters.len() != adapter.parameters.len() || function.return_type != adapter.return_type {
+        if function.parameters.len() != signature.parameters.len() || &function.return_type != signature.return_type {
             return Err(format!(
                 "invalid governed runtime adapter signature for {}",
-                adapter.name
+                signature.name
             ));
         }
-        for (retained, added) in function.parameters.iter().zip(&adapter.parameters) {
+        for (retained, added) in function.parameters.iter().zip(signature.parameters) {
             if retained.ty != added.ty {
                 return Err(format!(
                     "invalid governed runtime adapter parameter for {}",
-                    adapter.name
+                    signature.name
                 ));
             }
         }
         return Ok(());
     }
-    functions.push(adapter.into());
+    functions.push(adapter.lower().into());
     Ok(())
 }
 
