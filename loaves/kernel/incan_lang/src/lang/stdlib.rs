@@ -5,8 +5,10 @@ use super::{
     traits::{self, TraitId},
 };
 
+mod host_authority;
 mod tables;
 
+pub use host_authority::HostCapability;
 pub use tables::{STDLIB_NAMESPACES, STDLIB_TRAIT_METHOD_MODULES};
 
 /// Root stdlib namespace (e.g. `import std::...`).
@@ -80,8 +82,12 @@ pub const STDLIB_SERDE: &str = "serde";
 pub const STDLIB_REGISTRY: &str = "registry";
 /// Standard-library namespace that owns host capability declarations and denial errors.
 pub const STDLIB_RUNTIME: &str = "runtime";
+/// The bundled standard package that owns the host capability catalog.
+pub const HOST_AUTHORITY_PACKAGE: &str = "incan_stdlib_primitives";
 /// Nominal error that a provider operation must be able to return when authority is refused.
 pub const CAPABILITY_DENIED_TYPE_NAME: &str = "CapabilityDenied";
+/// A checked source capability restriction value, applied by a standard dispatch boundary.
+pub const RESTRICTION_TYPE_NAME: &str = "Restriction";
 /// Dynamic JSON value type exported by `std.json`.
 pub const JSON_VALUE_TYPE_NAME: &str = "JsonValue";
 /// Runtime Rust path carried by `std.json.JsonValue`.

@@ -4,12 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-use crate::{CanonicalSymbolId, SemanticSourceTargetKind};
+use serde::{Deserialize, Serialize};
+
+use incan_lang::lang::stdlib::HostCapability;
+
+use crate::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 use super::{AuthorityGrantSet, ScopeConstraint, ScopeMatch, ScopedGrant};
 
 /// How a checked scope dimension validates and normalizes a command line or manifest value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScopeValueKind {
     /// Literal text matched against the publisher's normalized attribute.
     Text,
@@ -22,12 +26,76 @@ pub enum ScopeValueKind {
 }
 
 /// One compiler-checked capability and its publisher's accepted scope dimensions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityGrantDeclaration {
     /// The compiler's exact declaration identity.
     pub identity: CanonicalSymbolId,
     /// Scope keys and their corresponding value rules, derived from the checked declaration.
     pub scope: BTreeMap<String, ScopeValueKind>,
+}
+
+/// Select a reserved host capability only when its canonical declaration belongs to the bundled package.
+pub fn host_capability(identity: &CanonicalSymbolId) -> Option<HostCapability> {
+    let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+        return None;
+    };
+    if identity.kind != SemanticSourceTargetKind::Capability {
+        return None;
+    }
+    HostCapability::from_declaration(library, module_path, &identity.declaration_name)
+}
+
+/// Render the selected declaration's policy path, including the reserved spellings of bundled host capabilities.
+pub fn capability_policy_path(identity: &CanonicalSymbolId) -> String {
+    host_capability(identity).map_or_else(
+        || identity.declaration_path(),
+        |capability| capability.policy_path().to_owned(),
+    )
+}
+
+/// Resolve one checked source restriction against actual evaluated attributes.
+pub fn resolve_restriction(
+    declaration: CapabilityGrantDeclaration,
+    values: &[&str],
+    directory: &Path,
+) -> Result<ScopedGrant, GrantPolicyError> {
+    let path = capability_policy_path(&declaration.identity);
+    let mut matched = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut pairs = values.chunks_exact(2);
+    for pair in &mut pairs {
+        let [key, value] = pair else {
+            return Err(GrantPolicyError::InvalidGrant);
+        };
+        let kind = declaration
+            .scope
+            .get(*key)
+            .ok_or_else(|| GrantPolicyError::UnknownDimension {
+                capability: path.clone(),
+                dimension: (*key).to_owned(),
+            })?;
+        if !seen.insert(*key) {
+            return Err(GrantPolicyError::RepeatedDimension {
+                capability: path,
+                dimension: (*key).to_owned(),
+            });
+        }
+        let matcher = scope_value(*kind, value, directory).ok_or_else(|| GrantPolicyError::InvalidValue {
+            capability: path.clone(),
+            dimension: (*key).to_owned(),
+        })?;
+        matched.push(ScopeConstraint {
+            dimension: (*key).to_owned(),
+            matcher,
+        });
+    }
+    if !pairs.remainder().is_empty() || declaration.identity.kind != SemanticSourceTargetKind::Capability {
+        return Err(GrantPolicyError::InvalidGrant);
+    }
+    Ok(ScopedGrant {
+        capability: declaration.identity,
+        scope: matched,
+    })
 }
 
 /// A checked grant declaration or a conflict that prevents it from being named by policy.
@@ -56,7 +124,7 @@ pub enum GrantPolicyError {
 impl GrantCatalog {
     /// Index the checked declaration path. Re-exports of the same declaration do not make a spelling ambiguous.
     pub fn insert(&mut self, declaration: CapabilityGrantDeclaration) -> Result<(), GrantPolicyError> {
-        let path = declaration.identity.declaration_path();
+        let path = capability_policy_path(&declaration.identity);
         if declaration.identity.kind != SemanticSourceTargetKind::Capability {
             return Err(GrantPolicyError::InvalidDeclaration(path));
         }

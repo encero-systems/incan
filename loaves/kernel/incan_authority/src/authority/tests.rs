@@ -54,6 +54,13 @@ fn authority_modes_retain_only_requested_evidence() {
                 decision,
             } if decision.is_some() == reports)
         );
+        let ceiling_only = StaticAuthority::new(mode, []).with_ceiling([request.capability.clone()]);
+        assert!(
+            matches!(ceiling_only.authorize(&request, &limits), OperationAuthority::Denied {
+                reason: AuthorityDenialReason::NotGranted,
+                decision,
+            } if decision.is_some() == reports)
+        );
     }
 }
 

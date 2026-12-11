@@ -1,9 +1,9 @@
 //! Linux filesystem and IPC enforcement installed before the compiler's first instruction.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -32,11 +32,12 @@ struct PathBeneath {
 
 /// Attach one prepared ruleset and one seccomp filter to the child before executing rustc.
 pub(super) fn run(command: &mut Command, grant: &Grant) -> io::Result<(u32, Output, Vec<String>)> {
-    let (rules, abi) = ruleset(grant).map_err(|error| io::Error::new(error.kind(), format!("Landlock: {error}")))?;
+    let (rules, abi) =
+        ruleset(grant, true).map_err(|error| io::Error::new(error.kind(), format!("Landlock: {error}")))?;
     let audit = (abi >= 7).then(Audit::listen).and_then(Result::ok);
     // LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON enables denial records after exec on ABI 7 and later.
     let flags = if audit.is_some() { 1u32 << 1 } else { 0 };
-    let filter = filter()?;
+    let filter = filter(true)?;
     // SAFETY: owned rules and instructions were prepared in the parent and outlive the child callback. The
     // callback uses raw syscalls with live arguments and returns a raw OS error through Rust's spawn pipe.
     unsafe {
@@ -51,8 +52,112 @@ pub(super) fn run(command: &mut Command, grant: &Grant) -> io::Result<(u32, Outp
     Ok((pid, output, denied))
 }
 
+/// Prepare the same irreversible restrictions with the program's independent read, write and process rights.
+pub(super) fn prepare_program(command: &mut Command, program: &Path, grant: &Grant, may_spawn: bool) -> io::Result<()> {
+    let (rules, _) = ruleset(grant, false)
+        .map_err(|error| io::Error::new(error.kind(), format!("governed program Landlock: {error}")))?;
+    admit_program_startup(&rules, program, grant, may_spawn)
+        .map_err(|error| io::Error::new(error.kind(), format!("governed program loader: {error}")))?;
+    let filter = filter(may_spawn)?;
+    // SAFETY: the callback owns the prepared kernel rules and uses the same post-fork setup as the compiler.
+    unsafe {
+        command.pre_exec(move || restrict(&rules, &filter, 0));
+    }
+    Ok(())
+}
+
+/// Admit the initial ELF and the exact trusted GNU runtime files required for ordinary native startup.
+fn admit_program_startup(rules: &OwnedFd, program: &Path, grant: &Grant, may_spawn: bool) -> io::Result<()> {
+    add_path(rules, program, READ_FILE)?;
+    let Some(interpreter) = program_interpreter(program)? else {
+        return Ok(());
+    };
+    let expected = if cfg!(target_arch = "aarch64") {
+        "/lib/ld-linux-aarch64.so.1"
+    } else {
+        "/lib64/ld-linux-x86-64.so.2"
+    };
+    if interpreter != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported ELF interpreter {interpreter}"),
+        ));
+    }
+    let loader = Path::new(expected).canonicalize()?;
+    if may_spawn && !grant.execute.contains(&loader) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("host.process.spawn scope excludes the host loader {}", loader.display()),
+        ));
+    }
+    admit_trusted_startup_file(rules, &loader, READ_FILE | EXECUTE)?;
+    let directory = loader.parent().ok_or(io::ErrorKind::InvalidData)?;
+    for name in [
+        "libc.so.6",
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libpthread.so.0",
+        "libdl.so.2",
+        "librt.so.1",
+    ] {
+        let path = directory.join(name);
+        match admit_trusted_startup_file(rules, &path, READ_FILE) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Read only the native ELF program headers needed to distinguish static entry from an interpreter invocation.
+fn program_interpreter(program: &Path) -> io::Result<Option<String>> {
+    let file = File::open(program)?;
+    let mut header = [0; 64];
+    file.read_exact_at(&mut header, 0)?;
+    if header[..6] != *b"\x7fELF\x02\x01" || header[54..56] != 56u16.to_le_bytes() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "expected native 64-bit little-endian ELF",
+        ));
+    }
+    let offset = u64::from_le_bytes(header[32..40].try_into().map_err(io::Error::other)?);
+    let count = u16::from_le_bytes(header[56..58].try_into().map_err(io::Error::other)?);
+    for index in 0..count {
+        let position = offset
+            .checked_add(u64::from(index) * 56)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut segment = [0; 56];
+        file.read_exact_at(&mut segment, position)?;
+        if segment[..4] == 3u32.to_le_bytes() {
+            let start = u64::from_le_bytes(segment[8..16].try_into().map_err(io::Error::other)?);
+            let size = u64::from_le_bytes(segment[32..40].try_into().map_err(io::Error::other)?);
+            let mut path = [0; 256];
+            let length = usize::try_from(size).map_err(io::Error::other)?;
+            let bytes = path.get_mut(..length).ok_or(io::ErrorKind::InvalidData)?;
+            file.read_exact_at(bytes, start)?;
+            let name = std::ffi::CStr::from_bytes_with_nul(bytes).map_err(io::Error::other)?;
+            return Ok(Some(name.to_str().map_err(io::Error::other)?.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Add a host startup object only when its physical file belongs to the system and has no ordinary writers.
+fn admit_trusted_startup_file(rules: &OwnedFd, path: &Path, access: u64) -> io::Result<()> {
+    let physical = path.canonicalize()?;
+    let metadata = fs::metadata(&physical)?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("untrusted startup file {}", path.display()),
+        ));
+    }
+    add_path(rules, &physical, access)
+}
+
 /// Require a kernel with the file operations needed by the complete write boundary.
-fn ruleset(grant: &Grant) -> io::Result<(OwnedFd, libc::c_long)> {
+fn ruleset(grant: &Grant, compiler: bool) -> io::Result<(OwnedFd, libc::c_long)> {
     // SAFETY: the query takes no user memory. Creating the ruleset reads just the initial u64 ABI field.
     let abi = checked(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1u32) })?;
     if abi < 3 {
@@ -78,10 +183,18 @@ fn ruleset(grant: &Grant) -> io::Result<(OwnedFd, libc::c_long)> {
         add_path(&fd, path, if path.is_dir() { READ } else { READ_FILE })?;
     }
     for path in &grant.write {
-        add_path(&fd, path, READ | WRITE)?;
+        let access = if compiler {
+            READ | WRITE
+        } else if path.is_dir() {
+            WRITE
+        } else {
+            // The grant names the file, so rights to create or remove directory entries are out of scope.
+            (1 << 1) | (1 << 14)
+        };
+        add_path(&fd, path, access)?;
     }
     for path in &grant.execute {
-        add_path(&fd, path, READ_FILE | EXECUTE)?;
+        add_path(&fd, path, if compiler { READ_FILE | EXECUTE } else { EXECUTE })?;
     }
     Ok((fd, abi))
 }
@@ -161,7 +274,7 @@ fn audit_architecture() -> io::Result<u32> {
 }
 
 /// Refuse network, local IPC and cross-process descriptor acquisition. Only the native syscall ABI is admitted.
-fn filter() -> io::Result<Vec<libc::sock_filter>> {
+fn filter(may_spawn: bool) -> io::Result<Vec<libc::sock_filter>> {
     const LOAD: u16 = 0x20;
     const EQUAL: u16 = 0x15;
     const AT_LEAST: u16 = 0x35;
@@ -217,6 +330,28 @@ fn filter() -> io::Result<Vec<libc::sock_filter>> {
     ] {
         rules.push(instruction(EQUAL, 0, 1, call.try_into().map_err(io::Error::other)?));
         rules.push(instruction(RETURN, 0, 0, DENY));
+    }
+    if !may_spawn {
+        // clone3's flags reside in caller memory. Returning ENOSYS makes libc use clone for threads.
+        rules.push(instruction(
+            EQUAL,
+            0,
+            1,
+            libc::SYS_clone3.try_into().map_err(io::Error::other)?,
+        ));
+        rules.push(instruction(RETURN, 0, 0, 0x0005_0000 | libc::ENOSYS as u32));
+        #[cfg(target_arch = "x86_64")]
+        for call in [libc::SYS_fork, libc::SYS_vfork] {
+            rules.push(instruction(EQUAL, 0, 1, call.try_into().map_err(io::Error::other)?));
+            rules.push(instruction(RETURN, 0, 0, DENY));
+        }
+        const BIT_SET: u16 = 0x45;
+        rules.extend([
+            instruction(EQUAL, 0, 3, libc::SYS_clone.try_into().map_err(io::Error::other)?),
+            instruction(LOAD, 0, 0, 16), // First syscall argument: clone flags on the admitted Linux architectures.
+            instruction(BIT_SET, 1, 0, libc::CLONE_THREAD as u32),
+            instruction(RETURN, 0, 0, DENY),
+        ]);
     }
     rules.push(instruction(RETURN, 0, 0, ALLOW));
     Ok(rules)

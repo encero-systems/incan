@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use super::{AuthorityRequest, CanonicalSymbolId};
 
 /// A checked grant value and the relation the capability publisher uses to match it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScopeMatch {
     /// Require equality with the operation's normalized value.
     Exact(String),
@@ -54,7 +56,7 @@ fn physical_path(path: &Path) -> bool {
 }
 
 /// Constraint for a dimension already resolved against a capability's scope declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopeConstraint {
     /// Name of the checked dimension.
     pub dimension: String,
@@ -75,7 +77,7 @@ impl ScopeConstraint {
 }
 
 /// A grant with a canonical capability identity and its validated scope predicates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedGrant {
     /// Identity of the declaration resolved by the host or compiler.
     pub capability: CanonicalSymbolId,

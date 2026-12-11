@@ -8,6 +8,9 @@ use std::process::{Command, Output, Stdio};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod program;
+
+pub use program::{ProgramContainment, contained_program};
 
 /// Start one foreground compiler under an immutable filesystem grant. Its only inherited channels are the
 /// null input and captured output streams. Linux reports pre-exec setup failures through the spawn error pipe.

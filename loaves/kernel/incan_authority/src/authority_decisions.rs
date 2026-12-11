@@ -111,6 +111,9 @@ pub struct AuthorityProvenance {
     pub request_span: crate::HirSourceSpan,
     /// Grant spelling to suggest in a denial diagnostic, such as `host.http.request`.
     pub suggested_grant: String,
+    /// Stable identifier of the launch policy bound to the executable payload, when a launcher selected one.
+    #[serde(default)]
+    pub invocation: Option<String>,
 }
 
 /// One RFC 104 authority decision about one operation.

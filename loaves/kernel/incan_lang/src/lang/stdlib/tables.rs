@@ -209,7 +209,7 @@ pub const STDLIB_NAMESPACES: &[StdlibNamespace] = &[
     },
     StdlibNamespace {
         name: super::STDLIB_RUNTIME,
-        package: Some("incan_stdlib_primitives"),
+        package: Some(super::HOST_AUTHORITY_PACKAGE),
         facet: None,
         submodules: &[
             "prelude",

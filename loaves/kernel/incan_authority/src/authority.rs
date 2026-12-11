@@ -9,13 +9,24 @@
 //! asked, where it asked, and with what scope — and receives a decision. It never inspects a grant set, never
 //! intersects a ceiling, and never decides what a mode means; those belong to whoever implements this trait.
 
+mod directory;
 mod grants;
+mod invocation;
+mod launch;
 mod policy;
 
 use std::collections::BTreeSet;
 
+pub use directory::program_current_dir;
 pub use grants::{AuthorityGrantSet, AuthorityRestrictions, ScopeConstraint, ScopeMatch, ScopedGrant};
-pub use policy::{CapabilityGrantDeclaration, GrantCatalog, GrantPolicyError, ScopeValueKind};
+pub use invocation::{
+    AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, InvocationAuthority,
+};
+pub use launch::{LaunchAuthority, prepare_launch_authority};
+pub use policy::{
+    CapabilityGrantDeclaration, GrantCatalog, GrantPolicyError, ScopeValueKind, capability_policy_path,
+    host_capability, resolve_restriction,
+};
 
 use crate::{
     AuthorityDecision, AuthorityDenialReason, AuthorityGrantContext, AuthorityMode, AuthorityProvenance,
@@ -27,7 +38,7 @@ use crate::{
 /// The requesting operation is identified canonically rather than by name so a decision stays reportable without a
 /// consumer re-reading source, and so the same request shape works for a stdlib call, a package-defined domain
 /// operation, and a provider operation alike.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AuthorityRequest {
     /// The capability whose authority is being requested.
     pub capability: CanonicalSymbolId,
@@ -43,11 +54,12 @@ pub struct AuthorityRequest {
 
 impl AuthorityRequest {
     /// Build the provenance a decision about this request carries.
-    fn provenance(&self) -> AuthorityProvenance {
+    fn provenance(&self, invocation: Option<String>) -> AuthorityProvenance {
         AuthorityProvenance {
             operation: self.operation.clone(),
             request_span: self.request_span,
             suggested_grant: self.suggested_grant.clone(),
+            invocation,
         }
     }
 
@@ -109,6 +121,7 @@ pub struct StaticAuthority {
     mode: AuthorityMode,
     granted: AuthorityGrantSet,
     ceiling: Option<AuthorityGrantSet>,
+    invocation: Option<String>,
 }
 
 impl StaticAuthority {
@@ -128,6 +141,7 @@ impl StaticAuthority {
             mode,
             granted,
             ceiling: None,
+            invocation: None,
         }
     }
 
@@ -174,7 +188,8 @@ impl StaticAuthority {
     /// Check the current task's limits and run policy without constructing a fact in permissive mode.
     pub fn authorize(&self, request: &AuthorityRequest, restrictions: &AuthorityRestrictions) -> OperationAuthority {
         if self.mode == AuthorityMode::Permissive {
-            return match self.limit_refusal(request, restrictions) {
+            let within_grants = self.ceiling.is_none() || self.granted.allows(request);
+            return match self.limit_refusal(request, restrictions, within_grants) {
                 None => OperationAuthority::Allowed(None),
                 Some(reason) => OperationAuthority::Denied { reason, decision: None },
             };
@@ -194,29 +209,33 @@ impl StaticAuthority {
         &self,
         request: &AuthorityRequest,
         restrictions: &AuthorityRestrictions,
+        within_grants: bool,
     ) -> Option<AuthorityDenialReason> {
         if !restrictions.allows(request) {
             return Some(AuthorityDenialReason::OutsideRestriction);
         }
-        self.ceiling
-            .as_ref()
-            .is_some_and(|ceiling| !ceiling.allows(request))
-            .then_some(AuthorityDenialReason::OutsideCeiling)
+        let ceiling = self.ceiling.as_ref()?;
+        if !ceiling.allows(request) {
+            return Some(AuthorityDenialReason::OutsideCeiling);
+        }
+        (!within_grants).then(|| self.ungranted_reason(request))
+    }
+
+    /// Explain whether a requested capability is missing entirely or has a different scope.
+    fn ungranted_reason(&self, request: &AuthorityRequest) -> AuthorityDenialReason {
+        if self.granted.contains(&request.capability) {
+            AuthorityDenialReason::OutOfScope
+        } else {
+            AuthorityDenialReason::NotGranted
+        }
     }
 
     /// Decide a request after intersecting its scope with each applicable source of authority.
     fn decide_with(&self, request: &AuthorityRequest, restrictions: &AuthorityRestrictions) -> AuthorityDecision {
         let within_grants = self.granted.allows(request);
-        let limits = self.limit_refusal(request, restrictions);
+        let limits = self.limit_refusal(request, restrictions, within_grants);
         let reason = limits.or_else(|| {
-            if self.mode != AuthorityMode::Governed || within_grants {
-                return None;
-            }
-            Some(if self.granted.contains(&request.capability) {
-                AuthorityDenialReason::OutOfScope
-            } else {
-                AuthorityDenialReason::NotGranted
-            })
+            (self.mode == AuthorityMode::Governed && !within_grants).then(|| self.ungranted_reason(request))
         });
 
         let effective = if within_grants && limits.is_none() {
@@ -230,7 +249,7 @@ impl StaticAuthority {
                 .as_ref()
                 .map(|ceiling| ceiling.identities().cloned().collect()),
         );
-        let provenance = request.provenance();
+        let provenance = request.provenance(self.invocation.clone());
         match reason {
             Some(reason) => AuthorityDecision::denied(request.capability.clone(), self.mode, reason, grant, provenance),
             None => AuthorityDecision::allowed(request.capability.clone(), self.mode, grant, provenance),
