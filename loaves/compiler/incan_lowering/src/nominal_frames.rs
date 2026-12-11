@@ -122,6 +122,7 @@ impl<'a> NominalFrame<'a> {
 pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize)) {
     visit_declared_inputs(
         body,
+        &[],
         |input, start| {
             if let DeclaredFrameInput::Runtime(path) = input {
                 visit(path, start);
@@ -168,6 +169,7 @@ pub(crate) enum DeclaredFrameInput<'a> {
 /// Project the native dependencies selected by checked statements, including their operand preparation.
 pub(crate) fn visit_declared_inputs<'a>(
     body: &'a Body,
+    taking: &[i64],
     mut visit: impl FnMut(DeclaredFrameInput<'a>, usize),
     top_level: Option<&mut dyn FnMut(usize, &'a Statement)>,
 ) {
@@ -179,7 +181,7 @@ pub(crate) fn visit_declared_inputs<'a>(
         &mut false,
         &mut |statement| {
             let start = statement.span.start;
-            if let Some(list) = crate::frame_list_uses::checked_list_call(statement) {
+            if let Some(list) = crate::frame_list_uses::checked_list_call(body, statement, taking) {
                 visit(DeclaredFrameInput::List(list), start);
             }
             if let incan_semantics_core::body_ir::StatementKind::Call {
@@ -444,6 +446,20 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut callables = closure_frames::Projection::default();
             let mut storage = FrameStorageProjection::default();
             let generator = body.is_generator();
+            let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
+                storage.observe(body, &statement.kind);
+                if let incan_semantics_core::body_ir::StatementKind::Call { callee, args, .. } = &statement.kind {
+                    if let Some(read) = member_read(callee, args) {
+                        member_reads.push(read);
+                    }
+                    if let Some(call) = GenericCall::from_callee(callee) {
+                        generic_calls.push(call.record());
+                    }
+                }
+                Ok::<_, Infallible>(())
+            };
+            let _ = visit_frame_statements(&body.block.stmts, &mut project_statement);
+            let storage = storage.finish();
             let mut visit_statement = |position, statement: &Statement| {
                 if !generator && !body.is_async {
                     callables.observe(body, statement, position);
@@ -451,6 +467,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             };
             visit_declared_inputs(
                 body,
+                &storage.taking,
                 |input, start| match input {
                     DeclaredFrameInput::Runtime(path) => {
                         runtime_calls.push((path.to_owned(), start));
@@ -475,22 +492,6 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 },
                 Some(&mut visit_statement),
             );
-            let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
-                storage.observe(body, &statement.kind);
-                if let incan_semantics_core::body_ir::StatementKind::Call { callee, args, .. } = &statement.kind {
-                    if let Some(read) = member_read(callee, args) {
-                        member_reads.push(read);
-                    }
-                    if let Some(call) = GenericCall::from_callee(callee) {
-                        generic_calls.push(call.record());
-                    }
-                }
-                Ok::<_, Infallible>(())
-            };
-            for statement in &body.block.stmts {
-                let _ = visit_frame_statements(std::slice::from_ref(statement), &mut project_statement);
-            }
-            let storage = storage.finish();
             if list_calls.is_empty() {
                 external_order.clear();
             }
