@@ -9,13 +9,16 @@ use std::sync::Arc;
 use incan_driver::session::CompilationSession;
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
 use incan_lowering::RecordedLayouts;
+use incan_semantics_core::executable_representation::{CoverageReason, ExecutableDiagnosticFacts, PublishedSource};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{CheckedUnit, UnitDescription, UnitKind, callable_products, native_crate_name, parse_dependencies};
+use crate::dependency_report::RootOrigin;
 use crate::frontend::checked_declaration_archive::CheckedDeclarationArchive;
 use crate::frontend::checked_unit_spool::CheckedUnitSpool;
+use crate::frontend::namespace_lease::NamespaceLeases;
 use crate::frontend::{
     CheckedProgram, RefusalReceipt, RuntimeDependencyContext, UnitCompiled, prepare_runtime_layouts,
 };
@@ -30,17 +33,66 @@ struct NativeTrialReceipt {
     staging: PathBuf,
     modules: Vec<CheckedDeclarationArchive>,
     spool: Option<CheckedUnitSpool>,
+    namespaces: Option<NamespaceLeases>,
     sources: Vec<String>,
     files: Vec<String>,
     captured_source_paths: BTreeSet<String>,
     entry: usize,
     own: usize,
     dependency_modules: usize,
+    authored_callable_start: Option<usize>,
     cacheable_bodies: Vec<(CompilerNodeId, String)>,
     member_owners: BTreeMap<CanonicalSymbolId, String>,
+    dependencies: SelectedDependencyReceipt,
+    reached_loaves: BTreeMap<String, Vec<Vec<CanonicalSymbolId>>>,
+}
+
+/// The already selected package declarations and their checked source positions, without dependency executables.
+#[derive(Serialize, Deserialize)]
+struct SelectedDependencyReceipt {
+    requested: BTreeSet<CanonicalSymbolId>,
+    origins: BTreeMap<CanonicalSymbolId, RootOrigin>,
     checked_local: BTreeSet<CanonicalSymbolId>,
     package_versions: BTreeMap<String, String>,
-    reached_loaves: BTreeMap<String, Vec<Vec<CanonicalSymbolId>>>,
+    sources: BTreeMap<CanonicalSymbolId, PublishedSource>,
+    uncovered: BTreeMap<CanonicalSymbolId, CoverageReason>,
+}
+
+impl SelectedDependencyReceipt {
+    /// Move the selected dependency facts after the checker has finished extending the declaration context.
+    fn take(context: &mut RuntimeDependencyContext) -> Result<Self, String> {
+        if !context.layout_modules.is_empty() {
+            return Err("checked native handoff still requires the pending runtime layout receipt".into());
+        }
+        let diagnostics = Arc::try_unwrap(std::mem::take(&mut context.diagnostics))
+            .map_err(|_| "checked dependency diagnostics still have another reader")?;
+        Ok(Self {
+            requested: std::mem::take(&mut context.requested),
+            origins: std::mem::take(&mut context.origins),
+            checked_local: std::mem::take(&mut context.checked_local),
+            package_versions: std::mem::take(&mut context.package_versions),
+            sources: diagnostics.sources,
+            uncovered: diagnostics.uncovered,
+        })
+    }
+
+    /// Restore the exact reached roots against the same compiled dependency catalog in the native process.
+    fn reopen(self, loaves: Arc<incan_frontend::loaf_index::LoafIndex>, package: &str) -> RuntimeDependencyContext {
+        RuntimeDependencyContext {
+            loaves,
+            requested: self.requested,
+            origins: self.origins,
+            checked_local: self.checked_local,
+            package_versions: self.package_versions,
+            diagnostics: Arc::new(ExecutableDiagnosticFacts {
+                sources: self.sources,
+                uncovered: self.uncovered,
+            }),
+            layout_admissions: Default::default(),
+            package: package.to_owned(),
+            layout_modules: Vec::new(),
+        }
+    }
 }
 
 impl CheckedUnit<'_> {
@@ -51,6 +103,17 @@ impl CheckedUnit<'_> {
         description: &[u8],
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
         let program = &mut self.program;
+        let (mut recorded, namespaces) =
+            match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
+                (Some(pages), Some(output)) => {
+                    let (recorded, leases) = pages.prepare_leased_layouts(program, &self.project_root, output)?;
+                    (recorded, Some(leases))
+                }
+                _ if !program.deferred_namespaces.is_empty() => {
+                    return Err("checked native handoff has no selected namespace companion".into());
+                }
+                _ => (Arc::default(), None),
+            };
         let file = program
             .files
             .get(program.entry)
@@ -60,16 +123,6 @@ impl CheckedUnit<'_> {
         prepare_runtime_layouts(program, layouts)?;
         if self.kind != UnitKind::Program || program.manifest.is_some() || !program.tests.is_empty() {
             return Err("checked native handoff still requires the library or test publication receipt".into());
-        }
-        if self.dependencies.namespace_pages.is_some() || !program.deferred_namespaces.is_empty() {
-            return Err("checked native handoff still requires the graph namespace receipt".into());
-        }
-        if !program.dependencies.requested.is_empty()
-            || !program.dependencies.diagnostics.sources.is_empty()
-            || !program.dependencies.diagnostics.uncovered.is_empty()
-            || !program.dependencies.layout_modules.is_empty()
-        {
-            return Err("checked native handoff still requires the selected dependency receipt".into());
         }
         if program.modules[..program.own]
             .iter()
@@ -83,8 +136,11 @@ impl CheckedUnit<'_> {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let staging = tempfile::Builder::new().prefix("checked-unit-").tempdir_in(parent)?;
-        let mut recorded = RecordedLayouts::default();
-        let spool = CheckedUnitSpool::issue(staging.path(), &mut recorded, program.modules[program.own..].iter_mut())?;
+        let spool = CheckedUnitSpool::issue(
+            staging.path(),
+            Arc::make_mut(&mut recorded),
+            program.modules[program.own..].iter_mut(),
+        )?;
         let modules = std::mem::take(&mut program.modules)
             .into_iter()
             .zip(&program.files)
@@ -100,16 +156,17 @@ impl CheckedUnit<'_> {
             staging: staging.path().to_owned(),
             modules,
             spool,
+            namespaces,
             sources: std::mem::take(&mut program.sources),
             files: std::mem::take(&mut program.files),
             captured_source_paths: std::mem::take(&mut program.captured_source_paths),
             entry: program.entry,
             own: program.own,
             dependency_modules: program.dependency_modules,
+            authored_callable_start: program.authored_callable_start,
             cacheable_bodies: std::mem::take(&mut program.cacheable_bodies),
             member_owners: std::mem::take(&mut program.member_owners),
-            checked_local: std::mem::take(&mut program.dependencies.checked_local),
-            package_versions: std::mem::take(&mut program.dependencies.package_versions),
+            dependencies: SelectedDependencyReceipt::take(&mut program.dependencies)?,
             reached_loaves: std::mem::take(&mut program.reached_loaves),
         };
         let path = self.output.with_extension("rustc-handoff");
@@ -147,9 +204,14 @@ impl NativeTrialReceipt {
         let (certificate, options) = crate::certified_options(options);
         let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
         let dependencies = parse_dependencies(&unit, options, false, true)?;
-        let session = CompilationSession::for_native_program(&unit).map_err(|why| why.message)?;
+        let session = CompilationSession::for_native_program(&unit)
+            .and_then(|session| session.with_rust_facts(&dependencies.rust_facts()))
+            .map_err(|why| why.message)?;
         let mut recorded = RecordedLayouts::default();
         let modules = self.read_modules(&mut recorded)?;
+        if let Some(namespaces) = self.namespaces.take() {
+            namespaces.install(&modules, &mut recorded)?;
+        }
         let spool = self
             .spool
             .take()
@@ -203,7 +265,12 @@ impl NativeTrialReceipt {
             .enumerate()
             .map(|(position, receipt)| {
                 let (module, facts) = receipt.open(&self.staging)?;
-                if position >= self.own {
+                if position >= self.own
+                    && self
+                        .namespaces
+                        .as_ref()
+                        .is_none_or(|namespaces| !namespaces.contains(&module.module_id))
+                {
                     recorded.install_authored_nominals(module.module_id.path(), facts)?;
                 }
                 Ok(module)
@@ -226,18 +293,8 @@ impl NativeTrialReceipt {
             namespace_planning: BTreeMap::new(),
             rebound_calls: Default::default(),
             deferred_namespaces: BTreeMap::new(),
-            authored_callable_start: None,
-            dependencies: RuntimeDependencyContext {
-                loaves,
-                requested: BTreeSet::new(),
-                origins: BTreeMap::new(),
-                checked_local: self.checked_local,
-                package_versions: self.package_versions,
-                diagnostics: Arc::default(),
-                layout_admissions: Default::default(),
-                package: package.to_owned(),
-                layout_modules: Vec::new(),
-            },
+            authored_callable_start: self.authored_callable_start,
+            dependencies: self.dependencies.reopen(loaves, package),
             modules,
             sources: self.sources,
             files: self.files,

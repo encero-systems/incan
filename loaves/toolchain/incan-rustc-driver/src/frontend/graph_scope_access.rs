@@ -153,6 +153,11 @@ impl std::fmt::Debug for GraphScopeAccess {
 }
 
 impl GraphScopeAccess {
+    /// Lend the exact request and Bakery directory for reopening its per-scope authority in a fresh driver.
+    pub(super) fn selection(&self) -> (&Path, Option<&Path>) {
+        (&self.request, self.bakery.as_deref())
+    }
+
     /// Refuse an explicit request for another executable format before consulting resident records.
     pub(super) fn validate_format(request: &Path) -> Result<(), String> {
         const FORMAT: &[u8] = b"incan.graph.checked-executable/1";

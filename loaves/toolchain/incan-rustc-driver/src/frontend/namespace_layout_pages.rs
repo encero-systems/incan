@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::FrameAccess;
+use super::namespace_lease::AuthoredNamespaceCompanion;
 
 #[derive(Debug)]
 pub(super) struct LayoutPages {
@@ -269,7 +270,7 @@ impl LayoutPages {
         mut preparation: NamespacePlanningProjection,
         output: &Path,
         recorded: &mut RecordedLayouts,
-    ) -> Result<(), String> {
+    ) -> Result<AuthoredNamespaceCompanion, String> {
         let candidate = if needs_layouts(ir) {
             reference_for(&self.previous, source).and_then(|reference| self.select(source, reference).ok().flatten())
         } else {
@@ -317,9 +318,16 @@ impl LayoutPages {
         } else {
             encode_nominal_frames(&nominal_frames)?
         };
-        let bytes = encode_namespace_layouts(digest, layouts, &frames, call_targets, nominal_payload, preparation)?;
+        let bytes = encode_namespace_layouts(
+            digest.clone(),
+            layouts,
+            &frames,
+            call_targets,
+            nominal_payload,
+            preparation,
+        )?;
         let revision = hex::encode(Sha256::digest(&bytes));
-        recorded.record_plan_frames(ir.module_id.path(), frames, nominal_frames, revision)?;
+        recorded.record_plan_frames(ir.module_id.path(), frames, nominal_frames, revision.clone())?;
         let directory = output.join(namespace_layout_output_directory());
         std::fs::create_dir_all(&directory).map_err(|error| {
             format!(
@@ -331,7 +339,12 @@ impl LayoutPages {
         let page = directory.join(key);
         std::fs::write(&page, bytes)
             .map_err(|error| format!("cannot write namespace layout page {}: {error}", page.display()))?;
-        Ok(())
+        Ok(AuthoredNamespaceCompanion::new(
+            ir.module_id.clone(),
+            page,
+            digest,
+            revision,
+        ))
     }
 }
 
@@ -395,8 +408,13 @@ pub(super) fn admit_layouts(
         module = record.reference.key.identity.as_str(),
     )
     .entered();
-    let mut witnesses: BTreeMap<_, _> = record
-        .read_layouts()?
+    admit_layout_witnesses(ir, record.read_layouts()?, recorded);
+    Ok(())
+}
+
+/// Bind trusted layout witnesses only to the same module's checked native declarations.
+pub(super) fn admit_layout_witnesses(ir: &BodyIrModule, layouts: &[LayoutWitness], recorded: &mut RecordedLayouts) {
+    let mut witnesses: BTreeMap<_, _> = layouts
         .iter()
         .map(|row| (row.identity.as_str(), &row.witness))
         .collect();
@@ -414,5 +432,4 @@ pub(super) fn admit_layouts(
             recorded.record_enum(enumeration.canonical.clone(), witness.clone());
         }
     }
-    Ok(())
 }
