@@ -127,6 +127,47 @@ pub def replace_view_directory(staged: Path, destination: Path) -> Result[None, 
     return swap_in(staged, destination)
 
 
+pub def link_dependency_view(destination: Path, bindings: Path, fact: Borrowed[Fact]) -> Result[None, str]:
+    """
+    Keep the consumer's local selection while linking its artifacts to the Bakery's shared library. A view in
+    another Bakery still reads the project selection and can establish whether it owns that unit.
+    """
+    held = write_view_lock(destination)?
+    if let Some(selected) = read_view(destination)?:
+        if selected.identity == fact.identity and linked_members(destination, bindings, fact.files):
+            return Ok(None)
+    scratch = io_result(TemporaryDirectory.try_new_with(".oven-view-", "", Some(destination.parent())))?
+    staged = scratch.path().joinpath("library")
+    make_directory(staged)?
+    for file in fact.files:
+        source = bindings.joinpath(file.path)
+        target = staged.joinpath(file.path)
+        make_directory(target.parent())?
+        if is_record(file):
+            clone(source, target, false)?
+        else:
+            io_result(target.symlink_to(source))?
+    write_view(staged, ViewSelection(identity=fact.identity.clone()))?
+    return swap_in(staged, destination)
+
+
+def linked_members(destination: Path, bindings: Path, files: Borrowed[list[FactFile]]) -> bool:
+    """Keep an unchanged project view only when its files still reach the selected immutable bindings."""
+    for file in files:
+        path = destination.joinpath(file.path)
+        if is_record(file):
+            if not path.is_file():
+                return false
+        else:
+            if not path.is_symlink():
+                return false
+            match (path.resolve(), bindings.joinpath(file.path).resolve()):
+                (Ok(found), Ok(expected)) =>
+                    if found.0 != expected.0:
+                        return false
+                _ => return false
+    return true
+
 def swap_in(staged: Path, destination: Path) -> Result[None, str]:
     """Replace the directory while its exclusive hold excludes every other reader or maker."""
     if not destination.is_dir() and not destination.is_symlink():

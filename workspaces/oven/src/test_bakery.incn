@@ -171,6 +171,32 @@ pub def test_two_projects_with_the_same_unit_compile_it_once_and_target_holds_on
     assert verification_entries() > 0
     forget_verified()
     assert verification_entries() == 0, "request teardown retained verified payload metadata"
+    return prove_shared_path_dependency(root.joinpath("shared"))
+
+
+def prove_shared_path_dependency(root: Path) -> Result[None, str]:
+    """Two normal project builds link their dependency paths to one verified publication."""
+    write(root.joinpath("leaf/loaf.toml"), "[project]\nname = \"leaf\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("leaf/src/lib.incn"), "pub def value() -> int:\n    return 17\n")?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("bakery")
+    mut copies: set[str] = set()
+    for name in ["first", "second"]:
+        project = root.joinpath(name)
+        manifest = f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
+        script = "[project.scripts]\nmain = \"src/main.incn\"\n"
+        dependency = "[dependencies]\nleaf = { path = \"../leaf\" }\n"
+        write(project.joinpath("loaf.toml"), manifest + script + dependency)?
+        source = "from pub::leaf import value\n\ndef main() -> None:\n    println(value())\n"
+        write(project.joinpath("src/main.incn"), source)?
+        result = Command.new(binary).current_dir(project.0).args(["build", "src/main.incn"])
+            .env("INCAN_BAKERY", store.0).output().map_err((error) => str(error))?
+        if not result.status.success():
+            return Err(result.stderr.decode("utf-8", "replace").unwrap_or("dependency build failed"))
+        placed = dependency_artifact_dir(project.0, "leaf", "debug").joinpath("libleaf.rlib")
+        copies.add(io_result(placed.resolve())?.0)
+    stop_example_engine(binary, store)?
+    assert len(copies) == 1, f"two consumers placed {len(copies)} copies of one dependency archive"
     return Ok(None)
 
 
