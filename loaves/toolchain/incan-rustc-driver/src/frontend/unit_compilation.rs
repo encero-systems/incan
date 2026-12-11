@@ -442,16 +442,10 @@ impl CheckedUnit<'_> {
         } else {
             checked_program::take_captured_texts(&mut self.program)
         };
-        let source_paths = if self.captured_sources.is_none() {
-            self.program
-                .files
-                .iter()
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // A capture can contain only the edited files. Native spans also refer to the unchanged authored modules
+        // selected by the checker, so their exact filenames remain inputs to the detached compiler.
+        let mut source_paths = std::mem::take(&mut self.program.files);
+        source_paths.retain(|file| Path::new(file).is_absolute());
         drop(self.program);
         drop(dependencies.graph_body_records);
         drop(dependencies.namespace_pages);

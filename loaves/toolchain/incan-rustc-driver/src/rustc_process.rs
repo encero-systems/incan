@@ -58,8 +58,8 @@ pub(crate) struct RustcHandoff {
     pub(crate) output: PathBuf,
     /// The consuming Loaf owns external policy and any extra declared inputs.
     pub(crate) project_root: PathBuf,
-    /// When no engine capture is present, the authored files whose spans the compiler can read.
-    pub(crate) source_paths: Vec<PathBuf>,
+    /// The authored files whose spans the native compiler reads when the current request has no captured copy.
+    pub(crate) source_paths: Vec<String>,
     pub(crate) sysroot: PathBuf,
     pub(crate) externs: Vec<(String, PathBuf)>,
     pub(crate) dependency_search_paths: Vec<PathBuf>,

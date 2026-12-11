@@ -102,9 +102,13 @@ pub def test_a_native_macro_compiler_reuses_its_grant_across_edits() -> Result[N
 
 
 def compile_macro_revisions(binary: str, source: Path, store: Path, trace: Path) -> Result[None, str]:
-    """Inspect the governed process and packet count for a cold build and two real source edits."""
+    """Retain an unchanged module while inspecting the governed process across two entry module edits."""
+    stable = source.parent().joinpath("stable.incn")
+    io_result(stable.write_text("pub def unchanged() -> int:\n    return 17 * 23\n", "utf-8", "strict", None))?
     for revision in [41, 43, 47]:
-        io_result(source.write_text(f"def main() -> None:\n    println({revision})\n", "utf-8", "strict", None))?
+        delta = revision - 391
+        content = f"from stable import unchanged\n\ndef main() -> None:\n    println(unchanged() + ({delta}))\n"
+        io_result(source.write_text(content, "utf-8", "strict", None))?
         outcome = Command.new(binary).args(["run", source.0, "--profile", "release"])
             .env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0).output().map_err((error) => str(error))?
         if not outcome.status.success():
