@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 use incan_lowering::{NamespaceBodyDemand, OrdinaryDeclarationTables, PreparedOrdinaryFrames};
 use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, SourceSpan, fold_native_product, fold_native_type};
 
+use super::super::{CompilationSession, DriverError};
 use super::{NativeBodyError, NativeBodySource};
 use crate::native_declarations::{CallableHeader, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations};
 use crate::native_requirements::NativeRequirements;
 
 /// Native declaration tables and the separately owned checked executable provider of one unit.
-pub(super) struct CheckedNativeInputs {
+pub(crate) struct CheckedNativeInputs {
     /// Placed layout and linkage tables, with no executable products.
     pub(super) declarations: Plan,
     /// Placed callable ABI in the same order as the provider's executable addresses.
@@ -58,7 +59,7 @@ impl CheckedNativeRoster {
 
 impl CheckedNativeInputs {
     /// Place the checked headers and tables once. A program without a selected entry needs no native session.
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         frames: PreparedOrdinaryFrames,
         tables: OrdinaryDeclarationTables,
         span: SourceSpan,
@@ -106,6 +107,36 @@ impl CheckedNativeInputs {
             locals,
             bodies: CheckedBodyProvider::new(frames, source_enums),
         }))
+    }
+
+    /// Retire the borrowed storage facts after computing the one native linkage roster.
+    pub(crate) fn into_compilation(self) -> Result<CheckedNativeCompilation, String> {
+        Ok(CheckedNativeCompilation {
+            roster: CheckedNativeRoster::new(self.declarations, self.callables, &self.locals)?,
+            bodies: Arc::new(self.bodies),
+        })
+    }
+}
+
+/// A checked declaration roster together with the provider that lends its executable owners to rustc.
+pub(crate) struct CheckedNativeCompilation {
+    roster: CheckedNativeRoster,
+    bodies: Arc<CheckedBodyProvider>,
+}
+
+impl CheckedNativeCompilation {
+    /// Lend the linkage and publication inputs without opening any checked owner.
+    pub(crate) fn declarations(&self) -> (&Plan, &[CallableHeader], &NativeRequirements) {
+        (
+            &self.roster.declarations,
+            &self.roster.callables,
+            &self.roster.requirements,
+        )
+    }
+
+    /// Run the native session using the same body provider for each checked role.
+    pub(crate) fn compile(self, session: CompilationSession<'_>) -> Result<(), DriverError> {
+        session.compile_checked(self.roster, self.bodies)
     }
 }
 

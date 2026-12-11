@@ -591,7 +591,7 @@ impl NamespacePages {
                         namespace.clone(),
                         access,
                         Arc::clone(&self.scope_access),
-                        &header,
+                        Arc::clone(&header.lowering_inputs),
                         ir,
                         deferred.scope_count(),
                     )?;
