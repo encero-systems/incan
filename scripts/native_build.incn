@@ -219,10 +219,7 @@ pub def build_standard_packages(
         write(admitted, "")?
         build_standard_package(context, helper, STANDARD_PACKAGES[0], profile, admitted, phase_prefix)?
         for wave in standard_build_waves():
-            packages = [package for package in wave if not bootstrap or package != "db"]
-            if "db" in packages:
-                # The database links the platform's Incan store, whose standard inputs are already available.
-                build_standard_package(context, helper, "incan_platform", profile, admitted, phase_prefix)?
+            packages = [package for package in wave if not bootstrap or package not in ["db", "incan_platform"]]
             if len(packages) != 0:
                 build_standard_wave(context, helper, packages, profile, admitted, phase_prefix)?
     return Ok(None)
@@ -285,6 +282,7 @@ pub def standard_build_waves() -> list[list[str]]:
     return [
         ["testing", "async", "system", "web", "observability"],
         ["codecs", "compression", "data"],
+        ["incan_platform"],
         ["vocab", "db"],
         ["interop"],
     ]
