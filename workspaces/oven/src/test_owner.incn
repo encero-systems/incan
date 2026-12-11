@@ -9,6 +9,7 @@ from std.environ import get_or
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command
 from rust::std::string import String as RustString
+from rust::std::time import Instant
 from pub::incan_platform.ipc import Connection, Listener, listen
 from pub::incan_platform.resident_processes import SNAPSHOT_WORKER_DIRECTORY
 from files import remove, write
@@ -40,7 +41,14 @@ pub def test_owner_stop_ends_every_engine_of_the_home_before_it_returns() -> Res
     for selected, identity in [(store, first), (store, second), (other, control)]:
         started = connect_with(selected, identity, binary).map_err((refusal) => refusal.detail)?
         _ = started.transport.close()
+    first_endpoint = endpoint(store, first).map_err((refusal) => refusal.detail)?
+    deadline = Instant.now()
+    expired = first_endpoint.wait_for_exit(deadline)
     assert owner_stop(binary, scratch.path(), store)? == "stopped 2 engine(s) and 0 compiler worker(s)\n"
+    match expired:
+        Ok(_) => return Err("the exit wait accepted a live engine at the deadline")
+        Err(refusal) => assert refusal.detail.contains(first_endpoint.lock), refusal.detail
+    first_endpoint.wait_for_exit(deadline).map_err((refusal) => refusal.detail)?
     assert not serving(store, first)? and not serving(store, second)?, "an engine outlived `oven owner stop`"
     assert serving(other, control)?, "`oven owner stop` ended another store's engine"
     assert owner_stop(binary, scratch.path(), store)? == "stopped 0 engine(s) and 0 compiler worker(s)\n"
