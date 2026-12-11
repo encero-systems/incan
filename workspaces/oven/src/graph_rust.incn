@@ -244,7 +244,7 @@ def observe_mixed(unit: UnitDescription, toolchain: Toolchain, graph: Path) -> R
     options = captured_source_arguments(toolchain) + mixed_rust_arguments(unit, output, Some(graph), Some(incan_graph))?
     mut command = driver_command(toolchain)?
     command.args(arguments + options)
-    result = capture_mixed_compiler(command, unit, toolchain, descriptor, output)?
+    result = capture_mixed_compiler(command, unit, toolchain, descriptor, output, analysis_only=true)?
     if not result.exited():
         return Err(f"Mixed Rust graph analysis of {unit.project_root} was interrupted ({result.terminal.describe()})")
     if not result.terminal.succeeded():

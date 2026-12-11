@@ -24,16 +24,20 @@ pub def mixed_macro_process(unit: UnitDescription, toolchain: Toolchain) -> Resu
 
 pub def capture_mixed_compiler(
     mut command: BorrowedMut[Command], unit: UnitDescription, toolchain: Toolchain, descriptor: Path, output: Path,
+    analysis_only: bool = false,
 ) -> Result[CompilerOutput, str]:
     """Start an integrated Rust and Incan compilation under the same macro grant as its dependency discovery."""
     if let Some(selected) = unit.mixed_rust:
         if mixed_macro_process(unit, toolchain)?:
             reads = mixed_read_files(unit, toolchain, descriptor)?
-            flags = selection_arguments(unit, selected) + ["--out-dir", output.parent().0]
+            mut flags = selection_arguments(unit, selected) + ["--out-dir", output.parent().0]
+            if analysis_only:
+                flags.extend(["--emit", "metadata"])
             settings = package_environment(unit.project_root, selected, selected.crate_name)
             return capture_rust_compiler(
                 command, toolchain.driver, flags, settings, unit.package, Some(toolchain), extra_reads=reads,
                 receipt_path=Some(output.parent().joinpath(MACRO_COMPILER_RECEIPT)),
+                unit_driver=true,
             )
     return capture_compiler(command).map_err((error) => str(error))
 
@@ -46,6 +50,8 @@ pub def mixed_read_files(unit: UnitDescription, toolchain: Toolchain, descriptor
     )?
     reads.extend([descriptor.0] + [loaf.dir for loaf in unit.loaves] + toolchain.rust_abi)
     reads.extend([native.path for native in toolchain.externs])
+    if let Some(index) = unit.search_index:
+        reads.append(index)
     if toolchain.captured_source_directory != "":
         reads.append(toolchain.captured_source_directory)
     if let Some(records) = toolchain.compiler_records:

@@ -24,6 +24,7 @@ pub const MACRO_COMPILER_RECEIPT: str = "macro-compiler.json"
 pub def capture_rust_compiler(
     mut command: BorrowedMut[Command], program: str, arguments: list[str], environment: Dict[str, str],
     unit: str, selected: Option[Toolchain] = None, extra_reads: list[str] = [], receipt_path: Option[Path] = None,
+    unit_driver: bool = false,
 ) -> Result[CompilerOutput, str]:
     """
     Start rustc, a scoped driver or Clippy under one process-wide decision when its exact externs name native macros.
@@ -75,7 +76,7 @@ pub def capture_rust_compiler(
                 if path.startswith("/") and Path(path).is_file():
                     execution.append(path)
     if len(execution) == 1 and links_executable(arguments):
-        execution.extend(select_host_linker(command, toolchain.sysroot)?)
+        execution.extend(select_host_linker(command, toolchain.sysroot, unit_driver)?)
     if OS == "macos":
         # Xcode’s linker maps its own libraries from the selected toolchain beside its executable.
         for executable in execution[1:]:
@@ -179,7 +180,7 @@ def links_executable(arguments: list[str]) -> bool:
     return link and kind in ["bin", "proc-macro", "dylib", "cdylib"]
 
 
-def select_host_linker(mut command: BorrowedMut[Command], sysroot: str) -> Result[list[str], str]:
+def select_host_linker(mut command: BorrowedMut[Command], sysroot: str, unit_driver: bool) -> Result[list[str], str]:
     """Name the native linker executables before the kernel fixes the grant for the compiler process."""
     if OS == "macos":
         sdk = selected_sdk(sysroot)?
@@ -188,7 +189,10 @@ def select_host_linker(mut command: BorrowedMut[Command], sysroot: str) -> Resul
         ld = run_text(cc, ["-print-prog-name=ld"], settings)?.strip()
         if not cc.startswith("/") or not ld.startswith("/") or not Path(cc).is_file() or not Path(ld).is_file():
             return Err("cannot select the macOS link executables for the governed compiler")
-        command.args(["-C", f"linker={cc}", "-C", f"link-arg=--ld-path={ld}"])
+        if unit_driver:
+            command.args(["--rustc-arg", f"-Clinker={cc}", "--rustc-arg", f"-Clink-arg=--ld-path={ld}"])
+        else:
+            command.args(["-C", f"linker={cc}", "-C", f"link-arg=--ld-path={ld}"])
         return Ok([cc, ld])
     if OS == "linux":
         cc = "/usr/bin/cc"
