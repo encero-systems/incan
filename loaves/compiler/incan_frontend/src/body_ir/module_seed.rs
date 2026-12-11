@@ -198,9 +198,8 @@ pub(super) fn collect_declaration_skeletons(
     }
 }
 
-/// The declarations-only module an import cycle's member shows the other members while their bodies are lowered: its
-/// layout skeletons under its own module identity. Every member then sees every other member's models whatever order
-/// the cycle's bodies are lowered in; the member's own complete module replaces this once it is lowered.
+/// Publish one cycle member's layout skeletons and independently checked immutable values before lowering its
+/// bodies. Its complete module supersedes this projection when its dependencies have been supplied.
 pub(super) fn build_cycle_declarations(
     program: &ast::Program,
     module_path: &[String],
@@ -215,6 +214,8 @@ pub(super) fn build_cycle_declarations(
     let mut module = bir::BodyIrModule::declarations_only(module_identity);
     module.enum_declarations = skeletons.enum_declarations;
     module.nominal_declarations = skeletons.nominal_declarations;
+    module.constant_declarations =
+        collect::collect_constants(program, type_info, &module.nominal_declarations, &HashMap::new());
     module.fieldless_enum_declarations = skeletons.fieldless_enum_declarations;
     module.value_enum_declarations = skeletons.value_enum_declarations;
     module

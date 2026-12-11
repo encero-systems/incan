@@ -227,9 +227,9 @@ fn body_is_selected(body: &bir::Body, selected: &HashSet<CanonicalSymbolId>) -> 
 }
 
 /// The declarations-only Body IR one member of an import cycle contributes to the other members' context before its
-/// own bodies are lowered: its model, nominal and enum layouts under the module identity [`build_body_ir_module`]
-/// gives it. A caller lowering a cycle adds every not-yet-lowered member's declarations to the context of each member,
-/// so no member depends on the order the cycle's bodies are lowered in.
+/// own bodies are lowered. Its layouts and checked constant values use the same canonical identities as
+/// [`build_body_ir_module`]. A caller lowering a cycle adds each pending member's declarations to the context before
+/// lowering any body that reads them.
 pub fn build_cycle_declarations(
     program: &ast::Program,
     module_path: &[String],

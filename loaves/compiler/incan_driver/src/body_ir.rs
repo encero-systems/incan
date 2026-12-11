@@ -101,9 +101,8 @@ struct AuthoredComponent<'graph> {
 /// Build authored modules in collection order against one provider catalog and the preceding dependency context.
 /// The unit kind supplies publication identity; no caller may rebuild a module with a different library contract.
 ///
-/// A member of an import cycle is also lowered against the declarations of the cycle's members that follow it, so it
-/// sees every other member's models whatever order the cycle's bodies are lowered in. Those declarations leave the
-/// context once the member is lowered; each member's complete module takes their place in turn.
+/// A member of an import cycle is also lowered against the declarations and checked constant values of the cycle's
+/// members that follow it. Each member's complete module supersedes its declaration projection in turn.
 pub fn lower_authored_modules(
     modules: &[ParsedModule],
     analysis: &CompilationAnalysis,
@@ -172,7 +171,6 @@ fn lower_with_namespaces(
             modules,
             &type_infos,
             &mut namespace_bodies,
-            cycle_peers,
             &dependency_calls,
             &authored,
             &provider_operations,
@@ -396,7 +394,6 @@ fn lower_component_wave(
     modules: &[ParsedModule],
     type_infos: &[&TypeCheckInfo],
     namespace_bodies: &mut [Option<RetainedNamespace>],
-    cycle_peers: &[Vec<usize>],
     dependency_calls: &DependencyCallTargets<'_>,
     authored: &[Option<BodyIrModule>],
     provider_operations: &ProviderOperationCatalog,
@@ -435,7 +432,6 @@ fn lower_component_wave(
                             modules,
                             type_infos,
                             retained,
-                            cycle_peers,
                             dependency_calls,
                             authored,
                             provider_operations,
@@ -469,8 +465,7 @@ fn lower_component(
     component: &AuthoredComponent<'_>,
     modules: &[ParsedModule],
     type_infos: &[&TypeCheckInfo],
-    retained: Vec<Option<RetainedNamespace>>,
-    cycle_peers: &[Vec<usize>],
+    mut retained: Vec<Option<RetainedNamespace>>,
     dependency_calls: &DependencyCallTargets<'_>,
     authored: &[Option<BodyIrModule>],
     provider_operations: &ProviderOperationCatalog,
@@ -484,9 +479,12 @@ fn lower_component(
     let mut completed: Vec<BodyIrModule> = Vec::with_capacity(component.members.len());
     let mut changed_calls = Vec::with_capacity(component.members.len());
     let mut executables = Vec::with_capacity(component.members.len());
-    for (&index, restored) in component.members.iter().zip(retained) {
+    let mut pending = Vec::with_capacity(component.members.len());
+    pending.resize_with(component.members.len(), || None);
+    for (position, &index) in component.members.iter().enumerate() {
         let module = &modules[index];
-        if let Some(restored) = restored {
+        pending[position] = None;
+        if let Some(restored) = retained[position].take() {
             let borrowed = imported.iter().copied().chain(&completed).collect::<Vec<_>>();
             let (restored_body, changed, executable) =
                 prepare_retained_source(module, restored, dependency_calls, &borrowed);
@@ -495,24 +493,29 @@ fn lower_component(
             executables.push(executable);
             continue;
         }
-        let peers = cycle_peers[index]
+        let peers = component.members[position + 1..]
             .iter()
-            .filter(|&&peer| peer > index)
-            .map(|&peer| {
-                incan_frontend::body_ir::build_cycle_declarations(
-                    &modules[peer].ast,
-                    &modules[peer].path_segments,
-                    type_infos[peer],
-                    library_package,
-                )
-            })
-            .collect::<Vec<_>>();
+            .zip(&retained[position + 1..])
+            .zip(&mut pending[position + 1..])
+            .map(|((&peer, retained), declarations)| {
+                if let Some(retained) = retained {
+                    return retained.body.as_ref();
+                }
+                &*declarations.get_or_insert_with(|| {
+                    incan_frontend::body_ir::build_cycle_declarations(
+                        &modules[peer].ast,
+                        &modules[peer].path_segments,
+                        type_infos[peer],
+                        library_package,
+                    )
+                })
+            });
         let lowered = {
             let borrowed = imported
                 .iter()
                 .copied()
                 .chain(&completed)
-                .chain(&peers)
+                .chain(peers)
                 .collect::<Vec<_>>();
             let context = incan_frontend::body_ir::BodyIrContext {
                 modules: ContextModules::new(dependency_calls.modules(), &borrowed),
