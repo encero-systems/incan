@@ -66,9 +66,12 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
             }
         }
         StatementKind::Assign {
+            place,
             rvalue: Rvalue::Use(operand @ Operand::Place(read)),
-            ..
-        } if read.fact == OwnershipFact::Clone => {
+        } if read.fact == OwnershipFact::Clone
+            || read.fact == OwnershipFact::Borrow
+                && crate::nominal_frames::whole_slot(place).is_some_and(|slot| can_own_nominal(body, slot)) =>
+        {
             visit(operand, OwnedCloneKind::Value);
         }
         StatementKind::Return { value: Some(operand) } if body.returned_view.is_none() => {
