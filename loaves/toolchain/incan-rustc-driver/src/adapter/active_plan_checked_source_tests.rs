@@ -477,7 +477,11 @@ fn compare_checked_refusal_order() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let mut module = check_fixture_for(source, Some("proof"))?;
     for frame in &mut module.bodies {
-        let statement = frame.block.stmts.first_mut().ok_or("fixture has no executable statement")?;
+        let statement = frame
+            .block
+            .stmts
+            .first_mut()
+            .ok_or("fixture has no executable statement")?;
         statement.kind = StatementKind::Unsupported {
             description: format!("fixture refusal in {}", frame.name),
         };
@@ -487,16 +491,24 @@ fn compare_checked_refusal_order() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("ordinary lowering did not refuse the fixture")?;
     assert!(ordinary.to_string().contains("fixture refusal in first"));
     issue_fixture_module(directory.path(), source, module)?;
-    for position in [0, 1] {
+    for order in [[0, 1], [1, 0]] {
         let (callbacks, checked) = checked_fixture_callbacks(directory.path())?;
         let reader = callbacks.reader.ok_or("fixture has no native declaration reader")?;
-        let owner = reader.query_owners.get(position).ok_or("fixture has no requested owner")?;
-        let refusal = reader.take_body(position, owner).err().ok_or("checked lowering did not refuse")?;
-        let crate::error::PlanError::CheckedLowering { owner: refused, reason } = refusal else {
-            return Err(format!("unexpected checked refusal {refusal}").into());
-        };
-        assert_eq!(refused, 0);
-        assert_eq!(reason.to_string(), ordinary.to_string());
+        for position in order {
+            let owner = reader
+                .query_owners
+                .get(position)
+                .ok_or("fixture has no requested owner")?;
+            let refusal = reader
+                .take_body(position, owner)
+                .err()
+                .ok_or("checked lowering did not refuse")?;
+            let crate::error::PlanError::CheckedLowering { owner: refused, reason } = refusal else {
+                return Err(format!("unexpected checked refusal {refusal}").into());
+            };
+            assert_eq!(refused, 0);
+            assert_eq!(reason.to_string(), ordinary.to_string());
+        }
         assert!(checked.requested.lock().map_err(|why| why.to_string())?.is_empty());
     }
     Ok(())

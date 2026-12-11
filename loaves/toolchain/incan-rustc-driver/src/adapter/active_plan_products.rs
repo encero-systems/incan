@@ -6,7 +6,6 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use rustc_middle::ty::TyCtxt;
 
@@ -26,7 +25,8 @@ impl PlanReader {
     ) -> Result<Arc<PositionedFunction>, PlanError> {
         let body = self
             .claim_body(position, owner)
-            .map_err(|refusal| self.first_body_refusal(position, refusal))?;
+            .map_err(|refusal| self.first_body_refusal(position, refusal))?
+            .ok_or_else(|| Self::invalid_body(owner, "native body was already placed".into()))?;
         if let ReaderDeclarations::Checked {
             report: Some(report), ..
         } = &self.declarations
@@ -44,24 +44,52 @@ impl PlanReader {
         Ok(body)
     }
 
-    /// Validate one executable against its exact declaration before making it available to MIR or publication.
-    fn claim_body(&self, position: usize, owner: &NativeQueryOwner) -> Result<Arc<PositionedFunction>, PlanError> {
-        let invalid = |reason| PlanError::Invalid {
+    /// Name the native definition that refused placement.
+    fn invalid_body(owner: &NativeQueryOwner, reason: String) -> PlanError {
+        PlanError::Invalid {
             function: owner.name.clone(),
             reason,
+        }
+    }
+
+    /// Place a checked owner once. A failed owner keeps its typed refusal for the ordered error scan.
+    fn claim_body(
+        &self,
+        position: usize,
+        owner: &NativeQueryOwner,
+    ) -> Result<Option<Arc<PositionedFunction>>, PlanError> {
+        let ReaderDeclarations::Checked { placements, .. } = &self.declarations else {
+            return self.place_body(position, owner).map(Some);
         };
+        let mut placement = placements[position]
+            .lock()
+            .map_err(|why| Self::invalid_body(owner, why.to_string()))?;
+        if let Some(result) = &*placement {
+            return result.clone().map(|()| None);
+        }
+        let result = self.place_body(position, owner);
+        *placement = Some(result.as_ref().map(|_| ()).map_err(Clone::clone));
+        result.map(Some)
+    }
+
+    /// Validate one executable against its exact declaration before making it available to MIR or publication.
+    fn place_body(&self, position: usize, owner: &NativeQueryOwner) -> Result<Arc<PositionedFunction>, PlanError> {
+        let invalid = |reason| Self::invalid_body(owner, reason);
         let declarations = self.declarations_for(self);
-        let body = self.executable.claim(position, &declarations).map_err(|error| match error {
-            NativeBodyError::Lowering { owner, reason } => PlanError::CheckedLowering { owner, reason },
-            NativeBodyError::Admission(reason) => invalid(reason),
-        })?;
+        let body = self
+            .executable
+            .claim(position, &declarations)
+            .map_err(|error| match error {
+                NativeBodyError::Lowering { owner, reason } => PlanError::CheckedLowering { owner, reason },
+                NativeBodyError::Admission(reason) => invalid(reason),
+            })?;
         if body.name != owner.name {
             return Err(invalid(
                 "native executable disagrees with its selected declaration".into(),
             ));
         }
         if let ReaderDeclarations::Checked {
-            headers, placed, validation, ..
+            headers, validation, ..
         } = &self.declarations
         {
             let Some(header) = headers.get(position).filter(|header| header.matches(&body)) else {
@@ -71,7 +99,6 @@ impl PlanReader {
             };
             header.verify_effects(&body).map_err(invalid)?;
             validation.verify(&declarations, &body)?;
-            placed[position].store(true, Ordering::Relaxed);
         }
         Ok(body)
     }
@@ -79,17 +106,15 @@ impl PlanReader {
     /// Once the invocation has failed, check still-pending predecessors in declaration order. Already verified
     /// owners stay released, and no product of the failed invocation reaches a report or the linker.
     fn first_body_refusal(&self, failed: usize, refusal: PlanError) -> PlanError {
-        let ReaderDeclarations::Checked { placed, .. } = &self.declarations else {
+        let ReaderDeclarations::Checked { .. } = &self.declarations else {
             return refusal;
         };
         let end = match &refusal {
             PlanError::CheckedLowering { owner, .. } => *owner,
             _ => failed,
         };
-        for (position, (placed, owner)) in placed.iter().zip(self.query_owners.iter()).take(end).enumerate() {
-            if !placed.load(Ordering::Relaxed)
-                && let Err(earlier) = self.claim_body(position, owner)
-            {
+        for (position, owner) in self.query_owners.iter().take(end).enumerate() {
+            if let Err(earlier) = self.claim_body(position, owner) {
                 return earlier;
             }
         }
@@ -233,7 +258,10 @@ struct NativePublicationBodies<'a> {
 }
 
 impl PublicationBodies for NativePublicationBodies<'_> {
-    type Lease<'a> = ReportBody where Self: 'a;
+    type Lease<'a>
+        = ReportBody
+    where
+        Self: 'a;
 
     /// Use the same positions as the declaration and native request rosters.
     fn len(&self) -> usize {
@@ -265,7 +293,8 @@ impl PublicationBodies for NativePublicationBodies<'_> {
         let product = self
             .plan
             .claim_body(position, &self.plan.query_owners[position])
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+            .ok_or("native report has no extent for an already placed executable")?;
         if self.retain_unread {
             self.archive.borrow_mut().retain(position, &product)?;
         }

@@ -1,7 +1,7 @@
 //! Refusals at the plain-data-to-native-body boundary.
 
 /// A malformed plan must be rejected before any native compilation effect.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum PlanError {
     /// A checked owner refused while producing its native body. Preserve the lowering diagnostic and provenance.
     #[error("{reason}")]

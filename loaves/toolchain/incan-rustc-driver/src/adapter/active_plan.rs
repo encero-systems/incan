@@ -177,11 +177,15 @@ struct PositionedBodySource(Mutex<Vec<Option<Arc<PositionedFunction>>>>);
 impl NativeBodySource for PositionedBodySource {
     /// Transfer the selected positioned product out of its slot so another demand cannot consume it twice.
     fn claim(&self, position: usize, _: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, NativeBodyError> {
-        let mut executable = self.0.lock().map_err(|_| "native body provider state is unavailable".to_owned())?;
-        executable
-            .get_mut(position)
-            .and_then(Option::take)
-            .ok_or_else(|| "native body requested without a pending executable product".to_owned().into())
+        let mut executable = self
+            .0
+            .lock()
+            .map_err(|_| "native body provider state is unavailable".to_owned())?;
+        executable.get_mut(position).and_then(Option::take).ok_or_else(|| {
+            "native body requested without a pending executable product"
+                .to_owned()
+                .into()
+        })
     }
 }
 
@@ -193,7 +197,7 @@ enum ReaderDeclarations {
         library: bool,
         validation: Arc<BodyValidation>,
         report: Option<Arc<Mutex<Option<CheckedPlanReport>>>>,
-        placed: Arc<[std::sync::atomic::AtomicBool]>,
+        placements: Arc<[Mutex<Option<Result<(), super::PlanError>>>]>,
     },
 }
 
@@ -314,7 +318,7 @@ impl PlanReader {
         let report = CheckedPlanReport::requested(headers.len(), interface_report)
             .map_err(DriverError::Invocation)?
             .map(|report| Arc::new(Mutex::new(Some(report))));
-        let placed = (0..headers.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let placements = (0..headers.len()).map(|_| Mutex::new(None)).collect();
         Ok(Self {
             static_names: Arc::new(crate::static_native_names::StaticNativeNames::new(
                 &plan.statics,
@@ -326,7 +330,7 @@ impl PlanReader {
                 library,
                 validation: Arc::new(validation),
                 report,
-                placed,
+                placements,
             },
             inferred_externals: None,
             indexes: Arc::new(indexes),
@@ -396,7 +400,7 @@ impl PlanReader {
                 headers,
                 library,
                 report,
-                placed,
+                placements,
                 ..
             } => {
                 let declarations = self.declarations_for(&plan);
@@ -405,7 +409,7 @@ impl PlanReader {
                     library: *library,
                     validation: Arc::new(BodyValidation::prepare(&declarations, *library)?),
                     report: report.clone(),
-                    placed: Arc::clone(placed),
+                    placements: Arc::clone(placements),
                 }
             }
         };
