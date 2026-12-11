@@ -5,12 +5,14 @@ use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
     ArgumentElement, Block, Body, BodyIrModule, Callee, Constant, DecoratedBinding, DecoratedInitialization,
-    LocalOrigin, MethodTarget, Operand, StaticInitializer,
+    LocalOrigin, MethodTarget, Operand, Place, StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
-use internal_models_native::namespace_nominal_records::{FrameMemberRead, FrameMemberReceiver, NominalFrameFacts};
+use internal_models_native::namespace_nominal_records::{
+    FrameMemberRead, FrameMemberReceiver, NativeCallFacts, NominalFrameFacts,
+};
 
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
 use crate::native_type_identity::ConstructorIndex;
@@ -117,7 +119,7 @@ impl<'a> NominalFrame<'a> {
 
 /// Visit directly selected runtime calls while checked control flow fixes their order.
 pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize)) {
-    visit_declared_calls(body, |callee, args, span| {
+    visit_declared_calls(body, |callee, args, _, span| {
         crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| visit(path, span.start));
     });
 }
@@ -145,7 +147,7 @@ pub(crate) fn checked_native_use<'a>(callee: &'a Callee, args: &[ArgumentElement
 /// Visit checked calls along the frame's statically selected prefix.
 pub(crate) fn visit_declared_calls(
     body: &Body,
-    mut visit: impl FnMut(&Callee, &[ArgumentElement], &incan_semantics_core::HirSourceSpan),
+    mut visit: impl FnMut(&Callee, &[ArgumentElement], Option<&Place>, &incan_semantics_core::HirSourceSpan),
 ) {
     visit_prefix(body, &body.block, false, &mut visit);
 }
@@ -156,7 +158,7 @@ fn visit_prefix(
     frame: &Body,
     block: &Block,
     inside_unsafe: bool,
-    visit: &mut impl FnMut(&Callee, &[ArgumentElement], &incan_semantics_core::HirSourceSpan),
+    visit: &mut impl FnMut(&Callee, &[ArgumentElement], Option<&Place>, &incan_semantics_core::HirSourceSpan),
 ) -> bool {
     use incan_semantics_core::body_ir::{Rvalue, StatementKind};
 
@@ -166,7 +168,14 @@ fn visit_prefix(
                 callee: Callee::CheckedForeign(_),
                 ..
             } if !inside_unsafe => return false,
-            StatementKind::Call { callee, args, .. } => visit(callee, args, &statement.span),
+            StatementKind::Call {
+                callee,
+                args,
+                destination,
+                ..
+            } => {
+                visit(callee, args, destination.as_ref(), &statement.span);
+            }
             StatementKind::If {
                 cond: Operand::Constant(Constant::Bool(taken)),
                 then_block,
@@ -199,6 +208,27 @@ fn visit_prefix(
     true
 }
 
+/// Select a native dependency using the same identity and result slot retained for Rust metadata dispatch.
+pub(crate) fn native_call(callee: &Callee, destination: Option<&Place>, start: usize) -> Option<NativeCallFacts> {
+    use incan_semantics_core::body_ir::CallableTarget;
+    let Callee::Function(CallableTarget::Named(call)) = callee else {
+        return None;
+    };
+    let target = call.canonical.as_ref()?;
+    if call.direct_call_id.is_some() || !matches!(target.origin, SymbolOrigin::RustCrate(_)) {
+        return None;
+    }
+    Some(NativeCallFacts {
+        target: target.clone(),
+        arguments: call.type_args.clone(),
+        result: destination
+            .filter(|place| place.projection.is_empty())
+            .and_then(Place::local_id)
+            .map(|local| local.index()),
+        start,
+    })
+}
+
 /// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.
 pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts> {
     let mut owners = BTreeMap::new();
@@ -219,9 +249,10 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut runtime_calls = Vec::new();
             let mut foreign_calls = Vec::new();
             let mut field_tables = Vec::new();
+            let mut native_calls = Vec::new();
             let mut callables = closure_frames::Projection::default();
             let mut storage = FrameStorageProjection::default();
-            visit_declared_calls(body, |callee, args, span| {
+            visit_declared_calls(body, |callee, args, destination, span| {
                 match checked_native_use(callee, args) {
                     Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), span.start)),
                     Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), span.start)),
@@ -230,6 +261,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
                     runtime_calls.push((path.to_owned(), span.start));
                 });
+                native_calls.extend(native_call(callee, destination, span.start));
             });
             let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
                 storage.observe(body, &statement.kind);
@@ -268,6 +300,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     field_tables,
                     closures: callables.closures,
                     callable_arguments: callables.arguments,
+                    native_calls,
                     storage,
                 },
             })

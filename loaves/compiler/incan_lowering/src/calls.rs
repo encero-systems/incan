@@ -229,12 +229,20 @@ fn lower_delegated_call(
             &builder.file,
         )
     };
-    let mut parameters = Vec::with_capacity(delegation.parameters.len());
-    for parameter in &delegation.parameters {
-        let instantiated = substitute(parameter, &signature_names, &signature_arguments)?;
-        require_native_union_signature(&instantiated, &builder.intrinsics, checked_rust)?;
-        parameters.push(resolve(builder, &instantiated)?);
-    }
+    let declared_type = |ty: &IncanType| {
+        delegated_type(
+            ty,
+            (&signature_names, &signature_arguments),
+            &builder.intrinsics,
+            checked_rust,
+            |ty| resolve(builder, ty),
+        )
+    };
+    let mut parameters = delegation
+        .parameters
+        .iter()
+        .map(declared_type)
+        .collect::<Result<Vec<_>, _>>()?;
     if let Some(frame) = delegation.declaration_frame() {
         validate_source_input_call(module, builder, frame.into())?;
         parameters = Vec::with_capacity(frame.params.len());
@@ -242,9 +250,7 @@ fn lower_delegated_call(
             parameters.push(call_parameter_type(builder, frame.into(), parameter)?);
         }
     }
-    let returned = substitute(&delegation.return_type, &signature_names, &signature_arguments)?;
-    require_native_union_signature(&returned, &builder.intrinsics, checked_rust)?;
-    let mut result = resolve(builder, &returned)?;
+    let mut result = declared_type(&delegation.return_type)?;
     if let Some(frame) = delegation.declaration_frame() {
         result = return_representation(frame, result)?;
     }
@@ -303,6 +309,19 @@ fn lower_delegated_call(
         output,
         span,
     )
+}
+
+/// Close a delegated ABI type under the selected native or source frame before resolving its carrier.
+pub(crate) fn delegated_type(
+    ty: &IncanType,
+    binders: (&[String], &[IncanType]),
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+    checked_rust: bool,
+    resolve: impl FnOnce(&IncanType) -> Result<PlanType, String>,
+) -> Result<PlanType, String> {
+    let instantiated = substitute(ty, binders.0, binders.1)?;
+    require_native_union_signature(&instantiated, intrinsics, checked_rust)?;
+    resolve(&instantiated)
 }
 
 /// Distinguish metadata-selected Rust items from compiled source Loaf signatures before admitting local carriers.
