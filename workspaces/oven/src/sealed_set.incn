@@ -15,9 +15,9 @@ from pub::incan_platform.store import (
     Lookup,
     Transaction,
     Snapshot,
-    PreparedPayload,
+    PublicationOrder,
+    SnapshotAdmission,
     begin,
-    commit,
     get,
     lease,
     lookup,
@@ -28,7 +28,7 @@ from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure
 from pub::incan_platform.store.codec import KIND_VALUE, Write, encode_segment
 from pub::incan_platform.store.repair import quarantine_record
-from store_path_conversion import payload_path, pin_payload, put_payloads, readmit_payload, snapshot
+from store_path_conversion import payload_path, store_path
 
 pub from sealed_set_types import ExternalReference, Profile, Record, SetSpec
 from sealed_set_types import (
@@ -172,7 +172,9 @@ def publish_verified(
     root: Path, directory: Path, set_root: str, verified: VerifiedSet,
 ) -> Result[tuple[Snapshot, SetSpec], StoreError]:
     """Install the verified payloads and publish all immutable envelopes and the receipt in one transaction."""
-    view = snapshot(root)?
+    # Older collectors also take this lock before tracing the store and sweeping payloads.
+    mut publication = ordered_admission(root, verified.spec.dependencies)?
+    view = publication.home()?
     check_dependencies(view, verified.spec.dependencies)?
     check_external(view, verified.spec.records)?
     receipt_key = SET_PREFIX + set_root
@@ -206,11 +208,22 @@ def publish_verified(
             )?
     transaction = put(transaction, receipt_key, receipt, EXPECT_ABSENT)
     # 2. Content names are checked by both the transport verifier and the store's immutable installer.
-    transaction.payloads = install_objects(root, directory, verified.objects, already)?
+    install_objects(root, directory, verified.objects, already, publication)?
     if already:
+        publication.release()
         return Ok((view, verified.spec))
     # 3. No namespace binding is written; imported revisions coexist until a plan explicitly selects one.
-    return Ok((commit(transaction)?, verified.spec))
+    return Ok((publication.commit([transaction])?.snapshot, verified.spec))
+
+
+def ordered_admission(root: Path, dependencies: Borrowed[list[str]]) -> Result[PublicationOrder, StoreError]:
+    """Keep a missing dependency's refusal noncreating; validate the full closure under the writer lock."""
+    mut admission = SnapshotAdmission.for_store(store_path(root))
+    if len(dependencies) > 0 and not root.exists() and not root.is_symlink():
+        # A concurrent initializer can satisfy this read. The caller still checks its closure under the lock.
+        empty = admission.open()?
+        _ = required_value(empty, SET_PREFIX + dependencies[0])?
+    return PublicationOrder.acquire(admission)
 
 
 pub def record_key(spec: SetSpec, record: Record) -> Result[str, StoreError]:
@@ -382,7 +395,8 @@ def install_objects(
     directory: Path,
     objects: list[Object],
     admitted: bool,
-) -> Result[list[PreparedPayload], StoreError]:
+    publication: Borrowed[PublicationOrder],
+) -> Result[None, StoreError]:
     """
     Stage only missing content in private files, validating every copy before asking the store to install it.
 
@@ -390,9 +404,7 @@ def install_objects(
     store only receives files whose full digest and length were checked after copying. Existing damage is an error.
     """
     mut missing: list[Object] = []
-    mut prepared: list[PreparedPayload] = []
     for object in objects:
-        prepared.append(pin_payload(root, object.digest)?)
         target = payload_path(root, object.digest)
         if target.exists():
             if target.is_symlink() or checked_length(target, object.digest)? != object.length:
@@ -402,7 +414,7 @@ def install_objects(
                 return Err(failure(StoreFailure.Integrity, target.0, "admitted set is missing a required object"))
             missing.append(object)
     if len(missing) == 0:
-        return Ok(prepared)
+        return Ok(None)
     staging = root.joinpath("staging")
     staging.mkdir(true, true).map_err((error) => failure(StoreFailure.Io, staging.0, error.message()))?
     private = TemporaryDirectory
@@ -417,11 +429,11 @@ def install_objects(
     # Every object is synced and renamed into place, and its directories ordered, before one drive flush covers them
     # all; the commit that names them follows.
     sources = [private.path().joinpath(object.digest) for object in missing]
-    installed = put_payloads(root, sources)?
+    installed = publication.install_payloads([store_path(source) for source in sources])?
     for index in range(len(missing)):
-        if installed[index].digest != missing[index].digest:
+        if installed[index] != missing[index].digest:
             return Err(failure(StoreFailure.Integrity, sources[index].0, "private staged object changed"))
-    return Ok(prepared)
+    return Ok(None)
 
 
 pub def payload_references(key: str, value: bytes) -> Result[list[str], StoreError]:
@@ -776,7 +788,8 @@ pub def readmit(root: Path, directory: Path, set_root: str, supported: Profile) 
     """
     # 1. Repair receives the same complete integrity and profile checks as ordinary admission.
     verified = verify_transport(directory, set_root, supported)?
-    view = snapshot(root)?
+    mut publication = ordered_admission(root, verified.spec.dependencies)?
+    view = publication.home()?
     check_dependencies(view, verified.spec.dependencies)?
     check_external(view, verified.spec.records)?
     # 2. Quarantine preserves damage; only a new transaction can change selected frames.
@@ -788,11 +801,11 @@ pub def readmit(root: Path, directory: Path, set_root: str, supported: Profile) 
     receipt_key = SET_PREFIX + set_root
     receipt = local_receipt(set_root, verified).map_err((detail) => failure(StoreFailure.Format, receipt_key, detail))?
     transaction = restored_frame(transaction, view, receipt_key, receipt, verified.document, Some(set_root))?
-    # 3. Payload identities remain pinned while replacement frames become visible atomically.
+    # 3. Collection waits until the replacement payloads and frames are published.
     for object in verified.objects:
-        prepared = readmit_payload(root, transport_file(directory, f"payloads/{object.digest}")?, object.digest)?
-        transaction.payloads.append(prepared)
-    return commit(transaction)
+        source = transport_file(directory, f"payloads/{object.digest}")?
+        publication.readmit_payload(store_path(source), object.digest)?
+    return publication.commit([transaction]).map((published) => published.snapshot)
 
 
 def restored_frame(
