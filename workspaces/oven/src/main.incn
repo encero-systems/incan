@@ -14,6 +14,7 @@ from overlay_request import parse_overlay, parse_serve
 from engine_proofs import report as proof_report
 from engine_service import serve as serve_engine, refusal_code
 from engine_settlement import serve as serve_settlement
+from native_macro_handoff import retire_native_macro_worker
 from bakery import bakery, bakery_command, parse_bakery, repair_payload_command
 from storage_admission import take_decision
 from store_status import parse_status, status_command
@@ -123,6 +124,7 @@ def main() -> None:
     """Dispatch the CLI and drain observations on normal return; explicit exits drain at their own boundary."""
     observe_work(WorkObserver(start=Some(begin_work), finish=Some(record_work)))
     command_line()
+    retire_native_macro_worker()
     finish_trace()
 
 

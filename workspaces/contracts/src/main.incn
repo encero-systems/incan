@@ -28,7 +28,7 @@ from run import Outcome, clear_trace, invoke, set_case_jobs, set_timeout, trace_
 from formatting import compare_format
 from graph import compare_graph
 from check_edits import compare_check_edits
-from macro_reach import compare_macro_reach
+from macro_reach import compare_macro_reach, compare_native_macro_load
 from cli import compare_cli
 from batch import run_batches, run_separate
 from group_hints import hint_path
@@ -840,6 +840,10 @@ def case_failures(
             Ok(found) => failures = found
     elif fixture.case_name() == "interop/macro_containment/declared_read":
         match compare_macro_reach(incan, project, command(fixture, header), header):
+            Err(reason) => failures.append(reason)
+            Ok(found) => failures = found
+    elif fixture.case_name() == "interop/macro_containment/native_load":
+        match compare_native_macro_load(incan, project, header):
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     else:

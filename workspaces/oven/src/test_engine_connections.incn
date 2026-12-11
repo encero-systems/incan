@@ -86,6 +86,38 @@ pub def test_a_records_client_authenticates_its_bakery_once_before_submit() -> R
     return check_enclosing_view_spelling(binary, root)
 
 
+pub def test_a_native_macro_compiler_reuses_its_grant_across_edits() -> Result[None, str]:
+    """Two edits each serialize one plan and reuse the contained child that compiled the first revision."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    trace = root.joinpath("native-trace")
+    io_result(trace.mkdir(true, true))?
+    source = client_project(root.joinpath("app"))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    verified = compile_macro_revisions(binary, source, store, trace)
+    stopped = stop_example_engine(binary, store)
+    verified?
+    return stopped
+
+
+def compile_macro_revisions(binary: str, source: Path, store: Path, trace: Path) -> Result[None, str]:
+    """Inspect the governed process and packet count for a cold build and two real source edits."""
+    for revision in [41, 43, 47]:
+        io_result(source.write_text(f"def main() -> None:\n    println({revision})\n", "utf-8", "strict", None))?
+        outcome = Command.new(binary).args(["run", source.0, "--profile", "release"])
+            .env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0).output().map_err((error) => str(error))?
+        if not outcome.status.success():
+            return Err(str(from_utf8(outcome.stderr).map_err((error) => str(error))?))
+        assert from_utf8(outcome.stdout).map_err((error) => str(error))? == f"{revision}\n"
+        assert len(traced(trace, "native macro compiler started:")?) == 1
+    pid = traced_pid(trace, "native macro compiler started:", "pid")?
+    assert len(traced(trace, f"native macro compiler reused: pid={pid}")?) == 2
+    assert len(traced(trace, "native macro handoff serialized for ")?) == 3
+    assert len(traced(trace, f"native macro compiler settled: pid={pid} mechanism=")?) == 3
+    return Ok(None)
+
+
 def check_enclosing_view_spelling(binary: str, root: Path) -> Result[None, str]:
     """Directory spellings reuse one selected project view while symbolic links and other roots stay distinct."""
     project = root.joinpath("enclosing")

@@ -9,6 +9,8 @@ from compiler_refusals import replay_checked_warnings
 from compiler_worker import show_compiler_warnings
 from engine_program_records import NativeUnit, decode_program
 from incan_units import executable_project_root, place_executable
+from macro_policy import macro_cache_policy
+from rust_macro_inputs import declared_macro_inputs
 from shared_link import carriers_present, library_witness
 
 
@@ -28,6 +30,10 @@ pub def restore_program(
     A request that already prepared its dependencies has already delivered that part of its diagnostics.
     False tells the caller to resolve a missing carrier, a superseded executable, or a missing warning result.
     """
+    project = Path(executable_project_root(Path(unit.binary)))
+    policies, _relaxed = macro_cache_policy(project)?
+    if len(policies) > 0 or len(declared_macro_inputs(project)?) > 0:
+        return Ok(false)
     match find_launch_executable_payload(store, unit.identity, Path(unit.binary).name(), unit.payload)?:
         None => return Ok(false)
         Some(fact) =>

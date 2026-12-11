@@ -2,7 +2,9 @@
 
 from files import make_directory, write
 from macro_policy import MacroMode, read_macro_authority
+from rust_macro_inputs import macro_artifacts
 from scratch import scratch_directory
+from toolchain import load_toolchain
 
 
 pub def test_macro_mode_requires_agreement_and_complete_artifact_coverage() -> Result[None, str]:
@@ -42,4 +44,26 @@ pub def test_macro_mode_requires_agreement_and_complete_artifact_coverage() -> R
             assert false, "project configuration cannot grant compiler authority"
         Err(reason) =>
             assert "inside the consuming project" in reason
+    return Ok(None)
+
+
+pub def test_a_rust_consumer_retains_a_selected_incan_facades_macro_reach() -> Result[None, str]:
+    """Include a sealed Incan facade's dependencies when granting a Rust compiler its exact inputs (E0463)."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    facade = root.joinpath("libfacade.rlib")
+    macro = root.joinpath("libreader.so")
+    write(facade, "facade bytes")?
+    write(macro, "macro bytes")?
+    write(
+        root.joinpath("facade.native.json"),
+        '{"schema":"incan.native-closure/2","externs":[["reader","sibling:' + macro.name() + '"]],"search":[]}',
+    )?
+
+    selected = macro_artifacts(root, [facade.0], load_toolchain()?)?
+    match selected:
+        Some(artifacts) =>
+            assert artifacts.paths == [macro.0]
+            assert artifacts.native_reads == sorted([facade.0, macro.0])
+        None => assert false, "the Rust compiler lost the selected facade's native dependency"
     return Ok(None)

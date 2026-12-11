@@ -27,6 +27,7 @@ from files import json_text, open_stream, read_bytes
 from observation import trace
 from core_process import CompilerOutput, capture_command, status_code
 from mixed_macro_compiler import capture_mixed_compiler, mixed_macro_process
+from native_macro_handoff import capture_native_macro_handoff, submitted_handoff
 from pub::incan_platform.children import ChildTerminal
 from publication import publish_binary
 from toolchain import Toolchain
@@ -309,7 +310,26 @@ def cold_completion(toolchain: Toolchain, arguments: list[str]) -> Result[Comple
     captured = capture_command(command, toolchain.driver)?
     record(Operation.DriverSpawn, invocation_key(arguments), clock)
     observe_plan_module_dispatch(arguments, "cold")
+    if captured.terminal.succeeded():
+        if let Some(packet) = submitted_handoff(arguments):
+            if let Some(native) = capture_native_macro_handoff(toolchain, packet)?:
+                mut result = completion(native)
+                result.output = joined_streams(captured.stdout, result.output)?
+                result.error = joined_streams(captured.stderr, result.error)?
+                return Ok(result)
     return Ok(completion(captured))
+
+
+def joined_streams(first: bytes, second: bytes) -> Result[bytes, str]:
+    """Preserve the order and exact bytes from lowering and native compilation."""
+    if len(first) == 0:
+        return Ok(second)
+    if len(second) == 0:
+        return Ok(first)
+    stream = BytesIO(first)
+    stream.seek(0, 2).map_err((error) => error.message())?
+    stream.write_bytes(second).map_err((error) => error.message())?
+    return Ok(stream.getvalue())
 
 
 def completion(captured: CompilerOutput) -> Completion:

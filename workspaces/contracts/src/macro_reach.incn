@@ -7,9 +7,21 @@ from std.json import JsonValue
 from compare import compare
 from files import io_result, items, json_text, make_directory, optional_text, parse_json, read, required, string_of, write
 from header import Header
-from run import Outcome, invoke
+from run import Outcome, invoke, trace_file, trace_lines, traced_setting
 
 const CONSUMER: str = "macro_declared_read_consumer"
+
+
+pub def compare_native_macro_load(incan: str, project: Path, header: Header) -> Result[list[str], str]:
+    """Compile an ordinary Incan program whose selected runtime metadata loads macro libraries before expansion."""
+    first = invoke(incan, ["run", "src/main.incn", "--profile", "release"], project, traced_setting(project)?)?
+    failures = compare("interop", header, first, project)
+    if len(failures) > 0:
+        return Ok(failures + [first.stderr])
+    evidence = trace_lines(trace_file(project))
+    if len([line for line in evidence if "native macro compiler settled:" in line and " mechanism=" in line]) != 1:
+        return Ok(["the ordinary native compilation has no unique contained compiler completion"])
+    return Ok([])
 
 
 pub def compare_macro_reach(incan: str, project: Path, command: list[str], header: Header) -> Result[list[str], str]:
@@ -69,19 +81,44 @@ def check_policy(incan: str, project: Path, command: list[str], input: Path, mac
     incomplete = invoke(incan, command, project, settings)?
     if incomplete.code != Some(1) or "uncovered" not in incomplete.stderr or macros[1] not in incomplete.stderr:
         return Err(f"an incomplete mode selection did not identify the uncovered macro: {incomplete.stderr}")
-    write(config, prefix + f"artifacts=['{macros[0]}','{macros[1]}']\n")?
-    require_value(invoke(incan, command, project, settings)?, "43", "observe mode")?
+    authorized = observe_native_reach(incan, project, command, settings, config, macros)?
     observed = receipt(project)?
     selected = [string_of(value)? for value in items(required(observed, "macros")?)?]
     if optional_text(observed, "mode") != "observe" or selected != macros:
         return Err("the observe product did not record its selected mode and both exact artifacts")
     write(input, "47\n")?
     require_value(invoke(incan, command, project, settings)?, "47", "unchanged observe policy after an undeclared edit")?
-    write(config, f"[macro-authority]\nmode='governed'\nartifacts=['{macros[0]}','{macros[1]}']\n")?
+    write(config, authority_config("governed", authorized))?
     again = invoke(incan, command, project, settings)?
     if again.code != Some(1) or "outside the reach" not in again.stderr or "consumer/value.txt" not in again.stderr:
         return Err(f"the governed request after observe did not refuse the undeclared read: {again.stderr}")
     return Ok(None)
+
+
+def observe_native_reach(
+    incan: str, project: Path, command: list[str], settings: list[str], config: Path, rust_macros: list[str],
+) -> Result[list[str], str]:
+    """Authorize the fixture's Rust facet and the standard macro artifacts its final native compiler can load."""
+    write(config, authority_config("observe", rust_macros))?
+    observed = invoke(incan, command, project, settings)?
+    marker = "incomplete procedural macro mode selection, uncovered "
+    if observed.code != Some(1) or marker not in observed.stderr:
+        require_value(observed, "43", "observe mode")?
+        return Ok(rust_macros)
+    uncovered = observed.stderr.split(marker)[1].split("\n")[0]
+    extra = ["sha256:" + value[:64] for value in uncovered.split("sha256:")[1:] if len(value) >= 64]
+    if len(extra) == 0:
+        return Err(f"the native compiler did not name the remaining artifacts: {observed.stderr}")
+    complete = sorted(list(set(rust_macros + extra)))
+    write(config, authority_config("observe", complete))?
+    require_value(invoke(incan, command, project, settings)?, "43", "observe mode for the complete native reach")?
+    return Ok(complete)
+
+
+def authority_config(mode: str, artifacts: list[str]) -> str:
+    """Name the selected fixture artifacts explicitly in the external policy."""
+    names = "','".join(artifacts)
+    return f"[macro-authority]\nmode='{mode}'\nartifacts=['{names}']\n"
 
 
 def require_value(outcome: Outcome, expected: str, phase: str) -> Result[None, str]:

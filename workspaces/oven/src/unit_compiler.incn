@@ -41,7 +41,8 @@ from darwin_executable import normalize_release_executable
 from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay, replay_checked_warnings
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
-from compiler_worker import compile_resident, served_resident
+from compiler_worker import compile_resident, macro_handoff_status, served_resident
+from native_macro_handoff import submitted_handoff
 from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
 from core_process import wait_for_command
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
@@ -726,6 +727,10 @@ pub def run_compiler(toolchain: Toolchain, arguments: list[str]) -> Result[i32, 
         command.stderr(Stdio.from(open_stream(f"{toolchain.console}.err")?))
     # 3. Signal termination remains a failure, like any other compiler exit.
     status = wait_for_command(command, toolchain.driver)?
+    if status.success():
+        if let Some(packet) = submitted_handoff(arguments):
+            if let Some(code) = macro_handoff_status(toolchain, packet)?:
+                return Ok(code)
     match status.code():
         Some(code) => return Ok(code)
         None => return Ok(1)

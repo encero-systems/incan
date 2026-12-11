@@ -219,7 +219,7 @@ def verify_main_signature(root: Path, trace: Path) -> Result[None, str]:
             if let Some(count) = main_signature_count(read(entry)?, source, input, fingerprint)?:
                 counts.append(count)
     if len(counts) != 1:
-        return Err("seed did not produce one complete resident native span for main")
+        return Err("seed did not produce one complete native compilation span for main")
     count = counts[0]
     if count != 1:
         return Err(f"expected one exact completed native main signature before analysis, observed {count}")
@@ -227,38 +227,29 @@ def verify_main_signature(root: Path, trace: Path) -> Result[None, str]:
 
 
 def main_signature_count(lines: str, source: str, input: str, fingerprint: str) -> Result[Option[int], str]:
-    """Count only observations inside the seed's native span before its analysis completion."""
-    mut compile = ""
+    """Count the selected signature inside native compilation, including a separate handoff child."""
     mut native = ""
     mut count = 0
     mut analysis = 0
-    mut completed = false
+    mut selected: Option[int] = None
     for line in lines.split("\n"):
         if line == "":
             continue
         row = parse_json(line)?
-        if json_text_is(row, "kind", "begin"):
-            if json_text_is(row, "function", "incan_rustc_driver::compile_unit"):
-                fields = json_result(row.require("fields"))?
-                if json_text_is(fields, "input", source):
-                    if compile != "" or completed:
-                        return Err("seed compiler observed main twice")
-                    compile = signature_text(row, "id")?
-            if compile != "" and json_text_is(row, "parent", compile) and json_text_is(row, "function", "incan_rustc_driver::native_compile"):
-                if native != "" or completed:
-                    return Err("seed compiler observed main's native span twice")
-                native = signature_text(row, "id")?
-        if compile != "" and json_text_is(row, "kind", "end") and json_text_is(row, "id", compile):
-            if not completed:
-                return Err("seed compiler did not complete main's native span")
-            compile = ""
+        if json_text_is(row, "kind", "begin") and json_text_is(row, "function", "incan_rustc_driver::native_compile"):
+            if native != "":
+                return Err("overlapping native compilation spans")
+            native = signature_text(row, "id")?
+            count = 0
+            analysis = 0
         if native == "":
             continue
         if json_text_is(row, "kind", "end") and json_text_is(row, "id", native):
-            if analysis != 1:
-                return Err(f"seed native span recorded {analysis} analysis completions")
+            if count > 0:
+                if analysis != 1 or selected is not None:
+                    return Err(f"seed native span recorded {analysis} analysis completions")
+                selected = Some(count)
             native = ""
-            completed = true
             continue
         if not json_text_is(row, "kind", "line") or not json_text_is(row, "operation", "native_timing"):
             continue
@@ -269,23 +260,17 @@ def main_signature_count(lines: str, source: str, input: str, fingerprint: str) 
                 analysis += 1
         if key.startswith("native-fn-sig: "):
             value = parse_json(key[len("native-fn-sig: "):])?
-            if (
-                analysis != 0
-                or not json_text_is(value, "source", source)
-                or not json_text_is(value, "input", input)
-                or not json_text_is(value, "marker", fingerprint)
-                or signature_text(value, "owner")? == ""
-            ):
+            if not json_text_is(value, "source", source) or not json_text_is(value, "input", input):
+                continue
+            if analysis != 0 or not json_text_is(value, "marker", fingerprint) or signature_text(value, "owner")? == "":
                 return Err("native signature completion did not match its selected declaration and analysis")
             for field in ["selected", "closed", "typed_equal"]:
                 if not required_flag(value, field)?:
                     return Err(f"native main signature did not prove {field}")
             count += 1
-    if compile != "" or native != "":
+    if native != "":
         return Err("seed native span did not close")
-    if completed:
-        return Ok(Some(count))
-    return Ok(None)
+    return Ok(selected)
 
 
 def signature_text(row: JsonValue, field: str) -> Result[str, str]:
@@ -360,7 +345,7 @@ def issued_hash_counts(root: Path, trace: Path, seen: list[str], main: CallableO
                 continue
             fields = json_result(json_result(row.require("fields"))?.expect_object())?
             path = Path(string_value(fields["input"])?)
-            if not path.0.startswith(root.joinpath("target/incan/units").0 + "/") or not path.parent().name().endswith(".rustc-output") or not path.name().endswith(".rcgu.o"):
+            if not regular_link_operand(root, path):
                 continue
             if path.name().startswith(f"main.{main.group}."):
                 main_count += 1
@@ -371,6 +356,21 @@ def issued_hash_counts(root: Path, trace: Path, seen: list[str], main: CallableO
     if len(found) != 1:
         return Err("the new program linker and its changed regular source operand were not uniquely observed")
     return Ok(found[0])
+
+
+def regular_link_operand(root: Path, path: Path) -> bool:
+    """Recognize a compiler-staged object before the linker publishes its content-addressed copy."""
+    outputs = path.parent()
+    if not outputs.name().endswith(".rustc-output") or not path.name().endswith(".rcgu.o"):
+        return false
+    if path.0.startswith(root.joinpath("target/incan/units").0 + "/"):
+        return true
+    exchange = outputs.parent().parent()
+    return (
+        outputs.parent().name() == "out"
+        and exchange.name().startswith(".native-compiler-")
+        and exchange.parent().0 == root.joinpath("bakery/staging").0
+    )
 
 
 @test_fixture(autouse=true)

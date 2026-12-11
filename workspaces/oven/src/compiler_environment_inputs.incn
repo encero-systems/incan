@@ -30,9 +30,14 @@ pub const RUSTC_INPUTS = [
     "DUMP_OBLIGATION_FOREST_GRAPHVIZ",
 ]
 
+# Native report paths are request inputs. A contained worker writes its copy inside the private exchange.
+pub const NATIVE_PLAN_REPORT: str = "INCAN_NATIVE_PLAN_REPORT"
+pub const NATIVE_FINGERPRINT_REPORT: str = "INCAN_NATIVE_FINGERPRINT_REPORT"
+
+
 # Native diagnostics and compiler-side request controls, selected only for the activation that asked for them.
 pub const COMPILER_REQUEST_INPUTS = [
-    "INCAN_JOBS", "INCAN_NATIVE_FINGERPRINT_REPORT", "INCAN_NATIVE_PLAN_REPORT",
+    "INCAN_JOBS", NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_REPORT,
     "INCAN_DIRECT_SEMANTIC_REPORT", "INCAN_DIRECT_REFUSAL_REPORT", "INCAN_DIRECT_VALIDATION_REPORT",
     "INCAN_DIRECT_CENSUS_BODY", "INCAN_DIRECT_CENSUS_PROGRESS", "INCAN_TEST_PLAN_FAILURE_ONCE",
 ]

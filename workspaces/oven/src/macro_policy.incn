@@ -38,6 +38,20 @@ pub def macro_authority(artifacts: list[str], project: Path) -> Result[MacroAuth
     return read_macro_authority(user_config()?, organization_config(), artifacts, project)
 
 
+pub def macro_cache_policy(project: Path) -> Result[tuple[list[str], bool], str]:
+    """Bind early cache admission to the external policy before lowering can name the process's exact macro set."""
+    mut files = [user_config()?]
+    if let Some(organization) = organization_config():
+        files = [organization] + files
+    mut identities: list[str] = []
+    mut relaxed = false
+    for file in files:
+        if let Some(policy) = read_selection(file, project)?:
+            identities.extend([policy.mode.value()] + sorted(policy.artifacts))
+            relaxed = relaxed or policy.mode != MacroMode.Governed
+    return Ok((identities, relaxed))
+
+
 pub def read_macro_authority(
     user: Path, organization: Option[Path], artifacts: list[str], project: Path,
 ) -> Result[MacroAuthority, str]:

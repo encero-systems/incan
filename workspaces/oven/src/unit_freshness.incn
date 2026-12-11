@@ -18,7 +18,10 @@ from home import unit_ledger
 from loaf_local_graph import unique
 from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
+from macro_policy import RELAXED_MACRO_REFUSAL, macro_cache_policy
 from observation import Ledger, load_ledger, observe, trace
+from rust_macro_inputs import declared_macro_inputs
+from rust_freshness import recorded_sources
 from pub::incan_platform.trace import Operation
 pub from pub::incan_platform.native_source_evidence import fingerprint
 from jec import begin, record as record_work
@@ -250,7 +253,29 @@ def identified_unit(
     # Revalidation receives the reusable base and derives the unit-specific SDK dimension once again.
     key.compiler = base_compiler
     key.source_modules = collected_project_modules(unit, graph)
+    if unit.mixed_rust is None:
+        bind_native_macro_cache_key(unit, key)?
     return Ok((key, graph))
+
+
+def bind_native_macro_cache_key(unit: UnitDescription, mut key: Key) -> Result[None, str]:
+    """Keep a deterministic native result valid only for the declared input bytes and its external mode policy."""
+    root = Path(unit.project_root)
+    policies, relaxed = macro_cache_policy(root)?
+    inputs = declared_macro_inputs(root)?
+    if len(policies) > 0 or len(inputs) > 0:
+        mut ledger = source_ledger(unit)
+        sources = recorded_sources(inputs, root, ledger)?
+        ledger.save()?
+        facts = ["incan.oven.native-macro-cache/1"] + policies + sources
+        boundary = fingerprint(facts)?
+        replay = key.replayed()
+        key.digest = "sha256:" + fingerprint([key.digest, boundary])?
+        key.replay = "sha256:" + fingerprint([replay, boundary])?
+        key.parts.append(f"native-macro-authority {boundary}")
+    if relaxed:
+        key.refusal = RELAXED_MACRO_REFUSAL
+    return Ok(None)
 
 
 def collected_project_modules(unit: UnitDescription, graph: Option[SourceGraph]) -> Option[list[str]]:

@@ -17,6 +17,8 @@ from rust::incan_platform_clock import (
 )
 from crate.probes import TreeUsage, process_tree_usage
 
+pub from rust::incan_platform_clock import CompilerPipe
+
 # The signal an owner's kill sends, as a killed child's status reports it.
 const KILL_SIGNAL: int = 9
 

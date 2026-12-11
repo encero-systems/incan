@@ -3,6 +3,7 @@ Submit each compilation to an idle driver in the home's pool for its immutable c
 """
 
 from rust::std::io import Error as IoError, Write, stderr, stdout
+from rust::std::mem import drop
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio, id
 from rust::std::string import String as RustString
@@ -29,6 +30,8 @@ from pub::incan_worker_host.record_protocol import (
 )
 from observation import trace, trace_boundary
 from core_process import issuing_oven, resident_directory, set_environment, status_code, wait_for_command
+from native_macro_handoff import capture_native_macro_handoff
+from pub::incan_platform.children import ChildTerminal
 from resident_endpoints import Endpoint, bindable, prepare_directory, record_socket, socket_prefix, worker_record
 from decimal_text import digits_only
 from toolchain import Toolchain
@@ -308,11 +311,12 @@ def compile_at(toolchain: Toolchain, arguments: list[str]) -> Result[Option[i32]
                 trace("compiler worker: retired after its request")
             elif toolchain.retire_worker:
                 return Err("compiler worker did not honor the requested activation lifetime")
-            # 5. The handoff is this request's native compilation, so it runs exactly once, after the worker's heap is gone.
+            # 5. A native handoff owns no more work in the lowering worker. Release its slot before starting rustc.
             if reply.reason != "":
                 return Err(reply.reason)
             if reply.handoff != "":
-                trace("compiler worker: rustc handed to a fresh process")
+                drop(slot)
+                trace("compiler worker: rustc handed off after lowering")
                 return Ok(Some(rustc_from_handoff(toolchain, reply.handoff)?))
             return Ok(Some(status_code(reply.status)))
 
@@ -361,6 +365,9 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
     request's console sinks, and return the status it exits with; a process ended by a signal has status one. The
     handoff is removed even when that process could not start.
     """
+    packet = Path(path)
+    if let Some(code) = macro_handoff_status(toolchain, packet)?:
+        return Ok(code)
     mut command = driver_command(toolchain)?
     command.arg("--rustc-handoff").arg(path)
     command.stdin(Stdio.null())
@@ -369,11 +376,25 @@ def rustc_from_handoff(toolchain: Toolchain, path: str) -> Result[i32, str]:
     clock = begin()
     ended = wait_for_command(command, toolchain.driver)
     record(Operation.DriverSpawn, path, clock)
-    discard_file(Path(path))
     status = ended?
+    if status.success():
+        if let Some(code) = macro_handoff_status(toolchain, packet)?:
+            return Ok(code)
+    discard_file(packet)
     match status.code():
         Some(code) => return Ok(code)
         None => return Ok(1)
+
+
+pub def macro_handoff_status(toolchain: Toolchain, packet: Path) -> Result[Option[i32], str]:
+    """Relay the typed terminal and original streams of the process that owned the selected macro reach."""
+    if let Some(result) = capture_native_macro_handoff(toolchain, packet)?:
+        write_console(result.stdout, "out", toolchain.console)?
+        write_console(result.stderr, "err", toolchain.console)?
+        match result.terminal:
+            ChildTerminal.Exited(code) => return Ok(Some(status_code(code)))
+            _ => return Ok(Some(1))
+    return Ok(None)
 
 
 def connection_for(toolchain: Toolchain) -> Result[tuple[Connection, str, FileLock, Path], str]:

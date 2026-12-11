@@ -134,7 +134,7 @@ pub def capture_selected_macro_compiler(
     return Ok(result)
 
 
-def write_macro_receipt(
+pub def write_macro_receipt(
     destination: Option[Path], artifacts: MacroArtifacts, unit: str, compiler: str, arguments: list[str],
     result: CompilerOutput,
 ) -> Result[None, str]:
@@ -168,7 +168,7 @@ def write_macro_receipt(
     return Ok(None)
 
 
-def selected_reads(
+pub def selected_reads(
     project: Path, arguments: list[str], externs: list[str], environment: Dict[str, str], toolchain: Toolchain,
 ) -> Result[list[str], str]:
     """Collect exact source and native input paths plus the selected compiler's host runtime."""
@@ -204,6 +204,17 @@ def links_executable(arguments: list[str]) -> bool:
 
 def select_host_linker(mut command: BorrowedMut[Command], sysroot: str, unit_driver: bool) -> Result[list[str], str]:
     """Name the native linker executables before the kernel fixes the grant for the compiler process."""
+    execution, options = macro_host_linker(sysroot)?
+    for option in options:
+        if unit_driver:
+            command.args(["--rustc-arg", option])
+        else:
+            command.args(["-C", option[2:]])
+    return Ok(execution)
+
+
+pub def macro_host_linker(sysroot: str) -> Result[tuple[list[str], list[str]], str]:
+    """Select the host linker programs and the exact code generation options that name them."""
     if OS == "macos":
         sdk = selected_sdk(sysroot)?
         settings = [("SDKROOT", sdk)]
@@ -211,11 +222,7 @@ def select_host_linker(mut command: BorrowedMut[Command], sysroot: str, unit_dri
         ld = run_text(cc, ["-print-prog-name=ld"], settings)?.strip()
         if not cc.startswith("/") or not ld.startswith("/") or not Path(cc).is_file() or not Path(ld).is_file():
             return Err("cannot select the macOS link executables for the governed compiler")
-        if unit_driver:
-            command.args(["--rustc-arg", f"-Clinker={cc}", "--rustc-arg", f"-Clink-arg=--ld-path={ld}"])
-        else:
-            command.args(["-C", f"linker={cc}", "-C", f"link-arg=--ld-path={ld}"])
-        return Ok([cc, ld])
+        return Ok(([cc, ld], [f"-Clinker={cc}", f"-Clink-arg=--ld-path={ld}"]))
     if OS == "linux":
         cc = "/usr/bin/cc"
         if not Path(cc).is_file():
@@ -228,8 +235,8 @@ def select_host_linker(mut command: BorrowedMut[Command], sysroot: str, unit_dri
                 false => "/usr/bin/" + reported
             if Path(path).is_file():
                 executables.append(path)
-        return Ok(executables)
-    return Ok([])
+        return Ok((executables, []))
+    return Ok(([], []))
 
 
 def output_directories(arguments: list[str]) -> Result[list[str], str]:
