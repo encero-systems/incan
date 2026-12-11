@@ -1002,29 +1002,41 @@ impl crate::typechecker::TypeChecker {
     fn checked_method_lookups(&self, owner: crate::ast::Span) -> Option<Vec<CheckedMethodLookup>> {
         let body = self.checked_body(owner)?;
         let mut result = BTreeSet::new();
-        for call in body.calls().resolved_method_calls.values() {
+        for (span, call) in &body.calls().resolved_method_calls {
             let lookup = call.lookup.as_ref()?;
             let incan_semantics_core::SymbolOrigin::Module(module) = &lookup.receiver.origin else {
                 return None;
             };
             let mut members = Vec::with_capacity(lookup.candidates.len());
             for candidate in &lookup.candidates {
-                let stable = self.type_info().declarations.source_identities.get(candidate)?;
-                let incan_semantics_core::stable_identity::StableDeclarationLocation::Nested { owner, .. } =
-                    &stable.location
-                else {
-                    return None;
-                };
-                // This graph format witnesses one declared receiver. Inherited implementations require the
-                // source scopes of all their declaring receivers before they can use the same preparation.
-                if owner.origin != lookup.receiver.origin
-                    || owner.declaration_name != lookup.receiver.declaration_name
-                    || owner.kind != lookup.receiver.kind
-                    || stable.signature.is_none()
+                if candidate.origin == lookup.receiver.origin
+                    && lookup.receiver.declaration_span.start <= candidate.declaration_span.start
+                    && candidate.declaration_span.end <= lookup.receiver.declaration_span.end
                 {
+                    // A checked namespace already supplies the exact keys for its own overloads.
+                    let key = self
+                        .type_info()
+                        .declarations
+                        .source_identities
+                        .get(candidate)
+                        .filter(|identity| identity.signature.is_some())
+                        .map(StableDeclarationId::render_compact)
+                        .or_else(|| self.dependency_member_keys.get(candidate).cloned())?;
+                    members.push(key);
+                } else if lookup.candidates.len() == 1
+                    && matches!(candidate.origin, incan_semantics_core::SymbolOrigin::Package { .. })
+                    && body.references().resolved_identities.get(span) == Some(candidate)
+                {
+                    // An admitted package owns the sole adopted method and supplies its separate dependency
+                    // witness. The receiver source guards the adoption and any newly authored override.
+                    let context = body.references().stable_declaration_contexts.get(span)?;
+                    members.push(
+                        self.stable_dependency_identity_with_context(candidate, Some(context))?
+                            .render_compact(),
+                    );
+                } else {
                     return None;
                 }
-                members.push(stable.render_compact());
             }
             members.sort();
             members.dedup();

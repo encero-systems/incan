@@ -1,7 +1,8 @@
 //! Project the argument ownership settled by the frontend onto actual authored call targets.
 use super::{bir, shared_reads};
 use incan_semantics_core::{
-    CanonicalSymbolId, SymbolOrigin, decode_incan_symbol_identity, encode_incan_symbol_identity,
+    CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, decode_incan_symbol_identity,
+    encode_incan_symbol_identity,
     semantic_digest::{DigestError, semantic_digest},
     stable_identity::StableDeclarationId,
 };
@@ -48,8 +49,8 @@ impl From<SettledCallError> for String {
     }
 }
 
-/// Exact checked targets, indexed once for an activation. A stable locator collision keeps the physical
-/// identity of each candidate so moving an ambiguous declaration can only cause a cache miss.
+/// Exact checked targets, indexed once for an activation. When method names collide, their checked signatures can
+/// distinguish them across edits. Targets still ambiguous after signature selection retain their physical identities.
 pub struct SettledCallInputs {
     by_owner: HashMap<CanonicalSymbolId, String>,
     contracts: BTreeMap<String, String>,
@@ -61,16 +62,18 @@ impl SettledCallInputs {
     /// ownership and mutability. Bodies whose locators collide are keyed by their physical identity instead, and a key
     /// left with two different digests is ambiguous.
     pub fn from_modules(modules: &[bir::BodyIrModule]) -> Result<Self, SettledCallError> {
-        Self::with_loaf_suppliers(modules, &[], &HashSet::new(), &HashSet::new())
+        Self::with_loaf_suppliers(modules, &[], &HashSet::new(), &HashSet::new(), |_| None)
     }
 
     /// Index the authored unit and the exact Loaf declarations its call overlaps or retained call witnesses read.
     /// The imported declaration frame publishes the same parameters that native argument lowering consumes.
-    pub fn with_loaf_suppliers(
+    /// `source_identity` supplies the declaring checker's signature when authored methods share a locator.
+    pub fn with_loaf_suppliers<'a>(
         modules: &[bir::BodyIrModule],
         providers: &[bir::BodyIrModule],
         demanded: &HashSet<&CanonicalSymbolId>,
         retained: &HashSet<&str>,
+        source_identity: impl Fn(&CanonicalSymbolId) -> Option<&'a StableDeclarationId>,
     ) -> Result<Self, SettledCallError> {
         let authored = modules.iter().flat_map(|module| {
             module
@@ -127,9 +130,18 @@ impl SettledCallInputs {
         let mut ambiguous = BTreeSet::new();
         for (name, targets) in entries {
             let multiple = targets.len() > 1;
+            let mut signatures = if multiple {
+                signed_method_keys(&targets, &source_identity)
+            } else {
+                Vec::new()
+            }
+            .into_iter();
             for (id, digest) in targets {
                 let key = if multiple {
-                    encode_incan_symbol_identity(&id)
+                    signatures
+                        .next()
+                        .flatten()
+                        .unwrap_or_else(|| encode_incan_symbol_identity(&id))
                 } else {
                     name.clone()
                 };
@@ -207,6 +219,32 @@ impl SettledCallInputs {
         }
         result.into_iter().collect()
     }
+}
+
+/// Give each collided method the declaration key its source checker published, when that key names exactly one target.
+/// A duplicated signature leaves each matching slot unresolved so the caller still uses its exact physical witness.
+fn signed_method_keys<'a>(
+    targets: &BTreeSet<(CanonicalSymbolId, String)>,
+    source_identity: &impl Fn(&CanonicalSymbolId) -> Option<&'a StableDeclarationId>,
+) -> Vec<Option<String>> {
+    let mut unique = BTreeMap::<&StableDeclarationId, Option<usize>>::new();
+    for (index, (id, _)) in targets.iter().enumerate() {
+        if id.kind == SemanticSourceTargetKind::Method
+            && let Some(identity) = source_identity(id).filter(|identity| identity.signature.is_some())
+        {
+            unique
+                .entry(identity)
+                .and_modify(|ordinal| *ordinal = None)
+                .or_insert(Some(index));
+        }
+    }
+    let mut keys = vec![None; targets.len()];
+    for (identity, ordinal) in unique {
+        if let Some(ordinal) = ordinal {
+            keys[ordinal] = Some(identity.render_compact());
+        }
+    }
+    keys
 }
 
 /// Keep ordinary declarations independent of edited coordinates, with the established collision fallback.

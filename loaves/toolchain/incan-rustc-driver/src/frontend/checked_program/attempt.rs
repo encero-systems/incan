@@ -881,8 +881,22 @@ fn settle_call_reads(
         .filter(|target| incan_frontend::body_ir::SettledCallInputs::is_loaf_target(target))
         .collect();
     let (providers, own_bodies) = program.bodies.split_at_mut(program.loaf_modules);
-    let access =
-        incan_frontend::body_ir::SettledCallInputs::with_loaf_suppliers(own_bodies, providers, &demanded, &retained)?;
+    let access = incan_frontend::body_ir::SettledCallInputs::with_loaf_suppliers(
+        own_bodies,
+        providers,
+        &demanded,
+        &retained,
+        |id| {
+            let incan_semantics_core::SymbolOrigin::Module(module) = &id.origin else {
+                return None;
+            };
+            analysis
+                .type_info_for_module_path(module)?
+                .declarations
+                .source_identities
+                .get(id)
+        },
+    )?;
     let mut changed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (previous, lowered) in previous.into_iter().zip(own_bodies) {
         let Some((source, replayed, reads)) = previous else {

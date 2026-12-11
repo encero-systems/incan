@@ -249,11 +249,11 @@ impl TypeChecker {
                 let dispatch = self.method_dispatch_substituting_call_site_self(dispatch, receiver_ty);
                 self.type_info
                     .record_resolved_method_call(call_site_span, method, dispatch);
-                if let Some(lookup) = self.method_lookup(receiver_ty, candidates)
-                    && let Some(call) = self.type_info.calls.resolved_method_calls.get_mut(&call_site_span)
-                {
-                    call.lookup = Some(std::sync::Arc::new(lookup));
-                }
+                self.retain_method_lookup(
+                    call_site_span,
+                    receiver_ty,
+                    candidates.iter().map(|candidate| &candidate.info),
+                );
                 let (params, _) = self.method_types_substituting_call_site_self(&candidate.info, receiver_ty);
                 self.type_info
                     .record_call_site_callable_params_for_dispatch(call_site_span, &params);
@@ -276,22 +276,26 @@ impl TypeChecker {
         Some(ResolvedType::Unknown)
     }
 
-    /// Preserve source declaration identities from the actual candidate list, before match scoring discarded siblings.
-    fn method_lookup(
-        &self,
+    /// Preserve the source receiver and every candidate enumerated before matching discarded any of them.
+    fn retain_method_lookup<'a>(
+        &mut self,
+        span: Span,
         receiver: &ResolvedType,
-        candidates: &[MethodCandidate],
-    ) -> Option<crate::typechecker::type_info::MethodLookup> {
+        candidates: impl Iterator<Item = &'a MethodInfo>,
+    ) {
         let name = match receiver {
             ResolvedType::Named(name) | ResolvedType::Generic(name, _) => name,
-            _ => return None,
+            _ => return,
         };
-        let receiver = self.symbols.module_type_identity(name)?.clone();
-        let candidates = candidates
-            .iter()
-            .map(|value| value.info.identity.clone())
-            .collect::<Option<Vec<_>>>()?;
-        Some(crate::typechecker::type_info::MethodLookup { receiver, candidates })
+        if let Some(receiver) = self.symbols.module_type_identity(name)
+            && let Some(candidates) = candidates.map(|info| info.identity.clone()).collect::<Option<Vec<_>>>()
+            && let Some(call) = self.type_info.calls.resolved_method_calls.get_mut(&span)
+        {
+            call.lookup = Some(std::sync::Arc::new(crate::typechecker::type_info::MethodLookup {
+                receiver: receiver.clone(),
+                candidates,
+            }));
+        }
     }
 
     /// Authenticate a builtin receiver or the exact standard trait declaration its registered interface names. A
@@ -545,6 +549,7 @@ impl TypeChecker {
         let dispatch = self.method_dispatch_substituting_call_site_self(dispatch, call.receiver_ty);
         self.type_info
             .record_resolved_method_call(call.span, call.method, dispatch);
+        self.retain_method_lookup(call.span, call.receiver_ty, std::iter::once(&candidate.info));
         let (params, _) = self.method_types_substituting_call_site_self(&candidate.info, call.receiver_ty);
         self.type_info
             .record_call_site_callable_params_for_dispatch(call.span, &params);

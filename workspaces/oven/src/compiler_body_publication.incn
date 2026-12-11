@@ -39,7 +39,7 @@ from pub::internal_models.executable_body_wire import prepare_executable_owner_r
 from compiler_executable_scopes import ExecutableScopeInputs, stage_executable_scopes
 from pub::internal_models.executable_scope import executable_scope_key
 from compiler_namespace_layouts import stage_namespace_layout
-from pub::internal_models.overload_members import MethodLookup, MethodReads
+from pub::internal_models.overload_members import MethodLookup, MethodReads, OVERLOAD_MEMBERS, method_member_request
 from compiler_method_lookups import method_inputs
 pub from compiler_captured_sources import (
     CapturedPosition,
@@ -998,6 +998,11 @@ def lowering_witnesses(
 
                         source.add(encoded, value)
                         signatures.append(input)
+                # The selected Body IR already witnesses method membership. Like fresh lowering, keep that
+                # checker input on the Body IR edge and publish only scalar signature reads beside it.
+                ReadWitness.Members(_, request, _, _) =>
+                    if request.key.family != OVERLOAD_MEMBERS or request != method_member_request(request.key):
+                        return Err("retained lowering owner has an unsupported membership witness")
                 ReadWitness.Absent(missing) if missing.request.key.family == RUST_SLOT => pass
                 _ => return Err("retained lowering owner has an unsupported checker witness")
         if not carried:
