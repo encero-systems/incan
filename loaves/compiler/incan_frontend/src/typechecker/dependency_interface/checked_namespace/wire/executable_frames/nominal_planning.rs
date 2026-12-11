@@ -35,7 +35,15 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames
+    let version = if frames.iter().any(|frame| {
+        frame
+            .demands
+            .collection_calls
+            .iter()
+            .any(|call| matches!(call.kind, CollectionCallKind::CarrierWrite { .. }))
+    }) {
+        NominalFrameVersion::CarrierWrite
+    } else if frames
         .iter()
         .any(|frame| frame.demands.runtime_calls.iter().any(|call| call.local.is_some()))
     {
@@ -307,6 +315,12 @@ fn restore_frame(row: Cell, version: NominalFrameVersion) -> Result<NominalFrame
 /// Nominal specialization can change types at published slots but preserves the authored slot count.
 fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<(), String> {
     let invalid = |slot| slot >= locals;
+    let invalid_operand = |operand: &internal_models_native::namespace_nominal_records::NativeOperandFacts| {
+        matches!(operand.value, CheckedTextInput::Local { slot, .. } if invalid(slot))
+            || matches!(operand.access, internal_models_native::namespace_nominal_records::CheckedOperandAccess::Index {
+                key: CheckedTextInput::Local { slot, .. }, ..
+            } if invalid(slot))
+    };
     if demands.runtime_calls.iter().any(|call| call.local.is_some_and(invalid))
         || demands
         .receiver_aliases
@@ -323,12 +337,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
         || demands.native_calls.iter().any(|call| {
             call.result.is_some_and(invalid)
                 || call.receiver.is_some_and(invalid)
-                || call.operands.iter().any(|operand| {
-                    matches!(operand.value, CheckedTextInput::Local { slot, .. } if invalid(slot))
-                        || matches!(operand.access, internal_models_native::namespace_nominal_records::CheckedOperandAccess::Index {
-                            key: CheckedTextInput::Local { slot, .. }, ..
-                        } if invalid(slot))
-                })
+                || call.operands.iter().any(invalid_operand)
         })
         || demands.collection_calls.iter().any(|call| {
             invalid(call.local)
@@ -348,6 +357,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(call.kind, CollectionCallKind::Concatenate { inputs } if
                     inputs.iter().any(|input| matches!(input, CheckedTextInput::Local { slot, .. } if invalid(*slot))))
                 || matches!(call.kind, CollectionCallKind::Compare { right, .. } if invalid(right))
+                || matches!(&call.kind, CollectionCallKind::CarrierWrite { payload, .. } if invalid_operand(payload))
                 || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
                     matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot)))
         })

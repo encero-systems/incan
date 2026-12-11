@@ -366,6 +366,16 @@ pub(crate) fn declare_collection_call(
             frame, call.local, read, intrinsics, span, externals,
         );
     }
+    if let CollectionCallKind::CarrierWrite {
+        fields,
+        variant,
+        payload,
+    } = &call.kind
+    {
+        return crate::frame_carrier_writes::declare_carrier_write(
+            frame, call.local, fields, *variant, payload, intrinsics, span, externals, effects,
+        );
+    }
     if let CollectionCallKind::Method(method) = &call.kind {
         return crate::frame_collection_methods::declare_collection_method(
             frame, call.local, method, intrinsics, span, externals,

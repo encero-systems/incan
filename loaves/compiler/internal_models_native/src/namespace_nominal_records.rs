@@ -53,6 +53,7 @@ const CLOSURE_CAPTURES_FRAME_VERSION: &[u8] = b"NSNT\x1b";
 const PROJECTED_READS_FRAME_VERSION: &[u8] = b"NSNT\x1c";
 const METHOD_ARGUMENTS_FRAME_VERSION: &[u8] = b"NSNT\x1d";
 const TYPED_RUNTIME_FRAME_VERSION: &[u8] = b"NSNT\x1e";
+const CARRIER_WRITE_FRAME_VERSION: &[u8] = b"NSNT\x1f";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -390,6 +391,15 @@ pub enum CollectionCallKind {
     },
     /// Materialize a checked Option or Result payload.
     CarrierRead(CarrierReadFacts),
+    /// Prepare a checked payload at the exact intrinsic carrier it initializes.
+    CarrierWrite {
+        /// Canonical field path of the destination relative to its checked local.
+        fields: Vec<FrameFieldRead>,
+        /// Checked intrinsic variant that receives the payload.
+        variant: CarrierWriteVariant,
+        /// Checked storage or literal evaluated for this payload.
+        payload: NativeOperandFacts,
+    },
     /// Compare a checked left slot and right slot without taking either operand.
     Compare {
         /// Closed right-operand slot.
@@ -406,6 +416,17 @@ pub enum CollectionCallKind {
     },
     /// Read the initialized frozen iterable into an owned vector before polling it.
     FrozenSnapshot,
+}
+
+/// Intrinsic variants whose checked construction can prepare an owned or borrowed payload.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CarrierWriteVariant {
+    /// A present Option value.
+    Some,
+    /// A successful Result value.
+    Ok,
+    /// A failed Result value.
+    Err,
 }
 
 /// One eager carrier read, preserving its receiver storage and optional fallback.
@@ -616,6 +637,8 @@ pub enum NominalFrameVersion {
     MethodArguments,
     /// Additionally admits runtime calls that read a checked local carrier.
     TypedRuntime,
+    /// Additionally admits exact checked Option and Result payload construction.
+    CarrierWrite,
 }
 
 impl NominalFrameVersion {
@@ -740,6 +763,11 @@ impl NominalFrameVersion {
     /// Whether a checked runtime effect can name the local that selects its exact ABI.
     pub fn has_typed_runtime(self) -> bool {
         self >= Self::TypedRuntime
+    }
+
+    /// Whether this row can name the payload to prepare for a checked carrier variant.
+    pub fn has_carrier_write(self) -> bool {
+        self >= Self::CarrierWrite
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
@@ -986,6 +1014,15 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked runtime carriers",
             )
         });
+        static CARRIER_WRITE_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::CarrierWrite));
+        static CARRIER_WRITE_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &CARRIER_WRITE_DESCRIPTIONS,
+                "namespace nominal frames with checked carrier payload construction",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -1014,6 +1051,7 @@ impl NominalFrameVersion {
             Self::ProjectedReads => (&PROJECTED_READS_DESCRIPTIONS, &PROJECTED_READS_READER),
             Self::MethodArguments => (&METHOD_ARGUMENTS_DESCRIPTIONS, &METHOD_ARGUMENTS_READER),
             Self::TypedRuntime => (&TYPED_RUNTIME_DESCRIPTIONS, &TYPED_RUNTIME_READER),
+            Self::CarrierWrite => (&CARRIER_WRITE_DESCRIPTIONS, &CARRIER_WRITE_READER),
         }
     }
 
@@ -1047,6 +1085,7 @@ impl NominalFrameVersion {
             Self::ProjectedReads => PROJECTED_READS_FRAME_VERSION,
             Self::MethodArguments => METHOD_ARGUMENTS_FRAME_VERSION,
             Self::TypedRuntime => TYPED_RUNTIME_FRAME_VERSION,
+            Self::CarrierWrite => CARRIER_WRITE_FRAME_VERSION,
         }
     }
 }
@@ -1067,7 +1106,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(TYPED_RUNTIME_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(CARRIER_WRITE_FRAME_VERSION) {
+        (NominalFrameVersion::CarrierWrite, row)
+    } else if let Some(row) = encoded.strip_prefix(TYPED_RUNTIME_FRAME_VERSION) {
         (NominalFrameVersion::TypedRuntime, row)
     } else if let Some(row) = encoded.strip_prefix(METHOD_ARGUMENTS_FRAME_VERSION) {
         (NominalFrameVersion::MethodArguments, row)

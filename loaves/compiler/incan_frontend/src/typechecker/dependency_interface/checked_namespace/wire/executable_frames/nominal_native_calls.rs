@@ -86,8 +86,8 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
     Ok(call)
 }
 
-/// Write a selected Rust argument without serializing its executable expression.
-fn project_native_operand(operand: &NativeOperandFacts, version: NominalFrameVersion) -> Cell {
+/// Write a checked boundary operand without serializing its executable expression.
+pub(super) fn project_native_operand(operand: &NativeOperandFacts, version: NominalFrameVersion) -> Cell {
     let mut fields = vec![
         operand.parameter.project(),
         collections::project_text_input(operand.value),
@@ -106,8 +106,8 @@ fn project_native_operand(operand: &NativeOperandFacts, version: NominalFrameVer
     Cell::Tuple(fields)
 }
 
-/// Read a native argument's checked slot, ownership, and canonical storage path.
-fn restore_native_operand(value: Cell, version: NominalFrameVersion) -> Result<NativeOperandFacts, String> {
+/// Read a checked boundary operand's slot, ownership, and canonical storage path.
+pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) -> Result<NativeOperandFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native operand".into());
     };

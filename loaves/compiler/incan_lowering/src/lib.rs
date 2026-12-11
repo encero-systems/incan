@@ -76,6 +76,7 @@ mod frame_argument_reads;
 mod frame_boundary_payloads;
 mod frame_capture_inputs;
 mod frame_carrier_methods;
+mod frame_carrier_writes;
 mod frame_clone_uses;
 mod frame_collection_methods;
 mod frame_collection_uses;

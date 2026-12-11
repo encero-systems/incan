@@ -38,27 +38,34 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let callback = "list<tuple<u64,u64,string,u64,u64>>";
     let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
     let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
-    let native_operands = if selected.has_operand_projections() {
-        concat!(
-            "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,",
-            "list<tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>,",
-            "tuple<u64,option<tuple<u64,option<u64>,boolean>>,boolean>>>>>",
-        )
+    let projected_operand = concat!(
+        "tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>,",
+        "tuple<u64,option<tuple<u64,option<u64>,boolean>>,boolean>>",
+    );
+    let operand = if selected.has_operand_projections() {
+        projected_operand
     } else {
-        concat!(
-            "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,",
-            "list<tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>>>>>",
-        )
+        "tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>>"
     };
+    let native_operands =
+        format!("list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,list<{operand}>>>");
     let list_effects = "list<tuple<u64,u64,u64,option<u64>>>,list<u64>";
     let list_field_effects = "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>>>,list<u64>";
     let collection_access = concat!(
         "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
         "list<tuple<tuple<u64,option<u64>,boolean>,option<tuple<u64,option<u64>,boolean>>>>>>,list<u64>",
     );
-    let method_access = concat!(
-        "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
-        "list<tuple<tuple<u64,option<u64>,boolean>,option<tuple<u64,option<u64>,boolean>>>>,option<string>>>,list<u64>",
+    let method_tail = if selected.has_carrier_write() {
+        format!(",option<{projected_operand}>")
+    } else {
+        String::new()
+    };
+    let method_access = format!(
+        concat!(
+            "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>,option<u64>,",
+            "list<tuple<tuple<u64,option<u64>,boolean>,option<tuple<u64,option<u64>,boolean>>>>,option<string>{}>>,list<u64>",
+        ),
+        method_tail,
     );
     let format_uses = "list<tuple<u64,u64,u64,list<tuple<string,string>>>>";
     let static_methods = "list<tuple<string,string,string,enum@b0e0f36c4c22,boolean,u64>>";
@@ -152,8 +159,10 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::ClosureCaptures
         | NominalFrameVersion::ProjectedReads
         | NominalFrameVersion::MethodArguments
-        | NominalFrameVersion::TypedRuntime => (
+        | NominalFrameVersion::TypedRuntime
+        | NominalFrameVersion::CarrierWrite => (
             match selected {
+                NominalFrameVersion::CarrierWrite => "incan.compiler.namespace-nominal-frames/31",
                 NominalFrameVersion::TypedRuntime => "incan.compiler.namespace-nominal-frames/30",
                 NominalFrameVersion::MethodArguments => "incan.compiler.namespace-nominal-frames/29",
                 NominalFrameVersion::ProjectedReads => "incan.compiler.namespace-nominal-frames/28",

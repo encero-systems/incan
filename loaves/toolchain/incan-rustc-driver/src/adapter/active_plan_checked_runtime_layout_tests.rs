@@ -63,6 +63,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    return bool(pos) and bool(amount) and bool(valid)\n\n",
         "pub def retain_snapshot(items: List[Snapshot]) -> Snapshot:\n",
         "    for owned_snapshot in items:\n        return owned_snapshot\n    return Snapshot(values=[])\n\n",
+        "pub def result_list(flags: List[bool]) -> Result[List[bool], str]:\n    return Ok(flags)\n\n",
+        "pub def option_list(texts: List[str]) -> Option[List[str]]:\n    return Some(texts)\n\n",
+        "pub def error_list(weights: List[float]) -> Result[int, List[float]]:\n    return Err(weights)\n\n",
         "pub def set_item(mut items: Dict[str, int], key: str, value: int) -> None:\n",
         "    items[key] = value\n\n",
         "pub def new_items(key: str) -> Dict[str, int]:\n",
@@ -207,6 +210,27 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         })
         .ok_or("fixture did not lower the integer-key method argument")?;
     assert!(tables.externals.contains(indexed_method_read));
+    for (source, element) in [
+        ("return Ok(flags)", incan_mir_plan_native::PlanType::Bool),
+        ("return Some(texts)", incan_mir_plan_native::PlanType::String),
+        ("return Err(weights)", incan_mir_plan_native::PlanType::Float),
+    ] {
+        let line = SOURCE
+            .lines()
+            .position(|line| line.contains(source))
+            .ok_or("missing carrier fixture")?;
+        let line = i64::try_from(line)? + 1;
+        let declaration = placed
+            .externals
+            .iter()
+            .find(|external| {
+                external.path == "[]::to_vec"
+                    && external.type_arguments == [element.clone()]
+                    && external.span.line == line
+            })
+            .ok_or_else(|| format!("{source} did not materialize the lent slice"))?;
+        assert!(tables.externals.contains(declaration));
+    }
     let guards: Vec<_> = placed
         .functions
         .iter()

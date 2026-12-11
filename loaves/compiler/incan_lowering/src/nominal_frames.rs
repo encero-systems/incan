@@ -237,6 +237,9 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             if let Some(read) = crate::frame_carrier_methods::checked_carrier_read(statement) {
                 visit(DeclaredFrameInput::Collection(read), start);
             }
+            if let Some(write) = crate::frame_carrier_writes::checked_carrier_write(statement) {
+                visit(DeclaredFrameInput::Collection(write), start);
+            }
             if let Some(comparison) = crate::frame_comparisons::checked_comparison(body, statement) {
                 visit(DeclaredFrameInput::Collection(comparison), start);
             }

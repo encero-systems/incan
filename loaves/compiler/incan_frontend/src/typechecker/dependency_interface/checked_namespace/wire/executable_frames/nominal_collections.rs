@@ -4,12 +4,12 @@ use incan_lang::lang::surface::{dict_methods, list_methods, set_methods};
 use incan_semantics_core::body_ir::FormatStyle;
 use incan_semantics_core::encode_incan_symbol_identity;
 use internal_models_native::namespace_nominal_records::{
-    CarrierReadFacts, CheckedCollectionMethod, CheckedComparison, CheckedSequenceBuiltin, CheckedSequenceRead,
-    CheckedTextInput, CollectionCallFacts, CollectionCallKind, CollectionMethodFacts, ExternalUseOrder, FrameFieldRead,
-    FrameFormatFacts, NominalFrameVersion, OwnedCloneFacts, OwnedCloneKind,
+    CarrierReadFacts, CarrierWriteVariant, CheckedCollectionMethod, CheckedComparison, CheckedSequenceBuiltin,
+    CheckedSequenceRead, CheckedTextInput, CollectionCallFacts, CollectionCallKind, CollectionMethodFacts,
+    ExternalUseOrder, FrameFieldRead, FrameFormatFacts, NominalFrameVersion, OwnedCloneFacts, OwnedCloneKind,
 };
 
-use super::{Cell, Project, restore_identity};
+use super::{Cell, Project, native_calls, restore_identity};
 
 /// Encode which independently stored declaration follows in checked evaluation order.
 pub(super) fn project_external_order(order: &ExternalUseOrder) -> Cell {
@@ -87,6 +87,11 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             operation: CheckedSequenceRead::BorrowElement { mutable, .. },
             ..
         } => 33 + usize::from(mutable),
+        CollectionCallKind::CarrierWrite { variant, .. } => match variant {
+            CarrierWriteVariant::Some => 35,
+            CarrierWriteVariant::Ok => 36,
+            CarrierWriteVariant::Err => 37,
+        },
     };
     let mut row = vec![
         tag.project(),
@@ -104,7 +109,8 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::BorrowedCursor { fields, .. }
             | CollectionCallKind::Read { fields, .. }
             | CollectionCallKind::WriteIndex { fields, .. }
-            | CollectionCallKind::SequenceBuiltin { fields, .. } => fields.as_slice(),
+            | CollectionCallKind::SequenceBuiltin { fields, .. }
+            | CollectionCallKind::CarrierWrite { fields, .. } => fields.as_slice(),
             CollectionCallKind::Method(method) => method.fields.as_slice(),
             CollectionCallKind::CarrierRead(read) => read.fields.as_slice(),
             _ => &[],
@@ -164,6 +170,15 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         };
         row.push(name.project());
     }
+    if version.has_carrier_write() {
+        let payload = match &call.kind {
+            CollectionCallKind::CarrierWrite { payload, .. } => {
+                Cell::Some(Box::new(native_calls::project_native_operand(payload, version)))
+            }
+            _ => Cell::None,
+        };
+        row.push(payload);
+    }
     Cell::Tuple(row)
 }
 
@@ -174,6 +189,15 @@ pub(super) fn restore_collection_call(
 ) -> Result<CollectionCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace list operation".into());
+    };
+    let mut payload = if version.has_carrier_write() {
+        match fields.pop().ok_or("missing namespace carrier write field")? {
+            Cell::None => None,
+            Cell::Some(value) => Some(native_calls::restore_native_operand(*value, version)?),
+            _ => return Err("invalid namespace carrier write field".into()),
+        }
+    } else {
+        None
     };
     let mut method = if version.has_selected_effects() {
         Option::<String>::restore(fields.pop().ok_or("missing namespace method selector")?)?
@@ -341,6 +365,21 @@ pub(super) fn restore_collection_call(
                 },
             }
         }
+        35..=37 if version.has_carrier_write() => {
+            let payload = payload.take().ok_or("missing namespace carrier write payload")?;
+            if payload.parameter != 0 {
+                return Err("namespace carrier write must select its sole payload".into());
+            }
+            CollectionCallKind::CarrierWrite {
+                fields: std::mem::take(&mut selectors),
+                variant: match tag {
+                    35 => CarrierWriteVariant::Some,
+                    36 => CarrierWriteVariant::Ok,
+                    _ => CarrierWriteVariant::Err,
+                },
+                payload,
+            }
+        }
         _ => return Err("unknown namespace list operation".into()),
     };
     if !selectors.is_empty() {
@@ -351,6 +390,9 @@ pub(super) fn restore_collection_call(
     }
     if !inputs.is_empty() {
         return Err("unexpected indexed collection write inputs".into());
+    }
+    if payload.is_some() {
+        return Err("unexpected namespace carrier write payload".into());
     }
     if method.is_some() {
         return Err("unexpected namespace collection method selector".into());
@@ -392,6 +434,7 @@ pub(super) fn restore_collection_call(
             | CollectionCallKind::Read { .. }
             | CollectionCallKind::Concatenate { .. }
             | CollectionCallKind::CarrierRead(_)
+            | CollectionCallKind::CarrierWrite { .. }
             | CollectionCallKind::Compare { .. }
             | CollectionCallKind::SequenceBuiltin { .. }
             | CollectionCallKind::FrozenSnapshot
