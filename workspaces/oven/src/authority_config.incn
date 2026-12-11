@@ -5,9 +5,12 @@ from std.fs import Path
 from home_paths import home
 
 
+pub const USER_CONFIG: str = "config.toml"
+
+
 pub def user_config() -> Result[Path, str]:
     """The current user's Oven-controlled configuration file."""
-    return Ok(home()?.joinpath("config.toml"))
+    return Ok(home()?.joinpath(USER_CONFIG))
 
 
 pub def organization_config() -> Option[Path]:
