@@ -2,16 +2,18 @@
 
 use std::sync::Arc;
 
-use incan_lowering::{CheckedDeclarationAttempt, PreparedOrdinaryFrames, RuntimeInputs, SourceInputs};
+use incan_lowering::{
+    CheckedDeclarationAttempt, PreparedOrdinaryFrames, RecordedLayouts, RuntimeInputs, SourceInputs, SpooledExecutables,
+};
 use incan_mir_plan_native::source_span;
 use incan_semantics_core::executable_representation::CompiledSurfaceBodies;
 
 use super::{CheckedUnit, PlanDependencies, StagedCheckedBodies, library_publication};
 use crate::adapter::{CheckedNativeInputs, CompilationSession};
 use crate::frontend::{
-    LoafNativeClosure, UnitCompiled, UnitKind, apply_runtime_requirements, checked_program, macro_externs,
-    prepare_native_executable_surface, prepare_runtime_layouts, prepare_runtime_requirements, publication_sources,
-    reached_names, report_uncovered_declarations,
+    LoafNativeClosure, LoafSurfaceFragments, UnitCompiled, UnitKind, apply_runtime_requirements, checked_program,
+    macro_externs, prepare_native_executable_surface, prepare_runtime_layouts, prepare_runtime_requirements,
+    publication_sources, reached_names, report_uncovered_declarations,
 };
 use crate::library_exports::{FacadeDeclarations, resolve_facades};
 use crate::native_declarations::CallableDeclarations;
@@ -27,6 +29,36 @@ impl CheckedUnit<'_> {
             (Some(pages), Some(output)) => pages.prepare_layouts(program, &self.project_root, output)?,
             _ => Arc::default(),
         };
+        let file = program
+            .files
+            .get(program.entry)
+            .ok_or("selected Body IR entry source is missing")?
+            .clone();
+        let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file.clone());
+        prepare_runtime_layouts(program, layouts)?;
+        let fragments = prepare_native_executable_surface(program)?;
+        let spool = StagedCheckedBodies::issue(
+            self.output,
+            Arc::make_mut(&mut recorded),
+            program.modules[program.own..].iter_mut(),
+        )?;
+        self.compile_leased_native_trial(
+            arguments,
+            recorded,
+            spool.as_ref().map(|spool| spool.reader.as_ref()),
+            fragments,
+        )
+    }
+
+    /// Prepare rustc's declarations from either process's checked leases, then lower exclusively on body demand.
+    pub(super) fn compile_leased_native_trial(
+        mut self,
+        arguments: &[String],
+        mut recorded: Arc<RecordedLayouts>,
+        spool: Option<&SpooledExecutables<std::fs::File>>,
+        mut fragments: Option<LoafSurfaceFragments>,
+    ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
+        let program = &mut self.program;
         if self.native_products.is_some() {
             Arc::make_mut(&mut recorded).select_dependencies(Arc::new(PlanDependencies {
                 loaves: Arc::clone(&program.dependencies.loaves),
@@ -38,17 +70,9 @@ impl CheckedUnit<'_> {
             .get(program.entry)
             .ok_or("selected Body IR entry source is missing")?
             .clone();
-        let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file.clone());
-        prepare_runtime_layouts(program, layouts)?;
-        let mut fragments = prepare_native_executable_surface(program)?;
         let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
             Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
         });
-        let spool = StagedCheckedBodies::issue(
-            self.output,
-            Arc::make_mut(&mut recorded),
-            program.modules[program.own..].iter_mut(),
-        )?;
         let kind = self.kind.as_str();
         let selected = SourceInputs {
             sources: program.sources.clone(),
@@ -109,8 +133,8 @@ impl CheckedUnit<'_> {
                         &sources,
                         CompiledSurfaceBodies {
                             modules: &program.modules[program.own..],
-                            archived: &|body| match &spool {
-                                Some(spool) => spool.reader.encoded_callable(body),
+                            archived: &|body| match spool {
+                                Some(spool) => spool.encoded_callable(body),
                                 None => Ok(None),
                             },
                         },
