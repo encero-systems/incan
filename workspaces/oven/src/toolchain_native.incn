@@ -36,6 +36,8 @@ from unit_reading import read_unit
 from unit_transport import read_unit_document
 from unit_freshness import published_artifact_files, record, unit_key
 from codegen import compiled_arguments
+from compiler_worker import macro_handoff_status
+from native_macro_handoff import retire_native_macro_worker
 from native_driver_facts import retain_release_driver_facts
 from error_text import json_result
 from toolchain_support_plan import support_facets, support_runtime
@@ -103,7 +105,7 @@ def publish_prepared(arguments: list[str]) -> Result[None, str]:
 
     1. Read the exact compiler unit and select its metadata-only emission mode when requested.
     2. Retain its identity before compilation or refuse input changes after compilation.
-    3. Record completed native payloads, or publish a separately proved graph from the shared checked export.
+    3. Complete any native handoff and record its products, or publish a graph from the checked export.
     """
     # 1. The script supplies the same prepared inputs the compiler consumes, including checked source interfaces.
     if (
@@ -145,6 +147,16 @@ def publish_prepared(arguments: list[str]) -> Result[None, str]:
         if publish_prepared_graph(unit, toolchain, directory, graph)? is None:
             return Err("native publication changed while exporting its graph")
         return Ok(None)
+    packet = directory.joinpath(f"lib{native_crate_name(unit.package)}.rustc-handoff")
+    if packet.is_file():
+        compiled = macro_handoff_status(toolchain, packet)
+        retire_native_macro_worker()
+        match compiled?:
+            Some(0) => pass
+            Some(code) => return Err(f"prepared native compiler exited {code}")
+            None => return Err("a prepared native macro handoff has no selected reach")
+        if unit_key(unit, toolchain)?.digest != key.digest:
+            return Err("prepared unit inputs changed while compiling")
     # Checking-only interfaces have no native library; their emission mode already distinguishes their identity.
     outputs = [artifact for artifact in published_artifact_files(directory, unit.package)? if artifact.is_file()]
     if len(outputs) == 0:

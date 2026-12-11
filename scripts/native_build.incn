@@ -468,7 +468,8 @@ def build_standard_package(
     prepared = prepare_standard_package(context, helper, package, profile, admitted, phase_prefix)?
     name = prepared.name
     require_native_step(context, prepared.child)?
-    complete_standard_package(context, helper, prepared)?
+    require_native_step(context, standard_publication(context, helper, prepared))?
+    select_standard_package(prepared)?
     readmit_build_home(context, helper, f"{prepared.child.name}-readmit")?
     return append_standard_packages(admitted, [name])
 
@@ -522,13 +523,8 @@ def prepare_standard_package(
     )
 
 
-def complete_standard_package(
-    context: NativeContext,
-    helper: Path,
-    package: PreparedStandardPackage,
-) -> Result[None, str]:
-    """Publish a compiled standard unit and its graph before the enclosing wave admits them."""
-    publish(context, helper, package.unit, package.staged, false, f"{package.child.name}-publish")?
+def select_standard_package(package: PreparedStandardPackage) -> Result[None, str]:
+    """Select a completed standard unit and its graph before the enclosing wave admits them."""
     require_requested_codegraph(package.requested_graph, package.staged, package.name)?
     output = package.parent.joinpath(package.profile)
     replace_directory(package.temporary, output)?
@@ -548,19 +544,30 @@ def build_standard_wave(
     """
     Build one dependency-ready wave under a single installation admission.
 
-    1. Prepare every member against the preceding wave, then compile them within the available capacity.
-    2. Publish in declaration order. Admit the whole wave before adding it to the next wave's dependency roster.
+    1. Prepare every member against the preceding wave. Settle lowering and native handoffs within the capacity.
+    2. Select the completed outputs in declaration order, then admit them together for the next wave.
     """
     # 1. Every member reads the same admitted dependencies.
     mut prepared: list[PreparedStandardPackage] = []
     for package in packages:
         prepared.append(prepare_standard_package(context, helper, package, profile, admitted, phase_prefix)?)
     run_standard_compiles(context, prepared, profile, phase_prefix)?
+    mut completed: set[str] = set()
+    mut deferred: list[ReservedStep] = []
+    for package in prepared:
+        if package.staged.joinpath(f"lib{package.name}.rustc-handoff").is_file():
+            publication = standard_publication(context, helper, package)
+            deferred.append(ReservedStep(child=publication, reservation=STANDARD_RESERVATION_BYTES))
+            completed.add(package.name)
+    if len(deferred) > 0:
+        require_reserved_success(context, deferred)?
 
     # 2. A partial publication never reaches the next wave's admission or dependency roster.
     names = [package.name for package in prepared]
     for package in prepared:
-        complete_standard_package(context, helper, package)?
+        if package.name not in completed:
+            require_native_step(context, standard_publication(context, helper, package))?
+        select_standard_package(package)?
     readmit_build_home(context, helper, f"{prepared[0].child.name}-wave-readmit")?
     return append_standard_packages(admitted, names)
 
@@ -650,29 +657,17 @@ def identify(context: NativeContext, helper: Path, unit: Path, metadata_only: bo
     )
 
 
-def publish(
-    context: NativeContext,
-    helper: Path,
-    unit: Path,
-    directory: Path,
-    metadata_only: bool,
-    phase: str,
-) -> Result[None, str]:
-    """Publish one completed unit under the identity retained before compilation."""
-    mut environment = common_environment(context)
-    if metadata_only:
-        environment["SELFBUILD_METADATA_ONLY"] = "1"
-    return require_native_step(
+def standard_publication(context: NativeContext, helper: Path, package: PreparedStandardPackage) -> Step:
+    """Settle a pending native handoff and publish the private unit under its pre-compilation identity."""
+    phase = f"{package.child.name}-publish"
+    return step(
         context,
-        step(
-            context,
-            phase,
-            helper.0,
-            [context.repo.0, "publish", unit.0, directory.0],
-            environment,
-            context.repo,
-            context.evidence.joinpath(f"{phase}.log"),
-        ),
+        phase,
+        helper.0,
+        [context.repo.0, "publish", package.unit.0, package.staged.0],
+        common_environment(context),
+        context.repo,
+        context.evidence.joinpath(f"{phase}.log"),
     )
 
 

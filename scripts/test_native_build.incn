@@ -29,7 +29,12 @@ when "--unit"
   if package == "compression" && File.file?(File.join(ENV.fetch("DEV8_LANE"), "refuse-compile"))
     abort "recording driver refused compression"
   end
-  File.write(ARGV.fetch(3), package)
+  output = ARGV.fetch(3)
+  if %w[codecs data].include?(package) && File.file?(File.join(ENV.fetch("DEV8_LANE"), "defer-native"))
+    File.write(output.delete_suffix(".rlib") + ".rustc-handoff", package)
+  else
+    File.write(output, package)
+  end
 when "--readmit"
   exit 0
 else
@@ -41,6 +46,10 @@ else
     refuse = File.join(ENV.fetch("DEV8_LANE"), "refuse-publish")
     if unit == "compression" && File.file?(refuse)
       abort "recording helper refused compression publication"
+    end
+    packet = File.join(ARGV.fetch(3), "lib#{unit}.rustc-handoff")
+    if File.file?(packet)
+      File.rename(packet, File.join(ARGV.fetch(3), "lib#{unit}.rlib"))
     end
     exit 0
   else
@@ -124,15 +133,16 @@ def verify_candidate_release_wave() -> Result[None, str]:
     assert status.success(), "the recording native helper must be executable"
 
     pair_bytes = 2 * STANDARD_RESERVATION_BYTES
-    for name, jobs, memory, opening, refusal in [
-        ("two-slots", 2, pair_bytes, 2, ""),
-        ("three-slots", 3, 3 * STANDARD_RESERVATION_BYTES, 3, ""),
-        ("serial", 1, pair_bytes, 1, ""),
-        ("memory", 2, pair_bytes - 1, 1, ""),
-        ("compile-refused", 2, pair_bytes, 2, "compile"),
-        ("publication-refused", 2, pair_bytes, 2, "publish"),
+    for name, jobs, memory, opening, refusal, deferred in [
+        ("two-slots", 2, pair_bytes, 2, "", false),
+        ("three-slots", 3, 3 * STANDARD_RESERVATION_BYTES, 3, "", false),
+        ("serial", 1, pair_bytes, 1, "", false),
+        ("memory", 2, pair_bytes - 1, 1, "", false),
+        ("compile-refused", 2, pair_bytes, 2, "compile", false),
+        ("publication-refused", 2, pair_bytes, 2, "publish", false),
+        ("deferred-native-wave", 2, pair_bytes, 2, "", true),
     ]:
-        verify_candidate_wave_control(root.joinpath(name), sources, driver, jobs, memory, opening, refusal)?
+        verify_candidate_wave_control(root.joinpath(name), sources, driver, jobs, memory, opening, refusal, deferred)?
     return Ok(None)
 
 
@@ -144,6 +154,7 @@ def verify_candidate_wave_control(
     memory: int,
     opening: int,
     refusal: str,
+    deferred: bool,
 ) -> Result[None, str]:
     """Run one isolated build and compare the actual scheduler trace with the published products."""
     home = lane.joinpath("home")
@@ -154,6 +165,8 @@ def verify_candidate_wave_control(
     write(toolchain.joinpath("toolchain.json"), text)?
     if refusal != "":
         io_result(lane.joinpath(f"refuse-{refusal}").write_bytes(b"refuse"))?
+    if deferred:
+        write(lane.joinpath("defer-native"), "defer")?
     trace_dir = lane.joinpath("trace")
     trace = ReleaseTrace.open(trace_dir)?
     evidence = lane.joinpath("evidence")
@@ -171,7 +184,7 @@ def verify_candidate_wave_control(
         timeout_seconds=60,
         trace=Some(trace),
     )
-    check_seed_evidence = opening == 2 and refusal == ""
+    check_seed_evidence = opening == 2 and refusal == "" and not deferred
     if check_seed_evidence:
         build_standard_packages(context, driver, "", [StandardProfile.Release])?
     match build_standard_packages(context, driver, "candidate-", [StandardProfile.Release]):
@@ -216,7 +229,10 @@ def verify_candidate_wave_control(
     begins, compile_events = candidate_wave_trace(trace_dir, watched, compiles)?
     mut expected = prepared + compiles
     if refusal == "":
-        expected += published + next_wave
+        completion_order = match deferred:
+            true => [published[0], published[2], published[1]]
+            false => published
+        expected += completion_order + next_wave
     elif refusal == "publish":
         expected += published[:2]
     assert begins == expected, "candidate Release starts: " + ", ".join(begins)
