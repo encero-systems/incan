@@ -7,7 +7,7 @@
 
 from std import db
 from std.data import (
-    BatchLimits, Change, DataCause, DataError, RecordSet, RecordSource, RecordStream, ResumePosition,
+    BatchLimits, Change, DataCause, DataError, RecordSet, RecordSource, ResumePosition,
     SourceCapabilities, SourceStatus, SourceStep,
 )
 from std.datetime.runtime import Duration
@@ -52,6 +52,12 @@ def main() -> Result[None, str]:
     assert batch.record_count == 2
     assert not batch.records[0].ends_transaction and batch.records[1].ends_transaction
     assert batch.records[0].transaction == batch.records[1].transaction
+    saved_within_group = batch.records[0].position.clone()
+    mut remainder = table.changes(saved_within_group)
+    match remainder.poll().map_err((error) => error.message())?.value:
+        Some(event) =>
+            assert event.ends_transaction and event.position == batch.records[1].position
+        None => return Err("a saved position inside a transaction lost its remaining item")
     saved = batch.records[1].position.clone()
     json = saved.to_json().map_err((error) => error.message())?
     restored = ResumePosition.from_json(json).map_err((error) => error.message())?
@@ -87,47 +93,50 @@ class Interrupted with RecordSource[int]:
 
     pulled: bool = false
 
+    def replay(self) -> Result[Self, DataError]:
+        """Start at the original position for each finite reader."""
+        return Ok(Interrupted())
+
     def pull(mut self, remaining: int) -> Result[SourceStep[int], DataError]:
         """Keep the first item unread until its allowance fits, then fail on the following request."""
         if self.pulled:
             return Err(DataError.Source(DataCause(code="closed", operation="pull", object="fixture")))
-        if remaining < 1:
+        if remaining < 2:
             return Ok(SourceStep(status=SourceStatus.NeedsBytes))
         self.pulled = true
         position = ResumePosition(source="fixture", revision=1, base=1, event=0)
-        return Ok(SourceStep(status=SourceStatus.Item, value=Some(7), examined=1, bytes=1, position=Some(position)))
+        return Ok(SourceStep(status=SourceStatus.Item, value=Some(7), examined=1, bytes=2, position=Some(position)))
 
 
 def assert_partial_batch() -> Result[None, str]:
     """Return items already delivered by a source together with their position before reporting the next failure."""
-    mut stream: RecordStream[int, Interrupted] = RecordStream.from_source(
-        Interrupted(), SourceCapabilities(replayable=false, resumable=true, order="position"),
+    records: RecordSet[int, Interrupted] = RecordSet.from_source(
+        Interrupted(), SourceCapabilities(replayable=true, resumable=true, order="position"),
     )
-    batch, waiting = stream.poll_batch(BatchLimits(records=2, bytes=2)).map_err((error) => error.message())?
-    assert not waiting
-    match batch:
+    mut tiny = records.batches(BatchLimits(records=1, bytes=1)).map_err((error) => error.message())?
+    match tiny.__next__():
+        Err(DataError.Limit(_)) => pass
+        _ => return Err("a non-fitting record did not return a limit")
+    mut reader = records.batches(BatchLimits(records=2, bytes=2)).map_err((error) => error.message())?
+    match reader.__next__().map_err((error) => error.message())?:
         Some(found) =>
-            assert found.records == [7] and found.position == stream.position()
+            assert found.records == [7] and found.decoded_bytes == 2
+            assert found.position == Some(ResumePosition(source="fixture", revision=1, base=1, event=0))
         None => return Err("a source error discarded the completed batch item")
-    match stream.poll():
+    match reader.__next__():
         Err(DataError.Source(cause)) => assert cause.code == "closed"
         _ => return Err("a source error was lost after delivering the partial batch")
     return Ok(None)
 
 
 def assert_scan[S with RecordSource[Page]](records: RecordSet[Page, S]) -> Result[None, str]:
-    """Require byte refusal and replay through separately leased ordered traversals."""
+    """Replay through separately acquired ordered traversals of the same retained snapshot."""
     assert records.capabilities().replayable
-    mut tiny = records.batches(BatchLimits(records=1, bytes=1)).map_err((error) => error.message())?
-    match tiny.__next__():
-        Err(DataError.Limit(_)) => pass
-        _ => return Err("a non-fitting record did not return a limit")
     for _ in range(2):
-        mut batches = records.batches(BatchLimits(records=1, bytes=8192)).map_err((error) => error.message())?
+        mut reader = records.records().map_err((error) => error.message())?
         mut numbers: list[int] = []
-        while let Some(batch) = batches.__next__().map_err((error) => error.message())?:
-            assert batch.record_count == 1 and batch.decoded_bytes > 0 and batch.decoded_bytes <= 8192
-            numbers.append(batch.records[0].number)
+        while let Some(record) = reader.__next__().map_err((error) => error.message())?:
+            numbers.append(record.number)
         assert sorted(numbers) == [1, 2]
     return Ok(None)
 
