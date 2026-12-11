@@ -133,6 +133,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def guarded_slot() -> int:\n    return SLOT_VALUE\n",
         "\npub def selected_snapshot(value: Option[Snapshot]) -> Snapshot:\n",
         "    return value.unwrap_or(Snapshot(values=[]))\n",
+        "pub def match_nested_snapshot(traced: Option[Snapshot], enabled: Option[int]) -> int:\n",
+        "    match (traced, enabled):\n        (Some(selected), Some(value)) => return len(selected.values) + value\n",
+        "        _ => return 0\n",
         "\npub def different(left: Snapshot, right: Snapshot) -> bool:\n    return left != right\n",
         "\npub def sort_values(values: List[int]) -> List[int]:\n    return sorted(values)\n",
         "\npub def sum_values(values: List[int]) -> int:\n    return sum(values)\n",
@@ -457,6 +460,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "own_generic(value)",
         "choose_snapshot(value)",
         "for owned_snapshot in items",
+        "match (traced, enabled)",
     ] {
         let line = SOURCE
             .lines()

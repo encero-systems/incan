@@ -98,31 +98,32 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
     }
 }
 
-/// Retain the checked local that the enum pattern initializes with a write carrying clone authority.
+/// Retain each nested binding that takes its own copy of a selected pattern payload.
 fn visit_payload_copies(body: &Body, pattern: &Pattern, start: usize, retain: &mut impl FnMut(OwnedCloneFacts)) {
     match pattern {
-        Pattern::Enum { fields, .. } | Pattern::Result { fields, .. } | Pattern::UnionMember { fields, .. } => {
-            for field in fields {
-                if let Pattern::Var(binding) = field {
-                    let local = binding.local.index();
-                    if matches!(binding.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
-                        && can_own_payload(body, local)
-                    {
-                        retain(OwnedCloneFacts {
-                            local,
-                            fields: Vec::new(),
-                            kind: OwnedCloneKind::Pattern,
-                            start,
-                        });
-                    }
-                } else {
-                    visit_payload_copies(body, field, start, retain);
-                }
+        Pattern::Var(binding) => {
+            let local = binding.local.index();
+            if matches!(binding.fact, OwnershipFact::Clone | OwnershipFact::Borrow) && can_own_payload(body, local) {
+                retain(OwnedCloneFacts {
+                    local,
+                    fields: Vec::new(),
+                    kind: OwnedCloneKind::Pattern,
+                    start,
+                });
             }
         }
-        Pattern::Or(patterns) => {
-            for pattern in patterns {
-                visit_payload_copies(body, pattern, start, retain);
+        Pattern::Tuple(fields)
+        | Pattern::Enum { fields, .. }
+        | Pattern::Result { fields, .. }
+        | Pattern::UnionMember { fields, .. }
+        | Pattern::Or(fields) => {
+            for field in fields {
+                visit_payload_copies(body, field, start, retain);
+            }
+        }
+        Pattern::Nominal { fields, .. } => {
+            for (_, field) in fields {
+                visit_payload_copies(body, field, start, retain);
             }
         }
         _ => {}
