@@ -129,7 +129,7 @@ model Marked:
     files: set[str] = set()
     pages: set[str] = set()
     payloads: set[str] = set()
-    logical: dict[str, set[int]] = {}
+    logical: set[tuple[str, int]] = set()
     holders: list[HistoryHolder] = []
 
 
@@ -333,9 +333,7 @@ def mark_snapshot(
     marked.roots.add(token)
     marked.files.add(manifest_path(view.root, view.generation, view.digest).value)
     if view.view in view.histories.as_ref():
-        if view.view not in marked.logical:
-            marked.logical[view.view] = set()
-        marked.logical[view.view].add(current_revision(view))
+        marked.logical.add((view.view, current_revision(view)))
     parent = layer_parent(view)
     if parent != "":
         base = admit_manifest(view.root, view.generation, view.digest, parent, Some(view))?
@@ -375,7 +373,7 @@ def mark_snapshot(
 def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed, StoreError]:
     """Unlink only unmarked immutable layouts after descriptor expiry; deletion errors preserve an honest failure."""
     mut result = Reclaimed()
-    mut removed: dict[str, set[int]] = {}
+    mut removed: set[tuple[str, int]] = set()
     for name in ["snapshots", "indexes", "segments"]:
         directory = root.joinpath(name)
         if not directory.is_dir():
@@ -400,14 +398,13 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
             result.files += 1
             result.bytes += size
         sync_directory(directory)?
-    for name in sorted([name for name in removed.keys()]):
-        for revision in sorted([revision for revision in removed[name]]):
-            result.revisions.append(ReclaimedRevision(view=name, revision=revision))
+    for name, revision in sorted([item for item in removed]):
+        result.revisions.append(ReclaimedRevision(view=name, revision=revision))
     return Ok(result)
 
 
 def describe_removed_manifest(
-    root: Path, path: Path, live: dict[str, set[int]], mut removed: dict[str, set[int]],
+    root: Path, path: Path, live: set[tuple[str, int]], mut removed: set[tuple[str, int]],
 ) -> Result[None, StoreError]:
     """Identify obsolete logical revisions without counting a physical rewrite of a protected revision."""
     fields = path.name().split(".")
@@ -421,12 +418,9 @@ def describe_removed_manifest(
         return Err(failure(StoreFailure.Integrity, path.value, "obsolete manifest does not match its name"))
     document = read_manifest(root, generation, digest, HOME_VIEW)?
     for name in document.histories.as_ref().keys():
-        revision = document.histories.as_ref()[name].head
-        if name in live and revision in live[name]:
-            continue
-        if name not in removed:
-            removed[name] = set()
-        removed[name].add(revision)
+        coordinate = (name, document.histories.as_ref()[name].head)
+        if coordinate not in live:
+            removed.add(coordinate)
     return Ok(None)
 
 
