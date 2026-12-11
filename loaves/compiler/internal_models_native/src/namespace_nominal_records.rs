@@ -26,6 +26,7 @@ const SHARED_CLOSURE_FRAME_VERSION: &[u8] = b"NSNT\x0f";
 const CONDITIONAL_CLOSURE_FRAME_VERSION: &[u8] = b"NSNT\x10";
 const DICTIONARY_DEFAULT_FRAME_VERSION: &[u8] = b"NSNT\x11";
 const COLLECTION_ACCESS_FRAME_VERSION: &[u8] = b"NSNT\x12";
+const NATIVE_OPERANDS_FRAME_VERSION: &[u8] = b"NSNT\x13";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -109,8 +110,21 @@ pub struct NativeCallFacts {
     pub receiver: Option<usize>,
     /// The whole checked destination local, when the call directly initializes one.
     pub result: Option<usize>,
+    /// Written operands that can require boundary effects once the selected ABI is available.
+    pub operands: Vec<NativeOperandFacts>,
     /// Source byte offset for the selected native declaration.
     pub start: usize,
+}
+
+/// A checked argument's declared slot and source storage, without its executable expression.
+#[derive(Debug, PartialEq)]
+pub struct NativeOperandFacts {
+    /// Declared parameter slot, retaining the checker's binding.
+    pub parameter: usize,
+    /// Source local or literal and the checked ownership decision.
+    pub value: CheckedTextInput,
+    /// Canonical field path from the source local to the stored argument.
+    pub fields: Vec<FrameFieldRead>,
 }
 
 /// One checked clone call, independent of the executable operand it borrows.
@@ -191,6 +205,13 @@ pub enum CollectionCallKind {
         fields: Vec<FrameFieldRead>,
         /// Checked source whose storage decides whether the assignment takes a copy.
         value: CheckedTextInput,
+    },
+    /// Poll a shared collection cursor that borrows a local or a canonical nominal field.
+    BorrowedCursor {
+        /// Checked source place's nominal field path.
+        fields: Vec<FrameFieldRead>,
+        /// Checked slot where the loop stores its next item.
+        item: usize,
     },
 }
 
@@ -377,6 +398,8 @@ pub enum NominalFrameVersion {
     DictionaryDefault,
     /// Additionally admits direct collection lengths and indexed collection writes.
     CollectionAccess,
+    /// Additionally admits native operands and borrowed collection cursors.
+    NativeOperands,
 }
 
 impl NominalFrameVersion {
@@ -410,6 +433,7 @@ impl NominalFrameVersion {
                 | Self::ConditionalClosure
                 | Self::DictionaryDefault
                 | Self::CollectionAccess
+                | Self::NativeOperands
         )
     }
 
@@ -427,6 +451,7 @@ impl NominalFrameVersion {
                 | Self::ConditionalClosure
                 | Self::DictionaryDefault
                 | Self::CollectionAccess
+                | Self::NativeOperands
         )
     }
 
@@ -443,6 +468,7 @@ impl NominalFrameVersion {
                 | Self::ConditionalClosure
                 | Self::DictionaryDefault
                 | Self::CollectionAccess
+                | Self::NativeOperands
         )
     }
 
@@ -458,6 +484,7 @@ impl NominalFrameVersion {
                 | Self::ConditionalClosure
                 | Self::DictionaryDefault
                 | Self::CollectionAccess
+                | Self::NativeOperands
         )
     }
 
@@ -472,6 +499,7 @@ impl NominalFrameVersion {
                 | Self::ConditionalClosure
                 | Self::DictionaryDefault
                 | Self::CollectionAccess
+                | Self::NativeOperands
         )
     }
 
@@ -485,6 +513,7 @@ impl NominalFrameVersion {
                 | Self::ConditionalClosure
                 | Self::DictionaryDefault
                 | Self::CollectionAccess
+                | Self::NativeOperands
         )
     }
 
@@ -497,31 +526,44 @@ impl NominalFrameVersion {
                 | Self::ConditionalClosure
                 | Self::DictionaryDefault
                 | Self::CollectionAccess
+                | Self::NativeOperands
         )
     }
     /// Whether this row lends the ordinals of checked shared text captures.
     pub fn has_shared_closures(self) -> bool {
         matches!(
             self,
-            Self::SharedClosure | Self::ConditionalClosure | Self::DictionaryDefault | Self::CollectionAccess
+            Self::SharedClosure
+                | Self::ConditionalClosure
+                | Self::DictionaryDefault
+                | Self::CollectionAccess
+                | Self::NativeOperands
         )
     }
     /// Whether closure declarations retain their checked enclosing branches.
     pub fn has_closure_branches(self) -> bool {
         matches!(
             self,
-            Self::ConditionalClosure | Self::DictionaryDefault | Self::CollectionAccess
+            Self::ConditionalClosure | Self::DictionaryDefault | Self::CollectionAccess | Self::NativeOperands
         )
     }
 
     /// Whether this row admits direct lengths and indexed writes.
     pub fn has_collection_access(self) -> bool {
-        matches!(self, Self::CollectionAccess)
+        matches!(self, Self::CollectionAccess | Self::NativeOperands)
+    }
+
+    /// Whether native calls retain the source operands that need boundary materialization.
+    pub fn has_native_operands(self) -> bool {
+        matches!(self, Self::NativeOperands)
     }
 
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
-        matches!(self, Self::DictionaryDefault | Self::CollectionAccess)
+        matches!(
+            self,
+            Self::DictionaryDefault | Self::CollectionAccess | Self::NativeOperands
+        )
     }
 }
 
@@ -548,6 +590,10 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
     let callback = "list<tuple<u64,u64,string,u64,u64>>";
     let native_call = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64>>";
     let compiled_method = "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>>>";
+    let native_operands = concat!(
+        "list<tuple<string,list<enum@b0e0f36c4c22>,option<u64>,u64,option<u64>,",
+        "list<tuple<u64,tuple<u64,option<u64>,boolean>,list<tuple<string,string>>>>>>",
+    );
     let list_effects = "list<tuple<u64,u64,u64,option<u64>>>,list<u64>";
     let list_field_effects = "list<tuple<u64,u64,u64,option<u64>,list<tuple<string,string>>>>,list<u64>";
     let collection_access = concat!(
@@ -618,6 +664,12 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 "{foreign},{field_table},{conditional_closure},{callback},{compiled_method},{collection_access},{clones}"
             ),
         ),
+        NominalFrameVersion::NativeOperands => (
+            "incan.compiler.namespace-nominal-frames/19",
+            format!(
+                "{foreign},{field_table},{conditional_closure},{callback},{native_operands},{collection_access},{clones}"
+            ),
+        ),
     };
     descriptions.push(model_description(
         ROOT,
@@ -665,6 +717,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::DictionaryDefault));
         static COLLECTION_ACCESS_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::CollectionAccess));
+        static NATIVE_OPERANDS_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::NativeOperands));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -757,6 +811,13 @@ impl NominalFrameVersion {
                 "namespace nominal frames with checked collection access",
             )
         });
+        static NATIVE_OPERANDS_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(
+                ROOT,
+                &NATIVE_OPERANDS_DESCRIPTIONS,
+                "namespace nominal frames with checked native operands",
+            )
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -773,6 +834,7 @@ impl NominalFrameVersion {
             Self::ConditionalClosure => (&CONDITIONAL_CLOSURE_DESCRIPTIONS, &CONDITIONAL_CLOSURE_READER),
             Self::DictionaryDefault => (&DICTIONARY_DEFAULT_DESCRIPTIONS, &DICTIONARY_DEFAULT_READER),
             Self::CollectionAccess => (&COLLECTION_ACCESS_DESCRIPTIONS, &COLLECTION_ACCESS_READER),
+            Self::NativeOperands => (&NATIVE_OPERANDS_DESCRIPTIONS, &NATIVE_OPERANDS_READER),
         }
     }
 
@@ -794,6 +856,7 @@ impl NominalFrameVersion {
             Self::ConditionalClosure => CONDITIONAL_CLOSURE_FRAME_VERSION,
             Self::DictionaryDefault => DICTIONARY_DEFAULT_FRAME_VERSION,
             Self::CollectionAccess => COLLECTION_ACCESS_FRAME_VERSION,
+            Self::NativeOperands => NATIVE_OPERANDS_FRAME_VERSION,
         }
     }
 }
@@ -814,7 +877,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(COLLECTION_ACCESS_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(NATIVE_OPERANDS_FRAME_VERSION) {
+        (NominalFrameVersion::NativeOperands, row)
+    } else if let Some(row) = encoded.strip_prefix(COLLECTION_ACCESS_FRAME_VERSION) {
         (NominalFrameVersion::CollectionAccess, row)
     } else if let Some(row) = encoded.strip_prefix(DICTIONARY_DEFAULT_FRAME_VERSION) {
         (NominalFrameVersion::DictionaryDefault, row)

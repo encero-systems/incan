@@ -22,6 +22,7 @@ use crate::collections::{
 };
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::FrameSelection;
+use crate::hashed_collections::CollectionPoll;
 use crate::layout_types::native_source_type;
 use crate::list_methods::{list_contains_declaration, list_length_declaration};
 use crate::lists::{list_element, list_shape};
@@ -34,11 +35,11 @@ use crate::slice_inputs::{slice_copy_declaration, slice_element, slice_element_d
 use crate::type_parameters::substitute;
 
 /// Retain the checked storage slot and canonical fields that determine the native collection operation.
-pub(crate) fn checked_collection_call(
+pub(crate) fn checked_collection_call<'a>(
     body: &Body,
-    statement: &Statement,
+    statement: &'a Statement,
     taking: &[i64],
-    cursors: &mut BTreeMap<usize, usize>,
+    cursors: &mut BTreeMap<usize, &'a Place>,
 ) -> Option<CollectionCallFacts> {
     let (local, kind, text_literal) = match &statement.kind {
         StatementKind::Assign {
@@ -165,10 +166,7 @@ pub(crate) fn checked_collection_call(
             rvalue: Rvalue::Use(Operand::Place(read)),
         } if read.fact == OwnershipFact::Borrow => {
             let cursor = whole_slot(place)?;
-            let source = whole_slot(&read.place)?;
-            if body.params.iter().any(|parameter| parameter.local.index() == source) {
-                cursors.insert(cursor, source);
-            }
+            cursors.insert(cursor, &read.place);
             return None;
         }
         StatementKind::Assign {
@@ -187,9 +185,16 @@ pub(crate) fn checked_collection_call(
             if taking.contains(&(plan_index(cursor) + 1)) {
                 (cursor, CollectionCallKind::IteratorNext, None)
             } else {
-                let source = *cursors.get(&cursor)?;
+                let source = cursors.get(&cursor)?;
                 let item = whole_slot(destination)?;
-                (source, CollectionCallKind::SliceCursor { item }, None)
+                (
+                    source.local_id()?.index(),
+                    CollectionCallKind::BorrowedCursor {
+                        fields: checked_collection_fields(source)?,
+                        item,
+                    },
+                    None,
+                )
             }
         }
         _ => return None,
@@ -212,7 +217,7 @@ pub(crate) fn checked_collection_call(
 }
 
 /// Retain the checked provenance of a whole local or a literal that an owned text destination can copy.
-fn checked_text_input(input: &Operand) -> CheckedTextInput {
+pub(crate) fn checked_text_input(input: &Operand) -> CheckedTextInput {
     match input {
         Operand::Constant(Constant::Str(_)) => CheckedTextInput::Literal,
         Operand::Constant(Constant::FrozenStr(_)) => CheckedTextInput::Frozen,
@@ -258,10 +263,9 @@ pub(crate) fn checked_hash_literal(statement: &Statement) -> Option<CollectionCa
 }
 
 /// Retain a selected copy through a nominal field before evaluating the argument that contains it.
-pub(crate) fn checked_field_clone(input: &Operand, takes_owned: bool, start: usize) -> Option<CollectionCallFacts> {
+pub(crate) fn checked_field_clone(input: &Operand, start: usize) -> Option<CollectionCallFacts> {
     let Operand::Place(read) = input else { return None };
-    let clones = read.fact == OwnershipFact::Clone || (takes_owned && read.fact == OwnershipFact::Borrow);
-    if !clones || read.place.projection.is_empty() {
+    if read.fact != OwnershipFact::Clone || read.place.projection.is_empty() {
         return None;
     }
     Some(CollectionCallFacts {
@@ -273,7 +277,7 @@ pub(crate) fn checked_field_clone(input: &Operand, takes_owned: bool, start: usi
 }
 
 /// Lend each field's checker identity in projection order, leaving other projection kinds to their owner.
-fn checked_collection_fields(place: &Place) -> Option<Vec<FrameFieldRead>> {
+pub(crate) fn checked_collection_fields(place: &Place) -> Option<Vec<FrameFieldRead>> {
     checked_collection_fields_in(&place.projection)
 }
 
@@ -307,6 +311,11 @@ pub(crate) fn declare_collection_call(
     if let CollectionCallKind::SliceCursor { item } = call.kind {
         return declare_slice_cursor(frame, call.local, item, native, intrinsics, span, externals);
     }
+    if let CollectionCallKind::BorrowedCursor { ref fields, item } = call.kind {
+        let stored = selected_storage_type(frame, call.local, native)?;
+        let storage = close_field_path(frame, stored, fields, intrinsics)?;
+        return declare_borrowed_cursor(frame, storage, item, intrinsics, span, externals);
+    }
     if let CollectionCallKind::Length(fields)
     | CollectionCallKind::DictionaryDefault(fields)
     | CollectionCallKind::ClonePlace(fields)
@@ -319,17 +328,7 @@ pub(crate) fn declare_collection_call(
         } else {
             native
         };
-        let tables = PlaceTables {
-            constructors: &frame.program.constructors,
-            declarations: &frame.module.nominal_declarations,
-            enums: &frame.module.enum_declarations,
-            unions: frame.unions,
-            intrinsics,
-        };
-        let selected = fields.iter().try_fold(native, |owner, field| {
-            let projection = PlaceElem::field(field.name.clone(), Some(field.identity.clone()));
-            field_step_type(tables, &owner, &projection)
-        })?;
+        let selected = close_field_path(frame, native, fields, intrinsics)?;
         return declare_collection_access(frame, call, selected, intrinsics, span, externals);
     }
     let PlanType::List(leaf, depth) = &native else {
@@ -386,6 +385,38 @@ pub(crate) fn declare_collection_call(
         }
     }
     Ok(())
+}
+
+/// Close the retained local storage and canonical field path of an operand in its selected frame.
+pub(crate) fn selected_field_type(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    fields: &[FrameFieldRead],
+    intrinsics: &[EnumDeclaration],
+) -> Result<PlanType, String> {
+    let native = selected_local_type(frame, slot, intrinsics)?;
+    let stored = selected_storage_type(frame, slot, native)?;
+    close_field_path(frame, stored, fields, intrinsics)
+}
+
+/// Read the same checked field layout as the body's native field projection.
+fn close_field_path(
+    frame: &FrameSelection<'_>,
+    root: PlanType,
+    fields: &[FrameFieldRead],
+    intrinsics: &[EnumDeclaration],
+) -> Result<PlanType, String> {
+    let tables = PlaceTables {
+        constructors: &frame.program.constructors,
+        declarations: &frame.module.nominal_declarations,
+        enums: &frame.module.enum_declarations,
+        unions: frame.unions,
+        intrinsics,
+    };
+    fields.iter().try_fold(root, |owner, field| {
+        let projection = PlaceElem::field(field.name.clone(), Some(field.identity.clone()));
+        field_step_type(tables, &owner, &projection)
+    })
 }
 
 /// Close the local's declaration carrier without consulting any emitted operand.
@@ -450,10 +481,60 @@ fn declare_slice_cursor(
     let Some(element) = slice_element(&stored) else {
         return Ok(());
     };
+    let item_type = selected_local_type(frame, item, intrinsics)?;
+    declare_slice_poll(element, &item_type, span, externals)
+}
+
+/// Declare the loan or owned item that the cursor actually reads from its selected storage.
+fn declare_borrowed_cursor(
+    frame: &FrameSelection<'_>,
+    storage: PlanType,
+    item: usize,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    if let Some(element) = slice_element(&storage) {
+        let item_type = selected_local_type(frame, item, intrinsics)?;
+        return declare_slice_poll(element, &item_type, span, externals);
+    }
+    let shape = list_shape(&storage);
+    let element = match &shape {
+        Some((leaf, depth)) => list_element(leaf, *depth),
+        None => {
+            let Some(element) = collection_arguments(&storage).into_iter().next() else {
+                return Ok(());
+            };
+            element
+        }
+    };
+    externals.push(CollectionPoll::Length.declare(&storage, span)?);
+    if let Some((leaf, depth)) = shape
+        && crate::list_iteration::is_shared_item(&selected_local_type(frame, item, intrinsics)?, &element)
+    {
+        externals.push(list_slice_declaration(
+            PlanType::ListRef(leaf, depth),
+            std::slice::from_ref(&element),
+            false,
+            span,
+        )?);
+        externals.push(slice_element_declaration(&element, span)?);
+    } else {
+        externals.push(CollectionPoll::Item(element).declare(&storage, span)?);
+    }
+    Ok(())
+}
+
+/// Declare the bounds check and the item boundary of a checked slice poll.
+fn declare_slice_poll(
+    element: PlanType,
+    item: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
     externals.push(slice_length_declaration(&element, span));
     externals.push(slice_element_declaration(&element, span)?);
-    let item_type = selected_local_type(frame, item, intrinsics)?;
-    if element == PlanType::String && item_type == PlanType::String {
+    if element == PlanType::String && *item == PlanType::String {
         externals.push(FrameRuntimeCall::CloneText.declare(span));
     }
     Ok(())
@@ -541,7 +622,7 @@ fn declare_collection_access(
 }
 
 /// Declare the same owned copy that lowering takes from a slice, vector, dictionary, or set.
-fn declare_collection_copy(ty: &PlanType, span: &SourceSpan) -> Result<Option<ExternalFunction>, String> {
+pub(crate) fn declare_collection_copy(ty: &PlanType, span: &SourceSpan) -> Result<Option<ExternalFunction>, String> {
     if let Some(element) = slice_element(ty) {
         return slice_copy_declaration(&element, span).map(Some);
     }
@@ -557,7 +638,7 @@ fn declare_collection_copy(ty: &PlanType, span: &SourceSpan) -> Result<Option<Ex
 }
 
 /// Declare the same owned text coercion as the boundary operand evaluated at the write.
-fn declare_text_input(
+pub(crate) fn declare_text_input(
     frame: &FrameSelection<'_>,
     input: CheckedTextInput,
     destination: &PlanType,

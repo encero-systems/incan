@@ -5,19 +5,20 @@ use incan_lang::lang::surface::methods::CLEAR;
 use incan_lang::lang::surface::set_methods::SetMethodId;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
-    Carrier, Constant, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, UnaryOp, assign as plan_assign,
+    Carrier, Constant, ExternalFunction, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, UnaryOp,
+    assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, DictEntry, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
     PlaceElem, PlaceOperand, Rvalue,
 };
 
-use crate::builtins::list_call;
+use crate::builtins::{list_call, list_declaration};
 use crate::carrier_operands::{element_operand, element_plan_operand};
 use crate::collections::{
-    begin_collection, borrow_collection, collection_arguments, collection_call, collection_owned, collection_reference,
-    dictionary_method_signature, extend_collection, finish_collection, insert_collection, is_collection,
-    is_owned_collection, require_mutable_receiver, transfer_collection,
+    begin_collection, borrow_collection, collection_arguments, collection_call, collection_declaration,
+    collection_owned, collection_reference, dictionary_method_signature, extend_collection, finish_collection,
+    insert_collection, is_collection, is_owned_collection, require_mutable_receiver, transfer_collection,
 };
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary, terminate_call};
 use crate::list_iteration::{frozen_dictionary_contains, list_root_place, set_constructor_source};
@@ -651,30 +652,65 @@ fn collection_insert_method(
     Ok(())
 }
 
-/// Share cursor calls while each collection retains its actual runtime representation.
-#[allow(clippy::too_many_arguments)] // The Incan helper's eight parts of one cursor call.
-pub fn iterable_call(
+/// The two operations a positioned collection cursor performs on each poll.
+pub(crate) enum CollectionPoll {
+    /// Compare the cursor with the checked collection length.
+    Length,
+    /// Copy the item at the cursor into its checked carrier.
+    Item(PlanType),
+}
+
+impl CollectionPoll {
+    /// Select the runtime operation and complete ABI for the receiver the cursor lends.
+    fn signature(self, ty: &PlanType) -> Result<(&'static str, Vec<PlanType>, PlanType), String> {
+        let hashed = is_collection(ty);
+        let (operation, tail, result) = match self {
+            Self::Length => (if hashed { "length" } else { "length_list" }, None, PlanType::Int),
+            Self::Item(element) => (if hashed { "nth" } else { "get_list" }, Some(PlanType::Int), element),
+        };
+        let receiver = if hashed {
+            collection_reference(ty, false)
+        } else {
+            let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
+            PlanType::ListRef(leaf, depth)
+        };
+        Ok((operation, std::iter::once(receiver).chain(tail).collect(), result))
+    }
+
+    /// Contribute the exact checked cursor ABI without opening its executable.
+    pub(crate) fn declare(self, ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+        let (operation, parameters, result) = self.signature(ty)?;
+        if is_collection(ty) {
+            return collection_declaration(ty, operation, parameters, result, span);
+        }
+        let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
+        Ok(list_declaration(
+            operation,
+            list_element(&leaf, depth),
+            parameters,
+            result,
+            span,
+        ))
+    }
+}
+
+/// Poll through the runtime ABI already selected by the checked collection's storage.
+pub(crate) fn iterable_call(
     builder: &mut Builder,
     ty: &PlanType,
-    operation: &str,
-    tail: Vec<PlanType>,
-    result: PlanType,
+    operation: CollectionPoll,
     operands: Vec<Operand>,
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let (operation, parameters, result) = operation.signature(ty)?;
     if is_collection(ty) {
-        let mut parameters = vec![collection_reference(ty, false)];
-        parameters.extend(tail);
         return collection_call(builder, ty, operation, parameters, result, operands, destination, span);
     }
     let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
-    let name = if operation == "nth" { "get_list" } else { "length_list" };
-    let mut parameters = vec![PlanType::ListRef(leaf.clone(), depth)];
-    parameters.extend(tail);
     list_call(
         builder,
-        name,
+        operation,
         list_element(&leaf, depth),
         parameters,
         result,

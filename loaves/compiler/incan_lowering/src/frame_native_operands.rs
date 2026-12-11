@@ -1,0 +1,140 @@
+//! Declare operand preparation from a retained Rust call's exact signature and checked source storage.
+
+use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, Operand, OwnershipFact};
+use internal_models_native::namespace_nominal_records::{CheckedTextInput, NativeOperandFacts};
+
+use crate::call_arguments::owned_collection;
+use crate::frame_collection_uses::{
+    checked_collection_fields, checked_text_input, declare_collection_copy, declare_text_input, selected_field_type,
+};
+use crate::frame_runtime::FrameRuntimeCall;
+use crate::function_frames::FrameSelection;
+use crate::lists::list_shape;
+use crate::operand_borrows::list_slice_declaration;
+
+/// Retain the checked source storage before the owning module's Rust catalog is merged.
+pub(crate) fn checked_native_operands(
+    binding: &ArgumentBinding,
+    arguments: &[ArgumentElement],
+) -> Vec<NativeOperandFacts> {
+    let bindings = binding.slot_arguments();
+    arguments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, argument)| {
+            let parameter = match bindings {
+                Some(slots) => slots.get(index)?.slot,
+                None => index,
+            };
+            let argument = argument.as_one()?;
+            let (value, fields) = match argument {
+                Operand::Place(read) => {
+                    if matches!(read.fact, OwnershipFact::Copy | OwnershipFact::Unknown) {
+                        return None;
+                    }
+                    let slot = read.place.local_id()?.index();
+                    let clone = matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow);
+                    (
+                        CheckedTextInput::Local { slot, clone },
+                        checked_collection_fields(&read.place)?,
+                    )
+                }
+                _ => (checked_text_input(argument), Vec::new()),
+            };
+            (value != CheckedTextInput::Other).then_some(NativeOperandFacts {
+                parameter,
+                value,
+                fields,
+            })
+        })
+        .collect()
+}
+
+/// Declare the effects of each written operand before publishing the call's linkage signature.
+pub(crate) fn declare_native_operands(
+    frame: &FrameSelection<'_>,
+    inputs: &[NativeOperandFacts],
+    parameters: &[PlanType],
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    for input in inputs {
+        let expected = parameters
+            .get(input.parameter)
+            .ok_or("checked native operand lost its declared parameter slot")?;
+        match input.value {
+            CheckedTextInput::Other => {}
+            CheckedTextInput::Literal | CheckedTextInput::Frozen => {
+                declare_literal_operand(frame, input.value, expected, intrinsics, span, externals)?;
+            }
+            CheckedTextInput::Local { slot, clone } => {
+                if !owned_collection(expected)
+                    && !matches!(
+                        expected,
+                        PlanType::String | PlanType::StrRef | PlanType::SliceRef(_) | PlanType::SliceMutRef(_)
+                    )
+                {
+                    continue;
+                }
+                let source = selected_field_type(frame, slot, &input.fields, intrinsics)?;
+                declare_stored_operand(clone, &source, expected, span, externals)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Select the allocation or loan that the checked literal's exact parameter boundary performs.
+fn declare_literal_operand(
+    frame: &FrameSelection<'_>,
+    input: CheckedTextInput,
+    expected: &PlanType,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    match expected {
+        PlanType::String => externals.extend(declare_text_input(frame, input, expected, intrinsics, span)?),
+        PlanType::StringRef => externals.push(FrameRuntimeCall::ConcatText.declare(span)),
+        PlanType::StrRef if input == CheckedTextInput::Frozen => {
+            externals.push(FrameRuntimeCall::ConcatText.declare(span));
+            externals.push(crate::operand_borrows::string_slice_declaration(span));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Decide by both storage carriers whether the argument borrows storage or passes an owned copy.
+fn declare_stored_operand(
+    clone: bool,
+    source: &PlanType,
+    expected: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    if owned_collection(expected) && (clone || source != expected) {
+        externals.extend(declare_collection_copy(source, span)?);
+    } else if let PlanType::SliceRef(elements) | PlanType::SliceMutRef(elements) = expected
+        && let Some((leaf, depth)) = list_shape(source)
+    {
+        let mutable = matches!(expected, PlanType::SliceMutRef(_));
+        let reference = if mutable {
+            PlanType::ListMutRef(leaf, depth)
+        } else {
+            PlanType::ListRef(leaf, depth)
+        };
+        externals.push(list_slice_declaration(reference, elements, mutable, span)?);
+    } else if *expected == PlanType::StrRef && matches!(source, PlanType::String | PlanType::StringRef) {
+        externals.push(crate::operand_borrows::string_slice_declaration(span));
+    } else if *expected == PlanType::String {
+        if *source == PlanType::StringRef || (*source == PlanType::String && clone) {
+            externals.push(FrameRuntimeCall::CloneText.declare(span));
+        } else if let Some(formatter) = crate::frame_runtime::ScalarFormatter::for_type(source) {
+            externals.push(formatter.declare(span));
+        }
+    }
+    Ok(())
+}

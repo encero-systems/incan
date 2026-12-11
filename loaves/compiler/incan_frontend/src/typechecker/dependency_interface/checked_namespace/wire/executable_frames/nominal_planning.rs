@@ -3,9 +3,10 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CloneCallFacts, ClosureBranch, ClosureFrameFacts, CollectionCallKind, FrameCarrierRead,
-    FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, NativeCallFacts,
-    NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    CallableArgumentFacts, CheckedTextInput, CloneCallFacts, ClosureBranch, ClosureFrameFacts, CollectionCallKind,
+    FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, FrameStorageFacts, GenericCallFacts,
+    NativeCallFacts, NativeOperandFacts, NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms,
+    encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -20,6 +21,15 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     let version = if frames.iter().any(|frame| {
+        frame.demands.native_calls.iter().any(|call| !call.operands.is_empty())
+            || frame
+                .demands
+                .collection_calls
+                .iter()
+                .any(|call| matches!(call.kind, CollectionCallKind::BorrowedCursor { .. }))
+    }) {
+        NominalFrameVersion::NativeOperands
+    } else if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| match &call.kind {
             CollectionCallKind::Length(fields) => fields.is_empty(),
             CollectionCallKind::WriteIndex { .. }
@@ -194,12 +204,16 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             FrameMemberReceiver::Local(slot) => invalid(*slot),
             FrameMemberReceiver::Token(_) => false,
         })
-        || demands
-            .native_calls
-            .iter()
-            .any(|call| call.result.is_some_and(invalid) || call.receiver.is_some_and(invalid))
+        || demands.native_calls.iter().any(|call| {
+            call.result.is_some_and(invalid)
+                || call.receiver.is_some_and(invalid)
+                || call.operands.iter().any(|operand| {
+                    matches!(operand.value, CheckedTextInput::Local { slot, .. } if invalid(slot))
+                })
+        })
         || demands.collection_calls.iter().any(|call| {
             invalid(call.local)
+                || matches!(call.kind, CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. } if invalid(item))
                 || call.kind.uses_iterator()
                     && i64::try_from(call.local)
                         .ok()
@@ -362,6 +376,9 @@ fn project_native_call(call: &NativeCallFacts, version: NominalFrameVersion) -> 
     if version.has_compiled_methods() {
         fields.push(call.receiver.project());
     }
+    if version.has_native_operands() {
+        fields.push(Cell::List(call.operands.iter().map(project_native_operand).collect()));
+    }
     Cell::Tuple(fields)
 }
 
@@ -369,6 +386,17 @@ fn project_native_call(call: &NativeCallFacts, version: NominalFrameVersion) -> 
 fn restore_native_call(value: Cell, version: NominalFrameVersion) -> Result<NativeCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native call".into());
+    };
+    let operands = if version.has_native_operands() {
+        let Some(Cell::List(operands)) = fields.pop() else {
+            return Err("invalid namespace native call operands".into());
+        };
+        operands
+            .into_iter()
+            .map(restore_native_operand)
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
     };
     let receiver = if version.has_compiled_methods() {
         Option::<usize>::restore(fields.pop().ok_or("missing namespace native receiver")?)?
@@ -385,12 +413,45 @@ fn restore_native_call(value: Cell, version: NominalFrameVersion) -> Result<Nati
     if receiver.is_some() && !matches!(target.origin, incan_semantics_core::SymbolOrigin::Package { .. }) {
         return Err("namespace native receiver must select a compiled Loaf method".into());
     }
+    if !operands.is_empty() && !matches!(target.origin, incan_semantics_core::SymbolOrigin::RustCrate(_)) {
+        return Err("namespace native operand must select a Rust item".into());
+    }
     Ok(NativeCallFacts {
         target,
         arguments: IncanType::restore_list(arguments)?,
         receiver,
         result: Option::<usize>::restore(result)?,
+        operands,
         start: usize::restore(start)?,
+    })
+}
+
+/// Write a selected Rust argument without serializing its executable expression.
+fn project_native_operand(operand: &NativeOperandFacts) -> Cell {
+    Cell::Tuple(vec![
+        operand.parameter.project(),
+        collections::project_text_input(operand.value),
+        collections::project_fields(&operand.fields),
+    ])
+}
+
+/// Read a Rust argument's retained slot, ownership and canonical storage path.
+fn restore_native_operand(value: Cell) -> Result<NativeOperandFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace native operand".into());
+    };
+    let [parameter, value, fields] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace native operand fields")?;
+    let value = collections::restore_text_input(value)?;
+    let fields = collections::restore_fields(fields)?;
+    if !fields.is_empty() && !matches!(value, CheckedTextInput::Local { .. }) {
+        return Err("native operand field path has no checked local".into());
+    }
+    Ok(NativeOperandFacts {
+        parameter: usize::restore(parameter)?,
+        value,
+        fields,
     })
 }
 
@@ -828,9 +889,7 @@ fn restore_identity(token: &str) -> Result<CanonicalSymbolId, String> {
 }
 
 #[cfg(test)]
-use internal_models_native::namespace_nominal_records::{
-    CheckedTextInput, CollectionCallFacts, ExternalUseOrder, FrameFieldRead,
-};
+use internal_models_native::namespace_nominal_records::{CollectionCallFacts, ExternalUseOrder, FrameFieldRead};
 
 #[cfg(test)]
 mod tests {
@@ -963,6 +1022,7 @@ mod tests {
             arguments: vec![IncanType::TypeVar("T".into())],
             receiver: None,
             result: Some(1),
+            operands: Vec::new(),
             start: 20,
         });
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
@@ -989,6 +1049,7 @@ mod tests {
             arguments: Vec::new(),
             receiver: None,
             result: Some(0),
+            operands: Vec::new(),
             start: 22,
         });
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
@@ -1132,6 +1193,23 @@ mod tests {
         }
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
         assert!(encoded.starts_with(b"NSNT\x12"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.native_calls[0].operands.push(super::NativeOperandFacts {
+            parameter: 0,
+            value: super::CheckedTextInput::Local { slot: 1, clone: true },
+            fields: vec![super::FrameFieldRead {
+                name: "items".into(),
+                identity: CanonicalSymbolId {
+                    kind: SemanticSourceTargetKind::Field,
+                    ..frame.canonical.clone()
+                },
+            }],
+        });
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x13"));
         assert_eq!(
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)

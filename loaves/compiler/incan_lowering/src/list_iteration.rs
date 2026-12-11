@@ -25,7 +25,7 @@ use crate::frozen_key_probes::{
 };
 use crate::frozen_plan::{frozen_collection_literal, frozen_read_type};
 use crate::generators::{generator_collect, generator_next, generator_shape};
-use crate::hashed_collections::iterable_call;
+use crate::hashed_collections::{CollectionPoll, iterable_call};
 use crate::layout_types::collection_leaf;
 use crate::list_methods::{argument_value, call_destination, materialized_receiver, shared_receiver_place};
 use crate::list_values::{collection_read_storage, list_base_place, list_borrow, owned_slice_element, value_operand};
@@ -509,9 +509,7 @@ fn poll_cursor(
         iterable_call(
             builder,
             ty,
-            "length",
-            Vec::new(),
-            PlanType::Int,
+            CollectionPoll::Length,
             vec![reference],
             length.clone(),
             span,
@@ -580,9 +578,7 @@ fn bind_item(
     iterable_call(
         builder,
         ty,
-        "nth",
-        vec![PlanType::Int],
-        element,
+        CollectionPoll::Item(element),
         vec![item_reference, position],
         item.clone(),
         span,
@@ -647,7 +643,7 @@ fn slice_item(
 }
 
 /// Report whether a loop item is a shared reference to its model, source enum or text element.
-fn is_shared_item(item: &PlanType, element: &PlanType) -> bool {
+pub(crate) fn is_shared_item(item: &PlanType, element: &PlanType) -> bool {
     match (item, element) {
         (PlanType::ModelRef(owner, _), PlanType::Model(source, _)) => owner == source,
         (PlanType::EnumRef(owner, _), PlanType::Enum(source, _)) => owner == source,

@@ -42,6 +42,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::ClonePlace(_) => 9,
         CollectionCallKind::HashLiteral { .. } => 10,
         CollectionCallKind::StoreField { .. } => 11,
+        CollectionCallKind::BorrowedCursor { .. } => 12,
     };
     let mut row = vec![
         tag.project(),
@@ -56,24 +57,15 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::ClonePlace(fields)
             | CollectionCallKind::HashLiteral { fields, .. }
             | CollectionCallKind::StoreField { fields, .. }
+            | CollectionCallKind::BorrowedCursor { fields, .. }
             | CollectionCallKind::WriteIndex { fields, .. } => fields.as_slice(),
             _ => &[],
         };
-        row.push(Cell::List(
-            fields
-                .iter()
-                .map(|field| {
-                    Cell::Tuple(vec![
-                        field.name.project(),
-                        encode_incan_symbol_identity(&field.identity).project(),
-                    ])
-                })
-                .collect(),
-        ));
+        row.push(project_fields(fields));
     }
     if version.has_collection_access() {
         let item = match call.kind {
-            CollectionCallKind::SliceCursor { item } => Some(item),
+            CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. } => Some(item),
             _ => None,
         };
         row.push(item.project());
@@ -111,13 +103,7 @@ pub(super) fn restore_collection_call(
         (None, Vec::new())
     };
     let mut selectors = if version.has_collection_fields() {
-        let Some(Cell::List(selectors)) = fields.pop() else {
-            return Err("invalid namespace list field selections".into());
-        };
-        selectors
-            .into_iter()
-            .map(restore_list_field)
-            .collect::<Result<Vec<_>, _>>()?
+        restore_fields(fields.pop().ok_or("missing namespace list field selections")?)?
     } else {
         Vec::new()
     };
@@ -171,6 +157,10 @@ pub(super) fn restore_collection_call(
                 value,
             }
         }
+        12 if version.has_native_operands() => CollectionCallKind::BorrowedCursor {
+            fields: std::mem::take(&mut selectors),
+            item: item.take().ok_or("missing namespace borrowed cursor item slot")?,
+        },
         _ => return Err("unknown namespace list operation".into()),
     };
     if !selectors.is_empty() {
@@ -189,8 +179,12 @@ pub(super) fn restore_collection_call(
     if kind.uses_iterator() && text_literal.is_some() {
         return Err("consuming list iterator operation names a text literal".into());
     }
-    if matches!(kind, CollectionCallKind::SliceCursor { .. }) && text_literal.is_some() {
-        return Err("slice cursor names a text literal".into());
+    if matches!(
+        kind,
+        CollectionCallKind::SliceCursor { .. } | CollectionCallKind::BorrowedCursor { .. }
+    ) && text_literal.is_some()
+    {
+        return Err("collection cursor names a text literal".into());
     }
     if matches!(kind, CollectionCallKind::ClonePlace(_)) && text_literal.is_some() {
         return Err("collection copy names a text literal".into());
@@ -238,7 +232,7 @@ fn restore_text_inputs(entry: Cell) -> Result<(CheckedTextInput, Option<CheckedT
 }
 
 /// Encode a checked indexed operand's text materialization without carrying its executable value.
-fn project_text_input(input: CheckedTextInput) -> Cell {
+pub(super) fn project_text_input(input: CheckedTextInput) -> Cell {
     let (kind, slot, clone) = match input {
         CheckedTextInput::Other => (0usize, None, false),
         CheckedTextInput::Literal => (1, None, false),
@@ -249,7 +243,7 @@ fn project_text_input(input: CheckedTextInput) -> Cell {
 }
 
 /// Decode the typed text input with the payload allowed by its exact selector.
-fn restore_text_input(input: Cell) -> Result<CheckedTextInput, String> {
+pub(super) fn restore_text_input(input: Cell) -> Result<CheckedTextInput, String> {
     let Cell::Tuple(fields) = input else {
         return Err("invalid indexed collection write input".into());
     };
@@ -267,6 +261,29 @@ fn restore_text_input(input: Cell) -> Result<CheckedTextInput, String> {
         (3, Some(slot), clone) => Ok(CheckedTextInput::Local { slot, clone }),
         _ => Err("invalid indexed collection write input selector".into()),
     }
+}
+
+/// Encode a checked nominal field path in source projection order.
+pub(super) fn project_fields(fields: &[FrameFieldRead]) -> Cell {
+    Cell::List(
+        fields
+            .iter()
+            .map(|field| {
+                Cell::Tuple(vec![
+                    field.name.project(),
+                    encode_incan_symbol_identity(&field.identity).project(),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// Restore the checked nominal field path before resolving its native storage types.
+pub(super) fn restore_fields(value: Cell) -> Result<Vec<FrameFieldRead>, String> {
+    let Cell::List(selectors) = value else {
+        return Err("invalid namespace field selections".into());
+    };
+    selectors.into_iter().map(restore_list_field).collect()
 }
 
 /// Restore one exact nonstructural field selector without admitting an unproven source spelling.

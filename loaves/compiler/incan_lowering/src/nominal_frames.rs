@@ -3,11 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 
-use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_semantics_core::body_ir::{
     ArgumentElement, Block, Body, BodyIrModule, CallableTarget, Callee, Constant, DecoratedBinding,
-    DecoratedInitialization, LoafCallable, LocalOrigin, MethodTarget, Operand, Place, ScopeId, Statement,
-    StaticInitializer,
+    DecoratedInitialization, LocalOrigin, MethodTarget, Operand, Place, ScopeId, Statement, StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin};
@@ -128,7 +126,6 @@ pub(crate) fn visit_runtime_calls<'a>(
 ) {
     visit_declared_inputs(
         declarations,
-        &[],
         body,
         None,
         &[],
@@ -187,7 +184,6 @@ struct ReachedSites<'body, 'visit> {
 /// Project the native dependencies selected by checked statements, including their operand preparation.
 pub(crate) fn visit_declared_inputs<'a, 'visit>(
     declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
-    native_callables: &[LoafCallable],
     body: &'a Body,
     generator: Option<bool>,
     taking: &[i64],
@@ -223,17 +219,6 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 ..
             } = &statement.kind
             {
-                visit_owned_native_collection_inputs(
-                    native_callables,
-                    body,
-                    callee,
-                    args,
-                    destination.as_ref(),
-                    |copy| {
-                        visit(DeclaredFrameInput::Collection(copy), start);
-                    },
-                    start,
-                );
                 if let Some(join) =
                     crate::sequence_builtins::TextJoinInput::for_checked_call(body, callee, args, || {
                         *generator.get_or_init(|| body.is_generator())
@@ -274,7 +259,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                     _ => None,
                 };
                 if let Some(copy) =
-                    input.and_then(|source| crate::frame_collection_uses::checked_field_clone(source, false, start))
+                    input.and_then(|source| crate::frame_collection_uses::checked_field_clone(source, start))
                 {
                     visit(DeclaredFrameInput::Collection(copy), start);
                 }
@@ -296,58 +281,6 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
         },
         reached.as_mut(),
     );
-}
-
-/// Project the operands whose exact checked Rust signature takes ownership of a collection.
-fn visit_owned_native_collection_inputs(
-    callables: &[LoafCallable],
-    body: &Body,
-    callee: &Callee,
-    args: &[ArgumentElement],
-    destination: Option<&Place>,
-    mut visit: impl FnMut(CollectionCallFacts),
-    start: usize,
-) {
-    let Callee::Function(CallableTarget::Named(call)) = callee else {
-        return;
-    };
-    let Some(identity) = call
-        .canonical
-        .as_ref()
-        .filter(|identity| matches!(identity.origin, SymbolOrigin::RustCrate(_)))
-    else {
-        return;
-    };
-    let result = destination.and_then(whole_slot).and_then(|slot| body.locals.get(slot));
-    let mut matching = callables.iter().filter(|declaration| {
-        declaration.canonical == *identity
-            && declaration.native_type_arguments == call.type_args
-            && declaration.parameters.len() == args.len()
-            && result.is_none_or(|local| local.ty == declaration.return_type)
-    });
-    let (Some(declaration), None) = (matching.next(), matching.next()) else {
-        return;
-    };
-    let slots = call.binding.slot_arguments();
-    for (index, operand) in args.iter().enumerate() {
-        let slot = slots
-            .and_then(|slots| slots.get(index))
-            .map_or(index, |bound| bound.slot);
-        let Some((parameter, operand)) = declaration.parameters.get(slot).zip(operand.as_one()) else {
-            continue;
-        };
-        let owned_collection = *parameter == IncanType::Primitive(IncanPrimitiveType::Bytes)
-            || parameter.collection().is_some_and(|(kind, _)| {
-                matches!(
-                    kind,
-                    CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set
-                )
-            });
-        if owned_collection && let Some(copy) = crate::frame_collection_uses::checked_field_clone(operand, true, start)
-        {
-            visit(copy);
-        }
-    }
 }
 
 /// Project literal branches, runtime branches and authorized unsafe regions before opening another executable.
@@ -576,11 +509,18 @@ pub(crate) fn native_call(
     start: usize,
 ) -> Option<NativeCallFacts> {
     let (target, arguments, receiver) = selected_native_call(callee, args)?;
+    let operands = match callee {
+        Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
+            crate::frame_native_operands::checked_native_operands(&call.binding, args)
+        }
+        _ => Vec::new(),
+    };
     Some(NativeCallFacts {
         target: target.clone(),
         arguments: arguments.to_vec(),
         receiver,
         result: destination.and_then(whole_slot),
+        operands,
         start,
     })
 }
@@ -701,7 +641,6 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             };
             visit_declared_inputs(
                 |identity| declarations.get(identity).copied().flatten(),
-                &module.loaf_callables,
                 body,
                 Some(generator),
                 &storage.taking,

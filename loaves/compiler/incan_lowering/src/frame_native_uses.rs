@@ -59,7 +59,6 @@ impl FrameSelection<'_> {
                         .unique(identity)
                         .and_then(|index| self.module.bodies.get(index))
                 },
-                &self.module.loaf_callables,
                 self.body,
                 None,
                 &[],
@@ -80,8 +79,7 @@ impl FrameSelection<'_> {
                             if let Some(effect) = checked_native_use(callee, arguments) {
                                 retain(effect, start)
                             } else if let Some(call) = native_call(callee, arguments, destination, start) {
-                                self.metadata_call(&call, intrinsics, location(start))
-                                    .map(|external| externals.extend(external))
+                                self.declare_native_call(&call, intrinsics, location(start), &mut externals)
                             } else {
                                 Ok(())
                             }
@@ -111,7 +109,7 @@ impl FrameSelection<'_> {
                 declare_fixed_runtime(path, &location(*start), externals);
             }
             for call in native {
-                externals.extend(self.metadata_call(call, intrinsics, location(call.start))?);
+                self.declare_native_call(call, intrinsics, location(call.start), externals)?;
             }
             externals.sort_by_key(|external| (external.span.line, external.span.column));
             return Ok(());
@@ -125,7 +123,7 @@ impl FrameSelection<'_> {
                 }
                 ExternalUseOrder::Native => {
                     let call = native.next().ok_or(mismatch)?;
-                    externals.extend(self.metadata_call(call, intrinsics, location(call.start))?);
+                    self.declare_native_call(call, intrinsics, location(call.start), externals)?;
                 }
                 ExternalUseOrder::Collection => {
                     let call = list.next().ok_or(mismatch)?;
@@ -136,6 +134,29 @@ impl FrameSelection<'_> {
         if runtime.len() != 0 || native.len() != 0 || list.len() != 0 {
             return Err(mismatch.into());
         }
+        Ok(())
+    }
+
+    /// Close the call's checked ABI before declaring the effects of preparing each operand.
+    fn declare_native_call(
+        &self,
+        call: &NativeCallFacts,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        externals: &mut Vec<ExternalFunction>,
+    ) -> Result<(), String> {
+        let Some(declaration) = self.metadata_call(call, intrinsics, span)? else {
+            return Ok(());
+        };
+        crate::frame_native_operands::declare_native_operands(
+            self,
+            &call.operands,
+            &declaration.parameters,
+            intrinsics,
+            &declaration.span,
+            externals,
+        )?;
+        externals.push(declaration);
         Ok(())
     }
 

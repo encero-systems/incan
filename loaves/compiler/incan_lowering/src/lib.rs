@@ -75,6 +75,7 @@ mod frame;
 mod frame_clone_uses;
 mod frame_collection_uses;
 mod frame_instances;
+mod frame_native_operands;
 mod frame_runtime;
 mod frame_storage_inputs;
 mod frozen_equality;

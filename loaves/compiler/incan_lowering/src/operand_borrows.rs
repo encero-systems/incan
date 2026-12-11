@@ -17,8 +17,7 @@ use crate::element_borrows::shared_element_place;
 use crate::element_places::is_element_place;
 use crate::formatting::{display_operand, display_plan_operand};
 use crate::frame::{
-    Builder, drop_owned, external_call, forget_owned, place_type, read_place, temporary, terminate_call, text_literal,
-    value_type,
+    Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, text_literal, value_type,
 };
 use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
 use crate::list_values::value_operand;
@@ -72,16 +71,25 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
 /// Narrow a checked shared String to its native string slice without copying its text.
 pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &SourceSpan) -> Operand {
     let output = temporary(builder, PlanType::StrRef, span);
-    external_call(
+    crate::frame::emit_declared_external(
         builder,
-        "alloc::string::String::as_str",
-        vec![PlanType::StringRef],
-        PlanType::StrRef,
+        string_slice_declaration(span),
         vec![reference],
         output.clone(),
         span,
     );
     read_place(output, false, span)
+}
+
+/// Declare the native loan that exposes a checked String's contents as a string slice.
+pub(crate) fn string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "alloc::string::String::as_str".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::StringRef],
+        return_type: PlanType::StrRef,
+        span: span.clone(),
+    }
 }
 
 /// Borrow owned text or reuse a checked shared String reference without transferring its owner or adding a reference

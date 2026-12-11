@@ -62,7 +62,9 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def new_items(key: str) -> Dict[str, int]:\n",
         "    return {key: 1}\n\n",
         "pub def copy_items(mut target: Snapshot, items: List[int]) -> int:\n",
-        "    target.values = items\n    return len(items)\n",
+        "    target.values = items\n    return len(items)\n\n",
+        "pub def sum_snapshot(input: Snapshot) -> int:\n",
+        "    mut total = 0\n    for value in input.values:\n        total += value\n    return total\n",
     );
     let mut module = check_fixture_for(SOURCE, Some("proof"))?;
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
@@ -81,6 +83,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     for path in [
         "[]::len",
         "[]::to_vec",
+        "incan_native_runtime::get_list",
         "incan_std_primitives::collections::list_get",
         "incan_native_runtime::empty_dict",
         "incan_native_runtime::clone_text",
