@@ -1,15 +1,12 @@
 """Store admitted sealed-set membership and revisions as typed records in a local bakery."""
 
-from std.io import BytesIO
-from std.primitives.crumb.budget import Budget as CrumbFrameBudget
 from std.primitives.crumb.descriptions import Description
-from std.primitives.crumb.framing import Reader as CrumbFrameReader
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import (
     decode_graph_field, decode_graph_row, encode_graph_row, integer as signed, items, number, text, tuple_items,
 )
-from record_pages import PAGE_ROWS, PageLane, encode_pages
+from record_pages import PAGE_ROWS, PageLane, encode_pages, frame_end, join_pages
 from sealed_set_types import (
     ENTRY_EXTERNAL_PART,
     ENTRY_KEY_PART,
@@ -36,7 +33,6 @@ from sealed_set_types import (
 const ENVELOPE: bytes = b"sealen\x00"
 const RECEIPT: bytes = b"sealrc\x00"
 const RECEIPT_PAGE: bytes = b"sealpg\x00"
-const CRUMB_FRAME_HEADER_BYTES: int = 7
 const STRINGS: str = "list<string>"
 const PROFILE: str = "tuple<string,string,string>"
 const MEMBER: str = "tuple<string,string,string,list<string>,list<string>,list<tuple<string,string,string,string>>>"
@@ -162,28 +158,7 @@ pub def local_receipt(root: str, supplied: VerifiedSet) -> Result[bytes, str]:
             Value.Tuple([Value.Text(item.digest), signed(item.length)]) for item in supplied.objects
         ]),
     ]
-    output = BytesIO()
-    _ = output.write_bytes(header).map_err((error) => error.message())?
-    for page in encode_pages(root, RECEIPT_PAGE, receipt_page_description(), lanes)?:
-        _ = output.write_bytes(page).map_err((error) => error.message())?
-    return Ok(output.getvalue())
-
-
-def frame_end(data: bytes, offset: int) -> Result[int, str]:
-    """Select one complete standard Crumb envelope without copying the remainder of the receipt."""
-    start = offset + CRUMB_FRAME_HEADER_BYTES
-    if start > len(data) or data[offset:start] != b"CRMB\x01\x01\x00":
-        return Err("invalid sealed receipt frame header")
-    mut reader = CrumbFrameReader.from_bytes(data[start:min([start + 10, len(data)])])
-    mut budget = CrumbFrameBudget.create(10, 10, 1).map_err((error) => error.message())?
-    length = reader.read_length(budget).map_err((error) => error.message())?
-    amount: int = match length.try_resize[int]():
-        Some(size) => size
-        None => return Err("invalid sealed receipt frame length")
-    body = start + reader.position()
-    if amount > len(data) - body:
-        return Err("truncated sealed receipt frame")
-    return Ok(body + amount)
+    return join_pages(header, encode_pages(root, RECEIPT_PAGE, receipt_page_description(), lanes)?)
 
 
 pub def read_local_receipt(root: str, data: bytes) -> Result[VerifiedSet, str]:

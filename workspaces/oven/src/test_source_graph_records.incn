@@ -1,10 +1,13 @@
 """The source graph and standalone import records consumed during request capture."""
 
 from std.json import JsonValue
+from engine_capture import BuildEpoch, Declarations, InputSelection
+from engine_epoch_records import encode_epoch, read_epoch
 from source_graph_records import decode_imports, decode_scopes, encode_imports, encode_scopes
 from error_text import json_result
 from files import parse_json
 from json_fields import array_value
+from record_pages import frame_end
 
 
 pub def test_source_graph_and_import_projections() -> Result[None, str]:
@@ -33,4 +36,49 @@ pub def test_source_graph_and_import_projections() -> Result[None, str]:
             assert JsonValue.array(restored).equals(imports)
         None => return Err("Rust imports were absent under their retained identity")
     assert decode_imports(encoded, "identity").is_err()
+    prove_large_scope()?
+    return prove_epoch_inventory()
+
+
+def prove_large_scope() -> Result[None, str]:
+    """Keep more than a Crumb row of source paths in independently bounded frames."""
+    prefix = "".join(list.repeat("directory/", 4096))
+    digest = "".join(list.repeat("ab", 32))
+    reads = [JsonValue.object({"path": JsonValue.string(f"{prefix}source-{index}.incn"),
+        "digest": JsonValue.string(digest)}) for index in range(1700)]
+    graph = JsonValue.object({"scope": JsonValue.string("large"), "read": JsonValue.array(reads),
+        "absent": JsonValue.array([]), "imports": JsonValue.array([])})
+    encoded = encode_scopes([graph])?
+    mut offset = 0
+    mut last_start = 0
+    mut frames = 0
+    mut largest = 0
+    while offset < len(encoded):
+        end = frame_end(encoded, offset)?
+        largest = max([largest, end - offset])
+        last_start = offset
+        offset = end
+        frames += 1
+    assert len(encoded) > 67108864 and largest < 67108864 and frames > 1
+    restored = decode_scopes(encoded, true)?
+    assert len(restored) == 1 and restored[0].equals(graph)
+    assert decode_scopes(encoded[:len(encoded) - 1], true).is_err()
+    assert decode_scopes(encoded[:last_start], true).is_err()
+    println(f"source graph: {len(encoded)} bytes, {frames} frames, largest {largest} bytes")
+    return Ok(None)
+
+
+def prove_epoch_inventory() -> Result[None, str]:
+    """Keep every script when one manifest requires several declaration fragments."""
+    scripts = [f"src/probe-{index}.incn" for index in range(257)]
+    epoch = BuildEpoch(
+        roots=["/app"], selection=InputSelection(command="build", profile="release"), inputs=[], absent=[],
+        declarations=[Declarations(manifest="/app/loaf.toml", scripts=scripts)],
+    )
+    encoded = encode_epoch(epoch)?
+    header = frame_end(encoded, frame_end(encoded, 0)?)?
+    assert header < len(encoded) and frame_end(encoded, header)? == len(encoded)
+    assert read_epoch(encoded)? == epoch
+    assert encode_epoch(read_epoch(encoded)?)? == encoded
+    assert read_epoch(encoded[:header]).is_err()
     return Ok(None)

@@ -1,5 +1,6 @@
 """Retain module collection and Rust import requests as typed fields. Reach queries read only the path witnesses."""
 
+from rust::std::mem import take
 from std.json import JsonValue
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
@@ -7,10 +8,15 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import decode_graph_field, decode_graph_row, encode_graph_row, items, text, tuple_items
 from json_fields import array_value, required_items, required_text, string_value
 from error_text import json_result
+from record_pages import PAGE_ROWS, PageLane, encode_pages, read_page_envelope, write_paged_record, read_page_lanes
 
 const SOURCES: bytes = b"srcgrp\x00"
 const IMPORTS: bytes = b"srcimp\x00"
+const SCOPE_PAGE: bytes = b"srcgpg\x00"
+const IMPORT_PAGE: bytes = b"srcipg\x00"
 const REQUESTS: str = "list<tuple<string,option<string>,list<string>,string>>"
+const REACH: str = "list<tuple<string,list<tuple<string,string>>,list<string>>>"
+const SURFACES: str = "list<list<tuple<string,string>>>"
 # Where each part of a Rust import request sits in its encoded tuple.
 const REQUEST_CRATE_PART: int = 0
 const REQUEST_VERSION_PART: int = 1
@@ -30,8 +36,8 @@ def graph_description() -> Description:
     """Describe the parallel per-scope fields for import requests, path witnesses, and surface digests."""
     return model_description(SOURCES, "incan.oven.source-graph/4", [
         ModelField(identity=b"import", name="imports_by_scope", storage=f"list<option<{REQUESTS}>>"),
-        ModelField(identity=b"reach_", name="reach_by_scope", storage="list<tuple<string,list<tuple<string,string>>,list<string>>>"),
-        ModelField(identity=b"surfac", name="surfaces_by_scope", storage="list<list<tuple<string,string>>>"),
+        ModelField(identity=b"reach_", name="reach_by_scope", storage=REACH),
+        ModelField(identity=b"surfac", name="surfaces_by_scope", storage=SURFACES),
     ])
 
 
@@ -40,6 +46,24 @@ def imports_description() -> Description:
     return model_description(IMPORTS, "incan.oven.rust-imports/2", [
         ModelField(identity=b"ident_", name="identity", storage="string"),
         ModelField(identity=b"import", name="imports", storage=REQUESTS),
+    ])
+
+
+def scope_page_description() -> Description:
+    """Keep ordered scope fragments in matching lanes, keyed by their page ordinal."""
+    return model_description(SCOPE_PAGE, "incan.oven.source-graph.page/1", [
+        ModelField(identity=b"import", name="imports_by_scope", storage=f"list<option<{REQUESTS}>>"),
+        ModelField(identity=b"number", name="page_number", storage="i64"),
+        ModelField(identity=b"reach_", name="reach_by_scope", storage=REACH),
+        ModelField(identity=b"surfac", name="surfaces_by_scope", storage=SURFACES),
+    ])
+
+
+def import_page_description() -> Description:
+    """Describe one numbered portion of the standalone Rust import requests."""
+    return model_description(IMPORT_PAGE, "incan.oven.rust-imports.page/1", [
+        ModelField(identity=b"import", name="imports", storage=REQUESTS),
+        ModelField(identity=b"number", name="page_number", storage="i64"),
     ])
 
 
@@ -98,17 +122,21 @@ def read_requests(value: Value) -> Result[list[JsonValue], str]:
 
 pub def encode_imports(identity: str, records: list[JsonValue]) -> Result[bytes, str]:
     """Persist Rust import requests with the source identity required to reuse them."""
-    return encode_graph_row(IMPORTS, imports_description(), [
-        required_value(b"ident_", Value.Text(identity)), required_value(b"import", requests(records)?),
-    ])
+    header = encode_graph_row(IMPORTS, imports_description(), [
+        required_value(b"ident_", Value.Text(identity)), required_value(b"import", Value.List([])),
+    ])?
+    lane = PageLane(identity=b"import", rows=items(requests(records)?)?)
+    return write_paged_record(header, encode_pages("Rust import requests", IMPORT_PAGE, import_page_description(), [lane])?)
 
 
 pub def decode_imports(encoded: bytes, identity: str) -> Result[Option[list[JsonValue]], str]:
     """Read the cached Rust import requests or return None when the stored source identity differs."""
-    fields = decode_graph_row(encoded, IMPORTS, imports_description(), 2)?
+    envelope = read_page_envelope(encoded)?
+    fields = decode_graph_row(encoded[envelope.start:envelope.end], IMPORTS, imports_description(), 2)?
     if text(fields[0].value)? != identity:
         return Ok(None)
-    return Ok(Some(read_requests(fields[1].value)?))
+    lanes = read_page_lanes(encoded, envelope, IMPORT_PAGE, import_page_description(), [b"import"])?
+    return Ok(Some(read_requests(Value.List(items(fields[1].value)? + lanes["import"]))?))
 
 
 pub def encode_scopes(graphs: list[JsonValue]) -> Result[bytes, str]:
@@ -120,23 +148,121 @@ pub def encode_scopes(graphs: list[JsonValue]) -> Result[bytes, str]:
         mut reads: list[Value] = []
         for item in required_items(graph, "read")?:
             reads.append(Value.Tuple([Value.Text(required_text(item, "path")?), Value.Text(required_text(item, "digest")?)]))
-        reach.append(Value.Tuple([Value.Text(required_text(graph, "scope")?), Value.List(reads), text_list(required_items(graph, "absent")?)?]))
+        absent = items(text_list(required_items(graph, "absent")?)?)?
+        scope = required_text(graph, "scope")?
+        mut requested: list[Value] = []
+        mut has_imports = false
         match graph.get("imports"):
-            Some(rows) => imports.append(Value.Some([requests(array_value(rows)?)?]))
-            None => imports.append(Value.NoneValue)
+            Some(rows) =>
+                requested = items(requests(array_value(rows)?)?)?
+                has_imports = true
+            None => pass
         mut surfaced: list[Value] = []
         if graph.get("surfaces") is not None:
             for item in required_items(graph, "surfaces")?:
                 surfaced.append(Value.Tuple([Value.Text(required_text(item, "path")?), Value.Text(required_text(item, "surface")?)]))
-        surfaces.append(Value.List(surfaced))
-    return encode_graph_row(SOURCES, graph_description(), [
-        required_value(b"import", Value.List(imports)), required_value(b"reach_", Value.List(reach)),
-        required_value(b"surfac", Value.List(surfaces)),
-    ])
+        count = max([len(reads), len(absent), len(requested), len(surfaced), 1])
+        for offset in range(0, count, PAGE_ROWS):
+            end = offset + PAGE_ROWS
+            owner = match offset:
+                0 => scope
+                _ => ""
+            reach.append(Value.Tuple([
+                Value.Text(owner), Value.List(reads[offset:end]), Value.List(absent[offset:end]),
+            ]))
+            fragment = match has_imports:
+                true => Value.Some([Value.List(requested[offset:end])])
+                false => Value.NoneValue
+            imports.append(fragment)
+            surfaces.append(Value.List(surfaced[offset:end]))
+    header = encode_graph_row(SOURCES, graph_description(), [
+        required_value(b"import", Value.List([])), required_value(b"reach_", Value.List([])),
+        required_value(b"surfac", Value.List([])),
+    ])?
+    lanes = [PageLane(identity=b"import", rows=imports), PageLane(identity=b"reach_", rows=reach),
+        PageLane(identity=b"surfac", rows=surfaces)]
+    return write_paged_record(header, encode_pages("source graph", SCOPE_PAGE, scope_page_description(), lanes)?)
 
 
 pub def decode_scopes(encoded: bytes, include_imports: bool) -> Result[list[JsonValue], str]:
     """Read path witnesses alone or reconstruct scopes with Rust import requests and surface digests."""
+    envelope = read_page_envelope(encoded)?
+    if envelope.count is None:
+        return decode_legacy_scopes(encoded, include_imports)
+    header = decode_graph_row(encoded[envelope.start:envelope.end], SOURCES, graph_description(), 3)?
+    for field in header:
+        if len(items(field.value)?) != 0:
+            return Err("paged source graph header already holds scope rows")
+    if not include_imports:
+        projected = read_page_lanes(encoded, envelope, SCOPE_PAGE, scope_page_description(), [b"reach_"], projected=true)?
+        fragments = restore_scopes(projected["reach_"], [], [], false)?
+        return Ok([scope.document(false) for scope in fragments])
+    lanes = read_page_lanes(encoded, envelope, SCOPE_PAGE, scope_page_description(), [b"import", b"reach_", b"surfac"])?
+    fragments = restore_scopes(lanes["reach_"], lanes["import"], lanes["surfac"], include_imports)?
+    return Ok([scope.document(include_imports) for scope in fragments])
+
+
+model ScopeRows:
+    """The selected rows of one source scope assembled from its successive fragments."""
+
+    pub scope: str
+    pub reads: list[JsonValue] = []
+    pub absent: list[JsonValue] = []
+    pub imports: Option[list[JsonValue]] = None
+    pub surfaces: list[JsonValue] = []
+
+    pub def document(self, include_imports: bool) -> JsonValue:
+        """Restore the public graph projection, including the distinction between absent and empty imports."""
+        mut values = {"scope": JsonValue.string(self.scope), "read": JsonValue.array(self.reads),
+            "absent": JsonValue.array(self.absent)}
+        if include_imports:
+            if let Some(imports) = self.imports:
+                values["imports"] = JsonValue.array(imports)
+            if len(self.surfaces) > 0:
+                values["surfaces"] = JsonValue.array(self.surfaces)
+        return JsonValue.object(values)
+
+
+def restore_scopes(
+    reach: list[Value], imports: list[Value], surfaces: list[Value], include_imports: bool,
+) -> Result[list[ScopeRows], str]:
+    """Join fragments under their first scope and preserve each inventory's original order."""
+    if include_imports and (len(reach) != len(imports) or len(reach) != len(surfaces)):
+        return Err("source graph fragment lanes have different lengths")
+    mut found: list[ScopeRows] = []
+    for index in range(len(reach)):
+        row = tuple_items(reach[index], 3)?
+        name = text(row[REACH_SCOPE_PART])?
+        if name != "":
+            found.append(ScopeRows(scope=name))
+        if len(found) == 0:
+            return Err("source graph starts with a continuation")
+        mut scope = found.pop()
+        for item in items(row[REACH_READS_PART])?:
+            pair = tuple_items(item, 2)?
+            scope.reads.append(JsonValue.object({"path": JsonValue.string(text(pair[0])?),
+                "digest": JsonValue.string(text(pair[1])?)}))
+        scope.absent.extend(array_value(read_text_list(row[REACH_ABSENT_PART])?)?)
+        if include_imports:
+            match imports[index]:
+                Value.NoneValue => pass
+                Value.Some(rows) =>
+                    if len(rows) != 1:
+                        return Err("invalid source graph import fragment")
+                    mut combined = take(scope.imports).unwrap_or([])
+                    combined.extend(read_requests(rows[0])?)
+                    scope.imports = Some(combined)
+                _ => return Err("invalid source graph import fragment")
+            for item in items(surfaces[index])?:
+                pair = tuple_items(item, 2)?
+                scope.surfaces.append(JsonValue.object({"path": JsonValue.string(text(pair[0])?),
+                    "surface": JsonValue.string(text(pair[1])?)}))
+        found.append(scope)
+    return Ok(found)
+
+
+def decode_legacy_scopes(encoded: bytes, include_imports: bool) -> Result[list[JsonValue], str]:
+    """Read the pre-pagination record without invalidating existing source graph witnesses."""
     mut reach: list[Value] = []
     mut imports: list[Value] = []
     mut surfaces: list[Value] = []

@@ -135,6 +135,7 @@ pub def select_program_records(
         cutoff,
         reachable_modules=modules,
         compact_authority=request.toolchain.supports_plan_module_selection_digest,
+        paged_authority=request.toolchain.supports_paged_plan_module_selection,
         plan_reads=plan_frames,
     )?
     covered = plan_modules.covered

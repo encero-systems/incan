@@ -440,29 +440,45 @@ pub def value_frame(selected: Snapshot, key: RecordKey) -> Result[Option[ValueFr
 
 
 const PLAN_MODULE_AUTHORITY_ROW: bytes = b"plnwit\x00"
+const PLAN_MODULE_AUTHORITY_ROSTER: bytes = b"plnros\x00"
+const PLAN_MODULE_AUTHORITY_PAGE: bytes = b"plnpgs\x00"
+const SELECTED_MODULES: str = "list<tuple<string,string,string,i64,boolean,i64,string>>"
+const SELECTION_SCOPE: str = "tuple<string,string,string,i64,string,string,string,string>"
 
 
 def plan_module_authority_description() -> Description:
     """Describe the same Crumb row the native Plan decoder authenticates for this activation."""
     return model_description(PLAN_MODULE_AUTHORITY_ROW, "incan.plan-module-selection/1", [
         ModelField(
-            identity=b"module", name="modules", storage="list<tuple<string,string,string,i64,boolean,i64,string>>",
+            identity=b"module", name="modules", storage=SELECTED_MODULES,
         ),
         ModelField(
-            identity=b"scope_", name="scope", storage="tuple<string,string,string,i64,string,string,string,string>",
+            identity=b"scope_", name="scope", storage=SELECTION_SCOPE,
         ),
     ])
 
 
 def plan_module_authority(
-    selected: Borrowed[Snapshot], origin: str, records: Borrowed[list[AdmittedPlanModule]],
-) -> Result[SelectedBodyPage, str]:
+    selected: Borrowed[Snapshot], origin: str, records: Borrowed[list[AdmittedPlanModule]], paged: bool,
+) -> Result[tuple[SelectedBodyPage, list[SelectedBodyPage]], str]:
     """Name the exact encoded selection while the request still owns its graph snapshot."""
     scope = Value.Tuple([
         Value.Text(selected.root.value.clone()), Value.Text(selected.root.placement.clone()),
         Value.Text(selected.digest.clone()), integer_field(selected.generation), Value.Text(selected.view.clone()),
         Value.Text(selected.index.clone()), Value.Text(origin), Value.Text(LOWERING_PROFILE),
     ])
+    ordered = authority_modules(records)?
+    authority, pages = match paged:
+        true => paged_plan_authority(scope, ordered)?
+        false => legacy_plan_selection(scope, ordered)?
+    digest = hexlify(sha256.digest(authority))
+    if not canonical_digest(digest):
+        return Err("selected plan-module authority has a noncanonical digest")
+    return Ok((SelectedBodyPage(key=PLAN_MODULE_SELECTION_PAGE, value=authority, digest=digest), pages))
+
+
+def authority_modules(records: Borrowed[list[AdmittedPlanModule]]) -> Result[list[Value], str]:
+    """Project each admitted module into the canonical name order used by both authority encodings."""
     mut modules: Dict[str, Value] = {}
     for record in records:
         let module: Borrowed[str] = record.plan.module
@@ -474,14 +490,41 @@ def plan_module_authority(
             Value.Boolean(record.placement_current), integer_field(record.namespace),
             Value.Text(record.certificate.clone()),
         ])
+    return Ok([modules[module] for module in sorted([name for name in modules.keys()])])
+
+
+def legacy_plan_selection(scope: Value, ordered: list[Value]) -> Result[tuple[bytes, list[SelectedBodyPage]], str]:
+    """Keep the one-row descriptor for an authenticated predecessor driver."""
     authority = encode_graph_row(PLAN_MODULE_AUTHORITY_ROW, plan_module_authority_description(), [
-        crumb_field(b"module", Value.List([modules[module] for module in sorted([name for name in modules.keys()])])),
-        crumb_field(b"scope_", scope),
+        crumb_field(b"module", Value.List(ordered)), crumb_field(b"scope_", scope),
     ])?
-    digest = hexlify(sha256.digest(authority))
-    if not canonical_digest(digest):
-        return Err("selected plan-module authority has a noncanonical digest")
-    return Ok(SelectedBodyPage(key=PLAN_MODULE_SELECTION_PAGE, value=authority, digest=digest))
+    pages: list[SelectedBodyPage] = []
+    return Ok((authority, pages))
+
+
+def paged_plan_authority(scope: Value, ordered: list[Value]) -> Result[tuple[bytes, list[SelectedBodyPage]], str]:
+    """Bind the graph scope and the ordered bounded pages under the independently passed authority digest."""
+    description = model_description(PLAN_MODULE_AUTHORITY_PAGE, "incan.plan-module-selection.page/1", [
+        ModelField(identity=b"module", name="modules", storage=SELECTED_MODULES),
+        ModelField(identity=b"number", name="page_number", storage="i64"),
+    ])
+    lane = PageLane(identity=b"module", rows=ordered)
+    mut pages: list[SelectedBodyPage] = []
+    mut hasher = sha256.new()
+    for data in encode_pages("plan-module authority", PLAN_MODULE_AUTHORITY_PAGE, description, [lane])?:
+        hasher.update(data)
+        key = f"{PLAN_MODULE_SELECTION_PAGE}.page-{len(pages)}"
+        pages.append(SelectedBodyPage(key=key, value=data))
+    roster = model_description(PLAN_MODULE_AUTHORITY_ROSTER, "incan.plan-module-selection/2", [
+        ModelField(identity=b"count_", name="page_count", storage="i64"),
+        ModelField(identity=b"digest", name="pages_digest", storage="string"),
+        ModelField(identity=b"scope_", name="scope", storage=SELECTION_SCOPE),
+    ])
+    header = encode_graph_row(PLAN_MODULE_AUTHORITY_ROSTER, roster, [
+        crumb_field(b"count_", integer_field(len(pages))),
+        crumb_field(b"digest", Value.Text(hexlify(hasher.finalize_bytes()))), crumb_field(b"scope_", scope),
+    ])?
+    return Ok((header, pages))
 
 
 pub def select_plan_modules(
@@ -495,6 +538,7 @@ pub def select_plan_modules(
     reachable_modules: Option[list[str]] = None,
     compact_authority: bool = false,
     plan_reads: PlanReads = PlanReads(),
+    paged_authority: bool = false,
 ) -> Result[PlanModuleSelection, str]:
     """
     Admit whole every module whose plan record still validates in the selected graph and that this request leaves
@@ -576,7 +620,9 @@ pub def select_plan_modules(
         selection.kept.append(entry)
 
     if compact_authority and len(selection.records) > 0:
-        selection.authority = Some(plan_module_authority(selected, origin, selection.records)?)
+        authority, pages = plan_module_authority(selected, origin, selection.records, paged_authority)?
+        selection.authority = Some(authority)
+        selection.pages.extend(pages)
     selection.kept_unchanged = all_kept and len(selection.kept) == len(recorded)
     return Ok(selection)
 
