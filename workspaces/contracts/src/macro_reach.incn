@@ -49,12 +49,12 @@ def check_changed_value(incan: str, project: Path, command: list[str], consumer:
     manifest = consumer.joinpath("loaf.toml")
     original = read(manifest)?
     write(manifest, original.replace('inputs = ["value.txt"]', "inputs = []"))?
-    checked = check_policy(incan, project, command, macros)
+    checked = check_policy(incan, project, command, consumer.joinpath("value.txt"), macros)
     write(manifest, original)?
     return checked
 
 
-def check_policy(incan: str, project: Path, command: list[str], macros: list[str]) -> Result[None, str]:
+def check_policy(incan: str, project: Path, command: list[str], input: Path, macros: list[str]) -> Result[None, str]:
     """Use a separate user configuration alongside the runner's selected installation and existing Bakery."""
     installed = Path(get_or("INCAN_HOME", Path(get_or("HOME", "")).joinpath(".incan").0))
     temporary = io_result(TemporaryDirectory.try_new())?
@@ -75,7 +75,10 @@ def check_policy(incan: str, project: Path, command: list[str], macros: list[str
     selected = [string_of(value)? for value in items(required(observed, "macros")?)?]
     if optional_text(observed, "mode") != "observe" or selected != macros:
         return Err("the observe product did not record its selected mode and both exact artifacts")
-    again = invoke(incan, command, project)?
+    write(input, "47\n")?
+    require_value(invoke(incan, command, project, settings)?, "47", "unchanged observe policy after an undeclared edit")?
+    write(config, f"[macro-authority]\nmode='governed'\nartifacts=['{macros[0]}','{macros[1]}']\n")?
+    again = invoke(incan, command, project, settings)?
     if again.code != Some(1) or "outside the reach" not in again.stderr or "consumer/value.txt" not in again.stderr:
         return Err(f"the governed request after observe did not refuse the undeclared read: {again.stderr}")
     return Ok(None)
