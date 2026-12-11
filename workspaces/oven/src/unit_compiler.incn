@@ -44,6 +44,7 @@ from compiler_rust_records import bind_request_rust_records, rust_record_digest,
 from compiler_worker import compile_resident, macro_handoff_status, served_resident
 from native_macro_handoff import submitted_handoff
 from compiler_body_rows import PROJECT_SOURCE_MODULES_MARKER
+pub from compiler_plan_modules import FRAME_LIST
 from core_process import wait_for_command
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
 from files import discard_file, json_text, open_stream, read, read_bytes
@@ -103,9 +104,6 @@ pub model CompletedPlanEvents:
 const CHECKED_BODIES_SCHEMA: str = "incan.checked-bodies/1"
 # The companion naming a staged page by the digest of its bytes, beside the page the compiler reads.
 pub const DIGEST_COMPANION: str = ".digest"
-# The file naming every page offered by its store frame instead of a copy, one line per page: its name, the segment,
-# the value's offset and length, and its digest, separated by tabs. A request stages it once.
-pub const FRAME_LIST: str = "frames.list"
 
 
 pub def compile_prepared_unit(

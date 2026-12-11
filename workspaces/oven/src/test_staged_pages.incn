@@ -4,11 +4,17 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.primitives.text import copy_frozen_bytes
-from pub::incan_mir_plan import PLAN_MODULE_SELECTION_PAGE
+from pub::incan_mir_plan import (
+    ADMITTED_MODULE_NOTE, PLAN_MODULE_FAMILY, PLAN_MODULE_SELECTION_PAGE, WholeModuleAdmission,
+    encode_whole_module_admission,
+)
+from pub::internal_models.records import encode_record_key
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
 from scratch import scratch_directory
 from incan_units import obtain_executable
 from compiler_body_values import SelectedBodyPage
+from compiler_body_keys import body_key
+from compiler_plan_modules import stage_native_plan_frames
 from files import read, read_bytes, write
 from freshness_fixtures import make_executable
 from unit import UnitDescription
@@ -105,6 +111,39 @@ pub def test_pages_offered_by_their_store_frames_are_staged_as_one_frame_list() 
         names.append(entry.name())
     expected = sorted([FRAME_LIST, "namespace-page", "namespace-page" + DIGEST_COMPANION, "producer-profile"])
     assert sorted(names) == expected, f"staged {sorted(names)}"
+    verify_native_frame_exchange(scratch.path(), directory, other)?
+    return Ok(None)
+
+
+def verify_native_frame_exchange(root: Path, records: Path, unselected: str) -> Result[None, str]:
+    """The native compiler receives only its selected range and keeps the same bytes across handoffs."""
+    segment = root.joinpath("whole.seg")
+    cache = root.joinpath("frames")
+    admissions = records.joinpath("admissions")
+    io_result(cache.mkdir(true, true))?
+    io_result(admissions.mkdir(true, true))?
+    io_result(segment.write_bytes(b"outside|selected|outside"))?
+    digest = hexlify(sha256.digest(b"selected"))
+    key = body_key(PLAN_MODULE_FAMILY, "probe", "src/named.incn", "checked", digest)
+    note = WholeModuleAdmission(
+        module="named", output=encode_record_key(key)?, digest=digest, count=1, selection=DIGEST,
+    )
+    admission = admissions.joinpath("6e616d6564" + ADMITTED_MODULE_NOTE)
+    io_result(admission.write_bytes(encode_whole_module_admission(note)?))?
+    inventory = records.joinpath(FRAME_LIST)
+    original = f"{NAMED}\t{segment.0}\t8\t8\t{digest}\n{unselected}\t/missing\t0\t8\t{digest}\n"
+    write(inventory, original)?
+    stage_native_plan_frames(records, cache)?
+    frame = cache.joinpath(digest)
+    assert read_bytes(frame)? == b"selected"
+    assert read(inventory)? == f"{NAMED}\t{frame.0}\t0\t8\t{digest}\n"
+    io_result(segment.unlink())?
+    write(inventory, original)?
+    stage_native_plan_frames(records, cache)?
+    assert read_bytes(frame)? == b"selected"
+    io_result(admission.unlink())?
+    stage_native_plan_frames(records, cache)?
+    assert not frame.exists()
     return Ok(None)
 
 

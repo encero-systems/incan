@@ -15,6 +15,7 @@ from pub::incan_mir_plan import (
     PARTIAL_MODULE_NOTE,
     PLAN_MODULE_FAMILY,
     PLAN_MODULE_REUSE_REPORT,
+    POSITIONED_MODULE_PAGE,
     WHOLE_ADMISSION_SELECTOR,
     PlanModuleFunction,
     PlanModuleValue,
@@ -37,8 +38,72 @@ from compiler_positioned_demands import refresh_positioned_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from jec import begin as begin_work, record as record_work
 from error_text import encoding_result
-from files import read_bytes
+from files import parse_json, read, read_bytes
+from publication import publish, publish_binary
 from pub::incan_platform.error_text import io_result
+
+# A selected staged page names its segment, offset, length, and digest on one tab-separated line.
+pub const FRAME_LIST: str = "frames.list"
+
+
+pub def stage_native_plan_frames(records: Path, cache: Path) -> Result[None, str]:
+    """Rebind admitted native Plan reads to exact page bytes inside the compiler's input grant."""
+    inventory = records.joinpath(FRAME_LIST)
+    admissions = records.joinpath("admissions")
+    mut kept: set[str] = set()
+    if inventory.is_file() and admissions.is_dir():
+        selected = selected_native_frames(admissions)?
+        mut rebound: list[str] = []
+        for line in read(inventory)?.split("\n"):
+            if line == "":
+                continue
+            fields = line.split("\t")
+            if len(fields) != 5:
+                return Err("malformed selected Plan frame list")
+            name, segment, start, size, digest = fields[0], fields[1], fields[2], fields[3], fields[4]
+            if name in selected:
+                if selected[name] != digest or not canonical_digest(digest):
+                    return Err("positioned Plan frame differs from its admitted page digest")
+                frame = cache.joinpath(digest)
+                publish_native_plan_frame(frame, Path(segment), start, size, digest)?
+                kept.add(digest)
+                rebound.append(f"{name}\t{frame.0}\t0\t{size}\t{digest}\n")
+        publish(inventory, "".join(rebound))?
+    elif inventory.exists():
+        io_result(inventory.unlink())?
+    for frame in io_result(cache.iterdir())?:
+        if frame.name() not in kept:
+            io_result(frame.unlink())?
+    return Ok(None)
+
+
+def selected_native_frames(admissions: Path) -> Result[Dict[str, str], str]:
+    """Select only the positioned backing pages the detached native compiler reopens."""
+    mut selected: Dict[str, str] = {}
+    for entry in io_result(admissions.iterdir())?:
+        if entry.name().endswith(ADMITTED_MODULE_NOTE):
+            if let Some(note) = positioned_admission_at(entry)?:
+                name = hexlify(note.module.encode("utf-8")) + POSITIONED_MODULE_PAGE
+                selected[name] = note.digest
+    return Ok(selected)
+
+
+def publish_native_plan_frame(frame: Path, segment: Path, start: str, size: str, digest: str) -> Result[None, str]:
+    """Transfer one bounded range once per grant without exposing its Bakery segment to the compiler."""
+    if frame.is_file():
+        return Ok(None)
+    offset = parse_json(start)?.as_int().unwrap_or(-1)
+    length = parse_json(size)?.as_int().unwrap_or(-1)
+    if offset < 0 or length <= 0 or length > int(MAX_PLAN_MODULE_SELECTION_BYTES):
+        return Err("selected Plan frame range is invalid")
+    file = io_result(segment.open("rb"))?
+    _ = io_result(file.seek(offset, 0))?
+    bytes = io_result(file.read_exact(length))?
+    actual = hexlify(sha256.digest(bytes))
+    if actual != digest:
+        return Err("selected Plan frame changed before the native compiler could read it")
+    return publish_binary(frame, bytes)
+
 
 pub model StagedPlan:
     """One plan function a request staged: where its module's record is kept, and what the record says of it."""

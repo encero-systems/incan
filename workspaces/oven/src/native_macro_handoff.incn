@@ -13,6 +13,7 @@ from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from apple_sdk import selected_sdk
 from codegen import DARWIN_UUID_SALT
 from compiler_environment_inputs import NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_REPORT
+from compiler_plan_modules import stage_native_plan_frames
 from core_process import CompilerContainment, CompilerGrant, CompilerOutput, set_environment
 from files import discard_file, make_directory, open_stream, read_bytes, read_json
 from json_fields import required_flag, required_items, required_text, string_value
@@ -372,7 +373,7 @@ def start_worker(handoff: Handoff, toolchain: Toolchain, parent: Path, key: str,
     root = temporary.path()
     inputs = root.joinpath("in")
     outputs = root.joinpath("out")
-    make_directory(inputs)?
+    make_directory(inputs.joinpath("frames"))?
     make_directory(outputs.joinpath("tmp"))?
     mut command = Command.new(toolchain.driver)
     command.args(["--rustc-handoff-worker", root.0, toolchain.sysroot] + plan.linker_options)
@@ -406,7 +407,7 @@ def start_pipe(
 
 def prepare_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[None, str]:
     """Populate the fixed exchange without changing any directory object the worker's grant names."""
-    clear_exchange(inputs)?
+    clear_exchange(inputs, retained="frames")?
     for member in ["tmp", "products", "report"]:
         directory = outputs.joinpath(member)
         if directory.is_dir():
@@ -424,12 +425,14 @@ def prepare_exchange(handoff: Handoff, inputs: Path, outputs: Path) -> Result[No
     ]:
         if source != "":
             _ = io_result(Path(source).copy(target, follow_symlinks=true, preserve_metadata=true))?
-    return Ok(None)
+    return stage_native_plan_frames(inputs.joinpath("records"), inputs.joinpath("frames"))
 
 
-def clear_exchange(root: Path) -> Result[None, str]:
+def clear_exchange(root: Path, retained: str = "") -> Result[None, str]:
     """Withdraw one completed turn's files while retaining the admitted directory itself."""
     for path in io_result(root.iterdir())?:
+        if path.name() == retained:
+            continue
         if path.is_dir() and not path.is_symlink():
             io_result(path.remove_tree())?
         else:
