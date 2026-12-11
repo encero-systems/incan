@@ -176,7 +176,7 @@ fn check_storage(root: &Path, sparse: &Path, selected: Option<&Path>) -> TestRes
         "package": "storage_consumer", "version": "0.1.0", "profile": "release",
         "declared_features": [], "active_features": [], "loaves": [], "rust_crates": ["storage_provider"],
         "contract_models": [], "c_headers": [], "externs": [], "search": [], "rust_abi": [sparse],
-        "graph_rust_records": selected,
+        "graph_rust_witnesses": selected,
     });
     let unit = UnitDescription::parse(described.to_string().as_bytes(), &root.join("main.unit.json"))
         .map_err(|error| error.message)?;

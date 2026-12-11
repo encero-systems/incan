@@ -197,7 +197,7 @@ def describe_standard(repository: Path, package: str, profile: str, toolchain: T
     ready = bind_request_rust_records(prepared_source_unit(project, profile, toolchain)?, toolchain)?
     # 2. Only standard publication stages a vocabulary worker.
     stage_standard_worker(ready)?
-    println(json_text(ready.to_json())?)
+    println(json_text(ready.to_json(toolchain.typed_unit_descriptions()))?)
     return Ok(None)
 
 

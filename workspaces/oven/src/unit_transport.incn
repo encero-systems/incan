@@ -58,7 +58,7 @@ pub def captured_source_arguments(toolchain: Toolchain) -> list[str]:
 
 pub def publish_unit_document(path: Path, unit: UnitDescription, typed: bool) -> Result[None, str]:
     """Send only the format advertised by this installed compiler."""
-    document = unit.to_json()
+    document = unit.to_json(typed)
     if typed:
         return publish_binary(path, encode_unit_document(document)?)
     return publish(path, json_result(document.to_pretty_json())?)

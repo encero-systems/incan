@@ -608,7 +608,14 @@ pub(super) fn recorded_impl_template(
         })
         .collect();
     named.insert(reference.def_id);
+    let id = tcx.def_path_hash(implementation);
     Some(RustImplementedTrait {
+        definition: Some(format!(
+            "{}::{:016x}{:016x}",
+            tcx.crate_name(implementation.krate),
+            id.stable_crate_id().as_u64(),
+            id.local_hash().as_u64(),
+        )),
         path: visible_path(tcx, reference.def_id),
         mutable_reference: matches!(reference.self_ty().kind(), ty::Ref(_, _, ty::Mutability::Mut)),
         self_type: display(tcx, reference.self_ty()),

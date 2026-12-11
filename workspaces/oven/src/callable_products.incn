@@ -18,7 +18,7 @@ from retained_readings import library_publication_reading
 from retained_reading_records import NATIVE_REVISION, PUBLIC_RUST_SURFACE
 from rust_library_item_paths import linked_record_path
 from toolchain import NativeCrate, Toolchain
-from unit import UnitDescription, UnitLoaf
+from unit import GRAPH_RUST_RECORDS, UnitDescription, UnitLoaf
 from unit_sources import SourceGraph
 from unit_freshness import (
     ArtifactIdentities,
@@ -150,8 +150,8 @@ def semantic_description(
     fields["active_features"] = JsonValue.array([])
     fields["checked_context"] = JsonValue.null()
     fields["checked_products"] = JsonValue.null()
-    if "graph_rust_records" in fields:
-        fields["graph_rust_records"] = JsonValue.null()
+    if GRAPH_RUST_RECORDS in fields:
+        fields[GRAPH_RUST_RECORDS] = JsonValue.null()
     if own_signature:
         own_records = [linked_record_path(native).0 for native in unit.externs if native.name == unit.own_rust_facade]
         fields["rust_abi"] = JsonValue.array(

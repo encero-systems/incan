@@ -22,7 +22,7 @@ from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_r
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
 from toolchain import Toolchain
-from unit import GRAPH_RUST_RECORDS, UnitDescription
+from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, UnitDescription
 from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
 from unit_sources import SourceGraph
 from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
@@ -32,11 +32,16 @@ from target_selection import cross_target
 pub const RUST_SLOT: str = "declaration-lookup"
 pub const LIBRARY_DECLARATION: str = "library-declaration"
 const FACTS: str = "facts.rustabi"
-const SLOTS: str = "slots.jsonl"
+const SLOTS: str = "selectors.jsonl"
 
 
 pub def supports_rust_records(toolchain: Borrowed[Toolchain]) -> bool:
-    """The selected descriptor schema proves the driver reads graph Rust records."""
+    """Whether the driver can bind a selected binary extraction to its own activation."""
+    return supports_rust_witnesses(toolchain) or toolchain.unit_descriptor_schema == SEED_GRAPH_RUST_RECORDS
+
+
+pub def supports_rust_witnesses(toolchain: Borrowed[Toolchain]) -> bool:
+    """Whether the extractor publishes the lookup witnesses Oven can stage into a graph."""
     return toolchain.unit_descriptor_schema == GRAPH_RUST_RECORDS
 
 
@@ -117,13 +122,15 @@ pub def prepare_rust_records(
         "" => rust_record_context(unit, toolchain)?
         known => known
     identity = fingerprint(
-        ["incan.oven.selected-rust-records/1", compiler_fingerprint(toolchain)?, context]
+        ["incan.oven.selected-rust-records/2", compiler_fingerprint(toolchain)?, context]
         + scope + demand + native_options,
     )?
     mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"
     fact = obtain_rust_records(store, identity, mark, unit, toolchain, native_options)?
     cache = required_member(store, fact, FACTS)?
-    slots = required_member(store, fact, SLOTS)?
+    mut slots = ""
+    if supports_rust_witnesses(toolchain):
+        slots = required_member(store, fact, SLOTS)?
     return Ok(Some(SelectedRustRecords(cache=cache, slots=slots)))
 
 
@@ -151,11 +158,11 @@ pub def bind_provider_rust_records(
     selection = match prepare_rust_records(store, unit, toolchain, paths, exact=true)?:
         Some(records) => records
         None => return Ok(unit)
-    signature = own_facet_signature(selection, unit.own_rust_facade)?
     mut prepared = unit.clone()
     prepared.graph_rust_cache = selection.cache
     prepared.graph_rust_slots = selection.slots
-    prepared.own_rust_signature = signature.unwrap_or("")
+    if selection.slots != "":
+        prepared.own_rust_signature = own_facet_signature(selection, unit.own_rust_facade)?.unwrap_or("")
     return Ok(prepared)
 
 
@@ -240,7 +247,7 @@ pub def stage_selected_rust_records(
 
 def rust_selection_key(origin: str) -> str:
     """Name the transaction's binding between an origin and its sealed extraction."""
-    return f"incan.engine.rust-record-selection/2\t{origin}"
+    return f"incan.engine.rust-record-selection/3\t{origin}"
 
 
 pub def rust_selection_current(selected: Snapshot, origin: str, records: SelectedRustRecords) -> Result[bool, str]:
@@ -261,19 +268,18 @@ pub def rust_evidence_key(key: Borrowed[RecordKey], origin: str) -> bool:
 
 
 pub def selected_rust_values(origin: str, records: SelectedRustRecords) -> Result[Dict[str, bytes], str]:
-    """Use the exact winning checker projection and declaration keys supplied in the bounded set."""
+    """Stage the selected lookup, definition, and alias witnesses under their individual graph keys."""
     mut values: Dict[str, bytes] = {}
     for line in read(Path(records.slots))?.split("\n"):
         if line == "":
             continue
         slot = parse_json(line)?
         path = required_text(slot, "path")?
-        item = nested(slot, "item")
-        if item.is_null():
-            continue
         key = rust_slot_key(origin, path)
         # A slot binds the selected facts, including lookups with no separate declaration such as thread safety.
-        item_digest = fingerprint([json_text(item)?])?
+        item_digest = match nested(slot, "item_digest").as_str():
+            Some(digest) => digest
+            None => continue
         projection = JsonValue.object(
             {"path": JsonValue.string(path), "item_digest": JsonValue.string(item_digest),
              "identity": nested(slot, "identity"), "alias": nested(slot, "alias"),
@@ -283,12 +289,12 @@ pub def selected_rust_values(origin: str, records: SelectedRustRecords) -> Resul
         if let Some(identity) = nested(slot, "identity").as_str():
             definition = rust_declaration_key(origin, required_text(slot, "kind")?, identity)
             definition_key = encode_record_key(definition)?
-            if let Some(record) = nested(slot, "declaration_record").as_str():
-                values[definition_key] = unhexlify(record).map_err((error) => f"invalid declaration record: {error:?}")?
+            if let Some(record) = nested(slot, "definition_digest").as_str():
+                values[definition_key] = unhexlify(record).map_err((error) => f"invalid Rust definition digest: {error:?}")?
             if let Some(alias) = nested(slot, "alias").as_str():
                 alias_key = rust_declaration_key(origin, "alias", alias)
-                record = required_text(slot, "alias_record")?
-                bytes = unhexlify(record).map_err((error) => f"invalid alias record: {error:?}")?
+                record = required_text(slot, "alias_digest")?
+                bytes = unhexlify(record).map_err((error) => f"invalid Rust alias digest: {error:?}")?
                 values[encode_record_key(alias_key)?] = bytes
     return Ok(values)
 

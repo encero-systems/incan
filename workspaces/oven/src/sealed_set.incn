@@ -192,16 +192,14 @@ def publish_verified(
     mut receipt = b""
     match stored:
         Some(previous) =>
-            if previous[:4] == b"CRMB":
-                receipt = local_receipt(set_root, verified).map_err(
-                    (detail) => failure(StoreFailure.Format, receipt_key, detail),
-                )?
-            else:
-                receipt = verified.document
-            if previous != receipt:
-                return Err(
-                    failure(StoreFailure.Conflict, receipt_key, "immutable set receipt already names another value"),
-                )
+            _ = admitted_receipt(set_root, previous).map_err(
+                (error) => failure(
+                    StoreFailure.Conflict,
+                    receipt_key,
+                    f"immutable set receipt already names another value ({error.detail})",
+                ),
+            )?
+            receipt = previous
         None =>
             receipt = local_receipt(set_root, verified).map_err(
                 (detail) => failure(StoreFailure.Format, receipt_key, detail),
@@ -789,7 +787,7 @@ pub def readmit(root: Path, directory: Path, set_root: str, supported: Profile) 
         transaction = restored_frame(transaction, view, key, encoded, envelope_bytes(verified.spec, entry)?)?
     receipt_key = SET_PREFIX + set_root
     receipt = local_receipt(set_root, verified).map_err((detail) => failure(StoreFailure.Format, receipt_key, detail))?
-    transaction = restored_frame(transaction, view, receipt_key, receipt, verified.document)?
+    transaction = restored_frame(transaction, view, receipt_key, receipt, verified.document, Some(set_root))?
     # 3. Payload identities remain pinned while replacement frames become visible atomically.
     for object in verified.objects:
         prepared = readmit_payload(root, transport_file(directory, f"payloads/{object.digest}")?, object.digest)?
@@ -797,7 +795,14 @@ pub def readmit(root: Path, directory: Path, set_root: str, supported: Profile) 
     return commit(transaction)
 
 
-def restored_frame(transaction: Transaction, view: Snapshot, key: str, value: bytes, predecessor: bytes) -> Result[Transaction, StoreError]:
+def restored_frame(
+    transaction: Transaction,
+    view: Snapshot,
+    key: str,
+    value: bytes,
+    predecessor: bytes,
+    receipt_root: Option[str] = None,
+) -> Result[Transaction, StoreError]:
     """Guard equal frozen frames, quarantine physical damage, and refuse intact revision disagreement."""
     match lookup(view, key):
         Err(error) =>
@@ -812,6 +817,9 @@ def restored_frame(transaction: Transaction, view: Snapshot, key: str, value: by
                     if current == predecessor:
                         return Ok(put(transaction, key, current, EXPECT_ABSENT))
                     if current != value:
+                        if let Some(root) = receipt_root:
+                            if admitted_receipt(root, current).is_ok():
+                                return Ok(put(transaction, key, current, EXPECT_ABSENT))
                         return Err(
                             failure(
                                 StoreFailure.Conflict,

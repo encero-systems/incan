@@ -25,7 +25,7 @@ fn report(directory: &Path, records: Option<&Path>) -> Result<DiagnosticReport, 
         "package": "selected_rust_records", "version": "0.1.0", "profile": "debug",
         "declared_features": [], "active_features": [], "loaves": [], "rust_crates": ["selected_native"],
         "contract_models": [], "c_headers": [], "externs": [], "search": [], "rust_abi": [],
-        "graph_rust_records": records,
+        "graph_rust_witnesses": records,
     });
     let unit = UnitDescription::parse(described.to_string().as_bytes(), &directory.join("main.unit.json"))
         .map_err(|error| error.message)?;

@@ -9,6 +9,7 @@ from scratch import scratch_directory
 from pub::incan_platform.store import EXPECT_ABSENT, Snapshot, begin, commit, durable_syncs, get, put, read_counts, segments
 from pub::incan_platform.store.failure_kind import StoreFailure
 from store_path_conversion import oven_path, payload_path, put_payload, snapshot
+from sealed_local_records import local_receipt, read_local_receipt
 from sealed_set import (
     MANIFEST_ENTRIES_PART,
     MANIFEST_ORIGIN_PART,
@@ -25,6 +26,7 @@ from sealed_set import (
     readmit,
     verify,
 )
+from sealed_set_types import Entry, Object, VerifiedSet
 from error_text import hash_result, json_result
 from files import json_text, read_bytes
 from json_fields import array_value
@@ -81,6 +83,7 @@ pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result
     assert store_result(get(both, right_key))? != None
     prove_mapped_value(both, spec, payload)?
     prove_previous_local_frames(base.joinpath("previous-home"), left, root, spec, payload)?
+    prove_paged_local_receipt(root, spec, payload)?
     assert inventory(home.joinpath("payloads"))? == payloads_before
     bundle_spec = specification(profile, "toolchain-bundle", [payload])
     bundle = base.joinpath("bundle")
@@ -107,6 +110,26 @@ pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result
     # 4. Damage and invalid identities are errors before any publication.
     prove_refusals(base, source, first, spec, left, home, root, payload)?
     assert inventory(home)? == before
+    return Ok(None)
+
+
+def prove_paged_local_receipt(root: str, spec: SetSpec, payload: str) -> Result[None, str]:
+    """The two bounded membership lanes restore independent lengths without changing the set's root."""
+    entries = [
+        Entry(record=Record(key=f"member/{index}", revision=payload, payloads=[], references=[]), value=payload)
+        for index in range(257)
+    ]
+    objects = [
+        Object(digest=hexlify(sha256.digest(f"object/{index}".encode("utf-8"))), length=index)
+        for index in range(129)
+    ]
+    supplied = VerifiedSet(spec=spec, entries=entries, objects=objects, index=payload, document=b"")
+    receipt = local_receipt(root, supplied)?
+    restored = read_local_receipt(root, receipt)?
+    assert [entry.record.key for entry in restored.entries] == [entry.record.key for entry in entries]
+    assert [item.digest for item in restored.objects] == [item.digest for item in objects]
+    assert [item.length for item in restored.objects] == [item.length for item in objects]
+    assert read_local_receipt(root, receipt[:len(receipt) - 1]).is_err()
     return Ok(None)
 
 

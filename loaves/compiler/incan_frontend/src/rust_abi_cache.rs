@@ -5,6 +5,7 @@
 //! its key. Speculative type-alias checks read just the path's alias projection.
 
 mod declaration;
+mod implementation_rows;
 mod indexed;
 mod public_names;
 mod strings;
@@ -13,6 +14,8 @@ pub use declaration::{
     rust_signature_row,
 };
 
+pub(crate) use declaration::address_implementation;
+pub(crate) use implementation_rows::ImplementationRows;
 pub(crate) use public_names::type_paths;
 pub use public_names::{RustPublicRoot, RustTypeIdentity, RustTypeNames, select_rust_type};
 use std::cell::{Cell, RefCell};
@@ -37,6 +40,7 @@ use internal_models_native::library_declaration_index::{
 use serde::{Deserialize, Serialize};
 
 use crate::library_manifest::NativeLibraryReader;
+pub(crate) use declaration::{Implementations, attach_implementations, implementation_templates};
 use indexed::SchemaHashes;
 
 /// A checked path projection's underlying definition, and the original binding when that path was an alias.
@@ -47,8 +51,8 @@ struct SelectedDefinition {
     exported: bool,
 }
 
-/// Layout 19 retains Rust layout constituents and substitutable native predicate regions.
-pub const RUST_ABI_CACHE_VERSION: u32 = 19;
+/// Layout 20 addresses trait implementation templates independently of the types and traits that name them.
+pub const RUST_ABI_CACHE_VERSION: u32 = 20;
 
 /// Earliest shipped layout with an authenticated Crumb extraction index.
 const SHIPPED_INDEX_VERSION: u32 = 14;
@@ -393,6 +397,7 @@ pub struct RustAbiCache {
     directory: Vec<Block>,
     payload: Payload,
     blocks: Mutex<Vec<(u32, Arc<Vec<u8>>)>>,
+    implementations: ImplementationRows<Vec<u8>>,
     public_names: std::sync::OnceLock<Result<RustTypeNames, String>>,
     #[cfg(test)]
     full_item_restorations: AtomicUsize,
@@ -581,6 +586,7 @@ impl RustAbiCache {
                 .collect(),
             payload,
             blocks: Mutex::new(Vec::with_capacity(RETAINED_BLOCKS)),
+            implementations: ImplementationRows::default(),
             public_names: std::sync::OnceLock::new(),
             #[cfg(test)]
             full_item_restorations: AtomicUsize::new(0),
@@ -795,12 +801,12 @@ impl RustAbiCache {
                 definition.storage.as_deref().ok_or_else(malformed_cache)?,
                 &self.strings,
                 project,
+                |key| self.implementation(key, project),
             )?
         } else {
             (
-                strings::decode_projected(
+                self.definition_signature(
                     &definition.signature,
-                    &self.strings,
                     project.map(|project| {
                         if keep_signature {
                             &observe as &strings::PathProjection
@@ -808,13 +814,12 @@ impl RustAbiCache {
                             project
                         }
                     }),
-                )
-                .map_err(RustAbiCacheError::Record)?,
+                )?,
                 Vec::new(),
             )
         };
         let defining_kind = if keep_signature && changed.get() {
-            Some(strings::decode(&definition.signature, &self.strings).map_err(RustAbiCacheError::Record)?)
+            Some(self.definition_signature(&definition.signature, None)?)
         } else {
             None
         };
@@ -844,6 +849,40 @@ impl RustAbiCache {
             }),
             defining_kind,
         })
+    }
+
+    /// Read the signature's implementation edges through the same bounded declaration index used for aliases.
+    fn definition_signature(
+        &self,
+        signature: &[u8],
+        project: Option<&strings::PathProjection>,
+    ) -> Result<RustItemKind, RustAbiCacheError> {
+        declaration::restore_signature(signature, &self.strings, project, |key| {
+            self.implementation(key, project)
+        })
+    }
+
+    /// Restore the selected template with the consumer's public names, sharing its authenticated signature bytes.
+    fn implementation(
+        &self,
+        key: &LibraryDeclarationKey,
+        project: Option<&strings::PathProjection>,
+    ) -> Result<incan_lang::interop::RustImplementedTrait, RustAbiCacheError> {
+        if key.kind != LibraryDeclarationKind::TraitImplementation {
+            return Err(malformed_cache());
+        }
+        let signature = self.implementations.retain(
+            key,
+            || RustAbiCacheError::Record("implementation row store is unavailable".into()),
+            || {
+                let signature = self.declaration_row(key)?.signature;
+                let source_bytes = signature.len();
+                Ok((signature, source_bytes))
+            },
+        )?;
+        let template =
+            strings::decode_projected(&signature, &self.strings, project).map_err(RustAbiCacheError::Record)?;
+        Ok(address_implementation(template, key))
     }
 
     /// Resolve the distinct alias and definition rows through the same authority for all path projections.

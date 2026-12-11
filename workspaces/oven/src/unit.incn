@@ -29,7 +29,8 @@ from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
 pub const UNIT_DESCRIPTION_SCHEMA: str = "incan.unit/1"
-pub const GRAPH_RUST_RECORDS: str = "graph_rust_records"
+pub const GRAPH_RUST_RECORDS: str = "graph_rust_witnesses"
+pub const SEED_GRAPH_RUST_RECORDS: str = "graph_rust_records"
 
 
 pub model UnitLoaf:
@@ -179,8 +180,8 @@ pub model UnitDescription:
                 return Ok(captured[path.0].text)
         return io_result(path.read_text("utf-8", "strict"))
 
-    pub def to_json(self) -> JsonValue:
-        """The description as the compiler reads it; only a unit that declares access names `toolchain_access`."""
+    pub def to_json(self, typed: bool = true) -> JsonValue:
+        """Project the compiler description, using the seed's ABI binding field on the JSON bootstrap wire."""
         mut fields = {"schema": JsonValue.string(UNIT_DESCRIPTION_SCHEMA), "source": JsonValue.string(self.source), "kind": JsonValue.string(
             self.kind,
         ), "program_entries": texts(self.program_entries), "project_root": JsonValue.string(self.project_root), "source_root": JsonValue.string(
@@ -209,7 +210,10 @@ pub model UnitDescription:
         if len(self.unadmitted_rust) > 0:
             fields["rust_admission_refusals"] = JsonValue.array([item.to_json() for item in self.unadmitted_rust])
         if self.graph_rust_cache != "":
-            fields[GRAPH_RUST_RECORDS] = JsonValue.string(self.graph_rust_cache)
+            field = match typed:
+                true => GRAPH_RUST_RECORDS
+                false => SEED_GRAPH_RUST_RECORDS
+            fields[field] = JsonValue.string(self.graph_rust_cache)
         if len(self.test_batch) > 0:
             fields["test_batch"] = texts(self.test_batch)
         if let Some(library) = self.project_library:
