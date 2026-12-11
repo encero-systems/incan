@@ -35,9 +35,7 @@ def open_scan[T with (Reconstruct, Walk)](
     view: Snapshot, prefix: str, compatibility: RowCompatibility,
 ) -> (int) -> Result[SourceStep[T], DataError]:
     """Lend one lazy index traversal its own progress and the source's compatibility evidence."""
-    state = Rc.new(RefCell.new(Some(Scan[T](
-        view=view, cursor=IndexCursor.open(view.root, view.index, prefix), compatibility=compatibility,
-    ))))
+    state = Rc.new(RefCell.new(Some(Scan[T].open(view, prefix, compatibility))))
     return (remaining) => scan_step[T](state, remaining)
 
 
@@ -63,6 +61,11 @@ class Scan[T with (Reconstruct, Walk)]:
     pending: Option[Entry] = None
     number: int = 0
     examined: int = 0
+
+    @staticmethod
+    pub def open(view: Snapshot, prefix: str, compatibility: RowCompatibility) -> Self:
+        """Bind a leased snapshot without advancing its index cursor."""
+        return Scan(view=view, cursor=IndexCursor.open(view.root, view.index, prefix), compatibility=compatibility)
 
     pub def pull(mut self, remaining: int) -> Result[SourceStep[T], DataError]:
         """Locate the next live frame and check its byte bound before decoding the value."""
@@ -113,7 +116,7 @@ pub class Table[T with (Reconstruct, Walk)]:
 
     def stream(self, after: ResumePosition, initial: Option[Snapshot]) -> RecordStream[ChangeEvent[str, T]]:
         """Keep the first selection and resume token in one demand-driven state cell."""
-        state = ChangeState[T](table=self, position=after, initial=initial, compatibility=RowCompatibility.create())
+        state = ChangeState.open(self, after, initial)
         held = Rc.new(RefCell.new(Some(state)))
         return RecordStream.from_source(
             (remaining) => change_step[T](held, remaining),
@@ -165,6 +168,11 @@ class ChangeState[T with (Reconstruct, Walk)]:
     active: Option[Difference] = None
     compatibility: RowCompatibility
 
+    @staticmethod
+    pub def open(table: Table[T], position: ResumePosition, initial: Option[Snapshot]) -> Self:
+        """Hold the table and optional initial lease until their first advancement."""
+        return ChangeState(table=table, position=position, initial=initial, compatibility=RowCompatibility.create())
+
     pub def pull(mut self, remaining: int) -> Result[SourceStep[ChangeEvent[str, T]], DataError]:
         """Deliver one bounded event, or pause at a retained head with no successor yet."""
         loop:
@@ -188,7 +196,9 @@ class ChangeState[T with (Reconstruct, Walk)]:
         """Open the initial snapshot, the remainder of an event group, or the next available revision."""
         after = self.position
         if after.source != self.table.source or after.revision < 0 or after.base < 0 or after.event < 0:
-            return Err(operation_failure("data.position", "changes", self.table.name, "position belongs to another source"))
+            return Err(operation_failure(
+                "data.position", "changes", self.table.name, "position belongs to another source",
+            ))
         if let Some(initial) = take(self.initial):
             return Ok(Some(Difference.open(None, initial, self.table.prefix, 0)))
         current, history = selected_history(self.table.root, self.table.name, self.table.policy).map_err(store_error)?
@@ -374,7 +384,7 @@ def revision_at(entry: Entry) -> bytes:
 def payload_bytes(entry: Entry) -> int:
     """Count the encoded value, excluding the fixed key-length field and key bytes."""
     match live(entry):
-        Some(location) => return location.length - 8 - len(entry.key.encode("utf-8"))
+        Some(location) => return location.length - 8 - len(entry.key)
         None => return 0
 
 
@@ -415,7 +425,8 @@ def store_error(error: StoreError) -> DataError:
 
 def record_error(number: int, key: str, error: CrumbError) -> DataError:
     """Keep the decoder failure and its source ordinal in the item error."""
-    return DataError.Record(number, DataCause(code="db.codec", operation="decode record", object=key, detail=error.detail))
+    cause = DataCause(code="db.codec", operation="decode record", object=key, detail=error.detail)
+    return DataError.Record(number, cause)
 
 
 def operation_failure(code: str, operation: str, object: str, detail: str) -> DataError:

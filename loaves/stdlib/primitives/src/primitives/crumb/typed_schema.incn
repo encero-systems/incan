@@ -39,18 +39,28 @@ pub class RowCompatibility:
         self, written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo], mut budget: Budget,
     ) -> Result[FieldPlans, CrumbError]:
         """Resolve one pair by digest and verify exact metadata before reusing its field map."""
-        digest = hexlify(written.digest)
-        mut known = self.plans.borrow_mut()
-        if digest in known.deref():
-            for entry in known.deref()[digest]:
-                if entry.written.metadata == written.source.metadata and same_reader(entry.requested, shape):
-                    return Ok(entry.fields.clone())
-        fields = prepare_fields(written, shape, budget)?
-        entry = PlannedShape(written=written.source, requested=shape, fields=fields.clone())
-        if digest not in known.deref():
-            known.deref_mut()[digest] = []
-        known.deref_mut()[digest].append(entry)
-        return Ok(fields)
+        mut known = self.plans.replace({})
+        result = prepare_known(known, written, shape, budget)
+        _ = self.plans.replace(known)
+        return result
+
+
+def prepare_known(
+    mut known: dict[str, list[PlannedShape]], written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo],
+    mut budget: Budget,
+) -> Result[FieldPlans, CrumbError]:
+    """Reuse a verified mapping or keep one newly admitted pair in the caller's cache."""
+    digest = hexlify(written.digest)
+    if digest in known:
+        for entry in known[digest]:
+            if entry.written.metadata == written.source.metadata and same_reader(entry.requested, shape):
+                return Ok(entry.fields.clone())
+    fields = prepare_fields(written, shape, budget)?
+    entry = PlannedShape(written=written.source, requested=shape, fields=fields.clone())
+    if digest not in known:
+        known[digest] = []
+    known[digest].append(entry)
+    return Ok(fields)
 
 
 def same_reader(left: Borrowed[ShapeInfo], right: Borrowed[ShapeInfo]) -> bool:
@@ -63,7 +73,9 @@ pub def prepare_fields(
 ) -> Result[FieldPlans, CrumbError]:
     """Plan one complete admitted record shape without inspecting any of its row values."""
     if written.kind != NominalKind.Record or model_key(shape, budget)? != written.key:
-        return Err(CrumbError(kind=CrumbFailure.ModelIdentityMismatch, detail="requested selector differs from stored selector"))
+        return Err(CrumbError(
+            kind=CrumbFailure.ModelIdentityMismatch, detail="requested selector differs from stored selector",
+        ))
     mut requested: list[FieldShape] = []
     for field in shape.fields:
         requested.append(describe_field(field, budget)?)

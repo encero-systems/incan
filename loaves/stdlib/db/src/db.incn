@@ -498,14 +498,17 @@ pub model Snapshot:
         """Admit an exact family descriptor once for this immutable selection."""
         name = family.namespace()
         descriptor = family.descriptor()
-        mut admitted = self.admitted.borrow_mut()
-        if name in admitted.deref() and descriptor in admitted.deref()[name]:
+        mut admitted = self.admitted.replace({})
+        if name in admitted and descriptor in admitted[name]:
+            _ = self.admitted.replace(admitted)
             return Ok(None)
-        check_family(selected, family, self.compatibility)?
-        if name not in admitted.deref():
-            admitted.deref_mut()[name] = []
-        admitted.deref_mut()[name].append(descriptor)
-        return Ok(None)
+        checked = check_family(selected, family, self.compatibility)
+        if checked.is_ok():
+            if name not in admitted:
+                admitted[name] = []
+            admitted[name].append(descriptor)
+        _ = self.admitted.replace(admitted)
+        return checked
 
     def selected(self, operation: str) -> Result[StoreSnapshot, DbError]:
         """Borrow the retained snapshot selection for a single operation."""

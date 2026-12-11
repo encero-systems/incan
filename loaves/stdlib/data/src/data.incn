@@ -96,7 +96,8 @@ pub enum DataError with Error:
             DataError.Source(cause) => return f"{cause.code} in {cause.operation}: {cause.object} {cause.detail}"
             DataError.Record(number, cause) => return f"Record {number}: {cause.code} {cause.object} {cause.detail}"
             DataError.Schema(kind) => return f"Undeclared record kind {kind}"
-            DataError.Limit(limits) => return f"A record does not fit within {limits.records} records and {limits.bytes} bytes"
+            DataError.Limit(limits) =>
+                return f"A record does not fit within {limits.records} records and {limits.bytes} bytes"
             DataError.ProjectionUnavailable(field) => return f"Direct projection is unavailable for {field}"
             DataError.HistoryGap(requested, _) => return f"Revision {requested.revision} is outside retained history"
             DataError.NotReplayable => return "The record source can only be read once"
@@ -143,11 +144,11 @@ pub class RecordSet[T]:
 
     pub def records(self) -> RecordReader[T]:
         """Start an independent finite traversal, leaving its first advancement unread."""
-        return RecordReader(cursor=self.open())
+        return RecordReader.create(self.open())
 
     pub def batches(self, limits: BatchLimits) -> BatchReader[T]:
         """Start an independent traversal using caller-selected record and byte bounds."""
-        return BatchReader(cursor=self.open(), limits=limits)
+        return BatchReader.create(self.open(), limits)
 
     pub def stream(self) -> RecordStream[T]:
         """Expose the same finite source through asynchronous advancement without starting a task."""
@@ -164,6 +165,11 @@ pub class RecordReader[T] with FallibleIterator[T, DataError]:
 
     cursor: RecordCursor[T]
 
+    @staticmethod
+    pub def create(cursor: RecordCursor[T]) -> Self:
+        """Keep the source's independent cursor for finite advancement."""
+        return RecordReader(cursor=cursor)
+
     def __next__(mut self) -> Result[Option[T], DataError]:
         """Read one record or report ordinary exhaustion or failure."""
         match self.cursor.advance(UNBOUNDED_RECORD_BYTES)?:
@@ -178,6 +184,11 @@ pub class BatchReader[T] with FallibleIterator[RecordBatch[T], DataError]:
 
     cursor: RecordCursor[T]
     limits: BatchLimits
+
+    @staticmethod
+    pub def create(cursor: RecordCursor[T], limits: BatchLimits) -> Self:
+        """Keep the source cursor and fixed delivery limits for this traversal."""
+        return BatchReader(cursor=cursor, limits=limits)
 
     def __next__(mut self) -> Result[Option[RecordBatch[T]], DataError]:
         """Read the next batch without consuming the first record of a later batch."""
@@ -214,7 +225,8 @@ pub class RecordStream[T]:
             match self.cursor.advance(UNBOUNDED_RECORD_BYTES)?:
                 SourceStep.Item(value, _, _, _) => return Ok(Some(value))
                 SourceStep.End => return Ok(None)
-                SourceStep.NeedsBytes => return Err(DataError.Limit(BatchLimits(records=1, bytes=UNBOUNDED_RECORD_BYTES)))
+                SourceStep.NeedsBytes =>
+                    return Err(DataError.Limit(BatchLimits(records=1, bytes=UNBOUNDED_RECORD_BYTES)))
                 SourceStep.Waiting => await sleep_ms(10)
 
     pub async def batches(mut self, limits: BatchLimits) -> Result[Option[RecordBatch[T]], DataError]:
