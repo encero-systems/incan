@@ -29,6 +29,22 @@ static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 static CONTENT_IDENTITIES: LazyLock<Mutex<HashMap<(PathBuf, String), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// A governed child's writable carrier cache and where Oven can admit the finished artifacts.
+pub(crate) struct CarrierPlacement {
+    pub(crate) scratch: PathBuf,
+    pub(crate) published: PathBuf,
+}
+
+impl CarrierPlacement {
+    /// Keep a carrier's content-relative name while selecting the location its consumer can load.
+    pub(crate) fn published_path(&self, path: &Path) -> PathBuf {
+        match path.strip_prefix(&self.scratch) {
+            Ok(relative) => self.published.join(relative),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+}
+
 /// One shared carrier and the exact native inputs whose implementations it already carries.
 struct Library {
     path: PathBuf,
@@ -181,13 +197,14 @@ pub(crate) fn write_witness(
     carriers: &[(String, PathBuf)],
     store: &Path,
     darwin: bool,
+    placement: Option<&CarrierPlacement>,
 ) -> Result<(), DriverError> {
     if !unchanged(inputs) {
         return Err(refusal(
             "dynamic native inputs are missing or changed during compilation",
         ));
     }
-    let libraries = witness_libraries(inputs, carriers, store, darwin)?;
+    let libraries = witness_libraries(inputs, carriers, store, darwin, placement)?;
     let bytes = serde_json::to_vec(&serde_json::json!({"schema": "incan.native-shared/2", "libraries": libraries}))
         .map_err(|error| refusal(&error.to_string()))?;
     fs::write(format!("{}.native-shared.json", output.display()), bytes).map_err(io_error)
@@ -199,6 +216,7 @@ fn witness_libraries(
     carriers: &[(String, PathBuf)],
     store: &Path,
     darwin: bool,
+    placement: Option<&CarrierPlacement>,
 ) -> Result<Vec<serde_json::Value>, DriverError> {
     let mut libraries = BTreeMap::new();
     for input in inputs {
@@ -221,7 +239,8 @@ fn witness_libraries(
         } else {
             content_identity(store, input)?
         };
-        let library = serde_json::json!({"name": name, "path": path, "sha256": digest});
+        let location = placement.map_or_else(|| path.to_path_buf(), |placement| placement.published_path(path));
+        let library = serde_json::json!({"name": name, "path": location, "sha256": digest});
         if libraries.insert(name, library).is_some() {
             return Err(refusal("duplicate selected dynamic library loader name"));
         }

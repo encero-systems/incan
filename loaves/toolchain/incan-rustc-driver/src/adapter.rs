@@ -3,6 +3,7 @@
 use crate::error::PlanError;
 use crate::identity::DriverIdentity;
 use crate::native_crates::native_roots;
+use crate::native_macro_reach::NativeMacroReach;
 use crate::plan::{CalleeKind, Carrier, Plan, PlanType, TerminatorKind};
 use crate::spans::Sources;
 use crate::{bodies, callees, declarations, types, union_debug, validation, value_enum_serde};
@@ -91,7 +92,7 @@ pub enum DriverError {
 struct Callbacks {
     /// The unstable features the unit's description declares; this session enables them and no others.
     features: Vec<String>,
-    library_facades: Vec<crate::library_exports::LibraryFacade>,
+    library_facades: Arc<Vec<crate::library_exports::LibraryFacade>>,
     search: Vec<rustc_session::search_paths::SearchPath>,
     shared: Vec<String>,
     development: bool,
@@ -107,6 +108,17 @@ struct Callbacks {
     /// Record-backed definitions and tracked inputs transferred to the compiler thread at session creation.
     reader: Option<Arc<PlanReader>>,
     external_verification: external_verification::VerifiedExternals,
+    /// Select native macros after the synthetic root's exact extern declarations exist, before expansion.
+    macro_selection: Option<MacroSelection>,
+    deferred: Option<NativeMacroReach>,
+}
+
+/// Candidate bindings and the compiler identity from the same native invocation that will use them.
+struct MacroSelection {
+    externs: Vec<(String, PathBuf)>,
+    search: Vec<PathBuf>,
+    sysroot: PathBuf,
+    host: String,
 }
 
 /// Compile a plan supplied directly by an Incan caller function into a native binary.
@@ -123,7 +135,7 @@ struct Callbacks {
 /// `overflow_checks` is the unit profile's integer overflow policy, the one the lowering already applied to the plan;
 /// rustc applies the same policy to the arithmetic it compiles from Rust crates, such as inlined standard library code.
 pub fn compile(
-    plan: Plan,
+    plan: Arc<Plan>,
     crate_name: &str,
     output: &Path,
     identity: &DriverIdentity,
@@ -135,13 +147,15 @@ pub fn compile(
     installed: &crate::native_shared::InstalledNative,
     kind: UnitKind,
     overflow_checks: bool,
-    library_facades: Vec<crate::library_exports::LibraryFacade>,
+    library_facades: Arc<Vec<crate::library_exports::LibraryFacade>>,
     plan_record_report: Option<&Path>,
     compact_definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
     previous_link_locator: Option<&Path>,
     captured_sources: Option<PathBuf>,
     captured_texts: BTreeMap<String, String>,
-) -> Result<(), DriverError> {
+    contained: bool,
+    carrier_placement: Option<&crate::native_shared::CarrierPlacement>,
+) -> Result<Option<NativeMacroReach>, DriverError> {
     ensure_no_active_plan()?;
     let mut timing = crate::native_timing::Timing::requested();
     force_plan_failure_once()?;
@@ -164,7 +178,28 @@ pub fn compile(
             if kind == UnitKind::Test {
                 roots.insert("test");
             }
-            crate::native_shared::libraries(roots, externs, dependency_search_paths, identity, store, installed)?
+            let needs_macro_host = if contained {
+                false
+            } else {
+                let selection = NativeMacroReach::select(
+                    externs
+                        .iter()
+                        .filter(|(name, _)| roots.contains(name.as_str()))
+                        .map(|(_, path)| path.clone()),
+                    externs,
+                    dependency_search_paths,
+                    &identity.sysroot,
+                    &identity.target,
+                )
+                .map_err(DriverError::Invocation)?;
+                !selection.macros.is_empty()
+            };
+            if needs_macro_host {
+                // Carrier production itself enters rustc. First obtain the whole unit's native selection without it.
+                Vec::new()
+            } else {
+                crate::native_shared::libraries(roots, externs, dependency_search_paths, identity, store, installed)?
+            }
         }
         None => Vec::new(),
     };
@@ -177,8 +212,7 @@ pub fn compile(
         crate::spans::CapturedSourceNames::Files,
     )
     .map_err(DriverError::Invocation)?;
-    let reader =
-        PlanReader::new(Arc::new(plan), plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
+    let reader = PlanReader::new(plan, plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
     let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
@@ -194,7 +228,14 @@ pub fn compile(
     );
     let search = crate::native_search::dependencies(&all, dependency_search_paths);
     let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
-    append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
+    append_native_linkage(
+        &mut args,
+        &shared,
+        identity,
+        shared_store,
+        links_sysroot,
+        carrier_placement,
+    )?;
     args.extend_from_slice(rustc_args);
     let private = match plan_record_report {
         Some(report)
@@ -235,10 +276,20 @@ pub fn compile(
         partition: kind == UnitKind::Program,
         reader: Some(Arc::new(reader)),
         external_verification: std::mem::take(&mut *compilation),
+        macro_selection: (!contained).then(|| MacroSelection {
+            externs: all,
+            search: dependency_search_paths.to_vec(),
+            sysroot: identity.sysroot.clone(),
+            host: identity.target.clone(),
+        }),
+        deferred: None,
     };
     let compiled = run_plan_compiler(&args, &mut callbacks);
     *compilation = std::mem::take(&mut callbacks.external_verification);
     compiled?;
+    if let Some(reach) = callbacks.deferred {
+        return Ok(Some(reach));
+    }
 
     // ---- Completed loader witnesses ----
     if let Some(held) = &private {
@@ -246,13 +297,21 @@ pub fn compile(
         held.publish(output, stores_objects)?;
     }
     if let Some(store) = shared_store {
-        publish_loader_witness(output, &callbacks, &shared, store, installed, identity)?;
+        publish_loader_witness(
+            output,
+            &callbacks,
+            &shared,
+            store,
+            installed,
+            identity,
+            carrier_placement,
+        )?;
     }
     if let Some(capture) = completed {
         capture.store_result(output);
     }
     callbacks.timing.mark("loader_witness");
-    Ok(())
+    Ok(None)
 }
 
 /// Admit the plan and the crate name before acquiring native compilation state.
@@ -273,6 +332,7 @@ fn publish_loader_witness(
     store: &Path,
     installed: &crate::native_shared::InstalledNative,
     identity: &DriverIdentity,
+    placement: Option<&crate::native_shared::CarrierPlacement>,
 ) -> Result<(), DriverError> {
     let observations = installed.store.as_deref().unwrap_or(store);
     crate::native_shared::write_witness(
@@ -281,6 +341,7 @@ fn publish_loader_witness(
         shared,
         observations,
         identity.target.ends_with("-apple-darwin"),
+        placement,
     )?;
     Ok(())
 }
@@ -320,6 +381,7 @@ fn append_native_linkage(
     identity: &DriverIdentity,
     shared_store: Option<&Path>,
     links_sysroot: bool,
+    placement: Option<&crate::native_shared::CarrierPlacement>,
 ) -> Result<(), DriverError> {
     if let Some(store) = shared_store {
         // Rustc's relative `-Crpath` entries would name the store from the staged output, not from the viewed copy.
@@ -338,7 +400,7 @@ fn append_native_linkage(
         }
         // The executable is linked in the bakery and run from a copy elsewhere, so its carriers are found through
         // absolute search paths into the carrier store of the installation that provided them.
-        args.extend(absolute_rpaths(shared, identity, darwin));
+        args.extend(absolute_rpaths(shared, identity, darwin, placement));
     }
     if links_sysroot {
         args.extend(sysroot_linkage(identity));
@@ -666,11 +728,17 @@ fn sysroot_linkage(identity: &DriverIdentity) -> Vec<String> {
 /// installation's carrier store, and the toolchain's standard library directory. A viewed copy of the executable loads
 /// them wherever it is placed. Proc-macro and other compile-time libraries are never loaded at run time, so their
 /// directories are not searched.
-fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIdentity, darwin: bool) -> Vec<String> {
+fn absolute_rpaths(
+    linked: &[(String, PathBuf)],
+    identity: &DriverIdentity,
+    darwin: bool,
+    placement: Option<&crate::native_shared::CarrierPlacement>,
+) -> Vec<String> {
     let mut directories: Vec<PathBuf> = vec![identity.sysroot.join("lib/rustlib").join(&identity.target).join("lib")];
     for (_, path) in linked {
+        let location = placement.map_or_else(|| path.to_path_buf(), |placement| placement.published_path(path));
         let shared = matches!(path.extension().and_then(|e| e.to_str()), Some("dylib" | "so"));
-        if let (true, Some(parent)) = (shared, path.parent()) {
+        if let (true, Some(parent)) = (shared, location.parent()) {
             if !directories.iter().any(|known| known == parent) {
                 directories.push(parent.to_path_buf());
             }

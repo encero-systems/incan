@@ -20,6 +20,7 @@ extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_symbol_mangling;
+extern crate rustc_target;
 extern crate rustc_trait_selection;
 extern crate thin_vec;
 
@@ -64,6 +65,7 @@ mod model_emit;
 mod native_attributes;
 mod native_crates;
 mod native_loans;
+mod native_macro_reach;
 mod native_plan_report;
 mod native_search;
 mod native_shared;
@@ -190,6 +192,8 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--resident") => worker::serve(&args[1..]),
         Some("--unit") => frontend::compile(&args[1..]),
         Some("--rustc-handoff") => rustc_process::serve(&args[1..]),
+        #[cfg(unix)]
+        Some("--rustc-handoff-worker") => rustc_process::serve_worker(&args[1..]),
         Some("--source-interface") => frontend::source_interface(&args[1..]),
         Some("--dependencies") => frontend::dependency_report(&args[1..]),
         Some("--compiler-records") => compiler_records::export(&args[1..]),

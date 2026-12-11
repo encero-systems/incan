@@ -92,7 +92,14 @@ impl MixedCompiler {
         if let Some(dependencies) = &inputs.source.dependencies {
             args.push(format!("--emit=link,dep-info={}", dependencies.display()));
         }
-        super::append_native_linkage(&mut args, &[], inputs.identity, None, inputs.access.links_sysroot())?;
+        super::append_native_linkage(
+            &mut args,
+            &[],
+            inputs.identity,
+            None,
+            inputs.access.links_sysroot(),
+            None,
+        )?;
         Ok(Self {
             args,
             scope,
@@ -130,7 +137,7 @@ impl MixedCompiler {
             refusal: None,
             native: Callbacks {
                 features: self.features,
-                library_facades: Vec::new(),
+                library_facades: Arc::default(),
                 search: self.search,
                 shared: Vec::new(),
                 development: false,
@@ -142,6 +149,8 @@ impl MixedCompiler {
                 partition: false,
                 reader: None,
                 external_verification: std::mem::take(&mut *lease),
+                macro_selection: None,
+                deferred: None,
             },
             capture: None,
             project: self.project,

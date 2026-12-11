@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use incan_driver::loaf_publication::PreparedLoafPublication;
 use incan_driver::unit::{ToolchainAccess, UnitKind};
@@ -23,6 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::identity::DriverIdentity;
 use crate::library_exports::LibraryFacade;
+use crate::native_macro_reach::NativeMacroReach;
 use crate::native_plan_report::PlanDigest;
 use crate::native_timing::Timing;
 use crate::plan::Plan;
@@ -50,9 +52,14 @@ impl PlanRecordProducts {
 /// decode it. The driver identity is not carried: a fresh process verifies it again from the sysroot.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RustcHandoff {
-    pub(crate) plan: Plan,
+    #[serde(with = "shared_value")]
+    pub(crate) plan: Arc<Plan>,
     pub(crate) crate_name: String,
     pub(crate) output: PathBuf,
+    /// The consuming Loaf owns external policy and any extra declared inputs.
+    pub(crate) project_root: PathBuf,
+    /// When no engine capture is present, the authored files whose spans the compiler can read.
+    pub(crate) source_paths: Vec<PathBuf>,
     pub(crate) sysroot: PathBuf,
     pub(crate) externs: Vec<(String, PathBuf)>,
     pub(crate) dependency_search_paths: Vec<PathBuf>,
@@ -62,7 +69,8 @@ pub(crate) struct RustcHandoff {
     pub(crate) installed: crate::native_shared::InstalledNative,
     pub(crate) kind: UnitKind,
     pub(crate) overflow_checks: bool,
-    pub(crate) library_facades: Vec<LibraryFacade>,
+    #[serde(with = "shared_value")]
+    pub(crate) library_facades: Arc<Vec<LibraryFacade>>,
     pub(crate) plan_record_report: Option<PathBuf>,
     pub(crate) plan_record_products: Option<PlanRecordProducts>,
     /// A test unit's collected tests, written beside the executable once it links.
@@ -81,11 +89,41 @@ pub(crate) struct RustcHandoff {
     /// Fingerprints already settled by lowering. A fresh process authenticates the staged notes instead.
     #[serde(skip)]
     pub(crate) compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
+    /// The pre-expansion compiler's native reach. Only the selected process may handle this packet.
+    #[serde(skip)]
+    pub(crate) macro_reach: Option<NativeMacroReach>,
+    /// A contained development compiler can publish carriers through its Oven owner, which checks their digests.
+    #[serde(skip)]
+    pub(crate) carrier_placement: Option<crate::native_shared::CarrierPlacement>,
+}
+
+/// Share a plan or facade table during local compilation and write its ordinary value when handing it off.
+mod shared_value {
+    use super::{Arc, Deserialize, Serialize};
+
+    /// Encode the shared value directly without cloning its contents.
+    pub(super) fn serialize<T: Serialize, S: serde::Serializer>(
+        value: &Arc<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_ref().serialize(serializer)
+    }
+
+    /// Restore one owned value for the native invocation.
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<T>, D::Error> {
+        T::deserialize(deserializer).map(Arc::new)
+    }
 }
 
 impl RustcHandoff {
     /// Run rustc, then write the test report and publish the Loaf; native-boundary failures remain retryable.
-    pub(crate) fn compile(mut self, identity: &DriverIdentity) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn compile(
+        mut self,
+        identity: &DriverIdentity,
+        contained: bool,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let native = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::native_compile", input = %self.output.display(), functions = self.plan.functions.len()).entered();
         let compact = {
             let _admission =
@@ -98,8 +136,8 @@ impl RustcHandoff {
             .plan_record_products
             .as_ref()
             .map(|products| products.root.join(crate::adapter::PREDECESSOR_LOCATOR));
-        crate::adapter::compile(
-            self.plan,
+        let defer = crate::adapter::compile(
+            Arc::clone(&self.plan),
             &self.crate_name,
             &self.output,
             identity,
@@ -111,22 +149,28 @@ impl RustcHandoff {
             &self.installed,
             self.kind,
             self.overflow_checks,
-            self.library_facades,
+            Arc::clone(&self.library_facades),
             self.plan_record_report.as_deref(),
             compact,
             previous_link.as_deref(),
-            self.captured_sources,
-            self.captured_texts,
+            self.captured_sources.clone(),
+            std::mem::take(&mut self.captured_texts),
+            contained,
+            self.carrier_placement.as_ref(),
         )
         .map_err(|error| error.to_string())?;
         drop(native);
+        if let Some(reach) = defer {
+            self.macro_reach = Some(reach);
+            return Ok(Some(self));
+        }
         if let Some(tests) = self.tests {
             std::fs::write(self.output.with_extension("tests.json"), tests)?;
         }
         if let Some((directory, publication)) = self.publication {
             publication.write(&directory).map_err(|error| error.to_string())?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Admit the same selection before either native placement reads its records.
@@ -193,8 +237,13 @@ impl RustcHandoff {
         self.captured_texts.clear();
         self.checked_sources = crate::spans::checked_texts()?;
         let path = self.output.with_extension("rustc-handoff");
-        let written = if timing.observes_handoff() {
-            write_with_proof(&self, &path).map(|proof| self.record_packet("writer", &path, proof))
+        let written = if timing.observes_handoff() || self.macro_reach.is_some() {
+            write_with_proof(&self, &path).and_then(|proof| {
+                if timing.observes_handoff() {
+                    self.record_packet("writer", &path, proof);
+                }
+                self.write_macro_selection(&path, proof.1)
+            })
         } else {
             write(&self, &path)
         };
@@ -205,6 +254,38 @@ impl RustcHandoff {
         }
         timing.mark("rustc_handoff_written");
         Ok(path)
+    }
+
+    /// Bind the native reach to the original packet bytes. Oven consumes this small receipt without decoding MIR.
+    fn write_macro_selection(&self, packet: &Path, digest: [u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(reach) = &self.macro_reach else {
+            return Ok(());
+        };
+        let records = self.plan_record_products.as_ref().map(|product| &product.root);
+        let receipt = serde_json::json!({
+            "schema": "incan.oven.native-macro-reach/1",
+            "packet_digest": hex::encode(digest),
+            "artifacts": reach.artifacts,
+            "macros": reach.macros,
+            "output": self.output,
+            "unit": self.crate_name,
+            "project_root": self.project_root,
+            "source_paths": self.source_paths,
+            "captured_sources": self.captured_sources,
+            "plan_record_report": self.plan_record_report,
+            "plan_record_products": records,
+            "shared_store": self.shared_store,
+            "carrier_store": self.installed.store,
+            "link_tools": self.installed.tools,
+            "rustc_args": self.rustc_args,
+            "library": self.kind == UnitKind::Library,
+        });
+        let path = packet.with_extension("rustc-macro-reach");
+        let parent = path.parent().ok_or("native handoff receipt has no parent directory")?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut staged, &receipt)?;
+        staged.persist(path)?;
+        Ok(())
     }
 
     /// Record the original packet identity with the expectation and settled outcome carried by its bytes.
@@ -227,25 +308,131 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     let [path] = arguments else {
         return Err("usage: incan-rustc-driver --rustc-handoff PATH".into());
     };
+    compile_packet(Path::new(path), None)
+}
+
+/// Compile through an inherited request stream. One owner holds the exchange directory and supplies exactly one
+/// packet per turn. The OS grants this process the same filesystem and execution authority for its whole lifetime.
+#[cfg(unix)]
+pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, stdin, stdout};
+
+    let [directory, sysroot, options @ ..] = arguments else {
+        return Err("usage: incan-rustc-driver --rustc-handoff-worker EXCHANGE SYSROOT [LINK OPTIONS]".into());
+    };
+    let exchange = std::fs::canonicalize(directory)?;
+    let identity = crate::identity::verify(Path::new(sysroot))?;
+    let packet = exchange.join("in/request.rustc-handoff");
+    let output = exchange.join("out/compiler.stdout");
+    let errors = exchange.join("out/compiler.stderr");
+    writeln!(stdout(), "incan.rustc-handoff-worker/1")?;
+    stdout().flush()?;
+    for request in stdin().lock().lines() {
+        if request? != "compile" {
+            return Err("invalid native compiler worker request".into());
+        }
+        let console = crate::worker::console::Capture::open_current(&output, &errors)?;
+        let result = compile_packet(&packet, Some((&identity, &exchange, options)));
+        let status = match result {
+            Ok(()) => 0,
+            Err(error) => crate::report(error.as_ref()),
+        };
+        console.restore()?;
+        if status != 0 {
+            crate::adapter::recover();
+        }
+        crate::spans::retain_checked_sources(&[])?;
+        incan_platform::release_free_heap();
+        writeln!(stdout(), "{status}")?;
+        stdout().flush()?;
+    }
+    Ok(())
+}
+
+/// Validate the handoff's own sysroot or require it to match the worker's already authenticated identity.
+fn compile_packet(
+    path: &Path,
+    expected: Option<(&DriverIdentity, &Path, &[String])>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut timing = Timing::requested();
-    let path = Path::new(path);
     let reading = tracing::trace_span!(
         target: "incan::invocation", "incan_rustc_driver::read_rustc_handoff",
     )
     .entered();
+    if expected.is_none() && path.with_extension("rustc-macro-reach").exists() {
+        return Err("this native handoff requires its selected macro compiler process".into());
+    }
     let encoded = std::fs::read(path)?;
-    let handoff: RustcHandoff = postcard::from_bytes(&encoded)?;
+    let mut handoff: RustcHandoff = postcard::from_bytes(&encoded)?;
     if timing.observes_handoff() {
         handoff.record_packet("reader", path, (encoded.len(), Sha256::digest(&encoded).into()));
     }
     drop(encoded);
-    std::fs::remove_file(path)?;
     timing.mark("rustc_handoff_read");
     crate::spans::retain_checked_sources(&handoff.checked_sources)?;
     drop(reading);
-    let identity = crate::identity::verify(&handoff.sysroot)?;
-    timing.mark("rustc_identity_verified");
-    handoff.compile(&identity)
+    match expected {
+        Some((identity, exchange, options)) => {
+            if handoff.sysroot.canonicalize()? != identity.sysroot {
+                return Err("native handoff names a different sysroot from its worker".into());
+            }
+            handoff.place_under_grant(exchange, options)?;
+            handoff.compile(identity, true).map(|_| ())
+        }
+        None => {
+            let identity = crate::identity::verify(&handoff.sysroot)?;
+            timing.mark("rustc_identity_verified");
+            match handoff.compile(&identity, false) {
+                Ok(Some(deferred)) => {
+                    let mut digest = PlanDigest::new(std::io::sink());
+                    std::io::copy(&mut File::open(path)?, &mut digest)?;
+                    deferred.write_macro_selection(path, digest.finish().1)
+                }
+                result => {
+                    std::fs::remove_file(path)?;
+                    result.map(|_| ())
+                }
+            }
+        }
+    }
+}
+
+impl RustcHandoff {
+    /// Use the owner's exchange paths for per-request files. All native compiler writes stay in its output tree.
+    fn place_under_grant(
+        &mut self,
+        exchange: &Path,
+        link_options: &[String],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let inputs = exchange.join("in");
+        let outputs = exchange.join("out");
+        if let Some(store) = self.shared_store.take() {
+            let scratch = outputs.join("cache/carriers");
+            self.carrier_placement = Some(crate::native_shared::CarrierPlacement {
+                scratch: scratch.clone(),
+                published: self.installed.store.take().unwrap_or(store),
+            });
+            self.installed.store = Some(scratch);
+            self.shared_store = Some(outputs.join("cache/objects"));
+        }
+        self.output = outputs
+            .join("products")
+            .join(self.output.file_name().ok_or("native output has no file name")?);
+        if let Some((parent, _)) = &mut self.publication {
+            *parent = outputs.join("products");
+        }
+        if let Some(path) = &mut self.captured_sources {
+            *path = inputs.join("sources");
+        }
+        if let Some(products) = &mut self.plan_record_products {
+            products.root = inputs.join("records");
+        }
+        if let Some(report) = &mut self.plan_record_report {
+            *report = outputs.join("report");
+        }
+        self.rustc_args.extend_from_slice(link_options);
+        Ok(())
+    }
 }
 
 /// Encode the handoff into its file.
@@ -286,9 +473,11 @@ mod tests {
     fn handoff(root: &Path, selection: Option<[u8; 32]>) -> RustcHandoff {
         let span = incan_mir_plan_native::source_span("handoff.incn", 1, 1);
         RustcHandoff {
-            plan: Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span),
+            plan: std::sync::Arc::new(Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span)),
             crate_name: "handoff".into(),
             output: root.join("output"),
+            project_root: root.to_owned(),
+            source_paths: Vec::new(),
             sysroot: root.join("sysroot"),
             externs: Vec::new(),
             dependency_search_paths: Vec::new(),
@@ -298,7 +487,7 @@ mod tests {
             installed: Default::default(),
             kind: UnitKind::Program,
             overflow_checks: true,
-            library_facades: Vec::new(),
+            library_facades: std::sync::Arc::new(Vec::new()),
             plan_record_report: Some(root.join("report")),
             plan_record_products: Some(PlanRecordProducts {
                 root: root.join("products"),
@@ -311,6 +500,8 @@ mod tests {
             captured_sources: None,
             captured_texts: BTreeMap::new(),
             compact_definitions: None,
+            macro_reach: None,
+            carrier_placement: None,
         }
     }
 
@@ -682,7 +873,7 @@ mod tests {
                 );
                 Ok(())
             };
-            check("resident", request.compile(identity))?;
+            check("resident", request.compile(identity, false).map(|_| ()))?;
             check("handoff", super::serve(&[packet.to_string_lossy().into_owned()]))?;
             assert!(!packet.exists(), "the detached entry did not consume its handoff");
         }

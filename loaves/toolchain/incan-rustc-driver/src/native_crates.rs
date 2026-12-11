@@ -128,6 +128,44 @@ impl<'ast> Visitor<'ast> for DeclarationRoots {
     }
 }
 
+/// Select extern prelude roots of the procedural attributes and derives the compiler actually emitted.
+pub(crate) fn macro_attribute_roots(krate: &ast::Crate) -> BTreeSet<rustc_span::Symbol> {
+    let mut visitor = MacroAttributeRoots::default();
+    visitor.visit_crate(krate);
+    visitor.roots
+}
+
+/// Gather only qualified attribute names and the qualified paths inside a compiler-emitted derive list.
+#[derive(Default)]
+struct MacroAttributeRoots {
+    roots: BTreeSet<rustc_span::Symbol>,
+}
+
+impl MacroAttributeRoots {
+    /// An absolute path and an extern-prelude path share the first named segment as their artifact binding.
+    fn record_path(&mut self, segments: impl IntoIterator<Item = rustc_span::Symbol>) {
+        let mut segments = segments.into_iter().filter(|name| *name != rustc_span::kw::PathRoot);
+        if let (Some(root), Some(_)) = (segments.next(), segments.next()) {
+            self.roots.insert(root);
+        }
+    }
+}
+
+impl<'ast> Visitor<'ast> for MacroAttributeRoots {
+    /// Derive paths live in attribute tokens and are not visited as declaration type paths.
+    fn visit_attribute(&mut self, attribute: &'ast ast::Attribute) {
+        self.record_path(attribute.path());
+        if attribute.has_name(rustc_span::sym::derive)
+            && let Some(derives) = attribute.meta_item_list()
+        {
+            for path in derives.iter().filter_map(ast::MetaItemInner::meta_item) {
+                self.record_path(path.path.segments.iter().map(|segment| segment.ident.name));
+            }
+        }
+        visit::walk_attribute(self, attribute);
+    }
+}
+
 /// Select exact artifacts needed by a checked plan, and by the library's root re-exports (`facades`), from direct
 /// inputs and its reached Loaves' native closures. A root re-export of a Rust item names that item's crate, which the
 /// unit declares as it declares a crate its bodies call, so it is linked the same way.

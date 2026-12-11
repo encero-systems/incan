@@ -208,7 +208,7 @@ impl<'a> UnitIntake<'a> {
             let handoff = prepared.handoff;
             publication = handoff.publication;
             Ok(MixedBodies {
-                plan: handoff.plan,
+                plan: Arc::try_unwrap(handoff.plan).map_err(|_| "mixed native session retained the lowered plan")?,
                 report: handoff.plan_record_report,
                 definitions: handoff.compact_definitions.unwrap_or_default(),
                 source_texts: handoff.captured_texts,
@@ -442,6 +442,16 @@ impl CheckedUnit<'_> {
         } else {
             checked_program::take_captured_texts(&mut self.program)
         };
+        let source_paths = if self.captured_sources.is_none() {
+            self.program
+                .files
+                .iter()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .collect()
+        } else {
+            Vec::new()
+        };
         drop(self.program);
         drop(dependencies.graph_body_records);
         drop(dependencies.namespace_pages);
@@ -475,9 +485,11 @@ impl CheckedUnit<'_> {
         );
         let kind = self.kind;
         let handoff = crate::rustc_process::RustcHandoff {
-            plan,
+            plan: Arc::new(plan),
             crate_name: arguments[1].clone(),
             output: self.output.to_path_buf(),
+            project_root: self.project_root,
+            source_paths,
             sysroot: PathBuf::from(&arguments[3]),
             externs: native_externs,
             dependency_search_paths: dependencies.directories,
@@ -487,7 +499,7 @@ impl CheckedUnit<'_> {
             installed: dependencies.installed_native,
             kind,
             overflow_checks: self.overflow_checks,
-            library_facades,
+            library_facades: Arc::new(library_facades),
             plan_record_report: plan_record_products.as_ref().and(dependencies.plan_record_report),
             plan_record_products,
             tests: (kind == UnitKind::Test)
@@ -498,6 +510,8 @@ impl CheckedUnit<'_> {
             captured_sources: self.captured_sources,
             captured_texts,
             compact_definitions,
+            macro_reach: None,
+            carrier_placement: None,
         };
         Ok(PreparedUnit {
             handoff,
@@ -551,8 +565,9 @@ impl PreparedUnit {
         // A worker over its footprint ceiling answers with the handoff and retires; its caller runs rustc fresh.
         let completed = if hands_off.is_some_and(|hands_off| hands_off()) {
             UnitCompiled::HandedOff(self.handoff.hand_off(&mut self.timing)?)
+        } else if let Some(deferred) = self.handoff.compile(&self.identity, false)? {
+            UnitCompiled::HandedOff(deferred.hand_off(&mut self.timing)?)
         } else {
-            self.handoff.compile(&self.identity)?;
             UnitCompiled::InProcess
         };
         // The caller admits this observation only after the original native work succeeds, including when handed off.

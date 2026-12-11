@@ -6,9 +6,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
 
-use super::{Grant, capture};
+use super::{Grant, capture, spawn_piped};
 
 mod audit;
 
@@ -32,8 +32,26 @@ struct PathBeneath {
 
 /// Attach one prepared ruleset and one seccomp filter to the child before executing rustc.
 pub(super) fn run(command: &mut Command, grant: &Grant) -> io::Result<(u32, Output, Vec<String>)> {
+    let audit = configure(command, grant, true)?;
+    let (pid, output) = capture(command)
+        .map_err(|error| io::Error::new(error.kind(), format!("Landlock/seccomp compiler start: {error}")))?;
+    let denied = match audit {
+        Some(audit) if !output.status.success() => audit.denied_reads(pid),
+        _ => Vec::new(),
+    };
+    Ok((pid, output, denied))
+}
+
+/// Start a process already carrying its immutable filesystem and syscall grant.
+pub(super) fn spawn(command: &mut Command, grant: &Grant) -> io::Result<Child> {
+    configure(command, grant, false)?;
+    spawn_piped(command)
+}
+
+/// Prepare the same kernel grant for a foreground invocation or a compiler with caller-owned pipes.
+fn configure(command: &mut Command, grant: &Grant, report_denials: bool) -> io::Result<Option<Audit>> {
     let (rules, abi) = ruleset(grant).map_err(|error| io::Error::new(error.kind(), format!("Landlock: {error}")))?;
-    let audit = (abi >= 7).then(Audit::listen).and_then(Result::ok);
+    let audit = (report_denials && abi >= 7).then(Audit::listen).and_then(Result::ok);
     // LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON enables denial records after exec on ABI 7 and later.
     let flags = if audit.is_some() { 1u32 << 1 } else { 0 };
     let filter = filter()?;
@@ -42,13 +60,7 @@ pub(super) fn run(command: &mut Command, grant: &Grant) -> io::Result<(u32, Outp
     unsafe {
         command.pre_exec(move || restrict(&rules, &filter, flags));
     }
-    let (pid, output) = capture(command)
-        .map_err(|error| io::Error::new(error.kind(), format!("Landlock/seccomp compiler start: {error}")))?;
-    let denied = match audit {
-        Some(audit) if !output.status.success() => audit.denied_reads(pid),
-        _ => Vec::new(),
-    };
-    Ok((pid, output, denied))
+    Ok(audit)
 }
 
 /// Require a kernel with the file operations needed by the complete write boundary.

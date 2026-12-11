@@ -9,6 +9,12 @@ use super::{Grant, capture};
 
 /// Wrap the already selected executable and its arguments, directory, and explicit environment in the launcher.
 pub(super) fn run(command: &Command, grant: &Grant) -> io::Result<(u32, Output)> {
+    capture(&mut prepare(command, grant)?)
+        .map_err(|error| io::Error::new(error.kind(), format!("sandbox-exec: {error}")))
+}
+
+/// Apply the same Seatbelt profile before either launcher attaches the requested pipes.
+pub(super) fn prepare(command: &Command, grant: &Grant) -> io::Result<Command> {
     let directory = match command.get_current_dir() {
         Some(path) => path.canonicalize()?,
         None => std::env::current_dir()?.canonicalize()?,
@@ -43,7 +49,7 @@ pub(super) fn run(command: &Command, grant: &Grant) -> io::Result<(u32, Output)>
             Ok(())
         });
     }
-    capture(&mut wrapped).map_err(|error| io::Error::new(error.kind(), format!("sandbox-exec: {error}")))
+    Ok(wrapped)
 }
 
 /// Spell the grant as a default-deny profile. Path clauses describe physical files and intentional subtrees.
