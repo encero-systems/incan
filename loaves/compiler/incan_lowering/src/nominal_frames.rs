@@ -118,9 +118,7 @@ impl<'a> NominalFrame<'a> {
 /// Visit directly selected runtime calls while checked control flow fixes their order.
 pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize)) {
     visit_declared_calls(body, |callee, args, span| {
-        for &path in crate::runtime_calls::checked_call_facades(callee, args) {
-            visit(path, span.start);
-        }
+        crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| visit(path, span.start));
     });
 }
 
@@ -229,9 +227,9 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), span.start)),
                     None => {}
                 }
-                for &path in crate::runtime_calls::checked_call_facades(callee, args) {
+                crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
                     runtime_calls.push((path.to_owned(), span.start));
-                }
+                });
             });
             let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
                 storage.observe(body, &statement.kind);

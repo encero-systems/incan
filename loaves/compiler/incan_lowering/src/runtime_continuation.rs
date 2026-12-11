@@ -8,6 +8,25 @@ pub fn resume_runtime_selection(
     validate_selection: bool,
     admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, crate::LoweringError> {
+    let (modules, entry) = selected_runtime_modules(inputs)?;
+    if validate_selection {
+        let selected = modules.iter().map(|row| row.module);
+        validate_program_entry_selection(selected.clone(), modules[entry].module, &continuation.context)?;
+        validate_conversion_placement(selected, entry)?;
+    }
+    complete_runtime_plan(
+        continuation,
+        &modules,
+        entry,
+        inputs.kind,
+        inputs.package_versions,
+        inputs.dependency_diagnostics,
+        admissions,
+    )
+}
+
+/// Lend only the admitted runtime delta and translate its entry position once for either consumer.
+fn selected_runtime_modules<'a>(inputs: &crate::RuntimeInputs<'a>) -> Result<(Vec<RuntimeModule<'a>>, usize), String> {
     let count = inputs.selected.map_or(inputs.modules.len(), <[usize]>::len);
     let mut modules = Vec::with_capacity(count);
     let mut entry = None;
@@ -31,20 +50,7 @@ pub fn resume_runtime_selection(
         modules.push(RuntimeModule { module, source, file });
     }
     let entry = entry.ok_or("lowering continuation omitted the entry module")?;
-    if validate_selection {
-        let selected = modules.iter().map(|row| row.module);
-        validate_program_entry_selection(selected.clone(), modules[entry].module, &continuation.context)?;
-        validate_conversion_placement(selected, entry)?;
-    }
-    complete_runtime_plan(
-        continuation,
-        &modules,
-        entry,
-        inputs.kind,
-        inputs.package_versions,
-        inputs.dependency_diagnostics,
-        admissions,
-    )
+    Ok((modules, entry))
 }
 
 /// Complete either runtime route in exactly the order of the preserved ordinary layouts and frames.
@@ -59,40 +65,17 @@ fn complete_runtime_plan(
     admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, crate::LoweringError> {
     let trace = traced("INCAN_TRACE_LOWERING");
-    let source_files = runtime_source_files(modules)?;
-    let previous_nominal_count = continuation.context.nominal_declarations.len();
-    let previous_model_count = continuation.models.len();
     let previous_static_count = continuation.context.static_declarations.len();
-    let (added_context, callables_changed) =
-        extend_continuation_for_entry(&mut continuation, modules, entry, package_versions)?;
-    let retained_union_count = refresh_continuation_layouts(
+    let mut inventories = refresh_runtime_inventory(
         &mut continuation,
-        &source_files,
+        modules,
+        entry,
+        kind,
         package_versions,
-        added_context || callables_changed,
+        dependency_diagnostics,
+        None,
     )?;
     let c = &mut continuation;
-    c.program.dependency_diagnostics = Arc::clone(dependency_diagnostics);
-    let mut inventories = Inventories {
-        models: std::mem::take(&mut c.models),
-        enums: std::mem::take(&mut c.enums),
-        functions: std::mem::take(&mut c.functions),
-        externals: std::mem::take(&mut c.externals),
-        instances: std::mem::take(&mut c.instances),
-    };
-    resume_plan_roots(
-        &mut c.program,
-        c.constructors.clone(),
-        &c.context,
-        &c.entry_file,
-        &mut c.intrinsic_layouts,
-        &c.nominal_instances,
-        kind,
-        &c.unions[retained_union_count..],
-        previous_nominal_count,
-        previous_model_count,
-        &mut inventories,
-    )?;
     if let Some(inputs) = c.ordinary.take() {
         return restored_finishing(continuation, inventories).start_ordinary(inputs, kind, trace, admissions);
     }
@@ -121,6 +104,58 @@ fn complete_runtime_plan(
         return Ok(UnitAttempt::NeedsRuntime(continuation, requirements));
     }
     close_unit_frames(restored_finishing(continuation, inventories), kind, trace)
+}
+
+/// Extend previously admitted runtime declarations and layout tables without replaying the ordinary prefix.
+fn refresh_runtime_inventory(
+    continuation: &mut UnitContinuation,
+    modules: &[RuntimeModule<'_>],
+    entry: usize,
+    kind: &str,
+    package_versions: &BTreeMap<String, String>,
+    dependency_diagnostics: &Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
+    mut pending: Option<&mut PendingDeclarations>,
+) -> Result<Inventories, String> {
+    let source_files = runtime_source_files(modules)?;
+    let previous_nominal_count = continuation.context.nominal_declarations.len();
+    let previous_model_count = continuation.models.len();
+    let (added_context, callables_changed) = extend_continuation_for_entry(
+        continuation,
+        modules,
+        entry,
+        package_versions,
+        pending.as_deref_mut().map(|pending| &mut pending.callables),
+    )?;
+    let retained_union_count = refresh_continuation_layouts(
+        continuation,
+        &source_files,
+        package_versions,
+        added_context || callables_changed,
+    )?;
+    let c = continuation;
+    c.program.dependency_diagnostics = Arc::clone(dependency_diagnostics);
+    let mut inventories = Inventories {
+        models: std::mem::take(&mut c.models),
+        enums: std::mem::take(&mut c.enums),
+        functions: std::mem::take(&mut c.functions),
+        externals: std::mem::take(&mut c.externals),
+        instances: std::mem::take(&mut c.instances),
+    };
+    resume_plan_roots(
+        &mut c.program,
+        c.constructors.clone(),
+        &c.context,
+        &c.entry_file,
+        &mut c.intrinsic_layouts,
+        &c.nominal_instances,
+        kind,
+        &c.unions[retained_union_count..],
+        previous_nominal_count,
+        previous_model_count,
+        &mut inventories,
+        pending.map(|pending| &mut pending.roots),
+    )?;
+    Ok(inventories)
 }
 
 /// Rejoin the complete inventories with the continued checked declaration generation.
@@ -168,6 +203,7 @@ fn extend_continuation_for_entry(
     modules: &[RuntimeModule<'_>],
     entry: usize,
     package_versions: &BTreeMap<String, String>,
+    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<(bool, bool), String> {
     let entry_module = modules[entry].module;
     let bindings_changed = c.context.runtime_callable_bindings != entry_module.runtime_callable_bindings;
@@ -187,6 +223,7 @@ fn extend_continuation_for_entry(
             &c.context,
             &c.template_constructors,
             &c.program.recorded,
+            callables,
         )?;
         Arc::make_mut(&mut c.program.nominal_signatures).extend(added.nominal_signatures);
         extend_continuation_context(

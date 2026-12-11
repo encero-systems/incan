@@ -34,6 +34,7 @@ impl LiftedProducts {
             PendingFrame {
                 name,
                 source,
+                runtime_inputs: Vec::new(),
                 declaration: Some(OrdinaryRecipe::Lifted {
                     owner,
                     declaration: Box::new(declaration),

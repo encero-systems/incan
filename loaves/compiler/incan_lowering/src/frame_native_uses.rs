@@ -7,11 +7,11 @@ use internal_models_native::namespace_nominal_records::FrameDemandFacts;
 use super::FrameSelection;
 use crate::checked_values::indexed_location;
 use crate::foreign_calls::checked_foreign_declaration;
-use crate::frame_runtime::FrameRuntimeCall;
+use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::layout_types::native_source_type;
 use crate::nominal_frames::{FrameNativeUse, checked_native_use, visit_declared_calls};
 use crate::reflection::field_metadata_carrier;
-use crate::runtime_calls::checked_call_facades;
+use crate::runtime_calls::visit_checked_call_facades;
 use crate::type_metadata::{require_field_table, type_metadata_owner};
 
 impl FrameSelection<'_> {
@@ -30,11 +30,13 @@ impl FrameSelection<'_> {
             effects.push(Callee { kind, span });
             Ok(())
         };
-        let mut runtime = |path, start| {
+        let mut runtime = |path: &str, start| {
             let calls = FrameRuntimeCall::for_checked_call(path);
-            if !calls.is_empty() {
+            let scalar = ScalarFormatter::for_path(path);
+            if scalar.is_some() || !calls.is_empty() {
                 let span = indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
                 externals.extend(calls.iter().map(|call| call.declare(&span)));
+                externals.extend(scalar.map(|formatter| formatter.declare(&span)));
             }
         };
         if let Some(facts) = facts {
@@ -55,9 +57,7 @@ impl FrameSelection<'_> {
                 {
                     selected = retain(effect, span.start);
                 }
-                for &path in checked_call_facades(callee, arguments) {
-                    runtime(path, span.start);
-                }
+                visit_checked_call_facades(self.body, callee, arguments, |path| runtime(path, span.start));
             });
             selected?;
         }

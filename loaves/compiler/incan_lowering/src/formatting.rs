@@ -26,7 +26,8 @@ use crate::list_values::{element_read, value_operand};
 use crate::lists::{is_list, is_owned_list};
 use crate::model_construction::lower_string_field_assignment;
 use crate::model_values::{debug_model_operand, display_model_place};
-use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
+use crate::frame_runtime::ScalarFormatter;
+use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::option_tests::is_union_carrier;
 use crate::options::{clone_tuple_operand, format_carrier};
 use crate::plan_indices::{plan_index, table_position};
@@ -498,25 +499,11 @@ pub fn display_plan_value(
         PlanType::StaticText => return native_format_text(builder, operand, false, span),
         _ => {}
     }
-    let name = if has_sized_numeric(&ty) {
-        format!("format_{}", numeric_name(&ty))
-    } else {
-        match ty {
-            PlanType::Decimal => "format_decimal",
-            PlanType::FrozenStr => "format_frozen",
-            PlanType::Int => "format_int",
-            PlanType::Float => "format_float",
-            PlanType::Bool => "format_bool",
-            _ => return Err("unsupported Body IR display type".into()),
-        }
-        .to_string()
-    };
+    let formatter = ScalarFormatter::for_type(&ty).ok_or("unsupported Body IR display type")?;
     let result = temporary(builder, PlanType::String, span);
-    crate::frame::external_call(
+    crate::frame::emit_declared_external(
         builder,
-        &format!("incan_native_runtime::{name}"),
-        vec![ty.clone()],
-        PlanType::String,
+        formatter.declare(span),
         vec![operand],
         result.clone(),
         span,

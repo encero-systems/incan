@@ -13,6 +13,59 @@ pub(crate) const VALIDATE_NEWTYPE_CONSTRAINT: &str = "incan_native_runtime::vali
 pub(crate) const MAKE_CODED_VALIDATION_ERROR: &str = "incan_native_runtime::make_coded_validation_error";
 pub(crate) const MAKE_VALIDATION_ERROR: &str = "incan_native_runtime::make_validation_error";
 
+/// Each monomorphic display primitive, in the same native ABI for declarations and executable calls.
+const SCALAR_FORMATTERS: &[(PlanType, &str)] = &[
+    (PlanType::Int, "incan_native_runtime::format_int"),
+    (PlanType::Float, "incan_native_runtime::format_float"),
+    (PlanType::Bool, "incan_native_runtime::format_bool"),
+    (PlanType::Decimal, "incan_native_runtime::format_decimal"),
+    (PlanType::FrozenStr, "incan_native_runtime::format_frozen"),
+    (PlanType::I8, "incan_native_runtime::format_i8"),
+    (PlanType::I16, "incan_native_runtime::format_i16"),
+    (PlanType::I32, "incan_native_runtime::format_i32"),
+    (PlanType::I128, "incan_native_runtime::format_i128"),
+    (PlanType::U8, "incan_native_runtime::format_u8"),
+    (PlanType::U16, "incan_native_runtime::format_u16"),
+    (PlanType::U32, "incan_native_runtime::format_u32"),
+    (PlanType::U64, "incan_native_runtime::format_u64"),
+    (PlanType::U128, "incan_native_runtime::format_u128"),
+    (PlanType::F32, "incan_native_runtime::format_f32"),
+    (PlanType::F64, "incan_native_runtime::format_f64"),
+    (PlanType::ISize, "incan_native_runtime::format_isize"),
+    (PlanType::USize, "incan_native_runtime::format_usize"),
+];
+
+/// A checked scalar display operation uses its carrier's matching runtime primitive.
+pub(crate) struct ScalarFormatter(&'static PlanType, &'static str);
+
+impl ScalarFormatter {
+    /// Select the runtime primitive from the proven native carrier of the displayed value.
+    pub(crate) fn for_type(ty: &PlanType) -> Option<Self> {
+        SCALAR_FORMATTERS.iter().find(|(carrier, _)| carrier == ty).map(|(ty, path)| Self(ty, path))
+    }
+
+    /// Restore the same primitive from its checked runtime declaration fact.
+    pub(crate) fn for_path(path: &str) -> Option<Self> {
+        SCALAR_FORMATTERS.iter().find(|(_, candidate)| *candidate == path).map(|(ty, path)| Self(ty, path))
+    }
+
+    /// Lend the primitive's canonical facade or native lookup path.
+    pub(crate) fn path(&self) -> &'static str {
+        self.1
+    }
+
+    /// Declare the matching monomorphic call at the displayed value's source position.
+    pub(crate) fn declare(&self, span: &SourceSpan) -> ExternalFunction {
+        ExternalFunction {
+            path: self.1.into(),
+            type_arguments: Vec::new(),
+            parameters: vec![self.0.clone()],
+            return_type: PlanType::String,
+            span: span.clone(),
+        }
+    }
+}
+
 /// A checked runtime operation whose ABI is independent of every emitted operand.
 #[derive(Clone, Copy)]
 pub(crate) enum FrameRuntimeCall {

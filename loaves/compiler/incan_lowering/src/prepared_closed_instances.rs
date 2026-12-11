@@ -118,9 +118,10 @@ impl PreparedOrdinaryFrames {
                 &self.intrinsics,
             )?;
             placed.include_instance_abi(abi);
-            let runtime = selection.declare_inputs(&self.intrinsics, CheckedBodyRole::Callable, &mut placed)?;
-            merge_externals(externals, placed.prologue_externals(&self.context, file))?;
-            merge_externals(externals, runtime)?;
+            let mut calls = placed.prologue_externals(&self.context, file);
+            calls.extend(selection.declare_inputs(&self.intrinsics, CheckedBodyRole::Callable, &mut placed)?);
+            let runtime_inputs = self.runtime_inputs(&calls);
+            merge_externals(externals, calls)?;
             let constructor = placed.has_generator_constructor().then(|| {
                 declare_generator_constructor(
                     &self.program.constructors,
@@ -146,6 +147,7 @@ impl PreparedOrdinaryFrames {
             PendingFrame {
                 name,
                 source,
+                runtime_inputs,
                 declaration: Some(OrdinaryRecipe::Instance(Box::new(instance))),
             }
             .admit(positions, pending)?;
@@ -154,6 +156,7 @@ impl PreparedOrdinaryFrames {
                 PendingFrame {
                     name: Arc::from(constructor.name()),
                     source,
+                    runtime_inputs: Vec::new(),
                     declaration: Some(OrdinaryRecipe::GeneratorConstructor(Ok(constructor))),
                 }
                 .admit(positions, pending)?;

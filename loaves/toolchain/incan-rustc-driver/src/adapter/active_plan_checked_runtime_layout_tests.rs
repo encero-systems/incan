@@ -1,12 +1,15 @@
 //! Native runtime layout declarations shared with the checked frame provider.
 
-use incan_lowering::{PreparedOrdinaryFrames, SourceInputs};
-use incan_mir_plan_native::{PlanType, TupleElement};
-use incan_semantics_core::body_ir::RuntimeCallableBinding;
+use incan_lowering::{
+    CheckedDeclarationAttempt, NamespaceBodyDemand, PreparedOrdinaryFrames, RecordedLayouts, RuntimeInputs,
+    SourceInputs,
+};
+use incan_mir_plan_native::{PlanType, TupleElement, fold_native_product};
+use incan_semantics_core::body_ir::{LoafCallable, RuntimeCallableBinding};
 
-use super::{check_fixture_for, eager_fixture_plan_for};
+use super::{CheckedUnitSpool, check_fixture_for, eager_fixture_plan_for};
 
-/// Select the concrete zip carrier from a checked governed result before opening any frame.
+/// Select runtime carrier layouts and a compiled facade's forwarding ABI before opening checked bodies.
 #[test]
 fn governed_zip_layouts_are_declared_before_checked_frame_demand() -> Result<(), Box<dyn std::error::Error>> {
     let source = concat!(
@@ -41,6 +44,103 @@ fn governed_zip_layouts_are_declared_before_checked_frame_demand() -> Result<(),
     assert!(checked.owners().any(|name| name.contains("paired")));
     let placed = eager_fixture_plan_for(directory.path(), source, "library", &[], module)?;
     assert_eq!(tables.zip_carriers, placed.zip_carriers);
+    compare_compiled_runtime_frame(directory.path())?;
+    compare_runtime_declaration_continuation(directory.path())
+}
+
+/// A newly resolved native facade extends the preserved declaration authority before its checked body opens.
+fn compare_runtime_declaration_continuation(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    const SOURCE: &str = "pub def report(value: int) -> None:\n    print(value)\n";
+    const FORMAT: &str = "incan_native_runtime::format_int";
+    const FACADE: &str = "incan_native_runtime::println_text";
+    let mut module = check_fixture_for(SOURCE, Some("proof"))?;
+    module.runtime_binding_scopes.push(("incan_native_runtime".into(), vec![FORMAT.into()]));
+    let file = directory.join("lease.incn");
+    let mut layouts = RecordedLayouts::default();
+    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
+        .ok_or("missing continued runtime caller's checked spool")?;
+    let _spool = lease.install(directory, &mut layouts)?;
+    let inputs = SourceInputs {
+        sources: vec![SOURCE.into()],
+        files: vec![file.to_str().ok_or("invalid continued runtime source path")?.to_owned()],
+        recorded_layouts: Arc::new(layouts),
+        ..Default::default()
+    };
+    let before = PreparedOrdinaryFrames::start(std::slice::from_ref(&module), inputs.clone(), 0, "library")?;
+    let CheckedDeclarationAttempt::NeedsRuntime(continuation, requests) = before else {
+        return Err("checked declaration attempt failed to suspend on its unresolved facade".into());
+    };
+    assert_eq!(requests.iter().map(|request| request.path.as_str()).collect::<Vec<_>>(), [FACADE]);
+    module.runtime_binding_scopes[0].1.push(FACADE.into());
+    let modules = [module];
+    let resumed = continuation.resume(&RuntimeInputs {
+        modules: &modules,
+        sources: &inputs.sources,
+        files: &inputs.files,
+        selected: Some(&[0]),
+        entry: 0,
+        kind: "library",
+        package_versions: &inputs.package_versions,
+        dependency_diagnostics: &inputs.dependency_diagnostics,
+    })?;
+    let CheckedDeclarationAttempt::Ready(resumed) = resumed else {
+        return Err("checked declaration attempt repeated the resolved facade request".into());
+    };
+    let (fresh, fresh_tables) = PreparedOrdinaryFrames::prepare(&modules, inputs, 0, "library")?;
+    assert!(resumed.0.owners().eq(fresh.owners()));
+    assert_eq!(resumed.0.body_input(0)?, fresh.body_input(0)?);
+    assert_eq!(resumed.1.externals, fresh_tables.externals);
+    Ok(())
+}
+
+/// Match a borrowed runtime adapter and the checked caller it rewrites against the ordinary placed products.
+fn compare_compiled_runtime_frame(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    const SOURCE: &str = "pub def report(value: int) -> None:\n    print(value)\n";
+    const FACADE: &str = "incan_native_runtime::println_text";
+    let runtime_source = "pub def forward(value: Borrowed[str]) -> None:\n    pass\n";
+    let producer = check_fixture_for(runtime_source, Some("incan_native_runtime"))?;
+    let frame = producer.bodies.into_iter().find(|frame| frame.name == "forward");
+    let linked = frame.and_then(|frame| LoafCallable::from_owned_frame(Box::new(frame)))
+        .ok_or("missing compiled runtime frame declaration")?;
+    let target = linked.item.clone();
+    let mut module = check_fixture_for(SOURCE, Some("proof"))?;
+    module.runtime_callable_bindings.push(RuntimeCallableBinding {
+        path: FACADE.into(),
+        canonical: linked.canonical.clone(),
+    });
+    module.loaf_callables.push(linked);
+    let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
+    let file = directory.join("lease.incn");
+    let mut layouts = RecordedLayouts::default();
+    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
+        .ok_or("missing runtime caller's checked spool")?;
+    let _spool = lease.install(directory, &mut layouts)?;
+    let inputs = SourceInputs {
+        sources: vec![SOURCE.into()],
+        files: vec![file.to_str().ok_or("invalid runtime caller source path")?.to_owned()],
+        recorded_layouts: Arc::new(layouts),
+        ..Default::default()
+    };
+    let (mut checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
+    assert_eq!(tables.externals, placed.externals);
+    assert!(tables.externals.iter().any(|external| external.path == target));
+    assert!(tables.externals.iter().all(|external| external.path != FACADE));
+    assert!(checked.owners().any(|owner| owner.ends_with("__runtime_frame")));
+    assert!(checked.owners().eq(placed.functions.iter().map(|frame| frame.name.as_str())));
+    for (position, expected) in placed.functions.iter().enumerate() {
+        assert!(checked.body_input(position)?.is_some());
+        let (function, mut externals, instances, helpers) = checked.lower(
+            position,
+            NamespaceBodyDemand::OrdinaryFrame { page_miss: "declared runtime fixture" },
+        )?;
+        assert!(instances.is_empty() && helpers.is_empty());
+        let product = fold_native_product(function, &mut externals, tables.source_enums)?;
+        assert_eq!(&*product, &**expected);
+    }
     Ok(())
 }
 
