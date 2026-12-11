@@ -380,6 +380,13 @@ fn decode_frame(row: Value) -> Result<PlanFrameWitness, String> {
 }
 
 impl NamespaceLayoutRecord {
+    /// Open a request-owned companion that has already been checked against its issued file digest.
+    pub fn open_owned(mut bytes: Vec<u8>, expected_namespace: &str) -> Result<Self, String> {
+        let owner = internal_models_bindings::take_mapped_bytes(&mut bytes)?;
+        let view = internal_models_bindings::complete_view(&owner).ok_or("missing mapped namespace companion")?;
+        Self::open(&view, expected_namespace)
+    }
+
     /// Validate one bounded companion against the executable digest selected by the same graph snapshot.
     pub fn open(view: &MappedView, expected_namespace: &str) -> Result<Self, String> {
         let rows = admit_graph_input(
@@ -428,12 +435,17 @@ impl NamespaceLayoutRecord {
 
     /// Decode only the checked inputs to ordinary and generic Plan keys.
     pub fn frames(&self) -> Result<Arc<[PlanFrameWitness]>, String> {
+        self.owned_frames().map(Into::into)
+    }
+
+    /// Decode the checked Plan key inputs for a caller that owns the new module roster.
+    pub fn owned_frames(&self) -> Result<Vec<PlanFrameWitness>, String> {
         let Value::List(rows) = self.field(b"frames")? else {
             return Err("invalid namespace Plan frame inventory".into());
         };
         let frames = rows.into_iter().map(decode_frame).collect::<Result<Vec<_>, _>>()?;
         validate_frames(&frames)?;
-        Ok(frames.into())
+        Ok(frames)
     }
 
     /// Decode only the positioned import locators that can require rebinding.
