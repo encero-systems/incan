@@ -18,6 +18,7 @@ const CLOSURE_FRAME_VERSION: &[u8] = b"NSNT\x07";
 const NATIVE_CALL_FRAME_VERSION: &[u8] = b"NSNT\x08";
 const COMPILED_CALL_FRAME_VERSION: &[u8] = b"NSNT\x09";
 const COMPILED_METHOD_FRAME_VERSION: &[u8] = b"NSNT\x0a";
+const LIST_FRAME_VERSION: &[u8] = b"NSNT\x0b";
 const LEGACY_FRAME_MAGIC: &[u8] = b"CRMB";
 
 /// One selected member together with the checked receiver of the invocation.
@@ -80,6 +81,10 @@ pub struct FrameDemandFacts {
     pub callable_arguments: Vec<CallableArgumentFacts>,
     /// Direct named uses of checker-selected Rust callable signatures.
     pub native_calls: Vec<NativeCallFacts>,
+    /// Checked plain-local list operations with independently declared native effects.
+    pub list_calls: Vec<ListCallFacts>,
+    /// Merge order of the separately stored external effects when lexical offsets can differ from evaluation order.
+    pub external_order: Vec<ExternalUseOrder>,
     /// Which checked locals need the cursor representation of this exact frame.
     pub storage: FrameStorageFacts,
 }
@@ -97,6 +102,41 @@ pub struct NativeCallFacts {
     pub result: Option<usize>,
     /// Source byte offset for the selected native declaration.
     pub start: usize,
+}
+
+/// A checked list operation's carrier and source position, retained independently of its operands.
+#[derive(Debug, PartialEq)]
+pub struct ListCallFacts {
+    /// Storage slot that identifies the list's native element representation.
+    pub local: usize,
+    /// Operations whose argument and result contracts follow from checking.
+    pub kind: ListCallKind,
+    /// First written element that materializes a text literal for this operation.
+    pub text_literal: Option<usize>,
+    /// Byte offset of the operation in the checked source.
+    pub start: usize,
+}
+
+/// A list operation with a native signature derived from its checked carrier.
+#[derive(Debug, PartialEq)]
+pub enum ListCallKind {
+    /// Construct a list without append calls.
+    Empty,
+    /// Construct a list and append its plain elements.
+    Elements,
+    /// Borrow a list as a slice and test a shared element.
+    Contains,
+}
+
+/// Interleave the next checked selection of each separately encoded external effect family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalUseOrder {
+    /// Fixed runtime operation.
+    Runtime,
+    /// Native callable declaration.
+    Native,
+    /// Selection of a list declaration.
+    List,
 }
 
 /// A checked closure's source site and storage roles, independent of the executable it shares with its owner.
@@ -201,6 +241,8 @@ pub enum NominalFrameVersion {
     CompiledCall,
     /// Additionally retains the checked receiver of a direct compiled method.
     CompiledMethod,
+    /// Additionally retains exact selectors for plain checked list operations.
+    List,
 }
 
 impl NominalFrameVersion {
@@ -211,33 +253,35 @@ impl NominalFrameVersion {
 
     /// Whether this row carries checked field-table declarations.
     pub fn has_field_tables(self) -> bool {
-        matches!(
-            self,
-            Self::Metadata | Self::Closure | Self::NativeCall | Self::CompiledCall | Self::CompiledMethod
-        )
+        !matches!(self, Self::Storage | Self::Foreign)
     }
 
     /// Whether this row lends checked closure sites before opening executable statements.
     pub fn has_closures(self) -> bool {
-        matches!(
-            self,
-            Self::Closure | Self::NativeCall | Self::CompiledCall | Self::CompiledMethod
-        )
+        !matches!(self, Self::Storage | Self::Foreign | Self::Metadata)
     }
 
     /// Whether this row lends native callable selectors independently of executable statements.
     pub fn has_native_calls(self) -> bool {
-        matches!(self, Self::NativeCall | Self::CompiledCall | Self::CompiledMethod)
+        matches!(
+            self,
+            Self::NativeCall | Self::CompiledCall | Self::CompiledMethod | Self::List
+        )
     }
 
     /// Whether a native call can select a compiled Loaf declaration.
     pub fn has_compiled_calls(self) -> bool {
-        matches!(self, Self::CompiledCall | Self::CompiledMethod)
+        matches!(self, Self::CompiledCall | Self::CompiledMethod | Self::List)
     }
 
     /// Whether native call rows can independently admit a checked receiver slot.
     pub fn has_compiled_methods(self) -> bool {
-        matches!(self, Self::CompiledMethod)
+        matches!(self, Self::CompiledMethod | Self::List)
+    }
+
+    /// Whether this leaf carries native list declarations independently of their executable uses.
+    pub fn has_list_calls(self) -> bool {
+        matches!(self, Self::List)
     }
 }
 
@@ -284,6 +328,12 @@ fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
             "incan.compiler.namespace-nominal-frames/10",
             format!("{foreign},{field_table},{closure},{callback},{compiled_method}"),
         ),
+        NominalFrameVersion::List => (
+            "incan.compiler.namespace-nominal-frames/11",
+            format!(
+                "{foreign},{field_table},{closure},{callback},{compiled_method},list<tuple<u64,u64,u64,option<u64>>>,list<u64>"
+            ),
+        ),
     };
     descriptions.push(model_description(
         ROOT,
@@ -315,6 +365,8 @@ impl NominalFrameVersion {
             LazyLock::new(|| descriptions(NominalFrameVersion::CompiledCall));
         static COMPILED_METHOD_DESCRIPTIONS: LazyLock<Vec<Description>> =
             LazyLock::new(|| descriptions(NominalFrameVersion::CompiledMethod));
+        static LIST_DESCRIPTIONS: LazyLock<Vec<Description>> =
+            LazyLock::new(|| descriptions(NominalFrameVersion::List));
         static LEGACY_READER: LazyLock<Result<PreparedWireReader, String>> =
             LazyLock::new(|| PreparedWireReader::create(ROOT, &LEGACY_DESCRIPTIONS, "namespace nominal frames"));
         static FOREIGN_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
@@ -359,6 +411,9 @@ impl NominalFrameVersion {
                 "namespace nominal frames with compiled methods",
             )
         });
+        static LIST_READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
+            PreparedWireReader::create(ROOT, &LIST_DESCRIPTIONS, "namespace nominal frames with list uses")
+        });
         match self {
             Self::Storage => (&LEGACY_DESCRIPTIONS, &LEGACY_READER),
             Self::Foreign => (&FOREIGN_DESCRIPTIONS, &FOREIGN_READER),
@@ -367,6 +422,7 @@ impl NominalFrameVersion {
             Self::NativeCall => (&NATIVE_CALL_DESCRIPTIONS, &NATIVE_CALL_READER),
             Self::CompiledCall => (&COMPILED_CALL_DESCRIPTIONS, &COMPILED_CALL_READER),
             Self::CompiledMethod => (&COMPILED_METHOD_DESCRIPTIONS, &COMPILED_METHOD_READER),
+            Self::List => (&LIST_DESCRIPTIONS, &LIST_READER),
         }
     }
 
@@ -380,6 +436,7 @@ impl NominalFrameVersion {
             Self::NativeCall => NATIVE_CALL_FRAME_VERSION,
             Self::CompiledCall => COMPILED_CALL_FRAME_VERSION,
             Self::CompiledMethod => COMPILED_METHOD_FRAME_VERSION,
+            Self::List => LIST_FRAME_VERSION,
         }
     }
 }
@@ -400,7 +457,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(COMPILED_METHOD_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(LIST_FRAME_VERSION) {
+        (NominalFrameVersion::List, row)
+    } else if let Some(row) = encoded.strip_prefix(COMPILED_METHOD_FRAME_VERSION) {
         (NominalFrameVersion::CompiledMethod, row)
     } else if let Some(row) = encoded.strip_prefix(COMPILED_CALL_FRAME_VERSION) {
         (NominalFrameVersion::CompiledCall, row)

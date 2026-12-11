@@ -15,6 +15,7 @@ use incan_semantics_core::body_ir::{
 use crate::builtin_methods::lower_generator_member;
 use crate::builtins::list_call;
 use crate::call_arguments::call_argument_operand;
+use crate::callable_calls::lower_callable_result;
 use crate::calls::instantiated_external_call;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
@@ -780,20 +781,17 @@ pub fn lower_list_helper(
     let (leaf, depth) = viewed_list_shape(&place_type(&builder.locals, &receiver))
         .ok_or("unsupported Body IR membership on non-list")?;
     let element = list_element(&leaf, depth);
-    let needle_type = match shared_receiver_type(element.clone()) {
-        Ok(reference_type) => reference_type,
-        Err(reason) => {
-            return Err(format!(
-                "{reason} in {} membership needle at {}:{}",
-                builder.name, span.file, span.line
-            ));
-        }
-    };
+    let declaration = list_contains_declaration(element.clone(), span).map_err(|reason| {
+        format!(
+            "{reason} in {} membership needle at {}:{}",
+            builder.name, span.file, span.line
+        )
+    })?;
+    let needle_type = &declaration.parameters[1];
     let Some(value) = arguments[1].as_one() else {
         return Err("unsupported Body IR list membership needle spread".into());
     };
-    let argument = call_argument_operand(builder, value, &needle_type, span, false, IncanInputAccess::Inferred)?;
-    let slice_type = PlanType::SliceRef(vec![element.clone()]);
+    let argument = call_argument_operand(builder, value, needle_type, span, false, IncanInputAccess::Inferred)?;
     let slice_reference = match slice_view(builder, &receiver, span) {
         Some((view, _)) => view,
         None => {
@@ -802,14 +800,14 @@ pub fn lower_list_helper(
         }
     };
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    instantiated_external_call(
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    builder.externals.push(declaration);
+    lower_callable_result(
         builder,
-        "incan_std_primitives::collections::list_contains",
-        vec![element],
-        vec![slice_type, needle_type],
-        PlanType::Bool,
+        callee,
         vec![slice_reference, argument],
         output.clone(),
+        PlanType::Bool,
         span,
     )?;
     if negated {
@@ -817,6 +815,19 @@ pub fn lower_list_helper(
         builder.emit(plan_assign(output, RvalueKind::Unary(UnaryOp::Not, value), span));
     }
     Ok(())
+}
+
+/// Declare the native comparison of one shared needle against a slice of the same element type.
+pub(crate) fn list_contains_declaration(element: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let needle = shared_receiver_type(element.clone())?;
+    let slice = PlanType::SliceRef(vec![element.clone()]);
+    Ok(ExternalFunction {
+        path: "incan_std_primitives::collections::list_contains".to_owned(),
+        type_arguments: vec![element],
+        parameters: vec![slice, needle],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
 }
 
 /// Write one checked list element through the legacy mutable indexing helper.

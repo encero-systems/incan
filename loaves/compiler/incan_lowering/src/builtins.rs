@@ -7,6 +7,9 @@ use crate::collections::is_owned_collection;
 use crate::frame::{Builder, external_call, terminate_call, value_type};
 use crate::tuples::tuple_has_owners;
 
+pub(crate) const EMPTY_LIST: &str = "empty_list";
+pub(crate) const APPEND_LIST: &str = "append_list";
+
 /// Select runtime entry points only for representations whose legacy contract is retained.
 pub fn scalar_builtin(builtin: BuiltinFnId, ty: &PlanType) -> Option<(&'static str, PlanType)> {
     match (builtin, ty) {

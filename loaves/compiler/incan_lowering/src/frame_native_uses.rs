@@ -2,11 +2,12 @@
 
 use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::{HirSourceSpan, IncanType, SymbolOrigin};
-use internal_models_native::namespace_nominal_records::{FrameDemandFacts, NativeCallFacts};
+use internal_models_native::namespace_nominal_records::{ExternalUseOrder, FrameDemandFacts, NativeCallFacts};
 
 use super::FrameSelection;
 use crate::checked_values::indexed_location;
 use crate::foreign_calls::checked_foreign_declaration;
+use crate::frame_list_uses::declare_list_call;
 use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::layout_types::native_source_type;
 use crate::nominal_frames::{
@@ -34,18 +35,6 @@ impl FrameSelection<'_> {
             effects.push(Callee { kind, span });
             Ok(())
         };
-        let mut runtime = |path: &str, start| {
-            let calls = FrameRuntimeCall::for_checked_call(path);
-            let scalar = ScalarFormatter::for_path(path);
-            let text = CheckedTextHelper::for_path(path);
-            if scalar.is_some() || text.is_some() || !calls.is_empty() {
-                let span = location(start);
-                externals.extend(calls.iter().map(|call| call.declare(&span)));
-                externals.extend(scalar.map(|formatter| formatter.declare(&span)));
-                externals.extend(text.map(|helper| helper.declare(&span)));
-            }
-        };
-        let mut metadata_calls = Vec::new();
         if let Some(facts) = facts {
             for (target, start) in &facts.foreign_calls {
                 retain(FrameNativeUse::Foreign(target), *start)?;
@@ -53,36 +42,85 @@ impl FrameSelection<'_> {
             for (target, start) in &facts.field_tables {
                 retain(FrameNativeUse::FieldTable(target), *start)?;
             }
-            for (path, start) in &facts.runtime_calls {
-                runtime(path, *start);
-            }
-            for call in &facts.native_calls {
-                metadata_calls.extend(self.metadata_call(call, intrinsics, location(call.start))?);
-            }
+            self.declare_recorded_external_inputs(facts, intrinsics, location, &mut externals)?;
         } else {
             let mut selected = Ok(());
-            visit_declared_inputs(self.body, |input, start| match input {
-                DeclaredFrameInput::Runtime(path) => runtime(path, start),
-                DeclaredFrameInput::Call(callee, arguments, destination) => {
-                    if selected.is_ok()
-                        && let Some(effect) = checked_native_use(callee, arguments)
-                    {
-                        selected = retain(effect, start);
-                    }
-                    if selected.is_ok()
-                        && let Some(call) = native_call(callee, arguments, destination, start)
-                    {
-                        selected = self.metadata_call(&call, intrinsics, location(start)).map(|external| {
-                            metadata_calls.extend(external);
-                        });
-                    }
+            let mut list_calls = false;
+            visit_declared_inputs(self.body, |input, start| {
+                if selected.is_err() {
+                    return;
                 }
+                selected = match input {
+                    DeclaredFrameInput::Runtime(path) => {
+                        declare_fixed_runtime(path, &location(start), &mut externals);
+                        Ok(())
+                    }
+                    DeclaredFrameInput::List(call) => {
+                        list_calls = true;
+                        declare_list_call(self, &call, intrinsics, &location(start), &mut externals)
+                    }
+                    DeclaredFrameInput::Call(callee, arguments, destination) => {
+                        if let Some(effect) = checked_native_use(callee, arguments) {
+                            retain(effect, start)
+                        } else if let Some(call) = native_call(callee, arguments, destination, start) {
+                            self.metadata_call(&call, intrinsics, location(start))
+                                .map(|external| externals.extend(external))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                };
             });
             selected?;
+            if !list_calls {
+                externals.sort_by_key(|external| (external.span.line, external.span.column));
+            }
         }
-        externals.extend(metadata_calls);
-        externals.sort_by_key(|external| (external.span.line, external.span.column));
         Ok((effects, externals))
+    }
+
+    /// Merge positioned selections in checked operand evaluation order. Older records order declarations by location.
+    fn declare_recorded_external_inputs(
+        &self,
+        facts: &FrameDemandFacts,
+        intrinsics: &[EnumDeclaration],
+        location: impl Fn(usize) -> SourceSpan,
+        externals: &mut Vec<ExternalFunction>,
+    ) -> Result<(), String> {
+        let mut runtime = facts.runtime_calls.iter();
+        let mut native = facts.native_calls.iter();
+        let mut list = facts.list_calls.iter();
+        if facts.external_order.is_empty() && facts.list_calls.is_empty() {
+            for (path, start) in runtime {
+                declare_fixed_runtime(path, &location(*start), externals);
+            }
+            for call in native {
+                externals.extend(self.metadata_call(call, intrinsics, location(call.start))?);
+            }
+            externals.sort_by_key(|external| (external.span.line, external.span.column));
+            return Ok(());
+        }
+        let mismatch = "namespace external effect order differs from its declared uses";
+        for order in &facts.external_order {
+            match order {
+                ExternalUseOrder::Runtime => {
+                    let (path, start) = runtime.next().ok_or(mismatch)?;
+                    declare_fixed_runtime(path, &location(*start), externals);
+                }
+                ExternalUseOrder::Native => {
+                    let call = native.next().ok_or(mismatch)?;
+                    externals.extend(self.metadata_call(call, intrinsics, location(call.start))?);
+                }
+                ExternalUseOrder::List => {
+                    let call = list.next().ok_or(mismatch)?;
+                    declare_list_call(self, call, intrinsics, &location(call.start), externals)?;
+                }
+            }
+        }
+        if runtime.len() != 0 || native.len() != 0 || list.len() != 0 {
+            return Err(mismatch.into());
+        }
+        Ok(())
     }
 
     /// Declare the exact checked Rust ABI when the result and type arguments select a direct signature.
@@ -268,4 +306,12 @@ impl FrameSelection<'_> {
             }
         }
     }
+}
+
+/// Retain fixed runtime contracts at their original ordinal and source location.
+fn declare_fixed_runtime(path: &str, span: &SourceSpan, externals: &mut Vec<ExternalFunction>) {
+    let calls = FrameRuntimeCall::for_checked_call(path);
+    externals.extend(calls.iter().map(|call| call.declare(span)));
+    externals.extend(ScalarFormatter::for_path(path).map(|formatter| formatter.declare(span)));
+    externals.extend(CheckedTextHelper::for_path(path).map(|helper| helper.declare(span)));
 }

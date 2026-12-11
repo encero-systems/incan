@@ -3,9 +3,9 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, ClosureFrameFacts, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver,
-    FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
-    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    CallableArgumentFacts, ClosureFrameFacts, ExternalUseOrder, FrameCarrierRead, FrameDemandFacts, FrameMemberRead,
+    FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, ListCallFacts, ListCallKind, NativeCallFacts,
+    NominalFrameFacts, NominalFrameVersion, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -15,7 +15,9 @@ const FRAMES: u64 = field(b"frames");
 
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
-    let version = if frames
+    let version = if frames.iter().any(|frame| !frame.demands.list_calls.is_empty()) {
+        NominalFrameVersion::List
+    } else if frames
         .iter()
         .any(|frame| frame.demands.native_calls.iter().any(|call| call.receiver.is_some()))
     {
@@ -135,6 +137,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             .native_calls
             .iter()
             .any(|call| call.result.is_some_and(invalid) || call.receiver.is_some_and(invalid))
+        || demands.list_calls.iter().any(|call| invalid(call.local))
         || demands
             .closures
             .iter()
@@ -219,7 +222,70 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
                 .collect(),
         ));
     }
+    if version.has_list_calls() {
+        fields.push(Cell::List(demands.list_calls.iter().map(project_list_call).collect()));
+        fields.push(Cell::List(
+            demands.external_order.iter().map(project_external_order).collect(),
+        ));
+    }
     Ok(Cell::Tuple(fields))
+}
+
+/// Encode which independently stored declaration follows in checked evaluation order.
+fn project_external_order(order: &ExternalUseOrder) -> Cell {
+    let tag = match order {
+        ExternalUseOrder::Runtime => 0usize,
+        ExternalUseOrder::Native => 1,
+        ExternalUseOrder::List => 2,
+    };
+    tag.project()
+}
+
+/// Restore the checked effect family at one position in the declaration merge.
+fn restore_external_order(tag: Cell) -> Result<ExternalUseOrder, String> {
+    match usize::restore(tag)? {
+        0 => Ok(ExternalUseOrder::Runtime),
+        1 => Ok(ExternalUseOrder::Native),
+        2 => Ok(ExternalUseOrder::List),
+        _ => Err("unknown namespace external effect order".into()),
+    }
+}
+
+/// Place a typed collection effect at the same slot and byte offset as its checked producer.
+fn project_list_call(call: &ListCallFacts) -> Cell {
+    let tag = match call.kind {
+        ListCallKind::Empty => 0usize,
+        ListCallKind::Elements => 1,
+        ListCallKind::Contains => 2,
+    };
+    Cell::Tuple(vec![
+        tag.project(),
+        call.local.project(),
+        call.start.project(),
+        call.text_literal.project(),
+    ])
+}
+
+/// Restore the checked list operation before placing its type and runtime signature.
+fn restore_list_call(value: Cell) -> Result<ListCallFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace list operation".into());
+    };
+    let [tag, local, start, text_literal] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace list operation fields")?;
+    let kind = match usize::restore(tag)? {
+        0 => ListCallKind::Empty,
+        1 => ListCallKind::Elements,
+        2 => ListCallKind::Contains,
+        _ => return Err("unknown namespace list operation".into()),
+    };
+    Ok(ListCallFacts {
+        kind,
+        local: usize::restore(local)?,
+        start: usize::restore(start)?,
+        text_literal: Option::<usize>::restore(text_literal)?,
+    })
 }
 
 /// Retain all checked inputs that select a metadata-derived native callable without opening its body.
@@ -446,6 +512,23 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let (list_calls, external_order) = if version.has_list_calls() {
+        let Some(Cell::List(order)) = fields.pop() else {
+            return Err("invalid namespace external effect order".into());
+        };
+        let Some(Cell::List(rows)) = fields.pop() else {
+            return Err("invalid namespace list operation list".into());
+        };
+        (
+            rows.into_iter().map(restore_list_call).collect::<Result<_, _>>()?,
+            order
+                .into_iter()
+                .map(restore_external_order)
+                .collect::<Result<_, _>>()?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let native_calls = if version.has_native_calls() {
         let Some(Cell::List(rows)) = fields.pop() else {
             return Err("invalid namespace native call list".into());
@@ -517,6 +600,8 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         closures,
         callable_arguments,
         native_calls,
+        list_calls,
+        external_order,
         storage: FrameStorageFacts {
             polls: i64::restore_list(polls)?,
             taking: i64::restore_list(taking)?,
@@ -647,6 +732,8 @@ mod tests {
                 closures: Vec::new(),
                 callable_arguments: Vec::new(),
                 native_calls: Vec::new(),
+                list_calls: Vec::new(),
+                external_order: Vec::new(),
                 storage: super::FrameStorageFacts {
                     polls: vec![1],
                     taking: vec![1],
@@ -777,6 +864,31 @@ mod tests {
             decode_nominal_frames(&encoded)?.as_slice(),
             std::slice::from_ref(&frame)
         );
+        frame.demands.list_calls.push(super::ListCallFacts {
+            kind: super::ListCallKind::Elements,
+            local: 1,
+            start: 17,
+            text_literal: Some(0),
+        });
+        frame.demands.external_order = vec![
+            super::ExternalUseOrder::Runtime,
+            super::ExternalUseOrder::List,
+            super::ExternalUseOrder::Native,
+            super::ExternalUseOrder::Native,
+        ];
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert!(encoded.starts_with(b"NSNT\x0b"));
+        assert_eq!(
+            decode_nominal_frames(&encoded)?.as_slice(),
+            std::slice::from_ref(&frame)
+        );
+        frame.demands.list_calls[0].local = frame.local_count;
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        assert_eq!(
+            decode_nominal_frames(&encoded).err().as_deref(),
+            Some("namespace demand names a local outside its authored frame")
+        );
+        frame.demands.list_calls[0].local = 1;
         frame.demands.field_tables[0].0.operation = super::TypeMetadataOperation::FieldCount;
         assert_eq!(
             encode_nominal_frames(&[frame]).err().as_deref(),

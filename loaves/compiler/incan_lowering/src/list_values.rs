@@ -807,7 +807,7 @@ pub fn list_assignment(
             }
             list_call(
                 builder,
-                "empty_list",
+                crate::builtins::EMPTY_LIST,
                 element.clone(),
                 Vec::new(),
                 ty,
@@ -871,7 +871,7 @@ pub fn append_list_value(
     let unit = temporary(builder, PlanType::Unit, span);
     list_call(
         builder,
-        "append_list",
+        crate::builtins::APPEND_LIST,
         element.clone(),
         vec![PlanType::ListMutRef(leaf.clone(), depth), element],
         PlanType::Unit,

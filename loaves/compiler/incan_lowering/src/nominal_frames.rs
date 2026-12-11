@@ -11,7 +11,7 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
 use internal_models_native::namespace_nominal_records::{
-    FrameMemberRead, FrameMemberReceiver, NativeCallFacts, NominalFrameFacts,
+    ExternalUseOrder, FrameMemberRead, FrameMemberReceiver, ListCallFacts, NativeCallFacts, NominalFrameFacts,
 };
 
 use crate::frame_storage_inputs::{FrameStorageProjection, visit_frame_statements};
@@ -152,6 +152,8 @@ pub(crate) enum DeclaredFrameInput<'a> {
     Runtime(&'static str),
     /// An exact checked call whose linkage can depend on its destination and argument contract.
     Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
+    /// Checked plain-local list operation and the type slot that determines its native declaration.
+    List(ListCallFacts),
 }
 
 /// Project the native dependencies selected by checked statements, including their operand preparation.
@@ -161,8 +163,12 @@ pub(crate) fn visit_declared_inputs<'a>(body: &'a Body, mut visit: impl FnMut(De
         &body.block.stmts,
         Some(body.block.scope),
         false,
+        &mut false,
         &mut |statement| {
             let start = statement.span.start;
+            if let Some(list) = crate::frame_list_uses::checked_list_call(statement) {
+                visit(DeclaredFrameInput::List(list), start);
+            }
             if let incan_semantics_core::body_ir::StatementKind::Call {
                 callee,
                 args,
@@ -190,6 +196,7 @@ fn visit_block<'a>(
     statements: &'a [Statement],
     scope: Option<ScopeId>,
     inside_unsafe: bool,
+    loop_exit: &mut bool,
     visit: &mut dyn FnMut(&'a Statement),
 ) -> bool {
     use incan_semantics_core::body_ir::{AssertionKind, Rvalue, StatementKind, TryErrorRouting};
@@ -206,17 +213,17 @@ fn visit_block<'a>(
                 else_block,
             } => {
                 let selected = if *taken { Some(then_block) } else { else_block.as_ref() };
-                if selected.is_some_and(|body| !visit_region(frame, body, inside_unsafe, visit)) {
+                if selected.is_some_and(|body| !visit_region(frame, body, inside_unsafe, loop_exit, visit)) {
                     return false;
                 }
             }
             StatementKind::If {
                 then_block, else_block, ..
             } => {
-                let then_falls_through = visit_region(frame, then_block, inside_unsafe, visit);
+                let then_falls_through = visit_region(frame, then_block, inside_unsafe, loop_exit, visit);
                 let else_falls_through = else_block
                     .as_ref()
-                    .is_none_or(|body| visit_region(frame, body, inside_unsafe, visit));
+                    .is_none_or(|body| visit_region(frame, body, inside_unsafe, loop_exit, visit));
                 if !then_falls_through && !else_falls_through {
                     return false;
                 }
@@ -227,17 +234,28 @@ fn visit_block<'a>(
                 };
                 if Some(body.scope) != scope
                     || !acknowledgment.matches_region(&owner, &statement.span, body.scope)
-                    || !visit_region(frame, body, true, visit)
+                    || !visit_region(frame, body, true, loop_exit, visit)
                 {
                     return false;
                 }
+            }
+            StatementKind::Loop { body } => {
+                let mut exits = false;
+                visit_region(frame, body, inside_unsafe, &mut exits, visit);
+                if !exits {
+                    return false;
+                }
+            }
+            StatementKind::Break { value: None } => {
+                *loop_exit = true;
+                return false;
             }
             StatementKind::Assign {
                 rvalue: Rvalue::Closure { body, .. },
                 ..
             } => {
                 // A closure retains globally unique checked local IDs but owns its control flow.
-                visit_block(frame, &body.stmts, None, false, &mut |statement| {
+                visit_block(frame, &body.stmts, None, false, &mut false, &mut |statement| {
                     if matches!(&statement.kind, StatementKind::Call {
                         callee: Callee::Function(CallableTarget::Named(target)),
                         ..
@@ -254,7 +272,8 @@ fn visit_block<'a>(
             StatementKind::Call { .. }
             | StatementKind::Assign { .. }
             | StatementKind::Drop { .. }
-            | StatementKind::Expr { .. } => visit(statement),
+            | StatementKind::Expr { .. }
+            | StatementKind::IterNext { .. } => visit(statement),
             StatementKind::TryPropagate {
                 error_routing: TryErrorRouting::SameType { .. },
                 ..
@@ -281,8 +300,14 @@ fn visit_block<'a>(
 }
 
 /// Lend each normalized branch or authorized region its own checked lexical scope.
-fn visit_region<'a>(frame: &Body, block: &'a Block, inside_unsafe: bool, visit: &mut dyn FnMut(&'a Statement)) -> bool {
-    visit_block(frame, &block.stmts, Some(block.scope), inside_unsafe, visit)
+fn visit_region<'a>(
+    frame: &Body,
+    block: &'a Block,
+    inside_unsafe: bool,
+    loop_exit: &mut bool,
+    visit: &mut dyn FnMut(&'a Statement),
+) -> bool {
+    visit_block(frame, &block.stmts, Some(block.scope), inside_unsafe, loop_exit, visit)
 }
 
 /// Select the checked native dependency independently of its executable operands.
@@ -335,7 +360,7 @@ fn compiled_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Option<us
 }
 
 /// Keep only a plain local's declaration index, independently of any projected storage.
-fn whole_slot(place: &Place) -> Option<usize> {
+pub(crate) fn whole_slot(place: &Place) -> Option<usize> {
     place
         .projection
         .is_empty()
@@ -364,17 +389,29 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
             let mut foreign_calls = Vec::new();
             let mut field_tables = Vec::new();
             let mut native_calls = Vec::new();
+            let mut list_calls = Vec::new();
+            let mut external_order = Vec::new();
             let mut callables = closure_frames::Projection::default();
             let mut storage = FrameStorageProjection::default();
             visit_declared_inputs(body, |input, start| match input {
-                DeclaredFrameInput::Runtime(path) => runtime_calls.push((path.to_owned(), start)),
+                DeclaredFrameInput::Runtime(path) => {
+                    runtime_calls.push((path.to_owned(), start));
+                    external_order.push(ExternalUseOrder::Runtime);
+                }
+                DeclaredFrameInput::List(call) => {
+                    list_calls.push(call);
+                    external_order.push(ExternalUseOrder::List);
+                }
                 DeclaredFrameInput::Call(callee, args, destination) => {
                     match checked_native_use(callee, args) {
                         Some(FrameNativeUse::Foreign(target)) => foreign_calls.push((target.clone(), start)),
                         Some(FrameNativeUse::FieldTable(target)) => field_tables.push((target.clone(), start)),
                         None => {}
                     }
-                    native_calls.extend(native_call(callee, args, destination, start));
+                    if let Some(call) = native_call(callee, args, destination, start) {
+                        native_calls.push(call);
+                        external_order.push(ExternalUseOrder::Native);
+                    }
                 }
             });
             let mut project_statement = |statement: &incan_semantics_core::body_ir::Statement| {
@@ -399,6 +436,9 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 let _ = visit_frame_statements(std::slice::from_ref(statement), &mut project_statement);
             }
             let storage = storage.finish();
+            if list_calls.is_empty() {
+                external_order.clear();
+            }
             Some(NominalFrameFacts {
                 owner: owner.into_owned(),
                 canonical: body.canonical.clone()?,
@@ -415,6 +455,8 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                     closures: callables.closures,
                     callable_arguments: callables.arguments,
                     native_calls,
+                    list_calls,
+                    external_order,
                     storage,
                 },
             })
