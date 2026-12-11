@@ -13,6 +13,18 @@ const CONSUMER: str = "macro_declared_read_consumer"
 
 
 pub def compare_native_macro_load(incan: str, project: Path, header: Header) -> Result[list[str], str]:
+    """Give the ordinary program a fresh native unit identity so a warm Bakery cannot replay its compilation."""
+    unique = io_result(TemporaryDirectory.try_new())?
+    suffix = unique.path().name().lower().replace(".", "").replace("_", "-")
+    manifest = project.joinpath("loaf.toml")
+    original = read(manifest)?
+    write(manifest, original.replace('name = "macro_native_load"', f'name = "macro-native-load-{suffix}"'))?
+    checked = check_native_macro_load(incan, project, header)
+    write(manifest, original)?
+    return checked
+
+
+def check_native_macro_load(incan: str, project: Path, header: Header) -> Result[list[str], str]:
     """Compile an ordinary Incan program whose selected runtime metadata loads macro libraries before expansion."""
     first = invoke(incan, ["run", "src/main.incn", "--profile", "release"], project, traced_setting(project)?)?
     failures = compare("interop", header, first, project)
