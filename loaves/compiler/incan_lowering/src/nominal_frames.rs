@@ -119,8 +119,13 @@ impl<'a> NominalFrame<'a> {
 }
 
 /// Visit directly selected runtime calls while checked control flow fixes their order.
-pub(crate) fn visit_runtime_calls(body: &Body, mut visit: impl FnMut(&str, usize)) {
+pub(crate) fn visit_runtime_calls<'a>(
+    declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+    body: &'a Body,
+    mut visit: impl FnMut(&str, usize),
+) {
     visit_declared_inputs(
+        declarations,
         body,
         &[],
         |input, start| {
@@ -177,6 +182,7 @@ struct ReachedSites<'body, 'visit> {
 
 /// Project the native dependencies selected by checked statements, including their operand preparation.
 pub(crate) fn visit_declared_inputs<'a, 'visit>(
+    declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
     body: &'a Body,
     taking: &[i64],
     mut visit: impl FnMut(DeclaredFrameInput<'a>, usize),
@@ -204,6 +210,12 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 ..
             } = &statement.kind
             {
+                if crate::call_arguments::local_call_owns_literal_text(&declarations, callee, args) {
+                    visit(
+                        DeclaredFrameInput::Runtime(crate::frame_runtime::FrameRuntimeCall::ConcatText.path()),
+                        start,
+                    );
+                }
                 crate::runtime_calls::visit_checked_call_facades(body, callee, args, |path| {
                     visit(DeclaredFrameInput::Runtime(path), start);
                 });
@@ -212,6 +224,17 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 }
                 visit(DeclaredFrameInput::Call(callee, args, destination.as_ref()), start);
             } else {
+                if let incan_semantics_core::body_ir::StatementKind::Assign {
+                    rvalue: incan_semantics_core::body_ir::Rvalue::ResultVariant(variant),
+                    ..
+                } = &statement.kind
+                    && crate::result_carriers::result_owns_literal_text(variant)
+                {
+                    visit(
+                        DeclaredFrameInput::Runtime(crate::frame_runtime::FrameRuntimeCall::ConcatText.path()),
+                        start,
+                    );
+                }
                 crate::runtime_calls::visit_checked_text_facades(body, &statement.kind, |path| {
                     visit(DeclaredFrameInput::Runtime(path), start);
                 });
@@ -503,8 +526,17 @@ pub(crate) fn whole_slot(place: &Place) -> Option<usize> {
 
 /// Keep one positioned source fact per unambiguous owner above the executable frame's statement boundary.
 pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts> {
+    let mut declarations = BTreeMap::new();
     let mut owners = BTreeMap::new();
     for (body, role) in module.executable_roles() {
+        if role == CheckedBodyRole::Callable
+            && let Some(identity) = &body.canonical
+        {
+            declarations
+                .entry(identity)
+                .and_modify(|previous| *previous = None)
+                .or_insert(Some(body));
+        }
         if records_nominal_frame(body) {
             owners
                 .entry(role.record_owner(&body.direct_call_id))
@@ -557,6 +589,7 @@ pub fn namespace_nominal_frames(module: &BodyIrModule) -> Vec<NominalFrameFacts>
                 }
             };
             visit_declared_inputs(
+                |identity| declarations.get(identity).copied().flatten(),
                 body,
                 &storage.taking,
                 |input, start| match input {

@@ -43,6 +43,8 @@ pub(crate) fn ordinary_runtime_uses(
     let mut uses = RuntimeUses {
         ordered: Vec::new(),
         paths: BTreeSet::new(),
+        module,
+        declarations: &program.body_indices,
         sources,
         files,
     };
@@ -76,6 +78,8 @@ pub(crate) fn ordinary_runtime_uses(
 struct RuntimeUses<'a> {
     ordered: Vec<DeclaredRuntimeUse>,
     paths: BTreeSet<String>,
+    module: &'a BodyIrModule,
+    declarations: &'a crate::body_index::BodyIndex,
     sources: &'a [String],
     files: &'a [String],
 }
@@ -116,7 +120,13 @@ impl RuntimeUses<'_> {
                 self.retain(source, path, *start);
             }
         } else {
-            visit_runtime_calls(frame, |path, start| self.retain(source, path, start));
+            let module = self.module;
+            let declarations = self.declarations;
+            visit_runtime_calls(
+                |identity| declarations.unique(identity).and_then(|index| module.bodies.get(index)),
+                frame,
+                |path, start| self.retain(source, path, start),
+            );
         }
         Ok(())
     }

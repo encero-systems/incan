@@ -52,6 +52,12 @@ impl FrameSelection<'_> {
         } else {
             let mut selected = Ok(());
             visit_declared_inputs(
+                |identity| {
+                    self.program
+                        .body_indices
+                        .unique(identity)
+                        .and_then(|index| self.module.bodies.get(index))
+                },
                 self.body,
                 &[],
                 |input, start| {

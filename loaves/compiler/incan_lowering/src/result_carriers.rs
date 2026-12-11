@@ -242,6 +242,19 @@ pub fn lower_try_propagation(
     propagate_result(builder, source, target, span)
 }
 
+/// Whether the checked variant materializes an owned text payload at its construction site.
+pub(crate) fn result_owns_literal_text(variant: &ResultVariant) -> bool {
+    let payload = match variant.kind {
+        ResultVariantKind::Ok => &variant.ok_type,
+        ResultVariantKind::Err => &variant.error_type,
+    };
+    *payload == incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str)
+        && matches!(
+            &variant.payload,
+            SourceOperand::Constant(SourceConstant::Str(_) | SourceConstant::FrozenStr(_))
+        )
+}
+
 /// Construct the checker-selected Result variant in its concrete standard carrier.
 pub fn lower_result_construction(
     builder: &mut Builder,
