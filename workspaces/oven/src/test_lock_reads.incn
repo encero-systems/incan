@@ -22,8 +22,6 @@ from lock_format import (
     write_lock,
 )
 from project_lock import LockCommand, ensure_project_lock, lock_project
-from registry_units import RegistryUnits
-from rust_registry import project_registry
 from scratch import scratch_directory
 from toolchain import load_toolchain
 from unit import describe
@@ -107,12 +105,15 @@ pub def test_a_stale_lock_keeps_its_bytes_and_is_reported_once() -> Result[None,
 
 pub def test_a_lock_from_another_compiler_build_keeps_its_bytes_and_still_selects() -> Result[None, str]:
     """
-    A lock whose recorded compiler identity differs from this build's keeps its bytes, and selection reads it without
-    refusing: its producer pins belong to the other build, so they pin nothing here.
+    A lock from another build of this version stays current when the selected producers are the same. Strict
+    execution still requires the recorded build, and `oven lock` can record the active build for it.
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("app")
     app(root, "0.1.0")?
+    manifest = root.joinpath("loaf.toml")
+    dependency = '\n[dependencies]\nsemver = { loaf = "crates-io/semver", version = "1.0.28" }\n'
+    write(manifest, read(manifest)? + dependency)?
     _ = lock_project(LockCommand(path=root.0))?
     path = lock_path(root)
     mut lock = read_lock(path)?
@@ -120,10 +121,23 @@ pub def test_a_lock_from_another_compiler_build_keeps_its_bytes_and_still_select
     lock.graph = graph_identity(lock)?
     write_lock(path, lock)?
     before = read(path)?
-    reread(root)?
+    assert len([entry for entry in lock.loaves if entry.origin == "toolchain"]) > 0
+    if let Some(notice) = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), false)?:
+        return Err(f"the compiler build made a current lock stale: {notice}")
     assert read(path)? == before, "a command rewrote a lock from another compiler build"
-    selected = project_registry(RegistryUnits(units=[], search=[]), physical(root)?.0, ManifestReader())?
-    assert len(selected.recorded_bindings) == 0, "a lock from another compiler build pinned producers"
+    original = read(manifest)?
+    write(manifest, original.replace('version = "0.1.0"', 'version = "0.2.0"'))?
+    match ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), false)?:
+        None => return Err("a changed graph from another compiler build was reported current")
+        Some(reason) => assert "the root Loaf" in reason, reason
+    write(manifest, original)?
+    match ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true):
+        Ok(_) => return Err("a locked command accepted a different compiler build")
+        Err(reason) => assert "toolchain build identity" in reason and "another-compiler-build" in reason, reason
+    refreshed = lock_project(LockCommand(path=root.0))?
+    if not refreshed.changed or "toolchain build identity" not in refreshed.difference:
+        return Err(f"explicit lock refresh did not identify the build change: {refreshed.difference}")
+    _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true)?
     return Ok(None)
 
 

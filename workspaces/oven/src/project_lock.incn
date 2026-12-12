@@ -348,10 +348,11 @@ def reconcile(
         # A locked command reads every Git revision at the commit the lock pins and resolves none.
         restrict_git_pins(reader, true, [])
         if let Some(known) = existing:
-            if known.toolchain.version != TOOLCHAIN or known.toolchain.identity != identity:
-                return Err(
-                    f"{path.0} records toolchain {known.toolchain.version} ({known.toolchain.identity}), not {TOOLCHAIN} ({identity}); run `oven lock`",
-                )
+            if known.toolchain.version != TOOLCHAIN:
+                return Err(f"{path.0} records toolchain {known.toolchain.version}, active {TOOLCHAIN}; run `oven lock`")
+            if known.toolchain.identity != identity:
+                change = build_identity_change(known.toolchain.identity, identity)
+                return Err(f"{path.0} differs in {change}; run `oven lock`")
     mode = selected_mode(existing, requested_mode)
     rustc = rust_compiler(toolchain)
     configuration = target_configuration(rustc)?
@@ -374,22 +375,19 @@ def reconcile(
     mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?
     projects = [("", root.0)] + [(facet_package(facet), facet.project) for facet in facets]
     generated.interop = local_interop(root.0, projects, reader)?
-    generated.graph = graph_identity(generated)?
+    change = compare_resolution(existing, generated, identity, write or sources)?
     root_entry = root_loaf(generated)?
-    changed = existing is None or not same_resolution(existing, generated)
-    if locked and changed:
-        return Err(f"{path.0} would change at {difference(existing, generated)}; run `oven lock`")
+    if locked and change != "":
+        return Err(f"{path.0} would change at {change}; run `oven lock`")
     if sources:
         return Ok(
             LockResult(
-                name=root_entry.name, version=root_entry.version, mode=mode, changed=changed,
+                name=root_entry.name, version=root_entry.version, mode=mode, changed=change != "",
                 sources=Some(SourceLock(lock=generated, local=[facet.project for facet in facets])),
             ),
         )
     mut resolved: Option[OvenLock] = None
-    mut changed_at = ""
-    if changed:
-        changed_at = difference(existing, generated)
+    if change != "":
         if write:
             write_lock(path, generated)?
             trace(f"lock refreshed {path.0} graph={generated.graph}")
@@ -401,11 +399,11 @@ def reconcile(
             name=root_entry.name,
             version=root_entry.version,
             mode=mode,
-            changed=changed,
+            changed=change != "",
             interop=len(generated.interop),
             untested=untested_bounds(facets, registry.units, selected)?,
             resolved=resolved,
-            difference=changed_at,
+            difference=change,
         ),
     )
 
@@ -554,7 +552,7 @@ def resolved_lock(
     registry: RegistryUnits,
     reader: ManifestReader,
 ) -> Result[OvenLock, str]:
-    """Project the selected local and compiled registry graph into format 1, then seal its semantic identity."""
+    """Project the selected local and compiled registry graph into format 1 before the interop facts and digest."""
     mut loaves: list[LockLoaf] = []
     for facet in facets:
         mut entry = local_entry(root, facet, facets, registry, target)?
@@ -571,15 +569,15 @@ def resolved_lock(
     refuse_two_commits(loaves)?
     for unit in registry.units:
         loaves.append(toolchain_entry(unit, registry.units, facets, registry.bindings, target)?)
-    mut lock = OvenLock(
-        format=1,
-        mode=mode,
-        graph="",
-        toolchain=LockToolchain(version=TOOLCHAIN, identity=identity),
-        loaves=loaves,
+    return Ok(
+        OvenLock(
+            format=1,
+            mode=mode,
+            graph="",
+            toolchain=LockToolchain(version=TOOLCHAIN, identity=identity),
+            loaves=loaves,
+        ),
     )
-    lock.graph = graph_identity(lock)?
-    return Ok(lock)
 
 
 def local_entry(
@@ -788,29 +786,43 @@ def root_loaf(lock: OvenLock) -> Result[LockLoaf, str]:
     return Err("resolved lock has no root Loaf")
 
 
-def same_resolution(existing: Option[OvenLock], generated: OvenLock) -> bool:
-    """Compare semantic graph, mode and format independently of generated table order."""
+def compare_resolution(
+    existing: Option[OvenLock], mut generated: BorrowedMut[OvenLock], identity: str, current_build: bool,
+) -> Result[str, str]:
+    """Compare exact resolution facts with the recorded build identity, then seal any lock the caller will use."""
+    mut change = "the missing lock"
     if let Some(known) = existing:
-        return known.format == generated.format and known.mode == generated.mode and known.graph == generated.graph
-    return false
+        if known.toolchain.version == generated.toolchain.version:
+            generated.toolchain.identity = known.toolchain.identity
+        generated.graph = graph_identity(generated)?
+        change = difference(known, generated)
+        if change == "" and current_build and known.toolchain.identity != identity:
+            change = build_identity_change(known.toolchain.identity, identity)
+    if generated.graph == "" or (generated.toolchain.identity != identity and (change != "" or current_build)):
+        generated.toolchain.identity = identity
+        generated.graph = graph_identity(generated)?
+    return Ok(change)
 
 
-def difference(existing: Option[OvenLock], generated: OvenLock) -> str:
-    """Name the first user-actionable lock dimension that changed."""
-    if let Some(known) = existing:
-        if known.toolchain != generated.toolchain:
-            return f"toolchain {known.toolchain.version} -> {generated.toolchain.version}"
-        if known.mode != generated.mode:
-            return f"version mode {known.mode} -> {generated.mode}"
-        known_root = root_loaf(known)
-        generated_root = root_loaf(generated)
-        interop = interop_difference(known.interop, generated.interop)
-        if interop != "":
-            return interop
-        if known_root != generated_root:
-            return "the root Loaf or one of its dependency edges"
-        return "the resolved dependency graph"
-    return "the missing lock"
+def difference(known: OvenLock, generated: OvenLock) -> str:
+    """Name the first changed resolution fact, or return an empty string for equal resolutions."""
+    if known.toolchain.version != generated.toolchain.version:
+        return f"toolchain {known.toolchain.version} -> {generated.toolchain.version}"
+    if known.mode != generated.mode:
+        return f"version mode {known.mode} -> {generated.mode}"
+    if known.graph == generated.graph:
+        return ""
+    interop = interop_difference(known.interop, generated.interop)
+    if interop != "":
+        return interop
+    if root_loaf(known) != root_loaf(generated):
+        return "the root Loaf or one of its dependency edges"
+    return "the resolved dependency graph"
+
+
+def build_identity_change(known: str, active: str) -> str:
+    """Spell a build-only difference without repeating the version shared by both builds."""
+    return f"toolchain build identity ({known} -> {active})"
 
 
 def facet_package(facet: LocalFacet) -> str:
