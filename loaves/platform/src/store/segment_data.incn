@@ -33,6 +33,7 @@ pub model SegmentData:
     pub directory: bytes
     pub frames: list[SegmentFrame]
     pub length: int
+    pub buffer_bytes: usize = SEGMENT_BUFFER_BYTES
 
     pub def write_file(self, file: File) -> Result[str, str]:
         """
@@ -40,7 +41,7 @@ pub model SegmentData:
         2. Flush the file buffer before returning the content name.
         """
         # 1. Keep only the current frame and the buffered writes in addition to the staged writes.
-        output = Rc.new(RefCell.new(BufWriter.with_capacity(SEGMENT_BUFFER_BYTES, file)))
+        output = Rc.new(RefCell.new(BufWriter.with_capacity(self.buffer_bytes, file)))
         mut writer = SegmentWriter(file=Some(output.clone()), digest=sha256.new(), hash_bytes=true)
         self.write_to(writer)?
 
