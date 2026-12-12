@@ -355,6 +355,7 @@ def isolated_request(
                 arguments=arguments,
                 project=project,
                 selector=None,
+                environment=fixture.launch_environment(project),
                 duration_hint=duration_hint,
                 arg0=name,
             ),

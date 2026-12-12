@@ -29,6 +29,8 @@ pub model Options:
     # The declared `[[interop.c.targets]]` entry checked C bindings verify against instead of the host; empty for the
     # host.
     pub interop_target: str = ""
+    pub authority_mode: Option[str] = None
+    pub allow: list[str] = []
     # One CLI preparation owns its source readings, including its provider callbacks.
     pub manifests: ManifestReader = ManifestReader()
 
@@ -99,6 +101,12 @@ def apply_option(mut options: Options, name: str, value: str) -> Result[None, st
         options.substitutes[parts[0]] = parts[1]
     elif name == "--interop-target":
         options.interop_target = value
+    elif name == "--allow":
+        options.allow.append(value)
+    elif name == "--mode":
+        if value not in ["observe", "permissive", "governed"]:
+            return Err(f"unknown authority mode `{value}`")
+        options.authority_mode = Some(value)
     elif name == "--profile":
         options.profile = value
     else:

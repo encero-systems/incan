@@ -26,6 +26,8 @@ pub const MINIMAL_MANIFEST: str = "[project]\nname = \"{name}\"\nversion = \"0.1
 const PROJECT_ONLY_MANIFEST: str = "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
 # Cases with external path dependencies keep their relative layout inside an exclusive scratch directory.
 const STAGED_TREE: str = ".fixture-tree"
+# The test that obtains its own temporary directory from the built-in harness fixtures.
+const BUILTIN_SCRATCH_CASE: str = "testing/fixtures/test_builtin_fixtures"
 
 
 pub model Fixture:
@@ -46,6 +48,12 @@ pub model Fixture:
     pub def case_name(self) -> str:
         """The case's name in reports and selectors: `<family>/<area>/<name>`."""
         return f"{self.family}/{self.area}/{self.name}"
+
+    pub def launch_environment(self, project: Path) -> list[str]:
+        """Keep the built-in scratch fixture's temporary directory inside its declared grant."""
+        if self.case_name() == BUILTIN_SCRATCH_CASE:
+            return [f"TMPDIR={project.0}"]
+        return []
 
     pub def project_path(self, scratch: Path) -> Path:
         """Locate the prepared project, including when it sits beside its declared dependencies."""
@@ -282,12 +290,26 @@ pub def fixture_files(fixture: Fixture) -> Result[Dict[str, bytes], str]:
         # A test file runs from the project's `tests/` directory; the project has no program of its own.
         collect(fixture.entry, f"tests/{fixture.name}.incn", files, fixture.input)?
         manifest = PROJECT_ONLY_MANIFEST.replace("{name}", fixture.name)
+        manifest += test_authority(fixture)
     elif fixture.shape == "module":
         collect(fixture.entry, "src", files, fixture.input)?
     else:
         collect(fixture.entry, "src/main.incn", files, fixture.input)?
     files["loaf.toml"] = manifest.encode("utf-8")
     return Ok(files)
+
+
+def test_authority(fixture: Fixture) -> str:
+    """Declare file and environment grants only for the existing cases that operate on their staged fixtures."""
+    name = fixture.case_name()
+    scratch = name == BUILTIN_SCRATCH_CASE
+    filesystem = name in ["testing/std/test_file_lock", "testing/std/test_file_mapping"]
+    if not scratch and not filesystem:
+        return ""
+    mut grants = ["\"host.fs.read:path=.\"", "\"host.fs.write:path=.\""]
+    if scratch:
+        grants.append("\"host.env.read:key=TMPDIR\"")
+    return "\n[tool.incan.authority.environments.test]\nallow = [" + ", ".join(grants) + "]\n"
 
 
 def collect(

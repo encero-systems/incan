@@ -2,7 +2,8 @@
 
 from rust::std::collections import BTreeMap
 from rust::std::sync import Arc
-from rust::incan_semantics_core import CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType
+from rust::incan_authority import CanonicalSymbolId, HirSourceSpan
+from rust::incan_semantics_core import CompilerNodeId, IncanPrimitiveType, IncanType
 from rust::incan_semantics_core::body_ir import Block, Body, BodyIrModule, ScopeId
 
 type Identities = Arc[BTreeMap[str, CanonicalSymbolId]]
