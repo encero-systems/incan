@@ -719,8 +719,9 @@ fn publication_sources<'a>(
         .collect()
 }
 
-/// Preserve ordinary-frame lowering while resolving only the authenticated runtime declarations it selects. A
-/// lowering refusal or missing program entry receives the same deterministic certificate as ordinary compilation.
+/// Preserve ordinary-frame lowering while resolving only the authenticated runtime declarations it selects.
+/// Mark planning and runtime settlement before their respective heap releases so traces attribute each interval to
+/// its owner. A lowering refusal or missing program entry receives the same deterministic certificate.
 fn lower_compilation_plan(
     program: &mut CheckedProgram,
     kind: UnitKind,
@@ -782,6 +783,7 @@ fn lower_compilation_plan(
         tracing::debug!(target: "incan::invocation", held = %held_modules(&program.modules), "lowering Body IR modules");
         let mut planning =
             plan_lowering_attempt(program, &request, continuation.take(), retry_indices.take(), admissions)?;
+        timing.mark("plan_attempt_finished");
         // Resolve a recorded batch before lowering, but install it only after these ordinary frames demand it.
         // The checked delta can finish directly with borrowed modules in the very same frame order as a retry.
         if let (Some((loaves, prepared)), UnitAttempt::NeedsRuntime(_, requirements)) = (prepared, &planning)
@@ -792,6 +794,7 @@ fn lower_compilation_plan(
         {
             program.dependencies.loaves = loaves;
             planning = runtime_records.complete_matches(program, preserved, requirements, prepared, &completion)?;
+            timing.mark("recorded_runtime_plan_finished");
         }
         match planning {
             UnitAttempt::NeedsRuntime(preserved, requirements) => {
@@ -802,6 +805,7 @@ fn lower_compilation_plan(
                 let prepared = prepare_runtime_requirements(program, &program.dependencies.loaves, &requirements)?;
                 retry_indices = Some(apply_runtime_requirements(program, &requirements, prepared)?);
                 runtime_records.record(requirements);
+                timing.mark("runtime_requirements_resolved");
                 continuation = Some(preserved);
             }
             UnitAttempt::Ready(ready) => {
