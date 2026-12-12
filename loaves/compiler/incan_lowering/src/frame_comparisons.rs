@@ -2,14 +2,14 @@
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::IncanType;
-use incan_semantics_core::body_ir::{BinOp, Body, Operand, Rvalue, Statement, StatementKind};
+use incan_semantics_core::body_ir::{BinOp, Body, Operand, Place, PlaceElem, Rvalue, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::{
     CheckedComparison, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
     NativeOperandFacts,
 };
 
 use crate::equality::{collection_equality_declaration, equality_shape};
-use crate::frame_collection_uses::{checked_collection_fields, selected_field_type};
+use crate::frame_collection_uses::{checked_collection_fields_in, selected_field_type};
 use crate::function_frames::FrameSelection;
 use crate::lists::{list_element, list_shape};
 use crate::operand_borrows::list_slice_declaration;
@@ -25,10 +25,7 @@ pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<C
         return None;
     };
     let comparison = CheckedComparison::from_operator(*operator)?;
-    let fields = [
-        checked_collection_fields(&left.place)?,
-        checked_collection_fields(&right.place)?,
-    ];
+    let fields = [comparison_fields(&left.place)?, comparison_fields(&right.place)?];
     let left = left.place.local_id()?.index();
     let right = right.place.local_id()?.index();
     if [left, right].into_iter().any(|slot| {
@@ -43,6 +40,7 @@ pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<C
                     | IncanType::SelfType
                     | IncanType::Ref(_)
                     | IncanType::RefMut(_)
+                    | IncanType::RustInteropPath(_)
             )
         })
     }) {
@@ -63,6 +61,16 @@ pub(crate) fn checked_comparison(body: &Body, statement: &Statement) -> Option<C
         text_literal: None,
         start: statement.span.start,
     })
+}
+
+/// A checked reference dereference selects the same storage the comparison lends.
+fn comparison_fields(place: &Place) -> Option<Vec<FrameFieldRead>> {
+    let fields = if let [PlaceElem::Deref, fields @ ..] = place.projection.as_slice() {
+        fields
+    } else {
+        &place.projection
+    };
+    checked_collection_fields_in(fields)
 }
 
 /// Use both closed carriers to choose a model, sequence, or hash comparison contract.
@@ -147,11 +155,15 @@ pub(crate) fn declare_indexed_comparison(
             ty
         } else {
             let storage = selected_field_type(frame, slot, &operand.fields, intrinsics)?;
-            if matches!(operand.access, CheckedOperandAccess::Index { .. }) {
-                // The ordinary sequence demand already owns this simple lookup and its selected copy.
+            if let CheckedOperandAccess::Index { key, borrowed } = operand.access {
                 let Some(element) = crate::frame_indexed_fields::indexed_element_type(&storage) else {
                     return Ok(());
                 };
+                if borrowed && (equality_shape(&element).is_some() || matches!(element, PlanType::Enum(..))) {
+                    crate::frame_projected_aliases::declare_shared_index(
+                        frame, &storage, key, intrinsics, span, externals,
+                    )?;
+                }
                 element
             } else {
                 storage
