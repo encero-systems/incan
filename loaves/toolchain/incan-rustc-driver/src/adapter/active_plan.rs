@@ -330,10 +330,16 @@ impl PlanReader {
         Ok(inputs)
     }
 
-    /// Move executable frames to their exact MIR query owners after native verification has read the complete Plan.
-    pub(super) fn prepare_mir(&mut self, tcx: TyCtxt<'_>) {
+    /// Return the unconsumed Plan when macro selection defers compilation before expansion.
+    pub(super) fn into_plan(self) -> Plan {
+        self.plan
+    }
+
+    /// Move executable frames to their selected body owners after native verification reads the complete Plan.
+    pub(super) fn prepare_mir(&mut self, tcx: TyCtxt<'_>, owners: impl Iterator<Item = LocalDefId>) {
         self.mir = Some(MirFrames::new(
             tcx,
+            owners,
             std::mem::take(&mut self.plan.functions),
             &self.by_name,
         ));
@@ -393,6 +399,9 @@ impl PlanReader {
 
     /// The first source-local function item named `name` among the session's crate items.
     pub(crate) fn item(&self, tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+        if super::late_hir::active() {
+            return super::late_hir::item(name);
+        }
         self.named_items
             .get_or_init(|| {
                 let mut items = HashMap::new();
@@ -531,7 +540,7 @@ mod tests {
     /// Admit selected ordinary and synthetic native functions through one indexed reader with either report form.
     #[test]
     fn compact_members_and_helpers_cover_the_plan_with_both_report_forms() -> Result<(), Box<dyn std::error::Error>> {
-        let bytes = include_bytes!("../../tests/fixtures/plan_module_selection/70726f6265.incnmodule.positioned");
+        let bytes = include_bytes!("../fixtures/plan_module_selection/70726f6265.incnmodule.positioned");
         let page = decode_plan_module(bytes)?;
         let [member] = page.functions.as_slice() else {
             return Err("the selected probe fixture must hold one function".into());

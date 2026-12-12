@@ -32,7 +32,7 @@ const BLOCK_ROWS: usize = 256;
 const ABSENT: u32 = u32::MAX;
 
 /// One column under construction, using a dictionary or bounded pending block and encoded bytes.
-pub(super) enum ColumnBuilder {
+pub enum ColumnBuilder {
     /// Strings or binaries: each distinct key once, and each row's first-use ordinal.
     Keys {
         text: bool,
@@ -48,7 +48,7 @@ pub(super) enum ColumnBuilder {
 }
 
 /// Keep up to one pending block and the encoded bytes of completed blocks.
-pub(super) struct PackedRows<T> {
+pub struct PackedRows<T> {
     absent: char,
     rows: usize,
     pending: Vec<Option<T>>,
@@ -104,7 +104,7 @@ impl<T> PackedRows<T> {
 
 impl ColumnBuilder {
     /// Start a dictionary, integer, flag or typed column with a known absence policy.
-    pub(super) fn new(storage: &str, optional: bool) -> Self {
+    pub fn new(storage: &str, optional: bool) -> Self {
         let absent = if optional { 'n' } else { 'r' };
         match storage {
             "string" | "binary" => Self::Keys {
@@ -124,12 +124,12 @@ impl ColumnBuilder {
     }
 
     /// Start an indexed typed column even when its declared cell is scalar.
-    pub(super) fn indexed() -> Self {
+    pub fn indexed() -> Self {
         Self::Typed(PackedRows::new('r'))
     }
 
     /// The number of rows pushed so far.
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Self::Keys { rows, .. } => rows.len(),
             Self::Numbers { packed, .. } => packed.rows,
@@ -139,7 +139,7 @@ impl ColumnBuilder {
     }
 
     /// The first-use ordinal of a key already in a dictionary column.
-    pub(super) fn ordinal(&self, key: &[u8]) -> Option<u32> {
+    pub fn ordinal(&self, key: &[u8]) -> Option<u32> {
         match self {
             Self::Keys { ordinals, .. } => ordinals.get(key).copied(),
             _ => None,
@@ -147,7 +147,7 @@ impl ColumnBuilder {
     }
 
     /// Append a scalar or explicit absence to the specialized scalar builder.
-    pub(super) fn push(&mut self, value: Value) -> Option<()> {
+    pub fn push(&mut self, value: Value) -> Option<()> {
         let value = column_value(value);
         match (self, value) {
             (Self::Keys { rows, .. }, None) => rows.push(ABSENT),
@@ -189,7 +189,7 @@ impl ColumnBuilder {
     }
 
     /// Encode a nested value under its admitted cell type before retaining it in the column.
-    pub(super) fn push_typed(&mut self, value: Value, node: &CellType, dictionary: &[Stored]) -> Option<()> {
+    pub fn push_typed(&mut self, value: Value, node: &CellType, dictionary: &[Stored]) -> Option<()> {
         let Self::Typed(packed) = self else { return None };
         let stored = blocks::stored_type(node, packed.absent)?;
         let value = if packed.absent == 'r' {
@@ -205,7 +205,7 @@ impl ColumnBuilder {
     }
 
     /// Write the complete column with the shared dictionary or the packed block directory.
-    pub(super) fn write(self, stored: &CellType, absent: char) -> Option<Vec<u8>> {
+    pub fn write(self, stored: &CellType, absent: char) -> Option<Vec<u8>> {
         if !matches!(absent, 'r' | 'n') || self.len() == 0 {
             return None;
         }
@@ -421,7 +421,7 @@ fn bit_length_u64(value: u64) -> usize {
 /// carries one column per record field, in field-identity order, all with the same positive row count; adjacent
 /// groups must not share a slot. Columns are encoded and released one at a time. A column that does not fit its
 /// declared field type, or an absent value in a required field, refuses the whole write.
-pub(super) fn write_envelope(dictionary: &[Stored], groups: Vec<(usize, Vec<ColumnBuilder>)>) -> Option<Vec<u8>> {
+pub fn write_envelope(dictionary: &[Stored], groups: Vec<(usize, Vec<ColumnBuilder>)>) -> Option<Vec<u8>> {
     if dictionary
         .windows(2)
         .any(|pair| hash::hex_string(&pair[0].key) >= hash::hex_string(&pair[1].key))
@@ -482,13 +482,13 @@ fn write_group(slot: usize, builders: Vec<ColumnBuilder>, rows: usize, dictionar
 }
 
 /// An opened envelope: its admitted descriptions and the checked directories of every group.
-pub(super) struct ColumnView {
+pub struct ColumnView {
     dictionary: Vec<Stored>,
     groups: Vec<GroupView>,
 }
 
 /// One group's description slot, row count and column directories.
-pub(super) struct GroupView {
+pub struct GroupView {
     slot: usize,
     rows: usize,
     columns: Vec<ColumnRange>,
@@ -516,12 +516,12 @@ struct KeyRestarts {
 
 impl GroupView {
     /// The group's description slot in the envelope dictionary.
-    pub(super) fn slot(&self) -> usize {
+    pub fn slot(&self) -> usize {
         self.slot
     }
 
     /// The group's logical row count.
-    pub(super) fn rows(&self) -> usize {
+    pub fn rows(&self) -> usize {
         self.rows
     }
 }
@@ -531,7 +531,7 @@ impl ColumnView {
     ///
     /// Inline and caller-`supplied` descriptions are admitted as the complete-envelope reader admits them. A sealed
     /// envelope is refused: a seal can only be verified by reading every value, which this reader does not do.
-    pub(super) fn open(data: &[u8], supplied: &[Meta], budget: &mut Budget) -> Result<Self, Refused> {
+    pub fn open(data: &[u8], supplied: &[Meta], budget: &mut Budget) -> Result<Self, Refused> {
         let mut cursor = Cursor::new(data);
         if cursor.take(4, budget)? != b"CRMB" {
             return Err("bad_magic");
@@ -574,12 +574,12 @@ impl ColumnView {
     }
 
     /// The admitted descriptions in selector order.
-    pub(super) fn dictionary(&self) -> &[Stored] {
+    pub fn dictionary(&self) -> &[Stored] {
         &self.dictionary
     }
 
     /// The groups in envelope order.
-    pub(super) fn groups(&self) -> &[GroupView] {
+    pub fn groups(&self) -> &[GroupView] {
         &self.groups
     }
 
@@ -627,13 +627,7 @@ impl ColumnView {
 
     /// Admit one complete column, its dictionary membership and every block, returning every logical value in row
     /// order.
-    pub(super) fn column(
-        &self,
-        data: &[u8],
-        group: usize,
-        column: usize,
-        budget: &mut Budget,
-    ) -> Result<Vec<Value>, Refused> {
+    pub fn column(&self, data: &[u8], group: usize, column: usize, budget: &mut Budget) -> Result<Vec<Value>, Refused> {
         let view = self.groups.get(group).ok_or("description_index")?;
         let range = view.columns.get(column).ok_or("description_index")?;
         let raw = data.get(range.whole.clone()).ok_or("invalid_offsets")?;
@@ -645,7 +639,7 @@ impl ColumnView {
 
 /// Keep only admitted blocks and dictionary restarts encountered by one point request.
 #[derive(Default)]
-pub(super) struct PointRead {
+pub struct PointRead {
     blocks: HashMap<(usize, usize, usize), PointBlock>,
     keys: HashMap<(usize, usize, usize), Vec<Value>>,
 }
@@ -658,7 +652,7 @@ enum PointBlock {
 
 impl PointRead {
     /// Read the requested row, admitting its block and resolving its dictionary restart once per request.
-    pub(super) fn cell(
+    pub fn cell(
         &mut self,
         view: &ColumnView,
         data: &[u8],

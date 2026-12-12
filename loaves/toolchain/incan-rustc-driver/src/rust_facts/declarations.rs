@@ -50,7 +50,7 @@ pub(super) fn project(
 }
 
 /// Attach the public spelling of an actual re-export. Internal dependency and storage selectors add no alias.
-fn binding(tcx: TyCtxt<'_>, path: &str, mut declaration: NativeDeclaration) -> NativeDeclaration {
+pub(super) fn binding(tcx: TyCtxt<'_>, path: &str, mut declaration: NativeDeclaration) -> NativeDeclaration {
     if !path.starts_with('\0')
         && rust_thread_safety_owner(path).is_none()
         && let Some((root, _)) = path.split_once("::")

@@ -16,7 +16,7 @@ use crate::crumb::wide_count;
 
 /// One stored cell type.
 #[derive(Clone)]
-pub(super) enum CellType {
+pub enum CellType {
     Integer(bool, usize),
     Decimal(i64, i64),
     Text,
@@ -166,7 +166,7 @@ fn cell_type(name: &str) -> Option<CellType> {
 }
 
 /// The cell type of an admitted storage node: nominal selectors decode through the dictionary.
-pub(super) fn from_node(node: &Node) -> Option<CellType> {
+pub fn from_node(node: &Node) -> Option<CellType> {
     match node {
         Node::Nominal(..) => Some(CellType::Nominal(node.clone())),
         Node::Container(kind, children) if kind == "option" => {
@@ -194,7 +194,7 @@ pub(super) fn key_type_of(node: &CellType) -> Option<KeyType> {
 }
 
 /// Validate the type/absence pair and remove exactly one optional layer under declared `None` absence.
-pub(super) fn stored_type(node: &CellType, absent: char) -> Option<CellType> {
+pub fn stored_type(node: &CellType, absent: char) -> Option<CellType> {
     match (absent, node) {
         ('r', _) => Some(node.clone()),
         ('n', CellType::Option(inner)) => Some((**inner).clone()),
@@ -889,7 +889,7 @@ pub(super) fn encode_column(document: &Json) -> Option<Vec<u8>> {
 }
 
 /// Write one complete column: the optional shared dictionary, then each 256-row block with its encoding.
-pub(super) fn write_column(
+pub fn write_column(
     node: &CellType,
     absent: char,
     values: Vec<Value>,
