@@ -163,7 +163,7 @@ pub def release_directory_at(carrier: Path) -> Result[Path, str]:
 
 
 pub def qualify_generation[Context](
-    generation: Path, context: Context, qualify: (Path, Context) -> Result[None, str],
+    generation: Path, context: Context, qualify: Callable[(Path, Context) -> Result[None, str]],
 ) -> Result[None, str]:
     """Give the installer's own validation the prepared generation without changing the home's entry point."""
     QUALIFICATION.select(generation.0)

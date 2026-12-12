@@ -742,4 +742,6 @@ pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIde
 }
 
 #[cfg(test)]
+mod callable_fixture;
+#[cfg(test)]
 mod tests;

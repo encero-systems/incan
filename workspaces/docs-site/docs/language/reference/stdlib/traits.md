@@ -20,8 +20,8 @@ from std.traits.convert import From, Into, TryFrom, TryInto   # accepted
 from std.traits.ops import Add, AddAssign, Neg, GetItem       # accepted
 from std.traits.error import Error                            # accepted
 from std.traits.indexing import Index, IndexMut, Sliceable    # accepted
-from std.traits.callable import Callable0, Callable1          # accepted
-from std.traits import Sum, Callable2                         # accepted
+from std.traits.callable import Callable                      # accepted
+from std.traits import Sum                                    # accepted
 from std.traits import GetItem                                # refused: std.traits does not re-export GetItem (INCAN-I0001)
 from std.traits.prelude import Error, Into                    # accepted
 from std.traits import *                                      # refused: wildcard import (INCAN-P0001)
@@ -109,11 +109,7 @@ See [Indexing and slicing](../stdlib_traits/indexing_and_slicing.md).
 
 | Trait | Hook | Syntax |
 | --- | --- | --- |
-| `Callable0[R]` | `__call__(self) -> R` | `a()` |
-| `Callable1[A, R]` | `__call__(self, arg: A) -> R` | `a(x)` |
-| `Callable2[A, B, R]` | `__call__(self, a: A, b: B) -> R` | `a(x, y)` |
-
-A type parameter bounded by one of these traits also accepts a named function or a capturing closure of the matching shape. See [Callable objects](../stdlib_traits/callable.md) for the bound contract and [Function types](../functions.md#function-types) for ordinary function types.
+`Callable[S]` takes one function signature. For example, `Callable[(A, B) -> R]` describes a call with two arguments and result `R`. A nominal adopter supplies a compatible `__call__`. A compatible named function or closure also satisfies the bound. See [Callable objects](../stdlib_traits/callable.md) for the contract.
 
 ### `std.traits`
 
@@ -126,7 +122,7 @@ The root module `std.traits` re-exports:
 | `std.derives.collection` | `Sum` |
 | `std.traits.error` | `Error` |
 | `std.traits.indexing` | `Index`, `IndexMut`, `Sliceable` |
-| `std.traits.callable` | `Callable0`, `Callable1`, `Callable2` |
+| `std.traits.callable` | `Callable` |
 
 ## See also
 

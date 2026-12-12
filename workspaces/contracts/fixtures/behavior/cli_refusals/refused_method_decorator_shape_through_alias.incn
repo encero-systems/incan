@@ -9,7 +9,7 @@ class Box:
         return f"{value}"
 
 
-type LabelShape = (Box, int) -> str
+type LabelShape = Callable[(Box, int) -> str]
 
 
 def keep(func: LabelShape) -> LabelShape:

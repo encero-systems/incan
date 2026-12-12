@@ -248,7 +248,7 @@ pub def reserve(
     claim: str,
     bytes: int,
     basis: str,
-    collectable: (Path) -> Result[Collectable, str],
+    collectable: Callable[(Path) -> Result[Collectable, str]],
 ) -> Result[None, str]:
     """Admit a new attempt's expected `bytes` before it writes the staging directory `name`; see `admit`."""
     record = Reservation(
@@ -268,7 +268,7 @@ pub def extend(
     name: str,
     work: str,
     bytes: int,
-    collectable: (Path) -> Result[Collectable, str],
+    collectable: Callable[(Path) -> Result[Collectable, str]],
 ) -> Result[None, str]:
     """
     Admit the `bytes` an attempt copies from its staging directory `name` into the store; see `admit`.
@@ -296,7 +296,7 @@ def admit(
     store: Path,
     record: Reservation,
     need: int,
-    collectable: (Path) -> Result[Collectable, str],
+    collectable: Callable[(Path) -> Result[Collectable, str]],
 ) -> Result[None, str]:
     """
     Admit `need` bytes for the attempt `record` describes, or stop it with a decision-required outcome.

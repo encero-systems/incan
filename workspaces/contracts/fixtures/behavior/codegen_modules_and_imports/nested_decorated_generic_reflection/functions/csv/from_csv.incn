@@ -21,7 +21,7 @@ def registered_application(parts: list[str]) -> str:
     return parts[0]
 
 
-def register[F]() -> (F) -> F:
+def register[F]() -> Callable[(F) -> F]:
     """Return the decorator without choosing a callable signature or cache policy."""
     return (func) => remember[F](func)
 

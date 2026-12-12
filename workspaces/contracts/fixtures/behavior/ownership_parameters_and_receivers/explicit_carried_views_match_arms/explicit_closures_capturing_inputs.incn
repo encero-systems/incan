@@ -5,19 +5,19 @@
 
 def total(amount: Borrowed[int], extra: int) -> int:
     base = 10
-    add: (int) -> int = (step) => amount + step + base
+    add: Callable[(int) -> int] = (step) => amount + step + base
     first = add(extra)
     return first + add(1)
 
 
 def scaled(amount: Borrowed[int], factor: int) -> int:
     offset = factor + 1
-    apply: (int) -> int = (step) => (amount + offset) * step
+    apply: Callable[(int) -> int] = (step) => (amount + offset) * step
     return apply(2)
 
 
 def looped(amount: Borrowed[int], times: int) -> int:
-    scale: (int) -> int = (step) => amount * step
+    scale: Callable[(int) -> int] = (step) => amount * step
     mut sum = 0
     mut step = 0
     while step < times:

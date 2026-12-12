@@ -2,7 +2,7 @@
 
 from rust::std::collections import HashMap
 
-type TextCallback = () -> str
+type TextCallback = Callable[() -> str]
 
 
 pub def main() -> None:
