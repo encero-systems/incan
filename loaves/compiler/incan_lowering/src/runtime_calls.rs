@@ -332,8 +332,8 @@ fn scalar_builtin_input_type(body: &Body, value: &Operand) -> Option<PlanType> {
     scalar_display_type(body, value)
 }
 
-/// Project the fixed signatures selected by owned text construction and formatted string interpolation.
-pub(crate) fn visit_checked_text_facades(
+/// Project the fixed signatures selected by checked statements, including display and assertion effects.
+pub(crate) fn visit_checked_statement_facades(
     body: &Body,
     statement: &incan_semantics_core::body_ir::StatementKind,
     polls: &[i64],
@@ -411,6 +411,14 @@ pub(crate) fn visit_checked_text_facades(
                 retain(FrameRuntimeCall::ConcatText.path());
             }
             retain(FrameRuntimeCall::AssertFailure.path());
+        }
+        StatementKind::Assert { kind, message, .. } => {
+            if let Some((path, needs_text)) = crate::assertions::checked_failure_runtime(kind, message.as_ref()) {
+                if needs_text {
+                    retain(FrameRuntimeCall::ConcatText.path());
+                }
+                retain(path);
+            }
         }
         _ => {}
     }

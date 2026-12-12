@@ -519,7 +519,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                         start,
                     );
                 }
-                crate::runtime_calls::visit_checked_text_facades(body, &statement.kind, &storage.polls, |path| {
+                crate::runtime_calls::visit_checked_statement_facades(body, &statement.kind, &storage.polls, |path| {
                     visit(DeclaredFrameInput::Runtime(path), start);
                 });
                 if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site

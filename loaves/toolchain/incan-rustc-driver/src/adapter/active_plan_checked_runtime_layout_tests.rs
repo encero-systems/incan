@@ -71,6 +71,12 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "    return compare_indexed_generic(items, value, index)\n",
         "pub def check_sequence_flags(flags: List[bool], index: int) -> bool:\n",
         "    if flags[index]:\n        return True\n    assert flags[index + 1]\n    return False\n",
+        "pub def require_present(value: Option[int], result: Result[int, str]) -> int:\n",
+        "    assert value is Some(found)\n    assert result is Ok(n), \"result\"\n    return found + n\n",
+        "pub def require_absent(value: Option[int], result: Result[str, int]) -> int:\n",
+        "    assert value is None\n    assert result is Err(n), \"error\"\n    return n\n",
+        "def fail_assertion() -> None:\n    assert False\n",
+        "pub def require_raise() -> None:\n    assert fail_assertion() raises AssertionError, \"test\"\n",
         "pub def gather_indexed_rows(values: List[Snapshot], index: int) -> List[Snapshot]:\n",
         "    mut kept: List[Snapshot] = []\n    kept = [values[index]]\n    return kept\n",
         "def count_default_pairs(pairs: List[tuple[str, str]] = []) -> int:\n    return len(pairs)\n",
@@ -997,7 +1003,7 @@ fn compare_record_constructor_facts(
         decode_nominal_frames, encode_nominal_frames,
     };
     use internal_models_native::namespace_nominal_records::{
-        CheckedTextInput, ExternalUseOrder, NativeCallFacts, NativeOperandFacts,
+        CheckedTextInput, ExternalUseOrder, FrameDemandFacts, NativeCallFacts, NativeOperandFacts,
     };
     let mut frame = frames
         .into_iter()
@@ -1005,7 +1011,8 @@ fn compare_record_constructor_facts(
         .ok_or("checked fixture has no declared local")?;
     let target = incan_semantics_core::body_ir::rust_item_identity("fixture::CheckedRecord")
         .ok_or("checked fixture lacks a Rust record identity")?;
-    let index = frame.demands.native_calls.len();
+    // Keep the frame's checked local roster and select the constructor wire version with its sole demand.
+    frame.demands = FrameDemandFacts::default();
     frame.demands.native_calls.push(NativeCallFacts {
         target,
         arguments: Vec::new(),
@@ -1032,7 +1039,7 @@ fn compare_record_constructor_facts(
         decode_nominal_frames(&encoded)?.as_slice(),
         std::slice::from_ref(&frame)
     );
-    frame.demands.native_calls[index].receiver = Some(0);
+    frame.demands.native_calls[0].receiver = Some(0);
     let encoded = encode_nominal_frames(&[frame])?;
     assert_eq!(
         decode_nominal_frames(&encoded).err().as_deref(),

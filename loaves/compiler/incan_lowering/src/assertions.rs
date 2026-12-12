@@ -2,18 +2,105 @@
 
 use incan_lang::errors::ErrorKind;
 use incan_lang::lang::errors::as_str as runtime_error_name;
-use incan_mir_plan_native::{Carrier, PlanType, SourceSpan, TerminatorKind, assign as plan_assign};
+use incan_mir_plan_native::{Carrier, ExternalFunction, PlanType, SourceSpan, TerminatorKind, assign as plan_assign};
 use incan_semantics_core::body_ir::{AssertionKind, Constant as SourceConstant, Operand as SourceOperand, Pattern};
 
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::closures::function_assignment;
 use crate::formatting::display_operand;
-use crate::frame::{Builder, external_call, place_type, read_place, temporary, value_type};
+use crate::frame::{Builder, emit_declared_external, place_type, read_place, temporary, value_type};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::matches::bind_enum_payload;
-use crate::options::{carrier_layout, intrinsic_pattern, variant_condition};
+use crate::options::{carrier_layout, intrinsic_pattern, intrinsic_variant, variant_condition};
 use crate::patterns::has_refutable_payload;
 use crate::text_plan::owned_literal;
+
+/// Each checked carrier discriminator selects a default failure and its explicit-message counterpart.
+const PATTERN_FAILURES: &[(Carrier, i64, [&str; 2])] = &[
+    (
+        Carrier::Option,
+        0,
+        [
+            "incan_native_runtime::unexpected_some",
+            "incan_native_runtime::unexpected_some_with",
+        ],
+    ),
+    (
+        Carrier::Option,
+        1,
+        [
+            "incan_native_runtime::missing_some",
+            "incan_native_runtime::missing_some_with",
+        ],
+    ),
+    (
+        Carrier::Result,
+        0,
+        [
+            "incan_native_runtime::missing_ok",
+            "incan_native_runtime::missing_ok_with",
+        ],
+    ),
+    (
+        Carrier::Result,
+        1,
+        [
+            "incan_native_runtime::missing_err",
+            "incan_native_runtime::missing_err_with",
+        ],
+    ),
+];
+
+const ASSERT_RAISES_DEFERRED: &str = "incan_native_runtime::assert_raises_deferred";
+
+/// Select the failure ABI and whether the assertion materializes owned text before it calls that ABI.
+pub(crate) fn checked_failure_runtime(
+    kind: &AssertionKind,
+    message: Option<&SourceOperand>,
+) -> Option<(&'static str, bool)> {
+    let with_message = match message {
+        None => false,
+        Some(SourceOperand::Constant(SourceConstant::Str(_))) => true,
+        Some(_) => return None,
+    };
+    match kind {
+        AssertionKind::Pattern {
+            scrutinee: SourceOperand::Place(_),
+            pattern,
+        } if !has_refutable_payload(pattern) => {
+            let (carrier, slot, _) = intrinsic_variant(pattern)?;
+            let path = pattern_failure(&carrier, slot, with_message)?;
+            Some((path, with_message))
+        }
+        AssertionKind::Raises { .. } => Some((ASSERT_RAISES_DEFERRED, true)),
+        _ => None,
+    }
+}
+
+/// Declare one exact assertion failure ABI shared by preparation and native emission.
+pub(crate) fn assertion_runtime_declaration(path: &str, span: &SourceSpan) -> Option<ExternalFunction> {
+    let parameters = if path == ASSERT_RAISES_DEFERRED {
+        vec![
+            PlanType::FunctionPointer(vec![PlanType::Unit]),
+            PlanType::String,
+            PlanType::String,
+        ]
+    } else {
+        let (_, _, paths) = PATTERN_FAILURES.iter().find(|(_, _, paths)| paths.contains(&path))?;
+        if paths[0] == path {
+            Vec::new()
+        } else {
+            vec![PlanType::String]
+        }
+    };
+    Some(ExternalFunction {
+        path: path.into(),
+        type_arguments: Vec::new(),
+        parameters,
+        return_type: PlanType::Unit,
+        span: span.clone(),
+    })
+}
 
 /// Branch before materializing failure text, or invoke a retained unit callable inside the unwind boundary.
 pub fn lower_assertion(
@@ -102,44 +189,27 @@ fn lower_pattern_assertion(
     let incoming = builder.owned.clone();
     builder.finish(TerminatorKind::SwitchBool(condition, failed, passed), span);
     builder.select(failed);
-    let failure = format!("incan_native_runtime::{}", pattern_failure(&declaration.carrier, slot));
+    let path = pattern_failure(&declaration.carrier, slot, text.is_some())
+        .ok_or("unsupported Body IR carrier assertion failure")?;
+    let failure = assertion_runtime_declaration(path, span).ok_or("missing Body IR carrier assertion ABI")?;
     let destination = temporary(builder, PlanType::Unit, span);
-    match text {
-        Some(text) => {
-            let payload = read_place(owned_literal(builder, &text, span), true, span);
-            let path = format!("{failure}_with");
-            external_call(
-                builder,
-                &path,
-                vec![PlanType::String],
-                PlanType::Unit,
-                vec![payload],
-                destination,
-                span,
-            );
-        }
-        None => external_call(
-            builder,
-            &failure,
-            Vec::new(),
-            PlanType::Unit,
-            Vec::new(),
-            destination,
-            span,
-        ),
-    }
+    let arguments = text
+        .map(|text| read_place(owned_literal(builder, &text, span), true, span))
+        .into_iter()
+        .collect();
+    emit_declared_external(builder, failure, arguments, destination, span);
     builder.finish(TerminatorKind::Unreachable, span);
     builder.select(passed);
     builder.owned = incoming;
     bind_enum_payload(builder, &source, slot, pattern, span)
 }
 
-/// Name the runtime failure for a carrier pattern; Option's slot one is Some and Result's slot zero is Ok.
-fn pattern_failure(carrier: &Carrier, slot: i64) -> &'static str {
-    if *carrier == Carrier::Option {
-        return if slot == 1 { "missing_some" } else { "unexpected_some" };
-    }
-    if slot == 0 { "missing_ok" } else { "missing_err" }
+/// Select the failure for the exact checked carrier discriminator and message shape.
+fn pattern_failure(carrier: &Carrier, slot: i64, with_message: bool) -> Option<&'static str> {
+    PATTERN_FAILURES
+        .iter()
+        .find(|(candidate, variant, _)| candidate == carrier && *variant == slot)
+        .map(|(_, _, paths)| paths[usize::from(with_message)])
 }
 
 /// Reify a checked zero-argument unit function and retain only effect-free literal messages.
@@ -173,11 +243,11 @@ fn lower_raises_assertion(
     let error_name = owned_literal(builder, runtime_error_name(expected), span);
     let failure_message = owned_literal(builder, &text, span);
     let destination = temporary(builder, PlanType::Unit, span);
-    external_call(
+    let failure =
+        assertion_runtime_declaration(ASSERT_RAISES_DEFERRED, span).ok_or("missing Body IR deferred assertion ABI")?;
+    emit_declared_external(
         builder,
-        "incan_native_runtime::assert_raises_deferred",
-        vec![pointer_type, PlanType::String, PlanType::String],
-        PlanType::Unit,
+        failure,
         vec![
             read_place(pointer, false, span),
             read_place(error_name, true, span),

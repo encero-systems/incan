@@ -220,6 +220,14 @@ pub(super) fn visit_block<'a>(
                     return false;
                 }
             }
+            StatementKind::Assert { kind, message, .. }
+                if crate::assertions::checked_failure_runtime(kind, message.as_ref()).is_some() =>
+            {
+                visit(
+                    statement,
+                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                );
+            }
             StatementKind::Return { .. } => {
                 visit(
                     statement,

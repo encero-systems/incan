@@ -872,44 +872,39 @@ fn emit_borrowed_native_value(
 
 /// Match intrinsic Result facts; ordinary source constructor spellings never authorize a standard carrier.
 pub fn intrinsic_pattern(declaration: &EnumDeclaration, pattern: &Pattern) -> Result<i64, String> {
+    if matches!(pattern, Pattern::Wildcard) {
+        return Ok(-1);
+    }
+    if let Some((carrier, slot, fields)) = intrinsic_variant(pattern)
+        && carrier == declaration.carrier
+    {
+        validate_payload_patterns(fields)?;
+        return Ok(slot);
+    }
+    if matches!(pattern, Pattern::Result { .. }) {
+        return Err("invalid Body IR Result pattern".into());
+    }
+    Err("unsupported Body IR intrinsic carrier pattern".into())
+}
+
+/// Select the canonical carrier and slot from checked pattern identity without opening scrutinee storage.
+pub(crate) fn intrinsic_variant(pattern: &Pattern) -> Option<(Carrier, i64, &[Pattern])> {
     match pattern {
-        Pattern::Wildcard => return Ok(-1),
-        Pattern::Literal(value) => {
-            if declaration.carrier == Carrier::Option && *value == SourceConstant::None {
-                return Ok(0);
-            }
-        }
+        Pattern::Literal(SourceConstant::None) => Some((Carrier::Option, 0, &[])),
         Pattern::Enum {
             canonical: Some(canonical),
             fields,
             ..
-        } => {
-            // The checked identity names the builtin constructor; its written spelling decides nothing.
-            if declaration.carrier == Carrier::Option && canonical.origin == SymbolOrigin::Builtin {
-                let constructor = builtin_constructor(&canonical.declaration_name);
-                if constructor == Some(ConstructorId::Some) && fields.len() == 1 {
-                    validate_payload_patterns(fields)?;
-                    return Ok(1);
-                }
-                // A bare `None` constructor, as an `assert value is None` pattern spells it.
-                if constructor == Some(ConstructorId::None) && fields.is_empty() {
-                    return Ok(0);
-                }
-            }
+        } if canonical.origin == SymbolOrigin::Builtin => match builtin_constructor(&canonical.declaration_name) {
+            Some(ConstructorId::Some) if fields.len() == 1 => Some((Carrier::Option, 1, fields)),
+            Some(ConstructorId::None) if fields.is_empty() => Some((Carrier::Option, 0, fields)),
+            _ => None,
+        },
+        Pattern::Result { variant, fields } if fields.len() == 1 => {
+            Some((Carrier::Result, i64::from(*variant == ResultVariantKind::Err), fields))
         }
-        Pattern::Result { variant, fields } => {
-            if declaration.carrier != Carrier::Result || fields.len() != 1 {
-                return Err("invalid Body IR Result pattern".into());
-            }
-            validate_payload_patterns(fields)?;
-            if *variant == ResultVariantKind::Ok {
-                return Ok(0);
-            }
-            return Ok(1);
-        }
-        _ => {}
+        _ => None,
     }
-    Err("unsupported Body IR intrinsic carrier pattern".into())
 }
 
 /// Test a checked variant through the adapter's native discriminant comparison.
