@@ -1,17 +1,21 @@
-# behavior: typed Crumb names exhausted allowances, truncated list indexes and nonminimal envelope lengths
+# behavior: Crumb names invalid framing and limits, and secret scalar encodings carry only a withheld marker
 # expect-stdout-contains:
 #   test_crumb_untrusted.incn::test_typed_read_refuses_invalid_frames PASSED
 
 from std.primitives.crumb import Budget, CrumbError, CrumbFailure, EncodedCrumb
 from std.primitives.crumb.description_dictionary import Dictionary
+from std.primitives.crumb.encoding_errors import BinaryFailure
+from std.primitives.crumb.scalar_cells import scalar_cell
+from std.primitives.crumb.scalar_read import scalar
 from std.primitives.crumb.typed_cells import TypedCellSource
 from std.primitives.crumb.types import ContainerKind, ScalarKind, TypeNode
+from std.primitives.crumb.values import Value
 from std.primitives.reflection import SequenceKind, Source
 from std.primitives.views import MappedFile
 
 
 def test_typed_read_refuses_invalid_frames() -> Result[None, str]:
-    """Inspect typed refusals before any decoded value is available."""
+    """Inspect framing, limits, and withheld scalar admission before exposing decoded data."""
     mut small = explain(Budget.create(bytes=1, elements=16, depth=4))?
     refuses(EncodedCrumb.read(b"CRMB\x01\x01\x00", small), CrumbFailure.Limit)?
     mut regular = explain(Budget.create(bytes=4096, elements=4096, depth=16))?
@@ -24,6 +28,26 @@ def test_typed_read_refuses_invalid_frames() -> Result[None, str]:
             mut source = TypedCellSource.create(kind, view, 0, Dictionary(entries=[], slots={}), regular)
             refuses(source.begin_sequence(SequenceKind.List), CrumbFailure.Truncated)?
         None => return Err("unavailable list fixture")
+    return check_withheld_cells(regular)
+
+
+def check_withheld_cells(mut budget: Budget) -> Result[None, str]:
+    """Encode the one allowed marker and refuse both shaped and raw payload bytes."""
+    marker: bytes = b"\x00"
+    owner = MappedFile.owned(b"\x00\x01")?
+    refuses(scalar_cell(ScalarKind.SecretString, Value.Text("sample"), budget), CrumbFailure.InvalidInput)?
+    refuses(scalar_cell(ScalarKind.SecretBytes, Value.Binary(b"\x00\x01"), budget), CrumbFailure.InvalidInput)?
+    for kind in [ScalarKind.SecretString, ScalarKind.SecretBytes]:
+        match (owner.view(0, 1), owner.view(0, 2)):
+            (Some(cell), Some(invalid)) =>
+                assert explain(scalar_cell(kind, Value.Withheld, budget))? == marker
+                match scalar(kind, cell, 0, budget):
+                    Ok(Value.Withheld) => pass
+                    _ => return Err("withheld cell lost its marker")
+                match scalar(kind, invalid, 0, budget):
+                    Err(error) => assert error.kind == BinaryFailure.InvalidCell
+                    Ok(_) => return Err("secret cell accepted extra payload bytes")
+            _ => return Err("unavailable secret cell fixture")
     return Ok(None)
 
 
