@@ -3,7 +3,7 @@
 from std.encoding.base64 import b64encode
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, make_directory, read, repository_root, write
+from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from release_signer import (
     BUNDLE_SUFFIX,
     CARRIED_TRUST,
@@ -26,7 +26,7 @@ def checkout(root: Path, signer: str) -> Result[tuple[Path, Path], str]:
     toolchain = root.joinpath("toolchain")
     for directory in [source.joinpath("scripts"), source.joinpath(STAMP_MODULE).parent(), toolchain]:
         make_directory(directory)?
-    committed = read(repository_root()?.joinpath(STAMP_MODULE))?
+    committed = read(repository_from_working_directory()?.joinpath(STAMP_MODULE))?
     put(source.joinpath(STAMP_MODULE), committed)?
     put(source.joinpath(RELEASE_SIGNER), signer)?
     return Ok((source, toolchain))
@@ -54,7 +54,7 @@ def bundle_of(root: Path) -> Result[Path, str]:
 
 def test_the_committed_signer_names_the_release_workflow_and_holds_sigstores_trusted_root() -> Result[None, str]:
     """The repository's signer file names the workflow, and its slot holds the trusted root of Sigstore's instance."""
-    match release_signer(repository_root()?)?:
+    match release_signer(repository_from_working_directory()?)?:
         None => return Err(f"{RELEASE_SIGNER} has an empty trusted-root slot")
         Some(signer) =>
             assert WORKFLOW in signer
@@ -181,7 +181,7 @@ def test_only_the_signing_job_can_sign_and_it_runs_nothing_the_release_built() -
     2. That job checks nothing out and starts neither `incan` nor a downloaded asset: it runs `cosign` alone.
     3. The job before it packs with `--stamp-signer`, and the job after it verifies with `--verify-installed`.
     """
-    path = repository_root()?.joinpath(".github/workflows/release.yml")
+    path = repository_from_working_directory()?.joinpath(".github/workflows/release.yml")
     jobs = jobs_of(read(path)?)
     # 1. The token is in one job.
     for name in jobs.keys():

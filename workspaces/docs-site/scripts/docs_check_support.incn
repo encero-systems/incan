@@ -1,6 +1,5 @@
 """Share filesystem and content-pattern operations across documentation contract checks."""
 
-from rust::std::env import current_exe
 from std.fs import IoError, Path
 from std.json import JsonError
 from std.regex import Regex, RegexError
@@ -29,12 +28,11 @@ pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
 
 
 pub def site_root() -> Result[Path, str]:
-    """Find the docs workspace above a standalone script's Oven output directory."""
-    binary = current_exe().map_err((error) => error.to_string())?
-    mut directory = Path(binary.to_string_lossy().into_owned()).parent()
-    while directory.name() != "target" and directory.parent().0 != directory.0:
-        directory = directory.parent()
-    return Ok(directory.parent().parent())
+    """Find the docs workspace selected by the command's working directory."""
+    directory = io_result(Path(".").resolve())?
+    if not directory.joinpath("scripts/docs_check_support.incn").is_file() or not directory.joinpath("docs").is_dir():
+        return Err(f"cannot find the docs workspace at {directory.0}")
+    return Ok(directory)
 
 
 pub def read(path: Path) -> Result[str, str]:

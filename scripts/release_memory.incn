@@ -1,6 +1,8 @@
-"""Memory admission for releases on small Linux runners."""
+"""Host capacity and memory admission for release verification."""
 
 from rust::std::env::consts import OS
+from rust::std::process import Command, Stdio
+from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.environ import get_or
@@ -9,12 +11,46 @@ from pub::incan_platform.probes import DeploymentMemory, deployment_memory, depl
 from check_support import read
 
 const GIB: int = 1073741824
+const MEMINFO_LABEL_WORD: int = 0
+const MEMINFO_VALUE_WORD: int = 1
+const MEMINFO_UNIT_WORD: int = 2
 # The largest observed standalone release command used 8,946 MiB. Keep another GiB for its launcher and the kernel.
 const HEADROOM: int = 10 * GIB
 const SMALL_RUNNER_MEMORY: int = 16 * GIB
 # A compiler worker that retains project work can wait for 15 minutes. Allow it to retire on its ordinary deadline.
 const WAIT_SECONDS: u64 = 960
 
+
+pub def host_memory() -> int:
+    """Physical memory in bytes from `sysctl` or `/proc/meminfo`; zero when neither says."""
+    match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
+        Ok(found) =>
+            if found.status.success():
+                text = str(RustString.from_utf8(found.stdout).unwrap_or(RustString.new())).strip()
+                if positive_bytes(text):
+                    return int(text)
+        Err(_) => pass
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return 0
+    for line in read(meminfo).unwrap_or("").split("\n"):
+        fields = [field for field in line.split(" ") if field != ""]
+        if (
+            len(fields) == 3 and fields[MEMINFO_LABEL_WORD] == "MemTotal:" and fields[MEMINFO_UNIT_WORD] == "kB"
+            and positive_bytes(fields[MEMINFO_VALUE_WORD])
+        ):
+            return int(fields[MEMINFO_VALUE_WORD]) * 1024
+    return 0
+
+
+def positive_bytes(text: str) -> bool:
+    """Whether `text` is a decimal byte count."""
+    if text == "" or len(text) > 18:
+        return false
+    for character in text:
+        if character not in "0123456789":
+            return false
+    return true
 
 pub def guarded_release_memory(physical: int) -> int:
     """The capacity of a small Linux release that needs guarded admission, or zero outside that schedule."""
