@@ -94,6 +94,7 @@ mod frame_indexed_fields;
 mod frame_instances;
 mod frame_literal_spreads;
 mod frame_method_arguments;
+mod frame_model_deserialize;
 mod frame_native_operands;
 mod frame_payload_reads;
 mod frame_projected_aliases;

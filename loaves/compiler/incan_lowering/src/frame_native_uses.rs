@@ -797,6 +797,16 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         let call = input.facts();
+        if crate::model_values::is_json_deserialize_identity(&call.target) {
+            return crate::frame_model_deserialize::declare_call(
+                self,
+                call,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            );
+        }
         if let Some(receiver) = call.receiver
             && dependencies.deferred_methods.is_some()
             && crate::frame_method_arguments::uses_lifted_argument(self, call)

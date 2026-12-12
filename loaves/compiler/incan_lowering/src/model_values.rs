@@ -2,7 +2,8 @@
 
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+    CalleeKind, Carrier, EnumDeclaration, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan,
+    assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, Body, BodyIrModule, MethodTarget, NamedCallableTarget, NominalDeclaration,
@@ -366,7 +367,12 @@ fn declares_own_method(owner: &NominalDeclaration, body: &Body, method: &str) ->
 
 /// Recognize the JSON protocol's `from_json` default in source and compiled SDK identities, never an override.
 pub fn is_json_deserialize_method(target: &NamedCallableTarget) -> bool {
-    is_json_protocol_member(target.canonical.as_ref(), "from_json")
+    target.canonical.as_ref().is_some_and(is_json_deserialize_identity)
+}
+
+/// Recognize the serde deserialization default used by both native emission and declaration preparation.
+pub(crate) fn is_json_deserialize_identity(identity: &CanonicalSymbolId) -> bool {
+    is_json_protocol_member(Some(identity), "from_json")
 }
 
 /// Parse a model that derives serde's Deserialize through legacy's serde decoding and its error text.
@@ -401,19 +407,24 @@ pub fn lower_model_from_json(
     require_parsed_result(builder, &result, &ty)?;
     let incoming = builder.owned.clone();
     let text = text_argument(builder, arguments, 0, span)?;
-    let path = "incan_native_runtime::deserialize_model";
-    builder.externals.push(ExternalFunction {
-        path: path.into(),
-        type_arguments: vec![ty.clone()],
-        parameters: vec![PlanType::StringRef],
-        return_type: result.clone(),
-        span: span.clone(),
-    });
+    let declaration = deserialize_model_declaration(ty, result.clone(), span);
+    let callee = CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone());
+    builder.externals.push(declaration);
     let local = output.local;
-    let callee = CalleeKind::Instantiated(path.into(), vec![ty]);
     lower_callable_result(builder, callee, vec![text], output, result, span)?;
     drop_borrowed_text_temporaries(builder, &incoming, local, span);
     Ok(())
+}
+
+/// Declare the selected model parser against the exact checked Result layout the runtime returns.
+pub(crate) fn deserialize_model_declaration(model: PlanType, result: PlanType, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_native_runtime::deserialize_model".into(),
+        type_arguments: vec![model],
+        parameters: vec![PlanType::StringRef],
+        return_type: result,
+        span: span.clone(),
+    }
 }
 
 /// The checked static owner, closed in the active instance when it names a type parameter.
@@ -436,11 +447,18 @@ fn static_receiver_type(builder: &Builder, target: &NamedCallableTarget) -> Resu
 /// Require the destination to be the `Result[Model, str]` carrier legacy's `from_json` returns.
 fn require_parsed_result(builder: &Builder, result: &PlanType, payload: &PlanType) -> Result<(), String> {
     let (_, declaration) = carrier_layout(builder, result)?;
-    if declaration.carrier != Carrier::Result
-        || declaration.variants[0].fields != [payload.clone()]
-        || declaration.variants[1].fields != [PlanType::String]
-    {
+    if !is_deserialize_result(&declaration, payload) {
         return Err("unsupported Body IR from_json destination carrier".into());
     }
     Ok(())
+}
+
+/// Check the exact Result variant payloads the runtime parser produces.
+pub(crate) fn is_deserialize_result(declaration: &EnumDeclaration, payload: &PlanType) -> bool {
+    let [ok, error] = declaration.variants.as_slice() else {
+        return false;
+    };
+    declaration.carrier == Carrier::Result
+        && ok.fields.as_slice() == std::slice::from_ref(payload)
+        && error.fields == [PlanType::String]
 }

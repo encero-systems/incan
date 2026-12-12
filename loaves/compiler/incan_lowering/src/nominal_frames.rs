@@ -594,6 +594,11 @@ pub(crate) fn native_call(
     if let Callee::Function(CallableTarget::Local(call)) = callee {
         return crate::frame_source_operands::checked_callable_input(body, call, args, destination, start);
     }
+    if let Callee::Function(CallableTarget::Named(call)) = callee
+        && crate::model_values::is_json_deserialize_method(call)
+    {
+        return crate::frame_model_deserialize::checked_call(call, args, destination, start);
+    }
     let (target, arguments, receiver) = selected_native_call(callee, args)?;
     let mut operands = match callee {
         Callee::Function(CallableTarget::Named(call)) if matches!(target.origin, SymbolOrigin::RustCrate(_)) => {
