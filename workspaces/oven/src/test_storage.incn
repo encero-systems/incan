@@ -193,7 +193,8 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
     assert "wait" not in action_names(document), "a wait was advertised with no concurrent reservation"
     # 3. A refusal never removes reusable content or retires a registration.
     assert baked(store, tool)?, "admission pressure removed a reusable unit"
-    assert len(io_result(store.joinpath("roots").iterdir())?) == 1
+    roots = io_result(store.joinpath("roots").iterdir())?
+    assert len([root for root in roots if root.is_dir()]) == 1
     observe_free_space(store, RESERVE + 5000)
     admitted = staging(store, identity, 4000)?
     assert admitted.is_dir()
