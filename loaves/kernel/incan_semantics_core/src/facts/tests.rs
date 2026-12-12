@@ -15,6 +15,7 @@ fn authority_fixture() -> (super::CanonicalSymbolId, super::AuthorityProvenance)
         crate::HirSourceSpan::new(80, 96),
     );
     let provenance = AuthorityProvenance {
+        invocation: None,
         operation,
         request_span: crate::HirSourceSpan::new(120, 140),
         suggested_grant: "host.http.request".to_string(),

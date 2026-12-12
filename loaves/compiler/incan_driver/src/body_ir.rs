@@ -170,17 +170,18 @@ fn lower_with_namespaces(
     let authored_start = bodies.len();
     let dependency_calls = DependencyCallTargets::new(bodies);
     let restored = namespace_bodies.iter().map(Option::is_some).collect::<Vec<_>>();
-    let provider_operations = ProviderOperationCatalog::from_loaves(session.loaves())?;
+    let mut provider_operations = ProviderOperationCatalog::from_loaves(session.loaves())?;
     let unit = session.unit();
     let library_package = (unit.kind == UnitKind::Library).then_some(unit.package.as_str());
     let imports = Arc::clone(&analysis.get().imports);
     let cycle_peers = imports.cycle_peers();
     let components = authored_components(&imports, cycle_peers);
     let waves = component_waves(&components, modules.len())?;
-    let selected = checked_facts(modules, analysis.get())?
-        .into_iter()
-        .flat_map(incan_frontend::body_ir::selected_body_identities)
-        .collect::<HashSet<_>>();
+    let mut selected = HashSet::new();
+    for checked in checked_facts(modules, analysis.get())? {
+        provider_operations.add_source_operations(checked, session.loaves())?;
+        selected.extend(incan_frontend::body_ir::selected_body_identities(checked));
+    }
     let mut remaining_readers = HashMap::new();
     if matches!(analysis, BodyIrAnalysis::Retiring(_)) {
         for module in modules {

@@ -23,6 +23,7 @@ use crate::list_methods::call_destination;
 use crate::method_calls::lower_method_call;
 use crate::native_callables::native_callable_storage;
 use crate::primitive_traits::normalized_primitive_call;
+use crate::provider_calls::lower_provider_call;
 use crate::tuples::type_name;
 use crate::type_metadata::lower_type_metadata;
 use crate::type_parameters::substitute;
@@ -66,7 +67,7 @@ fn lower_checked_call(
         }
         Callee::Method(target) => lower_method_call(module, builder, target, args, destination, span),
         Callee::Helper(helper) => lower_runtime_helper(builder, *helper, args, destination, span),
-        Callee::ProviderOperation(_) => Err("unsupported Body IR ProviderOperation".into()),
+        Callee::ProviderOperation(plan) => lower_provider_call(module, builder, plan, args, destination, span),
         Callee::TypeMetadata(target) => {
             if !args.is_empty() {
                 return Err("invalid Body IR type metadata value arguments".into());

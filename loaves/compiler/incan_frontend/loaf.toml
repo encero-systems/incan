@@ -38,3 +38,7 @@ type = "lib"
 tempfile = { loaf = "crates-io/tempfile", version = "3" }
 incan_lowering = { loaf = "incan_lowering", path = "../incan_lowering" }
 incan_mir_plan_native = { loaf = "incan_mir_plan_native", path = "../incan_mir_plan_native" }
+
+# Frontend tests publish and reopen artifacts in temporary fixture projects.
+[tool.incan.authority.environments.test]
+allow = ["host.fs.read", "host.fs.write", "host.env.read"]

@@ -191,6 +191,8 @@ struct CheckedProgram {
     graph: Option<Vec<u8>>,
     /// Session-collected test cases; lowering receives their entries and Oven receives their outcome policy.
     tests: Vec<crate::test_unit::CollectedTest>,
+    /// Checked capability declarations for this executable's launch policy resolution.
+    capabilities: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
 }
 
 /// Exact caller-declared native libraries and their dependency search directories.
