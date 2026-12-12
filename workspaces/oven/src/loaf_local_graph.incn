@@ -46,32 +46,6 @@ pub model LocalDemand:
         """A test harness and the production library its fixture links are distinct units."""
         return facet_key(self.project, self.domain, self.purpose)
 
-    def child(
-        self,
-        declaration: RustDependencyDeclaration,
-        features: list[str],
-        defaults: bool,
-        substitutes: Dict[str, str] = {},
-        reader: ManifestReader = ManifestReader(),
-    ) -> Result[LocalDemand, str]:
-        """
-        Resolve an explicitly declared local path, checking its version and procedural-macro domain before selection.
-
-        1. Locate the Loaf: the declared path, or the substitute for its package name.
-        2. Its manifest names the package the edge asked for.
-        3. Its version satisfies the requirement the edge states.
-        4. A procedural macro is built for the host.
-        """
-        # 1. The Loaf is where the edge's path says, unless the build substitutes another for its package name.
-        mut relative = ""
-        match declaration.source:
-            RustDependencySource.Path(path, _) => relative = path
-            _ => return Err("local child requires a path declaration")
-        mut located = Path(self.project).joinpath(relative)
-        if declaration.package in substitutes:
-            located = Path(substitutes[declaration.package])
-        return self.selected_child(declaration, features, defaults, located, reader)
-
     def selected_child(
         self,
         declaration: RustDependencyDeclaration,
@@ -80,21 +54,21 @@ pub model LocalDemand:
         located: Path,
         reader: ManifestReader,
     ) -> Result[LocalDemand, str]:
-        """Check the selected manifest's exact package, compatible version and native domain for either intake."""
+        """Check the manifest selected by intake or the provider's source resolver and assign its native domain."""
         path = located
             .resolve()
             .map_err((error) => f"{self.project}: dependency `{declaration.alias}` at {located.0}: {error.message()}")?
         project = intake_result(read_project(path, reader))?
         intent = project.intent.clone()
-        # 2. The Loaf found is the package the edge asked for, so a path that now holds another Loaf is refused.
+        # The Loaf found is the package the edge asked for, so a path that now holds another Loaf is refused.
         if declaration.identity_declared and intent.name != declaration.package:
             return Err(f"local dependency {declaration.alias} has a different Loaf identity")
-        # 3. An edge that states a version accepts only a Loaf of that version.
+        # An edge that states a version accepts only a Loaf of that version.
         if let Some(requirement) = declaration.version_requirement:
             version = intent.version
             if not intake_result(version_matches(requirement, version, declaration.alias))?:
                 return Err(f"local dependency {declaration.alias} does not satisfy {requirement}")
-        # 4. A procedural macro runs in the compiler, so it is built for the host, whatever the edge's own domain.
+        # A procedural macro runs in the compiler, so it is built for the host, whatever the edge's own domain.
         mut domain = self.domain.clone()
         if intent.rust_type == "proc-macro":
             domain = DependencyDomain.Host
@@ -102,8 +76,8 @@ pub model LocalDemand:
 
     pub def compiled_domain(self, reader: ManifestReader) -> Result[LocalDemand, str]:
         """
-        A procedural macro runs in the compiler, so a self one is built for the host, as a dependency one is (step 4 of
-        `child`). Its facet is then the one the release selects for the installed support generation. A test self keeps
+        A procedural macro runs in the compiler, so the root builds for the host just as a dependency does. Its facet
+        is then the one the release selects for the installed support generation. A test self keeps
         its demand: its harness is a target executable, and `rust_testing` adds the macro's host production self itself.
         """
         if self.domain == DependencyDomain.Host or self.purpose != ActivationPurpose.Normal:
@@ -207,10 +181,14 @@ pub model LocalDemand:
             defaults = active_edge.defaults
             # 2 and 3. A path edge reaches a local facet that becomes a self; a registry edge, a resolver request.
             match edge.source:
-                RustDependencySource.Path(relative, _) =>
-                    selected = self.child(edge, edge_features, defaults, substitutes, reader)?
+                RustDependencySource.Path(source, _) =>
+                    # Intake already selected the admitted copy or the live member for this path.
+                    mut located = Path(self.project).joinpath(source)
+                    if edge.package in substitutes:
+                        located = Path(substitutes[edge.package])
+                    selected = self.selected_child(edge, edge_features, defaults, located, reader)?
                     local.append(
-                        LocalEdge(alias=edge.alias, project=selected.project, domain=selected.domain, path=relative),
+                        LocalEdge(alias=edge.alias, project=selected.project, domain=selected.domain, path=source),
                     )
                     children.append(selected)
                 RustDependencySource.Registry(_) =>
