@@ -180,11 +180,11 @@ impl ResidentPage {
         })
     }
 
-    /// Compare the current opened range with the one that authenticated this page's content.
+    /// Reuse a matching range only when the earlier authentication established freshness.
     pub(crate) fn authenticated_segment(&self, range: &SegmentRange) -> bool {
         self.restored
             .lock()
-            .is_ok_and(|held| held.segment.as_ref() == Some(range))
+            .is_ok_and(|held| held.segment.as_ref().is_some_and(|kept| kept.authenticates(range)))
     }
 
     /// Retain the identity of the verified range for an unchanged request.
