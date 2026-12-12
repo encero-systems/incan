@@ -7,15 +7,18 @@ from rust::std::env import current_exe
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
+from archive_graph_refresh import RefreshedGraph
 from archive_decompression import plain_archive
 from bakery_views import FILE_VIEW_SUFFIX
-from files import make_directory, read, write as write_file
+from files import make_directory, read, read_json, write as write_file
 from freshness_fixtures import make_executable, write
 from home_paths import TOOLCHAIN
-from observation import observe, observed_metadata
+from json_fields import array_value, required_items, string_value
+from native_references import NATIVE_CLOSURE_SCHEMA, NativeAnchors, closure_reference
+from observation import file_digest, observe, observed_metadata
 from rust_target import decoded
 from scratch import scratch_directory
-from toolchain_archive import archive, install_toolchain, require_readable_packed_graphs, run_command, stage_loaves
+from toolchain_archive import ToolchainStage, archive, install_toolchain, require_readable_packed_graphs, run_command
 from toolchain import load_toolchain, load_toolchain_at, prepare_installation
 from unit_publication import record_path, record_payload
 from pub::incan_platform.error_text import io_result
@@ -113,7 +116,8 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     write(member, "alpha\n")?
     record_payload(member, "fixture producer")?
     write(Path(member.0 + FILE_VIEW_SUFFIX), "local receipt")?
-    stage_loaves(loaves, stage)?
+    mut contents = ToolchainStage(path=stage)
+    contents.standard_loaves(loaves)?
     staged_member = stage.joinpath("loaves/fixture/debug/libfixture.rlib")
     assert staged_member.is_file()
     assert not Path(staged_member.0 + FILE_VIEW_SUFFIX).exists(), "a local view receipt was staged for transport"
@@ -128,7 +132,7 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     io_result(legacy.unlink())?
     require_readable_packed_graphs(toolchain, stage)?
     output = scratch.path().joinpath("archives/toolchain.tar.zst")
-    archive(stage, output)?
+    contents.write_archive(output)?
     assert output.is_file()
     assert [entry.name() for entry in io_result(output.parent().iterdir())?] == ["toolchain.tar.zst"]
     broken = scratch.path().joinpath("broken")
@@ -149,7 +153,7 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
 
 
 pub def test_a_pack_shares_equal_published_payloads_without_replacing_producer_files() -> Result[None, str]:
-    """Transport one graph payload at both profile paths while preserving the proof and producer of each path."""
+    """Share equal profile graphs and native snapshot libraries while preserving each path's producer proof."""
     temporary = scratch_directory()?
     scratch = temporary.path()
     loaves = scratch.joinpath("loaves")
@@ -164,6 +168,15 @@ pub def test_a_pack_shares_equal_published_payloads_without_replacing_producer_f
         different = graph.parent().joinpath("other.incnbody")
         write(different, profile)?
         record_payload(different, "one producer identity")?
+        library = graph.parent().joinpath("libfixture.rlib")
+        write(library, f"library bytes for {profile}")?
+        record_payload(library, f"native {profile}")?
+        closure = graph.parent().joinpath("fixture.native.json")
+        write_file(
+            closure,
+            f'{{"schema":"{NATIVE_CLOSURE_SCHEMA}","externs":[["fixture","sibling:libfixture.rlib"]],"search":[]}}',
+        )?
+        record_payload(closure, f"closure {profile}")?
     before_debug = observe(debug)?.stamp
     before_release = observe(release)?.stamp
     first = pack_fixture(scratch, loaves, "first")?
@@ -184,12 +197,37 @@ pub def test_a_pack_shares_equal_published_payloads_without_replacing_producer_f
     assert read(record_path(right))?.contains("\"release\""), "the release producer record was lost"
     assert read(left.parent().joinpath("other.incnbody"))? == "debug", "the debug-only bytes changed"
     assert read(right.parent().joinpath("other.incnbody"))? == "release", "the release-only bytes changed"
+    verify_native_archive_alias(left.parent(), "debug")?
+    verify_native_archive_alias(right.parent(), "release")?
     assert observe(debug)?.stamp == before_debug, "packing changed the debug producer's file generation"
     assert observe(release)?.stamp == before_release, "packing changed the release producer's file generation"
+    mut changed = ToolchainStage(path=scratch.joinpath("changed"))
+    changed.standard_loaves(loaves)?
     write(release, "replaced after publication")?
-    match stage_loaves(loaves, scratch.joinpath("changed")):
+    mut stale = ToolchainStage(path=scratch.joinpath("stale"))
+    match stale.standard_loaves(loaves):
         Ok(_) => return Err("a changed payload was packed under an obsolete publication")
         Err(reason) => assert "packing requires a current payload publication" in reason, reason
+    record_payload(release, "next release")?
+    match changed.standard_loaves(loaves):
+        Ok(_) => return Err("one source was packed from two published generations")
+        Err(reason) => assert "published payload changed while staging" in reason, reason
+    verify_refreshed_registry_graphs(scratch)?
+    return Ok(None)
+
+
+def verify_native_archive_alias(profile: Path, name: str) -> Result[None, str]:
+    """Follow the installed closure to a read-only inode shared with its standard Loaf library."""
+    closure = read_json(profile.joinpath("fixture.native.json"))?
+    externs = required_items(closure, "externs")?
+    pair = array_value(externs[0])?
+    reference = string_value(pair[1])?
+    native = Path(closure_reference(profile, reference, NativeAnchors(toolchain="", bakery=""))?)
+    standard = profile.joinpath("libfixture.rlib")
+    assert read(native)? == f"library bytes for {name}"
+    assert observed_metadata(native)?.inode == observed_metadata(standard)?.inode
+    assert read(record_path(native))?.contains(f"native {name}")
+    assert read(record_path(standard))?.contains(f"native {name}")
     return Ok(None)
 
 
@@ -197,9 +235,44 @@ def pack_fixture(scratch: Path, loaves: Path, name: str) -> Result[Path, str]:
     """Stage and pack the fixture using a new stage on each pass."""
     stage = scratch.joinpath(name)
     output = scratch.joinpath(f"{name}.tar")
-    payloads = stage_loaves(loaves, stage)?
-    archive(stage, output, payloads)?
+    mut contents = ToolchainStage(path=stage)
+    contents.standard_loaves(loaves)?
+    contents.write_archive(output)?
     return Ok(output)
+
+
+def verify_refreshed_registry_graphs(scratch: Path) -> Result[None, str]:
+    """The final staged graph bytes select hardlinks and each graph keeps its own portable proof."""
+    stage = scratch.joinpath("registry-stage")
+    mut contents = ToolchainStage(path=stage)
+    mut directories: list[str] = []
+    for entry, payload in [("a", "old"), ("b", "old"), ("c", "different")]:
+        directory = scratch.joinpath(f"registry-source/sha256-{entry}/artifacts")
+        write(directory.joinpath("dep.incngraph"), payload)?
+        write(directory.joinpath("library.portable-inputs"), f"producer {entry}")?
+        directories.append(directory.0)
+    _ = contents.search(directories, "")?
+    mut refreshed: Dict[str, RefreshedGraph] = {}
+    for entry in ["a", "c"]:
+        graph = stage.joinpath(f"registry/entries/sha256-{entry}/artifacts/dep.incngraph")
+        encoded = scratch.joinpath("re-encoded")
+        write(encoded, "refreshed")?
+        _ = io_result(encoded.replace(graph))?
+        refreshed[graph.0] = RefreshedGraph(metadata=observed_metadata(graph)?, digest=file_digest(graph)?)
+    output = scratch.joinpath("registry.tar")
+    contents.write_archive(output, refreshed)?
+    installed = scratch.joinpath("registry-unpacked")
+    make_directory(installed)?
+    run_command("tar", ["-xf", output.0, "-C", installed.0])?
+    mut inodes: list[int] = []
+    for entry, payload in [("a", "refreshed"), ("b", "old"), ("c", "refreshed")]:
+        directory = installed.joinpath(f"registry/entries/sha256-{entry}/artifacts")
+        graph = directory.joinpath("dep.incngraph")
+        assert read(graph)? == payload
+        assert read(directory.joinpath("library.portable-inputs"))? == f"producer {entry}"
+        inodes.append(observed_metadata(graph)?.inode)
+    assert inodes[0] == inodes[2] and inodes[0] != inodes[1], "the links must follow the staged replacement bytes"
+    return Ok(None)
 
 
 pub def test_install_checks_rust_prerequisites_before_staging() -> Result[None, str]:

@@ -12,9 +12,16 @@ from error_text import json_result
 from files import json_text, read, read_json, write
 from graph_cache import GraphUnit, output_text, read_origins_of
 from json_fields import required_text
-from observation import file_digest, observe
+from observation import FileMetadata, file_digest, observe, observed_metadata
 from toolchain import Toolchain, described_toolchain
 from unit_publication import PUBLICATION_SCHEMA, record_path
+
+
+pub model RefreshedGraph:
+    """The staged replacement's payload digest and file generation, reusable by the archive writer."""
+
+    pub metadata: FileMetadata
+    pub digest: str
 
 
 pub class ArchiveGraphRefresh:
@@ -26,7 +33,7 @@ pub class ArchiveGraphRefresh:
     pub support: list[JsonValue]
     seed: Option[Toolchain] = None
     externs: Option[JsonValue] = None
-    pub replaced: int = 0
+    pub replaced: Dict[str, RefreshedGraph] = {}
 
     pub def qualify(mut self, batch: list[GraphUnit]) -> Result[None, str]:
         """Check the batch with the candidate, then re-encode and recheck incompatible Rust companions."""
@@ -39,12 +46,11 @@ pub class ArchiveGraphRefresh:
         seed, externs = self.inputs()?
         for unit in stale:
             binding = self.native_binding(unit.path, externs)?
-            refresh_graph(self.candidate, seed, self.stage, binding, unit.path)?
+            self.replaced[unit.path.0] = refresh_graph(self.candidate, seed, self.stage, binding, unit.path)?
         checked = read_origins_of(stale, self.candidate)?
         for unit in stale:
             if unit.path.0 not in checked:
                 return Err(f"the shipped reader did not qualify {unit.path.0}")
-        self.replaced += len(stale)
         return Ok(None)
 
     def native_binding(self, graph: Path, externs: JsonValue) -> Result[GraphBinding, str]:
@@ -121,7 +127,7 @@ def incompatible_graphs(candidate: Toolchain, batch: list[GraphUnit]) -> Result[
 
 def refresh_graph(
     candidate: Toolchain, seed: Toolchain, stage: Path, binding: GraphBinding, graph: Path,
-) -> Result[None, str]:
+) -> Result[RefreshedGraph, str]:
     """
     Preserve the old checked records and the exact native payload when only the graph encoding changed.
 
@@ -166,7 +172,7 @@ def refresh_graph(
         write(record_path(graph), updated)?
     # This transported directory now has a portable publication, independent of the seed's Bakery layout.
     forget_view(graph.parent())?
-    return Ok(None)
+    return Ok(RefreshedGraph(metadata=observed_metadata(graph)?, digest=digest))
 
 
 def portable_graph_proof(
