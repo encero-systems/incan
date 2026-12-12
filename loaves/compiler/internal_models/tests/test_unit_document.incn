@@ -46,6 +46,7 @@ pub def test_unit_document() -> Result[None, str]:
         "search_index": null,
         "source": "",
         "source_root": "",
+        "standalone_script": false,
         "test_batch": ["src/case.incn"],
         "toolchain_access": {"sysroot_dependencies": ["core"], "toolchain_components": ["rustc"], "unstable_features": ["f"]},
         "trust_stop": "",
