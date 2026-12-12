@@ -93,6 +93,20 @@ pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retai
                 }
             }
         }
+        StatementKind::Call {
+            callee: Callee::Helper(HelperOp::StrJoin),
+            args,
+            ..
+        } => {
+            if let [separator, values] = args.as_slice() {
+                if let Some(separator) = separator.as_one() {
+                    visit(separator, true);
+                }
+                if let Some(values) = values.as_one() {
+                    visit(values, false);
+                }
+            }
+        }
         StatementKind::Call { callee, args, .. } => {
             if let Some(helper) = crate::strings::CheckedTextHelper::for_call(callee, args) {
                 for value in args.iter().take(helper.arity()).filter_map(|arg| arg.as_one()) {

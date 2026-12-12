@@ -8,7 +8,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BuiltinFnId, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
-    Place as SourcePlace,
+    Place as SourcePlace, PlaceElem,
 };
 use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 
@@ -31,7 +31,6 @@ use crate::list_methods::{argument_value, borrowed_list_argument, call_destinati
 use crate::list_values::{list_borrow, value_operand};
 use crate::lists::{is_list, list_element, require_list_shape};
 use crate::models::model_type;
-use crate::nominal_frames::whole_slot;
 use crate::numerics::{integer_carrier, numeric_carrier};
 use crate::operand_borrows::borrow_text_operand;
 use crate::operators::scalar_operator_operand;
@@ -543,7 +542,7 @@ pub(crate) enum TextJoinInput {
 }
 
 impl TextJoinInput {
-    /// Determine the call's linkage from a whole checked string list and its parameter storage policy.
+    /// Determine the linkage from the checked string list, including a slice materialized as an owned vector.
     pub(crate) fn for_checked_call(
         body: &Body,
         callee: &Callee,
@@ -557,7 +556,12 @@ impl TextJoinInput {
         let SourceOperand::Place(read) = values.as_one()? else {
             return None;
         };
-        let local = whole_slot(&read.place)?;
+        let local = read.place.local_id()?.index();
+        let sliced = match read.place.projection.as_slice() {
+            [] => false,
+            [PlaceElem::Slice { .. }] => true,
+            _ => return None,
+        };
         if body
             .locals
             .get(local)?
@@ -566,6 +570,9 @@ impl TextJoinInput {
             != [IncanType::Primitive(IncanPrimitiveType::Str)]
         {
             return None;
+        }
+        if sliced {
+            return Some(Self::List);
         }
         let Some(parameter) = body.params.iter().find(|parameter| parameter.local.index() == local) else {
             return Some(Self::List);

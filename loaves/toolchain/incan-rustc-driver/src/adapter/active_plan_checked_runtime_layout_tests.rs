@@ -401,6 +401,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "        return Ok(CounterName(name))\n",
         "pub def counter_initial(name: CounterName) -> str:\n    return name.0[0]\n",
         "pub def literal_text_length() -> int:\n    return len(\"text\")\n",
+        "pub def join_tail(text: str) -> str:\n    return \"-\".join(text.split(\"-\")[1:])\n",
         "\npub model CounterConfig:\n    pub name: CounterName\n",
         "\npub def configure_counter(name: str) -> CounterConfig:\n    return CounterConfig(name=name)\n",
     );
@@ -434,6 +435,16 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             .runtime_calls
             .iter()
             .any(|call| call.path == "incan_native_runtime::length_text")
+    );
+    let join = demands
+        .iter()
+        .find(|frame| frame.canonical.declaration_name == "join_tail")
+        .ok_or("missing sliced text join demands")?;
+    assert!(
+        join.demands
+            .runtime_calls
+            .iter()
+            .any(|call| call.path == "incan_native_runtime::join_text")
     );
     use incan_frontend::typechecker::executable_frames::nominal_planning::{
         decode_nominal_frames, encode_nominal_frames,
