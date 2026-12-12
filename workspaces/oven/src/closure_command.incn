@@ -30,7 +30,7 @@ pub model ClosureSourceAdmission:
     """Selected index and source archive verification from the authenticated publisher operator."""
 
     pub index: SourceIndex
-    pub set_source_mode: (Path, bool) -> Result[None, str]
+    pub set_source_mode: Callable[(Path, bool) -> Result[None, str]]
     pub bootstrap: Option[BootstrapLockAdmission] = None
     pub installed: RegistryUnits = RegistryUnits(units=[], search=[])
     pub upstream: Option[JsonValue] = None

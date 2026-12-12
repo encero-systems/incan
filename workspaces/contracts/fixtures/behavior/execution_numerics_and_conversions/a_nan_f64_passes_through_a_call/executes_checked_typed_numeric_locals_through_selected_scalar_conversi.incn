@@ -22,7 +22,7 @@ def float_result() -> float:
 def closure_result() -> str:
     """Render a captured typed single-precision local."""
     value: f32 = 1.23456789
-    render: () -> str = () => str(value)
+    render: Callable[() -> str] = () => str(value)
     return render()
 
 

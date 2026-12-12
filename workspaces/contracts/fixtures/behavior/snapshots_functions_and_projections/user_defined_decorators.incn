@@ -22,7 +22,7 @@ def parse(value: int) -> int:
     return value
 
 
-def as_int(func: (int) -> str) -> (int) -> int:
+def as_int(func: Callable[(int) -> str]) -> Callable[(int) -> int]:
     println("decorating label")
     return parse
 
@@ -41,7 +41,7 @@ def parse_text(value: str) -> int:
     return int(value)
 
 
-def from_text(func: (int) -> int) -> (str) -> int:
+def from_text(func: Callable[(int) -> int]) -> Callable[(str) -> int]:
     """Replace the original with a required ordinary parameter of a different checked type."""
     return parse_text
 
@@ -52,7 +52,7 @@ def number(value: int) -> int:
     return value
 
 
-def preserve[F]() -> (F) -> F:
+def preserve[F]() -> Callable[(F) -> F]:
     """Preserve the whole callable's generic signature."""
     decorations += 1
     return (func) => func
@@ -69,7 +69,7 @@ def local_text(value: str) -> str:
     return f"{value} local"
 
 
-def call_shadow(identity: (str) -> str) -> str:
+def call_shadow(identity: Callable[(str) -> str]) -> str:
     """Call the local parameter even though its name shadows a decorated generic declaration."""
     return identity("shadow")
 

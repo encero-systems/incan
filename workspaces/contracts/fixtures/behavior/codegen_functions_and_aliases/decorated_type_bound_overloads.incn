@@ -18,7 +18,7 @@ model FloatCol:
     src: str
 
 
-def registered[F](label: str) -> (F) -> F:
+def registered[F](label: str) -> Callable[(F) -> F]:
     return (func) => verify_name(func)
 
 

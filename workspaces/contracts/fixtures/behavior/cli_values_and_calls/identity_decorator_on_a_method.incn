@@ -1,0 +1,31 @@
+# behavior: a generic identity decorator keeps a method callable, shared or mutable receiver (#1752, RFC 128)
+# expect-stdout:
+#   keep
+#   keep
+#   3
+#   6
+#   6
+
+def keep[F](callback: F) -> F:
+    println("keep")
+    return callback
+
+
+model Counter:
+    value: int
+
+    @keep
+    def bump(mut self, step: int) -> int:
+        self.value = self.value + step
+        return self.value
+
+    @keep
+    def peek(self) -> int:
+        return self.value
+
+
+def main() -> None:
+    mut counter = Counter(value=1)
+    println(counter.bump(2))
+    println(counter.bump(3))
+    println(counter.peek())

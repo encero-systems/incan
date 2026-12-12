@@ -359,7 +359,7 @@ pub model Regex:
             done=false,
         )
 
-    pub def replace(self, text: str, repl: Union[str, (Captures) -> str]) -> str:
+    pub def replace(self, text: str, repl: Union[str, Callable[(Captures) -> str]]) -> str:
         """
         Replace the first match.
 
@@ -378,7 +378,7 @@ pub model Regex:
         else:
             return self.replacen(text, 1, repl)
 
-    pub def replace_all(self, text: str, repl: Union[str, (Captures) -> str]) -> str:
+    pub def replace_all(self, text: str, repl: Union[str, Callable[(Captures) -> str]]) -> str:
         """
         Replace every non-overlapping match.
 
@@ -406,7 +406,7 @@ pub model Regex:
             out += str_slice_from_byte_offset(text, last_end)
             return out
 
-    pub def replacen(self, text: str, limit: int, repl: Union[str, (Captures) -> str]) -> str:
+    pub def replacen(self, text: str, limit: int, repl: Union[str, Callable[(Captures) -> str]]) -> str:
         """
         Replace up to `limit` non-overlapping matches.
 

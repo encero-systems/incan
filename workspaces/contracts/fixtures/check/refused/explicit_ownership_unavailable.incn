@@ -6,7 +6,7 @@ def inspect(value: Borrowed[str]) -> tuple[Borrowed[str], Borrowed[str]] from va
     return (value, value)
 
 
-def preserve[F]() -> (F) -> F:
+def preserve[F]() -> Callable[(F) -> F]:
     return (function) => function
 
 
@@ -15,6 +15,6 @@ def decorated(value: Borrowed[int]) -> int:
     return value
 
 
-def use_after_callback(callback: (Owned[str]) -> None, value: str) -> str:
+def use_after_callback(callback: Callable[(Owned[str]) -> None], value: str) -> str:
     callback(value)
     return value

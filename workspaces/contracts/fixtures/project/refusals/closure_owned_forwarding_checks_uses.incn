@@ -16,5 +16,5 @@ def consume_both(first: Owned[Mutex[int]], second: Owned[Mutex[int]]) -> None:
 
 def main() -> None:
     """Try to transfer the same input twice."""
-    callback: (Owned[Mutex[int]]) -> None = (item) => consume_both(item, item)
+    callback: Callable[(Owned[Mutex[int]]) -> None] = (item) => consume_both(item, item)
     callback(Mutex.new(7))

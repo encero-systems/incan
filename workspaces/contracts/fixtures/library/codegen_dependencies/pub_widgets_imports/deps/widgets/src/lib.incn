@@ -20,7 +20,7 @@ pub def make_widget(name: str) -> Widget:
 pub model Mapper[T, U]:
     """Retain a callback whose input and result use this model's type parameters."""
 
-    pub transform: (T) -> U
+    pub transform: Callable[(T) -> U]
 
     pub def apply(self, value: T) -> U:
         """Apply the stored callback to one value."""

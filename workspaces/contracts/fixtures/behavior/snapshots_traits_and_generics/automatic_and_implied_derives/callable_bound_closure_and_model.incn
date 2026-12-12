@@ -1,14 +1,14 @@
-# Former case callable_bound_closure_and_model: a Callable1-bounded generic parameter accepts a closure and a model with __call__, and each is invoked with the argument
+# Former case callable_bound_closure_and_model: a Callable-bounded generic parameter accepts a closure and a model with __call__, and each is invoked with the argument
 
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 
 
-def apply[Mapper with (Clone, Callable1[int, str])](mapper: Mapper, value: int) -> str:
+def apply[Mapper with (Clone, Callable[(int) -> str])](mapper: Mapper, value: int) -> str:
     return mapper(value)
 
 
 @derive(Clone)
-model Prefixer with Callable1[int, str]:
+model Prefixer with Callable[(int) -> str]:
     prefix: str
 
     def __call__(self, value: int) -> str:

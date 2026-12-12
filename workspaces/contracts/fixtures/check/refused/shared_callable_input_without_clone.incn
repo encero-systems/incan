@@ -8,5 +8,5 @@ def keep(value: Mutex[int]) -> Mutex[int]:
     return value
 
 
-def convert() -> (Borrowed[Mutex[int]]) -> Mutex[int]:
+def convert() -> Callable[(Borrowed[Mutex[int]]) -> Mutex[int]]:
     return keep

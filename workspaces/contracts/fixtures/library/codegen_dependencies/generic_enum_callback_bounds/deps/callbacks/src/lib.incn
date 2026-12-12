@@ -1,7 +1,7 @@
 pub enum Callback[T]:
     """A function pointer is cloneable independently of its input type."""
 
-    Apply((T) -> int)
+    Apply(Callable[(T) -> int])
     Absent
 
 

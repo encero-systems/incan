@@ -1,10 +1,10 @@
-# behavior: a user module named traits.callable declaring its own Callable1 is an ordinary trait whose adopter dispatches the trait's method, while the std.traits.callable Callable1 admits a closure and a plain function as callables
+# behavior: a user module named traits.callable declaring its own Callable is an ordinary trait whose adopter dispatches the trait's method, while the std.traits.callable Callable admits a closure and a plain function as callables
 # expect-stdout:
 #   local 8
 #   std closure 9
 #   std function 10
 
-from std.traits.callable import Callable1
+from std.traits.callable import Callable
 from traits.callable import Doubler, run_local
 
 
@@ -12,7 +12,7 @@ def add_seven(value: int) -> int:
     return value + 7
 
 
-def run_std[F with Callable1[int, int]](func: F, value: int) -> int:
+def run_std[F with Callable[(int) -> int]](func: F, value: int) -> int:
     return func(value)
 
 

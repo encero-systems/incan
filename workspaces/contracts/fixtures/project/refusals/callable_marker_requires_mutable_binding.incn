@@ -1,0 +1,12 @@
+# behavior: a mutable callable marker requires a writable receiver at invocation
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Cannot mutate 'callback' - variable is immutable
+
+from std.rust import FnMut
+
+
+def invoke[F with FnMut[int, int, int]](callback: F) -> None:
+    callback(1, 2, 3)

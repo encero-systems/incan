@@ -368,7 +368,7 @@ pub enum VocabFragmentTypeKind:
 
 ```incan
 pub def run_desugar_worker(
-    desugar: (DesugarRequest) -> Result[DesugarResponse, DesugarError]
+    desugar: Callable[(DesugarRequest) -> Result[DesugarResponse, DesugarError]]
 ) -> Result[None, str]
 ```
 

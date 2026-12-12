@@ -7,7 +7,7 @@ from pub::incan_platform.error_text import io_result
 
 
 pub def extract_source_archive(
-    archive: bytes, root: Path, set_mode: (Path, bool) -> Result[None, str],
+    archive: bytes, root: Path, set_mode: Callable[(Path, bool) -> Result[None, str]],
 ) -> Result[None, str]:
     """Accept the producer's exact wire, then place only its decoded regular files in an empty physical stage."""
     physical = io_result(root.resolve())?

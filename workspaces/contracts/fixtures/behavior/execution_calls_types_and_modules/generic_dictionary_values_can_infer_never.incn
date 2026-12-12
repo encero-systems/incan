@@ -6,7 +6,7 @@
 
 from rust::std::process import exit
 
-def build[T](witness: () -> T) -> dict[int, T]:
+def build[T](witness: Callable[() -> T]) -> dict[int, T]:
     """Call the witness to produce the specialized payload."""
     return {7: witness()}
 

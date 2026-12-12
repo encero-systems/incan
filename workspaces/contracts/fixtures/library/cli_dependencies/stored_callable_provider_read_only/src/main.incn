@@ -1,0 +1,23 @@
+# behavior: a producer's read-only preview fixes the imported slot's guarantee
+# expect-exit: 1
+# expect-stderr-contains:
+#   Button.on_click
+#   preview
+#   model Button[F with Callable[
+
+from pub::buttons import Button
+from std.traits.callable import Callable
+
+
+model Counter with Callable[() -> int]:
+    total: int
+
+    def __call__(mut self) -> int:
+        self.total += 1
+        return self.total
+
+
+def main() -> None:
+    mut button = Button(on_click=Counter(total=0))
+    println(button.click())
+    println(button.click())
