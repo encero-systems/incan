@@ -29,12 +29,15 @@ const EXTRACTION: str = "facts.rustabi"
 const NAME: str = "rust-facts"
 
 
-pub def refresh(store: Path, directory: Path, project: str) -> Result[None, str]:
+pub def refresh(
+    store: Path, directory: Path, project: str, selection: str = "",
+) -> Result[None, str]:
     """
     Bake what the description's last run staged, and index what it used, before its next run.
 
     1. Read the identities the last run used, and seal each extraction it staged as its own bakery record.
-    2. Register the used identities as the unit's current registration, replacing the previous run's.
+    2. For a build, register the used identities under its logical selection. Inspection can refresh an index
+       without replacing any successful build's registration.
     3. Rewrite the index from those identities. A run that used nothing, such as a replayed check, keeps the index.
     """
     staging = directory.joinpath("staging")
@@ -59,10 +62,10 @@ pub def refresh(store: Path, directory: Path, project: str) -> Result[None, str]
                     Some(payload) =>
                         registered.append(identity)
                         lines.append(f"{identity}\t{payload.0}")
-    # The extractions this run used are the unit's current registration; the ones a newer run no longer uses retire.
-    register_root(store, project, f"rust-facts\t{directory.name()}", registered)?
     publish(directory.joinpath("index"), "".join([f"{line}\n" for line in lines]))?
     used_list.unlink().map_err((error) => f"cannot {error.message()}")?
+    if selection != "":
+        register_root(store, project, f"rust-facts\t{selection}", registered)?
     return Ok(None)
 
 
