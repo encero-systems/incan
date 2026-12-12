@@ -68,9 +68,8 @@ from check_support import (
 )
 from repository_workspace import oven_copy_workspace
 from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views
-from release_support import (
-    ReleaseSpan,
-    ReleaseTrace,
+from release_support import ReleaseSpan, ReleaseTrace
+from release_processes import (
     ReleaseMember,
     ReleaseTermination,
     live_invocation_children,
