@@ -81,7 +81,7 @@ pub(crate) struct FrameDeclaration {
     text_loops: Option<Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
     native_effects: Vec<Callee>,
     rust_items: Vec<String>,
-    required_methods: Vec<usize>,
+    required_methods: Vec<crate::frame_method_arguments::CheckedMethodRequest>,
     helpers: Vec<LiftedDeclaration>,
 }
 
@@ -330,7 +330,7 @@ impl FrameDeclaration {
     }
 
     /// Transfer the exact closed methods selected by this frame's declarations to the unit roster.
-    pub(crate) fn take_required_methods(&mut self) -> Vec<usize> {
+    pub(crate) fn take_required_methods(&mut self) -> Vec<crate::frame_method_arguments::CheckedMethodRequest> {
         std::mem::take(&mut self.required_methods)
     }
 

@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, SourceSpan};
 use incan_semantics_core::body_ir::Body;
-use internal_models_native::namespace_nominal_records::NativeCallFacts;
+use internal_models_native::namespace_nominal_records::{NativeCallFacts, NativeOperandFacts};
 
 use crate::call_arguments::declare_instantiated_parameter_type;
 use crate::frame_native_operands::declare_retained_operand;
@@ -25,8 +25,35 @@ pub(crate) fn declare_generic_source_operands(
         .iter()
         .map(|argument| substitute(argument, &frame.body.type_parameters, frame.type_arguments))
         .collect::<Result<Vec<_>, _>>()?;
-    let result = instantiated_signature_result(callee, &bound)?;
-    for input in &call.operands {
+    declare_bound_operands(
+        frame,
+        callee,
+        call.ordinary_operands(),
+        &bound,
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )
+}
+
+/// Close only the used parameter signatures, leaving the executable instance to its declaration owner.
+#[allow(clippy::too_many_arguments)] // The retained binding and the two effect inventories share one frame.
+pub(crate) fn declare_bound_operands(
+    frame: &FrameSelection<'_>,
+    callee: &Body,
+    operands: &[NativeOperandFacts],
+    bound: &[incan_semantics_core::IncanType],
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    if operands.is_empty() {
+        return Ok(());
+    }
+    let result = instantiated_signature_result(callee, bound)?;
+    for input in operands {
         let parameter = callee
             .params
             .get(input.parameter)
@@ -35,7 +62,7 @@ pub(crate) fn declare_generic_source_operands(
             frame.program,
             callee,
             parameter,
-            &bound,
+            bound,
             &result,
             frame.unions,
             intrinsics,

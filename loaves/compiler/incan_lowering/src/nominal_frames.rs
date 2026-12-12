@@ -552,6 +552,7 @@ pub(crate) fn native_call(
             )?,
             arguments: Vec::new(),
             receiver: None,
+            trait_arguments: None,
             result: None,
             operands: crate::frame_native_operands::checked_operand(0, message)
                 .into_iter()
@@ -600,13 +601,22 @@ pub(crate) fn native_call(
     {
         operands.insert(0, input);
     }
-    if matches!(target.origin, SymbolOrigin::Module(_)) && operands.is_empty() {
+    let trait_arguments = match callee {
+        Callee::Method(call) => call.trait_arguments.clone(),
+        _ => None,
+    };
+    if matches!(target.origin, SymbolOrigin::Module(_))
+        && operands.is_empty()
+        && arguments.is_empty()
+        && trait_arguments.is_none()
+    {
         return None;
     }
     Some(NativeCallFacts {
         target: target.clone(),
         arguments: arguments.to_vec(),
         receiver,
+        trait_arguments,
         result: destination.and_then(whole_slot),
         operands,
         defaults: Vec::new(),
@@ -633,7 +643,7 @@ fn selected_native_call<'a>(
         }
         Callee::Method(call) => (
             call.canonical.as_ref()?,
-            &[][..],
+            call.type_args.as_slice(),
             Some(source_method_receiver(call, args)?),
         ),
         _ => return None,
@@ -660,13 +670,11 @@ fn direct_source_operands(call: &incan_semantics_core::body_ir::NamedCallableTar
 fn source_method_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Option<usize> {
     let identity = call.canonical.as_ref()?;
     if !matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
-        || call.operation.is_some()
+        || !matches!(
+            call.operation,
+            None | Some(incan_semantics_core::body_ir::ReflectionOperation::Builtin(_))
+        )
         || call.intrinsic_carrier.is_some()
-        || call
-            .trait_arguments
-            .as_ref()
-            .is_some_and(|arguments| !arguments.is_empty())
-        || !call.type_args.is_empty()
     {
         return None;
     }
@@ -701,11 +709,10 @@ fn checked_receiver_operand(
 fn checked_source_method_operands(call: &MethodTarget, args: &[ArgumentElement]) -> bool {
     call.canonical.as_ref().is_some_and(|identity| {
         identity.kind == SemanticSourceTargetKind::Method && identity.declaration_name == call.name
-    }) && call.trait_arguments.is_none()
-        && call
-            .binding
-            .slot_arguments()
-            .is_some_and(|slots| args.len() == slots.len() + 1)
+    }) && call
+        .binding
+        .slot_arguments()
+        .is_some_and(|slots| args.len() == slots.len() + 1)
 }
 
 /// Keep only a plain local's declaration index, independently of any projected storage.

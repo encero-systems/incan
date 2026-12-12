@@ -140,6 +140,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         target,
         arguments: vec![IncanType::TypeVar("T".into())],
         receiver: None,
+        trait_arguments: None,
         result: Some(1),
         operands: Vec::new(),
         defaults: Vec::new(),
@@ -168,6 +169,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         },
         arguments: Vec::new(),
         receiver: None,
+        trait_arguments: None,
         result: Some(0),
         operands: Vec::new(),
         defaults: Vec::new(),
@@ -187,6 +189,14 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         decode_nominal_frames(&encoded)?.as_slice(),
         std::slice::from_ref(&frame)
     );
+    frame.demands.native_calls[1].trait_arguments = Some(vec![IncanType::TypeVar("T".into())]);
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(encoded.starts_with(b"NSNT\x37"));
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    frame.demands.native_calls[1].trait_arguments = None;
     frame.demands.collection_calls.push(super::CollectionCallFacts {
         kind: super::CollectionCallKind::Elements,
         local: 1,

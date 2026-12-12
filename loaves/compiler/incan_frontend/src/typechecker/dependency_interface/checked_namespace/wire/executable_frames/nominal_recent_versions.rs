@@ -6,7 +6,17 @@ use internal_models_native::namespace_nominal_records::{
 
 /// Choose the version required by typed writes, carrier fallbacks, or guarded observations.
 pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
-    use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
+    use internal_models_native::namespace_nominal_records::{NativeCallFacts, StaticCollectionOperation};
+
+    if frames.iter().any(|frame| {
+        frame
+            .demands
+            .native_calls
+            .iter()
+            .any(NativeCallFacts::has_method_selection)
+    }) {
+        return Some(NominalFrameVersion::SelectedMethods);
+    }
 
     if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {

@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const SELECTED_METHOD_FRAME_VERSION: &[u8] = b"NSNT\x37";
 const INDEXED_OPERAND_FRAME_VERSION: &[u8] = b"NSNT\x36";
 const INDEXED_MATCH_AND_TUPLE_FRAME_VERSION: &[u8] = b"NSNT\x35";
 const CALLABLE_ITEM_FRAME_VERSION: &[u8] = b"NSNT\x34";
@@ -170,6 +171,8 @@ pub enum NominalFrameVersion {
     IndexedMatchAndTuple,
     /// Independently materialized indexed operands at native computation boundaries.
     IndexedOperands,
+    /// A receiver call carries its exact trait adoption and method binders.
+    SelectedMethods,
 }
 
 impl NominalFrameVersion {
@@ -426,6 +429,11 @@ impl NominalFrameVersion {
         self >= Self::IndexedOperands
     }
 
+    /// Whether an ordinary instance method retains its trait adoption alongside its method binders.
+    pub fn has_selected_methods(self) -> bool {
+        self >= Self::SelectedMethods
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -561,6 +569,10 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::SelectedMethods => prepared_schema!(
+                SelectedMethods,
+                "namespace nominal frames with checked method selections"
+            ),
             Self::IndexedOperands => prepared_schema!(
                 IndexedOperands,
                 "namespace nominal frames with checked indexed value operands"
@@ -684,6 +696,7 @@ impl NominalFrameVersion {
             Self::CallableItems => CALLABLE_ITEM_FRAME_VERSION,
             Self::IndexedMatchAndTuple => INDEXED_MATCH_AND_TUPLE_FRAME_VERSION,
             Self::IndexedOperands => INDEXED_OPERAND_FRAME_VERSION,
+            Self::SelectedMethods => SELECTED_METHOD_FRAME_VERSION,
         }
     }
 }
@@ -704,7 +717,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(INDEXED_OPERAND_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(SELECTED_METHOD_FRAME_VERSION) {
+        (NominalFrameVersion::SelectedMethods, row)
+    } else if let Some(row) = encoded.strip_prefix(INDEXED_OPERAND_FRAME_VERSION) {
         (NominalFrameVersion::IndexedOperands, row)
     } else if let Some(row) = encoded.strip_prefix(INDEXED_MATCH_AND_TUPLE_FRAME_VERSION) {
         (NominalFrameVersion::IndexedMatchAndTuple, row)

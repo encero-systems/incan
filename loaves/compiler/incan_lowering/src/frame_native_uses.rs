@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
-use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, CallableArgumentSource, ExternalUseOrder, FrameDemandFacts, FrameStorageFacts,
     NativeCallFacts, RuntimeCallFacts, StaticFieldWriteFacts,
@@ -38,7 +38,7 @@ struct FrameDependencies {
     calls: Vec<Callee>,
     externals: Vec<ExternalFunction>,
     rust_items: Vec<String>,
-    required_methods: Vec<usize>,
+    required_methods: Vec<crate::frame_method_arguments::CheckedMethodRequest>,
     guarded_helpers: Vec<LiftedDeclaration>,
     authored_callables: closure_frames::Projection,
     active_defaults: Vec<(incan_semantics_core::CompilerNodeId, usize)>,
@@ -784,6 +784,9 @@ impl FrameSelection<'_> {
             }
             return Ok(());
         }
+        if let Some(receiver) = call.receiver {
+            return self.declare_method_call(call, receiver, intrinsics, span, dependencies);
+        }
         if !call.operands.is_empty()
             && crate::frame_source_operands::declare_source_operands(
                 self,
@@ -799,14 +802,59 @@ impl FrameSelection<'_> {
         let Some(declaration) = self.metadata_call(call, intrinsics, span, facts)? else {
             return Ok(());
         };
-        crate::frame_method_arguments::declare_indexed_receiver(
+        self.declare_external_operands(call, intrinsics, declaration, dependencies)
+    }
+
+    /// Resolve the receiver's implementation once before publishing its linked entry or retained executable.
+    fn declare_method_call(
+        &self,
+        call: &NativeCallFacts,
+        receiver: usize,
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        let observed = crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics)?;
+        let Some(owner) = crate::method_calls::nominal_owner(self.module, &observed) else {
+            return Ok(());
+        };
+        let selected = crate::frame_method_arguments::selected_implementation(self, call, &owner)?;
+        if matches!(selected.identity.origin, SymbolOrigin::Package { .. })
+            && let Some(declaration) = self.compiled_call(&selected.identity, Some(&owner), intrinsics, span.clone())?
+        {
+            crate::frame_method_arguments::declare_indexed_receiver(
+                self,
+                call,
+                &owner,
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+            return self.declare_external_operands(call, intrinsics, declaration, dependencies);
+        }
+        if let Some(method) = crate::frame_method_arguments::declare_method_operands(
             self,
             call,
+            (&owner, &selected),
             intrinsics,
-            &declaration.span,
+            &span,
             &mut dependencies.externals,
             &mut dependencies.calls,
-        )?;
+        )? {
+            dependencies.required_methods.push(method);
+        }
+        Ok(())
+    }
+
+    /// Retain the checked storage preparation before publishing one compiled call's linkage.
+    fn declare_external_operands(
+        &self,
+        call: &NativeCallFacts,
+        intrinsics: &[EnumDeclaration],
+        declaration: ExternalFunction,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
         crate::frame_native_operands::declare_native_operands(
             self,
             call.ordinary_operands(),
@@ -901,7 +949,11 @@ impl FrameSelection<'_> {
             return Ok(Some(crate::builtin_calls::value_error_declaration(&span)));
         }
         if matches!(call.target.origin, SymbolOrigin::Package { .. }) {
-            return self.compiled_call(call, intrinsics, span);
+            return if call.arguments.is_empty() {
+                self.compiled_call(&call.target, None, intrinsics, span)
+            } else {
+                Ok(None)
+            };
         }
         let binders = (&self.body.type_parameters[..], self.type_arguments);
         let close = |ty: &IncanType| substitute(ty, binders.0, binders.1);
@@ -982,30 +1034,11 @@ impl FrameSelection<'_> {
     /// Lend the same checked ABI used by a directly linked compiled Loaf call.
     fn compiled_call(
         &self,
-        call: &NativeCallFacts,
+        identity: &CanonicalSymbolId,
+        receiver: Option<&PlanType>,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
     ) -> Result<Option<ExternalFunction>, String> {
-        let observed = call
-            .receiver
-            .map(|receiver| crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics))
-            .transpose()?;
-        let owner = observed
-            .as_ref()
-            .and_then(|receiver| crate::method_calls::nominal_owner(self.module, receiver));
-        let selected = owner
-            .as_ref()
-            .map(|owner| {
-                crate::owner_implementations::owner_implementation(
-                    self.module,
-                    Some(&call.target),
-                    Some(&call.target.declaration_name),
-                    None,
-                    owner,
-                )
-            })
-            .transpose()?;
-        let identity = selected.as_ref().map_or(&call.target, |selected| &selected.identity);
         let Some(declaration) = self
             .module
             .loaf_callables
@@ -1017,11 +1050,7 @@ impl FrameSelection<'_> {
         let Some(frame) = declaration.declaration_frame() else {
             return Ok(None);
         };
-        if !call.arguments.is_empty()
-            || !declaration.type_parameters.is_empty()
-            || !declaration.native_type_arguments.is_empty()
-            || frame.is_async
-        {
+        if !declaration.type_parameters.is_empty() || !declaration.native_type_arguments.is_empty() || frame.is_async {
             return Ok(None);
         }
         let native_type = |ty: &IncanType| {
@@ -1036,17 +1065,12 @@ impl FrameSelection<'_> {
             )
         };
         let mut parameters = Vec::with_capacity(frame.params.len());
-        if let Some(observed) = observed {
+        if let Some(observed) = receiver {
             let Some(expected) = frame.declaring_receiver_type() else {
                 return Ok(None);
             };
             let expected = native_type(expected)?;
-            let observed = match observed {
-                PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(owner, name),
-                PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => PlanType::Enum(owner, name),
-                other => other,
-            };
-            if expected != observed {
+            if &expected != observed {
                 return Ok(None);
             }
             let declared = declaration
@@ -1055,12 +1079,12 @@ impl FrameSelection<'_> {
                 .ok_or("compiled method has no declared receiver loan")?;
             parameters.push(crate::library_methods::library_receiver_parameter_type(
                 declared,
-                observed,
+                expected,
                 &self.body.name,
                 &span,
             )?);
         } else if frame.declaring_receiver_type().is_some()
-            || crate::callable_calls::retained_trait_slot(self.module, &call.target)
+            || crate::callable_calls::retained_trait_slot(self.module, identity)
         {
             return Ok(None);
         }
@@ -1145,7 +1169,12 @@ impl FrameSelection<'_> {
                     return Ok(None);
                 };
                 if crate::traits::is_lazy_method_body(self.module, &self.module.bodies[method.position]) {
-                    dependencies.required_methods.push(method.position);
+                    dependencies
+                        .required_methods
+                        .push(crate::frame_method_arguments::CheckedMethodRequest {
+                            position: method.position,
+                            arguments: Vec::new(),
+                        });
                 }
                 dependencies
                     .guarded_helpers

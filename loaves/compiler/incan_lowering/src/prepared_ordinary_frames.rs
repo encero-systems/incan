@@ -801,7 +801,15 @@ impl PreparedOrdinaryFrames {
             &mut frame_positions,
             &mut pending,
         )?;
-        self.declare_guarded_methods(owners, &locations, externals, &mut frame_positions, &mut pending)?;
+        self.declare_required_methods(
+            owners,
+            &locations,
+            sources,
+            templates,
+            externals,
+            &mut frame_positions,
+            &mut pending,
+        )?;
         let mut exports = Vec::new();
         if kind == "library" {
             declare_static_accessors(

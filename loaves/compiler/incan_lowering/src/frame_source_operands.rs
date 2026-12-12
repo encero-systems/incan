@@ -61,6 +61,7 @@ pub(crate) fn checked_constructor_inputs(statement: &Statement) -> Option<Native
         target: identity.clone(),
         arguments: Vec::new(),
         receiver: None,
+        trait_arguments: None,
         result: Some(whole_slot(place)?),
         operands,
         defaults: defaulted_slots.clone(),
@@ -92,6 +93,7 @@ pub(crate) fn checked_variant_inputs(statement: &Statement) -> Option<NativeCall
         target: variant.variant_canonical.clone(),
         arguments: Vec::new(),
         receiver: None,
+        trait_arguments: None,
         result: Some(whole_slot(place)?),
         operands,
         defaults: Vec::new(),
@@ -282,6 +284,7 @@ pub(crate) fn checked_callable_input(
         target: identity.clone(),
         arguments: Vec::new(),
         receiver: Some(receiver),
+        trait_arguments: None,
         result: destination.and_then(whole_slot),
         operands,
         defaults: Vec::new(),
@@ -342,11 +345,6 @@ pub(crate) fn declare_source_operands(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<bool, String> {
-    if let Some(receiver) = call.receiver {
-        return crate::frame_method_arguments::declare_method_operands(
-            frame, call, receiver, intrinsics, span, externals, effects,
-        );
-    }
     let Some(callee) = frame
         .program
         .body_indices

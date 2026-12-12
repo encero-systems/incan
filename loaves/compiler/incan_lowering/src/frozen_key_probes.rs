@@ -81,6 +81,7 @@ pub(crate) fn checked_frozen_text_probe(
         target: incan_semantics_core::body_ir::rust_item_identity(path)?,
         arguments: vec![source.clone()],
         receiver: None,
+        trait_arguments: None,
         result: None,
         operands: crate::frame_native_operands::checked_operand(1, needle.as_one()?)
             .into_iter()

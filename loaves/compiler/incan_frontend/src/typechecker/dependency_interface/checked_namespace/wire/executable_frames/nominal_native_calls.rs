@@ -30,6 +30,12 @@ pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameV
     if version.has_constructor_defaults() {
         fields.push(usize::project_list(&call.defaults));
     }
+    if version.has_selected_methods() {
+        fields.push(match &call.trait_arguments {
+            Some(arguments) => Cell::Some(Box::new(IncanType::project_list(arguments))),
+            None => Cell::None,
+        });
+    }
     Cell::Tuple(fields)
 }
 
@@ -37,6 +43,15 @@ pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameV
 pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> Result<NativeCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native call".into());
+    };
+    let trait_arguments = if version.has_selected_methods() {
+        match fields.pop().ok_or("missing namespace trait selection")? {
+            Cell::None => None,
+            Cell::Some(arguments) => Some(IncanType::restore_list(*arguments)?),
+            _ => return Err("invalid namespace trait selection".into()),
+        }
+    } else {
+        None
     };
     let defaults = if version.has_constructor_defaults() {
         usize::restore_list(fields.pop().ok_or("missing namespace constructor omissions")?)?
@@ -64,11 +79,15 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         target: restore_identity(&String::restore(target)?)?,
         arguments: IncanType::restore_list(arguments)?,
         receiver,
+        trait_arguments,
         result: Option::<usize>::restore(result)?,
         operands,
         defaults,
         start: usize::restore(start)?,
     };
+    if call.trait_arguments.is_some() && !call.uses_method_arguments() {
+        return Err("namespace trait selection has no checked instance receiver".into());
+    }
     if !call.defaults.is_empty()
         && (!call.uses_constructor_defaults()
             || call.defaults.iter().enumerate().any(|(index, slot)| {
@@ -96,6 +115,7 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
             }
         });
         if !version.has_method_arguments()
+            || call.has_method_selection() && !version.has_selected_methods()
             || invalid_receiver
             || call.ordinary_operands().iter().any(|operand| operand.parameter == 0)
         {

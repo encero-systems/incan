@@ -13,6 +13,8 @@ pub struct NativeCallFacts {
     pub arguments: Vec<IncanType>,
     /// The whole checked receiver local when a source or compiled method selects the signature.
     pub receiver: Option<usize>,
+    /// Typechecking's exact trait-slot arguments, distinct from a method's own binders and native SDK arguments.
+    pub trait_arguments: Option<Vec<IncanType>>,
     /// The whole checked destination local, when the call directly initializes one.
     pub result: Option<usize>,
     /// Written operands that can require boundary effects once the selected ABI is available.
@@ -154,14 +156,18 @@ impl NativeCallFacts {
 
     /// Whether this boundary retains the ordinary arguments of a selected source instance method.
     pub fn uses_method_arguments(&self) -> bool {
-        !self.operands.is_empty()
+        (!self.operands.is_empty() || self.has_method_selection())
             && self.receiver.is_some()
-            && self.arguments.is_empty()
             && self.target.kind == SemanticSourceTargetKind::Method
             && matches!(
                 self.target.origin,
                 SymbolOrigin::Module(_) | SymbolOrigin::Package { .. }
             )
+    }
+
+    /// Whether the source method selects an explicit adoption or closes method binders.
+    pub fn has_method_selection(&self) -> bool {
+        self.receiver.is_some() && (self.trait_arguments.is_some() || !self.arguments.is_empty())
     }
 
     /// Whether this boundary uses an exact generic application or a projected native operand.

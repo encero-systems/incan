@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::ExternalFunction;
+use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::semantic_digest;
-use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use super::{OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames};
 use crate::LoweringError;
@@ -36,7 +36,7 @@ pub(super) struct ClosedInstanceFrame {
 /// Stable instance authority, including applications whose executable has already been claimed.
 #[derive(Default)]
 pub(super) struct DeclaredInstances {
-    applications: BTreeMap<CanonicalSymbolId, Vec<Arc<[IncanType]>>>,
+    applications: BTreeMap<usize, Vec<Arc<[IncanType]>>>,
     guarded_methods: BTreeSet<usize>,
 }
 
@@ -67,25 +67,24 @@ impl DeclaredInstances {
         {
             return true;
         }
-        let Some(position) = program.body_indices.unique(identity) else {
-            return false;
-        };
-        let template = &module.bodies[position];
-        request.body.locals == template.locals
-            && request.body.nominal_instantiation == template.nominal_instantiation
-            && request.body.trait_default_instantiation == template.trait_default_instantiation
-            && self
-                .applications
-                .get(identity)
-                .is_some_and(|arguments| arguments.iter().any(|entry| entry.as_ref() == request.arguments))
+        program.body_indices.positions(identity).iter().any(|position| {
+            let template = &module.bodies[*position];
+            request.body.direct_call_id == template.direct_call_id
+                && request.body.locals == template.locals
+                && request.body.nominal_instantiation == template.nominal_instantiation
+                && request.body.trait_default_instantiation == template.trait_default_instantiation
+                && self
+                    .applications
+                    .get(position)
+                    .is_some_and(|arguments| arguments.iter().any(|entry| entry.as_ref() == request.arguments))
+        })
     }
 
     /// Keep a decoded generic template only when two distinct declared native instances can read it.
-    fn demand(&self, body: &Body) -> NamespaceBodyDemand {
-        if body
-            .canonical
-            .as_ref()
-            .and_then(|identity| self.applications.get(identity))
+    fn demand(&self, template: usize) -> NamespaceBodyDemand {
+        if self
+            .applications
+            .get(&template)
             .is_some_and(|arguments| arguments.len() > 1)
         {
             NamespaceBodyDemand::GenericInstance
@@ -126,77 +125,112 @@ impl PreparedOrdinaryFrames {
             let &source = provenance
                 .get(owner.as_str())
                 .ok_or("unsupported Body IR instance without source provenance")?;
-            let arguments: Arc<[_]> = callable.arguments.into();
-            let body = instantiate_declaration(declaration, &arguments, &[])?;
-            let file = &self.files[source];
-            retain_instance_carriers(
+            self.declare_instance(
+                template,
+                callable.arguments,
+                source,
+                locations[source].shared(),
+                &sources[source],
+                (templates, constructors),
+                externals,
+                positions,
+                pending,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Place one closed instance from either the layout schedule or an exact selected call.
+    #[allow(clippy::too_many_arguments)] // The provisional inventory has one owner for each table it extends.
+    pub(super) fn declare_instance(
+        &mut self,
+        template: usize,
+        arguments: Vec<IncanType>,
+        source: usize,
+        line_starts: Arc<[i64]>,
+        source_text: &str,
+        (templates, constructors): (&BodyIrModule, &ConstructorIndex),
+        externals: &mut Vec<ExternalFunction>,
+        positions: &mut BTreeMap<Arc<str>, usize>,
+        pending: &mut Vec<PendingFrame>,
+    ) -> Result<(), String> {
+        if self
+            .instances
+            .applications
+            .get(&template)
+            .is_some_and(|applications| applications.iter().any(|admitted| admitted.as_ref() == arguments))
+        {
+            return Ok(());
+        }
+        let declaration = &self.context.bodies[template];
+        let arguments: Arc<[_]> = arguments.into();
+        let body = instantiate_declaration(declaration, &arguments, &[])?;
+        let file = &self.files[source];
+        retain_instance_carriers(
+            &self.program.constructors,
+            &self.context,
+            &mut self.intrinsics,
+            &body,
+            declaration,
+            file,
+            &self.program.recorded,
+            CheckedBodyRole::Callable,
+        )?;
+        let selection = self.instance_selection(&body, &arguments, source);
+        let mut placed = selection.declare(line_starts, &self.intrinsics).map_err(String::from)?;
+        let abi = InstanceSignature::new(templates, constructors, declaration, &arguments)?.place(
+            &self.program,
+            &self.context,
+            (declaration, &arguments),
+            &self.unions,
+            &self.intrinsics,
+        )?;
+        placed.include_instance_abi(abi);
+        let mut calls = placed.prologue_externals(&self.context, file);
+        calls.extend(selection.declare_selected_inputs(&self.intrinsics, CheckedBodyRole::Callable, &mut placed)?);
+        let runtime_inputs = self.runtime_inputs(&calls);
+        merge_externals(externals, calls)?;
+        let constructor = placed.has_generator_constructor().then(|| {
+            declare_generator_constructor(
                 &self.program.constructors,
                 &self.context,
-                &mut self.intrinsics,
                 &body,
-                declaration,
+                source_text,
                 file,
-                &self.program.recorded,
-                CheckedBodyRole::Callable,
-            )?;
-            let selection = self.instance_selection(&body, &arguments, source);
-            let mut placed = selection
-                .declare(locations[source].shared(), &self.intrinsics)
-                .map_err(String::from)?;
-            let abi = InstanceSignature::new(templates, constructors, declaration, &arguments)?.place(
-                &self.program,
-                &self.context,
-                (declaration, &arguments),
-                &self.unions,
                 &self.intrinsics,
-            )?;
-            placed.include_instance_abi(abi);
-            let mut calls = placed.prologue_externals(&self.context, file);
-            calls.extend(selection.declare_inputs(&self.intrinsics, CheckedBodyRole::Callable, &mut placed)?);
-            let runtime_inputs = self.runtime_inputs(&calls);
-            merge_externals(externals, calls)?;
-            let constructor = placed.has_generator_constructor().then(|| {
-                declare_generator_constructor(
-                    &self.program.constructors,
-                    &self.context,
-                    &body,
-                    &sources[source],
-                    file,
-                    &self.intrinsics,
-                )
-            });
-            let name = Arc::from(placed.native_owner());
-            self.instances
-                .applications
-                .entry(callable.template)
-                .or_default()
-                .push(Arc::clone(&arguments));
-            let helpers = placed.take_lifted_declarations();
-            let owner = pending.len();
-            let instance = ClosedInstanceFrame {
-                template,
-                arguments,
-                body,
-                declaration: placed,
-            };
+            )
+        });
+        let name = Arc::from(placed.native_owner());
+        self.instances
+            .applications
+            .entry(template)
+            .or_default()
+            .push(Arc::clone(&arguments));
+        let helpers = placed.take_lifted_declarations();
+        let owner = pending.len();
+        let instance = ClosedInstanceFrame {
+            template,
+            arguments,
+            body,
+            declaration: placed,
+        };
+        PendingFrame {
+            name,
+            source,
+            runtime_inputs,
+            declaration: Some(OrdinaryRecipe::Instance(Box::new(instance))),
+        }
+        .admit(positions, pending)?;
+        self.lifted.declare(owner, source, helpers, positions, pending)?;
+        if let Some(constructor) = constructor {
+            let constructor = constructor?;
             PendingFrame {
-                name,
+                name: Arc::from(constructor.name()),
                 source,
-                runtime_inputs,
-                declaration: Some(OrdinaryRecipe::Instance(Box::new(instance))),
+                runtime_inputs: Vec::new(),
+                declaration: Some(OrdinaryRecipe::GeneratorConstructor(Ok(constructor))),
             }
             .admit(positions, pending)?;
-            self.lifted.declare(owner, source, helpers, positions, pending)?;
-            if let Some(constructor) = constructor {
-                let constructor = constructor?;
-                PendingFrame {
-                    name: Arc::from(constructor.name()),
-                    source,
-                    runtime_inputs: Vec::new(),
-                    declaration: Some(OrdinaryRecipe::GeneratorConstructor(Ok(constructor))),
-                }
-                .admit(positions, pending)?;
-            }
         }
         Ok(())
     }
@@ -267,7 +301,7 @@ impl ClosedInstanceFrame {
         let file = selected.file;
         selected
             .with_declaration(&prepared.intrinsics, Ok(declaration))
-            .open(prepared.instances.demand(&body))?
+            .open(prepared.instances.demand(template))?
             .lower()
             .map_err(|refusal| refusal.in_frame(&body.name, file))
     }

@@ -1,20 +1,26 @@
-//! Issue checked declarations for the lazy bodies selected by native static guards.
+//! Issue checked declarations for lazy methods selected by retained call sites.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::ExternalFunction;
+use incan_semantics_core::body_ir::BodyIrModule;
+
+use crate::native_type_identity::ConstructorIndex;
 
 use super::{FrameAddress, OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames, SourcePositions};
 use crate::classes::body_module_identity;
 use crate::frame_instances::merge_externals;
 
 impl PreparedOrdinaryFrames {
-    /// Follow the declarations' guarded calls in owning frame order, offering each selected method to rustc once.
-    pub(super) fn declare_guarded_methods(
+    /// Follow ordinary and guarded call declarations in owning frame order, issuing each method instance once.
+    #[allow(clippy::too_many_arguments)] // Publish into the same provisional frame and linkage inventories.
+    pub(super) fn declare_required_methods(
         &mut self,
         owners: &[String],
         locations: &[SourcePositions<'_>],
+        sources: &[String],
+        templates: (&BodyIrModule, &ConstructorIndex),
         externals: &mut Vec<ExternalFunction>,
         positions: &mut BTreeMap<Arc<str>, usize>,
         pending: &mut Vec<PendingFrame>,
@@ -28,19 +34,34 @@ impl PreparedOrdinaryFrames {
                 Some(OrdinaryRecipe::Instance(instance)) => instance.declaration.take_required_methods(),
                 _ => Vec::new(),
             };
-            for position in requested {
-                if !issued.insert(position) {
-                    continue;
-                }
+            for request in requested {
+                let position = request.position;
                 let body = self
                     .context
                     .bodies
                     .get(position)
-                    .ok_or("checked guard lost its selected method body")?;
+                    .ok_or("checked call lost its selected method body")?;
                 let owner = body_module_identity(body)?;
                 let &source = provenance
                     .get(owner.as_str())
-                    .ok_or("checked guarded method has no retained source provenance")?;
+                    .ok_or("checked method has no retained source provenance")?;
+                if !request.arguments.is_empty() {
+                    self.declare_instance(
+                        position,
+                        request.arguments,
+                        source,
+                        locations[source].shared(),
+                        &sources[source],
+                        templates,
+                        externals,
+                        positions,
+                        pending,
+                    )?;
+                    continue;
+                }
+                if !issued.insert(position) {
+                    continue;
+                }
                 let address = FrameAddress::Callable(position);
                 let selected = self.frame(address, source)?;
                 let mut declaration = selected

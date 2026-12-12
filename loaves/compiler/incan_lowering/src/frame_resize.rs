@@ -40,6 +40,7 @@ pub(crate) fn checked_resize(
         target: method.canonical.as_ref()?.clone(),
         arguments: vec![IncanType::Primitive(source)],
         receiver: None,
+        trait_arguments: None,
         result: Some(whole_slot(destination?)?),
         operands: checked_operand(0, receiver).into_iter().collect(),
         defaults: Vec::new(),
