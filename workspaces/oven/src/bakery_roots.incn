@@ -8,6 +8,7 @@ from bakery_selection_roots import native_selection_roots
 from bakery_views import layout_identity
 from editor_view_owners import retire_unowned_editors
 from files import make_directory, read
+from graph_bindings import retire_graph_bindings, write_graph_bindings
 from observation import trace
 from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
 from pub::incan_platform.error_text import io_result
@@ -95,15 +96,17 @@ def expire_unregistered(store: Path, installed: list[Path] = []) -> Result[Expir
     """
     Tombstone the units no live root reaches and then retire orphaned project markers.
 
-    Order against registrations and lease enrollment. Payloads, including those handed out
+    Order against registrations, lease enrollment and selector publication. Payloads, including those handed out
     by a still-leased old store snapshot, are reclaimed separately by the substrate's existing collector.
     """
+    graph_writes = write_graph_bindings(store)?
     guard = registration_lock(store)?
     mut order = PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(store))).map_err(store_failure)?
     registrations = read_registrations(store)?
     current = order.home().map_err(store_failure)?
     facts = snapshot_facts(current)?
     expired = expiring(store, current, facts, registrations, installed)?
+    retire_graph_bindings(store, facts, expired)?
     remove_expired_records(order, current, expired)?
     for project in registrations.orphaned:
         remove_dir_all(project.0).map_err((error) => str(error))?

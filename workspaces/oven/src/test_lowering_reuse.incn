@@ -1,0 +1,292 @@
+"""Exercise lowering reuse across unrelated edits and concurrent requests."""
+
+from rust::std::process import Child, Command, Stdio
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from files import json_text, parse_json, read_bytes, write
+from json_fields import required_text
+from engine_protocol_fixtures import json_text_is
+from generic_position_controls import generic_source, verify_generic_main_position_controls
+from lowering_record_fixtures import (
+    attempt_trace,
+    command_proof,
+    lowering_attempts,
+    lowering_example_run,
+    proof_count,
+    stop_example_engine,
+    verify_generic_runtime_batches,
+)
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
+from rust_target import decoded
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_unrelated_edit_rechecks_no_generic_body() -> Result[None, str]:
+    """Prove a neighboring edit re-plans only its own body, then compare pure and semantic main edits."""
+    edited, cold = unrelated_edit_reports("generic", generic_source("0"), "1\na\n42", "1\na\n43")?
+    diagnostic = json_text(edited)?
+    assert proof_count(edited, "body_evaluations")? == 1, diagnostic
+    assert proof_count(edited, "body_ir_evaluations")? == 1, diagnostic
+    assert proof_count(edited, "plan_function_evaluations")? == 1, diagnostic
+    # `main`, both `pick` instances and the runtime Loaf's list and copy instances they request: every other function.
+    planned = proof_count(cold, "plan_function_evaluations")?
+    assert proof_count(edited, "plan_function_reuses")? == planned - 1, diagnostic
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    return verify_generic_main_position_controls(binary, generic_source("0"))
+
+
+pub def test_unrelated_edit_reuses_runtime_list_instances() -> Result[None, str]:
+    """A list program keeps its runtime roots and products, and an unrelated edit lowers in one attempt."""
+    edited, cold = unrelated_edit_reports("lists", list_source(), "4\nb\n4\n42", "4\nb\n4\n43", count_attempts=true)?
+    diagnostic = json_text(edited)?
+    assert proof_count(cold, "native_interface_evaluations")? == 1, json_text(cold)?
+    assert proof_count(edited, "body_evaluations")? == 1, diagnostic
+    assert proof_count(edited, "plan_function_evaluations")? == 1, diagnostic
+    planned = proof_count(cold, "plan_function_evaluations")?
+    assert proof_count(edited, "plan_function_reuses")? == planned - 1, diagnostic
+    assert proof_count(edited, "native_interface_evaluations")? == 1, diagnostic
+    return verify_generic_runtime_batches()
+
+
+def unrelated_edit_reports(
+    name: str, text: str, before: str, after: str, count_attempts: bool = false,
+) -> Result[tuple[JsonValue, JsonValue], str]:
+    """
+    Build `text`, then its `unrelated` edit in the same store, then the edited source in a fresh store.
+
+    Return the warm edit's report and the fresh build's; the warm plan and executable must equal the fresh ones.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = root.joinpath(f"{name}.incn")
+    warm_store = root.joinpath("warm-store")
+    mut warm_trace: Option[Path] = None
+    mut cold_trace: Option[Path] = None
+    if count_attempts:
+        warm_trace = Some(attempt_trace(root, "warm-trace")?)
+        cold_trace = Some(attempt_trace(root, "cold-trace")?)
+    write(source, text)?
+    _ = lowering_example_run(binary, source, warm_store, before, trace=warm_trace)?
+    previous = lowering_attempts(warm_trace)?
+    write(source, text.replace("value + 1", "value + 2"))?
+    edited = lowering_example_run(binary, source, warm_store, after, trace=warm_trace)?
+    warm_attempts = lowering_attempts(warm_trace)? - previous
+    binary_path = f"target/incan/release/bin/{name}"
+    plan = read_bytes(root.joinpath("native.plan"))?
+    executable = read_bytes(root.joinpath(binary_path))?
+    stop_example_engine(binary, warm_store)?
+    io_result(root.joinpath("target").remove_tree())?
+    cold_store = root.joinpath("cold-store")
+    cold = lowering_example_run(binary, source, cold_store, after, trace=cold_trace)?
+    cold_plan = read_bytes(root.joinpath("native.plan"))?
+    cold_executable = read_bytes(root.joinpath(binary_path))?
+    stop_example_engine(binary, cold_store)?
+    assert plan == cold_plan, f"warm and cold plans differ after the unrelated edit of {name}"
+    assert executable == cold_executable, f"warm and cold executables differ after the unrelated edit of {name}"
+    if count_attempts:
+        cold_attempts = lowering_attempts(cold_trace)?
+        assert cold_attempts == 2, f"independently cold lowering attempts: {cold_attempts}"
+        assert warm_attempts == 1, f"steady lowering attempts: {warm_attempts}"
+        removed = text.replace(utf8_demand(), "").replace("value + 1", "value + 2")
+        _ = compare_runtime_demand_edit(binary, source, warm_store, removed, "4\nb\n43", "removed")?
+        added = text.replace("value + 1", "value + 3")
+        attempts = compare_runtime_demand_edit(binary, source, warm_store, added, "4\nb\n4\n44", "added")?
+        assert attempts == 2, f"new runtime demand lowering attempts: {attempts}"
+    return Ok((edited, cold))
+
+
+def compare_runtime_demand_edit(
+    binary: str, source: Path, store: Path, text: str, output: str, label: str,
+) -> Result[int, str]:
+    """An edit that changes the runtime closure must publish the fresh plan and executable."""
+    root = source.parent()
+    trace = Some(attempt_trace(root, label + "-trace")?)
+    plan = root.joinpath("native.plan")
+    native = root.joinpath("target/incan/release/bin/lists")
+    write(source, text)?
+    _ = lowering_example_run(binary, source, store, output, trace=trace)?
+    warm_plan = read_bytes(plan)?
+    warm_native = read_bytes(native)?
+    stop_example_engine(binary, store)?
+    io_result(root.joinpath("target").remove_tree())?
+    fresh = root.joinpath(label + "-store")
+    _ = lowering_example_run(binary, source, fresh, output)?
+    stop_example_engine(binary, fresh)?
+    assert warm_plan == read_bytes(plan)?, label
+    assert warm_native == read_bytes(native)?, label
+    return lowering_attempts(trace)
+
+
+def utf8_demand() -> str:
+    """An implicit lowering-time demand for the standard primitive's UTF-8 encoder."""
+    return "    println(len(\"text\".encode(\"utf-8\")))\n"
+
+
+def list_source() -> str:
+    """List instances and an implicit UTF-8 encoder demand beside one unrelated function."""
+    unrelated = "def unrelated(value: int) -> int:\n    return value + 1\n\n\n"
+    lists = "    mut items = [1, 2, 3]\n    items.append(4)\n    names = [\"a\", \"b\"]\n"
+    entry = "def main() -> None:\n" + lists + "    println(items[3])\n    println(names[1])\n" + utf8_demand()
+    return unrelated + entry + "    println(unrelated(41))\n"
+
+
+pub def test_concurrent_identical_requests_bake_once() -> Result[None, str]:
+    """
+    Requests for one unit settle in order and share its evaluation and bake.
+    Requests for different units on the same engine never wait for each other's order. Whether they also settle at the
+    same time is for the engine's budget to decide: on a host with little memory it admits one activation at a time.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = concurrent_fixture(root, "shared", "21")?
+    store = root.joinpath("store")
+    trace = root.joinpath("trace")
+    io_result(trace.mkdir(true, true))?
+    shared = shared_unit_runs(binary, source, store, trace)
+    distinct = distinct_unit_runs(binary, root, store, trace)
+    stop_example_engine(binary, store)?
+    shared?
+    # The engine has written every wait it traced once it has stopped.
+    return distinct_unit_waits(trace, distinct?)
+
+
+def shared_unit_runs(binary: str, source: Path, store: Path, trace: Path) -> Result[None, str]:
+    """Prove the four callers share one bake and never settle the same unit simultaneously."""
+    first = started_run(binary, source, store, trace)?
+    second = started_run(binary, source, store, trace)?
+    third = started_run(binary, source, store, trace)?
+    fourth = started_run(binary, source, store, trace)?
+    first_output = first.wait_with_output().map_err((error) => str(error))?
+    second_output = second.wait_with_output().map_err((error) => str(error))?
+    third_output = third.wait_with_output().map_err((error) => str(error))?
+    fourth_output = fourth.wait_with_output().map_err((error) => str(error))?
+    reports = [
+        finished_run(first_output.status.success(), first_output.stdout, first_output.stderr)?,
+        finished_run(second_output.status.success(), second_output.stdout, second_output.stderr)?,
+        finished_run(third_output.status.success(), third_output.stdout, third_output.stderr)?,
+        finished_run(fourth_output.status.success(), fourth_output.stdout, fourth_output.stderr)?,
+    ]
+    mut evaluations = 0
+    mut bakes = 0
+    for report in reports:
+        evaluations += proof_count(report, "unit_evaluations")?
+        bakes += proof_count(report, "native_bakes")?
+    assert evaluations == 1, f"four concurrent requests evaluated the unit {evaluations} times"
+    assert bakes == 1, f"four concurrent requests baked the unit {bakes} times"
+    spans = unit_spans(trace)?
+    assert len(spans) == 4, f"expected four shared-unit spans, found {len(spans)}"
+    for index in range(1, len(spans)):
+        assert spans[index - 1].end <= spans[index].start, "requests for one unit overlapped"
+    return Ok(None)
+
+
+def distinct_unit_runs(binary: str, root: Path, store: Path, trace: Path) -> Result[int, str]:
+    """
+    Settle two different units on the engine and store that settled the shared one, and return when the shared unit's
+    last settlement ended: any wait the engine traces after it belongs to their requests.
+    """
+    first_source = concurrent_fixture(root, "first", "20 + 1")?
+    second_source = concurrent_fixture(root, "second", "23 - 2")?
+    shared_end = max([0] + [span.end for span in unit_spans(trace)?])
+    first = started_run(binary, first_source, store, trace)?
+    second = started_run(binary, second_source, store, trace)?
+    first_output = first.wait_with_output().map_err((error) => str(error))?
+    second_output = second.wait_with_output().map_err((error) => str(error))?
+    _ = finished_run(first_output.status.success(), first_output.stdout, first_output.stderr)?
+    _ = finished_run(second_output.status.success(), second_output.stdout, second_output.stderr)?
+    spans = unit_spans(trace)?
+    assert len(spans) == 6, f"expected two additional unit spans, found {len(spans) - 4}"
+    return Ok(shared_end)
+
+
+def distinct_unit_waits(trace: Path, after: int) -> Result[None, str]:
+    """
+    Prove neither request for a different unit waited for the other's order: each wait the engine traced after `after`
+    names a resource it lacked, never `ordering`. The shared unit's requests settle in order, so they waited for it
+    first; a trace without those waits shows none of the waits this reads, and the proof fails rather than pass on it.
+    """
+    mut shared: list[str] = []
+    mut ordered: list[str] = []
+    for entry in io_result(trace.iterdir())?:
+        if not entry.name().startswith("engine-oven-"):
+            continue
+        for line in io_result(entry.read_text("utf-8", "strict"))?.split("\n"):
+            if line == "":
+                continue
+            row = parse_json(line)?
+            if not json_text_is(row, "operation", "reason"):
+                continue
+            key = required_text(row, "key")?
+            if "engine waiting:" in key and "reason=ordering" in key:
+                if proof_count(row, "start_ns")? <= after:
+                    shared.append(key)
+                else:
+                    ordered.append(key)
+    assert len(shared) > 0, "the trace holds no wait of the shared unit's requests for each other's order"
+    assert len(ordered) == 0, f"requests for different units waited for each other's order: {ordered}"
+    return Ok(None)
+
+
+def concurrent_fixture(root: Path, name: str, argument: str) -> Result[Path, str]:
+    """Write a standalone unit whose capture cannot pick up any of the other test units."""
+    directory = root.joinpath(name)
+    io_result(directory.mkdir(true, true))?
+    source = directory.joinpath(f"{name}.incn")
+    write(
+        source,
+        f"def twice(value: int) -> int:\n    return value * 2\n\n\ndef main() -> None:\n    println(twice({argument}))\n",
+    )?
+    return Ok(source)
+
+
+model SettlementSpan:
+    """One measured settlement interval on the host clock."""
+
+    start: int
+    end: int
+
+
+def unit_spans(trace: Path) -> Result[list[SettlementSpan], str]:
+    """Read Oven settlement intervals in raw host-clock order, across all trace writers."""
+    mut spans: dict[int, int] = {}
+    for entry in io_result(trace.iterdir())?:
+        if not entry.name().startswith("engine-oven-"):
+            continue
+        for line in io_result(entry.read_text("utf-8", "strict"))?.split("\n"):
+            if line == "":
+                continue
+            row = parse_json(line)?
+            if json_text_is(row, "operation", "engine_unit"):
+                spans[proof_count(row, "start_ns")?] = proof_count(row, "end_ns")?
+    return Ok([SettlementSpan(start=start, end=spans[start]) for start in sorted([start for start in spans.keys()])])
+
+
+def started_run(binary: str, source: Path, store: Path, trace: Path) -> Result[Child, str]:
+    """Start one records-engine run of `source` against `store`, collecting its report and output."""
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).args(["--profile", "release", "--engine-report"])
+    command.env("INCAN_BAKERY", store.0)
+    command.env("INCAN_ENGINE_TRACE", trace.0).env("INCAN_JOBS", "2")
+    command.stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
+    return command.spawn().map_err((error) => f"cannot start {binary}: {error}")
+
+
+def finished_run(succeeded: bool, stdout: bytes, stderr: bytes) -> Result[JsonValue, str]:
+    """Require one concurrent run's success, its program output and silence, then return its proof report."""
+    text = decoded(stdout)
+    errors = decoded(stderr)
+    if not succeeded or not text.endswith("42\n") or errors != "":
+        return Err(f"concurrent run: stdout={text} stderr={errors}")
+    return command_proof(stdout)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

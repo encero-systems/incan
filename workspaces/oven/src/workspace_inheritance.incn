@@ -13,6 +13,7 @@ from pub::incan_platform.path_components import names_current_directory
 from files import read
 from manifest_errors import IntakeError, IntakeErrorKind
 from manifest_fields import string_list, table, text
+from overlay_location import OverlayLocation, overlay_location
 
 
 pub model InheritedDependency:
@@ -244,6 +245,16 @@ pub def root_members(root: Path) -> Result[Option[WorkspaceMembers], IntakeError
             return Ok(None)
 
 
+pub def project_placement(root: Path) -> Result[tuple[Path, Option[OverlayLocation]], IntakeError]:
+    """A project's original directory and any editor placement needed to read its overlay sources."""
+    location = overlay_location(root).map_err(
+        (error) => refused(root.joinpath("loaf.toml").0, [], IntakeErrorKind.Invalid, error),
+    )?
+    if let Some(overlay) = location:
+        return Ok((overlay.original_path(root), location))
+    return Ok((root, location))
+
+
 def shared_entry(
     workspace: Dict[str, TomlValue], alias: str, root_manifest: str,
 ) -> Result[Option[TomlValue], IntakeError]:
@@ -265,11 +276,12 @@ def members(workspace: Dict[str, TomlValue], root_manifest: str) -> Result[list[
 
 
 def absolute_directory(manifest: str) -> Result[Path, IntakeError]:
-    """The directory of a manifest path, made absolute against the working directory."""
+    """The manifest's original directory, made absolute against the working directory."""
     absolute = Path(manifest)
         .absolute()
         .map_err((error) => refused(manifest, [], IntakeErrorKind.Missing, f"cannot {error.message()}"))?
-    return Ok(absolute.parent())
+    directory, _ = project_placement(absolute.parent())?
+    return Ok(directory)
 
 
 def joined(directory: str, path: str) -> str:
