@@ -18,6 +18,7 @@ pub def read_unit(value: JsonValue) -> Result[UnitDescription, str]:
             project_root=required_text(value, "project_root")?,
             source_root=required_text(value, "source_root")?,
             package=required_text(value, "package")?,
+            standalone_script=optional_flag(value, "standalone_script")?,
             registry_id=optional_text(value, "registry_id")?,
             version=required_text(value, "version")?,
             profile=required_text(value, "profile")?,

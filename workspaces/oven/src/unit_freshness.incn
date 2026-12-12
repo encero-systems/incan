@@ -469,6 +469,8 @@ pub def description_digest(unit: UnitDescription, producers: bool = true) -> Res
     mut record_identity: list[str] = []
     if let Some(registry) = unit.registry_id:
         record_identity.append(f"registry-id={registry}")
+    if unit.standalone_script:
+        record_identity.append("standalone-script")
     # A project's shared library is checked as a program, and a test unit linking it reads its imports through it;
     # the modules it leaves out are source inputs. A unit with neither keeps the identity it had before them.
     if let Some(library) = unit.project_library:

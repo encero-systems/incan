@@ -1,0 +1,13 @@
+# behavior: A checked borrow of an installed facade model links the facade's native artifact
+# expect-stdout:
+#   value
+
+from rust::std::rc import Rc
+
+from pub::incan_platform.store.codec import EXPECT_ANY, KIND_VALUE, Write
+from reader import key
+
+
+def main() -> None:
+    write = Rc.new(Write(key="value", kind=KIND_VALUE, value=b"", expect=EXPECT_ANY))
+    println(key(write.as_ref()))

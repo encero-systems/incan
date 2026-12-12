@@ -1,0 +1,6 @@
+from pub::incan_platform.store.codec import Write
+
+
+pub def key(write: Borrowed[Write]) -> str:
+    """Read the key from the published platform write."""
+    return write.key

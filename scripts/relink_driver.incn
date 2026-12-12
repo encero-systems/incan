@@ -344,7 +344,7 @@ def publish_relink_providers(context: NativeContext, seed: Path, seed_version: s
     publish_support(context, support)?
     require_unique_runtime_root(context)?
     profiles = standard_profiles(StandardGeneration.SourceClosure)
-    return build_standard_packages(context, support, "relink-bootstrap-", profiles)
+    return build_standard_packages(context, support, "relink-bootstrap-", profiles, bootstrap=true)
 
 
 def compile_relink(
