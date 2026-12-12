@@ -6,10 +6,15 @@ owner enforces and end in one typed terminal.
 from rust::std::cell import RefCell
 from rust::std::io import Error
 from rust::std::os::unix::process import CommandExt, ExitStatusExt
-from rust::std::process import Child, Command, ExitStatus
+from rust::std::process import Child, Command, ExitStatus, Output
 from rust::std::rc import Rc
 from rust::std::time import Instant
-from rust::incan_platform_clock import kill_process_group, retain_child as native_retain, spawn_unmasked as native_spawn
+from rust::incan_platform_clock import (
+    contained_compiler,
+    kill_process_group,
+    retain_child as native_retain,
+    spawn_unmasked as native_spawn,
+)
 from rust::libc import (
     SIGABRT,
     SIGALRM,
@@ -17,10 +22,10 @@ from rust::libc import (
     SIGCHLD,
     SIGCONT,
     SIGFPE,
-    SIGHUP,
     SIGILL,
-    SIGINT,
     SIGIO,
+    SIGHUP,
+    SIGINT,
     SIGKILL,
     SIGPIPE,
     SIGPROF,
@@ -42,6 +47,8 @@ from rust::libc import (
     SIGXFSZ,
 )
 from crate.probes import TreeUsage, process_tree_usage
+
+pub from rust::incan_platform_clock import CompilerPipe
 
 # The signal an owner's kill sends, as a killed child's status reports it.
 const KILL_SIGNAL: int = 9
@@ -252,6 +259,13 @@ pub def retain_child(child: Child) -> Result[None, str]:
 pub def spawn_unmasked(mut command: BorrowedMut[Command]) -> Result[Child, Error]:
     """Start this child with an empty signal mask even if the calling thread blocks signals."""
     return native_spawn(command)
+
+
+pub def capture_contained(
+    mut command: BorrowedMut[Command], read: list[str], directories: list[str], write: list[str], execute: list[str],
+) -> Result[tuple[u32, Output, list[str]], Error]:
+    """Collect a contained child and the denied paths the OS can attribute to its own execution domain."""
+    return contained_compiler(command, read, directories, write, execute)
 
 
 pub def terminal_from_status(status: ExitStatus) -> ChildTerminal:

@@ -1,0 +1,12 @@
+def numbers() -> Generator[int]:
+    yield 1
+
+
+def pick(streams: dict[str, Generator[int]], key: str) -> Option[Generator[int]]:
+    return streams.get(key)
+
+
+def main() -> None:
+    streams: dict[str, Generator[int]] = {"a": numbers()}
+    found = pick(streams, "a")
+    println(found is None)

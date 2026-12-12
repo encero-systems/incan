@@ -103,6 +103,9 @@ impl MixedCompiler {
             environment: inputs.source.environment,
             extern_names: inputs.externs.iter().map(|(name, _)| name.clone()).collect(),
             graph: inputs.source.graph.or_else(|| {
+                if inputs.source.analysis_only {
+                    return None;
+                }
                 inputs
                     .output
                     .file_name()

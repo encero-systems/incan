@@ -1,0 +1,20 @@
+class Counter:
+    pub value: int
+
+
+def grow(mut counter: Counter, by: int) -> int:
+    counter.value += by
+    return counter.value
+
+
+def apply(step: Callable[(mut Counter, int) -> int], mut counter: Counter) -> int:
+    println(step(counter, 2))
+    return step(counter, 3)
+
+
+def main() -> None:
+    mut counter = Counter(value=1)
+    println(apply(grow, counter))
+    println(counter.value)
+    println(apply((c, by) => c.value + by, counter))
+    println(counter.value)

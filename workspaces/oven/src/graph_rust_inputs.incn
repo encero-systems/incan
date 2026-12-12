@@ -3,6 +3,9 @@
 from rust::std::process import Command
 from std.fs import Path
 from bakery import bakery, fact_file, find, lookup
+from driver_command import driver_command
+from rust_macro_compiler import capture_rust_compiler
+from rust_target import decoded
 from files import make_directory, read
 from home import home
 from graph_exports import exported
@@ -19,6 +22,7 @@ pub def prior_export(
     environment: Dict[str, str],
     toolchain: Toolchain,
     compiler: str,
+    source_root: str,
 ) -> Result[Option[Path], str]:
     """
     Reconcile the previous export's portable dep-info in this project before selecting any graph.
@@ -31,7 +35,9 @@ pub def prior_export(
         if let Some(fact) = find(store, identity)?:
             if let Some(evidence) = fact_file(store, fact, "inputs.d"):
                 directory = observations_directory(project)?
-                match library_key(project, directory, evidence, arguments, environment, [], toolchain, compiler):
+                match library_key(
+                    project, directory, evidence, arguments, environment, [], toolchain, compiler, source_root=source_root,
+                ):
                     Err(_) => pass
                     Ok(key) =>
                         if key.refusal == "":
@@ -59,20 +65,39 @@ pub def discover(
     environment: Dict[str, str],
     unstable: bool,
     toolchain: Toolchain,
+    source_root: str,
+    incan_declarations: list[str] = [],
+    extra_reads: list[str] = [],
+    extra_directories: list[str] = [],
 ) -> Result[bool, str]:
     """Obtain rustc's real dep-info before naming an export; a normal refusal still receives its graph diagnostic."""
-    mut command = Command.new(rust_compiler(toolchain))
+    mut program = rust_compiler(toolchain)
+    mut command = Command.new(program)
+    if source_root != "":
+        program = toolchain.driver
+        command = driver_command(toolchain, rust_request=true)?
+        command.args(["--rust-scoped", project.0, source_root])
+        if len(incan_declarations) > 0:
+            command.args(["--incan-mixed-declarations"] + incan_declarations)
     command.env_remove("RUSTC_BOOTSTRAP")
     if unstable:
         command.env("RUSTC_BOOTSTRAP", "1")
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
-    for argument in dependency_arguments(arguments, directory.joinpath("inputs.d")) + ["--sysroot", toolchain.sysroot]:
-        command.arg(argument)
-    result = command.output().map_err((error) => str(error))?
-    if result.status.code() is None:
-        return Err(f"Rust graph dependency discovery of {project.0} was interrupted")
-    return Ok(result.status.success())
+    invocation = dependency_arguments(arguments, directory.joinpath("inputs.d")) + ["--sysroot", toolchain.sysroot]
+    command.args(invocation)
+    mut settings = environment.clone()
+    if unstable:
+        settings["RUSTC_BOOTSTRAP"] = "1"
+    result = capture_rust_compiler(
+        command, program, invocation, settings, project.0, Some(toolchain), extra_reads=extra_reads,
+        extra_directories=extra_directories,
+    )?
+    if not result.exited():
+        return Err(f"Rust graph dependency discovery of {project.0} was interrupted ({result.terminal.describe()})")
+    if len(incan_declarations) > 0 and not result.terminal.succeeded():
+        return Err(decoded(result.stderr))
+    return Ok(result.terminal.succeeded())
 
 
 pub def portable_dependencies(project: Path, dependencies: Path) -> Result[bool, str]:
@@ -96,6 +121,7 @@ pub def observed_key(
     environment: Dict[str, str],
     toolchain: Toolchain,
     compiler: str,
+    source_root: str,
 ) -> Result[Key, str]:
     """Use the native producer's existing identity boundary for source, invocation, externs and observed environment."""
     return library_key(
@@ -107,6 +133,7 @@ pub def observed_key(
         [],
         toolchain,
         compiler,
+        source_root=source_root,
     )
 
 

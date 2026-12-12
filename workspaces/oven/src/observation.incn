@@ -556,6 +556,10 @@ pub model Ledger:
                     pending.append(directory.joinpath(name))
         return Ok(sorted(found))
 
+    pub def source_directories(self) -> list[str]:
+        """Return the directory listings already selected while reconciling source membership."""
+        return sorted([path for path in self.directories.keys()])
+
     def listing(mut self, directory: Path) -> Result[DirectoryEntry, str]:
         """
         A directory's file and directory names, reused only while its proven stamp matches.
