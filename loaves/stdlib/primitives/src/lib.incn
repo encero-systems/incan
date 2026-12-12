@@ -49,6 +49,8 @@ import primitives.crumb.encoding_index
 import primitives.crumb.scalar_read
 import primitives.crumb.typed_cells
 import primitives.crumb.typed_rows
+import primitives.crumb.typed_schema
+import primitives.crumb.typed_value
 import primitives.crumb.typed_columns
 import primitives.crumb.cell_read
 import primitives.crumb.row_projection

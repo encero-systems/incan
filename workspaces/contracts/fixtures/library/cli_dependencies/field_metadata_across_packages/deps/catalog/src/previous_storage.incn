@@ -1,0 +1,5 @@
+pub model VersionedRow:
+    """Earlier declaration of the row and its former private default."""
+
+    private_label: str = "previous"
+    pub name: str

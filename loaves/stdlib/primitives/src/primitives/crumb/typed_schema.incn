@@ -1,0 +1,163 @@
+"""Checked field descriptions and compatibility plans for typed Crumb readers."""
+
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from crate.primitives.crumb.admission import AdmissionError, FieldPlan, RecordShape, allows_absence, plan_adaptation
+from crate.primitives.crumb.budget import Budget
+from crate.primitives.crumb.descriptions import Description, StoredDescription
+from crate.primitives.crumb.errors import CrumbError, CrumbFailure
+from crate.primitives.crumb.identity import closed_selector
+from crate.primitives.crumb.metadata_values import charge_copy
+from crate.primitives.crumb.selectors import parse_type
+from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, TypeNode
+from crate.primitives.hex import hexlify
+from crate.primitives.reflection import FieldInfo, ShapeInfo
+from crate.primitives.text import copy_frozen_bytes
+
+
+pub type FieldPlans = Rc[dict[str, FieldPlan]]
+
+const MAX_PLANNED_BYTES: int = 67108864
+const MAX_PLANNED_ELEMENTS: int = 1048576
+
+
+model PlannedShape:
+    """One exact descriptor pair and its immutable mapping for the unsealed row profile."""
+
+    pub written: Description
+    pub requested: ShapeInfo
+    pub fields: FieldPlans
+
+
+model CompatibilityState:
+    """The exact admitted pairs and their accumulated retention charges."""
+
+    pub entries: dict[str, list[PlannedShape]] = {}
+    pub bytes: int = 0
+    pub elements: int = 0
+
+
+pub class RowCompatibility:
+    """Keep row compatibility evidence for the lifetime of an encoded reader or snapshot."""
+
+    plans: Rc[RefCell[CompatibilityState]]
+
+    @staticmethod
+    pub def create() -> Self:
+        """Start without any admitted descriptor pairs."""
+        return RowCompatibility(plans=Rc.new(RefCell.new(CompatibilityState())))
+
+    pub def prepare(
+        self, written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo], mut budget: Budget,
+    ) -> Result[FieldPlans, CrumbError]:
+        """Resolve one pair by digest and verify exact metadata before reusing its field map."""
+        mut known = self.plans.replace(CompatibilityState())
+        result = prepare_known(known, written, shape, budget)
+        _ = self.plans.replace(known)
+        return result
+
+
+def prepare_known(
+    mut known: CompatibilityState, written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo],
+    mut budget: Budget,
+) -> Result[FieldPlans, CrumbError]:
+    """Reuse a verified mapping or keep one newly admitted pair in the caller's cache."""
+    digest = hexlify(written.digest)
+    if digest in known.entries:
+        for entry in known.entries[digest]:
+            if entry.written.metadata == written.source.metadata and same_reader(entry.requested, shape):
+                return Ok(entry.fields.clone())
+    bytes_before, elements_before = budget.codec_allowance()
+    charge_copy(written.source.metadata, budget)?
+    fields = prepare_fields(written, shape, budget)?
+    bytes_left, elements_left = budget.codec_allowance()
+    bytes = bytes_before - bytes_left
+    elements = elements_before - elements_left
+    if bytes > MAX_PLANNED_BYTES - known.bytes or elements > MAX_PLANNED_ELEMENTS - known.elements:
+        return Err(CrumbError.limit("row compatibility cache"))
+    entry = PlannedShape(written=written.source, requested=shape, fields=fields.clone())
+    if digest not in known.entries:
+        known.entries[digest] = []
+    known.entries[digest].append(entry)
+    known.bytes += bytes
+    known.elements += elements
+    return Ok(fields)
+
+
+def same_reader(left: Borrowed[ShapeInfo], right: Borrowed[ShapeInfo]) -> bool:
+    """Compare all requested facts used in stored field compatibility."""
+    return left.identity == right.identity and left.selector == right.selector and left.fields == right.fields
+
+
+pub def prepare_fields(
+    written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo], mut budget: Budget,
+) -> Result[FieldPlans, CrumbError]:
+    """Plan one complete admitted record shape without inspecting any of its row values."""
+    if written.kind != NominalKind.Record or model_key(shape, budget)? != written.key:
+        return Err(CrumbError(
+            kind=CrumbFailure.ModelIdentityMismatch, detail="requested selector differs from stored selector",
+        ))
+    mut requested: list[FieldShape] = []
+    for field in shape.fields:
+        requested.append(describe_field(field, budget)?)
+    plans = adaptation(written, RecordShape(nominal=written.key, fields=requested), budget)?
+    return Ok(Rc.new({hexlify(plan.requested.identity): plan for plan in plans}))
+
+
+pub def model_key(shape: Borrowed[ShapeInfo], mut budget: Budget) -> Result[bytes, CrumbError]:
+    """Resolve a complete closed Crumb key and check its declared model identity."""
+    detail = match shape.identity_absence:
+        Some(cause) => str(cause)
+        None => "the shape supplies no closed model selector"
+    identity = match shape.identity:
+        Some(identity) => identity
+        None => return Err(CrumbError(kind=CrumbFailure.MissingModelIdentity, detail=detail))
+    spelling = match shape.selector:
+        Some(spelling) => spelling
+        None => return Err(CrumbError(kind=CrumbFailure.MissingModelIdentity, detail=detail))
+    node = parse_type(str(spelling), budget)?
+    match node:
+        TypeNode.Nominal(NominalKind.Record, _, Some(selected), _) =>
+            if selected != copy_frozen_bytes(identity):
+                return Err(CrumbError.invalid_input("model selector identity"))
+        _ => return Err(CrumbError.invalid_input("model selector"))
+    return closed_selector(node, budget)
+
+
+pub def describe_field(info: FieldInfo, mut budget: Budget) -> Result[FieldShape, CrumbError]:
+    """Build the reader's field contract from checked identity and declared type."""
+    spelling = match info.stored_type:
+        Some(value) => str(value)
+        None => return Err(CrumbError.invalid_input("field has no stored type " + str(info.name)))
+    kind = parse_type(spelling, budget)?
+    mut absent = AbsentPolicy.Required
+    match kind:
+        TypeNode.Container(ContainerKind.Option, _) => absent = AbsentPolicy.NoneValue
+        _ =>
+            if info.default_is_empty and allows_absence(kind, AbsentPolicy.Empty):
+                absent = AbsentPolicy.Empty
+    return Ok(FieldShape(
+        identity=copy_frozen_bytes(info.identity),
+        storage_type=kind,
+        canonical=info.canonical,
+        absent=absent,
+        name=str(info.name),
+        renamed_from=[str(name) for name in info.renamed_from],
+    ))
+
+
+pub def adaptation(
+    written: Borrowed[StoredDescription],
+    requested: RecordShape,
+    mut budget: Budget,
+) -> Result[list[FieldPlan], CrumbError]:
+    """Reuse Crumb's structural rules for two checked record descriptors."""
+    prior = RecordShape(nominal=written.key, fields=[field.shape for field in written.fields])
+    return plan_adaptation(prior, requested, budget).map_err(admission_error)
+
+
+def admission_error(error: AdmissionError) -> CrumbError:
+    """Preserve the typed limit failure and identify the field on schema refusal."""
+    match error.cause:
+        Some(cause) => return cause
+        None => return CrumbError.invalid_input(error.message())
