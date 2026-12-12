@@ -1,0 +1,109 @@
+"""Stable JSON and Crumb metadata encodings for record source progress."""
+
+from crate.json import JsonError, JsonErrorKind, JsonValue
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.metadata_read import read_metadata
+from std.primitives.crumb.metadata_values import encode, get, text as metadata_text
+from std.primitives.crumb.typed_cells import as_crumb
+from std.primitives.crumb.values import Metadata, MetadataEntry
+from std.primitives.views import MappedFile
+
+
+const POSITION_PROFILE: str = "incan.data.resume/1"
+
+
+@derive(Eq)
+pub model ResumePosition:
+    """A source-bound transaction position with progress inside the selected revision."""
+
+    pub source: str
+    pub revision: int
+    pub base: int
+    pub event: int
+
+    pub def valid(self) -> bool:
+        """Validate the position's coordinates without consulting source authority or history."""
+        return (
+            self.source != "" and self.base >= 0 and self.revision >= self.base and self.event >= 0
+            and (self.event != 0 or self.base == self.revision)
+        )
+
+    pub def to_json(self) -> Result[str, JsonError]:
+        """Serialize the exact versioned source and progress coordinates as a JSON object."""
+        if not self.valid():
+            return Err(bad_json())
+        return JsonValue.object({
+            "profile": JsonValue.str(POSITION_PROFILE),
+            "source": JsonValue.str(self.source),
+            "revision": JsonValue.int(self.revision),
+            "base": JsonValue.int(self.base),
+            "event": JsonValue.int(self.event),
+        }).dumps()
+
+    @staticmethod
+    pub def from_json(data: str) -> Result[Self, JsonError]:
+        """Read an exact JSON position without acquiring its source or protecting history."""
+        document = JsonValue.parse(data)?
+        if len(document.keys()) != 5 or document.require("profile")?.expect_str()? != POSITION_PROFILE:
+            return Err(bad_json())
+        value = ResumePosition(
+            source=document.require("source")?.expect_str()?,
+            revision=document.require("revision")?.expect_int()?,
+            base=document.require("base")?.expect_int()?,
+            event=document.require("event")?.expect_int()?,
+        )
+        if not value.valid():
+            return Err(bad_json())
+        return Ok(value)
+
+    pub def to_crumb(self, mut budget: Budget) -> Result[bytes, CrumbError]:
+        """Write the source-bound coordinates as one complete Crumb metadata tree."""
+        if not self.valid():
+            return Err(CrumbError.invalid_input("resume position"))
+        return encode(Metadata.Map([
+            MetadataEntry(key="profile", value=Metadata.Text(POSITION_PROFILE)),
+            MetadataEntry(key="source", value=Metadata.Text(self.source)),
+            MetadataEntry(key="revision", value=Metadata.Integer(self.revision.saturating_resize[i128]())),
+            MetadataEntry(key="base", value=Metadata.Integer(self.base.saturating_resize[i128]())),
+            MetadataEntry(key="event", value=Metadata.Integer(self.event.saturating_resize[i128]())),
+        ]), budget)
+
+    @staticmethod
+    pub def from_crumb(data: bytes, mut budget: Budget) -> Result[Self, CrumbError]:
+        """Read an exact canonical Crumb position within the caller's allowance."""
+        owner = MappedFile.owned(data).map_err((_) => CrumbError.invalid_input("resume position backing"))?
+        view = match owner.view(0, owner.len()):
+            Some(found) => found
+            None => return Err(CrumbError.invalid_input("resume position range"))
+        document = read_metadata(view, 0, budget).map_err(as_crumb)?
+        match document:
+            Metadata.Map(fields) =>
+                if len(fields) != 5:
+                    return Err(CrumbError.invalid_input("resume position fields"))
+            _ => return Err(CrumbError.invalid_input("resume position map"))
+        if metadata_text(get(document, "profile", budget)?)? != POSITION_PROFILE:
+            return Err(CrumbError.invalid_input("resume position profile"))
+        value = ResumePosition(
+            source=metadata_text(get(document, "source", budget)?)?,
+            revision=read_integer(document, "revision", budget)?,
+            base=read_integer(document, "base", budget)?,
+            event=read_integer(document, "event", budget)?,
+        )
+        if not value.valid():
+            return Err(CrumbError.invalid_input("resume position coordinates"))
+        return Ok(value)
+
+
+def read_integer(document: Metadata, name: str, mut budget: Budget) -> Result[int, CrumbError]:
+    """Require a whole host-sized integer at the named coordinate."""
+    match get(document, name, budget)?:
+        Metadata.Integer(number) =>
+            if let Some(value) = number.try_resize[int]():
+                return Ok(value)
+        _ => pass
+    return Err(CrumbError.invalid_input("resume position coordinate " + name))
+
+
+def bad_json() -> JsonError:
+    """Report a mismatched JSON profile or a malformed source position."""
+    return JsonError(kind_value=JsonErrorKind.Type, detail_value="invalid resume position")
