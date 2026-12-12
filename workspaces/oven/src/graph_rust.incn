@@ -33,7 +33,7 @@ from rust_library_items import graph_publication, publish_rust_graph, selected_l
 from rust_library_item_paths import mixed_rust_graph
 from rust_activation import DependencyDomain
 from rust_binaries import binary_arguments, binary_environment
-from rust_build import library_arguments, linking, selected_toolchain
+from rust_build import library_arguments, linking, selected_toolchain, source_scope_arguments
 from rust_manifest import RustBinary, RustFacet, package_environment, rust_facet
 from rust_target import decoded
 from toolchain import NativeCrate, Toolchain
@@ -346,7 +346,7 @@ def checked_export(
     # 2. The old list is only a lookup hint: a miss discovers the new list before committing an identity.
     pending = pending_export(fingerprint(["graph-discovery", name])?, project, claimed)?
     if not discover(project, pending.parent(), arguments, environment, unstable, toolchain, source_root)?:
-        observe(pending, facet, unit_name, arguments, environment, unstable, toolchain)?
+        observe(pending, facet, unit_name, arguments, environment, unstable, toolchain, source_root)?
         return Ok(pending)
     dependencies = pending.parent().joinpath("inputs.d")
     observations = compilation_observations(project, dependencies, arguments, [], toolchain)?
@@ -357,7 +357,7 @@ def checked_export(
         if let Some(entry) = exported(identity)?:
             return Ok(entry)
     # 3. Diagnostics and undeclared external source bindings remain private to their producing request.
-    observe(pending, facet, unit_name, arguments, environment, unstable, toolchain)?
+    observe(pending, facet, unit_name, arguments, environment, unstable, toolchain, source_root)?
     if is_unchecked(pending) or not portable:
         return Ok(pending)
     # 4. No mutable producer observation is admitted into the graph's portable record.
@@ -376,6 +376,7 @@ def observe(
     environment: Dict[str, str],
     unstable: bool,
     toolchain: Toolchain,
+    source_root: str,
 ) -> Result[None, str]:
     """
     Run the installed compiler in analysis-only mode and atomically publish only its complete binary graph.
@@ -395,7 +396,7 @@ def observe(
     for name in sorted([key for key in environment.keys()]):
         value = environment[name]
         command.env(name, value)
-    analysis = ["--rust-codegraph", output.0, facet.project] + [
+    analysis = ["--rust-codegraph", output.0, facet.project] + source_scope_arguments(source_root) + [
         "--sysroot", toolchain.sysroot, "--cap-lints", "allow",
     ]
     for argument in analysis + arguments:

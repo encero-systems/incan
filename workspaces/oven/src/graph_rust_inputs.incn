@@ -73,10 +73,12 @@ pub def discover(
     """Obtain rustc's real dep-info before naming an export; a normal refusal still receives its graph diagnostic."""
     mut program = rust_compiler(toolchain)
     mut command = Command.new(program)
-    if len(incan_declarations) > 0:
+    if source_root != "":
         program = toolchain.driver
         command = driver_command(toolchain, rust_request=true)?
-        command.args(["--rust-scoped", project.0, source_root, "--incan-mixed-declarations"] + incan_declarations)
+        command.args(["--rust-scoped", project.0, source_root])
+        if len(incan_declarations) > 0:
+            command.args(["--incan-mixed-declarations"] + incan_declarations)
     command.env_remove("RUSTC_BOOTSTRAP")
     if unstable:
         command.env("RUSTC_BOOTSTRAP", "1")
