@@ -914,12 +914,19 @@ impl TypeChecker {
         let (library, rest) = self.loaf_module(module_path)?;
         let manifest = self.loaves.manifest(&library)?;
         let public_path = std::iter::once(manifest.name.clone())
-            .chain(rest)
+            .chain(rest.iter().cloned())
             .chain(std::iter::once(item_name.to_string()))
             .collect::<Vec<_>>();
         manifest
             .contract_metadata
             .identity_graph
             .canonical_for_public_path(&public_path)
+            .or_else(|| {
+                manifest
+                    .contract_metadata
+                    .provider
+                    .module_capability(&manifest.name, &rest, item_name)
+                    .map(|declaration| declaration.identity.clone())
+            })
     }
 }

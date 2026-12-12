@@ -24,3 +24,7 @@ edition = "2024"
 [[rust.bin]]
 name = "incan-lsp"
 path = "src/main.rs"
+
+# Document tests create local fixture projects under a temporary root.
+[tool.incan.authority.environments.test]
+allow = ["host.fs.read", "host.fs.write", "host.env.read"]

@@ -379,8 +379,12 @@ fn resolve_from_catalog(
             inheritance::retain_receivers(&mut modules, selected.modules, selected.auxiliary);
             continue;
         };
-        // A native identity, such as a Rust trait's method or provided default, has no Incan fragment to load.
-        if checked_local.contains(&identity) || matches!(identity.origin, SymbolOrigin::RustCrate(_)) {
+        // Native identities and checked capability declarations have no Incan executable fragments.
+        // Capability schemas are admitted through the provider manifest during semantic resolution.
+        if checked_local.contains(&identity)
+            || matches!(identity.origin, SymbolOrigin::RustCrate(_))
+            || identity.kind == incan_semantics_core::SemanticSourceTargetKind::Capability
+        {
             continue;
         }
         let SymbolOrigin::Package { library, .. } = &identity.origin else {

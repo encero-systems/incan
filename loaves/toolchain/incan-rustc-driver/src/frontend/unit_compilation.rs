@@ -433,6 +433,7 @@ impl CheckedUnit<'_> {
         )?;
         drop(self.loaves);
         let body_evaluations = self.program.body_evaluations;
+        let capabilities = std::mem::take(&mut self.program.capabilities);
         let captured_texts = if self.mixed_name.is_some() {
             self.program
                 .files
@@ -521,6 +522,9 @@ impl CheckedUnit<'_> {
             plan_record_products,
             tests: (kind == UnitKind::Test)
                 .then(|| serde_json::to_vec(&tests))
+                .transpose()?,
+            capability_catalog: (kind != UnitKind::Library)
+                .then(|| serde_json::to_vec(&capabilities))
                 .transpose()?,
             publication,
             checked_sources: Vec::new(),
