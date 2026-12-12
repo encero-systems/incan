@@ -89,7 +89,7 @@ use incan_syntax::editor_document::{
     EditorDocument, Occurrence, ParseContext, Preview, PreviewKind, RustBinding, RustCall, RustSymbol,
 };
 use incan_syntax::editor_loaves::{EditorLoaves, MemberKind};
-use scoped_symbol_contexts::active_scoped_symbol_completions;
+use scoped_symbol_contexts::{active_scoped_symbol_completions, scoped_symbol_context_at_offset};
 use scoped_symbols::{
     embedded_dsl_ownership_at_offset, embedded_dsl_ownership_hover_markdown, find_pub_library_import_span,
     scoped_symbol_at_offset, scoped_symbol_completion_detail, scoped_symbol_hover_markdown,
@@ -374,6 +374,8 @@ struct CheckedIdentityOccurrence {
 struct ScopedSymbolLspContext {
     vocab_stack: Vec<String>,
     call_target: Option<String>,
+    /// Patterns whose branch bodies contain this offset, from the outermost branch inward.
+    branch_patterns: Vec<Span>,
 }
 
 #[derive(Debug, Clone)]

@@ -55,3 +55,13 @@ def read_item(item: Item) -> int:
 
 def identity_item[T](item: T) -> T:
     return item
+
+
+def branch_scope(primary: Option[int], backup: Option[str]) -> None:
+    """Keep each tested branch's local available only through that branch's body."""
+    if let Some(primary_code) = primary:
+        println(primary_code)
+    elif let Some(backup_code) = backup:
+        println(backup_code)
+    else:
+        println("branch fallback")

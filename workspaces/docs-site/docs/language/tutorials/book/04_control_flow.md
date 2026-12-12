@@ -28,16 +28,29 @@ def greet(user: Option[User]) -> None:
         println(f"hello {u.name}")
 ```
 
-This is shorter than a full `match` when the only interesting case is the successful one.
+Add `else` to handle the absent value:
 
 ```incan
 def greet(user: Option[User]) -> None:
-    match user:
-        case Some(u): println(f"hello {u.name}")
-        case None: pass
+    if let Some(u) = user:
+        println(f"hello {u.name}")
+    else:
+        println("hello, guest")
 ```
 
-Use `match` instead when both branches matter. In v1, `if let` is single-arm only and does not accept `elif` or `else`.
+Use `elif let` for another pattern test. In this example, the backup user is considered only when the primary user is absent:
+
+```incan
+def greet_available(primary: Option[User], backup: Option[User]) -> None:
+    if let Some(u) = primary:
+        println(f"hello {u.name}")
+    elif let Some(u) = backup:
+        println(f"hello {u.name}")
+    else:
+        println("hello, guest")
+```
+
+Each `u` is local to the branch that binds it.
 
 The success branch can use pattern alternation when several patterns share the same body:
 
