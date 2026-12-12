@@ -113,7 +113,7 @@ impl Callbacks for Checks {
     }
 }
 
-/// Verify each slice's length and the empty index's alignment, including recursive writes.
+/// Verify each slice's length and the one-row bucket table, including recursive writes.
 fn check_carriers(tcx: TyCtxt<'_>, indexed: bool) -> TestResult {
     let set = collection(CollectionTypeId::FrozenSet, vec![PlanType::Int]);
     let dict = collection(CollectionTypeId::FrozenDict, vec![PlanType::Int, PlanType::Bool]);
@@ -135,14 +135,26 @@ fn check_carriers(tcx: TyCtxt<'_>, indexed: bool) -> TestResult {
         let (data, _) = slice_operand(&fields[FieldIdx::from_usize(0)], 1)?;
         let mut slices = vec![(data, 1)];
         if has_index {
-            let (index, field) = slice_operand(&fields[FieldIdx::from_usize(1)], 0)?;
+            let expected = [0_u128, 1, 0];
+            let count = u64::try_from(expected.len())?;
+            let (index, field) = slice_operand(&fields[FieldIdx::from_usize(1)], count)?;
             assert_eq!(super::slice_element(field), Some(tcx.types.usize));
-            let GlobalAlloc::Memory(empty) = tcx.global_alloc(index) else {
-                return Err("expected a static allocation for the empty index".into());
+            let GlobalAlloc::Memory(buckets) = tcx.global_alloc(index) else {
+                return Err("expected a static allocation for the bucket table".into());
             };
-            assert_eq!(empty.inner().size(), Size::ZERO);
-            assert_eq!(empty.inner().align, tcx.data_layout.pointer_align().abi);
-            slices.push((index, 0));
+            let word = tcx.data_layout.pointer_size();
+            assert_eq!(buckets.inner().size(), word * count);
+            assert_eq!(buckets.inner().align, tcx.data_layout.pointer_align().abi);
+            let mut offset = Size::ZERO;
+            for value in expected {
+                let ordinal = buckets
+                    .inner()
+                    .read_scalar(&tcx, alloc_range(offset, word), false)
+                    .map_err(|error| format!("{error:?}"))?;
+                assert_eq!(ordinal, Scalar::from_uint(value, word));
+                offset += word;
+            }
+            slices.push((index, count));
         }
         check_nested(tcx, plan, FrozenValue::Collection(plan.clone(), rows), &slices)?;
     }

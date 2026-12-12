@@ -3,6 +3,7 @@
 use std::borrow::Borrow;
 use std::fmt::{Debug, Display};
 
+use incan_frozen_index::FrozenKey;
 use incan_std_primitives::collections::list_get;
 use incan_std_primitives::errors::raise_key_error;
 use incan_std_primitives::frozen::{FrozenDict, FrozenList, FrozenSet};
@@ -49,9 +50,23 @@ pub fn frozen_set_contains<T: PartialEq + 'static>(value: &FrozenSet<T>, probe: 
     value.contains(probe)
 }
 
+/// Hash and compare a borrowed key of the set's exact indexed layout.
+pub fn frozen_set_indexed_contains<T: FrozenKey + PartialEq + 'static>(value: &FrozenSet<T>, probe: &T) -> bool {
+    value.contains_indexed(probe)
+}
+
 /// Test a probe whose native representation differs from the set's baked element layout.
 pub fn frozen_set_contains_by<T: 'static, Q>(value: &FrozenSet<T>, probe: &Q, matches: fn(&T, &Q) -> bool) -> bool {
-    value.iter().any(|stored| matches(stored, probe))
+    value.contains_by(None, |stored| matches(stored, probe))
+}
+
+/// Hash an observed probe and compare only its candidates through the checked cross-layout predicate.
+pub fn frozen_set_indexed_contains_by<T: 'static, Q: FrozenKey>(
+    value: &FrozenSet<T>,
+    probe: &Q,
+    matches: fn(&T, &Q) -> bool,
+) -> bool {
+    value.contains_by(Some(probe.fingerprint()), |stored| matches(stored, probe))
 }
 
 /// Measure borrowed static dictionary storage, duplicate keys included.
@@ -120,13 +135,30 @@ pub fn frozen_dict_byte_keys<K: Copy + Into<Vec<u8>> + 'static, V: 'static>(valu
 }
 
 /// Find a value by borrowed text identity, cloning only the selected result, or raise KeyError.
+pub fn frozen_dict_str_get<K: Borrow<str> + 'static, V: Clone + 'static>(value: FrozenDict<K, V>, key: &str) -> V {
+    borrow_indexed_frozen_dict(&value, key).clone()
+}
+
+/// Read a baked value from a caller lending an owned string.
+#[allow(clippy::ptr_arg)] // Preserve the compiler-facing ABI for a seed that lends a String.
 pub fn frozen_dict_text_get<K: Borrow<str> + 'static, V: Clone + 'static>(value: FrozenDict<K, V>, key: &String) -> V {
-    borrow_frozen_dict(&value, key.as_str()).clone()
+    frozen_dict_str_get(value, key.as_str())
 }
 
 /// Copy the first value matching the exact stored key, including a key with a structural Debug representation.
 pub fn frozen_dict_get<K: PartialEq + Debug + 'static, V: Clone + 'static>(value: FrozenDict<K, V>, key: K) -> V {
     match value.get(&key) {
+        Some(item) => item.clone(),
+        None => raise_key_error(&format!("'{key:?}' not found in dict")),
+    }
+}
+
+/// Copy the value from the first row matching the exact indexed key.
+pub fn frozen_dict_indexed_get<K: FrozenKey + PartialEq + Debug + 'static, V: Clone + 'static>(
+    value: FrozenDict<K, V>,
+    key: K,
+) -> V {
+    match value.get_indexed(&key) {
         Some(item) => item.clone(),
         None => raise_key_error(&format!("'{key:?}' not found in dict")),
     }
@@ -145,14 +177,39 @@ where
     }
 }
 
+/// Lend the first matching value from the checked key's bucket, including a borrowed text probe.
+pub fn borrow_indexed_frozen_dict<K, Q, V>(value: &FrozenDict<K, V>, key: &Q) -> &'static V
+where
+    K: Borrow<Q> + 'static,
+    Q: FrozenKey + PartialEq + Display + ?Sized,
+    V: 'static,
+{
+    match value.get_indexed(key) {
+        Some(item) => item,
+        None => raise_key_error(&format!("'{key}' not found in dict")),
+    }
+}
+
 /// Lend the first matching value when baked and observed key carriers need a field-wise comparison.
 pub fn borrow_frozen_dict_by<K: 'static, Q: Debug, V: 'static>(
     value: &FrozenDict<K, V>,
     key: &Q,
     matches: fn(&K, &Q) -> bool,
 ) -> &'static V {
-    match value.iter().find(|(stored, _)| matches(stored, key)) {
-        Some((_, value)) => value,
+    match value.get_by(None, |stored| matches(stored, key)) {
+        Some(item) => item,
+        None => raise_key_error(&format!("'{key:?}' not found in dict")),
+    }
+}
+
+/// Lend the first indexed value matching a key with a different observed layout.
+pub fn borrow_indexed_frozen_dict_by<K: 'static, Q: FrozenKey + Debug, V: 'static>(
+    value: &FrozenDict<K, V>,
+    key: &Q,
+    matches: fn(&K, &Q) -> bool,
+) -> &'static V {
+    match value.get_by(Some(key.fingerprint()), |stored| matches(stored, key)) {
+        Some(item) => item,
         None => raise_key_error(&format!("'{key:?}' not found in dict")),
     }
 }
@@ -163,7 +220,18 @@ pub fn frozen_dict_contains_by<K: 'static, Q, V: 'static>(
     key: &Q,
     matches: fn(&K, &Q) -> bool,
 ) -> bool {
-    value.iter().any(|(stored, _)| matches(stored, key))
+    value.get_by(None, |stored| matches(stored, key)).is_some()
+}
+
+/// Check the dictionary's candidate rows with its borrowed cross-layout predicate.
+pub fn frozen_dict_indexed_contains_by<K: 'static, Q: FrozenKey, V: 'static>(
+    value: &FrozenDict<K, V>,
+    key: &Q,
+    matches: fn(&K, &Q) -> bool,
+) -> bool {
+    value
+        .get_by(Some(key.fingerprint()), |stored| matches(stored, key))
+        .is_some()
 }
 
 /// Compare baked text against an ordinary borrowed string without allocating.
@@ -177,11 +245,25 @@ pub fn frozen_key_bytes_equal(stored: &'static [u8], probe: &Vec<u8>) -> bool {
 }
 
 /// Test a borrowed text key.
+pub fn frozen_dict_str_contains<K: Borrow<str> + 'static, V: 'static>(value: FrozenDict<K, V>, key: &str) -> bool {
+    value.get_indexed(key).is_some()
+}
+
+/// Probe baked keys from a caller lending an owned string.
+#[allow(clippy::ptr_arg)] // Preserve the compiler-facing ABI for a seed that lends a String.
 pub fn frozen_dict_text_contains<K: Borrow<str> + 'static, V: 'static>(value: FrozenDict<K, V>, key: &String) -> bool {
-    value.contains_key::<str>(key.as_str())
+    frozen_dict_str_contains(value, key.as_str())
 }
 
 /// Test a scalar key, stopping at the first equal key.
 pub fn frozen_dict_contains<K: PartialEq + 'static, V: 'static>(value: FrozenDict<K, V>, key: K) -> bool {
-    value.as_slice().iter().any(|(stored, _)| *stored == key)
+    value.contains_key(&key)
+}
+
+/// Test an exact-width key by hashing it once and comparing only its bucket.
+pub fn frozen_dict_indexed_contains<K: FrozenKey + PartialEq + 'static, V: 'static>(
+    value: FrozenDict<K, V>,
+    key: K,
+) -> bool {
+    value.get_indexed(&key).is_some()
 }
