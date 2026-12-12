@@ -526,6 +526,8 @@ impl CheckedCollectionMethod {
                     | ListMethodId::Pop
                     | ListMethodId::Remove
                     | ListMethodId::Swap
+                    | ListMethodId::Reserve
+                    | ListMethodId::ReserveExact
             )
         )
     }

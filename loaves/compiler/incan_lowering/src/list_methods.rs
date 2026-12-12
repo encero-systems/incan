@@ -1,7 +1,7 @@
 //! Lower checked list arguments, list methods and builtins, and indexed list mutation.
 
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
-use incan_lang::lang::surface::list_methods::ListMethodId;
+use incan_lang::lang::surface::list_methods::{ListMethodId, as_str as list_method_name};
 use incan_mir_plan_native::{
     CalleeKind, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
     UnaryOp, assign as plan_assign,
@@ -16,7 +16,7 @@ use crate::builtin_methods::lower_generator_member;
 use crate::builtins::{list_call, list_declaration};
 use crate::call_arguments::call_argument_operand;
 use crate::callable_calls::lower_callable_result;
-use crate::calls::instantiated_external_call;
+use crate::calls::emit_instantiated_external;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::collections::is_collection;
@@ -345,6 +345,15 @@ pub(crate) fn declare_list_method(
     arity: usize,
     span: &SourceSpan,
 ) -> Result<ExternalFunction, String> {
+    if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) && arity == 2 {
+        return Ok(ExternalFunction {
+            path: format!("alloc::vec::Vec::{}", list_method_name(method)),
+            type_arguments: vec![list_element(leaf, depth)],
+            parameters: vec![PlanType::ListMutRef(leaf.clone(), depth), PlanType::USize],
+            return_type: PlanType::Unit,
+            span: span.clone(),
+        });
+    }
     let (path, mutable, result, inputs) = list_method_signature(method, leaf, depth, arity)?;
     if arity != inputs.len() + 1 {
         return Err(format!("unsupported Body IR list Method arity {method:?}"));
@@ -428,8 +437,7 @@ pub fn lower_list_method(
         return Ok(());
     }
     if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) {
-        let exact = method == ListMethodId::ReserveExact;
-        return lower_list_reservation(builder, exact, arguments, destination, span);
+        return lower_list_reservation(builder, method, arguments, destination, span);
     }
     if method == ListMethodId::Contains {
         return lower_list_helper(builder, false, arguments, destination, span);
@@ -491,7 +499,7 @@ pub fn lower_list_method(
 /// Reserve additional capacity on the actual checked list receiver, preserving the existing int-to-usize contract.
 fn lower_list_reservation(
     builder: &mut Builder,
-    exact: bool,
+    method: ListMethodId,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
@@ -501,6 +509,7 @@ fn lower_list_reservation(
     }
     let ty = argument_type(builder, arguments, 0, span)?;
     let (leaf, depth) = require_list_shape(&ty, "invalid Body IR list reservation receiver")?;
+    let declaration = declare_list_method(method, &leaf, depth, arguments.len(), span)?;
     let count = argument_value(builder, arguments, 1, span)?;
     if value_type(builder, &count)? != PlanType::Int {
         return Err("invalid Body IR list reservation count".into());
@@ -512,7 +521,6 @@ fn lower_list_reservation(
         span,
     ));
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
-    let method = if exact { "reserve_exact" } else { "reserve" };
     if let Some(source) = static_projections::mutable_receiver(arguments)? {
         let operands = vec![read_place(additional, false, span)];
         return static_projections::mutate_collection(
@@ -524,29 +532,16 @@ fn lower_list_reservation(
             |frame, receiver, mut operands, output| {
                 let reference = list_borrow(frame, receiver, true, span)?;
                 operands.insert(0, reference);
-                instantiated_external_call(
-                    frame,
-                    &format!("alloc::vec::Vec::{method}"),
-                    vec![list_element(&leaf, depth)],
-                    vec![PlanType::ListMutRef(leaf, depth), PlanType::USize],
-                    PlanType::Unit,
-                    operands,
-                    output,
-                    span,
-                )
+                emit_instantiated_external(frame, declaration, operands, output)
             },
         );
     }
     let (reference, cell) = list_method_receiver(builder, arguments, true, span)?;
-    instantiated_external_call(
+    emit_instantiated_external(
         builder,
-        &format!("alloc::vec::Vec::{method}"),
-        vec![list_element(&leaf, depth)],
-        vec![PlanType::ListMutRef(leaf, depth), PlanType::USize],
-        PlanType::Unit,
+        declaration,
         vec![reference, read_place(additional, false, span)],
         output,
-        span,
     )?;
     if let Some((global, receiver)) = cell {
         persist_static_value(builder, &global, receiver, span)?;

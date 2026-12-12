@@ -36,10 +36,7 @@ pub(crate) fn checked_collection_method(statement: &Statement) -> Option<Collect
     let method = match callee {
         Callee::Method(target) => {
             if let Some(method) = target.builtin_list() {
-                if matches!(
-                    method,
-                    ListMethodId::Contains | ListMethodId::Reserve | ListMethodId::ReserveExact
-                ) {
+                if method == ListMethodId::Contains {
                     return None;
                 }
                 CheckedCollectionMethod::List(method)
@@ -183,10 +180,15 @@ pub(crate) fn declare_collection_method(
         }
     };
     if let Some(declaration) = declaration {
+        // Capacity is read as a checked int before execution casts it for the Vec ABI.
+        let parameters = match call.method {
+            CheckedCollectionMethod::List(ListMethodId::Reserve | ListMethodId::ReserveExact) => &[PlanType::Int],
+            _ => &declaration.parameters[1..],
+        };
         declare_method_inputs(
             frame,
             call,
-            &declaration.parameters[1..],
+            parameters,
             lent_receiver,
             intrinsics,
             span,
