@@ -334,8 +334,8 @@ pub(crate) fn parameters(
     }
 }
 
-/// Whether a field requires its binder's Clone or Debug implementation. Function pointers implement both traits
-/// independently of their input and output types, and the compiler-private marker never imposes either bound.
+/// Whether a field requires its binder's Clone or Debug implementation. Callback storage implements its admitted
+/// derives independently of its input and result types. The compiler-private marker never imposes either bound.
 fn uses_parameter(ty: &GenericLayoutType, parameter: &str) -> bool {
     match ty {
         GenericLayoutType::Parameter(name) => name == parameter,
@@ -344,6 +344,7 @@ fn uses_parameter(ty: &GenericLayoutType, parameter: &str) -> bool {
         }
         GenericLayoutType::Concrete(_)
         | GenericLayoutType::FunctionPointer(_)
+        | GenericLayoutType::CallableView(..)
         | GenericLayoutType::SharedReference(_) => false,
     }
 }
@@ -371,6 +372,21 @@ pub(crate) fn layout_type(layout: &GenericLayoutType, span: Span) -> Box<ast::Ty
                 layout_type(result, span),
                 span,
             )
+        }
+        GenericLayoutType::CallableView(signature, exclusive) => {
+            let arguments = signature.split_last().map(|(result, inputs)| {
+                (
+                    inputs.iter().map(|input| layout_type(input, span)).collect(),
+                    layout_type(result, span),
+                )
+            });
+            let object = crate::cloneable_closures::object_ty_from_arguments(arguments, *exclusive, span);
+            Box::new(ast::Ty {
+                id: ast::DUMMY_NODE_ID,
+                kind: crate::cloneable_closures::view_ast(object, span),
+                span,
+                tokens: None,
+            })
         }
         GenericLayoutType::SharedReference(referent) => Box::new(ast::Ty {
             id: ast::DUMMY_NODE_ID,

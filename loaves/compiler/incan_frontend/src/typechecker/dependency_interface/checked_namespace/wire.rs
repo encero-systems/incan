@@ -71,6 +71,10 @@ pub(crate) trait Project: Sized {
     fn project(&self) -> Cell;
     /// Rebuild a value from the cell `project` produced, refusing a cell of the wrong shape.
     fn restore(value: Cell) -> Result<Self, String>;
+    /// Whether an optional extension has the default value and can be omitted from its record.
+    fn is_empty_extension(&self) -> bool {
+        false
+    }
     /// Represent a slice as a list cell of its projected items; bytes override this with one binary cell.
     fn project_list(values: &[Self]) -> Cell {
         Cell::List(values.iter().map(Self::project).collect())
@@ -104,9 +108,11 @@ pub(crate) trait Project: Sized {
 macro_rules! scalar {
     ($ty:ty, $tag:ident) => {
         impl Project for $ty {
+            /// Emit the ordinary fields and the collection only when it has checked values.
             fn project(&self) -> Cell {
                 Cell::$tag(self.clone())
             }
+            /// Restore both authenticated shapes, using an empty collection when the extension is absent.
             fn restore(value: Cell) -> Result<Self, String> {
                 match value {
                     Cell::$tag(value) => Ok(value),
@@ -217,6 +223,11 @@ impl<T: Project> Project for Box<T> {
     }
 }
 impl<T: Project> Project for Vec<T> {
+    /// An empty collection carries no extension fact.
+    fn is_empty_extension(&self) -> bool {
+        self.is_empty()
+    }
+
     /// Project through the item type's `project_list`, so a byte vector becomes one binary cell.
     fn project(&self) -> Cell {
         T::project_list(self)
@@ -226,6 +237,32 @@ impl<T: Project> Project for Vec<T> {
         T::restore_list(value)
     }
 }
+impl Project for incan_semantics_core::body_ir::CallableResultDependency {
+    /// An absent extension represents an unknown dependency.
+    fn is_empty_extension(&self) -> bool {
+        self.is_unknown()
+    }
+
+    /// An empty list holds no proof. A one-element list carries either independence or an exact input slot.
+    fn project(&self) -> Cell {
+        match self {
+            Self::Unknown => Cell::List(Vec::new()),
+            Self::Independent => Cell::List(vec![Cell::None]),
+            Self::Retains(slot) => Cell::List(vec![Some(*slot).project()]),
+        }
+    }
+
+    /// Restore the single authenticated result fact, refusing a list with conflicting proofs.
+    fn restore(value: Cell) -> Result<Self, String> {
+        match Vec::<Option<usize>>::restore(value)?.as_slice() {
+            [] => Ok(Self::Unknown),
+            [None] => Ok(Self::Independent),
+            [Some(slot)] => Ok(Self::Retains(*slot)),
+            _ => Err("expected at most one checked callable result dependency".into()),
+        }
+    }
+}
+
 impl<T: Project> Project for Option<T> {
     /// Project `None` as the none cell and a present value as a some cell around its projection.
     fn project(&self) -> Cell {
@@ -383,7 +420,7 @@ macro_rules! model_with_empty {
             fn project(&self) -> Cell {
                 let Self { $($f),*, $extra } = self;
                 let mut fields = vec![$(($id, $f.project())),*];
-                if !$extra.is_empty() {
+                if !$extra.is_empty_extension() {
                     fields.push(($extra_id, $extra.project()));
                 }
                 Cell::Record(fields)

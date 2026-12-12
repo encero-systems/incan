@@ -1,9 +1,9 @@
 //! An expression that evaluates an operand of type Never before its operation is of type Never and passes the
 //! check; an operand evaluated only on some paths leaves the expression its joined type (#3862).
 
-use crate::loaf_index::LoafIndex;
 use crate::symbols::ResolvedType;
 use crate::typechecker::TypeChecker;
+use crate::typechecker::diagnostic_test_support::callable_prelude;
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustItemMetadata, RustVisibility};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,8 +11,10 @@ use std::sync::Arc;
 /// Check `source` against a Rust function `demo::stop() -> !` and return the type recorded for the outermost expression
 /// that starts where `at` first occurs, failing on any diagnostic.
 fn checked_type(source: &str, at: &str) -> Result<ResolvedType, Box<dyn std::error::Error>> {
-    let mut loaves = LoafIndex::default();
-    loaves.add_rust_facts(
+    let directory = tempfile::tempdir()?;
+    let mut loaves = callable_prelude(directory.path())?;
+    let index = Arc::get_mut(&mut loaves).ok_or("test prelude has multiple owners")?;
+    index.add_rust_facts(
         &Default::default(),
         BTreeMap::from([(
             "demo::stop".to_owned(),
@@ -33,7 +35,7 @@ fn checked_type(source: &str, at: &str) -> Result<ResolvedType, Box<dyn std::err
         )]),
     );
     let mut checker = TypeChecker::new();
-    checker.set_loaves(Arc::new(loaves));
+    checker.set_loaves(loaves);
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
@@ -55,7 +57,7 @@ fn checked_type(source: &str, at: &str) -> Result<ResolvedType, Box<dyn std::err
 /// A function `run` with the body `lines` (each indented once), beside the import of `stop`.
 fn in_function(lines: &str) -> String {
     format!(
-        "from rust::demo import stop\n\n\ndef run(flag: bool, items: list[int], held: (int) -> int) -> None:\n{lines}\n"
+        "from rust::demo import stop\n\n\ndef run(flag: bool, items: list[int], held: Callable[(int) -> int]) -> None:\n{lines}\n"
     )
 }
 

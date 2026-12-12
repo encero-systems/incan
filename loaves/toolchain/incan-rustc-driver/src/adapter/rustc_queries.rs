@@ -377,7 +377,15 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         MirKind::GeneratorConstructor => crate::captured_generators::constructor(tcx, def, function),
         MirKind::Coroutine => crate::coroutines::body(tcx, def, function),
         MirKind::GeneratorCallback => crate::captured_generators::callback(tcx, def, function),
-        MirKind::ClosureCallback => crate::closures::callback(tcx, def, function),
+        MirKind::ClosureCallback => {
+            let lifted = match crate::closures::constructor(function) {
+                Some((name, _)) => plan
+                    .function(name)
+                    .unwrap_or_else(|error| tcx.dcx().fatal(error.to_string())),
+                None => None,
+            };
+            crate::closures::callback(tcx, def, function, lifted.as_deref())
+        }
     };
     match result {
         Ok(body) => {

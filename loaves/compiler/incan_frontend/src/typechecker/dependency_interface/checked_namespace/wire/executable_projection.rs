@@ -186,6 +186,7 @@ model! { CallableRepresentation {
     closure_holding_locals: 0xcd2fc30d93e4,
     closure_holding_parameters: 0x6febe5519866,
     closure_holding_return: 0xc10aac4db07f,
+    callable_result_dependency: 0x82dc9b07a663,
 } }
 
 sum! { CallableTarget {

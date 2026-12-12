@@ -381,6 +381,19 @@ impl PlanReader {
         Ok(inputs)
     }
 
+    /// The active plan, for the decisions that must be made before the session's first query.
+    pub(super) fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// Borrow an indexed declaration before its executable frames move to their rustc owners.
+    pub(crate) fn declared_function(&self, name: &str) -> Option<&crate::plan::Function> {
+        self.by_name
+            .get(name)
+            .and_then(|position| self.plan.functions.get(*position))
+            .map(|slot| &**slot)
+    }
+
     /// Return the unconsumed Plan when macro selection defers compilation before expansion.
     pub(super) fn into_plan(self) -> Plan {
         self.plan

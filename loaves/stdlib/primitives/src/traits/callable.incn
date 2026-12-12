@@ -1,25 +1,34 @@
-"""
-Foundational callable traits for objects that can be called like functions
-Hook family: __call__
-Rust equivalent: Fn, FnMut, FnOnce traits
+"""The standard callable capability for functions, methods, closures, and adopting objects."""
 
-The callable traits are nominal capability names for fixed-arity
-__call__ hooks. Use explicit adoption when generic bounds, docs, or
-diagnostics need a named callable-object capability.
-"""
+
+pub trait Callable[Signature]:
+    """
+    A value that can be invoked with the parameters and return type described by its signature.
+
+    The compiler derives the required `__call__` from the signature. A matching named function,
+    a closure, or a declaration that adopts the trait can satisfy a `Callable` bound.
+
+    ```incan
+    def render[Formatter with Callable[(str, int, float) -> str]](mut format: Formatter) -> str:
+        return format("widget", 3, 9.5)
+
+    model Validator[Check with Callable[(str) -> bool]]:
+        check: Check
+    ```
+    """
 
 
 pub trait Callable0[R]:
     """
     Callable trait for zero-argument callables
     Python equivalent: __call__(self) -> R
-    
+
     Example:
 
     ```incan
     model Counter with Callable0[int]:
         value: int
-        
+
         def __call__(self) -> int:
             result = self.value
             self.value += 1
@@ -38,13 +47,13 @@ pub trait Callable1[A, R]:
     """
     Callable trait for single-argument callables
     Python equivalent: __call__(self, arg) -> R
-    
+
     Example:
 
     ```incan
     model Multiplier with Callable1[int, int]:
         factor: int
-        
+
         def __call__(self, x: int) -> int:
             return x * self.factor
 
@@ -62,7 +71,7 @@ pub trait Callable2[A, B, R]:
     """
     Callable trait for two-argument callables
     Python equivalent: __call__(self, a, b) -> R
-    
+
     Example:
 
     ```incan
@@ -86,9 +95,3 @@ pub trait Callable2[A, B, R]:
     ```
     """
     def __call__(self, a: A, b: B) -> R: ...
-
-
-# Note: For callables with more than 2 arguments, define additional traits:
-# Callable3[A, B, C, R], Callable4[A, B, C, D, R], etc.
-# Or use a tuple/struct to group arguments.
-# TODO: determine if we can do something a bit more dynamic here.

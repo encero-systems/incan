@@ -4,8 +4,8 @@
 
 use super::super::flow::{ClosureCaptures, InputEvaluation, InvocationArgument};
 use super::retained_results::RetainedResult;
-use super::{Access, Builder, Event, Loan, LoanId, LoanKind, Path, Unavailable};
-use crate::ast::{CallArg, Expr, ParamKind, Span, Spanned};
+use super::{Access, Builder, Event, Loan, LoanId, LoanKind, Path, Root, SemanticSourceTargetKind, Unavailable};
+use crate::ast::{CallArg, Expr, Span, Spanned};
 use crate::symbols::ResolvedType;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
 
@@ -13,6 +13,8 @@ use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
 pub(super) struct BoundClosure {
     pub(super) borrowed: Vec<Path>,
     pub(super) consumes_environment: bool,
+    /// A local bound method has a checked receiver loan to use at every invocation.
+    method_receiver: bool,
 }
 
 /// Capture events kept until a closure's local or consuming invocation takes ownership.
@@ -27,6 +29,15 @@ struct EvaluatedCaptures {
 }
 
 impl Builder<'_> {
+    /// Recognize a method value read from the exact checker-selected instance receiver.
+    pub(super) fn bound_method_value(&self, expression: &Spanned<Expr>) -> bool {
+        self.checker
+            .type_info
+            .expressions
+            .bound_method_values
+            .contains_key(&expression.span)
+    }
+
     /// Bind the environment to its local and retain the capture dependencies through invocation.
     pub(super) fn bind_closure(
         &mut self,
@@ -35,14 +46,23 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let captured = self.evaluate_closure_captures(closure, false, incoming)?;
-        let record = ClosureCaptures {
-            local: Some(local.clone()),
-            captures: captured.identities,
-            loans: captured.loans,
-            reads: captured.reads,
-            snapshot_candidates: captured.snapshot_candidates,
-        };
-        self.graph.closures.insert(closure.span, record);
+        let method_receiver = self.bound_method_value(closure);
+        if method_receiver {
+            // A bound receiver is a stored dependency. Lexical closure records would require an exclusive
+            // capture to be a reborrow of a previously declared local alias.
+            self.root(&local, closure.span)?;
+            let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
+            self.graph.dependent_locals.insert(local.clone(), loans);
+        } else {
+            let record = ClosureCaptures {
+                local: Some(local.clone()),
+                captures: captured.identities,
+                loans: captured.loans,
+                reads: captured.reads,
+                snapshot_candidates: captured.snapshot_candidates,
+            };
+            self.graph.closures.insert(closure.span, record);
+        }
         if captured.consumes_environment {
             self.constrained.insert(super::Root::Binding(local.clone()));
         }
@@ -51,6 +71,7 @@ impl Builder<'_> {
             BoundClosure {
                 borrowed: captured.borrowed,
                 consumes_environment: captured.consumes_environment,
+                method_receiver,
             },
         );
         Ok(captured.incoming)
@@ -66,10 +87,11 @@ impl Builder<'_> {
         let project_owned_captures = self.prospective;
         let captured = self.evaluate_closure_captures(closure, project_owned_captures, incoming)?;
         let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
-        if captured
-            .identities
-            .iter()
-            .any(|identity| self.aliases.contains_key(identity))
+        if !self.bound_method_value(closure)
+            && captured
+                .identities
+                .iter()
+                .any(|identity| self.aliases.contains_key(identity))
         {
             self.graph.closures.insert(
                 closure.span,
@@ -86,6 +108,41 @@ impl Builder<'_> {
             incoming: captured.incoming,
             loans,
         })
+    }
+
+    /// Validate the loans a returned closure actually retains. The checked Callable result can carry a closure
+    /// through either ownership profile, and any local source it borrows ends at the return.
+    pub(super) fn return_closure(&mut self, closure: &Spanned<Expr>, incoming: Vec<usize>) -> Result<(), Unavailable> {
+        if !self.prospective && !self.bound_method_value(closure) && !self.checker.returns_callable_annotation() {
+            return Err(Unavailable {
+                span: closure.span,
+                reason: "a closure needs a local binding before it is called".into(),
+            });
+        }
+        let result = self.inline_closure_input(closure, incoming)?;
+        for id in &result.loans {
+            let Some(loan) = self.graph.loans.get(id.0) else {
+                continue;
+            };
+            let Root::Binding(owner) = &loan.source.root else {
+                continue;
+            };
+            if owner.kind == SemanticSourceTargetKind::Local {
+                let diagnostic = crate::diagnostics::CompileError::type_error(
+                    format!(
+                        "Cannot return a closure that borrows local storage '{}'",
+                        owner.declaration_name
+                    ),
+                    closure.span,
+                )
+                .with_stable_code("INCAN-T0126")
+                .with_related_span(owner.declaration_span, "this storage ends when the function returns");
+                self.view_errors.push(diagnostic);
+                return Ok(());
+            }
+        }
+        self.escape_retained_result(result, closure.span)?;
+        Ok(())
     }
 
     /// Evaluate a closure literal entering independent storage. A capture that retains a loan still needs a
@@ -113,6 +170,9 @@ impl Builder<'_> {
         project_owned_captures: bool,
         mut incoming: Vec<usize>,
     ) -> Result<EvaluatedCaptures, Unavailable> {
+        if self.bound_method_value(closure) {
+            return self.evaluate_method_capture(closure, incoming);
+        }
         let refuse = |reason: &str| Unavailable {
             span: closure.span,
             reason: reason.into(),
@@ -238,6 +298,108 @@ impl Builder<'_> {
         })
     }
 
+    /// Evaluate the bound receiver and use its loan through the decorator call. An independent result carries
+    /// no receiver loan to the caller, even if an earlier application in the chain retained it.
+    fn evaluate_method_capture(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<EvaluatedCaptures, Unavailable> {
+        use incan_semantics_core::body_ir::CallableResultDependency;
+
+        let selected = &self.checker.type_info.expressions.bound_method_values[&expression.span];
+        let independent = selected
+            .read_decorators
+            .iter()
+            .any(|application| application.result_dependency == CallableResultDependency::Independent);
+        let mut captured = self.evaluate_method_receiver(expression, incoming)?;
+        if independent {
+            for path in captured.borrowed.drain(..) {
+                captured.incoming = self.event(
+                    captured.incoming,
+                    Event::Access {
+                        place: path.place,
+                        access: Access::Read,
+                        through: path.through,
+                    },
+                    expression.span,
+                );
+            }
+            captured.loans.clear();
+        }
+        Ok(captured)
+    }
+
+    /// A place lends its receiver to the bound callable. A temporary is evaluated once and transfers into the
+    /// bound callable together with any dependencies carried by its value.
+    fn evaluate_method_receiver(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<EvaluatedCaptures, Unavailable> {
+        let Expr::Field(receiver, _) = &expression.node else {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "bound method expression has no receiver".into(),
+            });
+        };
+        let selected = &self.checker.type_info.expressions.bound_method_values[&expression.span];
+        let mutable = selected.mutable;
+        if selected.owned_receiver {
+            let result = if let Some(result) = self.retained_result(receiver, incoming.clone(), false)? {
+                result
+            } else {
+                RetainedResult {
+                    incoming: self.expression(receiver, incoming, true)?,
+                    loans: Vec::new(),
+                }
+            };
+            let mut captured = EvaluatedCaptures {
+                incoming: result.incoming,
+                identities: Vec::new(),
+                borrowed: Vec::new(),
+                loans: Vec::new(),
+                reads: Vec::new(),
+                snapshot_candidates: Vec::new(),
+                consumes_environment: false,
+            };
+            for loan in result.loans {
+                let source = &self.graph.loans[loan.0].source;
+                let Root::Binding(identity) = &source.root else {
+                    continue;
+                };
+                captured.borrowed.push(Path {
+                    place: source.clone(),
+                    through: Some(loan),
+                });
+                captured.loans.push((identity.clone(), loan));
+            }
+            return Ok(captured);
+        }
+        let source = self.place(receiver)?;
+        let Root::Binding(identity) = &source.place.root else {
+            return Err(Unavailable {
+                span: receiver.span,
+                reason: "bound method requires a checked local receiver".into(),
+            });
+        };
+        let identity = identity.clone();
+        let incoming = self.evaluate_place(receiver, incoming)?;
+        let loan = self.call_loan(source.clone(), mutable, mutable, expression.span);
+        Ok(EvaluatedCaptures {
+            incoming: self.event(incoming, Event::Borrow(loan), expression.span),
+            identities: vec![identity.clone()],
+            borrowed: vec![Path {
+                place: source.place,
+                through: Some(loan),
+            }],
+            loans: vec![(identity, loan)],
+            reads: Vec::new(),
+            snapshot_candidates: Vec::new(),
+            consumes_environment: false,
+        })
+    }
+
     /// The closure local an expression names, if it names one: a callee, or an argument passed on.
     pub(super) fn closure_local(&self, expression: &Spanned<Expr>) -> Option<CanonicalSymbolId> {
         if !matches!(expression.node, Expr::Ident(_)) {
@@ -245,6 +407,15 @@ impl Builder<'_> {
         }
         let identity = self.checker.type_info.resolved_identity(expression.span)?;
         self.closures.contains_key(identity).then(|| identity.clone())
+    }
+
+    /// Select a local bound method before ordinary indirect call projection discards its receiver dependency.
+    pub(super) fn bound_method_local(&self, expression: &Spanned<Expr>) -> Option<CanonicalSymbolId> {
+        self.closure_local(expression).filter(|identity| {
+            self.closures
+                .get(identity)
+                .is_some_and(|binding| binding.method_receiver)
+        })
     }
 
     /// Evaluate a closure local's Copy or independent arguments, then use the borrow it holds.
@@ -262,7 +433,7 @@ impl Builder<'_> {
                 .type_info
                 .resolved_write_type(closure.declaration_span, &closure.declaration_name)
         });
-        let parameters = match callable {
+        let parameters = match callable.map(|ty| ty.stored_callable_signature().unwrap_or(ty)) {
             Some(ResolvedType::Function(parameters, _)) => parameters.as_slice(),
             _ => {
                 return Err(Unavailable {
@@ -271,12 +442,22 @@ impl Builder<'_> {
                 });
             }
         };
-        for (position, argument) in arguments.iter().enumerate() {
-            let CallArg::Positional(value) = argument else {
-                return Err(Unavailable {
-                    span,
-                    reason: "a closure call needs positional arguments".into(),
-                });
+        let mut positional = parameters.iter().filter(|parameter| parameter.kind.accepts_position());
+        for argument in arguments {
+            let (value, logical_slot) = match argument {
+                CallArg::Positional(value) => (value, positional.next()),
+                CallArg::Named(name, value) => (
+                    value,
+                    parameters.iter().find(|parameter| {
+                        parameter.kind.accepts_keyword() && parameter.name() == Some(name.node.as_str())
+                    }),
+                ),
+                _ => {
+                    return Err(Unavailable {
+                        span,
+                        reason: "a closure call needs checked argument slots".into(),
+                    });
+                }
             };
             let copy = checker
                 .type_info
@@ -286,10 +467,7 @@ impl Builder<'_> {
                 incoming = self.expression(value, incoming, false)?;
                 continue;
             }
-            if parameters
-                .get(position)
-                .is_none_or(|parameter| parameter.kind != ParamKind::Normal || parameter.is_mut)
-            {
+            if logical_slot.is_none_or(|parameter| !parameter.kind.is_fixed() || parameter.is_mut) {
                 return Err(Unavailable {
                     span: value.span,
                     reason: "an inferred callable input must have a fixed immutable slot".into(),

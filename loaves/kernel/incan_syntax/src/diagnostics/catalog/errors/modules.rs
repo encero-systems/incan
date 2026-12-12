@@ -118,7 +118,7 @@ pub fn stdlib_import_not_exported(name: &str, module: &str, span: Span) -> Compi
 /// An item of `from std import …` names something other than a standard-library submodule.
 ///
 /// The standard-library root binds its submodules (`from std import toml`) and nothing else. The traits the root's own
-/// source imports (`Debug`, `Eq`, `Clone`, `From`, `Add`, `Error`, `Index`, `Callable1`, …) are not members of the
+/// source imports (`Debug`, `Eq`, `Clone`, `From`, `Add`, `Error`, `Index`, `Callable`, …) are not members of the
 /// root: each is declared in a `std.*` module, which `declaring_module` names when the compiler knows it. Without one,
 /// the hint lists the modules the root does bind.
 pub fn std_root_member_not_exported(name: &str, declaring_module: Option<&str>, span: Span) -> CompileError {

@@ -300,14 +300,15 @@ impl TypeChecker {
         traits
             .iter()
             .map(|trait_ref| {
-                let name = self.resolve_trait_bound_name(&trait_ref.node.name, trait_ref.span);
+                let bootstrap = self.bootstrap_callable_bound(&trait_ref.node);
+                let bound = bootstrap.as_ref().unwrap_or(&trait_ref.node);
+                let name = self.resolve_trait_bound_name(&bound.name, trait_ref.span);
                 let module_path = self.trait_bound_module_path(&name);
                 let source_name = self.trait_bound_source_name(&name);
                 TypeBoundInfo {
                     name,
                     source_name,
-                    type_args: trait_ref
-                        .node
+                    type_args: bound
                         .type_args
                         .iter()
                         .map(|arg| {

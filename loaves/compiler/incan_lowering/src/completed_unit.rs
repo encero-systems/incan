@@ -132,6 +132,23 @@ impl ReadyUnit {
                 &facts,
             )?;
         }
+        if inventories.externals.iter().any(|external| {
+            external.path == "std::boxed::Box::new"
+                && matches!(
+                    external.type_arguments.as_slice(),
+                    [incan_mir_plan_native::PlanType::Model(..)]
+                )
+        }) {
+            let unions = collect_unions(&context);
+            crate::callable_methods::retain_stored_adopter_bridges(
+                &retained_constructors,
+                &context,
+                &intrinsics,
+                &unions,
+                &inventories.functions,
+                &mut inventories.models,
+            )?;
+        }
         let zip_carriers = runtime_zip_carriers(&retained_constructors, &context, &intrinsics)?;
         drop(retained_constructors);
         // Closed frames keep their native layouts. Source readers use the original declaration inventory.

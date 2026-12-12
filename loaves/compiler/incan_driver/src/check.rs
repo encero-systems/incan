@@ -283,6 +283,16 @@ fn check_report_observed(
             },
         )
         .and_then(|mut checked| {
+            if let Some(index) = observed
+                && let Some(document) = &mut captured
+            {
+                checked_document::append_stored_callable_previews(
+                    document,
+                    &checked.type_infos[index],
+                    &checked.stored_callable_contracts,
+                    session.loaves(),
+                );
+            }
             let warnings = std::mem::take(&mut checked.warnings);
             let result: Result<(), CliDiagnosticFailure> = (|| {
                 session.check_receiver_inheritance(&modules, &checked)?;

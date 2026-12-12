@@ -25,8 +25,8 @@ pub def executable_owner_description() -> Description:
 
 
 pub def executable_namespace_description() -> Description:
-    """Associate outer declarations and decorator originals with authenticated first-use map slots."""
-    return model_description(EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/2", [
+    """Associate visible and embedded executable owners with authenticated first-use scope slots."""
+    return model_description(EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/3", [
         ModelField(identity=b"bodyir", name="module", storage="record@702749a1724a"),
         ModelField(identity=b"scopes", name="scope_digests", storage="list<option<string>>"),
         ModelField(identity=b"slots_", name="scope_slots", storage="list<u64>"),

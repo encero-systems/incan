@@ -28,13 +28,22 @@ pub fn encode_namespace_plan_roster(
     nominal_frames: &[NominalFrameFacts],
 ) -> Result<Vec<u8>, String> {
     let owner_count = executable_owner_scopes(module).count();
-    if source.is_empty() || owner_count != scopes.slots.len() {
+    if source.is_empty() {
         return Err("planning scope directory differs from its checked module".into());
     }
-    validate_scope_slots(&scopes.digests, &scopes.slots)?;
+    // The planning roster retains embedded executables inline. Its directory addresses the visible owners only.
+    let slots = scopes
+        .slots
+        .get(..owner_count)
+        .ok_or("planning scope directory does not cover its checked owners")?;
+    let count = slots.iter().copied().max().map_or(0, |slot| slot.saturating_add(1));
+    let digests = scopes
+        .digests
+        .get(..count)
+        .ok_or("planning scope slots do not name retained digests")?;
+    validate_scope_slots(digests, slots)?;
     let defaults = encode_default_rows(module)?;
-    let mut bytes =
-        postcard::to_allocvec(&(source, &scopes.digests, &scopes.slots)).map_err(|error| error.to_string())?;
+    let mut bytes = postcard::to_allocvec(&(source, digests, slots)).map_err(|error| error.to_string())?;
     let bodies: Vec<_> = module
         .bodies
         .iter_mut()

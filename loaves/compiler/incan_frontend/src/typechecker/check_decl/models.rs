@@ -65,7 +65,7 @@ impl TypeChecker {
         self.enter_owner_bound_scope(&model.type_params);
         self.refuse_unsupported_callable_markers(
             &model.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "model",
                 name: &model.name,
             },
@@ -209,6 +209,10 @@ impl TypeChecker {
         let mut resolved_trait_adoptions = Vec::new();
         let mut native_adoptions = Vec::new();
         for trait_ref in &model.traits {
+            let bootstrap = self
+                .bootstrap_callable_bound(&trait_ref.node)
+                .map(|bound| crate::ast::Spanned::new(bound, trait_ref.span));
+            let trait_ref = bootstrap.as_ref().unwrap_or(trait_ref);
             let trait_name = trait_ref.node.name.as_str();
             if let Some((trait_path, trait_metadata)) = self.imported_rust_trait_candidate(trait_name) {
                 native_adoptions.extend(self.check_native_trait_adoption(
@@ -278,8 +282,20 @@ impl TypeChecker {
             if let Some(default) = &field.node.default {
                 let field_ty = self.resolve_stored_type_checked(&field.node.ty);
                 self.check_work.field_defaults += 1;
-                let default_ty = self.check_expr_with_expected(default, Some(&field_ty));
-                if !self.types_compatible(&default_ty, &field_ty)
+                let identity = self.symbols.member_declaration_identity(
+                    &field.node.name,
+                    incan_semantics_core::SemanticSourceTargetKind::Field,
+                    field.span,
+                );
+                let (default_ty, collection) =
+                    self.check_stored_collection_value(default, Some(&field_ty), |checker| {
+                        checker.check_expr_with_expected(default, Some(&field_ty))
+                    });
+                self.attach_stored_collection(collection, Some(&identity), &model.name);
+                let accepted_callable =
+                    self.check_stored_callable_field(default, &default_ty, &field_ty, &identity, &model.name);
+                if !accepted_callable
+                    && !self.types_compatible(&default_ty, &field_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(

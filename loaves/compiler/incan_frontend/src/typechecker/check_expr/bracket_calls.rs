@@ -167,11 +167,16 @@ def three() -> int:
 
 def run() -> int:
     explicit = select[slot](3)
-    let select: list[() -> int] = [three]
+    let select: list[Callable[() -> int]] = [three]
     slot = 0
     return explicit + select[slot]()
 "#;
-        TypeChecker::new()
+        let directory = tempfile::tempdir()?;
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(crate::typechecker::diagnostic_test_support::callable_prelude(
+            directory.path(),
+        )?);
+        checker
             .check_test_program(&parse(source)?)
             .map_err(|errors| format!("{errors:?}"))?;
         Ok(())
