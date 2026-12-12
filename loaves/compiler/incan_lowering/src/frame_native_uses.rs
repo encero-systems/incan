@@ -833,6 +833,14 @@ impl FrameSelection<'_> {
         if let Some((policy, source)) = call.numeric_resize() {
             return crate::frame_resize::declare_resize(self, call, policy, source, intrinsics, &span).map(Some);
         }
+        if let SymbolOrigin::RustCrate(path) = &call.target.origin
+            && path
+                .iter()
+                .map(String::as_str)
+                .eq(crate::builtin_calls::value_error_path())
+        {
+            return Ok(Some(crate::builtin_calls::value_error_declaration(&span)));
+        }
         if matches!(call.target.origin, SymbolOrigin::Package { .. }) {
             return self.compiled_call(call, intrinsics, span);
         }

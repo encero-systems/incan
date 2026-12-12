@@ -509,17 +509,31 @@ fn lower_raise_value_error(
     };
     let operands = vec![borrow_str_operand(builder, message, span)?];
     let output = temporary(builder, PlanType::Never, span);
-    external_call(
-        builder,
-        "incan_std_primitives::errors::raise_value_error",
-        vec![PlanType::StrRef],
-        PlanType::Never,
-        operands,
-        output,
-        span,
-    );
+    crate::frame::emit_declared_external(builder, value_error_declaration(span), operands, output, span);
     builder.finish(TerminatorKind::Unreachable, span);
     Ok(())
+}
+
+/// Select the canonical Rust entry for the checked ValueError helper.
+pub(crate) const fn value_error_path() -> [&'static str; 3] {
+    use incan_lang::lang::stdlib::{INCAN_STD_ERRORS_MODULE, facets};
+
+    [
+        facets::PRIMITIVES,
+        INCAN_STD_ERRORS_MODULE,
+        HelperOp::RaiseValueError.as_str(),
+    ]
+}
+
+/// Declare the canonical diverging error ABI shared by checked preparation and emission.
+pub(crate) fn value_error_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: value_error_path().join("::"),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::StrRef],
+        return_type: PlanType::Never,
+        span: span.clone(),
+    }
 }
 
 /// Read already ordered positional elements, refusing spreading by name.

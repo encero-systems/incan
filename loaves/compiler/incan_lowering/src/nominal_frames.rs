@@ -499,6 +499,29 @@ pub(crate) fn native_call(
     destination: Option<&Place>,
     start: usize,
 ) -> Option<NativeCallFacts> {
+    if matches!(
+        callee,
+        Callee::Helper(incan_semantics_core::body_ir::HelperOp::RaiseValueError)
+    ) {
+        let [message] = args else { return None };
+        if destination.is_some() {
+            return None;
+        }
+        let message = message.as_one()?;
+        return Some(NativeCallFacts {
+            target: incan_semantics_core::body_ir::rust_item_identity(
+                &crate::builtin_calls::value_error_path().join("::"),
+            )?,
+            arguments: Vec::new(),
+            receiver: None,
+            result: None,
+            operands: crate::frame_native_operands::checked_operand(0, message)
+                .into_iter()
+                .collect(),
+            defaults: Vec::new(),
+            start,
+        });
+    }
     if let Callee::Function(CallableTarget::Local(call)) = callee {
         return crate::frame_source_operands::checked_callable_input(body, call, args, destination, start);
     }

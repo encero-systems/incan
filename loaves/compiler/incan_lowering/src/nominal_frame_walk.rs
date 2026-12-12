@@ -40,7 +40,7 @@ pub(super) fn visit_block<'a>(
     visit: &mut DeclarationVisit<'a, '_>,
     mut reached: Option<&mut ReachedSites<'a, '_>>,
 ) -> bool {
-    use incan_semantics_core::body_ir::{AssertionKind, Rvalue, StatementKind, TryErrorRouting};
+    use incan_semantics_core::body_ir::{AssertionKind, HelperOp, Rvalue, StatementKind, TryErrorRouting};
 
     for (position, statement) in statements.iter().enumerate() {
         if let Some(sites) = reached.as_deref_mut() {
@@ -169,6 +169,16 @@ pub(super) fn visit_block<'a>(
                 rvalue: Rvalue::Generator { .. },
                 ..
             } => return false,
+            StatementKind::Call {
+                callee: Callee::Helper(HelperOp::RaiseValueError),
+                ..
+            } => {
+                visit(
+                    statement,
+                    Some(reached_statement(position, inside_unsafe, reached.as_deref())),
+                );
+                return false;
+            }
             StatementKind::Call { .. }
             | StatementKind::Assign { .. }
             | StatementKind::Drop { .. }
@@ -270,7 +280,7 @@ fn visit_conditional<'a>(
 
 /// A lifted evaluator owns its control flow and keeps the containing frame's checked local IDs.
 fn visit_evaluator_inputs<'a>(frame: &Body, statements: &'a [Statement], visit: &mut DeclarationVisit<'a, '_>) {
-    use incan_semantics_core::body_ir::{Rvalue, StatementKind};
+    use incan_semantics_core::body_ir::{HelperOp, Rvalue, StatementKind};
 
     visit_block(
         frame,
@@ -280,7 +290,8 @@ fn visit_evaluator_inputs<'a>(frame: &Body, statements: &'a [Statement], visit: 
         &mut false,
         &mut |statement, _| match &statement.kind {
             StatementKind::Call { callee, args, .. }
-                if selected_native_call(callee, args).is_some()
+                if matches!(callee, Callee::Helper(HelperOp::RaiseValueError))
+                    || selected_native_call(callee, args).is_some()
                     || crate::strings::CheckedTextHelper::for_call(callee, args).is_some() =>
             {
                 visit(statement, None);
