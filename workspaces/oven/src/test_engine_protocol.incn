@@ -1,6 +1,8 @@
 """Engine control-channel boundaries reject malformed input before allocating or admitting work."""
 
 from core_process import executable, spawn_detached
+from rust::std::io import Write
+from rust::std::os::unix::net import UnixStream
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration
 from rust::std::string import String as RustString
@@ -27,7 +29,7 @@ from store_path_conversion import compact, snapshot, store_path
 from engine_proofs import report
 from std.json import JsonValue, parse
 from rust::std::process import Child, Command
-from pub::incan_platform.ipc import Connection, listen
+from pub::incan_platform.ipc import Connection
 from engine_endpoint import owner_uid, connect_with
 from engine_service import greet
 from toolchain import load_toolchain, toolchain_directory
@@ -55,7 +57,6 @@ from engine_wire import RefusalKind, zero_id, joined, scalar
 from engine_protocol_fixtures import (
     await_connection, await_exit, await_service, detail, json_text_is, launch_service, release_service_result, stop_engine,
 )
-from engine_socket_fixtures import socket_directory
 from trace_adapter import count_work, finish_counting
 from error_text import json_result
 from json_fields import required_int, required_text, string_value
@@ -65,23 +66,15 @@ from pub::incan_platform.error_text import io_result, store_result
 
 pub def test_a_frame_read_waits_when_the_peer_would_block_between_parts() -> Result[None, str]:
     """A nonblocking transport resumes one frame after its peer pauses between partial writes."""
-    scratch = scratch_directory()?
-    endpoints = socket_directory(scratch.path())?
-    socket = endpoints.path().joinpath("split.sock")
-    source = scratch.path().joinpath("writer.incn")
-    write(
-        source,
-        "from rust::std::io import Write\nfrom rust::std::os::unix::net import UnixStream\nfrom rust::std::thread import sleep\nfrom rust::std::time import Duration\ndef main() -> None:\n    mut peer = UnixStream.connect(\"" + socket.0 + "\").unwrap()\n    peer.write_all([97u8 for _index in range(17)]).unwrap()\n    sleep(Duration.from_millis(20))\n    peer.write_all([98u8 for _index in range(47)]).unwrap()\n",
-    )?
-    mut listener = listen(socket.0, true)?
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    mut writer = spawn_detached(binary, ["run", source.0], {})?
-    reader = listener.accept()?
+    mut writer, peer = UnixStream.pair().map_err((error) => str(error))?
+    reader = Connection.from_stream(peer)?
+    writer.write_all([97u8 for _index in range(17)]).map_err((error) => str(error))?
     worker = spawn(() => read_split_frame(reader))
+    sleep(Duration.from_millis(20))
+    writer.write_all([98u8 for _index in range(47)]).map_err((error) => str(error))?
     match worker.join():
-        Ok(outcome) => outcome?
+        Ok(outcome) => return outcome
         Err(_) => return Err("split-frame reader thread panicked")
-    return await_exit(writer, true)
 
 
 def read_split_frame(reader: Connection) -> Result[None, str]:
