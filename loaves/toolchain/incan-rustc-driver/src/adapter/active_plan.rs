@@ -352,6 +352,9 @@ impl PlanReader {
 
     /// The first source-local function item named `name` among the session's crate items.
     pub(crate) fn item(&self, tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+        if super::late_hir::active() {
+            return super::late_hir::item(name);
+        }
         self.named_items
             .get_or_init(|| {
                 let mut items = HashMap::new();

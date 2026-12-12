@@ -14,8 +14,8 @@ mod type_shapes;
 
 pub use ancestral_paths::{ancestral_rust_display, ancestral_rust_path, is_box_carrier_path};
 pub use signature_rules::{
-    COMPILER_OWNED_FUNCTION_SIGNATURE_RULES, METADATA_FREE_FUNCTION_SIGNATURE_RULES, RustFunctionParamRule,
-    RustFunctionSignatureRule, compiler_owned_function_signature, metadata_free_function_signature,
+    COMPILER_OWNED_FUNCTION_SIGNATURE_RULES, RUST_PANIC_HOOK_CALL_PATH, RustFunctionParamRule,
+    RustFunctionSignatureRule, compiler_owned_function_signature, rust_function_bridge_path,
 };
 pub use source_bounds::{
     rust_display_is_callable_bound, rust_source_borrowed_type_param_bound_display,
@@ -173,41 +173,21 @@ impl RustCollectionFamily {
     pub fn for_canonical_path(path: &str) -> Option<Self> {
         let path = path.split('<').next().unwrap_or(path);
         match path {
-            "std::collections::HashMap"
-            | "std::collections::hash_map::HashMap"
-            | "hashbrown::HashMap"
-            | "hashbrown::map::HashMap" => Some(Self::HashMap),
+            "std::collections::HashMap" | "std::collections::hash_map::HashMap" => Some(Self::HashMap),
             "std::collections::BTreeMap" | "alloc::collections::btree_map::BTreeMap" => Some(Self::BTreeMap),
-            "std::collections::HashSet"
-            | "std::collections::hash_set::HashSet"
-            | "hashbrown::HashSet"
-            | "hashbrown::set::HashSet" => Some(Self::HashSet),
+            "std::collections::HashSet" | "std::collections::hash_set::HashSet" => Some(Self::HashSet),
             "std::collections::BTreeSet" | "alloc::collections::btree_set::BTreeSet" => Some(Self::BTreeSet),
             _ => None,
         }
     }
 
-    /// Classify an Incan or imported collection type name into a supported collection family.
+    /// Return the native carrier selected for an Incan source collection.
     #[must_use]
     pub fn for_type_name(name: &str) -> Option<Self> {
         match collections::from_str(name) {
-            Some(CollectionTypeId::Dict) => return Some(Self::HashMap),
-            Some(CollectionTypeId::Set) => return Some(Self::HashSet),
-            _ => {}
-        }
-        match name {
-            "BTreeMap" => Some(Self::BTreeMap),
-            "BTreeSet" => Some(Self::BTreeSet),
+            Some(CollectionTypeId::Dict) => Some(Self::HashMap),
+            Some(CollectionTypeId::Set) => Some(Self::HashSet),
             _ => None,
-        }
-    }
-
-    /// Whether `method` is a borrow-sensitive lookup on this collection family.
-    #[must_use]
-    pub fn preserves_lookup_arg_shape(self, method: &str) -> bool {
-        match self {
-            Self::HashMap | Self::BTreeMap => matches!(method, "get" | "contains_key"),
-            Self::HashSet | Self::BTreeSet => method == "contains",
         }
     }
 }
@@ -216,7 +196,7 @@ impl RustItemMetadata {
     /// Classify this metadata item as a supported std/alloc collection family when applicable.
     #[must_use]
     pub fn collection_family(&self) -> Option<RustCollectionFamily> {
-        RustCollectionFamily::for_canonical_path(&self.canonical_path)
+        RustCollectionFamily::for_canonical_path(self.definition_path.as_deref().unwrap_or(&self.canonical_path))
     }
 }
 

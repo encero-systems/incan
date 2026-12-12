@@ -3,6 +3,7 @@
 use crate::error::PlanError;
 use crate::identity::DriverIdentity;
 use crate::native_crates::native_roots;
+use crate::native_macro_reach::NativeMacroReach;
 use crate::plan::{CalleeKind, Carrier, Plan, PlanType, TerminatorKind};
 use crate::spans::Sources;
 use crate::{bodies, callees, declarations, types, union_debug, validation, value_enum_serde};
@@ -24,20 +25,29 @@ mod callbacks;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
+mod late_adoptions;
+mod late_clone_groups;
+mod late_closure;
+mod late_hir;
 mod library_verification;
+mod mixed;
 mod native_object_products;
 mod rustc_queries;
 pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
 pub(crate) use external_verification::VerifiedExternals;
+pub(crate) use late_hir::active as mixed_active;
+pub(crate) use late_hir::is_incan as mixed_incan_definition;
+pub(crate) use late_hir::item as mixed_plan_item;
 use library_verification::{
     add_source_backed_declarations, has_opaque_return_abi, instantiate_generic_externals, native_bridge_items,
     native_static_items, verify_library_argument_profiles, verify_library_enum, verify_library_layouts,
     verify_planned_clone_bounds,
 };
+pub(crate) use mixed::{MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs, MixedRustSource};
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
-pub(crate) use rustc_queries::{active_plan, recover};
+pub(crate) use rustc_queries::{active_plan, mixed_layout_type, recover};
 use rustc_queries::{
     ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature, refuse,
     replace_active_plan,
@@ -82,7 +92,7 @@ pub enum DriverError {
 struct Callbacks {
     /// The unstable features the unit's description declares; this session enables them and no others.
     features: Vec<String>,
-    library_facades: Vec<crate::library_exports::LibraryFacade>,
+    library_facades: Arc<Vec<crate::library_exports::LibraryFacade>>,
     search: Vec<rustc_session::search_paths::SearchPath>,
     shared: Vec<String>,
     development: bool,
@@ -98,6 +108,17 @@ struct Callbacks {
     /// Record-backed definitions and tracked inputs transferred to the compiler thread at session creation.
     reader: Option<Arc<PlanReader>>,
     external_verification: external_verification::VerifiedExternals,
+    /// Select native macros after the synthetic root's exact extern declarations exist, before expansion.
+    macro_selection: Option<MacroSelection>,
+    deferred: Option<NativeMacroReach>,
+}
+
+/// Candidate bindings and the compiler identity from the same native invocation that will use them.
+struct MacroSelection {
+    externs: Vec<(String, PathBuf)>,
+    search: Vec<PathBuf>,
+    sysroot: PathBuf,
+    host: String,
 }
 
 /// Compile a plan supplied directly by an Incan caller function into a native binary.
@@ -114,7 +135,7 @@ struct Callbacks {
 /// `overflow_checks` is the unit profile's integer overflow policy, the one the lowering already applied to the plan;
 /// rustc applies the same policy to the arithmetic it compiles from Rust crates, such as inlined standard library code.
 pub fn compile(
-    plan: Plan,
+    plan: Arc<Plan>,
     crate_name: &str,
     output: &Path,
     identity: &DriverIdentity,
@@ -126,13 +147,16 @@ pub fn compile(
     installed: &crate::native_shared::InstalledNative,
     kind: UnitKind,
     overflow_checks: bool,
-    library_facades: Vec<crate::library_exports::LibraryFacade>,
+    library_facades: Arc<Vec<crate::library_exports::LibraryFacade>>,
     plan_record_report: Option<&Path>,
     compact_definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
     previous_link_locator: Option<&Path>,
     captured_sources: Option<PathBuf>,
     captured_texts: BTreeMap<String, String>,
-) -> Result<(), DriverError> {
+    contained: bool,
+    admitted_carriers: Option<Vec<(String, PathBuf)>>,
+    admitted_objects: Option<&Path>,
+) -> Result<Option<NativeMacroReach>, DriverError> {
     ensure_no_active_plan()?;
     let mut timing = crate::native_timing::Timing::requested();
     force_plan_failure_once()?;
@@ -150,29 +174,61 @@ pub fn compile(
         ));
     }
     let shared = match shared_store {
+        Some(_) if contained => admitted_carriers
+            .ok_or_else(|| DriverError::Invocation("governed development compile has no selected carriers".into()))?,
         Some(store) => {
             let mut roots = native_roots(&plan);
             if kind == UnitKind::Test {
                 roots.insert("test");
             }
-            crate::native_shared::libraries(roots, externs, dependency_search_paths, identity, store, installed)?
+            let selection = NativeMacroReach::select(
+                externs
+                    .iter()
+                    .filter(|(name, _)| roots.contains(name.as_str()))
+                    .map(|(_, path)| path.clone()),
+                externs,
+                dependency_search_paths,
+                &identity.sysroot,
+                &identity.target,
+            )
+            .map_err(DriverError::Invocation)?;
+            let needs_macro_host = !selection.macros.is_empty();
+            if needs_macro_host {
+                // Carrier production itself enters rustc. First obtain the whole unit's native selection without it.
+                Vec::new()
+            } else {
+                crate::native_shared::libraries(roots, externs, dependency_search_paths, identity, store, installed)?
+            }
         }
         None => Vec::new(),
     };
     timing.mark("shared_dependencies");
 
     // ---- Fresh rustc session and planned MIR ----
-    let _capture =
-        crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
-    let reader =
-        PlanReader::new(Arc::new(plan), plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
+    let _capture = crate::spans::captured_source_scope(
+        captured_sources,
+        captured_texts,
+        crate::spans::CapturedSourceNames::Files,
+    )
+    .map_err(DriverError::Invocation)?;
+    let reader = PlanReader::new(plan, plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
     let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
-    let mut args = compilation_arguments(crate_name, output, identity, kind, overflow_checks, &all);
+    let mut args = compilation_arguments(
+        crate_name,
+        output,
+        identity,
+        kind,
+        overflow_checks,
+        &all,
+        "2024",
+        SYNTHETIC_SOURCE_NAME,
+    );
     let search = crate::native_search::dependencies(&all, dependency_search_paths);
     let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
     append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
+
     args.extend_from_slice(rustc_args);
     let private = match plan_record_report {
         Some(report)
@@ -192,11 +248,13 @@ pub fn compile(
         }
         _ => None,
     };
-    let stores_objects = shared_store.is_some() && identity.target.ends_with("-apple-darwin");
+    let stores_objects =
+        shared_store.is_some() && (identity.target.ends_with("-apple-darwin") || admitted_objects.is_some());
     let mut completed = native_object_products::LinkCapture::issue(
         private.as_ref().zip(shared_store).filter(|_| stores_objects),
         &mut args,
         previous_link_locator,
+        admitted_objects,
     );
     timing.mark("native_arguments");
     let mut callbacks = Callbacks {
@@ -213,10 +271,20 @@ pub fn compile(
         partition: kind == UnitKind::Program,
         reader: Some(Arc::new(reader)),
         external_verification: std::mem::take(&mut *compilation),
+        macro_selection: (!contained).then(|| MacroSelection {
+            externs: all,
+            search: dependency_search_paths.to_vec(),
+            sysroot: identity.sysroot.clone(),
+            host: identity.target.clone(),
+        }),
+        deferred: None,
     };
     let compiled = run_plan_compiler(&args, &mut callbacks);
     *compilation = std::mem::take(&mut callbacks.external_verification);
     compiled?;
+    if let Some(reach) = callbacks.deferred {
+        return Ok(Some(reach));
+    }
 
     // ---- Completed loader witnesses ----
     if let Some(held) = &private {
@@ -230,7 +298,7 @@ pub fn compile(
         capture.store_result(output);
     }
     callbacks.timing.mark("loader_witness");
-    Ok(())
+    Ok(None)
 }
 
 /// Admit the plan and the crate name before acquiring native compilation state.
@@ -537,6 +605,8 @@ fn compilation_arguments(
     kind: UnitKind,
     overflow_checks: bool,
     externs: &[(String, PathBuf)],
+    edition: &str,
+    source: &str,
 ) -> Vec<String> {
     let overflow = if overflow_checks { "yes" } else { "no" };
     let optimization = optimization_level(overflow_checks);
@@ -548,7 +618,7 @@ fn compilation_arguments(
         "--crate-name".into(),
         crate_name.into(),
         "--edition".into(),
-        "2024".into(),
+        edition.into(),
         "--cap-lints".into(),
         "allow".into(),
         "-C".into(),
@@ -561,7 +631,7 @@ fn compilation_arguments(
         output.to_string_lossy().into_owned(),
         // A named input is never read: the callback installs the source-free root without consuming stdin. Its name
         // is stable because authored spans are loaded from the plan and remapped independently.
-        SYNTHETIC_SOURCE_NAME.into(),
+        source.into(),
     ];
     if kind == UnitKind::Library {
         args.extend(["--crate-type".into(), "lib".into()]);
@@ -642,7 +712,7 @@ fn sysroot_linkage(identity: &DriverIdentity) -> Vec<String> {
 /// installation's carrier store, and the toolchain's standard library directory. A viewed copy of the executable loads
 /// them wherever it is placed. Proc-macro and other compile-time libraries are never loaded at run time, so their
 /// directories are not searched.
-fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIdentity, darwin: bool) -> Vec<String> {
+pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIdentity, darwin: bool) -> Vec<String> {
     let mut directories: Vec<PathBuf> = vec![identity.sysroot.join("lib/rustlib").join(&identity.target).join("lib")];
     for (_, path) in linked {
         let shared = matches!(path.extension().and_then(|e| e.to_str()), Some("dylib" | "so"));
@@ -790,7 +860,13 @@ pub def owned(limit: int) -> bool:
 
         let source = CALLABLE_LENDING_SOURCE;
         let directory = tempfile::tempdir()?;
-        let file = directory.path().join("lib.incn");
+        let project = directory.path();
+        let file = project.join("src/lib.incn");
+        std::fs::create_dir(project.join("src"))?;
+        std::fs::write(
+            project.join("loaf.toml"),
+            "[project]\nname = \"callable_lending\"\nversion = \"0.1.0\"\n",
+        )?;
         std::fs::write(&file, source)?;
         let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
@@ -837,31 +913,7 @@ pub def owned(limit: int) -> bool:
                 .any(|external| external.path == "incan_native_runtime::append_list"),
             "missing the native list append"
         );
-        let unit = describe_callable_fixture(&file)?;
-        let dependencies = crate::frontend::dependencies(&unit, &[])?;
-        let output = directory.path().join("libcallable_lending.rlib");
-        super::compile(
-            plan,
-            "callable_lending",
-            &output,
-            &crate::identity::verify_loaded_test_sysroot()?,
-            &dependencies.externs,
-            &dependencies.directories,
-            &[],
-            &unit.toolchain_access,
-            None,
-            &Default::default(),
-            UnitKind::Library,
-            false,
-            Vec::new(),
-            None,
-            Vec::new(),
-            None,
-            None,
-            Default::default(),
-        )?;
-        assert!(output.is_file());
-        Ok(())
+        build_callable_fixture(project)
     }
 
     /// Identify the caller's owned payload and its copied view in the writable environment constructor.
@@ -1055,10 +1107,8 @@ pub def owned(limit: int) -> bool:
         Ok(())
     }
 
-    /// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
-    fn describe_callable_fixture(
-        source: &Path,
-    ) -> Result<incan_driver::unit::UnitDescription, Box<dyn std::error::Error>> {
+    /// Compile the fixture through Oven so the selected native macro reach is settled before publication.
+    fn build_callable_fixture(project: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let selected_path = |variable| {
             std::env::var_os(variable)
                 .filter(|path| !path.is_empty())
@@ -1078,19 +1128,24 @@ pub def owned(limit: int) -> bool:
             home.join("bin").join("oven")
         };
         let output = std::process::Command::new(&oven)
-            .arg("describe-unit")
-            .arg(source)
-            .args(["--unattended", "--profile", "release"])
+            .current_dir(project)
+            .args(["build", "--profile", "release"])
             .output()
             .map_err(|error| format!("cannot run {} for the callable fixture: {error}", oven.display()))?;
         if !output.status.success() {
             return Err(format!(
-                "could not describe callable fixture: {}",
+                "could not build callable fixture: {}",
                 String::from_utf8_lossy(&output.stderr)
             )
             .into());
         }
-        Ok(incan_driver::unit::UnitDescription::parse(&output.stdout, source)?)
+        let library = project.join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib");
+        assert!(
+            library.is_file(),
+            "missing callable fixture library at {}",
+            library.display()
+        );
+        Ok(())
     }
 
     /// Check the actual native carriers and captures before compiling the fixture.

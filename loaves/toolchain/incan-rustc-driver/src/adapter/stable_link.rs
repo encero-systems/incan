@@ -12,6 +12,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Private argument through which the adapter supplies its already validated absolute native store.
+/// A governed link can use only the predecessor objects staged by Oven for this request.
+pub(crate) const ADMITTED_OBJECTS_ARGUMENT: &str = "--incan-admitted-objects=";
+/// The prefix stripped by Darwin ld to point debug maps at Oven's published object names.
+pub(crate) const DEBUG_MAP_PREFIX_ARGUMENT: &str = "--incan-debug-map-prefix=";
+/// The Linux development linker forwards to the selected compiler driver.
+pub(crate) const NATIVE_LINKER_ARGUMENT: &str = "--incan-native-linker=";
 pub(crate) const STORE_ARGUMENT: &str = "--incan-link-input-store=";
 /// The current compiler's optional completed regular-object handoff, owned by its private output lease.
 pub(crate) const COMPLETED_ARGUMENT: &str = "--incan-link-completed-objects=";
@@ -84,15 +90,32 @@ const LAUNCHER: &str = "/usr/bin/ld";
 /// link, preparing the inputs and running ld, are each an invocation span, so a trace splits the link.
 pub(crate) fn run(arguments: &[String]) -> io::Result<i32> {
     let store = link_store(arguments)?;
+    let admitted = selected_path(arguments, ADMITTED_OBJECTS_ARGUMENT)?;
+    let debug_prefix = selected_path(arguments, DEBUG_MAP_PREFIX_ARGUMENT)?;
     let mut completed = CompletedLink::open(arguments);
-    let rewritten = stable_arguments(&store, arguments, completed.as_mut())?;
-    let linker = linker(arguments, std::env::var_os("TOOLCHAINS").is_some());
+    let mut rewritten = stable_arguments(&store, admitted, arguments, completed.as_mut())?;
+    if let Some(prefix) = debug_prefix {
+        rewritten.push("-oso_prefix".into());
+        rewritten.push(prefix.display().to_string());
+    }
+    let mut link = match selected_path(arguments, NATIVE_LINKER_ARGUMENT)? {
+        Some(program) => Command::new(program),
+        None => {
+            let mut darwin = Command::new(linker(arguments, std::env::var_os("TOOLCHAINS").is_some()));
+            // The development profile favors faster links over deduplication.
+            darwin.arg("-no_deduplicate");
+            darwin
+        }
+    };
+    if debug_prefix.is_some() {
+        // The published bytes can already exist under the same digest with another filesystem timestamp.
+        // Darwin's OSO entries identify these objects by their content-named path alone.
+        link.env("ZERO_AR_DATE", "1");
+    }
     let _invocation =
-        tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::run_linker", linker = %linker.display())
+        tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::run_linker", linker = %Path::new(link.get_program()).display())
             .entered();
-    // Development links skip ld's deduplication pass: a debug executable gains nothing from folded duplicates, and
-    // the pass is a measurable share of an edit's link.
-    let status = Command::new(linker).arg("-no_deduplicate").args(rewritten).status()?;
+    let status = link.args(rewritten).status()?;
     drop(_invocation);
     if status.success()
         && let Some(completed) = completed
@@ -105,21 +128,35 @@ pub(crate) fn run(arguments: &[String]) -> io::Result<i32> {
 /// The argument vector with every object and archive input named by its content, and the store argument removed.
 fn stable_arguments(
     store: &Path,
+    admitted: Option<&Path>,
     arguments: &[String],
     mut completed: Option<&mut CompletedLink>,
 ) -> io::Result<Vec<String>> {
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::link_inputs").entered();
+    let regular_only = arguments
+        .iter()
+        .any(|argument| argument.starts_with(NATIVE_LINKER_ARGUMENT));
     let mut rewritten = Vec::with_capacity(arguments.len());
     for argument in arguments {
-        if argument.starts_with(STORE_ARGUMENT) || argument.starts_with(COMPLETED_ARGUMENT) {
+        if argument.starts_with(STORE_ARGUMENT)
+            || argument.starts_with(COMPLETED_ARGUMENT)
+            || argument.starts_with(ADMITTED_OBJECTS_ARGUMENT)
+            || argument.starts_with(DEBUG_MAP_PREFIX_ARGUMENT)
+            || argument.starts_with(NATIVE_LINKER_ARGUMENT)
+        {
             continue;
         }
         let path = Path::new(argument);
-        match link_input_suffix(path)? {
+        let suffix = if regular_only {
+            (path.extension().is_some_and(|ext| ext == "o") && path.is_file()).then_some("o")
+        } else {
+            link_input_suffix(path)?
+        };
+        match suffix {
             Some(suffix) => {
                 let selected = match completed.as_deref_mut().filter(|_| suffix == "o") {
-                    Some(completed) => completed.select_object(store, path)?,
-                    None => stable_input(store, path, suffix)?,
+                    Some(completed) => completed.select_object(store, admitted, path)?,
+                    None => stable_input_from(store, admitted, path, suffix)?,
                 };
                 rewritten.push(selected.to_string_lossy().into_owned());
             }
@@ -199,13 +236,13 @@ impl CompletedLink {
     }
 
     /// Choose a prior sealed input only for the same successfully transferred regular group and exact current operand.
-    fn select_object(&mut self, store: &Path, source: &Path) -> io::Result<PathBuf> {
+    fn select_object(&mut self, store: &Path, admitted: Option<&Path>, source: &Path) -> io::Result<PathBuf> {
         let Some(completed) = self
             .sources
             .remove(source)
             .filter(|completed| current_object(completed))
         else {
-            return stable_input(store, source, "o");
+            return stable_input_from(store, admitted, source, "o");
         };
         let working = self
             .finalized
@@ -226,11 +263,11 @@ impl CompletedLink {
                 && completed.inode == prior.inode
                 && completed.length == prior.length
                 && completed.modified == prior.modified
-                && verified_content_object(store, &prior.selected)
+                && verified_content_object(admitted.unwrap_or(store), store, &prior.selected)
         });
         let selected = match previous.filter(|_| current_object(&completed)) {
-            Some(prior) => prior.selected,
-            None => stable_input(store, source, "o")?,
+            Some(prior) => mirror_admitted_object(store, &prior.selected, admitted)?,
+            None => stable_input_from(store, admitted, source, "o")?,
         };
         if current_object(&completed) {
             self.linked.push(LinkedObject {
@@ -296,14 +333,14 @@ pub(crate) fn content_object_path(store: &Path, digest: &str) -> Option<PathBuf>
 }
 
 /// Verify the predecessor's content name against its current sealed object.
-fn verified_content_object(store: &Path, object: &Path) -> bool {
+fn verified_content_object(store: &Path, memo: &Path, object: &Path) -> bool {
     content_object_digest(store, object).is_some_and(|digest| {
         let Ok(before) = fs::symlink_metadata(object) else {
             return false;
         };
         before.is_file()
             && before.mode() & 0o222 == 0
-            && identified_digest(store, object, link_input_digest).is_ok_and(|observed| observed == digest)
+            && identified_digest(memo, object, link_input_digest).is_ok_and(|observed| observed == digest)
             && fs::symlink_metadata(object).is_ok_and(|after| file_identity(&before) == file_identity(&after))
     })
 }
@@ -366,6 +403,19 @@ fn link_store(arguments: &[String]) -> io::Result<PathBuf> {
     Ok(store)
 }
 
+/// Select one absolute exchange path for the requested link option.
+fn selected_path<'a>(arguments: &'a [String], option: &str) -> io::Result<Option<&'a Path>> {
+    let mut selected = arguments.iter().filter_map(|argument| argument.strip_prefix(option));
+    let root = selected.next().map(Path::new);
+    if root.is_some_and(|path| !path.is_absolute()) || selected.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid native link exchange path",
+        ));
+    }
+    Ok(root)
+}
+
 /// Classify the link inputs whose paths Darwin records, recognizing extensionless Bakery archives by their magic.
 fn link_input_suffix(path: &Path) -> io::Result<Option<&'static str>> {
     if !path.is_file() {
@@ -385,8 +435,22 @@ fn link_input_suffix(path: &Path) -> io::Result<Option<&'static str>> {
 /// Publish one link input once beneath its digest. An existing content name is reused only while it still holds
 /// those exact bytes; one that does not, as a power loss before the unit's seal can leave it, is replaced whole by a
 /// verified copy.
+#[cfg(test)]
 fn stable_input(store: &Path, source: &Path, suffix: &str) -> io::Result<PathBuf> {
+    stable_input_from(store, None, source, suffix)
+}
+
+/// Select a read-only predecessor by digest even if this worker has no earlier rustc session.
+fn stable_input_from(store: &Path, admitted: Option<&Path>, source: &Path, suffix: &str) -> io::Result<PathBuf> {
     let mut source = LinkInput::admit(store, source, None)?;
+    if suffix == "o"
+        && let Some(root) = admitted
+        && let Some(path) = content_object_path(root, &source.digest)
+        && verified_content_object(root, store, &path)
+    {
+        source.require_current()?;
+        return mirror_admitted_object(store, &path, admitted);
+    }
     let directory = store.join("link-inputs/sha256").join(&source.digest[..2]);
     let target = directory.join(format!("{}.{suffix}", source.digest));
     fs::create_dir_all(&directory)?;
@@ -438,6 +502,27 @@ fn stable_input(store: &Path, source: &Path, suffix: &str) -> io::Result<PathBuf
         verify_published_input(store, &target, &source.digest)?;
     }
     Ok(target)
+}
+
+/// Every governed ld operand names its published location beneath the debug-map prefix. Exact predecessor bytes
+/// stay in read-only staging, and a private alias supplies those bytes under the same linker spelling.
+fn mirror_admitted_object(store: &Path, path: &Path, admitted: Option<&Path>) -> io::Result<PathBuf> {
+    let Some(root) = admitted else {
+        return Ok(path.to_owned());
+    };
+    let digest = content_object_digest(root, path).ok_or_else(published_content_error)?;
+    let target = content_object_path(store, digest).ok_or_else(published_content_error)?;
+    fs::create_dir_all(target.parent().ok_or_else(published_content_error)?)?;
+    match std::os::unix::fs::symlink(path, &target) {
+        Ok(()) => Ok(target),
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::read_link(&target).is_ok_and(|found| found == path) =>
+        {
+            Ok(target)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// One authenticated input open through any copy, with its exact current file observation.
@@ -912,10 +997,10 @@ pub(super) mod tests {
         // A receipt is recorded only once the file clock has left the change's tick (at most one kernel tick on Linux),
         // so the first use after that may hash; the reuse after it answers from the receipts.
         settle_test_inputs(&[&object, &published])?;
-        assert!(verified_content_object(&store, &published));
+        assert!(verified_content_object(&store, &store, &published));
         assert_eq!(stable_input(&store, &object, "o")?, published);
         let first_settled = take_link_work();
-        assert!(verified_content_object(&store, &published));
+        assert!(verified_content_object(&store, &store, &published));
         assert_eq!(stable_input(&store, &object, "o")?, published);
         let reuse = take_link_work();
         assert_eq!(fs::read(&published)?, bytes);
@@ -926,7 +1011,7 @@ pub(super) mod tests {
         assert_eq!(stale.ino(), original.ino());
         assert_eq!(stale.len(), original.len());
         assert_eq!(stale.modified()?, original.modified()?);
-        assert!(!verified_content_object(&store, &published));
+        assert!(!verified_content_object(&store, &store, &published));
         let refusal = take_link_work();
         assert_eq!(refusal.final_hash, length);
 
@@ -937,9 +1022,9 @@ pub(super) mod tests {
         assert_ne!(fs::metadata(&repaired)?.ino(), stale.ino());
         assert_eq!(fs::read(&repaired)?, bytes);
         settle_test_inputs(&[&repaired])?;
-        assert!(verified_content_object(&store, &repaired));
+        assert!(verified_content_object(&store, &store, &repaired));
         let _ = take_link_work();
-        assert!(verified_content_object(&store, &repaired));
+        assert!(verified_content_object(&store, &store, &repaired));
         let repaired_reuse = take_link_work();
         verify_concurrent_publication(&root, &store)?;
         let repair_staged = verify_concurrent_repair(&store, &object, &repaired, bytes)?;
@@ -1004,7 +1089,7 @@ pub(super) mod tests {
         })?;
         assert_eq!(first, second);
         assert_eq!(fs::read(&first)?, bytes);
-        assert!(verified_content_object(store, &first));
+        assert!(verified_content_object(store, store, &first));
         Ok(())
     }
 
@@ -1034,7 +1119,7 @@ pub(super) mod tests {
         assert_eq!(second, target);
         assert_ne!(fs::metadata(target)?.ino(), stale.ino());
         assert_eq!(fs::read(target)?, bytes);
-        assert!(verified_content_object(store, target));
+        assert!(verified_content_object(store, store, target));
         Ok(first_work.staged + second_work.staged)
     }
 }

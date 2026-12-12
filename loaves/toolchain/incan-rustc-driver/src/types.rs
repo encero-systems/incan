@@ -523,7 +523,11 @@ fn bound_callable_inputs<'tcx>(
 
 /// Recover the exact injected dyn alias, including rustc's Fn supertrait and bound-input lifetime lowering.
 pub fn callable_object_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
-    model_type(tcx, &crate::cloneable_closures::alias_name(signature))
+    let name = crate::cloneable_closures::alias_name(signature);
+    if let Some(def) = crate::adapter::mixed_plan_item(&name) {
+        return Ok(tcx.type_of(def).instantiate_identity().skip_normalization());
+    }
+    model_type(tcx, &name)
 }
 
 /// Build the exact dyn FnOnce object whose owned box transfers its environment during invocation.
@@ -555,6 +559,16 @@ pub fn borrowing_callable_object_type<'tcx>(
     exclusive: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
     bounded_callable_object_type(tcx, signature, false, exclusive, false, false, tcx.lifetimes.re_erased)
+}
+
+/// Retain the constructor's shared capture lifetime in its boxed callable result.
+pub(crate) fn lent_callable_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    signature: &[PlanType],
+    region: rustc_middle::ty::Region<'tcx>,
+) -> Result<Ty<'tcx>, PlanError> {
+    let object = bounded_callable_object_type(tcx, signature, false, false, false, false, region)?;
+    Ok(Ty::new_box(tcx, object))
 }
 
 /// Retain the exact auto traits admitted by checking on a native owned callback object.
@@ -674,6 +688,9 @@ fn native_array_type<'tcx>(tcx: TyCtxt<'tcx>, elements: &[PlanType], count: i64)
 
 /// Resolve an injected model or its concrete layout alias; aliases retain the same underlying source-named ADT.
 pub fn model_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanError> {
+    if let Some(layout) = crate::adapter::mixed_layout_type(tcx, name) {
+        return layout;
+    }
     let definition = tcx
         .hir_crate_items(())
         .free_items()
@@ -844,6 +861,9 @@ fn collection_leaf_type<'tcx>(tcx: TyCtxt<'tcx>, leaf: &ListLeaf) -> Result<Ty<'
 
 /// Resolve an injected source enum or concrete standard-carrier alias by its validated plan declaration name.
 pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanError> {
+    if let Some(layout) = crate::adapter::mixed_layout_type(tcx, name) {
+        return layout;
+    }
     let definition = tcx
         .hir_crate_items(())
         .free_items()
@@ -859,6 +879,27 @@ pub fn enum_type<'tcx>(tcx: TyCtxt<'tcx>, name: &str) -> Result<Ty<'tcx>, PlanEr
             reason: "enum declaration is missing".into(),
         })?;
     Ok(tcx.type_of(definition).instantiate_identity().skip_normalization())
+}
+
+/// Instantiate the exact Rust layout retained by the plan, using a trait object only for a trait principal.
+pub(crate) fn linked_layout_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    path: &str,
+    arguments: &[PlanType],
+    kind: rustc_hir::def::DefKind,
+) -> Result<Ty<'tcx>, PlanError> {
+    use rustc_hir::def::DefKind;
+
+    let definition = if kind == DefKind::Struct {
+        crate::callees::native_type_item(tcx, path)?
+    } else {
+        crate::callees::library_item(tcx, path, kind)?
+    };
+    if tcx.def_kind(definition) == DefKind::Trait {
+        return native_trait_object(tcx, definition, arguments);
+    }
+    let arguments = crate::callees::arguments(tcx, definition, arguments)?;
+    Ok(tcx.type_of(definition).instantiate(tcx, arguments).skip_normalization())
 }
 
 /// Resolve the retained zip storage alias, selected from the governed result carrier or the linked runtime ABI.
