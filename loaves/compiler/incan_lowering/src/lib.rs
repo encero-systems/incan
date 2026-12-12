@@ -32,6 +32,7 @@ mod c_bridges;
 mod call_arguments;
 mod callable_adapters;
 mod callable_calls;
+mod callable_item_declarations;
 mod callable_methods;
 mod callable_values;
 mod calls;

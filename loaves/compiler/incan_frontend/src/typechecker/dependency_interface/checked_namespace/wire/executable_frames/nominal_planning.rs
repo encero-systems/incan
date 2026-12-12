@@ -46,7 +46,9 @@ const FRAMES: u64 = field(b"frames");
 /// Publish checked type and member facts without serializing an executable body.
 pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
     use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
-    let version = if frames.iter().any(|frame| {
+    let version = if frames.iter().any(|frame| !frame.demands.callable_items.is_empty()) {
+        NominalFrameVersion::CallableItems
+    } else if frames.iter().any(|frame| {
         frame.demands.static_collections.iter().any(|read| {
             matches!(
                 read.operation,
@@ -605,6 +607,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || matches!(&call.kind, CollectionCallKind::CarrierRead(read) if
                     matches!(read.fallback, Some(CheckedTextInput::Local { slot, .. }) if invalid(slot)))
         })
+        || demands.callable_items.iter().any(|item| invalid(item.destination))
         || demands.formats.iter().any(|format| invalid(format.local))
         || demands.owned_clones.iter().any(|clone| invalid(clone.local))
         || demands.closures.iter().flat_map(|closure| &closure.formats).any(|format| invalid(format.local))
@@ -788,6 +791,15 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
                 .collect(),
         ));
     }
+    if version.has_callable_items() {
+        fields.push(Cell::List(
+            demands
+                .callable_items
+                .iter()
+                .map(|item| closure_sites::project_item(item, version))
+                .collect(),
+        ));
+    }
     Ok(Cell::Tuple(fields))
 }
 
@@ -965,6 +977,17 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace frame demands".into());
     };
+    let callable_items = if version.has_callable_items() {
+        let Some(Cell::List(items)) = fields.pop() else {
+            return Err("invalid namespace callable item list".into());
+        };
+        items
+            .into_iter()
+            .map(|item| closure_sites::restore_item(item, version))
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     let static_collections = if version.has_static_collection_reads() {
         let Some(Cell::List(reads)) = fields.pop() else {
             return Err("invalid namespace guarded collection reads".into());
@@ -1137,6 +1160,7 @@ fn restore_demands(value: Cell, version: NominalFrameVersion) -> Result<FrameDem
         field_tables,
         closures,
         callable_arguments,
+        callable_items,
         native_calls,
         collection_calls,
         clone_calls,

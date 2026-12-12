@@ -7,8 +7,8 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CallableArgumentSource, ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource,
-    ClosureFrameFacts,
+    CallableArgumentFacts, CallableArgumentSource, CallableItemFacts, ClosureBranch, ClosureCaptureAccess,
+    ClosureCaptureSource, ClosureFrameFacts,
 };
 
 use crate::call_arguments::has_defaulted_slots;
@@ -24,6 +24,7 @@ pub(crate) struct Projection {
     separate_evaluator_demands: bool,
     pub(crate) closures: Vec<ClosureFrameFacts>,
     pub(crate) arguments: Vec<CallableArgumentFacts>,
+    pub(crate) items: Vec<CallableItemFacts>,
 }
 
 impl Projection {
@@ -37,6 +38,10 @@ impl Projection {
 
     /// Keep a callable locally available until its checked destination changes or its value is dropped.
     pub(crate) fn observe(&mut self, owner: &Body, statement: &Statement, position: usize, branches: &[ClosureBranch]) {
+        if let Some(item) = crate::callable_item_declarations::checked_named_item(owner, statement, position, branches)
+        {
+            self.items.push(item);
+        }
         if !branches.is_empty() {
             if let Some(closure) = project(owner, statement, position, branches, self.separate_evaluator_demands) {
                 self.closures.push(closure);

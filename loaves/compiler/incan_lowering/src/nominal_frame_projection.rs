@@ -191,6 +191,7 @@ fn project_frame<'body>(
     }
     demands.closures = callables.closures;
     demands.callable_arguments = callables.arguments;
+    demands.callable_items = callables.items;
     demands.storage = storage;
     Some(NominalFrameFacts {
         owner,

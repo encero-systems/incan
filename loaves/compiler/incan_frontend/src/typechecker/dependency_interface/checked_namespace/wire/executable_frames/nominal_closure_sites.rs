@@ -1,10 +1,57 @@
 //! Wire rows for checked closure sites and their independently retained capture storage.
 
 use internal_models_native::namespace_nominal_records::{
-    ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts, ClosureRegion, NominalFrameVersion,
+    CallableItemFacts, ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts, ClosureRegion,
+    NominalFrameVersion,
 };
 
 use super::{Cell, Project, collections};
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind, encode_incan_symbol_identity};
+
+/// Publish the checked named read's target and adapter address.
+pub(super) fn project_item(item: &CallableItemFacts, version: NominalFrameVersion) -> Cell {
+    Cell::Tuple(vec![
+        encode_incan_symbol_identity(&item.target).project(),
+        IncanType::project_list(&item.arguments),
+        item.destination.project(),
+        item.statement.project(),
+        item.start.project(),
+        Cell::List(
+            item.branches
+                .iter()
+                .map(|branch| project_closure_branch(branch, version))
+                .collect(),
+        ),
+    ])
+}
+
+/// Admit the named callable and its position without consulting executable statements.
+pub(super) fn restore_item(value: Cell, version: NominalFrameVersion) -> Result<CallableItemFacts, String> {
+    let Cell::Tuple(fields) = value else {
+        return Err("invalid namespace callable item".into());
+    };
+    let [target, arguments, destination, statement, start, Cell::List(branches)]: [_; 6] = fields
+        .try_into()
+        .map_err(|_| "invalid namespace callable item fields")?
+    else {
+        return Err("invalid namespace callable item path".into());
+    };
+    let target = super::restore_identity(&String::restore(target)?)?;
+    if target.kind != SemanticSourceTargetKind::Function {
+        return Err("namespace callable item has a nonfunction target".into());
+    }
+    Ok(CallableItemFacts {
+        target,
+        arguments: IncanType::restore_list(arguments)?,
+        destination: usize::restore(destination)?,
+        statement: usize::restore(statement)?,
+        start: usize::restore(start)?,
+        branches: branches
+            .into_iter()
+            .map(|branch| restore_closure_branch(branch, version))
+            .collect::<Result<_, _>>()?,
+    })
+}
 
 /// Bind the closure's helper site and ABI slots without retaining an executable statement.
 pub(super) fn project_closure(closure: &ClosureFrameFacts, version: NominalFrameVersion) -> Cell {

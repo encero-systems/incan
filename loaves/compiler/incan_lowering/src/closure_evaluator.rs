@@ -19,6 +19,7 @@ use crate::static_projection_forwarder::StaticProjectionForwarder;
 /// A checked helper header whose executable is produced with its enclosing frame.
 pub(crate) enum LiftedDeclaration {
     Evaluator(ClosureEvaluator),
+    ItemAdapter(crate::callable_item_declarations::ItemAdapter),
     Constructor(ClosureConstructor),
     BorrowedArgument(BorrowedCallableForwarder),
     PointerForwarder(PointerForwarder),
@@ -85,6 +86,7 @@ impl LiftedDeclaration {
     pub(crate) fn signature(&self) -> OrdinaryFrameSignature<'_> {
         match self {
             Self::Evaluator(value) => value.signature(),
+            Self::ItemAdapter(value) => value.signature(),
             Self::Constructor(value) => value.signature(),
             Self::BorrowedArgument(value) => value.signature(),
             Self::PointerForwarder(value) => value.signature(),

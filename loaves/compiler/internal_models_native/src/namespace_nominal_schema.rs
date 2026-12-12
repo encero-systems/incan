@@ -230,7 +230,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::TextCheckpoints
         | NominalFrameVersion::IndexedReceivers
         | NominalFrameVersion::CollectionOperands
-        | NominalFrameVersion::StaticObservations => (
+        | NominalFrameVersion::StaticObservations
+        | NominalFrameVersion::CallableItems => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -245,6 +246,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::IndexedReceivers => "incan.compiler.namespace-nominal-frames/47",
                 NominalFrameVersion::CollectionOperands => "incan.compiler.namespace-nominal-frames/48",
                 NominalFrameVersion::StaticObservations => "incan.compiler.namespace-nominal-frames/50",
+                NominalFrameVersion::CallableItems => "incan.compiler.namespace-nominal-frames/52",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",
@@ -264,7 +266,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 _ => "incan.compiler.namespace-nominal-frames/20",
             },
             format!(
-                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}{}{}{}",
+                "{foreign},{field_table},{formatted_closure},{callback},{native_operands},{method_access},{clones},{format_uses}{}{}{}{}{}{}",
                 if selected.has_sequence_reads() {
                     format!(",{owned_clones}")
                 } else {
@@ -300,6 +302,11 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                     writes
                 } else {
                     String::new()
+                },
+                if selected.has_callable_items() {
+                    ",list<tuple<string,list<enum@b0e0f36c4c22>,u64,u64,u64,list<tuple<u64,u64,option<u64>>>>>"
+                } else {
+                    ""
                 },
             ),
         ),

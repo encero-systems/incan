@@ -98,7 +98,10 @@ impl FrameSelection<'_> {
         let callable_arguments = demands.map_or(native.authored_callables.arguments.as_slice(), |facts| {
             facts.callable_arguments.as_slice()
         });
-        if demands.is_none() && sites.is_empty() && callable_arguments.is_empty() {
+        let items = demands.map_or(native.authored_callables.items.as_slice(), |facts| {
+            facts.callable_items.as_slice()
+        });
+        if demands.is_none() && sites.is_empty() && callable_arguments.is_empty() && items.is_empty() {
             declaration.authored_storage = authored_storage;
             return Ok(externals);
         }
@@ -113,6 +116,27 @@ impl FrameSelection<'_> {
             storage,
             |ty, _| ty,
         ) {
+            for item in items {
+                let target = types
+                    .get(item.destination + 1)
+                    .ok_or("checked named callable has no destination carrier")?;
+                let span = indexed_location(
+                    &declaration.line_starts,
+                    &HirSourceSpan::new(item.start, item.start),
+                    self.file,
+                );
+                if let Some(adapter) = crate::callable_item_declarations::ItemAdapter::declare(
+                    self,
+                    item,
+                    target,
+                    intrinsics,
+                    declaration.native_owner(),
+                    &span,
+                    &mut externals,
+                )? {
+                    declaration.helpers.push(LiftedDeclaration::ItemAdapter(adapter));
+                }
+            }
             let mut final_carriers = BTreeMap::new();
             let mut arguments = callable_arguments.iter().peekable();
             let pointer_storage = if sites.is_empty() {

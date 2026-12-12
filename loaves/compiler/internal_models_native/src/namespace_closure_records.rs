@@ -1,8 +1,26 @@
 //! Checked source sites and capture storage for lifted callables.
 
 use incan_semantics_core::body_ir::OwnershipFact;
+use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use super::FrameFormatFacts;
+
+/// A named function read whose checked destination can require an input forwarder.
+#[derive(Debug, PartialEq)]
+pub struct CallableItemFacts {
+    /// Checked declaration selected by the original named read.
+    pub target: CanonicalSymbolId,
+    /// Ordered generic arguments already resolved by the checker.
+    pub arguments: Vec<IncanType>,
+    /// Checked slot whose contextual callable type selects the forwarder's inputs.
+    pub destination: usize,
+    /// Checked lexical statement containing the original named read.
+    pub statement: usize,
+    /// Regions enclosing that statement, from the callable root.
+    pub branches: Vec<ClosureBranch>,
+    /// Byte offset of the named read within its source.
+    pub start: usize,
+}
 
 /// One checked outer statement and the region containing the closure site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -9,7 +9,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType};
 #[path = "namespace_closure_records.rs"]
 mod closure_records;
 pub use closure_records::{
-    ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts, ClosureRegion,
+    CallableItemFacts, ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts, ClosureRegion,
 };
 
 #[path = "namespace_native_call_records.rs"]
@@ -89,6 +89,8 @@ pub struct FrameDemandFacts {
     pub closures: Vec<ClosureFrameFacts>,
     /// Direct named call inputs fed by a previously declared literal closure in this frame.
     pub callable_arguments: Vec<CallableArgumentFacts>,
+    /// Named callable reads that can require a contextual native input adapter.
+    pub callable_items: Vec<CallableItemFacts>,
     /// Direct named uses of checker-selected Rust callable signatures.
     pub native_calls: Vec<NativeCallFacts>,
     /// Checked collection operations with independently declared native effects.
