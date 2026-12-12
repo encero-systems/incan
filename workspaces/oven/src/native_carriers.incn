@@ -1,0 +1,172 @@
+"""Admit installed debug carriers and settle missing recipes under their provider's own grant."""
+
+from rust::std::env::consts import OS
+from rust::std::mem import drop
+from rust::std::process import Command
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from apple_sdk import selected_sdk
+from codegen import DARWIN_UUID_SALT
+from compiler_plan_frames import canonical_digest
+from compiler_runtime import compiler_executables
+from core_process import CompilerGrant, capture_compiler, set_environment
+from files import json_text, make_directory, parse_json, write
+from json_fields import array_value, required_items, required_text, string_value
+from observation import trace
+from pub::incan_platform.error_text import io_result
+from request_environment import get_or
+from retained_readings import installed_digest
+from rust_macro_compiler import link_tool_libraries, macro_host_linker, selected_reads
+from rust_target import decoded
+from toolchain_types import Toolchain
+
+
+pub model CarrierAdmission:
+    """The selected installed files and their ordered extern bindings for the executable compiler."""
+
+    pub bindings: list[JsonValue]
+    pub reads: list[str]
+
+
+pub def admit_carriers(
+    toolchain: Toolchain, store: Path, request: JsonValue, initial: JsonValue,
+) -> Result[CarrierAdmission, str]:
+    """
+    1. Settle any missing installed recipe within the producer's own input reach.
+    2. Authenticate exactly the carrier files the compiler selected for the executable.
+    """
+    # 1. Use the existing driver's recipe traversal. Only a miss needs another query.
+    selected = match initial.get("missing").unwrap_or(JsonValue.null()).is_null():
+        true => initial
+        false => settle_carriers(toolchain, store, request, initial)?
+    # 2. The ordinary installation cache remains outside the grant.
+    bindings = required_items(selected, "carriers")?
+    mut reads: list[str] = []
+    for entry in bindings:
+        binding = array_value(entry)?
+        if len(binding) != 2 or string_value(binding[0])? != f"incan_debug_shared_{len(reads)}":
+            return Err("invalid selected native carrier binding")
+        path = Path(string_value(binding[1])?)
+        shard = path.parent()
+        digest = shard.name()
+        if shard.parent().0 != store.0 or not canonical_digest(digest) or shard.is_symlink() or path.is_symlink():
+            return Err(f"invalid selected installed carrier path: {path.0}")
+        if installed_digest(path)? != digest:
+            return Err(f"selected installed carrier differs from its content digest: {path.0}")
+        reads.append(path.0)
+    return Ok(CarrierAdmission(bindings=bindings, reads=reads))
+
+
+def settle_carriers(
+    toolchain: Toolchain, store: Path, request: JsonValue, initial: JsonValue,
+) -> Result[JsonValue, str]:
+    """Requery only after a provider publishes. Each successful turn must advance the ordered selection."""
+    temporary = io_result(TemporaryDirectory.try_new_with(".native-carrier-", "", Some(store.parent())))?
+    scratch = temporary.path()
+    selection = scratch.joinpath("request.json")
+    work = scratch.joinpath("producer.json")
+    write(selection, json_text(request)?)?
+    # A cold settlement owns its selection as later provider publications replace it.
+    mut current = initial.clone()
+    mut previous = -1
+    loop:
+        missing = current.get("missing").unwrap_or(JsonValue.null())
+        if missing.is_null():
+            return Ok(current)
+        completed = len(required_items(current, "carriers")?)
+        if completed <= previous:
+            return Err("publishing an installed carrier did not advance its selection")
+        recipe = missing.get("recipe").unwrap_or(JsonValue.null())
+        key = required_text(recipe, "key")?
+        if not canonical_digest(key):
+            return Err("invalid selected native carrier recipe")
+        index = store.joinpath(key + ".json")
+        lease = io_result(index.lock_exclusive())?
+        if index.is_file():
+            observed = parse_json(carrier_command(toolchain, ["--select-native-carriers", selection.0])?)?
+            if len(required_items(observed, "carriers")?) > completed:
+                current = observed
+                drop(lease)
+                continue
+        write(work, json_text(missing)?)?
+        output = scratch.joinpath(f"output-{completed}")
+        make_directory(output.joinpath("tmp"))?
+        produce_carrier(toolchain, work, output, missing)?
+        _ = carrier_command(toolchain, ["--publish-native-carrier", work.0, output.0])?
+        trace(f"native carrier produced: {required_text(missing, "root")?}")
+        drop(lease)
+        previous = completed
+        current = parse_json(carrier_command(toolchain, ["--select-native-carriers", selection.0])?)?
+
+
+def produce_carrier(toolchain: Toolchain, work: Path, output: Path, request: JsonValue) -> Result[None, str]:
+    """Run the source-free carrier compiler under the installed provider's metadata and link inputs."""
+    installation = Path(toolchain.driver).parent().parent()
+    artifacts = [string_value(path)? for path in required_items(request, "reads")?]
+    directories = [string_value(path)? for path in required_items(request, "directories")?]
+    mut tools = [string_value(path)? for path in required_items(request, "tools")?]
+    if OS == "linux":
+        programs, _ = macro_host_linker(toolchain.sysroot)?
+        tools.extend(programs)
+    mut reads = selected_reads(installation, [], artifacts, {}, toolchain)? + driver_identity_reads(toolchain)
+    reads.append(work.0)
+    reads.extend(link_tool_libraries(tools))
+    mut command = Command.new(toolchain.driver)
+    command.args(["--produce-native-carrier", work.0, output.0]).current_dir(installation.0)
+    mut environment = carrier_environment(toolchain.sysroot)?
+    environment["TMPDIR"] = output.joinpath("tmp").0
+    sdk = environment.get("SDKROOT", "")
+    if sdk != "":
+        reads.append(sdk)
+    set_environment(command, environment)
+    programs = sorted(list(set([toolchain.driver, Path(toolchain.sysroot).joinpath("bin/rustc").0] + tools)))
+    grant = CompilerGrant(
+        read=sorted(list(set(reads))), directories=directories, write=[output.0],
+        execute=compiler_executables(reads, programs)?,
+    )
+    result = capture_compiler(command, Some(grant)).map_err((error) => str(error))?
+    if not result.terminal.succeeded():
+        return Err(f"installed native carrier producer {result.terminal.describe()}: {decoded(result.stderr)}")
+    return Ok(None)
+
+
+def carrier_command(toolchain: Toolchain, arguments: list[str]) -> Result[str, str]:
+    """Use the ordinary selected compiler for trusted recipe lookup and publication only."""
+    mut command = Command.new(toolchain.driver)
+    command.args(arguments)
+    set_environment(command, carrier_environment(toolchain.sysroot)?)
+    result = capture_compiler(command).map_err((error) => str(error))?
+    if not result.terminal.succeeded():
+        return Err(f"native carrier settlement {result.terminal.describe()}: {decoded(result.stderr)}")
+    return Ok(decoded(result.stdout))
+
+
+def carrier_environment(sysroot: str) -> Result[Dict[str, str], str]:
+    """Use the same selected SDK and link inputs for the provider and its parent-side recipe query."""
+    mut environment = {"PATH": "/usr/bin:/bin"}
+    sdk = native_sdk(sysroot)?
+    if sdk != "":
+        environment["SDKROOT"] = sdk
+    if OS == "macos":
+        environment["RC_UUID_SALT"] = DARWIN_UUID_SALT
+    for name in ["MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "LIBRARY_PATH", "TOOLCHAINS"]:
+        value = get_or(name, "")
+        if value != "":
+            environment[name] = value
+    return Ok(environment)
+
+
+pub def native_sdk(sysroot: str) -> Result[str, str]:
+    """Keep an explicit SDK selection when discovery has nothing to add."""
+    sdk = selected_sdk(sysroot)?
+    if sdk != "":
+        return Ok(sdk)
+    return Ok(get_or("SDKROOT", ""))
+
+
+pub def driver_identity_reads(toolchain: Toolchain) -> list[str]:
+    """The retained compiler verification receipts in this toolchain's generation."""
+    installation = Path(toolchain.driver).parent().parent()
+    paths = [installation.joinpath(member) for member in ["driver-compiler.proof", "driver-library.proof"]]
+    return [path.0 for path in paths if path.is_file()]
