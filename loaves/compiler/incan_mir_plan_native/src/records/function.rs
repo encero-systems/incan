@@ -56,9 +56,6 @@ const UNBOUND_EXTERNAL: &str = "scalar function products refuse an external with
 pub type NamedProduct = (Function, Vec<ExternalFunction>, Vec<NominalReference>, Vec<Function>);
 /// A completely restored product: its function, runtime demand, helper frames and named declarations.
 pub type ProductParts = (Function, Vec<ExternalFunction>, Vec<Function>, Vec<ProductNominal>);
-/// A product placed at this request's positions: its bytes, runtime demand and named declarations.
-pub type PlacedProduct = (Vec<u8>, Vec<ExternalFunction>, Vec<ProductNominal>);
-
 /// Name the unit positions a product of this function would retain, in the product's first-seen ordinal order.
 pub fn product_nominals(
     function: &Function,
@@ -137,34 +134,6 @@ pub(super) fn restore_positioned_function(
     remap: &mut NominalRemap,
 ) -> Result<Function, String> {
     restore_function(&read_stored_function(wire, positions)?, remap)
-}
-
-/// Compare the whole plan's exact encoded function, helper frames and demand with an admitted capture.
-///
-/// The current declaration table can supply a native name even when an operation uses only the declaration's slot.
-pub fn matches_product(
-    encoded: &[u8],
-    function: &Function,
-    runtime: &[ExternalFunction],
-    nominals: &[ProductNominal],
-    frames: &[Function],
-    references: &[NominalReference],
-) -> Result<bool, String> {
-    let mut remap = capture_remap();
-    let mut stored = stored_product(function, runtime, frames, &mut remap)?;
-    if nominals.len() != references.len()
-        || remap.references.len() != references.len()
-        || !remap
-            .references
-            .iter()
-            .zip(references)
-            .all(|(found, selected)| found.is_bound_by(selected))
-    {
-        return Ok(false);
-    }
-    stored.nominals = nominals.to_vec();
-    let candidate = write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)?;
-    Ok(candidate == encoded)
 }
 
 /// Read the declarations a product names, so its consumer can resolve each one in the current unit.
@@ -437,19 +406,6 @@ pub fn transform_product_positions(
     write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)
 }
 
-/// Bind the complete native value and its dependencies in the same decode that places its stored spans.
-pub fn positioned_product_requirements(
-    encoded: &[u8],
-    positions: &WirePositions,
-    references: &[NominalReference],
-) -> Result<PlacedProduct, String> {
-    let stored = positioned_record(encoded, positions)?;
-    let (_, runtime) = restore_product(&stored, references)?;
-    restore_frames(&stored, references)?;
-    let positioned = write_wire(PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, wire_stored_product(&stored)?)?;
-    Ok((positioned, runtime, stored.nominals))
-}
-
 /// A product read once and placed at this request's positions, kept typed until its consumer has resolved the
 /// declarations it names.
 ///
@@ -469,6 +425,35 @@ pub struct RestoredSlot {
 }
 
 impl PlacedRecord {
+    /// Lend the helper names from the same positioned product used for finalization.
+    pub fn frame_names(&self) -> impl Iterator<Item = &str> {
+        self.stored.frames.iter().map(|frame| frame.name.as_str())
+    }
+
+    /// Check the final function and frames in their stored form, preserving float bits and nominal order.
+    /// The runtime demand is still needed if runtime resolution changed the product and it must be written again.
+    pub fn matches_final_function(
+        &self,
+        function: &Function,
+        frames: &[Function],
+        references: &[NominalReference],
+    ) -> Result<(bool, Vec<ExternalFunction>), String> {
+        let (_, runtime) = restore_product(&self.stored, references)?;
+        restore_frames(&self.stored, references)?;
+        let mut remap = capture_remap();
+        let candidate = stored_product(function, &runtime, frames, &mut remap)?;
+        let matches = remap.references.len() == references.len()
+            && remap
+                .references
+                .iter()
+                .zip(references)
+                .all(|(found, selected)| found.is_bound_by(selected))
+            && candidate.function == self.stored.function
+            && candidate.runtime == self.stored.runtime
+            && candidate.frames == self.stored.frames;
+        Ok((matches, runtime))
+    }
+
     /// Keep a final slot in place of its stored body when no unit-specific binding can affect it.
     pub fn independent_slot(&self) -> Option<FunctionSlot> {
         if !self.stored.nominals.is_empty()
