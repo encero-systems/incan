@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, Body, Callee, Operand, OwnershipFact, Pattern, PlaceElem, ReflectionOperation,
-    Rvalue, Statement, StatementKind,
+    AggregateKind, ArgumentElement, Body, Callee, Constant, Operand, OwnershipFact, Pattern, PlaceElem,
+    ReflectionOperation, Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{CloneCallFacts, OwnedCloneFacts, OwnedCloneKind};
@@ -20,6 +20,15 @@ use crate::method_calls::{owner_fills_slot, owner_identity};
 /// Lend each checked copy at an owned value boundary or an enum payload binding.
 pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain: impl FnMut(OwnedCloneFacts)) {
     let start = statement.span.start;
+    if let StatementKind::Assign {
+        rvalue: Rvalue::Match { arms, .. },
+        ..
+    } = &statement.kind
+    {
+        for arm in arms {
+            visit_payload_copies(body, &arm.pattern, start, false, &mut retain);
+        }
+    }
     let mut visit = |operand: &Operand, kind, moving_loan| {
         let Operand::Place(read) = operand else { return };
         if !matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow)
@@ -48,6 +57,15 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
             )) => {
                 let Ok(slot) = name.parse::<usize>() else { return };
                 (prefix, Some(slot))
+            }
+            Some((PlaceElem::Index(index), []))
+                if matches!(body.locals.get(local).map(|local| &local.ty), Some(IncanType::Tuple(_))) =>
+            {
+                let Operand::Constant(Constant::Int(index)) = index.as_ref() else {
+                    return;
+                };
+                let Ok(slot) = usize::try_from(*index) else { return };
+                (&[][..], Some(slot))
             }
             _ => (projection, None),
         };
@@ -101,20 +119,23 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
             } else {
                 OwnedCloneKind::Value
             };
-            let moving_loan = matches!(operand, Operand::Place(read) if read.place.projection.is_empty()
-            && read.place.local_id().is_some_and(|local| body.params.iter().any(|parameter| {
-                parameter.local == local
-                    && parameter.input_access != incan_semantics_core::IncanInputAccess::Owned
-                    && (parameter.mutable || parameter.input_access.is_shared())
-            })));
-            visit(operand, kind, moving_loan);
+            visit(operand, kind, moves_lent_parameter(body, operand));
         }
         StatementKind::Assign {
+            place,
             rvalue: Rvalue::Match { arms, .. },
-            ..
         } => {
-            for arm in arms {
-                visit_payload_copies(body, &arm.pattern, start, false, &mut retain);
+            if crate::nominal_frames::whole_slot(place).is_some_and(|slot| can_own_nominal(body, slot)) {
+                for arm in arms {
+                    visit(
+                        &arm.result,
+                        OwnedCloneKind::Value,
+                        moves_lent_parameter(body, &arm.result),
+                    );
+                    if arm.guard.is_none() && matches!(arm.pattern, Pattern::Wildcard | Pattern::Var(_)) {
+                        break;
+                    }
+                }
             }
         }
         StatementKind::Assign {
@@ -134,6 +155,16 @@ pub(crate) fn visit_owned_clones(body: &Body, statement: &Statement, mut retain:
         }
         _ => {}
     }
+}
+
+/// A checked move out of a whole lent parameter still needs a copy at an owned destination.
+fn moves_lent_parameter(body: &Body, operand: &Operand) -> bool {
+    matches!(operand, Operand::Place(read) if read.place.projection.is_empty()
+    && read.place.local_id().is_some_and(|local| body.params.iter().any(|parameter| {
+        parameter.local == local
+            && parameter.input_access != incan_semantics_core::IncanInputAccess::Owned
+            && (parameter.mutable || parameter.input_access.is_shared())
+    })))
 }
 
 /// Retain each nested binding that takes its own copy of a selected pattern payload.
@@ -223,6 +254,13 @@ pub(crate) fn declare_owned_clone(
         storage = crate::models::field_step_type(tables, &storage, &PlaceElem::structural_field(slot.to_string()))?;
     }
     if clone.kind == OwnedCloneKind::Pattern && declare_pattern_copy(&storage, span, externals)? {
+        return Ok(None);
+    }
+    if clone.kind == OwnedCloneKind::Value
+        && clone.tuple_slot.is_some()
+        && let Some(declaration) = declare_collection_copy(&storage, span)?
+    {
+        externals.push(declaration);
         return Ok(None);
     }
     if clone.kind == OwnedCloneKind::DisplayText && crate::call_arguments::owned_collection(&storage) {
