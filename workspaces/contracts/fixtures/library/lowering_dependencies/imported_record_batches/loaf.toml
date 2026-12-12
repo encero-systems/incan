@@ -1,0 +1,9 @@
+[project]
+name = "imported_record_batches"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+record_data = { path = "deps/record_data" }

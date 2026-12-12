@@ -1,32 +1,47 @@
 //! Trait dispatch, clone reads, compiler-generated member identities, value-enum methods, and reflection methods.
 
 use super::{
-    BuiltinMethodId, CallArg, CanonicalSymbolId, CollectionTypeId, Expr, FieldInfo, ImplementationTypeParamInfo,
-    ResolvedType, SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, SymbolOrigin, TraitId, Type,
-    TypeChecker, TypeInfo, ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty,
-    magic_methods, option_ty, stdlib, substitute_resolved_type, surface_types, trait_bounds, type_param_subst_map,
-    union_ty,
+    BuiltinMethodId, CallArg, CanonicalSymbolId, CollectionTypeId, Expr, FieldInfo, ResolvedType,
+    SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, TraitId, Type, TypeChecker, TypeInfo,
+    ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty, magic_methods,
+    option_ty, stdlib, substitute_resolved_type, surface_types, trait_bounds, type_param_subst_map, union_ty,
 };
+use crate::typechecker::check_decl::TraitMethodEntry;
+use incan_semantics_core::SymbolOrigin;
 
 impl TypeChecker {
     /// Preserve the selected trait owner and receiver contract for downstream lowering.
+    ///
+    /// A published supertrait edge spells its owner as a qualified lookup key. Its dispatch uses the declaration
+    /// name and defining module, just as a direct adoption of the same trait does.
     pub(super) fn resolved_trait_dispatch(
         &self,
-        trait_name: &str,
-        type_args: Vec<ResolvedType>,
-        origin_module_path: Option<&[String]>,
-        implementation_type_params: Vec<ImplementationTypeParamInfo>,
-        receiver_is_mutable: bool,
+        entry: &TraitMethodEntry,
     ) -> crate::typechecker::ResolvedMethodDispatch {
-        let module_path = origin_module_path
-            .map(<[String]>::to_vec)
-            .or_else(|| incan_lang::lang::stdlib::trait_method_module_segments(trait_name));
+        let trait_name = &entry.origin_trait;
+        let (trait_name, module_path) = if trait_name.starts_with(crate::typechecker::PUBLIC_LIBRARY_TYPE_PREFIX)
+            && let Some((path, name)) = self.resolve_bound_trait_path(trait_name)
+        {
+            let module = entry
+                .info
+                .identity
+                .as_ref()
+                .and_then(|identity| self.standard_declaring_module(identity))
+                .unwrap_or(path);
+            (name, Some(module))
+        } else {
+            let module = entry
+                .origin_module_path
+                .clone()
+                .or_else(|| stdlib::trait_method_module_segments(trait_name));
+            (trait_name.to_owned(), module)
+        };
         crate::typechecker::ResolvedMethodDispatch::Trait {
-            trait_name: trait_name.to_string(),
+            trait_name,
             module_path,
-            type_args,
-            implementation_type_params,
-            receiver_is_mutable,
+            type_args: entry.origin_type_args.clone(),
+            implementation_type_params: entry.implementation_type_params.clone(),
+            receiver_is_mutable: entry.info.receiver == Some(crate::ast::Receiver::Mutable),
         }
     }
 
@@ -440,15 +455,12 @@ impl TypeChecker {
         }
     }
 
-    /// Retain the published metadata carrier selected by a generated reflection call, without requiring a source
-    /// import. The SDK declaration supplies its identity and field layout; no consumer recreates the record by its
-    /// spelling.
+    /// Type a generated reflection result with the SDK's retained carrier when the standard package is present.
     pub(super) fn reflection_metadata_type(&mut self) -> ResolvedType {
-        let name = surface_types::as_str(SurfaceTypeId::FieldInfo);
-        ResolvedType::FrozenList(Box::new(
-            self.reflection_carrier_type(name)
-                .unwrap_or_else(|| ResolvedType::Named(name.to_owned())),
-        ))
+        let carrier = self
+            .retain_field_metadata_carrier()
+            .unwrap_or_else(|| surface_types::as_str(SurfaceTypeId::FieldInfo).to_owned());
+        ResolvedType::FrozenList(Box::new(ResolvedType::Named(carrier)))
     }
 
     /// Resolve a primitive reflection carrier without making its bare name a binding in the caller's source.

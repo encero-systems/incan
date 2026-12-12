@@ -21,6 +21,7 @@ from engine_overlay import (
     OverlayMirror,
     mirror_into,
     overlay_entry,
+    place_overlay_project,
     program_root,
     report_diagnostics,
     report_document,
@@ -29,6 +30,7 @@ from files import json_text, parse_json
 from graph_inspection import GraphOptions, prepare_inspection
 from json_fields import array_value
 from home_views import selected_home_view
+from overlay_location import editor_directory, mirrors_entry
 from overlay_graph import GraphAsk, OVERLAY_GRAPH_SCHEMA, graph_hits, rust_definition_query
 from overlay_loaves import loaf_index
 from overlay_hover import overlay_hover
@@ -144,7 +146,7 @@ def answer_overlay(
             for part in relative.split("/"):
                 if names_no_entry(part):
                     return Err(f"an editor buffer needs a canonical source path: {path}")
-                if part.startswith(".") or part == "target":
+                if not mirrors_entry(part):
                     editable = false
             if not editable:
                 continue
@@ -157,8 +159,9 @@ def answer_overlay(
                 return Err(f"an editor buffer needs a canonical source path: {path}")
             siblings[relative] = request.open_buffers[path]
     # The overlay root lies beside the store, not in it: capture never re-reads a file under the bakery.
-    overlay = store.parent().joinpath("editor").joinpath(layer_name(editor))
+    overlay = editor_directory(store).joinpath(layer_name(editor))
     _ = mirror_into(mirror, program, overlay, document, text, siblings)?
+    place_overlay_project(program, overlay)?
     # A navigation ask reads the overlay's export, as `incan graph` would, and submits nothing to the engine.
     if let Some(ask) = request.graph:
         return graph_answer(editor, overlay.joinpath(document), ask, overlay, program, request)

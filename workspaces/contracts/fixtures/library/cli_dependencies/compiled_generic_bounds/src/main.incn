@@ -1,4 +1,4 @@
-# behavior: Compiled Self defaults (#2774, #4442) and inferred native owners (#4473) retain published types.
+# behavior: compiled traits retain matching Self bounds and associated dispatch (#2774, RFC 173), inherited slots (#4308), standard supertraits (#4327), and closed defaults (#4442). Inferred native owners retain published types (#4473).
 # expect-stdout:
 #   1
 #   first
@@ -17,6 +17,7 @@
 from generic_bounds import run_generic_bounds
 from native_dictionary_owner import check_native_dictionary_owner
 from trait_slot import run_trait_slot
+from standard_walk_bound import check_standard_walk_bound
 
 
 def main() -> None:
@@ -26,3 +27,4 @@ def main() -> None:
     match check_native_dictionary_owner():
         Ok(matches) => assert matches
         Err(_) => assert false
+    assert check_standard_walk_bound()

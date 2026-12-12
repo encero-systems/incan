@@ -160,7 +160,7 @@ impl TypeChecker {
                         continue;
                     }
                     if let Some(method) = methods.iter().position(|method| {
-                        Self::method_trait_target_matches(method, origin)
+                        self.method_trait_target_matches(method, origin)
                             && self.method_sigs_compatible(expected, method)
                     }) {
                         filled[method].push(index);
@@ -242,7 +242,7 @@ impl TypeChecker {
         for overload in overloads {
             let paired = obligations.iter().enumerate().position(|(index, (origin, expected))| {
                 !taken[index]
-                    && Self::method_trait_target_matches(overload, origin)
+                    && self.method_trait_target_matches(overload, origin)
                     && self.method_sigs_compatible(expected, overload)
             });
             if let Some(index) = paired {
@@ -255,6 +255,10 @@ impl TypeChecker {
 
     /// The checked declaration of the trait an obligation names.
     fn trait_identity_named(&self, name: &str) -> Option<CanonicalSymbolId> {
+        if name.starts_with("pub::") {
+            let (path, member) = self.resolve_bound_trait_path(name)?;
+            return self.package_trait_declaration(&path, &member);
+        }
         self.symbols
             .lookup(name)
             .and_then(|symbol| self.symbols.identity_of(symbol))

@@ -1,0 +1,20 @@
+# behavior: A finite batch reader delivers and exhausts a generic record source from another Loaf (#4328).
+# expect-stdout:
+#   matched
+
+from pub::record_data import make
+from std.data import BatchLimits
+
+
+def main() -> Result[None, str]:
+    """Read the imported source through the finite batch iterator."""
+    records = make(7)
+    mut batches = records.batches(BatchLimits(records=2, bytes=2)).map_err((error) => error.message())?
+    match batches.__next__().map_err((error) => error.message())?:
+        Some(batch) =>
+            assert batch.records == [7]
+            assert batch.record_count == 1 and batch.decoded_bytes == 1
+        None => return Err("missing record")
+    assert batches.__next__().map_err((error) => error.message())? is None
+    println("matched")
+    return Ok(None)

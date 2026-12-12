@@ -13,7 +13,7 @@ use incan_lang::interop::{RustImplementedTrait, RustItemKind, RustItemMetadata, 
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
 };
-use internal_models_native::library_fact_values::{Metadata, read_embedded, restore_projected};
+use internal_models_native::library_fact_values::{Metadata, decode_projected, read_embedded, restore_projected};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -597,9 +597,13 @@ impl NativeLibraryReader {
                 .lock()
                 .map_err(|_| invalid("native record set is unavailable"))?;
             let value = self.read_native_value(&mut records, &metadata_address(path, SYNTHETIC_ORDINAL))?;
-            return Ok(Some(NativeLookup::from(fact_value::decode::<RustItemMetadata>(
-                &value,
-            )?)));
+            let mut item: RustItemMetadata = match project {
+                Some(project) => decode_projected(&value, &project).map_err(invalid)?,
+                None => fact_value::decode(&value)?,
+            };
+            // Metadata-only selectors (including enum constructors) still name the path the consumer looked up.
+            item.canonical_path = path.to_owned();
+            return Ok(Some(NativeLookup::from(item)));
         };
         let binding = if key.kind == LibraryDeclarationKind::Alias {
             self.read_alias(key)?

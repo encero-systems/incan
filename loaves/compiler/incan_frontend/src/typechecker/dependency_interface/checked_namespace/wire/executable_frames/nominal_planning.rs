@@ -89,7 +89,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
             _ => false,
         })
         || demands.members.iter().any(|read| match &read.receiver {
-            FrameMemberReceiver::Local(slot) => invalid(*slot),
+            FrameMemberReceiver::Local(slot) | FrameMemberReceiver::Fields { local: slot, .. } => invalid(*slot),
             FrameMemberReceiver::Token(_) => false,
         })
     {
@@ -156,15 +156,21 @@ fn restore_demands(value: Cell) -> Result<FrameDemandFacts, String> {
     })
 }
 
-/// Project the checked target and exactly one supplier of its receiver type.
+/// Project the checked target and exactly one supplier of its receiver type, retaining the field identities in order.
 fn project_member_read(read: &FrameMemberRead) -> Cell {
-    let (local, token) = match &read.receiver {
-        FrameMemberReceiver::Local(local) => (Some(*local), Cell::None),
-        FrameMemberReceiver::Token(ty) => (None, Cell::Some(Box::new(ty.project()))),
+    let (local, path, token) = match &read.receiver {
+        FrameMemberReceiver::Local(local) => (Some(*local), &[][..], Cell::None),
+        FrameMemberReceiver::Fields { local, path } => (Some(*local), path.as_slice(), Cell::None),
+        FrameMemberReceiver::Token(ty) => (None, &[][..], Cell::Some(Box::new(ty.project()))),
     };
     Cell::Tuple(vec![
         encode_incan_symbol_identity(&read.target).project(),
         local.project(),
+        Cell::List(
+            path.iter()
+                .map(|field| encode_incan_symbol_identity(field).project())
+                .collect(),
+        ),
         token,
     ])
 }
@@ -174,12 +180,24 @@ fn restore_member_read(value: Cell) -> Result<FrameMemberRead, String> {
     let Cell::Tuple(fields) = value else {
         return Err("invalid namespace member demand".into());
     };
-    let [target, local, token] = fields
+    let [target, local, path, token] = fields
         .try_into()
         .map_err(|_| "invalid namespace member demand fields")?;
-    let receiver = match (Option::<usize>::restore(local)?, Option::<IncanType>::restore(token)?) {
-        (Some(local), None) => FrameMemberReceiver::Local(local),
-        (None, Some(token)) => FrameMemberReceiver::Token(token),
+    let path = Vec::<String>::restore(path)?;
+    let receiver = match (
+        Option::<usize>::restore(local)?,
+        path.as_slice(),
+        Option::<IncanType>::restore(token)?,
+    ) {
+        (Some(local), [], None) => FrameMemberReceiver::Local(local),
+        (Some(local), _, None) => FrameMemberReceiver::Fields {
+            local,
+            path: path
+                .iter()
+                .map(|field| restore_identity(field))
+                .collect::<Result<_, _>>()?,
+        },
+        (None, [], Some(token)) => FrameMemberReceiver::Token(token),
         _ => return Err("namespace member demand has no unique receiver".into()),
     };
     Ok(FrameMemberRead {
@@ -272,10 +290,19 @@ mod tests {
                     super::FrameCarrierRead::MatchBinding(1),
                     super::FrameCarrierRead::Argument(IncanType::SelfType),
                 ],
-                members: vec![super::FrameMemberRead {
-                    target: canonical.generated_member("borrow", SemanticSourceTargetKind::Method),
-                    receiver: super::FrameMemberReceiver::Token(receiver),
-                }],
+                members: vec![
+                    super::FrameMemberRead {
+                        target: canonical.generated_member("borrow", SemanticSourceTargetKind::Method),
+                        receiver: super::FrameMemberReceiver::Token(receiver),
+                    },
+                    super::FrameMemberRead {
+                        target: canonical.generated_member("read", SemanticSourceTargetKind::Method),
+                        receiver: super::FrameMemberReceiver::Fields {
+                            local: 1,
+                            path: vec![canonical.generated_member("cursor", SemanticSourceTargetKind::Field)],
+                        },
+                    },
+                ],
             },
         };
         let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;

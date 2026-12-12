@@ -58,7 +58,7 @@ pub struct FrameDemandFacts {
     pub receiver_aliases: Vec<(usize, usize)>,
     /// Carrier reads in native layout discovery order.
     pub carriers: Vec<FrameCarrierRead>,
-    /// Method targets with the checked local or type token that proves their receiver.
+    /// Method targets with the checked place or type token that proves their receiver.
     pub members: Vec<FrameMemberRead>,
 }
 
@@ -67,7 +67,7 @@ pub struct FrameDemandFacts {
 pub struct FrameMemberRead {
     /// Canonical declaration selected by checking the call.
     pub target: CanonicalSymbolId,
-    /// The local slot or static type token that provides the receiver.
+    /// The checked place or static type token that provides the receiver.
     pub receiver: FrameMemberReceiver,
 }
 
@@ -76,6 +76,13 @@ pub struct FrameMemberRead {
 pub enum FrameMemberReceiver {
     /// The body local whose type may close under specialization.
     Local(usize),
+    /// A receiver reached through checked stored fields of a local.
+    Fields {
+        /// Frame slot whose type supplies the first field owner.
+        local: usize,
+        /// Exact field identities in projection order.
+        path: Vec<CanonicalSymbolId>,
+    },
     /// The exact type of a static receiver token in the checked statement.
     Token(IncanType),
 }
@@ -105,7 +112,7 @@ static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
     let mut descriptions = executable_type_descriptions(false);
     descriptions.push(model_description(
         ROOT,
-        "incan.compiler.namespace-nominal-frames/2",
+        "incan.compiler.namespace-nominal-frames/3",
         &[ModelField::new(
             b"frames",
             "frames",
@@ -114,7 +121,7 @@ static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
                 "list<tuple<option<string>,option<enum@b0e0f36c4c22>,list<enum@b0e0f36c4c22>,boolean>>,",
                 "tuple<boolean,list<tuple<u64,u64>>,",
                 "list<tuple<i64,option<string>,list<enum@b0e0f36c4c22>,option<u64>,boolean>>,",
-                "list<tuple<string,option<u64>,option<enum@b0e0f36c4c22>>>>>>",
+                "list<tuple<string,option<u64>,list<string>,option<enum@b0e0f36c4c22>>>>>>",
             ),
         )],
     ));

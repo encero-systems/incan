@@ -1,0 +1,30 @@
+# behavior: A string match selects the same arm for a Rust constant and an Incan value (#4334).
+# expect-stdout:
+#   same selection
+
+from rust::std::env::consts import OS
+
+
+def native_policy() -> str:
+    """Select the host policy by matching the Rust string constant directly."""
+    selected = match OS:
+        "macos" => "Seatbelt"
+        _ => "other"
+    return selected
+
+
+def incan_policy(host: str) -> str:
+    """Select the host policy from an Incan string."""
+    return match host:
+        "macos" => "Seatbelt"
+        _ => "other"
+
+
+def main() -> None:
+    """Verify the native selection against the host name and the equivalent Incan match."""
+    mut expected = "other"
+    if OS == "macos":
+        expected = "Seatbelt"
+    host: str = OS
+    if native_policy() == expected and incan_policy(host) == expected:
+        println("same selection")
