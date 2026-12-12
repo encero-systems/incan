@@ -10,6 +10,8 @@ from std.primitives.crumb import Budget, CrumbError, CrumbFailure, Reader, encod
 
 `Crumb` is the automatic codec trait for supported stored values. Its conversion methods use an allowance of 67,108,864 bytes, 1,048,576 elements, and 64 active levels of nesting. The standalone functions take one caller-selected `Budget` shared across the operation.
 
+The typed conversion contract excludes the standard secret types `SecretStr` and `SecretBytes`. Checking identifies the field path, including through nested models or `Option`. Secret values are outside the encoded record and its hashes.
+
 | Signature | Result | Contract |
 | --- | --- | --- |
 | `value.crumble()` | `Result[EncodedCrumb, CrumbError]` | Encode the value's checked fields, including private stored fields. |
@@ -82,7 +84,7 @@ The child modules `std.primitives.crumb.types`, `.spelling`, `.identity` and `.a
 
 | Variant | Meaning |
 | --- | --- |
-| `Scalar(ScalarKind)` | One admitted scalar kind: `boolean`, signed/unsigned 8/16/32/64/128-bit integers, `fp32`, `fp64`, `string`, `binary`, `secret_string`, `secret_bytes` or `reference`. |
+| `Scalar(ScalarKind)` | One admitted scalar kind: `boolean`, signed/unsigned 8/16/32/64/128-bit integers, `fp32`, `fp64`, `string`, `binary`, `secret_string`, `secret_bytes` or `reference`. Secret scalar cells accept only the `Withheld` value, encoded as one zero byte. |
 | `Decimal(int, int)` | Precision and scale, with positive precision and `0 <= scale <= precision`. |
 | `Container(ContainerKind, list[TypeNode])` | `List`, `Set` and `Option` take one argument, `Map` two, `Tuple` any number and `Union` at least one. |
 | `Nominal(NominalKind, bytes, list[TypeNode])` | `Record` or `Enum`, a six-byte declaration identity, and ordered closed arguments. This is a selector without structural fields. |
