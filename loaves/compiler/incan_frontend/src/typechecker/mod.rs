@@ -1100,6 +1100,8 @@ struct StatementBlockState {
     current: usize,
     /// Monotonically increasing identity source within one checker.
     serial: usize,
+    /// Names that a pattern branch declared, retained until its enclosing block ends for unknown-name diagnostics.
+    branch_pattern_names: Vec<(String, Span)>,
 }
 
 /// Per-checker recursion guards, observed Rust facts and memoized native signature/protocol selections.

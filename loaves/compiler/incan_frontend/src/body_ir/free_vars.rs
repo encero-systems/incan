@@ -290,11 +290,7 @@ fn collect_free_vars_in_call_arg(arg: &ast::CallArg, bound: &mut HashSet<String>
         | ast::CallArg::KeywordUnpack(e) => collect_free_vars_in_expr(&e.node, bound, free),
     }
 }
-/// Collect free variables from an `if`/`while` condition, including the value expression of a `Condition::Let`
-/// pattern condition (even though v0 lowering does not model `if let`/`while let` themselves -- see
-/// [`BodyBuilder::lower_if`]/[`BodyBuilder::lower_while`]) -- a pattern-bound name still shadows an outer name of
-/// the same spelling for anything nested inside the branch this condition gates, so it is bound defensively here
-/// even though the branch itself lowers to `Unsupported`.
+/// Visit a condition before adding any pattern names to the bindings of its successful body.
 fn collect_free_vars_in_condition(cond: &ast::Condition, bound: &mut HashSet<String>, free: &mut FreeVariables<'_>) {
     match cond {
         ast::Condition::Expr(e) => collect_free_vars_in_expr(&e.node, bound, free),
@@ -367,13 +363,10 @@ fn collect_free_vars_in_stmt(stmt: &ast::Statement, bound: &mut HashSet<String>,
         ast::Statement::Return(Some(e)) => collect_free_vars_in_expr(&e.node, bound, free),
         ast::Statement::Return(None) => {}
         ast::Statement::If(if_stmt) => {
-            collect_free_vars_in_condition(&if_stmt.condition, bound, free);
-            let mut then_bound = bound.clone();
-            collect_free_vars_in_stmts(&if_stmt.then_body, &mut then_bound, free);
-            for (cond, body) in &if_stmt.elif_branches {
-                collect_free_vars_in_expr(&cond.node, bound, free);
-                let mut elif_bound = bound.clone();
-                collect_free_vars_in_stmts(body, &mut elif_bound, free);
+            for (condition, body) in if_stmt.branches() {
+                let mut branch_bound = bound.clone();
+                collect_free_vars_in_condition(condition, &mut branch_bound, free);
+                collect_free_vars_in_stmts(body, &mut branch_bound, free);
             }
             if let Some(else_body) = &if_stmt.else_body {
                 let mut else_bound = bound.clone();

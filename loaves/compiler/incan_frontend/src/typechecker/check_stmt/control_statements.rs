@@ -16,27 +16,96 @@ impl TypeChecker {
         self.unsafe_depth = self.unsafe_depth.saturating_sub(1);
     }
 
-    /// Validate an `if` statement and apply branch-local narrowing where supported.
+    /// Check tested branches in order, preserving earlier false refinements and giving each pattern its own scope.
     pub(super) fn check_if_stmt(&mut self, if_stmt: &IfStmt) {
-        let mut false_refinements = Vec::new();
-
-        if let Some(refinement) = self.check_condition_body(&if_stmt.condition, &if_stmt.then_body, &false_refinements)
-        {
-            Self::upsert_branch_refinement(&mut false_refinements, refinement);
+        for (condition, _) in if_stmt.branches() {
+            if let Condition::Let { pattern, .. } = condition {
+                pattern.visit_bindings(&mut |name, span| {
+                    self.statement_blocks.branch_pattern_names.push((name.to_owned(), span));
+                });
+            }
         }
 
-        for (elif_cond, elif_body) in &if_stmt.elif_branches {
-            if let Some(refinement) = self.check_expr_condition_body(elif_cond, elif_body, &false_refinements) {
-                Self::upsert_branch_refinement(&mut false_refinements, refinement);
+        let mut false_refinements = Vec::new();
+        let mut covering_pattern = None;
+        let mut branches = if_stmt.branches().peekable();
+        while let Some((condition, body)) = branches.next() {
+            if let Some(pattern_span) = covering_pattern {
+                self.warn_after_covering_pattern(condition.span(), pattern_span);
+            }
+            match condition {
+                Condition::Expr(expr) => {
+                    if let Some(refinement) = self.check_expr_condition_body(expr, body, &false_refinements) {
+                        Self::upsert_branch_refinement(&mut false_refinements, refinement);
+                    }
+                }
+                Condition::Let { pattern, value } => {
+                    let check_coverage =
+                        covering_pattern.is_none() && (branches.peek().is_some() || if_stmt.else_body.is_some());
+                    if self.check_pattern_branch(pattern, value, body, &false_refinements, check_coverage) {
+                        covering_pattern = Some(pattern.span);
+                    }
+                }
             }
         }
 
         if let Some(else_body) = &if_stmt.else_body {
+            if let (Some(pattern_span), Some(first)) = (covering_pattern, else_body.first()) {
+                self.warn_after_covering_pattern(first.span, pattern_span);
+            }
             self.symbols.enter_scope(ScopeKind::Block);
             self.apply_branch_refinements(&false_refinements);
             self.check_statement_block(else_body);
             self.symbols.exit_scope();
         }
+    }
+
+    /// Check a pattern branch with the incoming refinements. The subject sees the outer names, and the pattern
+    /// bindings and loans end with this body. Coverage of this single pattern can prove later branches unreachable.
+    fn check_pattern_branch(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        value: &Spanned<Expr>,
+        body: &[Spanned<Statement>],
+        incoming_refinements: &[BranchRefinement],
+        check_coverage: bool,
+    ) -> bool {
+        let errors_before = self.errors.len();
+        self.symbols.enter_scope(ScopeKind::Block);
+        self.apply_branch_refinements(incoming_refinements);
+        let value_ty = self.check_expr(value);
+        self.note_loan_free_scrutinee(&value_ty, value.span);
+        let view_param = self.pattern_view_param(value);
+        let mut enclosing_mutability = std::collections::HashMap::new();
+        pattern.visit_bindings(&mut |name, _| {
+            enclosing_mutability
+                .entry(name.to_owned())
+                .or_insert_with(|| self.mutable_bindings.remove(name));
+        });
+        self.check_pattern(pattern, &value_ty);
+        let covers =
+            check_coverage && self.errors.len() == errors_before && self.pattern_covers_subject(pattern, &value_ty);
+        let views = self.enter_pattern_views(&pattern.node, view_param);
+        self.check_statement_block(body);
+        self.exit_pattern_views(views);
+        for (name, was_mutable) in enclosing_mutability {
+            if was_mutable {
+                self.mutable_bindings.insert(name);
+            } else {
+                self.mutable_bindings.remove(&name);
+            }
+        }
+        self.symbols.exit_scope();
+        self.note_dictionary_pattern_lookup(value);
+        covers
+    }
+
+    /// Report a branch reached only if an earlier covering pattern failed.
+    fn warn_after_covering_pattern(&mut self, branch: Span, pattern: Span) {
+        self.warnings
+            .push(crate::diagnostics::lints::unreachable_branch_after_pattern(
+                branch, pattern,
+            ));
     }
 
     /// Type-check a statement-form `while` at `span`, including ordinary truthiness and pattern-driven `while let`
@@ -336,32 +405,6 @@ impl TypeChecker {
                     &format!("{:?}", pattern.node),
                     pattern.span,
                 ));
-            }
-        }
-    }
-
-    /// Validate a condition and its true branch body.
-    pub(super) fn check_condition_body(
-        &mut self,
-        condition: &Condition,
-        body: &[Spanned<Statement>],
-        incoming_refinements: &[BranchRefinement],
-    ) -> Option<BranchRefinement> {
-        match condition {
-            Condition::Expr(expr) => self.check_expr_condition_body(expr, body, incoming_refinements),
-            Condition::Let { pattern, value } => {
-                let value_ty = self.check_expr(value);
-                self.note_loan_free_scrutinee(&value_ty, value.span);
-                let view_param = self.pattern_view_param(value);
-                self.symbols.enter_scope(ScopeKind::Block);
-                self.apply_branch_refinements(incoming_refinements);
-                self.check_pattern(pattern, &value_ty);
-                let views = self.enter_pattern_views(&pattern.node, view_param);
-                self.check_statement_block(body);
-                self.exit_pattern_views(views);
-                self.symbols.exit_scope();
-                self.note_dictionary_pattern_lookup(value);
-                None
             }
         }
     }

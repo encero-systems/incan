@@ -188,6 +188,9 @@ impl SourcePaths<'_> {
         let mut remaining = self.expression(condition, incoming)?;
         let mut outgoing = self.block(&branch.then_body, remaining.clone())?;
         for (condition, body) in &branch.elif_branches {
+            let Condition::Expr(condition) = condition else {
+                return Err("operation paths require a checked expression condition");
+            };
             remaining = self.expression(condition, remaining)?;
             outgoing.extend(self.block(body, remaining.clone())?);
         }
