@@ -273,22 +273,73 @@ fn declare_direct_operand(
     }
     let payload = boundary_payload_type(&source, expected, intrinsics);
     let expected = payload.as_ref().unwrap_or(expected);
+    if let Some(layouts) = crate::carrier_operands::carrier_conversion_layouts(&source, expected, intrinsics) {
+        if clone {
+            declare_owned_boundary_copy(frame, source, span, externals, effects);
+        }
+        return declare_carrier_conversion(frame, layouts, intrinsics, span, externals, effects);
+    }
     if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
-        && ((clone
-            && (source == *expected || crate::carrier_operands::converts_carrier(&source, expected, intrinsics)))
+        && ((clone && source == *expected)
             || crate::explicit_arguments::reference_contract(&source).is_ok_and(|(referent, _)| &referent == expected))
     {
-        if let Some(kind) =
-            crate::frame_clone_uses::declare_copy_carrier(frame, source, OwnedCloneKind::Value, span, externals)
-        {
-            effects.push(Callee {
-                kind,
-                span: span.clone(),
-            });
-        }
+        declare_owned_boundary_copy(frame, source, span, externals, effects);
         return Ok(());
     }
     declare_stored_operand(clone, &source, expected, span, externals)
+}
+
+/// Walk the same retained variant payloads that native carrier conversion moves into new storage.
+fn declare_carrier_conversion(
+    frame: &FrameSelection<'_>,
+    [source, target]: [&EnumDeclaration; 2],
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    if source.variants.len() != target.variants.len() {
+        return Err("unsupported Body IR carrier conversion variant layout".into());
+    }
+    for (before, after) in source.variants.iter().zip(&target.variants) {
+        if before.fields.len() != after.fields.len() {
+            return Err("unsupported Body IR carrier conversion variant layout".into());
+        }
+        for (source, target) in before.fields.iter().zip(&after.fields) {
+            let payload = boundary_payload_type(source, target, intrinsics);
+            let target = payload.as_ref().unwrap_or(target);
+            if let Some(layouts) = crate::carrier_operands::carrier_conversion_layouts(source, target, intrinsics) {
+                declare_carrier_conversion(frame, layouts, intrinsics, span, externals, effects)?;
+            } else if matches!(
+                (source, target),
+                (PlanType::ModelRef(source, _), PlanType::Model(target, _))
+                    | (PlanType::EnumRef(source, _), PlanType::Enum(target, _)) if source == target
+            ) {
+                declare_owned_boundary_copy(frame, source.clone(), span, externals, effects);
+            } else {
+                declare_stored_operand(false, source, target, span, externals)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Retain the native ownership transfer selected for an independently owned destination.
+fn declare_owned_boundary_copy(
+    frame: &FrameSelection<'_>,
+    storage: PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) {
+    if let Some(kind) =
+        crate::frame_clone_uses::declare_copy_carrier(frame, storage, OwnedCloneKind::Value, span, externals)
+    {
+        effects.push(Callee {
+            kind,
+            span: span.clone(),
+        });
+    }
 }
 
 /// Select the allocation or loan that the checked literal's exact parameter boundary performs.

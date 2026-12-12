@@ -312,24 +312,38 @@ fn copied_native_scalar_referent(
 /// Whether checked Option/Result payload carriers convert without changing the active variant; exact Option payloads
 /// stay on the wrapping boundary.
 pub(crate) fn converts_carrier(source: &PlanType, target: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
+    carrier_conversion_layouts(source, target, intrinsics).is_some()
+}
+
+/// Lend both variant layouts when the checked boundary preserves the carrier and converts its payloads.
+pub(crate) fn carrier_conversion_layouts<'a>(
+    source: &PlanType,
+    target: &PlanType,
+    intrinsics: &'a [EnumDeclaration],
+) -> Option<[&'a EnumDeclaration; 2]> {
     if source == target {
-        return false;
+        return None;
     }
     let (PlanType::Enum(source_owner, _), PlanType::Enum(target_owner, _)) = (source, target) else {
-        return false;
+        return None;
     };
     let [Some(before), Some(after)] = [source_owner, target_owner].map(|owner| {
         incan_mir_plan_native::is_carrier_index(*owner)
             .then(|| table_position(carrier_position(*owner)))
             .and_then(|position| intrinsics.get(position))
     }) else {
-        return false;
+        return None;
     };
     if before.carrier == Carrier::Declared || before.carrier != after.carrier {
-        return false;
+        return None;
     }
     // An existing optional payload lifts as a whole, including None inside Some(None).
-    !(after.carrier == Carrier::Option && after.variants[1].fields.len() == 1 && after.variants[1].fields[0] == *source)
+    let wraps_source = after.carrier == Carrier::Option
+        && after
+            .variants
+            .get(1)
+            .is_some_and(|variant| variant.fields.as_slice() == std::slice::from_ref(source));
+    (!wraps_source).then_some([before, after])
 }
 
 /// Convert checked Option/Result payload carriers without changing the active variant or duplicating owners; exact
