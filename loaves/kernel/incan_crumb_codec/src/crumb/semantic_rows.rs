@@ -16,81 +16,115 @@ use crate::crumb::wide_count;
 
 /// One complete D metadata tree.
 #[derive(Clone)]
-pub(super) enum Meta {
+pub enum Meta {
+    /// An explicit null.
     Null,
+    /// A Boolean value.
     Boolean(bool),
+    /// A signed integer.
     Integer(i128),
+    /// A Unicode string.
     Text(String),
+    /// A byte string.
     Binary(Vec<u8>),
+    /// A named metadata token.
     Symbol(String),
+    /// An ordered list of metadata values.
     List(Vec<Meta>),
+    /// Named metadata fields.
     Map(Vec<(String, Meta)>),
 }
 
 /// One admitted field in identity order, with its declaration position and original metadata.
 #[derive(Clone)]
-pub(super) struct StoredField {
+pub struct StoredField {
     pub(super) position: usize,
-    pub(super) metadata: Meta,
-    pub(super) identity: Vec<u8>,
-    pub(super) storage: Node,
-    pub(super) canonical: bool,
-    pub(super) absent: char,
+    /// Original field metadata.
+    pub metadata: Meta,
+    /// The stored member identity.
+    pub identity: Vec<u8>,
+    /// The admitted stored type.
+    pub storage: Node,
+    /// Whether the field participates in canonical projections.
+    pub canonical: bool,
+    /// The declared absence mode.
+    pub absent: char,
 }
 
 /// One admitted enum variant and its identity-ordered payload fields.
 #[derive(Clone)]
-pub(super) struct StoredVariant {
+pub struct StoredVariant {
     pub(super) position: usize,
-    pub(super) identity: Vec<u8>,
+    /// The stored variant identity.
+    pub identity: Vec<u8>,
     pub(super) metadata: Meta,
-    pub(super) fields: Vec<StoredField>,
+    /// The admitted payload fields.
+    pub fields: Vec<StoredField>,
 }
 
 /// One admitted description: its complete metadata, written mode, kind, K, D digest and members.
 #[derive(Clone)]
-pub(super) struct Stored {
-    pub(super) metadata: Meta,
-    pub(super) inline: bool,
-    pub(super) record: bool,
-    pub(super) key: Vec<u8>,
-    pub(super) selector: Node,
-    pub(super) digest: Vec<u8>,
-    pub(super) fields: Vec<StoredField>,
-    pub(super) variants: Vec<StoredVariant>,
+pub struct Stored {
+    /// The original description metadata.
+    pub metadata: Meta,
+    /// Whether the envelope carries this description inline.
+    pub inline: bool,
+    /// Whether the description is for a record.
+    pub record: bool,
+    /// The encoded selector K.
+    pub key: Vec<u8>,
+    /// The decoded selector type.
+    pub selector: Node,
+    /// The digest of the description's metadata encoding.
+    pub digest: Vec<u8>,
+    /// The admitted record fields.
+    pub fields: Vec<StoredField>,
+    /// The admitted enum variants.
+    pub variants: Vec<StoredVariant>,
     /// For a reference entry, the position of the supplied description it resolved to.
-    pub(super) supplied: Option<usize>,
+    pub supplied: Option<usize>,
 }
 
 /// One decoded record: its description slot and logical value.
 #[derive(Clone)]
-pub(super) struct Record {
-    pub(super) slot: usize,
-    pub(super) value: Value,
+pub struct Record {
+    /// The description's slot in the dictionary.
+    pub slot: usize,
+    /// The decoded logical value.
+    pub value: Value,
     /// Bytes, elements and starting depth used to validate this row's logical value.
-    pub(super) read_allowance: Option<(u64, u64, u64)>,
+    pub read_allowance: Option<(u64, u64, u64)>,
     /// The row frame's envelope offset and length, for reading it again on request.
-    pub(super) origin: usize,
-    pub(super) length: usize,
+    pub origin: usize,
+    pub length: usize,
 }
 
 /// A decoded envelope: the K-ordered dictionary, records, seal status and the input bytes it occupies.
 #[derive(Clone)]
-pub(super) struct Rows {
-    pub(super) dictionary: std::sync::Arc<[Stored]>,
-    pub(super) records: Vec<Record>,
-    pub(super) sealed: bool,
-    pub(super) consumed: usize,
+pub struct Rows {
+    /// The descriptions in selector order.
+    pub dictionary: std::sync::Arc<[Stored]>,
+    /// The decoded logical records.
+    pub records: Vec<Record>,
+    /// Whether the envelope's seal was verified.
+    pub sealed: bool,
+    /// The number of envelope bytes read.
+    pub consumed: usize,
 }
 
 /// What a row read admits besides its bytes: supplied reference descriptions, registered profile kinds with their
 /// record (true) or enum (false) shapes, whether the envelope must be sealed, and whether it must end the input.
-pub(super) struct ReadInputs<'a> {
-    pub(super) supplied: &'a [Meta],
-    pub(super) encoded_descriptions: Option<(&'a [Vec<u8>], &'a std::sync::Arc<[Meta]>)>,
-    pub(super) kinds: &'a [(String, bool)],
-    pub(super) require_sealed: bool,
-    pub(super) exact: bool,
+pub struct ReadInputs<'a> {
+    /// The decoded descriptions a reference may resolve against.
+    pub supplied: &'a [Meta],
+    /// Original description bytes and their shared decoded metadata.
+    pub encoded_descriptions: Option<(&'a [Vec<u8>], &'a std::sync::Arc<[Meta]>)>,
+    /// Registered kind names and their record or enum shape.
+    pub kinds: &'a [(String, bool)],
+    /// Whether the caller requires a verified seal.
+    pub require_sealed: bool,
+    /// Whether to require the envelope to consume the entire input.
+    pub exact: bool,
 }
 
 impl<'a> ReadInputs<'a> {
@@ -107,7 +141,7 @@ impl<'a> ReadInputs<'a> {
 }
 
 /// Decode a row case: one status and records, or a positioned refusal, per decoder execution.
-pub(super) fn decode(document: &Json) -> Option<Vec<u8>> {
+pub fn decode(document: &Json) -> Option<Vec<u8>> {
     let (data, supplied) = row_inputs(document)?;
     let lengths: Vec<usize> = if document.get("transform").is_some() {
         (0..data.len()).collect()
@@ -158,7 +192,7 @@ fn refusal_bytes(refusal: &Refusal, output: &mut Vec<u8>) {
 
 /// Encode a row case: decode the complete input, then write its descriptions and records back. A refusal writes
 /// nothing, as the Incan twin does, and the decode stage compares its category.
-pub(super) fn encode(document: &Json) -> Option<Vec<u8>> {
+pub fn encode(document: &Json) -> Option<Vec<u8>> {
     let (data, supplied) = row_inputs(document)?;
     let mut budget = row_budget(document)?;
     match read_rows(&data, &ReadInputs::case(&supplied, document), None, &mut budget) {
@@ -202,7 +236,7 @@ fn row_budget(document: &Json) -> Option<Budget> {
 }
 
 /// Translate tagged metadata notation into a D tree.
-pub(super) fn notation(value: &Json) -> Option<Meta> {
+pub fn notation(value: &Json) -> Option<Meta> {
     Some(match value.get("kind")?.as_str()? {
         "null" => Meta::Null,
         "boolean" => Meta::Boolean(value.get("value")?.as_bool()?),
@@ -235,12 +269,7 @@ pub(super) fn notation(value: &Json) -> Option<Meta> {
 
 /// Check the header and frame, then admit the dictionary, every row and any seal; an exact read refuses any bytes
 /// after the envelope, and a prefix read reports how many it occupies.
-pub(super) fn read_rows(
-    data: &[u8],
-    inputs: &ReadInputs,
-    mapped: Option<&RowView>,
-    budget: &mut Budget,
-) -> Positioned<Rows> {
+pub fn read_rows(data: &[u8], inputs: &ReadInputs, mapped: Option<&RowView>, budget: &mut Budget) -> Positioned<Rows> {
     let mut cursor = Span::new(data, 0);
     let magic = cursor.take(4, budget)?;
     budget.bytes(4).place(0)?;
@@ -296,7 +325,7 @@ static RECENT_DICTIONARIES: std::sync::Mutex<std::collections::VecDeque<Admitted
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 /// Reuse reference metadata only when a previous admission validated exactly the same complete D inputs.
-pub(super) fn cached_reference_metadata(encoded: &[Vec<u8>]) -> Option<std::sync::Arc<[Meta]>> {
+pub fn cached_reference_metadata(encoded: &[Vec<u8>]) -> Option<std::sync::Arc<[Meta]>> {
     if !(2..=1024).contains(&encoded.len()) {
         return None;
     }
@@ -515,7 +544,7 @@ fn settle_dictionary(entries: &[Stored], kinds: &[(String, bool)], budget: &mut 
 }
 
 /// Admit a writer's complete D descriptions, preserve their requested modes, and order them by exact K.
-pub(super) fn admit_written(
+pub fn admit_written(
     sources: Vec<(Meta, bool)>,
     kinds: &[(String, bool)],
     budget: &mut Budget,
@@ -739,7 +768,7 @@ fn validate_selectors(source: &Meta, kinds: &[(String, bool)], budget: &mut Budg
 }
 
 /// One named property of a metadata map.
-pub(super) fn get<'a>(value: &'a Meta, name: &str) -> Option<&'a Meta> {
+pub fn get<'a>(value: &'a Meta, name: &str) -> Option<&'a Meta> {
     let Meta::Map(entries) = value else { return None };
     entries.iter().find(|(key, _)| key == name).map(|(_, value)| value)
 }
@@ -804,12 +833,7 @@ fn record_kind(metadata: &Meta, kinds: &[(String, bool)], budget: &mut Budget) -
 }
 
 /// Admit one complete description: its D digest, kind, K, path, properties and member tables.
-pub(super) fn admit(
-    metadata: Meta,
-    inline: bool,
-    kinds: &[(String, bool)],
-    budget: &mut Budget,
-) -> Result<Stored, Refused> {
+pub fn admit(metadata: Meta, inline: bool, kinds: &[(String, bool)], budget: &mut Budget) -> Result<Stored, Refused> {
     let mut encoded = b"crumb1\x00\x05".to_vec();
     budget.bytes(8)?;
     encode_metadata(&metadata, &mut encoded, budget)?;
@@ -1072,13 +1096,13 @@ fn type_node_inner(text: &[u8], position: &mut usize, budget: &mut Budget) -> Re
 }
 
 /// Decode one complete D-encoded description a caller supplies, outside any request's allowance.
-pub(super) fn read_description(encoded: &[u8]) -> Option<Meta> {
+pub fn read_description(encoded: &[u8]) -> Option<Meta> {
     let mut unlimited = Budget::new(u64::MAX, u64::MAX, u64::MAX);
     read_metadata(encoded, 0, &mut unlimited).ok()
 }
 
 /// Read one complete D frame, which begins `origin` bytes into the envelope, with no trailing bytes.
-pub(super) fn read_metadata(view: &[u8], origin: usize, budget: &mut Budget) -> Positioned<Meta> {
+pub fn read_metadata(view: &[u8], origin: usize, budget: &mut Budget) -> Positioned<Meta> {
     let mut cursor = Span::new(view, origin);
     let value = read_node(&mut cursor, budget)?;
     cursor.finished()?;
@@ -1145,7 +1169,7 @@ fn read_map(cursor: &mut Span, budget: &mut Budget) -> Positioned<Meta> {
 }
 
 /// Encode D: tags, sorted unique property-name map keys and exact framing.
-pub(super) fn encode_metadata(value: &Meta, output: &mut Vec<u8>, budget: &mut Budget) -> Result<(), Refused> {
+pub fn encode_metadata(value: &Meta, output: &mut Vec<u8>, budget: &mut Budget) -> Result<(), Refused> {
     budget.elements(1)?;
     budget.enter()?;
     let result = encode_metadata_inner(value, output, budget);

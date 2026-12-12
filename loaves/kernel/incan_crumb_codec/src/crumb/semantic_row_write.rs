@@ -12,7 +12,7 @@ use crate::crumb::wide_count;
 type Refused = &'static str;
 
 /// Encode one admitted description with the writer contract's exact bounded-copy charges.
-pub(super) fn encode_entry_charged(entry: &Stored, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
+pub fn encode_entry_charged(entry: &Stored, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
     let mut output = ChargedWriter::new();
     if !entry.inline {
         output.octet(1, budget)?;
@@ -47,7 +47,7 @@ pub(super) fn encode_entry_charged(entry: &Stored, budget: &mut Budget) -> Resul
 }
 
 /// Validate and encode one root value against its stored description under the writer's allowance.
-pub(super) fn write_root_charged(
+pub fn write_root_charged(
     entry: &Stored,
     value: &Value,
     dictionary: &[Stored],
@@ -587,7 +587,7 @@ impl ChargedWriter {
 }
 
 /// Write the decoded descriptions in their original modes, every record and any seal.
-pub(super) fn write_rows(rows: &Rows) -> Option<Vec<u8>> {
+pub fn write_rows(rows: &Rows) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     hash::unsigned(&mut body, wide_count(rows.dictionary.len()));
     for entry in rows.dictionary.iter() {

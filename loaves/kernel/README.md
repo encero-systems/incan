@@ -10,6 +10,7 @@ Stable contracts only: deterministic, dependency-light, no runtime side effects.
 | `incan_syntax/` | Lexer, parser, AST, and the diagnostics catalog. |
 | `incan_semantics_core/` | Surface-semantics contracts and registry interfaces. |
 | `incan_vocab/` | Vocabulary descriptors, native desugarer metadata, and shared registration and syntax contracts. |
+| `incan_crumb_codec/` | Native Crumb encoders, row codec, and Unicode name rules shared by codegraph and standard primitives. |
 | `incan_codegraph/` | Stable codegraph fact schema for tooling and agent context. |
 
 The ring rules live in *Repository layout* in `workspaces/docs-site/docs/contributing/explanation/architecture.md`; the migration is #1478's history.
