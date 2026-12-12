@@ -592,7 +592,7 @@ pub def same_bytes(left: Path, right: Path) -> Result[bool, str]:
 
 
 pub def verification_program(source: Path) -> Result[Path, str]:
-    """Select the installed verifier from the detached verification source so its binary resolves that checkout."""
+    """Select the verifier script from the detached checkout that the release gives it as a working directory."""
     program = source.joinpath("scripts/verify_installation.incn")
     if not program.is_file():
         return Err(f"verification source has no installed verifier: {program.0}")

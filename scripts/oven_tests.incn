@@ -55,7 +55,9 @@ from pub::incan_platform.children import spawn_unmasked
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from release_memory import await_release_headroom, guarded_release_memory
 from shared_residents import shared_places, spared_members
-from check_support import compile_pattern, io_result, make_directory, read, repository_root, write, write_stderr
+from check_support import (
+    compile_pattern, io_result, make_directory, read, repository_from_working_directory, write, write_stderr,
+)
 from repository_workspace import oven_copy_workspace
 from release_support import (
     ReleaseMember,
@@ -318,7 +320,7 @@ def positive(text: str) -> bool:
 
 def run(options: Options) -> Result[str, str]:
     """Plan the invocations, run them, join their logs and return the outcome when every expected test passed."""
-    root = repository_root()?
+    root = repository_from_working_directory()?
     logs = options.evidence.joinpath("oven-tests")
     make_directory(logs)?
     bakery = release_builder_bakery()
