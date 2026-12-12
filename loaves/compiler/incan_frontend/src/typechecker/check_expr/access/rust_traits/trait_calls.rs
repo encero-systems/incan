@@ -196,7 +196,7 @@ impl TypeChecker {
             &render_resolved_type_as_rust_arg(owner),
         ));
         let errors_before = self.errors.len();
-        self.validate_rust_method_call(&path, &signature, call.args, call.arg_types, false, call.span);
+        self.validate_rust_method_call(&path, &signature, call.args, call.arg_types, call.span);
         let mut result = if Self::rust_display_const_parameters(&original.return_type)
             .iter()
             .any(|parameter| const_parameters.contains(parameter))
@@ -401,7 +401,6 @@ impl TypeChecker {
             &selected.signature,
             call.args,
             call.arg_types,
-            false,
             call.span,
         );
         if self.errors.len() == errors_before {
@@ -668,14 +667,8 @@ impl TypeChecker {
             span: call.span,
         };
         let before = self.errors.len();
-        let result = self.validate_rust_method_call(
-            call.rust_path,
-            &signature,
-            lookup.args,
-            lookup.arg_types,
-            false,
-            call.span,
-        );
+        let result =
+            self.validate_rust_method_call(call.rust_path, &signature, lookup.args, lookup.arg_types, call.span);
         if self.errors.len() != before {
             return Some(result);
         }

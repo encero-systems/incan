@@ -1,18 +1,8 @@
 //! The graph's Crumb codec: the native Crumb sources it shares with the standard library, the graph's typed models,
 //! and the leading origins row before the record columns.
 
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_blocks.rs"]
-mod blocks;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_column_access.rs"]
-mod column_access;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_columns.rs"]
-mod columns;
 #[path = "directory.rs"]
 mod directory;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_envelope.rs"]
-mod envelope;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_hash.rs"]
-mod hash;
 #[path = "legacy.rs"]
 mod legacy;
 #[path = "model.rs"]
@@ -23,22 +13,17 @@ mod nested;
 mod reader;
 #[path = "registry.rs"]
 mod registry;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_row_cells.rs"]
-mod row_cells;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_row_cursor.rs"]
-mod row_cursor;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_row_write.rs"]
-mod row_write;
-#[path = "../../../../stdlib/primitives/rust/src/crumb/semantic_rows.rs"]
-mod rows;
 #[path = "writer.rs"]
 mod writer;
 
-use columns::Budget;
-use hash::Value;
-use row_cursor::Span;
-use rows::Meta;
-use rows::{ReadInputs, Record, Rows, admit, read_rows};
+use incan_crumb_codec::crumb::{
+    blocks, column_access,
+    columns::{self, Budget},
+    hash::{self, Value},
+    row_cursor::Span,
+    row_write,
+    rows::{self, Meta, ReadInputs, Record, Rows, admit, read_rows},
+};
 
 pub(super) use directory::{decode_origins, encode_origins, read_first_row};
 pub(super) use legacy::{LEGACY_GRAPH_VERSION, LegacyGraph};

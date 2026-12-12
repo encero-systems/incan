@@ -92,7 +92,7 @@ fn race_callback(
     let root = i64::from(arm.body.scope.0);
     let mut forbidden = Vec::new();
     for (local, scope) in &lifted.scoped_locals {
-        if *local != binding && !scope_within(&lifted, *scope, root) {
+        if *local != binding && !lifted.scope_within(*scope, root) {
             forbidden.push(*local);
         }
     }
@@ -119,27 +119,6 @@ fn race_callback(
     );
     synthesize(builder, function);
     Ok(step_pointer(builder, &name, vec![input, result.clone()], span))
-}
-
-/// Use retained lexical ancestry to distinguish callback locals from unretained enclosing captures.
-fn scope_within(builder: &Builder, scope: i64, root: i64) -> bool {
-    let mut current = scope;
-    for _ in 0..=builder.scope_parents.len() {
-        if current == root {
-            return true;
-        }
-        let mut parent = -1;
-        for (child, ancestor) in &builder.scope_parents {
-            if *child == current {
-                parent = *ancestor;
-            }
-        }
-        if parent < 0 {
-            return false;
-        }
-        current = parent;
-    }
-    false
 }
 
 /// Require the frontend's shared race result slot before building any winner branch.
