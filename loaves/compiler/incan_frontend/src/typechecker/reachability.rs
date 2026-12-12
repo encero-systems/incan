@@ -1,15 +1,7 @@
 //! Block-local reachability for statements that follow an unconditional `return` (#1117).
 //!
-//! This is the single place the typechecker decides that a statement can never run. It sits at the statement-block
-//! boundary rather than inside [`TypeChecker::check_statement`] because reachability is a property of a *sequence*
-//! of statements, not of any statement on its own.
-//!
-//! ## What this deliberately does not do
-//!
-//! The rule follows a `return` statement within one block and stops there. It does not propagate divergence out of
-//! `if`/`else` arms that all return, out of `match`, or through `break`, `continue`, or a diverging call — those
-//! need a real control-flow graph, and guessing at them produces false "unreachable" reports on code that runs.
-//! Nested blocks are still covered, because every block reaches this boundary and is scanned on its own.
+//! This rule follows a `return` within one statement block. The if-chain checker handles branches
+//! after a covering let pattern. Nested blocks each run the block-local return check.
 
 use crate::ast::{Expr, Span, Spanned, Statement};
 use crate::ast_walk::{any_expr_in_body, any_expr_in_condition, any_expr_in_expr};
@@ -66,7 +58,7 @@ fn statement_has_reachable_yield(stmt: &Spanned<Statement>) -> bool {
             any_expr_in_condition(&if_stmt.condition, is_yield)
                 || body_has_reachable_yield(&if_stmt.then_body)
                 || if_stmt.elif_branches.iter().any(|(condition, body)| {
-                    any_expr_in_expr(&condition.node, is_yield) || body_has_reachable_yield(body)
+                    any_expr_in_condition(condition, is_yield) || body_has_reachable_yield(body)
                 })
                 || if_stmt.else_body.as_deref().is_some_and(body_has_reachable_yield)
         }
@@ -92,6 +84,7 @@ impl TypeChecker {
     /// (#1720): a block is where a local's readers stop being possible.
     pub fn check_statement_block(&mut self, body: &[Spanned<Statement>]) {
         let enclosing_block = self.statement_blocks.current;
+        let outer_pattern_names = self.statement_blocks.branch_pattern_names.len();
         self.statement_blocks.serial += 1;
         self.statement_blocks.current = self.statement_blocks.serial;
         self.report_unreachable_after_return(body);
@@ -104,6 +97,7 @@ impl TypeChecker {
             self.check_statement(stmt);
         }
         self.reject_unread_open_rust_generic_bindings_of_block(self.statement_blocks.current);
+        self.statement_blocks.branch_pattern_names.truncate(outer_pattern_names);
         self.statement_blocks.current = enclosing_block;
     }
 

@@ -843,7 +843,11 @@ def case_failures(
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     elif fixture.family == "graph":
-        match compare_graph(incan, project, header, mixed_receipt=fixture.case_name() == MIXED_RECEIPT_CASE):
+        case_name = fixture.case_name()
+        match compare_graph(
+            incan, project, header, mixed_receipt=case_name == MIXED_RECEIPT_CASE,
+            check_patterns=case_name == "graph/incan/relationships",
+        ):
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     else:

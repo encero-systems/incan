@@ -63,7 +63,7 @@ impl TypeChecker {
             self.materialize_implicit_prelude_value(name, span);
         }
         let Some(sym_id) = self.symbols.lookup(name) else {
-            self.errors.push(errors::unknown_symbol(name, span));
+            self.report_unknown_value(name, span);
             return ResolvedType::Unknown;
         };
         if let Err(failure) = self.resolve_qualified_name(&[name.to_string()]) {
@@ -97,6 +97,21 @@ impl TypeChecker {
             return ResolvedType::Unknown;
         };
         self.resolve_identifier_symbol(name, sym_id, span, source_target)
+    }
+
+    /// Report an unresolved value, pointing to an enclosing chain's pattern when it bound this spelling.
+    pub(in crate::typechecker) fn report_unknown_value(&mut self, name: &str, span: Span) {
+        let mut error = errors::unknown_symbol(name, span);
+        if let Some((_, binding)) = self
+            .statement_blocks
+            .branch_pattern_names
+            .iter()
+            .rev()
+            .find(|(bound, _)| bound == name)
+        {
+            error = error.with_related_span(*binding, format!("`{name}` exists only in this branch's body"));
+        }
+        self.errors.push(error);
     }
 
     /// Validate a resolved binding's ordinary value surface before type dispatch. Retain the source target at its

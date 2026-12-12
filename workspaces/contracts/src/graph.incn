@@ -38,7 +38,9 @@ from graph_mixed_contract import build_mixed_fixture, check_mixed_receipt
 from graph_native_commands import CHECKED_PROVIDER, graph_publication_builds
 
 
-pub def compare_graph(incan: str, selected: Path, header: Header, mixed_receipt: bool = false) -> Result[list[str], str]:
+pub def compare_graph(
+    incan: str, selected: Path, header: Header, mixed_receipt: bool = false, check_patterns: bool = false,
+) -> Result[list[str], str]:
     """
     Run the declared inspections twice, compare warm answers, and compare their observable output.
 
@@ -86,7 +88,7 @@ pub def compare_graph(incan: str, selected: Path, header: Header, mixed_receipt:
         check_registry_preparation(incan, project)?
         check_source_preparation(incan, project)?
         check_warm_pages(incan, project)?
-        for failure in check_documents(incan, project, existing)?:
+        for failure in check_documents(incan, project, existing, check_patterns)?:
             failures.append(failure)
     elif len(failures) == 0 and "error[INCAN-T0134]" in header.items("expect-stderr-contains"):
         check_untrusted_vocabulary(incan, project)?
@@ -164,7 +166,7 @@ def check_expansion_sites(records: list[JsonValue]) -> Result[None, str]:
     return Ok(None)
 
 
-def check_documents(incan: str, project: Path, existing: list[str]) -> Result[list[str], str]:
+def check_documents(incan: str, project: Path, existing: list[str], check_patterns: bool) -> Result[list[str], str]:
     """
     JSON and JSONL agree; changed bytes invalidate the cache while declaration identities survive line movement.
 
@@ -200,8 +202,8 @@ def check_documents(incan: str, project: Path, existing: list[str]) -> Result[li
     # 4. A failing unit costs its siblings nothing, and a published provider graph is read as it was published.
     check_tolerant_export(incan, project)?
     check_published_graph(incan, project)?
-    check_lsp(incan, project)?
     package = string_field(original_records[0].get("package").unwrap_or(JsonValue.null()), "name")
+    check_lsp(incan, project, check_patterns)?
     coverage = match package:
         "relationships" => Some(CoverageFixture(covered="src/main.incn", unreported="src/provider.incn"))
         "rust_relationships" => Some(
