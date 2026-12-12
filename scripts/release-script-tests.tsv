@@ -1,0 +1,28 @@
+# Test file	Shared host prerequisites	macOS prerequisites	Linux prerequisites
+# A dash means no additional host-specific prerequisite. Every test uses the installed candidate.
+test_build_toolchain_pin.incn	committed build-toolchain pin and install action	-	-
+test_check_changed_rustdocs.incn	temporary Rust source fixtures	-	-
+test_check_doc_paths.incn	Git, make, installed Incan, committed Makefile and documentation	-	-
+test_check_reference_contract.incn	Git, make, installed Incan, committed Makefile and reference fixtures	-	-
+test_check_rust_error_paths.incn	committed Rust source inspected by the check	-	-
+test_check_std_reexports.incn	Git, /usr/bin/awk, committed standard Loaves	-	-
+test_check_support.incn	filesystem permission and error reporting	-	-
+test_check_us_english.incn	Git and temporary fixture repositories	-	-
+test_memory_budget.incn	installed Incan, committed lowering source and synthetic memory evidence	-	-
+test_name_glob_imports.incn	installed Incan and pinned Rust with Clippy, temporary Rust Loaf	-	-
+test_native_build.incn	Ruby on PATH, chmod and POSIX process execution	-	-
+test_oven_tests.incn	/bin/sh, /bin/kill, /bin/echo, /bin/ps, sleep, /usr/bin/false, /usr/bin/printenv; Unix process groups	BSD ps start times	/proc process identities, POSIX TERM trap (#4148)
+test_proc_identities.incn	synthetic Linux stat fixture	-	live /proc/<pid>/stat
+test_reference_cache.incn	Git and temporary fixture repositories	-	-
+test_release_pin.incn	Git and temporary fixture repositories	-	-
+test_release_pin_graph.incn	synthetic graph and temporary checkout fixtures	-	-
+test_release_script_tests.incn	installed Incan and /bin/sleep; process-group custody	BSD ps start times	/proc process identities
+test_release_signer.incn	committed signer, public keys and workflow	-	-
+test_release_support.incn	installed Incan, /bin/sh, /bin/ps, /bin/kill, /bin/sleep; process groups, execution leases and optional lsof diagnostics	BSD ps start times	/proc process identities
+test_release_verifier_teardown.incn	installed Incan, /bin/sh, /bin/ps, /bin/sleep, awk, touch; Oven engines and compiler workers	BSD ps process census	/proc process census
+test_relink_driver.incn	installed Incan, Git, Ruby on PATH, chmod, /bin/sh and Unix symlinks	-	-
+test_relink_registry_scratch.incn	temporary filesystem and registry scratch naming	-	-
+test_rewrite_message_plumbing.incn	committed rewrite message fixtures	-	-
+test_run_examples.incn	/usr/bin/true and /usr/bin/false	-	-
+test_shared_residents.incn	/bin/sh, /bin/kill, /bin/ps, sleep; Unix process groups	BSD ps start times	/proc process identities
+test_verify_installation.incn	installed Incan, committed release inputs and temporary toolchain fixtures	pinned Rustup sysroot, Xcode link tools and Mach-O std dispatcher	-
