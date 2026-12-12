@@ -239,9 +239,10 @@ pub(crate) fn declare_sequence_read(
             }
             let borrows_text = matches!(operation, CheckedSequenceRead::BorrowText(_));
             if let Some(element) = slice_element(&storage) {
-                externals.push(slice_element_declaration(&element, span)?);
-                if element == PlanType::String && !borrows_text {
-                    externals.push(FrameRuntimeCall::CloneText.declare(span));
+                if borrows_text {
+                    externals.push(slice_element_declaration(&element, span)?);
+                } else {
+                    declare_owned_slice_element(frame, &element, span, externals, effects)?;
                 }
             } else if let Some((leaf, depth)) = list_shape(&storage) {
                 let element = list_element(&leaf, depth);
@@ -264,6 +265,22 @@ pub(crate) fn declare_sequence_read(
         }
     }
     Ok(())
+}
+
+/// Declare the slice loan and the copy made when the consumer needs an owned indexed element.
+pub(crate) fn declare_owned_slice_element(
+    frame: &FrameSelection<'_>,
+    element: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<NativeCallee>,
+) -> Result<(), String> {
+    externals.push(slice_element_declaration(element, span)?);
+    if matches!(element, PlanType::Tuple(_)) {
+        crate::frame_carrier_methods::declare_payload_copy(element, span, externals)
+    } else {
+        crate::frame_clone_receiver::declare_copy(frame, element, span, externals, effects)
+    }
 }
 
 /// Prepare the exact snapshot and indexed item of a checked frozen list, then declare its source read conversion.

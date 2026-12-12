@@ -79,14 +79,16 @@ impl FrameSelection<'_> {
             .ok_or("checked frame has no storage declaration")?;
         declaration.text_loops = storage.text_loops.clone();
         let generator = !matches!(&declaration.producer, Ok(None));
-        let native = self.declared_native_inputs(
-            intrinsics,
-            &declaration.line_starts,
-            demands,
-            storage,
-            generator,
-            declaration.native_owner(),
-        )?;
+        let native = self
+            .declared_native_inputs(
+                intrinsics,
+                &declaration.line_starts,
+                demands,
+                storage,
+                generator,
+                declaration.native_owner(),
+            )
+            .map_err(|why| format!("{why} while declaring native inputs for {}", self.body.name))?;
         declaration.native_effects = native.calls;
         declaration.rust_items = native.rust_items;
         declaration.required_methods = native.required_methods;

@@ -570,13 +570,14 @@ pub(super) fn restore_collection_call(
             let operands: [NativeOperandFacts; 2] = std::mem::take(&mut projected)
                 .try_into()
                 .map_err(|_| "invalid namespace indexed comparison arity")?;
-            if !operands
-                .iter()
-                .enumerate()
-                .all(|(ordinal, operand)| operand.parameter == ordinal)
-                || !operands
-                    .iter()
-                    .any(|operand| matches!(operand.access, CheckedOperandAccess::IndexedField { .. }))
+            let is_element =
+                |access| matches!(access, CheckedOperandAccess::Index { .. }) && version.has_element_comparisons();
+            let is_indexed = |access| matches!(access, CheckedOperandAccess::IndexedField { .. }) || is_element(access);
+            if !operands.iter().enumerate().all(|(ordinal, operand)| {
+                operand.parameter == ordinal
+                    && matches!(operand.value, CheckedTextInput::Local { .. })
+                    && (operand.access == CheckedOperandAccess::Direct || is_indexed(operand.access))
+            }) || !operands.iter().any(|operand| is_indexed(operand.access))
             {
                 return Err("invalid namespace indexed comparison".into());
             }

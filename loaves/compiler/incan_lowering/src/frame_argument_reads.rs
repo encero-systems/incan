@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use internal_models_native::namespace_nominal_records::{
-    CheckedOperandAccess, CheckedSequenceRead, CheckedTextInput, NativeOperandFacts, OwnedCloneKind,
+    CheckedOperandAccess, CheckedSequenceRead, CheckedTextInput, NativeOperandFacts,
 };
 
 use crate::collections::collection_arguments;
@@ -12,7 +12,7 @@ use crate::frame_sequence_reads::declare_sequence_read;
 use crate::function_frames::FrameSelection;
 use crate::layout_types::shared_receiver_type;
 use crate::lists::{list_element, list_shape};
-use crate::slice_inputs::{slice_element, viewed_list_shape};
+use crate::slice_inputs::viewed_list_shape;
 
 /// The carrier the projected argument gives to its boundary after preparing its storage.
 pub(crate) enum ArgumentRead {
@@ -48,7 +48,6 @@ pub(crate) fn declare_argument_read(
             frame, slot, input, access, storage, expected, intrinsics, span, externals, effects,
         );
     };
-    let lent_slice = slice_element(&storage).is_some();
     let element = list_element(&leaf, depth);
     let read = match access {
         CheckedOperandAccess::Slice => {
@@ -81,21 +80,6 @@ pub(crate) fn declare_argument_read(
         }
     };
     declare_sequence_read(frame, slot, &input.fields, read, intrinsics, span, externals, effects)?;
-    if lent_slice
-        && matches!(element, PlanType::Model(..) | PlanType::Enum(..))
-        && let Some(kind) = crate::frame_clone_uses::declare_copy_carrier(
-            frame,
-            element.clone(),
-            OwnedCloneKind::Value,
-            span,
-            externals,
-        )
-    {
-        effects.push(Callee {
-            kind,
-            span: span.clone(),
-        });
-    }
     Ok(ArgumentRead::Owned(element))
 }
 

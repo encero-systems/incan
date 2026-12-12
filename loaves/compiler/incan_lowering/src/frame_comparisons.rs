@@ -93,9 +93,12 @@ pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<Collec
         crate::frame_native_operands::checked_operand(0, left)?,
         crate::frame_native_operands::checked_operand(1, right)?,
     ];
-    let indexed = operands
-        .iter()
-        .find(|input| matches!(input.access, CheckedOperandAccess::IndexedField { .. }))?;
+    let indexed = operands.iter().find(|input| {
+        matches!(
+            input.access,
+            CheckedOperandAccess::Index { .. } | CheckedOperandAccess::IndexedField { .. }
+        )
+    })?;
     let CheckedTextInput::Local { slot, .. } = indexed.value else {
         return None;
     };
@@ -103,7 +106,9 @@ pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<Collec
         matches!(input.value, CheckedTextInput::Local { .. })
             && matches!(
                 input.access,
-                CheckedOperandAccess::Direct | CheckedOperandAccess::IndexedField { .. }
+                CheckedOperandAccess::Direct
+                    | CheckedOperandAccess::Index { .. }
+                    | CheckedOperandAccess::IndexedField { .. }
             )
     }) {
         return None;
@@ -140,7 +145,16 @@ pub(crate) fn declare_indexed_comparison(
             };
             ty
         } else {
-            selected_field_type(frame, slot, &operand.fields, intrinsics)?
+            let storage = selected_field_type(frame, slot, &operand.fields, intrinsics)?;
+            if matches!(operand.access, CheckedOperandAccess::Index { .. }) {
+                // The ordinary sequence demand already owns this simple lookup and its selected copy.
+                let Some(element) = crate::frame_indexed_fields::indexed_element_type(&storage) else {
+                    return Ok(());
+                };
+                element
+            } else {
+                storage
+            }
         };
         carriers.push(ty);
     }

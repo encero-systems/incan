@@ -217,12 +217,7 @@ fn declare_owned_index(
     effects: &mut Vec<Callee>,
 ) -> Result<(), String> {
     if let Some(element) = crate::slice_inputs::slice_element(&receiver) {
-        externals.push(crate::slice_inputs::slice_element_declaration(&element, span)?);
-        if matches!(element, PlanType::Tuple(_)) {
-            crate::frame_carrier_methods::declare_payload_copy(&element, span, externals)?;
-        } else {
-            crate::frame_clone_receiver::declare_copy(frame, &element, span, externals, effects)?;
-        }
+        crate::frame_sequence_reads::declare_owned_slice_element(frame, &element, span, externals, effects)?;
     } else if let Some((leaf, depth)) = crate::lists::list_shape(&receiver) {
         let element = list_element(&leaf, depth);
         externals.push(crate::hashed_collections::CollectionPoll::Item(element).declare(&receiver, span)?);
@@ -266,7 +261,7 @@ fn resolve(
     for step in path {
         let selected = match step {
             CloneReceiverStep::Index(key) => {
-                let Some(element) = shared_index_type(&storage) else {
+                let Some(element) = indexed_element_type(&storage) else {
                     return Ok(None);
                 };
                 steps.push(IndexedStep::Index(storage, *key));
@@ -286,7 +281,7 @@ fn resolve(
 }
 
 /// Select the immediate stored element of a supported shared list or dictionary index.
-fn shared_index_type(storage: &PlanType) -> Option<PlanType> {
+pub(crate) fn indexed_element_type(storage: &PlanType) -> Option<PlanType> {
     if let Some((leaf, depth)) = viewed_list_shape(storage) {
         return Some(list_element(&leaf, depth));
     }
