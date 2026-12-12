@@ -3,6 +3,7 @@
 use super::args::DeclaredSlot;
 use super::{BodyBuilder, IncanType, TypeCheckInfo, ast, bir, hir_span};
 use crate::typechecker::RustCheckedCall;
+use incan_lang::interop::metadata::RUST_PANIC_HOOK_CALL_PATH;
 
 /// Declare each checked Rust instantiation once, keeping native argument order and reference passing modes.
 /// Signatures and nominal argument owners are already structural and fully qualified in the accepting checker.
@@ -42,7 +43,7 @@ pub(super) fn declarations(facts: &TypeCheckInfo) -> Vec<bir::LoafCallable> {
         .map(|(_, call)| call)
         .flat_map(|call| call.receiver_adjustments.iter().chain(std::iter::once(call)))
     {
-        if call.path == "std::panic::set_hook" {
+        if call.path == RUST_PANIC_HOOK_CALL_PATH {
             continue;
         }
         let Some(canonical) = bir::rust_item_identity(&call.path) else {
@@ -423,7 +424,7 @@ impl BodyBuilder<'_, '_> {
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
         let call = self.type_info.rust.checked_calls.get(&span)?.clone();
-        if call.path == "std::panic::set_hook" {
+        if call.path == RUST_PANIC_HOOK_CALL_PATH {
             let (operands, _binding) = match self.bind_declared_args(&call.path, None, args, scope, out) {
                 Ok(bound) => bound,
                 Err(reason) => return Some(self.unsupported_operand(reason, scope, hir_span(span), out)),

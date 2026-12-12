@@ -3,8 +3,8 @@
 use super::{
     CallArg, CallableParam, DeriveId, DirectCallSite, Expr, FieldInfo, FunctionInfo, IdentKind, ResolvedCallSite,
     ResolvedType, RustItemInfo, RustItemKind, RustTypeInfo, Span, Spanned, SurfaceTypeId, SymbolKind,
-    TypeArgumentOrigin, TypeChecker, TypeInfo, compiler_owned_function_signature, derives, errors,
-    metadata_free_function_signature, rust_path_last_segment_looks_like_type, stdlib, substitute_resolved_type,
+    TypeArgumentOrigin, TypeChecker, TypeInfo, compiler_owned_function_signature, derives, errors, stdlib,
+    substitute_resolved_type,
 };
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
 
@@ -227,7 +227,7 @@ impl TypeChecker {
         result
     }
 
-    /// Use authoritative Rust signatures or constructible layout metadata before metadata-free fallback. An accepted
+    /// Use authoritative Rust signatures or constructible layout metadata. An accepted
     /// call through metadata retains that import's identity at the authored callee token.
     pub(super) fn check_declared_rust_direct_call(
         &mut self,
@@ -241,23 +241,28 @@ impl TypeChecker {
             span,
             expected_return_ty,
         } = call;
-        if let Some(sig) = compiler_owned_function_signature(info.path.as_str()) {
-            return Some(self.validate_and_record_rust_import_function_call(
-                info.path.as_str(),
-                &sig,
-                type_args,
-                args,
-                span,
-                callee_span,
-                expected_return_ty,
-            ));
-        }
         let metadata = info
             .metadata
             .clone()
             .or_else(|| self.rust_item_metadata_for_path(info.path.as_str()));
         if let Some(meta) = metadata.as_ref() {
             self.observe_attached_rust_metadata(&info.path, meta);
+            let origin = self.loaves.attached_rust_origin(&info.path, meta);
+            if let Some(definition) = origin
+                .as_deref()
+                .filter(|record| record.defining_library == "incan_std_primitives")
+                && let Some(sig) = compiler_owned_function_signature(definition.definition_path())
+            {
+                return Some(self.validate_and_record_rust_import_function_call(
+                    info.path.as_str(),
+                    &sig,
+                    type_args,
+                    args,
+                    span,
+                    callee_span,
+                    expected_return_ty,
+                ));
+            }
             let errors_before = self.errors.len();
             let result = self.check_rust_metadata_direct_call(&info.path, &meta.kind, call);
             if self.errors.len() == errors_before
@@ -269,20 +274,6 @@ impl TypeChecker {
                 self.type_info.record_resolved_identity(callee_span, identity);
             }
             return Some(result);
-        }
-        if let Some(sig) = metadata_free_function_signature(info.path.as_str()) {
-            return Some(self.validate_and_record_rust_import_function_call(
-                info.path.as_str(),
-                &sig,
-                type_args,
-                args,
-                span,
-                callee_span,
-                expected_return_ty,
-            ));
-        }
-        if rust_path_last_segment_looks_like_type(info.path.as_str()) {
-            return Some(self.check_metadata_free_rust_named_field_constructor_call(info.path.as_str(), args, span));
         }
         None
     }

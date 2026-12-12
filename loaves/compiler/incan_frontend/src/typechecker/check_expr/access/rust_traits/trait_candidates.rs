@@ -413,7 +413,6 @@ impl TypeChecker {
             &selected.signature,
             call.args,
             call.arg_types,
-            false,
             call.span,
         );
         if self.errors.len() != errors_before {
@@ -755,8 +754,7 @@ impl TypeChecker {
         call: &RustPathMethodCall<'_>,
         selected: TraitCandidate,
     ) -> Option<()> {
-        if call.method == "clone"
-            && let Some((trait_path, _)) = selected.path.rsplit_once("::")
+        if let Some((trait_path, _)) = selected.path.rsplit_once("::")
             && self.rust_trait_matches(trait_path, TraitId::Clone)
             && self.refuse_disproved_native_trait(
                 &selected.self_type,

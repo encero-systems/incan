@@ -7,26 +7,15 @@ use super::{
 };
 use crate::test_rows::{MutRow, run_mut_rows};
 
-/// Identity metadata prewarming skips `Box`, `Arc` and `Option` wrapper displays, owner-relative or standard, but still
-/// probes a nominal dependency item.
+/// Only qualified standard wrapper definitions already recognized by the checker skip identity prewarming.
 #[test]
-fn rust_identity_prewarm_skips_owner_relative_standard_wrappers() {
-    assert!(
-        !TypeChecker::rust_identity_metadata_base_should_probe("datafusion_expr::expr::Box"),
-        "owner-relative Box displays are generic wrappers, not dependency metadata items"
-    );
-    assert!(
-        !TypeChecker::rust_identity_metadata_base_should_probe("datafusion_expr::expr::Arc"),
-        "owner-relative Arc displays are generic wrappers, not dependency metadata items"
-    );
-    assert!(
-        !TypeChecker::rust_identity_metadata_base_should_probe("std::option::Option"),
-        "std wrapper displays should not trigger identity metadata prewarm"
-    );
-    assert!(
-        TypeChecker::rust_identity_metadata_base_should_probe("datafusion_expr::expr::WindowFunction"),
-        "nominal dependency item displays should still reuse cache-only identity metadata"
-    );
+fn rust_identity_prewarm_keeps_foreign_wrappers_distinct() {
+    for path in ["alloc::boxed::Box", "std::option::Option", "std::vec::Vec"] {
+        assert!(!TypeChecker::rust_identity_metadata_base_should_probe(path), "{path}");
+    }
+    for path in ["demo::Box", "demo::Arc", "demo::Option", "demo::WindowFunction"] {
+        assert!(TypeChecker::rust_identity_metadata_base_should_probe(path), "{path}");
+    }
 }
 
 /// An owned Rust value at a `&T` or `&mut T` parameter records a shared or mutable borrow coercion, while an argument
@@ -324,7 +313,6 @@ fn rust_method_mutable_reference_rejects_an_immutable_binding() {
         &sig,
         &args,
         &[ResolvedType::RustPath("demo::Header".to_string())],
-        false,
         Span::new(0, 20),
     );
     assert!(checker.errors.iter().any(|error| {

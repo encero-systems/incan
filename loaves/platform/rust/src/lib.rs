@@ -24,6 +24,9 @@ pub use process_boundary::{
     ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked, wait_socket, write_socket,
 };
 
+pub use compiler_containment::{CompilerPipe, contained_compiler};
+
+mod compiler_containment;
 mod process_boundary;
 
 #[cfg(target_os = "macos")]

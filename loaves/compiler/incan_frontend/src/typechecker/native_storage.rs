@@ -402,10 +402,8 @@ impl TypeChecker {
             );
         }
         if body_ir::rust_item_identity(&base).is_some()
-            && let Some(incan_lang::interop::RustItemMetadata {
-                kind: incan_lang::interop::RustItemKind::Type(info),
-                ..
-            }) = self.lookup_rust_item_metadata_for_path(&base).as_deref()
+            && let Some(metadata) = self.lookup_rust_item_metadata_for_path(&base)
+            && let incan_lang::interop::RustItemKind::Type(info) = &metadata.kind
         {
             if info.alias_target.is_some() && self.complete_rust_owner_arguments(info, &mut arguments) {
                 let displays = arguments
@@ -418,9 +416,13 @@ impl TypeChecker {
                     return self.rust_storage_resolved(&resolved, parameters);
                 }
             }
-            if base.starts_with("std::") || base.starts_with("alloc::") {
+            let definition = metadata.definition_path.as_deref().unwrap_or(&base);
+            if matches!(
+                Self::rust_collection_id_from_display_base(definition),
+                Some(CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set)
+            ) {
                 self.complete_rust_owner_arguments(info, &mut arguments);
-                let projected = self.rust_inference_constructor(&base, &arguments, parameters);
+                let projected = self.rust_inference_constructor(definition, &arguments, parameters);
                 if matches!(&projected, ResolvedType::Generic(name, _)
                     if matches!(collections::from_str(name), Some(CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set)))
                 {

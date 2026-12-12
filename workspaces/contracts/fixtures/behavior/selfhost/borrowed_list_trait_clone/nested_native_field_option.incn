@@ -1,11 +1,11 @@
 # Former case nested_native_field_option: native optional record fields retain their payload types and vector methods infer their owner without value arguments (#2256)
 
-from rust::incan_lang::interop import metadata_free_function_signature
+from rust::incan_lang::interop import compiler_owned_function_signature
 
 
 pub def main() -> None:
     """Read every native parameter record and wrap its field without a contextual payload annotation."""
-    match metadata_free_function_signature("std::fs::write"):
+    match compiler_owned_function_signature("incan_std_primitives::strings::str_slice_byte_range"):
         None => println("missing")
         Some(signature) =>
             for parameter in signature.params:
