@@ -11,7 +11,7 @@ from native_build import (
     NativeContext,
     ShippedToolOverlap,
     StandardProfile,
-    build_standard_packages,
+    build_standard_packages, standard_build_waves, standard_package_root,
     shipped_tool_overlap,
     tool_build_plan,
 )
@@ -46,7 +46,7 @@ else
   else
     if ARGV.fetch(1) == "vocab"
       admitted = File.readlines(ENV.fetch("SELFBUILD_ADMITTED_STDLIB"), chomp: true)
-      abort "vocab was offered an incomplete or reordered wave" unless admitted.last(3) == %w[codecs compression data]
+      abort "vocab was offered an incomplete or reordered wave" unless admitted.last(4) == %w[codecs compression data incan_platform]
     end
     generation = File.basename(File.dirname(ENV.fetch("SELFBUILD_ADMITTED_STDLIB")))
     puts %({"generation":"#{generation}"})
@@ -113,8 +113,11 @@ def verify_candidate_release_wave() -> Result[None, str]:
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     sources = root.joinpath("source")
-    for package in STANDARD_PACKAGES:
-        project = sources.joinpath(f"loaves/stdlib/{package}")
+    mut packages = [STANDARD_PACKAGES[0]]
+    for wave in standard_build_waves():
+        packages.extend(wave)
+    for package in packages:
+        project = standard_package_root(sources, package)
         make_directory(project)?
         manifest = f"[project]\nname = \"{package}\"\n"
         write(project.joinpath("loaf.toml"), manifest)?

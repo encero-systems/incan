@@ -21,8 +21,11 @@ from crate.store import (
     sync_durable,
 )
 from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, place_synced
+from std.primitives.hex import hexlify
 from crate.store.files import publication_boundary, remove_tree, sync_directory, unreadable_failure
 from crate.store.failure_kind import StoreFailure
+from crate.store.history import HistorySelection, current_revision, settle_all, settle_history
+from crate.store.history_state import HistoryPolicy
 from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory
 from crate.store.index import entries_with_prefix, page_file, read_page, repacked
 from crate.store.path import StorePath as Path
@@ -42,6 +45,8 @@ pub model Reclaimed:
     pub bytes: int = 0
     pub payloads: int = 0
     pub payload_bytes: int = 0
+    pub revisions: list[ReclaimedRevision] = []
+    pub holders: list[HistoryHolder] = []
 
 
 pub model StoredPayload:
@@ -51,6 +56,62 @@ pub model StoredPayload:
     pub file: str
     pub bytes: int
     pub reference: str
+
+
+pub model HistoryHolder:
+    """An active snapshot lease protecting a logically released revision."""
+
+    pub view: str
+    pub revision: int
+    pub lease: str
+
+
+pub model ReclaimedRevision:
+    """A managed revision whose last unprotected manifest layout was swept."""
+
+    pub view: str
+    pub revision: int
+
+
+pub model HistoryFootprint:
+    """Physical layout bytes held exclusively by historical snapshots."""
+
+    pub bytes: int
+    pub holders: list[HistoryHolder]
+
+
+pub def inspect_history(
+    root: Path, name: str, default: HistoryPolicy,
+) -> Result[tuple[HistorySelection, HistoryFootprint], StoreError]:
+    """Measure selected historical layouts and identify live leases on unavailable revisions."""
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    latest, history = settle_history(snapshot(root, name)?, default)?
+    mut current_roots = Marked()
+    for view in latest.views.as_ref():
+        selected = read_manifest(latest.root, latest.generation, latest.digest, view.view)?
+        mark_snapshot(current_roots, selected, no_payload_references, false)?
+    mut historical = Marked()
+    mut readable = {history.current}
+    for item in history.previous:
+        readable.add(item.revision)
+        selected = read_manifest(latest.root, item.generation, item.digest, latest.view)?
+        mark_snapshot(historical, selected, no_payload_references, false)?
+    mut holders: list[HistoryHolder] = []
+    for selected in live_snapshots(latest.root, Marked())?:
+        if selected.view == latest.view:
+            revision = current_revision(selected)
+            if revision not in readable:
+                holders.append(HistoryHolder(view=selected.view, revision=revision, lease=lease_token(selected)))
+                mark_snapshot(historical, selected, no_payload_references, false)?
+    mut bytes = 0
+    for name in historical.files:
+        if name not in current_roots.files:
+            path = latest.root.at(name)
+            info = path.store_stat().map_err((error) => io_failure(path, error))?
+            bytes += info.length
+    return Ok((history, HistoryFootprint(bytes=bytes, holders=holders)))
 
 
 model PayloadPlacement:
@@ -68,6 +129,8 @@ model Marked:
     files: set[str] = set()
     pages: set[str] = set()
     payloads: set[str] = set()
+    logical: set[str] = set()
+    holders: list[HistoryHolder] = []
 
 
 pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
@@ -114,7 +177,7 @@ def collect_scoped(
     # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
     ensure_directory(root.joinpath("locks"))?
     writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
-    mut latest = snapshot(root)?
+    mut latest = settle_all(snapshot(root)?)?
     compacted = compacted_packs(root, latest)?
     if compacted.generation != latest.generation:
         # The replaced generation stays live only for the readers that still hold it, not for this collector.
@@ -122,13 +185,18 @@ def collect_scoped(
         latest = compacted
     mut marked = Marked()
     for entry in latest.views.as_ref():
-        mark_snapshot(marked, read_manifest(root, latest.generation, latest.digest, entry.view)?, references)?
+        mark_snapshot(marked, read_manifest(root, latest.generation, latest.digest, entry.view)?, references, payloads)?
+    for name in latest.histories.as_ref().keys():
+        for revision in latest.histories.as_ref()[name].previous:
+            selected = read_manifest(root, revision.generation, revision.digest, name)?
+            mark_snapshot(marked, selected, references, payloads)?
     # 2. New pins can register during traversal; readers themselves never take publication's lock.
     for _attempt in range(8):
         pending = collect_handshake(root, latest, marked)?
         if len(pending) == 0:
             # 3. A producer that registered during traversal retains its digest under the same OS lock.
-            mut result = sweep_layouts(root, marked)?
+            mut result = sweep_layouts(root, marked, len(latest.histories.as_ref()) > 0)?
+            result.holders = marked.holders
             if payloads:
                 reclaimed = sweep_payloads(root, marked.payloads)?
                 result.files += reclaimed.files
@@ -137,7 +205,8 @@ def collect_scoped(
                 result.payload_bytes += reclaimed.bytes
             return Ok(result)
         for selected in pending:
-            mark_snapshot(marked, selected, references)?
+            remember_holder(marked, latest, selected)
+            mark_snapshot(marked, selected, references, payloads)?
     return Err(failure(StoreFailure.Busy, root.value, "collection deferred because new snapshot leases kept arriving"))
 
 
@@ -237,10 +306,25 @@ def live_snapshots(root: Path, mut marked: Marked) -> Result[list[Snapshot], Sto
     return Ok(pending)
 
 
+def remember_holder(mut marked: Marked, latest: Snapshot, selected: Snapshot) -> None:
+    """Record an active lease whose exact logical selection the current policy has released."""
+    if selected.view not in latest.histories.as_ref():
+        return
+    revision = current_revision(selected)
+    policy = latest.histories.as_ref()[selected.view]
+    if revision == policy.head:
+        return
+    for item in policy.previous:
+        if item.revision == revision:
+            return
+    marked.holders.append(HistoryHolder(view=selected.view, revision=revision, lease=lease_token(selected)))
+
+
 def mark_snapshot(
     mut marked: Marked,
     view: Snapshot,
     references: (str, bytes) -> Result[list[str], StoreError],
+    payloads: bool = true,
 ) -> Result[None, StoreError]:
     """Trace the view's own frames and the exact parent root promised to a live layered reader."""
     token = lease_token(view)
@@ -248,10 +332,12 @@ def mark_snapshot(
         return Ok(None)
     marked.roots.add(token)
     marked.files.add(manifest_path(view.root, view.generation, view.digest).value)
+    if view.view in view.histories.as_ref():
+        marked.logical.add(f"{view.view}\t{current_revision(view)}")
     parent = layer_parent(view)
     if parent != "":
         base = admit_manifest(view.root, view.generation, view.digest, parent, Some(view))?
-        mark_snapshot(marked, base, references)?
+        mark_snapshot(marked, base, references, payloads)?
     mut pending: list[str] = [view.index]
     mut index = 0
     while index < len(pending):
@@ -269,23 +355,25 @@ def mark_snapshot(
                 match entry.location:
                     None => return Err(failure(StoreFailure.Integrity, name, "leaf without frame location"))
                     Some(location) =>
-                        value = read_frame(view.root, entry.key, location)?
-                        match value:
-                            Lookup.Found(bytes_view) =>
-                                for digest in references(entry.key, owned(bytes_view))?:
-                                    if len(digest) != 64:
-                                        return Err(
-                                            failure(StoreFailure.Integrity, entry.key, "malformed payload reference"),
-                                        )
-                                    marked.payloads.add(digest)
-                            _ => pass
+                        if payloads:
+                            value = read_frame(view.root, entry.key, location)?
+                            match value:
+                                Lookup.Found(bytes_view) =>
+                                    for digest in references(entry.key, owned(bytes_view))?:
+                                        if len(digest) != 64:
+                                            return Err(failure(
+                                                StoreFailure.Integrity, entry.key, "malformed payload reference",
+                                            ))
+                                        marked.payloads.add(digest)
+                                _ => pass
                         marked.files.add(view.root.joinpath(f"segments/{location.segment}.seg").value)
     return Ok(None)
 
 
-def sweep_layouts(root: Path, marked: Marked) -> Result[Reclaimed, StoreError]:
+def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed, StoreError]:
     """Unlink only unmarked immutable layouts after descriptor expiry; deletion errors preserve an honest failure."""
     mut result = Reclaimed()
+    mut removed: dict[str, ReclaimedRevision] = {}
     for name in ["snapshots", "indexes", "segments"]:
         directory = root.joinpath(name)
         if not directory.is_dir():
@@ -304,11 +392,36 @@ def sweep_layouts(root: Path, marked: Marked) -> Result[Reclaimed, StoreError]:
                 continue
             info = path.store_stat().map_err((error) => io_failure(path, error))?
             size = info.store_size().map_err((error) => io_failure(path, error))?
+            if managed and name == "snapshots":
+                describe_removed_manifest(root, path, marked.logical, removed)?
             path.store_unlink().map_err((error) => io_failure(path, error))?
             result.files += 1
             result.bytes += size
         sync_directory(directory)?
+    result.revisions = [removed[key] for key in sorted([key for key in removed.keys()])]
     return Ok(result)
+
+
+def describe_removed_manifest(
+    root: Path, path: Path, live: set[str], mut removed: dict[str, ReclaimedRevision],
+) -> Result[None, StoreError]:
+    """Identify obsolete logical revisions without counting a physical rewrite of a protected revision."""
+    fields = path.name().split(".")
+    if len(fields) != 3 or len(fields[1]) != 16:
+        return Ok(None)
+    generation = match natural(fields[0]):
+        Some(value) => value
+        None => return Ok(None)
+    digest = hexlify(path.store_digest("sha256").map_err((error) => io_failure(path, error))?)
+    if digest[:16] != fields[1]:
+        return Err(failure(StoreFailure.Integrity, path.value, "obsolete manifest does not match its name"))
+    document = read_manifest(root, generation, digest, HOME_VIEW)?
+    for name in document.histories.as_ref().keys():
+        revision = document.histories.as_ref()[name].head
+        coordinate = f"{name}\t{revision}"
+        if coordinate not in live:
+            removed[coordinate] = ReclaimedRevision(view=name, revision=revision)
+    return Ok(None)
 
 
 def no_payload_references(key: str, value: bytes) -> Result[list[str], StoreError]:

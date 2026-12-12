@@ -1,0 +1,146 @@
+# behavior: A replayable database scan keeps its leased selection and a typed change source resumes or reports a gap
+# fresh-project:
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   typed sequences agree
+
+from std import db
+from std.data import (
+    BatchLimits, Change, DataCause, DataError, RecordSet, RecordSource, ResumePosition,
+    SourceCapabilities, SourceStatus, SourceStep,
+)
+from std.datetime.runtime import Duration
+from std.primitives.crumb import operation_budget
+
+
+pub model Page:
+    pub name: str
+    pub number: int
+
+
+def main() -> Result[None, str]:
+    """Exercise bounded scan delivery, snapshot handoff, resume and policy release."""
+    assert_partial_batch()?
+    database = db.memory()
+    store = database.acquire().map_err(describe_db)?
+    view = store.view("published").map_err(describe_db)?
+    view.set_history(db.HistoryPolicy(expire_after=None)).map_err(describe_db)?
+    pages = store.family[Page]("pages").map_err(describe_db)?
+    mut seed = view.begin().map_err(describe_db)?
+    seed.declare(pages).map_err(describe_db)?
+    alpha = seed.insert(pages, Page(name="alpha", number=1)).map_err(describe_db)?
+    _ = seed.insert(pages, Page(name="beta", number=2)).map_err(describe_db)?
+    _ = seed.commit().map_err(describe_db)?
+
+    mut selected = view.snapshot().map_err(describe_db)?
+    records = selected.scan(pages).map_err(describe_db)?
+    selected.close()
+    assert_scan(records)?
+
+    table = view.table(pages).map_err(describe_db)?
+    mut stream = table.snapshot_then_changes().map_err((error) => error.message())?
+    assert stream.position() is None
+    mut update = view.begin().map_err(describe_db)?
+    update.put(pages, alpha, Page(name="alpha", number=3)).map_err(describe_db)?
+    _ = update.commit().map_err(describe_db)?
+    first, waiting = stream.poll_batch(BatchLimits(records=2, bytes=8192)).map_err((error) => error.message())?
+    assert not waiting
+    batch = match first:
+        Some(found) => found
+        None => return Err("initial selection is missing")
+    assert batch.record_count == 2
+    assert not batch.records[0].ends_transaction and batch.records[1].ends_transaction
+    assert batch.records[0].transaction == batch.records[1].transaction
+    saved_within_group = batch.records[0].position.clone()
+    mut remainder = table.changes(saved_within_group)
+    match remainder.poll().map_err((error) => error.message())?.value:
+        Some(event) =>
+            assert event.ends_transaction and event.position == batch.records[1].position
+        None => return Err("a saved position inside a transaction lost its remaining item")
+    saved = batch.records[1].position.clone()
+    json = saved.to_json().map_err((error) => error.message())?
+    restored = ResumePosition.from_json(json).map_err((error) => error.message())?
+    assert restored == saved
+    mut budget = operation_budget().map_err((error) => error.detail)?
+    crumb = saved.to_crumb(budget).map_err((error) => error.detail)?
+    assert ResumePosition.from_crumb(crumb, budget).map_err((error) => error.detail)? == saved
+
+    mut resumed = table.changes(restored)
+    changed = resumed.poll().map_err((error) => error.message())?.value
+    match changed:
+        Some(event) =>
+            assert event.ends_transaction and event.position.revision > saved.revision
+            match event.change:
+                Change.Updated(key, value, Some(previous)) =>
+                    assert key == alpha.identity() and previous.number == 1 and value.number == 3
+                _ => return Err("expected one update and its previous value")
+        None => return Err("updated record is missing")
+    assert resumed.poll().map_err((error) => error.message())?.status == SourceStatus.Waiting
+
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0)))).map_err(describe_db)?
+    mut expired = table.changes(saved)
+    match expired.poll():
+        Err(DataError.HistoryGap(requested, Some(oldest))) =>
+            assert requested == saved and oldest.revision > saved.revision
+        _ => return Err("expired progress did not return a history gap")
+    println("typed sequences agree")
+    return Ok(None)
+
+
+class Interrupted with RecordSource[int]:
+    """A source that delivers one item before reporting a failure."""
+
+    pulled: bool = false
+
+    def replay(self) -> Result[Self, DataError]:
+        """Start at the original position for each finite reader."""
+        return Ok(Interrupted())
+
+    def pull(mut self, remaining: int) -> Result[SourceStep[int], DataError]:
+        """Keep the first item unread until its allowance fits, then fail on the following request."""
+        if self.pulled:
+            return Err(DataError.Source(DataCause(code="closed", operation="pull", object="fixture")))
+        if remaining < 2:
+            return Ok(SourceStep(status=SourceStatus.NeedsBytes))
+        self.pulled = true
+        position = ResumePosition(source="fixture", revision=1, base=1, event=0)
+        return Ok(SourceStep(status=SourceStatus.Item, value=Some(7), examined=1, bytes=2, position=Some(position)))
+
+
+def assert_partial_batch() -> Result[None, str]:
+    """Return items already delivered by a source together with their position before reporting the next failure."""
+    records: RecordSet[int, Interrupted] = RecordSet.from_source(
+        Interrupted(), SourceCapabilities(replayable=true, resumable=true, order="position"),
+    )
+    mut tiny = records.batches(BatchLimits(records=1, bytes=1)).map_err((error) => error.message())?
+    match tiny.__next__():
+        Err(DataError.Limit(_)) => pass
+        _ => return Err("a non-fitting record did not return a limit")
+    mut reader = records.batches(BatchLimits(records=2, bytes=2)).map_err((error) => error.message())?
+    match reader.__next__().map_err((error) => error.message())?:
+        Some(found) =>
+            assert found.records == [7] and found.decoded_bytes == 2
+            assert found.position == Some(ResumePosition(source="fixture", revision=1, base=1, event=0))
+        None => return Err("a source error discarded the completed batch item")
+    match reader.__next__():
+        Err(DataError.Source(cause)) => assert cause.code == "closed"
+        _ => return Err("a source error was lost after delivering the partial batch")
+    return Ok(None)
+
+
+def assert_scan[S with RecordSource[Page]](records: RecordSet[Page, S]) -> Result[None, str]:
+    """Replay through separately acquired ordered traversals of the same retained snapshot."""
+    assert records.capabilities().replayable
+    for _ in range(2):
+        mut reader = records.records().map_err((error) => error.message())?
+        mut numbers: list[int] = []
+        while let Some(record) = reader.__next__().map_err((error) => error.message())?:
+            numbers.append(record.number)
+        assert sorted(numbers) == [1, 2]
+    return Ok(None)
+
+
+def describe_db(error: db.DbError) -> str:
+    """Expose the operation and stable database failure if fixture setup refuses."""
+    return f"{error.operation}: {error.kind.value()} {error.object}"
