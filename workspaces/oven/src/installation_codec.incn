@@ -125,6 +125,7 @@ pub def decode(view: MappedView) -> Result[Installation, str]:
         return Err("installation page has duplicate observation paths")
     profiles = driver_profiles(toolchain, documents)?
     toolchain.supports_plan_module_selection_digest = profiles.plan_selection
+    toolchain.supports_paged_plan_module_selection = profiles.paged_plan_selection
     toolchain.supports_library_checked_local = profiles.library_local
     toolchain.supports_provider_body_count = profiles.provider_body_count
     toolchain.installed_runtime = installed_runtime(toolchain, documents)?

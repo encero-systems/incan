@@ -15,6 +15,7 @@ from toolchain_types import InstalledCompiler
 const PLAN_ONLY: str = "incan.driver-capabilities/1"
 const WITH_LIBRARY_LOCAL: str = "incan.driver-capabilities/2"
 const WITH_PROVIDER_COUNT: str = "incan.driver-capabilities/3"
+const WITH_PAGED_PLAN_SELECTION: str = "incan.driver-capabilities/4"
 const LIBRARY_LOCAL_PROFILE: str = "incan.library-local-compiled-body-rows/1"
 const PLAN_SELECTION_PROFILE: str = "incan.plan-module-selection-sha256/1"
 const LEGACY_IDENTITY_USAGE: str = "usage: incan-rustc-driver --identity SYSROOT\n"
@@ -25,6 +26,7 @@ pub model DriverCapabilityProof:
     pub fact: FactAdmission
     pub checker_profile: str = ""
     pub provider_body_count: bool = false
+    pub paged_plan_selection: bool = false
 
 pub model DriverProfiles:
     """The compiler capabilities authenticated by the selected installation page."""
@@ -32,6 +34,7 @@ pub model DriverProfiles:
     pub plan_selection: bool = false
     pub library_local: bool = false
     pub provider_body_count: bool = false
+    pub paged_plan_selection: bool = false
     pub checker_profile: str = ""
 
 pub enum DriverCapabilityIntake:
@@ -89,7 +92,8 @@ def verify_document(toolchain: InstalledCompiler, document: Document) -> Result[
     profile = required_text(document.value, "plan_selection_profile").map_err((error) => f"{detail}: {error}")?
     schema = capability_schema(document.value)
     fields = document.value.keys()
-    provider_count = schema == WITH_PROVIDER_COUNT
+    paged_plan = schema == WITH_PAGED_PLAN_SELECTION
+    provider_count = schema == WITH_PROVIDER_COUNT or paged_plan
     library_local = schema == WITH_LIBRARY_LOCAL or provider_count
     mut checker_profile = ""
     if profile != PLAN_SELECTION_PROFILE or (schema != PLAN_ONLY and not library_local):
@@ -121,6 +125,7 @@ def verify_document(toolchain: InstalledCompiler, document: Document) -> Result[
         plan_selection=true,
         library_local=library_local,
         provider_body_count=provider_count,
+        paged_plan_selection=paged_plan,
         checker_profile=checker_profile,
     ))
 
@@ -149,6 +154,8 @@ pub def driver_document(driver: str, proof: DriverCapabilityProof) -> Document:
     if proof.provider_body_count:
         fields["schema"] = JsonValue.string(WITH_PROVIDER_COUNT)
         fields["provider_body_count_profile"] = JsonValue.string(provider_body_count_profile())
+    if proof.paged_plan_selection:
+        fields["schema"] = JsonValue.string(WITH_PAGED_PLAN_SELECTION)
     return Document(path=driver, stamp=proof.fact.stamp(), value=JsonValue.object(fields))
 
 pub def probe_driver_capability(
@@ -169,6 +176,7 @@ pub def probe_driver_capability(
             Some(found) => DriverProfiles(
                 plan_selection=true, library_local=found.checker_profile != "",
                 provider_body_count=found.provider_body_count, checker_profile=found.checker_profile,
+                paged_plan_selection=found.paged_plan_selection,
             )
             None => DriverProfiles()
         if profile_schema(returned) != profile_schema(expected):
@@ -184,6 +192,8 @@ pub def probe_driver_capability(
 
 def profile_schema(profiles: DriverProfiles) -> str:
     """Name an admitted protocol in a capability refusal."""
+    if profiles.paged_plan_selection:
+        return WITH_PAGED_PLAN_SELECTION
     if profiles.provider_body_count:
         return WITH_PROVIDER_COUNT
     if profiles.library_local:
@@ -197,6 +207,14 @@ def authenticated_profiles(
 ) -> Result[Option[DriverCapabilityProof], str]:
     """Accept the current capability or follow an exact unsupported reply to a prior contract."""
     library_fields = f"{host}\n{PLAN_SELECTION_PROFILE}\n{LIBRARY_LOCAL_PROFILE}\n{checker}\n"
+    paged = identity_output(driver, ["--identity", sysroot, "--capabilities", WITH_PAGED_PLAN_SELECTION])?
+    expected_paged = f"{WITH_PAGED_PLAN_SELECTION}\n{library_fields}{provider_body_count_profile()}\n".encode("utf-8")
+    if exact_reply(paged, expected_paged):
+        return Ok(Some(DriverCapabilityProof(
+            fact=fact, checker_profile=checker, provider_body_count=true, paged_plan_selection=true,
+        )))
+    if not legacy_usage(paged):
+        return Err(invalid_library_reply(driver, sysroot, paged, checker))
     counted = identity_output(driver, ["--identity", sysroot, "--capabilities", WITH_PROVIDER_COUNT])?
     expected_counted = f"{WITH_PROVIDER_COUNT}\n{library_fields}{provider_body_count_profile()}\n".encode("utf-8")
     if exact_reply(counted, expected_counted):
