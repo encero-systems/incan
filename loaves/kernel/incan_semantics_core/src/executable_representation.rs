@@ -130,7 +130,8 @@ use crate::body_ir::{
 /// Version 69 retains metadata for every stored model field. The checked reflection slots still select the public view.
 /// Version 70 retains checked primitive predicates for final-state reconstruction of newtypes.
 /// Version 71 carries checked callable result dependencies in executable declaration frames.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 71;
+/// Version 72 retains checked provider-operation authority.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 72;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
