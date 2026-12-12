@@ -1,5 +1,6 @@
 """Identify units by compiled sources, effective invocation facts and recorded linked identities; guard reuse locally."""
 
+from rust::incan_authority::authority import AUTHORITY_CATALOG_SUFFIX
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::cell import RefCell
 from rust::std::ops import Deref, DerefMut
@@ -83,11 +84,14 @@ pub def artifact_available(path: Path) -> bool:
 
 
 pub def published_artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
-    """Include the checked body archive in a completed producer's output inventory."""
+    """Include the checked body archive and authority catalog in a completed producer's output inventory."""
     mut files = artifact_files(directory, package)?
     published = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
     if published.is_file():
         files.append(published)
+    authority = directory.joinpath(artifact_stem(package) + str(AUTHORITY_CATALOG_SUFFIX))
+    if artifact_available(authority):
+        files.append(authority)
     graph = mixed_rust_graph(directory.joinpath(f"lib{native_crate_name(package)}.rlib"))
     if graph.is_file():
         files.extend([graph, declaration_set(graph)])

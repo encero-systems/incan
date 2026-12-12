@@ -80,12 +80,12 @@ from compiler_source_projection import (
 from publication import publish_binary
 from scratch import scratch_directory
 from unit import UnitDescription, UnitLoaf
-from rust::incan_semantics_core import (
+from rust::incan_authority import (
     CanonicalSymbolId as RustCanonicalSymbolId,
     HirSourceSpan as RustHirSourceSpan,
     SemanticSourceTargetKind as RustDeclarationKind,
-    encode_incan_symbol_identity,
 )
+from rust::incan_semantics_core import encode_incan_symbol_identity
 from pub::incan_platform.error_text import io_result, store_result
 
 

@@ -28,12 +28,12 @@ Methods:
 | `UUID.from_int(value: u128)`                   | `UUID`                           | Construct from the unsigned 128-bit representation.      |
 | `UUID.from_bytes(raw: bytes)`                  | `Result[UUID, UuidError]`        | Construct from 16 RFC/network-order bytes.               |
 | `UUID.parse(text: str)`                        | `Result[UUID, UuidError]`        | Parse canonical, simple, braced, or URN UUID text.       |
-| `UUID.v1()`                                    | `Result[UUID, UuidError]`        | Generate a Gregorian time-based UUID.                    |
+| `UUID.v1()`                                    | `Result[UUID, Union[UuidError, CapabilityDenied]]`        | Generate a Gregorian time-based UUID.                    |
 | `UUID.v3(namespace: UUID, name: str \| bytes)` | `Result[UUID, UuidError]`        | Generate an MD5 namespace UUID.                          |
-| `UUID.v4()`                                    | `Result[UUID, UuidError]`        | Generate a random UUID.                                  |
+| `UUID.v4()`                                    | `Result[UUID, Union[UuidError, CapabilityDenied]]`        | Generate a random UUID.                                  |
 | `UUID.v5(namespace: UUID, name: str \| bytes)` | `Result[UUID, UuidError]`        | Generate a SHA-1 namespace UUID.                         |
-| `UUID.v6()`                                    | `Result[UUID, UuidError]`        | Generate a reordered Gregorian time-based UUID.          |
-| `UUID.v7()`                                    | `Result[UUID, UuidError]`        | Generate a Unix-epoch-millisecond UUID.                  |
+| `UUID.v6()`                                    | `Result[UUID, Union[UuidError, CapabilityDenied]]`        | Generate a reordered Gregorian time-based UUID.          |
+| `UUID.v7()`                                    | `Result[UUID, Union[UuidError, CapabilityDenied]]`        | Generate a Unix-epoch-millisecond UUID.                  |
 | `UUID.v8(raw: bytes)`                          | `Result[UUID, UuidError]`        | Construct a vendor-specific UUID from 16 bytes.          |
 | `uuid.to_int()`                                | `u128`                           | Return the unsigned 128-bit representation.              |
 | `uuid.to_bytes()`                              | `Result[bytes, UuidError]`       | Return 16 RFC/network-order bytes.                       |
@@ -43,6 +43,8 @@ Methods:
 | `uuid.to_urn()`                                | `str`                            | Return `urn:uuid:` plus canonical text.                  |
 | `uuid.version()`                               | `Result[UuidVersion, UuidError]` | Inspect the UUID version nibble.                         |
 | `uuid.variant()`                               | `Result[UuidVariant, UuidError]` | Inspect the UUID variant bits.                           |
+
+UUID generation with random input checks `host.random`. Versions 1, 6, and 7 also check `host.clock.read`. A refusal returns `CapabilityDenied` through the constructor's `Result`.
 
 Module constants:
 
