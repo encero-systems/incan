@@ -1,32 +1,40 @@
-//! Native compilation of a checked and lowered unit, in the process that lowered it or in a fresh one.
+//! Select the checked receipt when a resident checking worker hands native work to a fresh driver.
 //!
-//! Checking and lowering leave the driver's heap fragmented: the allocator keeps the pages of freed checking and
-//! lowering values dirty, the process footprint counts them, and rustc's analysis and LLVM allocate on top of them. A
-//! resident worker whose footprint after lowering is above its ceiling therefore does not run rustc: it writes
-//! everything native compilation needs into one handoff file beside the unit's output, answers its caller with that
-//! file and retires, so the caller runs `--rustc-handoff PATH` in a fresh driver process once the worker's heap is
-//! gone. Within the ceiling, and in a short-lived `--unit` process, the same [`RustcHandoff`] compiles in process.
-//! Either way native compilation, the test report and Loaf publication happen in one place. Source checking and
-//! lowering certify their own reproducible refusals before this native boundary; failures here remain retryable.
+//! The receipt names the admitted declaration and executable inputs. The fresh process runs the same native provider
+//! as the in-process placement and retires the request staging after its last reader.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use incan_driver::loaf_publication::PreparedLoafPublication;
+#[cfg(test)]
 use incan_driver::unit::{ToolchainAccess, UnitKind};
 use incan_lowering::PlanModuleSelection;
+#[cfg(test)]
 use incan_mir_plan_native::CompactAdmissionPin;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 use crate::adapter::CompilationSession;
+#[cfg(test)]
 use crate::identity::DriverIdentity;
+#[cfg(test)]
 use crate::library_exports::LibraryFacade;
+#[cfg(test)]
 use crate::native_plan_report::PlanDigest;
+#[cfg(test)]
 use crate::native_requirements::NativeRequirements;
+#[cfg(test)]
 use crate::native_timing::Timing;
+#[cfg(test)]
 use crate::plan::Plan;
 
 /// The selected products' independent authority, retained across an optional native handoff.
@@ -35,6 +43,7 @@ pub(crate) struct PlanRecordProducts {
     pub(crate) root: PathBuf,
     pub(crate) selection: Option<[u8; 32]>,
     /// The settled note count and digest, including zero, when this compilation accepted a selection.
+    #[cfg(test)]
     pub(crate) compact_notes: Option<CompactAdmissionPin>,
 }
 
@@ -48,10 +57,10 @@ impl PlanRecordProducts {
     }
 }
 
-/// Everything native compilation reads and what it publishes after succeeding, owned so a fresh driver process can
-/// decode it. The driver identity is not carried: a fresh process verifies it again from the sysroot.
+/// Historical packet used by the retained compact-admission regression fixtures.
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
-pub(crate) struct RustcHandoff {
+pub(crate) struct LegacyHandoffFixture {
     pub(crate) plan: Plan,
     /// Link and declaration requirements selected by lowering and carried to the native process.
     pub(crate) requirements: NativeRequirements,
@@ -87,7 +96,8 @@ pub(crate) struct RustcHandoff {
     pub(crate) compact_definitions: Option<Vec<incan_mir_plan_native::AdmittedDefinition>>,
 }
 
-impl RustcHandoff {
+#[cfg(test)]
+impl LegacyHandoffFixture {
     /// Run rustc, then write the test report and publish the Loaf; native-boundary failures remain retryable.
     pub(crate) fn compile(mut self, identity: &DriverIdentity) -> Result<(), Box<dyn std::error::Error>> {
         let native = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::native_compile", input = %self.output.display(), functions = self.plan.functions.len()).entered();
@@ -228,11 +238,21 @@ impl RustcHandoff {
     }
 }
 
-/// Run native compilation from a handoff file (`--rustc-handoff PATH`) in this fresh process, removing the file once
-/// it is read. A failure is printed and exits as the unit's short-lived command would.
+/// Reopen the exact checked receipt from a retired checking worker.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [path] = arguments else {
         return Err("usage: incan-rustc-driver --rustc-handoff PATH".into());
+    };
+    let path = Path::new(path);
+    let encoded = std::fs::read(path)?;
+    crate::frontend::compile_native_handoff(path, &encoded)
+}
+
+/// Exercise admission and publication checks against the pre-cutover fixture format.
+#[cfg(test)]
+fn serve_legacy_fixture(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [path] = arguments else {
+        return Err("fixture requires one packet path".into());
     };
     let mut timing = Timing::requested();
     let path = Path::new(path);
@@ -241,10 +261,7 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     )
     .entered();
     let encoded = std::fs::read(path)?;
-    if let Some(result) = crate::frontend::try_native_handoff(path, &encoded) {
-        return result;
-    }
-    let handoff: RustcHandoff = postcard::from_bytes(&encoded)?;
+    let handoff: LegacyHandoffFixture = postcard::from_bytes(&encoded)?;
     if timing.observes_handoff() {
         handoff.record_packet("reader", path, (encoded.len(), Sha256::digest(&encoded).into()));
     }
@@ -259,19 +276,25 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
 }
 
 /// Encode the handoff into its file.
-fn write(handoff: &RustcHandoff, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+#[cfg(test)]
+fn write(handoff: &LegacyHandoffFixture, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     encode_handoff(handoff, BufWriter::new(File::create(path)?))?;
     Ok(())
 }
 
 /// Observe the exact original stream accepted by the file and release its proof after flushing it.
-fn write_with_proof(handoff: &RustcHandoff, path: &Path) -> Result<(usize, [u8; 32]), Box<dyn std::error::Error>> {
+#[cfg(test)]
+fn write_with_proof(
+    handoff: &LegacyHandoffFixture,
+    path: &Path,
+) -> Result<(usize, [u8; 32]), Box<dyn std::error::Error>> {
     let writer = encode_handoff(handoff, BufWriter::new(PlanDigest::new(File::create(path)?)))?;
     Ok(writer.into_inner().map_err(|error| error.into_error())?.finish())
 }
 
 /// Both observation modes use the same serialization and require the same successful flush.
-fn encode_handoff<W: Write>(handoff: &RustcHandoff, writer: W) -> Result<W, Box<dyn std::error::Error>> {
+#[cfg(test)]
+fn encode_handoff<W: Write>(handoff: &LegacyHandoffFixture, writer: W) -> Result<W, Box<dyn std::error::Error>> {
     let mut writer = postcard::to_io(handoff, writer)?;
     writer.flush()?;
     Ok(writer)
@@ -280,8 +303,8 @@ fn encode_handoff<W: Write>(handoff: &RustcHandoff, writer: W) -> Result<W, Box<
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, CompactAdmissionPin, DriverIdentity, Path, PathBuf, Plan, PlanRecordProducts,
-        PreparedLoafPublication, RustcHandoff, ToolchainAccess, UnitKind, write, write_with_proof,
+        BTreeMap, CompactAdmissionPin, DriverIdentity, LegacyHandoffFixture, Path, PathBuf, Plan, PlanRecordProducts,
+        PreparedLoafPublication, ToolchainAccess, UnitKind, write, write_with_proof,
     };
     use crate::native_requirements::NativeRequirements;
     use incan_mir_plan_native::{
@@ -294,9 +317,9 @@ mod tests {
     use std::fs;
 
     /// The test and both runtime placements carry the accepted selection independently of the staged files.
-    fn handoff(root: &Path, selection: Option<[u8; 32]>) -> RustcHandoff {
+    fn handoff(root: &Path, selection: Option<[u8; 32]>) -> LegacyHandoffFixture {
         let span = incan_mir_plan_native::source_span("handoff.incn", 1, 1);
-        RustcHandoff {
+        LegacyHandoffFixture {
             plan: Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span),
             requirements: Default::default(),
             crate_name: "handoff".into(),
@@ -336,6 +359,19 @@ mod tests {
         Ok(digest)
     }
 
+    /// The checked handoff entry refuses a whole-Plan packet before interpreting or retiring it.
+    #[test]
+    fn checked_native_handoff_refuses_a_legacy_fixture_packet() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let packet = directory.path().join("legacy.rustc-handoff");
+        write(&handoff(directory.path(), None), &packet)?;
+        let original = std::fs::read(&packet)?;
+        let refusal = super::serve(&[packet.to_string_lossy().into_owned()]);
+        assert!(matches!(refusal, Err(reason) if reason.to_string() == "unsupported checked native handoff format"));
+        assert_eq!(std::fs::read(&packet)?, original);
+        Ok(())
+    }
+
     /// Another valid graph selection of the same page refuses in both native placements under the original pin.
     #[test]
     fn native_handoff_refuses_a_replaced_named_plan_selection() -> Result<(), Box<dyn std::error::Error>> {
@@ -351,7 +387,7 @@ mod tests {
 
         let scalar = handoff(root.path(), None);
         write(&scalar, &packet)?;
-        let scalar: RustcHandoff = postcard::from_bytes(&std::fs::read(&packet)?)?;
+        let scalar: LegacyHandoffFixture = postcard::from_bytes(&std::fs::read(&packet)?)?;
         assert!(scalar.read_plan_module_selection()?.is_none());
 
         let original = stage_named(&staged, selection_a)?;
@@ -376,7 +412,7 @@ mod tests {
         assert_eq!(accepted_module.count, 1);
         assert_eq!(Some(accepted_module), valid.module("probe"));
 
-        let detached: RustcHandoff = postcard::from_bytes(&std::fs::read(packet)?)?;
+        let detached: LegacyHandoffFixture = postcard::from_bytes(&std::fs::read(packet)?)?;
         for request in [&resident, &detached] {
             let authority = request
                 .plan_record_products
@@ -464,7 +500,7 @@ mod tests {
             pin: [u8; 32],
             notes: Option<CompactAdmissionPin>,
             interface: bool,
-        ) -> Result<[RustcHandoff; 2], Box<dyn std::error::Error>> {
+        ) -> Result<[LegacyHandoffFixture; 2], Box<dyn std::error::Error>> {
             let root = self.root.path();
             let report = root.join(if interface { "reported" } else { "unreported" });
             fs::create_dir_all(&report)?;
@@ -607,7 +643,7 @@ mod tests {
             without_report.plan_record_report = report;
             let packet = root.join("no-report.rustc-handoff");
             write(&without_report, &packet)?;
-            let detached: RustcHandoff = postcard::from_bytes(&fs::read(packet)?)?;
+            let detached: LegacyHandoffFixture = postcard::from_bytes(&fs::read(packet)?)?;
             for request in [&without_report, &detached] {
                 assert!(
                     matches!(request.read_compact_definitions(), Err(reason) if reason.contains("no native report directory")),
@@ -625,7 +661,7 @@ mod tests {
             .compact_notes = Some(empty);
         let packet = root.join("no-selection.rustc-handoff");
         write(&scalar, &packet)?;
-        let detached: RustcHandoff = postcard::from_bytes(&fs::read(packet)?)?;
+        let detached: LegacyHandoffFixture = postcard::from_bytes(&fs::read(packet)?)?;
         for request in [&scalar, &detached] {
             assert!(
                 matches!(request.read_compact_definitions(), Err(reason) if reason.contains("outcome has no plan module selection"))
@@ -695,7 +731,10 @@ mod tests {
                 Ok(())
             };
             check("resident", request.compile(identity))?;
-            check("handoff", super::serve(&[packet.to_string_lossy().into_owned()]))?;
+            check(
+                "handoff",
+                super::serve_legacy_fixture(&[packet.to_string_lossy().into_owned()]),
+            )?;
             assert!(!packet.exists(), "the detached entry did not consume its handoff");
         }
         Ok(())
@@ -747,7 +786,7 @@ mod tests {
         assert_eq!(bytes, fs::read(ordinary)?);
         assert!(bytes.len() > 16_384);
         assert_eq!(proof, (bytes.len(), Sha256::digest(&bytes).into()));
-        let handoff: RustcHandoff = postcard::from_bytes(&bytes)?;
+        let handoff: LegacyHandoffFixture = postcard::from_bytes(&bytes)?;
         assert_eq!(handoff.requirements.roots().collect::<Vec<_>>(), ["provider"]);
         let products = handoff.plan_record_products.ok_or("lost original Plan products")?;
         assert_eq!(products.selection, Some(selection));

@@ -60,8 +60,8 @@ use checked_program::{
 use declaration_validation::{validate_module_declarations, validate_retained_storage};
 use graph_body_pages::read_graph_body_records;
 use runtime_plan_records::{RuntimeCompletion, RuntimePlanRecords, same_requirements};
+pub(crate) use unit_compilation::compile_native_handoff;
 use unit_compilation::compile_unit;
-pub(crate) use unit_compilation::try_native_handoff;
 
 /// Environment variable naming the file where the census receives every refusal of one compilation, one per line.
 ///
@@ -395,6 +395,7 @@ fn parse_dependencies(
         plan_record_products: plan_record_products.map(|root| PlanRecordProducts {
             root,
             selection: plan_module_selection,
+            #[cfg(test)]
             compact_notes: None,
         }),
         anchors,

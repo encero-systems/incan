@@ -26,8 +26,8 @@ use crate::frontend::checked_declaration_archive::CheckedDeclarationArchive;
 use crate::frontend::checked_unit_spool::{CheckedSpoolProducts, CheckedUnitSpool};
 use crate::frontend::namespace_lease::NamespaceLeases;
 use crate::frontend::{
-    CheckedProgram, LoafSurfaceFragments, RefusalReceipt, RuntimeDependencyContext, UnitCompiled,
-    prepare_native_executable_surface, prepare_runtime_layouts, publication_sources, report_uncovered_declarations,
+    CheckedProgram, LoafSurfaceFragments, RuntimeDependencyContext, UnitCompiled, prepare_native_executable_surface,
+    prepare_runtime_layouts, publication_sources, report_uncovered_declarations,
 };
 
 #[path = "native_loaf_receipt.rs"]
@@ -255,7 +255,7 @@ impl NativeTrialReceipt {
         }
         let mut unit = UnitDescription::parse(&bytes, origin).map_err(|why| why.message)?;
         let identity = crate::identity::verify(Path::new(sysroot))?;
-        let (certificate, options) = crate::certified_options(options);
+        let (_, options) = crate::certified_options(options);
         let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
         let dependencies = parse_dependencies(&unit, options, false, true)?;
         let selection = dependencies
@@ -309,11 +309,8 @@ impl NativeTrialReceipt {
             },
         );
         let checked = CheckedUnit {
-            timing: crate::native_timing::Timing::requested(),
-            source_path: unit.source,
             identity,
             output: Path::new(output),
-            receipt: RefusalReceipt(certificate.map(Path::to_owned)),
             dependencies,
             selection,
             kind: unit.kind,
@@ -446,32 +443,32 @@ fn stage_publication(
     NativePublicationReceipt::stage(staging, manifest, surface, program.graph.take())
 }
 
-/// Recognize a checked handoff and retire its request-owned files after the native reader completes.
-pub(crate) fn try_native_handoff(path: &Path, encoded: &[u8]) -> Option<Result<(), Box<dyn std::error::Error>>> {
-    let payload = encoded.strip_prefix(MAGIC)?;
-    Some((|| {
-        let receipt: NativeTrialReceipt = postcard::from_bytes(payload)?;
-        let output = receipt
-            .arguments
-            .get(2)
-            .map(Path::new)
-            .ok_or("checked native handoff has no output")?;
-        if path != output.with_extension("rustc-handoff")
-            || receipt.staging.parent() != path.parent()
-            || !receipt
-                .staging
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("checked-unit-"))
-        {
-            return Err("checked native handoff is outside its issued staging directory".into());
-        }
-        let staging = receipt.staging.clone();
-        std::fs::remove_file(path)?;
-        let result = receipt.compile();
-        let retired = std::fs::remove_dir_all(staging);
-        result?;
-        retired?;
-        Ok(())
-    })())
+/// Admit the checked receipt and retire its request-owned files after the native reader completes.
+pub(crate) fn compile_native_handoff(path: &Path, encoded: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = encoded
+        .strip_prefix(MAGIC)
+        .ok_or("unsupported checked native handoff format")?;
+    let receipt: NativeTrialReceipt = postcard::from_bytes(payload)?;
+    let output = receipt
+        .arguments
+        .get(2)
+        .map(Path::new)
+        .ok_or("checked native handoff has no output")?;
+    if path != output.with_extension("rustc-handoff")
+        || receipt.staging.parent() != path.parent()
+        || !receipt
+            .staging
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("checked-unit-"))
+    {
+        return Err("checked native handoff is outside its issued staging directory".into());
+    }
+    let staging = receipt.staging.clone();
+    std::fs::remove_file(path)?;
+    let result = receipt.compile();
+    let retired = std::fs::remove_dir_all(staging);
+    result?;
+    retired?;
+    Ok(())
 }
