@@ -5,17 +5,22 @@ use super::{
     Arc, Callbacks, FAILURE, FileName, Input, Plan, PlanReader, SYNTHETIC_SOURCE_NAME, Sources, TyCtxt,
     add_source_backed_declarations, ast, completed_codegen, declarations, install_active_plan,
     instantiate_generic_externals, interface, mir_built, native_alias_type, native_bridge_items,
-    native_function_signature, native_roots, native_static_items, refuse, replace_active_plan,
-    verify_library_argument_profiles, verify_library_enum, verify_library_layouts, verify_planned_clone_bounds,
+    native_function_signature, native_roots, native_static_items, refuse, verify_library_argument_profiles,
+    verify_library_enum, verify_library_layouts, verify_planned_clone_bounds,
 };
 
-/// Replace the session's plan with one refined against native metadata; MIR building reads the replacement.
-fn replace_plan(tcx: TyCtxt<'_>, active: &mut Arc<PlanReader>, plan: Plan) {
-    let reader = Arc::new(active.with_plan(plan));
-    if let Err(error) = replace_active_plan(active, Arc::clone(&reader)) {
+/// Move the current reader's original external signatures to the metadata-refined Plan.
+fn replace_plan(tcx: TyCtxt<'_>, active: Arc<PlanReader>, plan: Plan) -> Arc<PlanReader> {
+    drop(active);
+    let previous = match take_active_plan() {
+        Ok(reader) => reader,
+        Err(error) => tcx.dcx().fatal(error.to_string()),
+    };
+    let reader = Arc::new(previous.with_plan(plan));
+    if let Err(error) = install_active_plan(Arc::clone(&reader)) {
         tcx.dcx().fatal(error.to_string());
     }
-    *active = reader;
+    reader
 }
 
 impl Callbacks {
@@ -45,13 +50,6 @@ impl Callbacks {
                 Ok(item) => item,
                 Err(error) => compiler.sess.dcx().fatal(error.to_string()),
             };
-            if let Some(input) = plan.function_input(&function.name) {
-                item.attrs.push(tracked_input_attribute(
-                    &compiler.sess.psess.attr_id_generator,
-                    input,
-                    span,
-                ));
-            }
             if !function.attributes.is_empty() {
                 item.attrs.extend(crate::native_attributes::attributes(
                     &compiler.sess.psess.attr_id_generator,
@@ -224,17 +222,28 @@ impl rustc_driver::Callbacks for Callbacks {
             config.opts.unstable_features = rustc_feature::UnstableFeatures::Allow;
         }
         self.timing.configure(config);
+        if config.opts.incremental.is_some() && super::query_report::requested().is_some() {
+            config.opts.unstable_opts.query_dep_graph = true;
+        }
         crate::cross_target::configure(config);
         completed_codegen::install(config, self.completed_objects.take(), self.development);
         config.input = Input::Str {
             name: FileName::Custom(SYNTHETIC_SOURCE_NAME.to_owned()),
             input: String::new(),
         };
-        config.override_queries = Some(|_session, providers| {
+        config.override_queries = Some(|session, providers| {
             crate::native_timing::provide_codegen(providers);
             providers.queries.mir_built = mir_built;
             providers.queries.type_of = native_alias_type;
             providers.queries.fn_sig = native_function_signature;
+            if session.opts.optimize == rustc_session::config::OptLevel::Aggressive
+                && session
+                    .opts
+                    .crate_types
+                    .contains(&rustc_session::config::CrateType::Rlib)
+            {
+                providers.queries.cross_crate_inlinable = super::library_inlining::cross_crate_inlinable;
+            }
         });
     }
 
@@ -272,13 +281,17 @@ impl rustc_driver::Callbacks for Callbacks {
                 continue;
             };
             if let Some(input) = plan.alias_input(alias.ident.name.as_str()) {
-                item.attrs.push(tracked_input_attribute(
+                item.attrs.push(super::query_inputs::attribute(
                     &compiler.sess.psess.attr_id_generator,
-                    input,
+                    input.fingerprint(),
                     item.span,
                 ));
             }
         }
+        krate.items.extend(
+            plan.query_inputs
+                .declaration(&compiler.sess.psess.attr_id_generator, krate.spans.inner_span),
+        );
 
         // ---- Callable declarations and canonical entries ----
         self.declare_callables(compiler, krate, &sources, &plan);
@@ -324,6 +337,15 @@ impl rustc_driver::Callbacks for Callbacks {
             Ok(None) => {}
             Err(error) => tcx.dcx().fatal(error),
         }
+        {
+            let plan = match active_plan() {
+                Ok(plan) => plan,
+                Err(error) => tcx.dcx().fatal(error.to_string()),
+            };
+            if let Err(error) = super::query_report::write(tcx, &plan) {
+                tcx.dcx().fatal(format!("cannot write native query report: {error}"));
+            }
+        }
         if tracing::enabled!(target: "incan::invocation", tracing::Level::TRACE) {
             let frames = active_plan().and_then(|plan| plan.remaining_mir());
             match frames {
@@ -359,12 +381,12 @@ impl Callbacks {
             refuse(tcx, error);
         }
         match instantiate_generic_externals(tcx, &plan) {
-            Ok(Some(refined)) => replace_plan(tcx, &mut plan, refined),
+            Ok(Some(refined)) => plan = replace_plan(tcx, plan, refined),
             Ok(None) => {}
             Err(error) => refuse(tcx, error),
         }
         match verify_library_layouts(tcx, &plan, &mut self.external_verification) {
-            Ok(Some(refined)) => replace_plan(tcx, &mut plan, refined),
+            Ok(Some(refined)) => plan = replace_plan(tcx, plan, refined),
             Ok(None) => {}
             Err(error) => refuse(tcx, error),
         }
@@ -409,14 +431,4 @@ impl Callbacks {
         }
         self.timing.mark("native_mir_readers_ready");
     }
-}
-
-/// Carry a complete record fingerprint in the definition's HIR owner, where overridden queries can track it. The
-/// attribute has its tokens, so an attribute macro on the definition (a route, an async entry) passes it through.
-fn tracked_input_attribute(
-    generator: &ast::attr::AttrIdGenerator,
-    input: &super::active_plan::DefinitionInput,
-    span: rustc_span::Span,
-) -> ast::Attribute {
-    crate::native_attributes::doc_attribute(generator, &format!("incan-native-input:{}", input.fingerprint()), span)
 }

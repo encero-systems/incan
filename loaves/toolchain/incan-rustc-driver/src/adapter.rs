@@ -29,10 +29,13 @@ mod late_adoptions;
 mod late_clone_groups;
 mod late_closure;
 mod late_hir;
+mod library_inlining;
 mod library_verification;
 mod mixed;
 mod native_frames;
 mod native_object_products;
+mod query_inputs;
+mod query_report;
 mod rustc_queries;
 pub(crate) mod stable_link;
 
@@ -48,10 +51,10 @@ use library_verification::{
 };
 pub(crate) use mixed::{MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs, MixedRustSource};
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
+pub(crate) use query_inputs::ExternalSite;
 pub(crate) use rustc_queries::{active_plan, mixed_layout_type, recover};
 use rustc_queries::{
     ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature, refuse,
-    replace_active_plan,
 };
 
 /// Serialize native compiles and the typed failure and extern-binding state they share.
@@ -214,7 +217,8 @@ pub fn compile(
         crate::spans::CapturedSourceNames::Files,
     )
     .map_err(DriverError::Invocation)?;
-    let reader = PlanReader::new(plan, plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
+    let mut reader = PlanReader::for_unit(plan, plan_record_report, compact_definitions, kind == UnitKind::Program)
+        .map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
     let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
@@ -251,6 +255,9 @@ pub fn compile(
         }
         _ => None,
     };
+    if private.as_ref().is_some_and(|private| private.session.is_some()) {
+        reader.issue_query_inputs().map_err(DriverError::Invocation)?;
+    }
     let stores_objects =
         shared_store.is_some() && (identity.target.ends_with("-apple-darwin") || admitted_objects.is_some());
     let mut completed = native_object_products::LinkCapture::issue(

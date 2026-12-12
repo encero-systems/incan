@@ -6,7 +6,6 @@ use std::sync::Mutex;
 
 use rustc_hir::def::DefKind;
 
-use super::rustc_queries::declared_at_root;
 use super::{DriverError, LocalDefId, TyCtxt};
 use crate::plan::Function;
 use incan_mir_plan_native::FunctionSlot;
@@ -30,7 +29,7 @@ struct Frame {
 /// One serial rustc session's signatures and its executable frames by checked body owner.
 pub(super) struct MirFrames {
     frames: Vec<Mutex<Frame>>,
-    queries: HashMap<LocalDefId, (usize, MirKind)>,
+    queries: HashMap<LocalDefId, (usize, Option<MirKind>)>,
 }
 
 impl MirFrames {
@@ -39,7 +38,8 @@ impl MirFrames {
         tcx: TyCtxt<'_>,
         owners: impl Iterator<Item = LocalDefId>,
         functions: Vec<FunctionSlot>,
-        by_name: &HashMap<String, usize>,
+        function_index: impl Fn(LocalDefId) -> Option<usize>,
+        mixed_index: impl Fn(&str) -> Option<usize>,
     ) -> Self {
         let readers = functions
             .iter()
@@ -47,18 +47,16 @@ impl MirFrames {
             .collect::<Vec<_>>();
         let mut remaining = vec![0; readers.len()];
         let mut queries = HashMap::new();
-        let mut admit = |def, index, kind| {
-            if let Some(kind) = kind
-                && let Entry::Vacant(slot) = queries.entry(def)
-            {
-                remaining[index] += 1;
+        let mut admit = |def, index, kind: Option<MirKind>| {
+            if let Entry::Vacant(slot) = queries.entry(def) {
+                remaining[index] += usize::from(kind.is_some());
                 slot.insert((index, kind));
             }
         };
         let mixed = super::late_hir::active();
         if mixed {
             super::late_hir::visit_mir_owners(|name, def, callback| {
-                let Some(&index) = by_name.get(name) else { return };
+                let Some(index) = mixed_index(name) else { return };
                 admit(def, index, readers[index].root);
                 if let Some(callback) = callback {
                     admit(callback, index, readers[index].child);
@@ -67,13 +65,13 @@ impl MirFrames {
         }
         // Rustc still enumerates primary closures nested in early declarations.
         for def in owners {
-            let Some((name, kind)) = owner(tcx, def) else {
+            let Some((owner, closure)) = callable_owner(tcx, def) else {
                 continue;
             };
-            let Some(&index) = by_name.get(name.as_str()) else {
+            let Some(index) = function_index(owner) else {
                 continue;
             };
-            if kind == DefKind::Closure {
+            if closure {
                 admit(def, index, readers[index].child);
             } else if !mixed {
                 admit(def, index, readers[index].root);
@@ -121,7 +119,7 @@ impl MirFrames {
         };
         let owner = &self.frames[index];
         let frame = owner.lock().map_err(|_| DriverError::State)?;
-        if frame.remaining == 0 {
+        if kind.is_some() && frame.remaining == 0 {
             return Err(DriverError::State);
         }
         Ok(Some(MirRead {
@@ -132,23 +130,23 @@ impl MirFrames {
     }
 }
 
-/// Identify an injected function or a closure's named parent using the same scope as signature lookup.
-pub(super) fn owner(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<(rustc_span::Symbol, DefKind)> {
-    let kind = tcx.def_kind(def);
-    let callable = if kind == DefKind::Closure {
-        tcx.opt_local_parent(def)?
-    } else {
-        def
-    };
-    function_name(tcx, callable).map(|name| (name, kind))
+/// Select the body owner or its primary compiler-injected closure. Nested closures retain rustc's own MIR.
+pub(super) fn callable_owner(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<(LocalDefId, bool)> {
+    if tcx.def_kind(def) != DefKind::Closure {
+        return Some((def, false));
+    }
+    if tcx.def_key(def.to_def_id()).disambiguated_data.disambiguator != 0 {
+        return None;
+    }
+    Some((tcx.opt_local_parent(def)?, true))
 }
 
-/// Resolve an injected callable by the mixed bindings or the standalone root's declaration.
-pub(super) fn function_name(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<rustc_span::Symbol> {
+/// Identify the owned mixed callable selected by declaration admission or associated-item adoption.
+pub(super) fn mixed_function_name(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<rustc_span::Symbol> {
     if let Some(name) = super::late_hir::adopted_name(def) {
         return Some(name);
     }
-    if tcx.def_kind(def) == DefKind::Fn && super::late_hir::owns(def).unwrap_or_else(|| declared_at_root(tcx, def)) {
+    if tcx.def_kind(def) == DefKind::Fn && super::late_hir::owns(def) == Some(true) {
         return tcx.opt_item_name(def.to_def_id());
     }
     None
@@ -189,12 +187,12 @@ impl Readers {
 pub(super) struct MirRead<'a> {
     owner: &'a Mutex<Frame>,
     function: FunctionSlot,
-    kind: MirKind,
+    kind: Option<MirKind>,
 }
 
 impl MirRead<'_> {
     /// Return the executable shape the owner uses.
-    pub(super) fn kind(&self) -> MirKind {
+    pub(super) fn kind(&self) -> Option<MirKind> {
         self.kind
     }
 
@@ -254,7 +252,7 @@ mod tests {
             let query = MirRead {
                 owner: &owner,
                 function: frame.function.clone(),
-                kind,
+                kind: Some(kind),
             };
             drop(frame);
             query.finish().map_err(|_| "MIR reader failed to settle")?;
