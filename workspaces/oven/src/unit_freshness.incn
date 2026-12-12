@@ -87,6 +87,15 @@ pub def published_artifact_files(directory: Path, package: str) -> Result[list[P
     return Ok(files)
 
 
+pub def record_standard_graph(directory: Path, package: str, key: Key) -> Result[None, str]:
+    """Publish the optional graph under its source-sensitive key, outside the native build's output stamp."""
+    graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
+    if graph.is_file():
+        exported = replay_key(key)
+        record_payload(graph, exported.digest, exported.provenance, exported.refusal)?
+    return Ok(None)
+
+
 pub def artifact_identity(path: Path) -> Result[str, str]:
     """
     Use an admitted registry entry or frozen generation before observing a local artifact.

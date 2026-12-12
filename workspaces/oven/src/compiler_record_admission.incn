@@ -38,7 +38,9 @@ pub model CompilerRecordPin:
         return JsonValue.object(fields)
 
 
-pub def convert(driver: str, installed: Path, installation: Path, typed: bool = false) -> Result[CompilerRecordPin, str]:
+pub def convert(
+    driver: str, installed: Path, installation: Path, typed: bool = false, portable: bool = false,
+) -> Result[CompilerRecordPin, str]:
     """
     Admit the installed Loaves' compiler records as one sealed set, converting nothing when the toolchain ships them.
 
@@ -46,6 +48,7 @@ pub def convert(driver: str, installed: Path, installation: Path, typed: bool = 
     archive without one has the compiler export the records here. The compiler owns semantic decoding and the record
     split. Oven owns content admission and records only the resulting installed store root plus sealed-set digest.
     Scratch exports never become a selectable cache, and a shipped export is removed once its set is admitted.
+    Packing also uses the verified sealed set's digest to name the first publications in its two private stores.
     """
     temporary = TemporaryDirectory.try_new().map_err((error) => f"cannot {error.message()}")?
     shipped = installed.joinpath(SHIPPED_RECORDS)
@@ -82,11 +85,12 @@ pub def convert(driver: str, installed: Path, installation: Path, typed: bool = 
     relative = "compiler-records"
     transport = installation.joinpath(relative)
     digest = store_result(export_set(view, spec, transport))?
-    _ = store_result(admit(installation.joinpath("compiler-record-store"), transport, digest, profile))?
+    store = installation.joinpath("compiler-record-store")
+    _ = store_result(admit(store, transport, digest, profile, portable=portable))?
     # The admitted set now holds every shipped object; the shipped transport would be a third copy.
     if converted.0 == shipped.0:
         remove_dir_all(shipped.0).map_err((error) => f"cannot remove shipped compiler records {shipped.0}: {error}")?
-    top = publish_directory(transport, digest, records)?
+    top = publish_directory(transport, digest, records, portable)?
     return Ok(CompilerRecordPin(root=relative, digest=digest, directory=top))
 
 
@@ -114,10 +118,12 @@ def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
     return Ok(members)
 
 
-def publish_directory(transport: Path, digest: str, records: list[Record]) -> Result[str, str]:
+def publish_directory(transport: Path, digest: str, records: list[Record], portable: bool) -> Result[str, str]:
     """Root one immutable logical-key index in the toolchain's pin; payloads stay in the sealed transport."""
     view = store_result(snapshot(transport.joinpath("selection")))?
     mut staged = begin(view)
+    if portable:
+        staged.id = "selection-" + digest
     stage_put(staged, "@" + digest, b"")
     for item in records:
         stage_put(staged, directory_member_key(digest, item.key, item.revision)?, b"")
