@@ -51,7 +51,7 @@ def run(manifest: str) -> Result[i32, str]:
         ), "verified_original_shape_roundtrips": JsonValue.int(roundtrips), "cases": JsonValue.array(results)},
     )
     println(json_result(document.to_json())?)
-    if failed != 0 or passed != 81 or executions != 163 or roundtrips != 33:
+    if failed != 0 or passed != 84 or executions != 166 or roundtrips != 33:
         return Ok(1)
     return Ok(0)
 
