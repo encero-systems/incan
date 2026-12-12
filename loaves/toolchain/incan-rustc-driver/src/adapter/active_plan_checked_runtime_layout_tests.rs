@@ -1078,6 +1078,20 @@ fn compare_isolated_declaration_facts(
         text_literal: None,
     });
     frame.demands.external_order.push(ExternalUseOrder::Collection);
+    frame.demands.collection_calls.push(CollectionCallFacts {
+        kind: CollectionCallKind::ProjectedReturn(NativeOperandFacts {
+            parameter: 0,
+            value: CheckedTextInput::Local { slot: 0, clone: true },
+            fields: Vec::new(),
+            access: CheckedOperandAccess::Direct,
+            indexed_field: Vec::new(),
+            payload_steps: Vec::new(),
+        }),
+        local: 0,
+        start: 0,
+        text_literal: None,
+    });
+    frame.demands.external_order.push(ExternalUseOrder::Collection);
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert_eq!(
         decode_nominal_frames(&encoded)?.as_slice(),

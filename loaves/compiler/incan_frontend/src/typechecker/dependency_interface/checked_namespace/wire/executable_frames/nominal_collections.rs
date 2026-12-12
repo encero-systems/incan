@@ -720,10 +720,8 @@ pub(super) fn restore_collection_call(
         }
         53 if version.has_aggregate_operands() => {
             let input = payload.take().ok_or("missing namespace projected return source")?;
-            if input.parameter != 0
-                || !matches!(input.value, CheckedTextInput::Local { .. })
-                || input.fields.is_empty() && input.payload_steps.is_empty()
-            {
+            // An owned return can materialize a directly lent collection as well as a projected value.
+            if input.parameter != 0 || !matches!(input.value, CheckedTextInput::Local { slot, .. } if slot == local) {
                 return Err("invalid namespace projected return source".into());
             }
             CollectionCallKind::ProjectedReturn(input)
