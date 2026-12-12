@@ -1,5 +1,7 @@
 //! Function, method and property formatting, receivers, parameters, decorators, fields and bounds.
 
+use incan_syntax::ast::{LifecycleMetadata, RenameMetadata};
+
 use super::{
     Decorator, DecoratorArg, DecoratorArgValue, Expr, FieldDecl, Formatter, FunctionDecl, ImportPath, Literal,
     MadePrivateMetadata, MethodDecl, Param, ParamKind, PropertyDecl, Receiver, ResultSource, Spanned, Statement,
@@ -7,6 +9,76 @@ use super::{
 };
 
 impl Formatter {
+    /// Write a declaration or variant's bracketed rename descriptor without discarding history or overrides.
+    pub(super) fn format_declaration_rename(&mut self, rename: Option<&RenameMetadata>) {
+        if let Some(rename) = rename {
+            self.writer.write(" [");
+            let entries = [
+                ("package", rename.package.as_ref()),
+                ("registry", rename.registry.as_ref()),
+            ];
+            self.format_rename_fact(
+                &rename.names,
+                rename.names_were_list,
+                rename.was_block,
+                rename.lifecycle.as_ref(),
+                &entries,
+            );
+            self.writer.write("]");
+        }
+    }
+
+    /// Write the shared scalar, list or block syntax used by field, declaration and variant rename descriptors.
+    fn format_rename_fact(
+        &mut self,
+        names: &[Spanned<String>],
+        names_were_list: bool,
+        was_block: bool,
+        lifecycle: Option<&LifecycleMetadata>,
+        namespace: &[(&str, Option<&Spanned<String>>)],
+    ) {
+        self.writer.write(if was_block {
+            "renamed_from { name="
+        } else {
+            "renamed_from="
+        });
+        if names_were_list {
+            self.writer.write("[");
+        }
+        for (index, earlier) in names.iter().enumerate() {
+            if index > 0 {
+                self.writer.write(", ");
+            }
+            self.writer.write("\"");
+            self.writer.write(&super::escape_value_enum_string(&earlier.node));
+            self.writer.write("\"");
+        }
+        if names_were_list {
+            self.writer.write("]");
+        }
+        if was_block {
+            let lifecycle_entries = lifecycle.map(|labels| {
+                [
+                    ("since", labels.since.as_ref()),
+                    ("retire_in", labels.retire_in.as_ref()),
+                    ("message", labels.message.as_ref()),
+                    ("by", labels.by.as_ref()),
+                    ("issue", labels.issue.as_ref()),
+                ]
+            });
+            for (key, value) in namespace.iter().chain(lifecycle_entries.iter().flatten()) {
+                if let Some(value) = value {
+                    self.writer.write(", ");
+                    self.writer.write(key);
+                    self.writer.write("=\"");
+                    self.writer.write(&super::escape_value_enum_string(&value.node));
+                    self.writer.write("\"");
+                }
+            }
+            self.writer.write(" }");
+        }
+    }
+
     // ---- Functions and methods ----
 
     /// Separate a parsed leading string statement from the executable suite for docstring formatting.
@@ -362,45 +434,13 @@ impl Formatter {
                 if wrote {
                     self.writer.write(", ");
                 }
-                self.writer.write(if field.metadata.renamed_from_was_block {
-                    "renamed_from { name="
-                } else {
-                    "renamed_from="
-                });
-                if field.metadata.renamed_from_was_list {
-                    self.writer.write("[");
-                }
-                for (index, earlier) in field.metadata.renamed_from.iter().enumerate() {
-                    if index > 0 {
-                        self.writer.write(", ");
-                    }
-                    self.writer.write("\"");
-                    self.writer.write(&super::escape_value_enum_string(&earlier.node));
-                    self.writer.write("\"");
-                }
-                if field.metadata.renamed_from_was_list {
-                    self.writer.write("]");
-                }
-                if field.metadata.renamed_from_was_block {
-                    if let Some(lifecycle) = &field.metadata.renamed_from_lifecycle {
-                        for (key, value) in [
-                            ("since", &lifecycle.since),
-                            ("retire_in", &lifecycle.retire_in),
-                            ("message", &lifecycle.message),
-                            ("by", &lifecycle.by),
-                            ("issue", &lifecycle.issue),
-                        ] {
-                            if let Some(value) = value {
-                                self.writer.write(", ");
-                                self.writer.write(key);
-                                self.writer.write("=\"");
-                                self.writer.write(&super::escape_value_enum_string(&value.node));
-                                self.writer.write("\"");
-                            }
-                        }
-                    }
-                    self.writer.write(" }");
-                }
+                self.format_rename_fact(
+                    &field.metadata.renamed_from,
+                    field.metadata.renamed_from_was_list,
+                    field.metadata.renamed_from_was_block,
+                    field.metadata.renamed_from_lifecycle.as_ref(),
+                    &[],
+                );
                 wrote = true;
             }
             if let Some(canonical) = &field.metadata.canonical {

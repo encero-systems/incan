@@ -68,6 +68,14 @@ impl TypeChecker {
         self.record_package_identity = identity;
     }
 
+    /// Preserve the source unit's reason for lacking a persistent namespace in its checked declarations.
+    pub fn set_record_identity_absence(
+        &mut self,
+        absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,
+    ) {
+        self.record_identity_absence = absence;
+    }
+
     /// Return accumulated non-fatal diagnostics (warnings/lints) from the last check.
     pub fn warnings(&self) -> &[CompileError] {
         &self.warnings

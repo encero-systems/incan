@@ -95,6 +95,9 @@ fn lower_checked_method_call(
     if arguments.is_empty() {
         return Err("invalid Body IR Method missing receiver".into());
     }
+    if crate::stored_walking::lower_stored_walk(module, builder, target, arguments, destination, span)? {
+        return Ok(());
+    }
     match special_method_route(module, builder, target, arguments, destination, span)? {
         MethodRoute::Lowered => return Ok(()),
         MethodRoute::Library(index, selected) => {

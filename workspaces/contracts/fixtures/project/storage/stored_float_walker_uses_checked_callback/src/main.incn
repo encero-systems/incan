@@ -1,0 +1,36 @@
+# behavior: The stored walker uses the checked float callback for float, f64, and f32
+# cli-commands:
+#   run src/main.incn --profile release
+# expect-stdout:
+#   float callbacks agree
+
+from std.primitives.reflection import Walker
+
+
+model Measurement:
+    pub ordinary: float
+    pub wide: f64
+    pub narrow: f32
+
+
+class FloatCounter with Walker[str]:
+    seen: int = 0
+
+    def float(mut self, value: f64) -> Result[None, str]:
+        assert value.is_sign_negative()
+        self.seen += 1
+        return Ok(None)
+
+    pub def count(self) -> int:
+        return self.seen
+
+
+def main() -> Result[None, str]:
+    ordinary: float = -0.0
+    wide: f64 = -0.0
+    narrow: f32 = -0.0
+    mut counter = FloatCounter()
+    Measurement(ordinary=ordinary, wide=wide, narrow=narrow).__walk__(counter)?
+    assert counter.count() == 3
+    println("float callbacks agree")
+    return Ok(None)
