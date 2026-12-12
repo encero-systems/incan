@@ -223,7 +223,7 @@ pub(crate) fn declare_retained_operand(
                         | PlanType::StrRef
                         | PlanType::SliceRef(_)
                         | PlanType::SliceMutRef(_)
-                        | PlanType::ListRef(incan_mir_plan_native::ListLeaf::U8, 1)
+                        | PlanType::ListRef(..)
                         | PlanType::Model(..)
                         | PlanType::Enum(..)
                 )
@@ -349,6 +349,11 @@ fn declare_stored_operand(
     }
     if owned_collection(expected) && (clone || source != expected) {
         externals.extend(declare_collection_copy(source, span)?);
+    } else if let PlanType::ListRef(leaf, depth) = expected
+        && let Some(element) = crate::slice_inputs::slice_element(source)
+        && element == crate::lists::list_element(leaf, *depth)
+    {
+        externals.push(crate::slice_inputs::slice_copy_declaration(&element, span)?);
     } else if let PlanType::SliceRef(elements) | PlanType::SliceMutRef(elements) = expected {
         let mutable = matches!(expected, PlanType::SliceMutRef(_));
         match source {
