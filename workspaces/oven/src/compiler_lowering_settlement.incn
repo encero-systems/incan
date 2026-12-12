@@ -5,7 +5,8 @@ from pub::incan_platform.store import Snapshot
 from pub::internal_models.compiler_records import RUNTIME_INSTANCE_IDENTITY
 from compiler_lowering_sources import LoweringBody
 from compiler_plan_modules import PlanModuleAdmissions
-from compiler_plan_values import AdmittedPlanModule, canonical_digest
+from compiler_plan_frames import canonical_digest
+from compiler_plan_values import AdmittedPlanModule
 from engine_lowering_evidence import (
     EvaluatedLoweringRefusal, LoweredFunction, LoweringDisposition, LoweringKind, PlanRefusalReport, SelectedBodyRoot,
 )

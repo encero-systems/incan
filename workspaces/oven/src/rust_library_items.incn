@@ -3,10 +3,11 @@
 from std.fs import Path
 from std.json import JsonValue
 from publication import place
+from macro_policy import RELAXED_MACRO_REFUSAL
 from toolchain_types import NativeCrate
 from rust_library_item_paths import declaration_set, linked_record_path
 from unit_freshness import Key, record
-from unit_publication import publication, record_path
+from unit_publication import publication, record_path, verified_payload
 
 
 pub def graph_members(graph: Path) -> list[Path]:
@@ -32,14 +33,18 @@ pub def record_graph_observation(stamp: Path, key: Key, graph: Path) -> Result[N
 
 
 pub def linked_rust_records(native: NativeCrate) -> Result[Option[str], str]:
-    """Admit only facts authenticated by the producer identity of the selected library."""
+    """Admit facts authenticated by the selected library. A relaxed macro build may only supply request-local facts."""
     artifact = Path(native.path)
     items = linked_record_path(native)
     if not items.is_file() or not record_path(items).is_file():
         return Ok(None)
-    producer = publication(artifact)?.0
+    producer = verified_payload(artifact)?
+    if producer.refusal.startswith(RELAXED_MACRO_REFUSAL):
+        return Ok(None)
+    if producer.refusal != "":
+        return Err(producer.refusal)
     published = publication(items)?.0
-    if published != producer:
+    if published != producer.identity:
         return Err(f"{items.0}: Rust declarations name another native library")
     return Ok(Some(items.0))
 

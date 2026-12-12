@@ -1,0 +1,19 @@
+# behavior: A Rust map lookup uses its declared input and result, including a re-export of the standard borrowed lookup (#1224)
+# expect-stdout:
+#   12
+#   23
+#   12
+
+from rust::interop_identity import HashMap as ForeignMap, NativeMap as LookupMap
+
+
+def main() -> None:
+    """Exercise a borrowed string probe and an unrelated numeric lookup."""
+    foreign = ForeignMap.new()
+    println(foreign.get(11).value())
+    mut table = LookupMap.new[str, int]()
+    key = "borrowed key"
+    table.insert(key, 23)
+    assert table.contains_key("borrowed key")
+    println(table.get("borrowed key").copied().unwrap_or(0))
+    println(foreign.get(11).value())

@@ -202,8 +202,11 @@ def selected_program(
     # 3. A completed native descriptor is selected independently for each caller.
     selecting = begin()
     mut captured = after_projection(pending.capture)?
+    handle = match produced.transient:
+        true => program_handle(unit.identity, unit.payload, pending.view)?
+        false => pending.handle
     mut selection = prepare_selection(
-        admission, pending.view, unit, pending.handle, restored=take(produced.restored_selection),
+        admission, pending.view, unit, handle, restored=take(produced.restored_selection),
     )?
     mut group: list[Transaction] = []
     if let Some(transaction) = take(captured.transaction):
@@ -241,7 +244,6 @@ def selected_program(
     pinning = begin()
     held = required_pin(published.pin)?
     record(Operation.EngineLease, pending.view, pinning)
-    handle = pending.handle
     pin = ExecutionLease(token=pending.token, snapshot=selected.digest, handle=handle, held=held)
     complete = Complete(
         snapshot=selected.digest,

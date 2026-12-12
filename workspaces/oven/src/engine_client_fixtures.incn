@@ -1,0 +1,102 @@
+"""Shared program launches, trace reads, and process checks for engine connection and settlement tests."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.resident_processes import process_rows
+
+# The entry a crash-matrix project builds after its first build, so the build at the boundary compiles and publishes.
+pub const EDITED_ENTRY: str = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
+
+
+pub def client_project(project: Path) -> Result[Path, str]:
+    """Write a named unit so its CLI takes the ordinary project-lock preparation route."""
+    source = project.joinpath("src/main.incn")
+    io_result(source.parent().mkdir(true, true))?
+    io_result(
+        project
+            .joinpath("loaf.toml")
+            .write_text(
+                "[project]\nname = \"client_admission_probe\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n",
+                "utf-8",
+                "strict",
+                None,
+            ),
+    )?
+    io_result(source.write_text("def main() -> None:\n    println(\"admitted\")\n", "utf-8", "strict", None))?
+    return Ok(source)
+
+
+pub def run_client_project(binary: str, source: Path, store: Path, trace: Option[Path]) -> Result[None, str]:
+    """Require the same real native stdout before counting the normal client's work."""
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0)
+    command.env_remove("INCAN_ENGINE_TRACE")
+    if let Some(observation) = trace:
+        command.env("INCAN_ENGINE_TRACE", observation.0)
+    return check_client_output(command)
+
+
+pub def run_project_argument(binary: str, project: Path, store: Path, arguments: list[str]) -> Result[None, str]:
+    """Invoke one directory spelling through the normal Records command."""
+    mut command = Command.new(binary)
+    command.arg("run").args(arguments).current_dir(project.0)
+    command.env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    return check_client_output(command)
+
+
+pub def check_client_output(mut command: BorrowedMut[Command]) -> Result[None, str]:
+    """Require the exact fixture output on both console streams."""
+    outcome = command.output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(str(from_utf8(outcome.stderr).map_err((error) => str(error))?))
+    assert from_utf8(outcome.stdout).map_err((error) => str(error))? == "admitted\n"
+    assert outcome.stderr == b""
+    return Ok(None)
+
+
+pub def traced(trace: Path, prefix: str, unique: bool = true) -> Result[list[str], str]:
+    """Read matching trace messages from every file, optionally counting repeated messages separately."""
+    mut found: list[str] = []
+    for path in io_result(trace.glob("*"))?:
+        match path.read_text("utf-8", "strict"):
+            Ok(text) =>
+                for line in text.split("\n"):
+                    if prefix in line:
+                        entry = prefix + line.split(prefix)[1].split("\"")[0]
+                        if not unique or entry not in found:
+                            found.append(entry)
+            Err(_) => pass
+    return Ok(found)
+
+
+pub def traced_within(trace: Path, prefix: str, expected: int, bound: u64) -> Result[list[str], str]:
+    """The traced lines starting with `prefix` once `expected` of them have appeared, waiting at most `bound` ms."""
+    started = Instant.now()
+    mut found = traced(trace, prefix)?
+    while len(found) < expected and started.elapsed() < Duration.from_millis(bound):
+        sleep(Duration.from_millis(50))
+        found = traced(trace, prefix)?
+    return Ok(found)
+
+
+pub def traced_pid(trace: Path, prefix: str, field: str) -> Result[str, str]:
+    """The process id that `field=` names in the first traced line starting with `prefix`."""
+    lines = traced(trace, prefix)?
+    if len(lines) == 0:
+        return Err(f"the engine traced no `{prefix}` line")
+    for word in lines[0].split(" "):
+        if word.startswith(field + "="):
+            return Ok(word[len(field) + 1:])
+    return Err(f"`{lines[0]}` names no {field}")
+
+
+pub def running(pid: str) -> Result[bool, str]:
+    """Whether `pid` names a process that can still serve, including while its parent is exiting."""
+    for process in process_rows()?:
+        if process.pid == pid:
+            return Ok(true)
+    return Ok(false)
