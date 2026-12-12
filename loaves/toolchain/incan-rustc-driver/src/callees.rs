@@ -69,6 +69,7 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
         CalleeKind::StaticForce(slot) => planned(tcx, &crate::statics::force_name(*slot)),
         CalleeKind::ModuleInitialized(slot) => planned(tcx, &crate::statics::initialized_name(*slot)),
         CalleeKind::ModuleComplete(slot) => planned(tcx, &crate::statics::complete_name(*slot)),
+        CalleeKind::ShapeMetadata(name, ..) => planned(tcx, name),
         CalleeKind::FieldMetadata(owner, _) => planned(tcx, &crate::field_metadata::name(*owner)),
         CalleeKind::StaticMethod(slot, method) => planned(tcx, &crate::statics::method_name(*slot, method)),
         CalleeKind::LinkedStaticMethod(path, method) => planned(tcx, &crate::statics::linked_method_name(path, method)),

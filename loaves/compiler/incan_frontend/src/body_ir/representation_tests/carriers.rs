@@ -470,25 +470,30 @@ pub model MetadataFacts:
                 include_inline_tests: false,
             };
             let seed = super::build_module_seed(&program, &module_path, &facts, &context);
-            let metadata = seed
+            let layout = seed
                 .nominal_declarations
                 .iter()
                 .find(|value| value.canonical.declaration_name == "MetadataFacts")
-                .and_then(|value| value.reflection_metadata.as_ref())
+                .ok_or("missing model layout")?;
+            let metadata = layout
+                .reflection_metadata
+                .as_ref()
                 .ok_or("missing checked reflection facts")?;
-            assert_eq!(metadata.len(), 2);
-            assert_eq!(metadata[0].position, 1);
-            assert!(metadata[0].default_is_empty);
-            assert_eq!(metadata[0].renamed_from, ["items"]);
-            let labels = metadata[0]
+            assert_eq!(metadata.len(), 3);
+            assert_eq!(layout.reflection_fields.as_deref(), Some(&[1, 2][..]));
+            assert_eq!(metadata[0].name, "hidden");
+            assert_eq!(metadata[1].position, 1);
+            assert!(metadata[1].default_is_empty);
+            assert_eq!(metadata[1].renamed_from, ["items"]);
+            let labels = metadata[1]
                 .renamed_from_lifecycle
                 .as_ref()
                 .ok_or("missing lifecycle labels")?;
             assert_eq!(labels.since.as_deref(), Some("0.6"));
             assert_eq!(labels.message.as_deref(), Some(""));
             assert_eq!(labels.issue, None);
-            assert_eq!(metadata[1].position, 2);
-            assert!(!metadata[1].default_is_empty);
+            assert_eq!(metadata[2].position, 2);
+            assert!(!metadata[2].default_is_empty);
             let declaration = seed
                 .nominal_declarations
                 .iter()
