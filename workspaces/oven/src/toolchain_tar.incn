@@ -31,18 +31,25 @@ pub class ArchivePayloads:
     witnesses: Dict[str, str] = {}
     links: TarLinks = TarLinks()
 
-    pub def retain(mut self, source: Path, observed: FileMetadata, relative: str, digest: str) -> None:
-        """Share equal bytes with compatible executability and keep each source generation for publication."""
-        self.witnesses[source.0] = observed.stamp()
+    pub def retain(
+        mut self, source: Path, observed: FileMetadata, relative: str, digest: str,
+    ) -> Result[None, str]:
+        """Share equal bytes with compatible executability and keep the first generation of each staged source."""
+        stamp = observed.stamp()
+        if source.0 in self.witnesses and self.witnesses[source.0] != stamp:
+            return Err(f"{source.0}: published payload changed while staging")
+        self.witnesses[source.0] = stamp
         executable = observed.mode & 73 != 0
         key = f"{digest}:{executable}"
         path = "./" + relative
         if key in self.canonical:
             target = self.canonical[key]
-            self.links.aliases[path] = target
-            self.links.shared[target] = executable
+            if target != path:
+                self.links.aliases[path] = target
+                self.links.shared[target] = executable
         else:
             self.canonical[key] = path
+        return Ok(None)
 
     pub def write(self, stage: Path, pending: Path, name: str) -> Result[None, str]:
         """Finish the pending archive only if all publication proofs, including those for aliases, still apply."""

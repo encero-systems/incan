@@ -48,7 +48,7 @@ from toolchain_target_pack import target_installation
 from rust_target import decoded
 from registry_units import RegistryUnit
 from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
-from observation import file_digest, observe, observed_metadata
+from observation import FileMetadata, file_digest, observe, observed_metadata
 from unit_publication import packing_payload, publication, published_identity, record_path, record_verified_payload
 from toolchain_tar import ArchivePayloads
 from cli_help import render, unknown_option
@@ -179,16 +179,17 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     5. Archive the stage.
     """
     # 1. The registry closure travels with the units the checkout's Loaves reach, each artifact directory once.
-    shipped = stage_registry(toolchain, stage)?
+    mut contents = ToolchainStage(path=stage)
+    shipped = contents.registry(toolchain)?
     # 2. The driver and the Rust fact caches are linked in under names relative to the toolchain.
     driver = stage_driver(Path(toolchain.driver), stage)?
     abi = stage_abi_caches(toolchain.rust_abi, stage)?
     c_tools = stage_c_toolchain(toolchain, stage)?
     # 3. The runtime and support crates, the directories their dependencies live in and the standard Loaves come along,
     # with the standard sources, so the installation never names the checkout it was built from.
-    externs = stage_externs(toolchain.externs, stage)?
-    search = stage_search([path for path in toolchain.search if ships_search(path, shipped)], stage, "")?
-    payloads = stage_loaves(directory.joinpath("loaves"), stage)?
+    externs = contents.externs(toolchain.externs)?
+    search = contents.search([path for path in toolchain.search if ships_search(path, shipped)], "")?
+    contents.standard_loaves(directory.joinpath("loaves"))?
     stage_standard_sources(stage)?
     # 4. The description names only paths inside the toolchain, so the archive installs wherever it is unpacked.
     mut description = portable_description(driver, abi, externs, search)
@@ -246,7 +247,320 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     # The release signer the installation carries travels inside the archive (DD-0016).
     _ = ship(directory, stage)?
     # 5. Published equivalents become tar hardlinks while their individual receipts travel with both profiles.
-    return archive(stage, output, payloads)
+    return contents.write_archive(output)
+
+
+pub class ToolchainStage:
+    """The staged closure and the published payloads its native and standard paths can share."""
+
+    pub path: Path
+    payloads: ArchivePayloads = ArchivePayloads()
+
+    pub def write_archive(self, output: Path) -> Result[None, str]:
+        """Publish the complete staged archive with the sharing proved during staging."""
+        return archive(self.path, output, self.payloads)
+
+    pub def registry(mut self, toolchain: Toolchain) -> Result[set[str], str]:
+        """
+        Retain the closure units the checkout's Loaves reach and stage each artifact directory once.
+
+        1. Stage the artifact directory of every shipped registry unit that has one.
+        2. Rewrite each extern's path, and each shipped unit's and dependency's artifact, to its staged place.
+        3. Return the shipped entries, which select the search directories and the registry lock that travel along.
+        """
+        source = Path(toolchain.registry_units)
+        # 1. A unit's artifacts are shipped from the directory the store holds them in, if that directory exists; a unit
+        # that no declared crate reaches stays behind.
+        registry = read_registry_units(source)?
+        mut shipped: set[str] = set()
+        for unit in registry.units:
+            shipped.add(unit.entry)
+        if packed_checkout()? is not None:
+            supply = match registry.offers:
+                Some(found) => found
+                None => return Err(f"{source.0}: no declared registry supply to pack")
+            shipped = shipped_entries(registry.units, set([loaf for loaf in supply.by_loaf.keys()]))
+        for unit in registry.units:
+            if ships(unit, shipped) and Path(unit.directory).is_dir():
+                self.directory(Path(unit.directory))?
+        # 2. The closure document names each extern relative to the toolchain, not to the machine that packed it. Its
+        # externs are keyed by registry entry, so an entry that stays behind takes its extern along.
+        document = read_json(source)?
+        mut externs: Dict[str, JsonValue] = {}
+        table = json_result(document.require("externs"))?
+        for name in table.keys():
+            if name.startswith("sha256:") and name not in shipped:
+                continue
+            value = json_result(table.require(name))?
+            artifact = required_text(value, "path")?
+            path = Path(located(source.parent(), artifact))
+            relative = self.artifact(path)?
+            _, payload = publication(path)?
+            portable = replaced(value, "path", JsonValue.string(from_registry(relative)))?
+            externs[name] = replaced(portable, "payload_digest", JsonValue.string(payload))?
+        mut units: list[JsonValue] = []
+        records = required_items(document, "units")?
+        for index in range(len(records)):
+            completed = registry.units[index]
+            if required_text(records[index], "entry")? != completed.entry:
+                return Err("registry closure changed while packing")
+            if ships(completed, shipped):
+                units.append(self.registry_unit(source, records[index], completed)?)
+        portable = replaced(document, "externs", JsonValue.object(externs))?
+        write_json(self.path.joinpath("registry/closure.json"), replaced(portable, "units", JsonValue.array(units))?)?
+        # 3. The shipped entries also decide which search directories and lock selections travel with the closure.
+        return Ok(shipped)
+
+    pub def registry_unit(mut self, source: Path, document: JsonValue, unit: RegistryUnit) -> Result[JsonValue, str]:
+        """Bake one producer record and rewrite its optional artifacts at the toolchain archive boundary."""
+        return self.portable_unit(source, baked_registry_unit(document, unit)?)
+
+    def portable_unit(mut self, source: Path, unit: JsonValue) -> Result[JsonValue, str]:
+        """Name the unit and dependency artifacts relative to the staged registry."""
+        staged = self.registry_artifact(source, unit)?
+        portable = staged_source_archive(source, staged, self.path)?
+        match portable.get("dependencies"):
+            None => return Ok(portable)
+            Some(listed) =>
+                mut dependencies: list[JsonValue] = []
+                for dependency in array_value(listed)?:
+                    dependencies.append(self.registry_artifact(source, dependency)?)
+                return replaced(portable, "dependencies", JsonValue.array(dependencies))
+
+    def registry_artifact(mut self, source: Path, record: JsonValue) -> Result[JsonValue, str]:
+        """Rewrite a record's artifact to its staged path; a record without an artifact stays as it is."""
+        match record.get("artifact"):
+            None => return Ok(record)
+            Some(value) =>
+                if value.is_null():
+                    return Ok(record)
+                relative = self.artifact(Path(located(source.parent(), string_value(value)?)))?
+                return replaced(record, "artifact", JsonValue.string(from_registry(relative)))
+
+    pub def externs(mut self, externs: list[NativeCrate]) -> Result[list[JsonValue], str]:
+        """Stage each native crate's library; the crates as the portable description names them."""
+        mut staged: list[JsonValue] = []
+        for native in externs:
+            relative = self.artifact(Path(native.path))?
+            mut declared = NativeCrate(name=native.name, path=relative).to_json()
+            match publication(Path(native.path)):
+                Err(reason) =>
+                    if "linked unit has no recorded producer identity" not in reason:
+                        return Err(reason)
+                Ok(recorded) =>
+                    identity, payload = recorded
+                    declared = replaced(declared, "unit_identity", JsonValue.string(identity))?
+                    declared = replaced(declared, "payload_digest", JsonValue.string(payload))?
+            staged.append(declared)
+        return Ok(staged)
+
+    pub def standard_loaves(mut self, source: Path) -> Result[None, str]:
+        """
+        Ship compiled standard Loaves and their portable native closures, excluding unit descriptions and build logs.
+
+        Only the `debug` and `release` profiles travel; a builder's other directories, such as a replaced profile kept
+        while its successor was built, are never part of the toolchain. Build logs remain with the builder because
+        diagnostics may contain its private source paths; they are not inputs to an installed compilation.
+        """
+        if not source.is_dir():
+            return Err(f"no standard Loaves at {source.0}")
+        for package in sorted([entry.name() for entry in io_result(source.iterdir())?]):
+            profiles = io_result(source.joinpath(package).iterdir())?
+            for profile in profiles:
+                if ".previous." in profile.name():
+                    return Err(f"stale standard generation cannot be packed: {profile.0}")
+            for name in PACKED_PROFILES:
+                profile = source.joinpath(package).joinpath(name)
+                if not profile.is_dir():
+                    continue
+                prefix = f"loaves/{package}/{name}/"
+                for name in sorted([entry.name() for entry in io_result(profile.iterdir())?]):
+                    artifact = profile.joinpath(name)
+                    if not standard_archive_member(artifact):
+                        continue
+                    relative = prefix + name
+                    destination = self.path.joinpath(relative)
+                    if name.startswith(".") or name.endswith(".oven-unit"):
+                        link_file(artifact, destination)?
+                        continue
+                    observed = observed_metadata(artifact)?
+                    proof = packing_payload(artifact, observed.stamp())?
+                    if name.endswith(".native.json"):
+                        digest = self.native_document(artifact, destination, FROM_PROFILE, Some(proof.identity))?
+                        self.payloads.retain(artifact, observed, relative, digest)?
+                    else:
+                        link_file(artifact, destination)?
+                        self.payloads.retain(artifact, observed, relative, proof.payload)?
+        return Ok(None)
+
+    def native_document(
+        mut self, source: Path, destination: Path, prefix: str, producer: Option[str] = None,
+    ) -> Result[str, str]:
+        """
+        Resolve a closure's anchored references once and express its native dependencies from its installed directory.
+
+        1. Stage the artifact of every extern and name it from the Loaf's profile directory.
+        2. Stage the search directories the same way.
+        3. Stage the crates its attribute macros expand against.
+        4. Write the rewritten document, anchored at the Loaf's directory under its anchored schema.
+        """
+        document = read_json(source)?
+        anchors = native_anchors()?
+        # 1. The prefix names the archive root from this closure's destination directory.
+        listed = json_result(document.require("externs"))?
+        externs = self.native_externs(source, listed, prefix, anchors)?
+        # 2. The directories the closure searches are staged and named the same way, and missing ones are dropped.
+        mut directories: list[str] = []
+        for item in required_items(document, "search")?:
+            directories.append(closure_reference(source.parent(), string_value(item)?, anchors)?)
+        search = self.search(directories, prefix)?
+        # 3. The crates the Loaf's attribute macros expand against travel and are named the same way.
+        updated = replaced(document, "externs", JsonValue.array(externs))?
+        macros = self.macro_externs(source, updated, prefix, anchors)?
+        # 4. Everything else the document says is kept as it was.
+        sibling = f"{NativeAnchor.Sibling.value()}:"
+        rewritten = replaced(macros, "search", JsonValue.array([JsonValue.string(sibling + path) for path in search]))?
+        mut schema = NATIVE_CLOSURE_SCHEMA
+        if destination.name() == "native.json":
+            schema = RUST_NATIVE_SCHEMA
+        text = json_text(replaced(rewritten, "schema", JsonValue.string(schema))?)?
+        make_directory(destination.parent())?
+        write(destination, text)?
+        if producer is None and not record_path(source).is_file():
+            return Ok("")
+        identity = match producer:
+            Some(found) => found
+            None => published_identity(source)?
+        digest = hexlify(sha256.digest(text.encode()))
+        record_verified_payload(destination, identity, digest, observe(destination)?.stamp)?
+        stage_publication(record_path(destination), record_path(destination))?
+        return Ok(digest)
+
+    def native_externs(
+        mut self, source: Path, listed: JsonValue, prefix: str, anchors: NativeAnchors,
+    ) -> Result[list[JsonValue], str]:
+        """Stage each native `[name, reference]` pair and anchor it at the closure's destination directory."""
+        mut result: list[JsonValue] = []
+        for value in array_value(listed)?:
+            pair = array_value(value)?
+            if len(pair) != 2:
+                return Err(f"{source.0}: native extern must be [name, path]")
+            path = string_value(pair[1])?
+            relative = self.artifact(Path(closure_reference(source.parent(), path, anchors)?))?
+            anchored = f"{NativeAnchor.Sibling.value()}:{prefix}{relative}"
+            result.append(JsonValue.array([pair[0], JsonValue.string(anchored)]))
+        return Ok(result)
+
+    def macro_externs(
+        mut self, source: Path, document: JsonValue, prefix: str, anchors: NativeAnchors,
+    ) -> Result[JsonValue, str]:
+        """Stage the Rust crates a Loaf's attribute macros expand against; a document without any stays as it is."""
+        match document.get("macro_externs"):
+            None => return Ok(document)
+            Some(listed) =>
+                pairs = self.native_externs(source, listed, prefix, anchors)?
+                return replaced(document, "macro_externs", JsonValue.array(pairs))
+
+    pub def search(mut self, paths: list[str], prefix: str) -> Result[list[str], str]:
+        """Drop nonexistent bootstrap search directories and deduplicate the remaining portable directories."""
+        mut result: list[str] = []
+        for path in paths:
+            if not Path(path).is_dir():
+                continue
+            relative = prefix + self.directory(Path(path))?
+            if relative not in result:
+                result.append(relative)
+        return Ok(result)
+
+    def artifact(mut self, source: Path) -> Result[str, str]:
+        """A named artifact must exist; stage its directory and return its toolchain-relative path."""
+        if not source.is_file():
+            return Err(f"missing toolchain artifact: {source.0}")
+        directory = self.directory(source.parent())?
+        relative = directory + "/" + source.name()
+        return Ok(relative)
+
+    def directory(mut self, source: Path) -> Result[str, str]:
+        """
+        Stage a directory of native artifacts and return its toolchain-relative path.
+
+        Keep registry entry identities and hash-qualified native names. Snapshot unqualified Loaf profiles.
+        """
+        canonical = source
+            .resolve()
+            .map_err((error) => f"toolchain artifact directory: cannot {error.message()}")?
+        if canonical.parent().parent().name() == "loaves":
+            return self.profile(canonical)
+        mut relative = "native/" + canonical.name()
+        if canonical.name() == "artifacts" and canonical.parent().name().startswith("sha256-"):
+            relative = "registry/entries/" + canonical.parent().name() + "/artifacts"
+        destination = self.path.joinpath(relative)
+        if not destination.is_dir():
+            self.native_directory(canonical, relative)?
+        return Ok(relative)
+
+    def native_directory(mut self, source: Path, relative: str) -> Result[None, str]:
+        """
+        Stage portable native files and register published libraries and registry graphs for sharing.
+
+        The producer receipts stay with their respective artifacts. Path-keyed observation caches and records for
+        the native documents this pack restates belong to the build directory.
+        """
+        destination = self.path.joinpath(relative)
+        prefix = "".join(["../" for _ in relative.split("/")])
+        make_directory(destination)?
+        for name in sorted([entry.name() for entry in io_result(source.iterdir())?]):
+            entry = source.joinpath(name)
+            if name in OBSERVATION_CACHES or name.endswith(RESTATED_RECORD_SUFFIX) or not entry.is_file():
+                continue
+            if name == "native.json" or name.endswith(".native.json"):
+                self.native_document(entry, destination.joinpath(name), prefix)?
+            else:
+                link_file(entry, destination.joinpath(name))?
+                if is_native_library(name) and record_path(entry).is_file():
+                    observed = observed_metadata(entry)?
+                    proof = packing_payload(entry, observed.stamp())?
+                    self.payloads.retain(entry, observed, relative + "/" + name, proof.payload)?
+                elif name.endswith(".incngraph") and relative.startswith("registry/"):
+                    # A registry graph can have the same bytes across units with different native library identities.
+                    observed = observed_metadata(entry)?
+                    self.payloads.retain(entry, observed, relative + "/" + name, file_digest(entry)?)?
+        return Ok(None)
+
+    def profile(mut self, source: Path) -> Result[str, str]:
+        """
+        Retain the exact native snapshot a Loaf closure names, even if another home built a different one.
+
+        The native library digests distinguish the exact builder snapshot on every machine. Each path keeps its own
+        receipt, even when it shares the payload of a library published under `loaves/`.
+        """
+        mut names: list[str] = []
+        for file in (
+            source.iterdir().map_err((error) => f"standard profile directory: cannot {error.message()}")?
+        ):
+            if file.is_file() and is_native_library(file.name()):
+                names.append(file.name())
+        mut listed: list[str] = []
+        mut libraries: list[tuple[str, FileMetadata, str]] = []
+        for name in sorted(names):
+            file = source.joinpath(name)
+            observed = observed_metadata(file)?
+            proof = packing_payload(file, observed.stamp())?
+            listed.append(f"{name}\t{proof.payload}")
+            libraries.append((name, observed, proof.payload))
+        digest = hexlify(sha256.digest("\n".join(listed).encode("utf-8")))
+        relative = "native/" + source.parent().name() + "-" + digest
+        destination = self.path.joinpath(relative)
+        if destination.is_dir():
+            return Ok(relative)
+        make_directory(destination)?
+        for name, observed, payload in libraries:
+            file = source.joinpath(name)
+            link_file(file, destination.joinpath(name))?
+            self.payloads.retain(file, observed, relative + "/" + name, payload)?
+            if record_path(file).is_file():
+                link_file(record_path(file), record_path(destination.joinpath(name)))?
+        return Ok(relative)
 
 
 def sealed_records(driver: str, stage: Path, manifests: Path, typed: bool) -> Result[CompilerRecordPin, str]:
@@ -351,24 +665,6 @@ def stage_abi_caches(caches: list[str], stage: Path) -> Result[list[str], str]:
     return Ok(relatives)
 
 
-def stage_externs(externs: list[NativeCrate], stage: Path) -> Result[list[JsonValue], str]:
-    """Stage each native crate's library; the crates as the portable description names them."""
-    mut staged: list[JsonValue] = []
-    for native in externs:
-        relative = stage_artifact(Path(native.path), stage)?
-        mut declared = NativeCrate(name=native.name, path=relative).to_json()
-        match publication(Path(native.path)):
-            Err(reason) =>
-                if "linked unit has no recorded producer identity" not in reason:
-                    return Err(reason)
-            Ok(recorded) =>
-                identity, payload = recorded
-                declared = replaced(declared, "unit_identity", JsonValue.string(identity))?
-                declared = replaced(declared, "payload_digest", JsonValue.string(payload))?
-        staged.append(declared)
-    return Ok(staged)
-
-
 def portable_description(driver: str, abi: list[str], externs: list[JsonValue], search: list[str]) -> JsonValue:
     """The toolchain description of a packed toolchain: every path relative to the toolchain directory."""
     mut fields: Dict[str, JsonValue] = {}
@@ -417,58 +713,6 @@ pub def archive(stage: Path, output: Path, payloads: ArchivePayloads = ArchivePa
     return Ok(None)
 
 
-def stage_registry(toolchain: Toolchain, stage: Path) -> Result[set[str], str]:
-    """
-    Retain the identities of the closure units the checkout's Loaves reach and copy each one's artifact directory once.
-
-    1. Stage the artifact directory of every shipped registry unit that has one.
-    2. Rewrite each extern's path, and each shipped unit's and dependency's artifact, to its staged place.
-    3. Return the shipped entries, which select the search directories and the registry lock that travel along.
-    """
-    source = Path(toolchain.registry_units)
-    # 1. A unit's artifacts are shipped from the directory the store holds them in, if that directory exists; a unit
-    # that no declared crate reaches stays behind.
-    registry = read_registry_units(source)?
-    mut shipped: set[str] = set()
-    for unit in registry.units:
-        shipped.add(unit.entry)
-    if packed_checkout()? is not None:
-        supply = match registry.offers:
-            Some(found) => found
-            None => return Err(f"{source.0}: no declared registry supply to pack")
-        shipped = shipped_entries(registry.units, set([loaf for loaf in supply.by_loaf.keys()]))
-    for unit in registry.units:
-        if ships(unit, shipped) and Path(unit.directory).is_dir():
-            stage_directory(Path(unit.directory), stage)?
-    # 2. The closure document names each extern relative to the toolchain, not to the machine that packed it. Its
-    # externs are keyed by registry entry, so an entry that stays behind takes its extern along.
-    document = read_json(source)?
-    mut externs: Dict[str, JsonValue] = {}
-    table = json_result(document.require("externs"))?
-    for name in table.keys():
-        if name.startswith("sha256:") and name not in shipped:
-            continue
-        value = json_result(table.require(name))?
-        artifact = required_text(value, "path")?
-        path = Path(located(source.parent(), artifact))
-        relative = stage_artifact(path, stage)?
-        _, payload = publication(path)?
-        portable = replaced(value, "path", JsonValue.string(from_registry(relative)))?
-        externs[name] = replaced(portable, "payload_digest", JsonValue.string(payload))?
-    mut units: list[JsonValue] = []
-    records = required_items(document, "units")?
-    for index in range(len(records)):
-        completed = registry.units[index]
-        if required_text(records[index], "entry")? != completed.entry:
-            return Err("registry closure changed while packing")
-        if ships(completed, shipped):
-            units.append(portable_registry_unit(source, records[index], completed, stage)?)
-    portable = replaced(document, "externs", JsonValue.object(externs))?
-    write_json(stage.joinpath("registry/closure.json"), replaced(portable, "units", JsonValue.array(units))?)?
-    # 3. The shipped entries also decide which search directories and lock selections travel with the closure.
-    return Ok(shipped)
-
-
 def shipped_lock(lock: Path, shipped: set[str]) -> Result[JsonValue, str]:
     """The registry lock restricted to the selections of shipped units."""
     document = read_json(lock)?
@@ -505,40 +749,6 @@ def baked_registry_unit(document: JsonValue, unit: RegistryUnit) -> Result[JsonV
     return Ok(baked)
 
 
-pub def portable_registry_unit(
-    source: Path,
-    document: JsonValue,
-    unit: RegistryUnit,
-    stage: Path,
-) -> Result[JsonValue, str]:
-    """Bake one producer record and rewrite its optional artifacts at the toolchain archive boundary."""
-    return portable_unit(source, baked_registry_unit(document, unit)?, stage)
-
-
-def portable_unit(source: Path, unit: JsonValue, stage: Path) -> Result[JsonValue, str]:
-    """Name a unit's artifact and its dependencies' artifacts from the staged registry, never the packing machine."""
-    staged = staged_artifact(source, unit, stage)?
-    portable = staged_source_archive(source, staged, stage)?
-    match portable.get("dependencies"):
-        None => return Ok(portable)
-        Some(listed) =>
-            mut dependencies: list[JsonValue] = []
-            for dependency in array_value(listed)?:
-                dependencies.append(staged_artifact(source, dependency, stage)?)
-            return replaced(portable, "dependencies", JsonValue.array(dependencies))
-
-
-def staged_artifact(source: Path, record: JsonValue, stage: Path) -> Result[JsonValue, str]:
-    """Rewrite a record's artifact to its staged path; a record without an artifact stays as it is."""
-    match record.get("artifact"):
-        None => return Ok(record)
-        Some(value) =>
-            if value.is_null():
-                return Ok(record)
-            relative = stage_artifact(Path(located(source.parent(), string_value(value)?)), stage)?
-            return replaced(record, "artifact", JsonValue.string(from_registry(relative)))
-
-
 def staged_source_archive(source: Path, record: JsonValue, stage: Path) -> Result[JsonValue, str]:
     """Stage one admitted source archive under its digest and express it from the registry closure."""
     mut archive = ""
@@ -573,47 +783,6 @@ def from_registry(relative: str) -> str:
     return "../" + relative
 
 
-pub def stage_loaves(source: Path, stage: Path) -> Result[ArchivePayloads, str]:
-    """
-    Ship compiled standard Loaves and their portable native closures, excluding unit descriptions and build logs.
-
-    Only the `debug` and `release` profiles travel; a builder's other directories, such as a replaced profile kept
-    while its successor was built, are never part of the toolchain. Build logs remain with the builder because
-    diagnostics may contain its private source paths; they are not inputs to an installed compilation.
-    """
-    if not source.is_dir():
-        return Err(f"no standard Loaves at {source.0}")
-    mut payloads = ArchivePayloads()
-    for package in sorted([entry.name() for entry in io_result(source.iterdir())?]):
-        profiles = io_result(source.joinpath(package).iterdir())?
-        for profile in profiles:
-            if ".previous." in profile.name():
-                return Err(f"stale standard generation cannot be packed: {profile.0}")
-        for name in PACKED_PROFILES:
-            profile = source.joinpath(package).joinpath(name)
-            if not profile.is_dir():
-                continue
-            prefix = f"loaves/{package}/{name}/"
-            for name in sorted([entry.name() for entry in io_result(profile.iterdir())?]):
-                artifact = profile.joinpath(name)
-                if not standard_archive_member(artifact):
-                    continue
-                relative = prefix + name
-                destination = stage.joinpath(relative)
-                if name.startswith(".") or name.endswith(".oven-unit"):
-                    link_file(artifact, destination)?
-                    continue
-                observed = observed_metadata(artifact)?
-                proof = packing_payload(artifact, observed.stamp())?
-                if name.endswith(".native.json"):
-                    digest = stage_native(artifact, destination, stage, FROM_PROFILE, Some(proof.identity))?
-                    payloads.retain(artifact, observed, relative, digest)
-                else:
-                    link_file(artifact, destination)?
-                    payloads.retain(artifact, observed, relative, proof.payload)
-    return Ok(payloads)
-
-
 def standard_archive_member(artifact: Path) -> bool:
     """Keep shipped standard members and receipts while leaving local view proofs and producer diagnostics behind."""
     name = artifact.name()
@@ -643,178 +812,6 @@ def stage_source_tree(source: Path, destination: Path) -> Result[None, str]:
         elif entry.is_file():
             link_file(entry, destination.joinpath(name))?
     return Ok(None)
-
-
-def stage_native(
-    source: Path, destination: Path, stage: Path, prefix: str, producer: Option[str] = None,
-) -> Result[str, str]:
-    """
-    Resolve a closure's anchored references once and express its native dependencies from its installed directory.
-
-    1. Stage the artifact of every extern and name it from the Loaf's profile directory.
-    2. Stage the search directories the same way.
-    3. Stage the crates its attribute macros expand against.
-    4. Write the rewritten document, anchored at the Loaf's directory under its anchored schema.
-    """
-    document = read_json(source)?
-    anchors = native_anchors()?
-    # 1. The prefix names the archive root from this closure's destination directory.
-    listed = json_result(document.require("externs"))?
-    externs = stage_extern_pairs(source, listed, stage, prefix, anchors)?
-    # 2. The directories the closure searches are staged and named the same way, and missing ones are dropped.
-    mut directories: list[str] = []
-    for item in required_items(document, "search")?:
-        directories.append(closure_reference(source.parent(), string_value(item)?, anchors)?)
-    search = stage_search(directories, stage, prefix)?
-    # 3. The crates the Loaf's attribute macros expand against travel and are named the same way.
-    updated = replaced(document, "externs", JsonValue.array(externs))?
-    macros = stage_macro_externs(source, updated, stage, prefix, anchors)?
-    # 4. Everything else the document says is kept as it was.
-    sibling = f"{NativeAnchor.Sibling.value()}:"
-    rewritten = replaced(macros, "search", JsonValue.array([JsonValue.string(sibling + path) for path in search]))?
-    mut schema = NATIVE_CLOSURE_SCHEMA
-    if destination.name() == "native.json":
-        schema = RUST_NATIVE_SCHEMA
-    text = json_text(replaced(rewritten, "schema", JsonValue.string(schema))?)?
-    make_directory(destination.parent())?
-    write(destination, text)?
-    if producer is None and not record_path(source).is_file():
-        return Ok("")
-    identity = match producer:
-        Some(found) => found
-        None => published_identity(source)?
-    digest = hexlify(sha256.digest(text.encode()))
-    record_verified_payload(destination, identity, digest, observe(destination)?.stamp)?
-    stage_publication(record_path(destination), record_path(destination))?
-    return Ok(digest)
-
-
-def stage_extern_pairs(
-    source: Path,
-    listed: JsonValue,
-    stage: Path,
-    prefix: str,
-    anchors: NativeAnchors,
-) -> Result[list[JsonValue], str]:
-    """Stage each native `[name, reference]` pair and anchor it at the closure's destination directory."""
-    mut result: list[JsonValue] = []
-    for value in array_value(listed)?:
-        pair = array_value(value)?
-        if len(pair) != 2:
-            return Err(f"{source.0}: native extern must be [name, path]")
-        path = string_value(pair[1])?
-        relative = stage_artifact(Path(closure_reference(source.parent(), path, anchors)?), stage)?
-        anchored = f"{NativeAnchor.Sibling.value()}:{prefix}{relative}"
-        result.append(JsonValue.array([pair[0], JsonValue.string(anchored)]))
-    return Ok(result)
-
-
-def stage_macro_externs(
-    source: Path,
-    document: JsonValue,
-    stage: Path,
-    prefix: str,
-    anchors: NativeAnchors,
-) -> Result[JsonValue, str]:
-    """Stage the Rust crates a Loaf's attribute macros expand against; a document without any stays as it is."""
-    match document.get("macro_externs"):
-        None => return Ok(document)
-        Some(listed) =>
-            pairs = stage_extern_pairs(source, listed, stage, prefix, anchors)?
-            return replaced(document, "macro_externs", JsonValue.array(pairs))
-
-
-def stage_search(paths: list[str], stage: Path, prefix: str) -> Result[list[str], str]:
-    """Drop nonexistent bootstrap search directories and deduplicate the remaining portable directories."""
-    mut result: list[str] = []
-    for path in paths:
-        if not Path(path).is_dir():
-            continue
-        relative = prefix + stage_directory(Path(path), stage)?
-        if relative not in result:
-            result.append(relative)
-    return Ok(result)
-
-
-def stage_artifact(source: Path, stage: Path) -> Result[str, str]:
-    """A named artifact must exist; stage its directory and return its toolchain-relative path."""
-    if not source.is_file():
-        return Err(f"missing toolchain artifact: {source.0}")
-    directory = stage_directory(source.parent(), stage)?
-    relative = directory + "/" + source.name()
-    return Ok(relative)
-
-
-def stage_directory(source: Path, stage: Path) -> Result[str, str]:
-    """
-    Stage a directory of native artifacts and return its toolchain-relative path.
-
-    Keep registry entry identities and hash-qualified native crate names; snapshot unqualified Loaf profiles separately.
-    """
-    canonical = source
-        .resolve()
-        .map_err((error) => f"toolchain artifact directory: cannot {error.message()}")?
-    if canonical.parent().parent().name() == "loaves":
-        return stage_profile(canonical, stage)
-    mut relative = "native/" + canonical.name()
-    if canonical.name() == "artifacts" and canonical.parent().name().startswith("sha256-"):
-        relative = "registry/entries/" + canonical.parent().name() + "/artifacts"
-    destination = stage.joinpath(relative)
-    if not destination.is_dir():
-        stage_native_directory(canonical, destination, stage, "".join(["../" for _ in relative.split("/")]))?
-    return Ok(relative)
-
-
-def stage_native_directory(source: Path, destination: Path, stage: Path, prefix: str) -> Result[None, str]:
-    """
-    Stage a native directory's files, leaving out its path-keyed observation caches and the records of the native
-    documents it restates, and expressing each native document from the directory, as a Loaf's is.
-    """
-    make_directory(destination)?
-    for entry in (
-        source.iterdir().map_err((error) => f"native artifact directory: cannot {error.message()}")?
-    ):
-        name = entry.name()
-        if name in OBSERVATION_CACHES or name.endswith(RESTATED_RECORD_SUFFIX) or not entry.is_file():
-            continue
-        if name == "native.json" or name.endswith(".native.json"):
-            stage_native(entry, destination.joinpath(name), stage, prefix)?
-        else:
-            link_file(entry, destination.joinpath(name))?
-    return Ok(None)
-
-
-def stage_profile(source: Path, stage: Path) -> Result[str, str]:
-    """
-    Retain the exact native snapshot a Loaf closure names, even when another home has a different build of that package.
-
-    Profile basenames are not identities. The digest of the snapshot's native libraries separates builder snapshots, so
-    equal libraries stage under one name on every machine; only native libraries belong in this search directory,
-    while the installed standard Loaf's rewritten metadata stays in `loaves/`.
-    """
-    mut names: list[str] = []
-    for file in (
-        source.iterdir().map_err((error) => f"standard profile directory: cannot {error.message()}")?
-    ):
-        if file.is_file() and is_native_library(file.name()):
-            names.append(file.name())
-    mut listed: list[str] = []
-    for name in sorted(names):
-        file = source.joinpath(name)
-        proof = packing_payload(file, observe(file)?.stamp)?
-        listed.append(f"{name}\t{proof.payload}")
-    digest = hexlify(sha256.digest("\n".join(listed).encode("utf-8")))
-    relative = "native/" + source.parent().name() + "-" + digest
-    destination = stage.joinpath(relative)
-    if destination.is_dir():
-        return Ok(relative)
-    make_directory(destination)?
-    for name in names:
-        file = source.joinpath(name)
-        link_file(file, destination.joinpath(name))?
-        if record_path(file).is_file():
-            link_file(record_path(file), record_path(destination.joinpath(name)))?
-    return Ok(relative)
 
 
 def is_native_library(name: str) -> bool:
