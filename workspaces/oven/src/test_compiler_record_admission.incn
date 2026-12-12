@@ -51,15 +51,15 @@ pub def test_shipped_compiler_records_are_admitted_without_running_a_compiler() 
 
 pub def test_a_shipped_sealed_set_installs_without_converting_or_copying() -> Result[None, str]:
     """
-    An archive that ships its sealed set and its admitted store installs by verification alone.
+    An archive that ships its sealed set and selector installs by verification alone.
 
     1. Seal the same record in two toolchain directories, as packing does, and compare the shipped stores.
     2. Install it with a driver that cannot run, naming the shipped pin.
-    3. The pin is the shipped one, and the transport and the store's objects are unchanged, file for file.
+    3. The pin and transported objects stay unchanged, and admission creates no second store.
     """
     scratch = scratch_directory()?
     installed = scratch.path().joinpath("toolchain")
-    # 1. The sealed set and store an archive carries.
+    # 1. The sealed set and selector an archive carries.
     driver = ship_one_record(installed)?
     sealed = convert(driver.0, installed, installed, portable=true)?
     repeated = scratch.path().joinpath("repeated")
@@ -67,12 +67,15 @@ pub def test_a_shipped_sealed_set_installs_without_converting_or_copying() -> Re
     _ = convert(repeated_driver.0, repeated, repeated, portable=true)?
     for member in ["compiler-records", "compiler-record-store"]:
         assert inventory(installed.joinpath(member), "")? == inventory(repeated.joinpath(member), "")?, member
-    before = sealed_inventory(installed)?
+    transport = installed.joinpath(sealed.root)
+    before = inventory(transport, "")?
+    assert not installed.joinpath("compiler-record-store").exists(), "packing created a second record store"
     # 2. Installation is handed the archive's pin.
     pin = installed_records(driver.0, installed, Some(sealed))?
     # 3. Nothing was converted, copied or rewritten.
     assert pin.digest == sealed.digest, "the shipped pin is kept"
-    assert sealed_inventory(installed)? == before, "admission wrote no object"
+    assert inventory(transport, "")? == before, "admission changed the transported set"
+    assert not installed.joinpath("compiler-record-store").exists(), "admission created a second record store"
     missing = CompilerRecordPin(root="missing-transport", digest=sealed.digest, directory=sealed.directory)
     match installed_records(driver.0, installed, Some(missing)):
         Ok(_) => return Err("a pinned incomplete compiler directory was re-created")
@@ -108,8 +111,6 @@ pub def test_paged_compiler_admission_checks_origin_producer_and_content_revisio
     mut staged = begin(store_result(snapshot(scratch.path().joinpath("source")))?)
     stage_put(staged, key, value)
     source = store_result(commit(staged))?
-    store = installation.joinpath("compiler-record-store")
-    before = store_result(snapshot(store))?.generation
     for field in ["origin", "producer", "revision"]:
         mut origin = "installed-toolchain"
         mut producer = expected_producer.clone()
@@ -138,7 +139,7 @@ pub def test_paged_compiler_admission_checks_origin_producer_and_content_revisio
         match installed_records(driver.0, installation, Some(selected)):
             Ok(_) => return Err("admitted a compiler transport with a different " + field)
             Err(detail) => assert reason in detail, detail
-        assert store_result(snapshot(store))?.generation == before
+        assert not installation.joinpath("compiler-record-store").exists()
     return Ok(None)
 
 
@@ -220,15 +221,6 @@ def ship_one_record(installed: Path) -> Result[Path, str]:
     io_result(driver.parent().mkdir(true, true))?
     io_result(driver.write_bytes(b"not a program"))?
     return Ok(driver)
-
-
-def sealed_inventory(installed: Path) -> Result[list[str], str]:
-    """Every file of the set's transport and of its store's objects and segments, with its full digest."""
-    store = installed.joinpath("compiler-record-store")
-    transport = inventory(installed.joinpath("compiler-records"), "transport/")?
-    objects = inventory(store.joinpath("payloads"), "payloads/")?
-    segments = inventory(store.joinpath("segments"), "segments/")?
-    return Ok(transport + objects + segments)
 
 
 def inventory(directory: Path, prefix: str) -> Result[list[str], str]:
