@@ -48,6 +48,7 @@ from toolchain_target_pack import target_installation
 from rust_target import decoded
 from registry_units import RegistryUnit
 from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
+from graph_cache import GraphUnit, read_origins_of
 from observation import file_digest
 from unit_publication import publication, published_identity, record_path, record_payload
 from cli_help import render, unknown_option
@@ -174,7 +175,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     1. Stage the registry closure.
     2. Link the driver and the Rust ABI caches.
     3. Stage the native crates, their search directories, the standard Loaves and their sources.
-    4. Write the portable toolchain description.
+    4. Qualify the staged graphs and write the portable toolchain description.
     5. Archive the stage.
     """
     # 1. The registry closure travels with the units the checkout's Loaves reach, each artifact directory once.
@@ -189,7 +190,11 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     search = stage_search([path for path in toolchain.search if ships_search(path, shipped)], stage, "")?
     stage_loaves(directory.joinpath("loaves"), stage)?
     stage_standard_sources(stage)?
-    # 4. The description names only paths inside the toolchain, so the archive installs wherever it is unpacked.
+    # 4. A release must be able to read the graphs in its final staged closure, including inherited companions.
+    # Cross-target support is staged before its driver can run here. The target host qualifies it when it packs.
+    if sealing != "":
+        require_readable_packed_graphs(toolchain, stage)?
+    # The description names only paths inside the toolchain, so the archive installs wherever it is unpacked.
     mut description = portable_description(driver, abi, externs, search)
     if let Some(dispatch) = stage_rust_std_dispatch(directory, stage)?:
         description = replaced(description, DISPATCH_DIGEST, JsonValue.string(dispatch))?
@@ -246,6 +251,32 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     _ = ship(directory, stage)?
     # 5. The stage becomes one archive that holds the files the links point at, not the links.
     return archive(stage, output)
+
+
+pub def require_readable_packed_graphs(toolchain: Toolchain, stage: Path) -> Result[None, str]:
+    """Require the shipped graph reader to accept every staged graph's origins and layout before archiving."""
+    mut graphs: list[GraphUnit] = []
+    mut bytes: int = 0
+    for path in io_result(stage.rglob("*.incngraph"))?:
+        if not path.is_file():
+            return Err(f"staged graph is not a readable file: {path.0}")
+        bytes += len(path.0.encode()) + 1
+        graphs.append(GraphUnit(path=path, root=stage))
+        # Bound argument size even when many registry entries or deeply located releases are packed.
+        if bytes >= 16384:
+            require_graph_batch(toolchain, graphs)?
+            graphs = []
+            bytes = 0
+    return require_graph_batch(toolchain, graphs)
+
+
+def require_graph_batch(toolchain: Toolchain, graphs: list[GraphUnit]) -> Result[None, str]:
+    """Require the reader to answer for every graph named by this batch."""
+    read = read_origins_of(graphs, toolchain)?
+    for graph in graphs:
+        if graph.path.0 not in read:
+            return Err(f"the shipped reader did not qualify {graph.path.0}")
+    return Ok(None)
 
 
 def sealed_records(driver: str, stage: Path, manifests: Path, typed: bool) -> Result[CompilerRecordPin, str]:
