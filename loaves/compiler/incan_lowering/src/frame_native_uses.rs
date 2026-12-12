@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use incan_mir_plan_native::{Callee, CalleeKind, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
-use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType, SymbolOrigin};
+use incan_semantics_core::{
+    CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType, SemanticSourceTargetKind, SymbolOrigin,
+};
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, CallableArgumentSource, ExternalUseOrder, FrameDemandFacts, FrameStorageFacts,
     NativeCallFacts, RuntimeCallFacts, StaticFieldWriteFacts,
@@ -44,7 +46,7 @@ struct FrameDependencies {
     calls: Vec<Callee>,
     externals: Vec<ExternalFunction>,
     rust_items: Vec<String>,
-    required_methods: Vec<crate::frame_method_arguments::CheckedMethodRequest>,
+    required_callables: Vec<crate::frame_method_arguments::CheckedCallableRequest>,
     guarded_helpers: Vec<LiftedDeclaration>,
     authored_callables: closure_frames::Projection,
     active_defaults: Vec<(incan_semantics_core::CompilerNodeId, usize)>,
@@ -100,7 +102,7 @@ impl FrameSelection<'_> {
         let sort_externals = native.defer_external_sort.then_some(native.externals.len());
         declaration.native_effects = native.calls;
         declaration.rust_items = native.rust_items;
-        declaration.required_methods = native.required_methods;
+        declaration.required_callables = native.required_callables;
         declaration.helpers.extend(native.guarded_helpers);
         let mut externals = native.externals;
         let sites = demands.map_or(native.authored_callables.closures.as_slice(), |facts| {
@@ -171,7 +173,7 @@ impl FrameSelection<'_> {
                     declaration,
                 )?;
                 externals.extend(evaluator.externals);
-                declaration.required_methods.extend(evaluator.required_methods);
+                declaration.required_callables.extend(evaluator.required_callables);
                 declaration.helpers.extend(evaluator.guarded_helpers);
                 let span = indexed_location(
                     &declaration.line_starts,
@@ -860,7 +862,8 @@ impl FrameSelection<'_> {
                 self.declare_source_future(call, target, (&arguments, &[]), intrinsics, native_owner, &span)?;
             dependencies.guarded_helpers.extend(constructor);
         }
-        if !call.operands.is_empty()
+        if (!call.operands.is_empty()
+            || !call.arguments.is_empty() && call.target.kind == SemanticSourceTargetKind::Function)
             && crate::frame_source_operands::declare_source_operands(
                 self,
                 call,
@@ -868,6 +871,7 @@ impl FrameSelection<'_> {
                 &span,
                 &mut dependencies.externals,
                 &mut dependencies.calls,
+                &mut dependencies.required_callables,
             )?
         {
             return Ok(());
@@ -1241,8 +1245,8 @@ impl FrameSelection<'_> {
                 };
                 if crate::traits::is_lazy_method_body(self.module, &self.module.bodies[method.position]) {
                     dependencies
-                        .required_methods
-                        .push(crate::frame_method_arguments::CheckedMethodRequest {
+                        .required_callables
+                        .push(crate::frame_method_arguments::CheckedCallableRequest {
                             position: method.position,
                             arguments: Vec::new(),
                             owned_callable_slots: Vec::new(),

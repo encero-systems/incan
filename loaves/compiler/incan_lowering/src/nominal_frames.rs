@@ -1133,12 +1133,20 @@ fn schedule_call<'a>(
         body,
         arguments: closed,
         ancestors: ancestors.to_vec(),
-        decoration: module.decorated_bindings.iter().find(|binding| {
-            binding.initialization == DecoratedInitialization::PerInstantiation
-                && binding.original_body.canonical.as_ref() == Some(identity)
-        }),
+        decoration: per_instantiation_binding(module, identity),
     });
     Ok(())
+}
+
+/// Lend the per-instance decorator that owns the application's additional checked roles.
+pub(crate) fn per_instantiation_binding<'a>(
+    module: &'a BodyIrModule,
+    identity: &CanonicalSymbolId,
+) -> Option<&'a DecoratedBinding> {
+    module.decorated_bindings.iter().find(|binding| {
+        binding.initialization == DecoratedInitialization::PerInstantiation
+            && binding.original_body.canonical.as_ref() == Some(identity)
+    })
 }
 
 /// Require closed argument trees; native carrier admission validates the remaining type forms.

@@ -2,35 +2,12 @@
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, SourceSpan};
 use incan_semantics_core::body_ir::Body;
-use internal_models_native::namespace_nominal_records::{NativeCallFacts, NativeOperandFacts};
+use internal_models_native::namespace_nominal_records::NativeOperandFacts;
 
 use crate::call_arguments::declare_instantiated_parameter_type;
 use crate::frame_native_operands::declare_retained_operand;
 use crate::function_frames::FrameSelection;
 use crate::type_parameters::instantiated_signature_result;
-
-/// Determine the bound operand types once before the closed callable is available for MIR demand.
-pub(crate) fn declare_generic_source_operands(
-    frame: &FrameSelection<'_>,
-    callee: &Body,
-    call: &NativeCallFacts,
-    intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-    effects: &mut Vec<Callee>,
-) -> Result<(), String> {
-    let bound = crate::frame_call_types::close_arguments(frame, &call.arguments)?;
-    declare_bound_operands(
-        frame,
-        callee,
-        call.ordinary_operands(),
-        &bound,
-        intrinsics,
-        span,
-        externals,
-        effects,
-    )
-}
 
 /// Close only the used parameter signatures, leaving the executable instance to its declaration owner.
 #[allow(clippy::too_many_arguments)] // The retained binding and the two effect inventories share one frame.

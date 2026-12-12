@@ -60,7 +60,7 @@ impl FrameDependencies {
                 order: MethodOrder {
                     calls: self.calls.len(),
                     externals: self.externals.len(),
-                    instances: self.required_methods.len(),
+                    instances: self.required_callables.len(),
                     helpers: self.guarded_helpers.len(),
                 },
             });
@@ -107,7 +107,7 @@ impl FrameSelection<'_> {
             )?;
             calls.push((method.order.calls, selected.calls));
             linked.push((method.order.externals, selected.externals));
-            instances.push((method.order.instances, selected.required_methods));
+            instances.push((method.order.instances, selected.required_callables));
             helpers.push((helper_start + method.order.helpers, selected.guarded_helpers));
         }
         insert_in_order(&mut declaration.native_effects, calls);
@@ -116,7 +116,7 @@ impl FrameSelection<'_> {
         if let Some(prefix) = prefix {
             externals[..prefix].sort_by_key(|external| (external.span.line, external.span.column));
         }
-        insert_in_order(&mut declaration.required_methods, instances);
+        insert_in_order(&mut declaration.required_callables, instances);
         insert_in_order(&mut declaration.helpers, helpers);
         Ok(())
     }
@@ -203,7 +203,7 @@ impl FrameSelection<'_> {
                 dependencies.guarded_helpers.extend(constructor);
             }
             if !method.arguments.is_empty() || crate::traits::is_lazy_method_body(self.module, frame) {
-                dependencies.required_methods.push(method);
+                dependencies.required_callables.push(method);
             }
         }
         Ok(())

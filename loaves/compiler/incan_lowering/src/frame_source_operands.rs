@@ -1,16 +1,17 @@
 //! Declare operand effects at checked source calls and model construction.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type};
-use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentBinding, ArgumentElement, Body, LocalCallableTarget, Place, Rvalue, Statement, StatementKind,
 };
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::{
     CheckedTextInput, CollectionCallFacts, CollectionCallKind, NativeCallFacts, NativeOperandFacts,
 };
 
 use crate::call_arguments::declare_call_parameter_type;
 use crate::frame_collection_uses::selected_field_type;
+use crate::frame_method_arguments::CheckedCallableRequest;
 use crate::frame_native_operands::{checked_operand, declare_retained_operand};
 use crate::function_frames::FrameSelection;
 use crate::layout_types::{native_source_type, stored_field_type};
@@ -345,7 +346,8 @@ pub(crate) fn constructor_kind(kind: &SemanticSourceTargetKind) -> bool {
     )
 }
 
-/// Resolve a source call only against its exact retained body, preserving the same slot ABI as an ordinary call.
+/// Prepare the exact checked arguments and retain any newly reached plain generic callable for declaration.
+#[allow(clippy::too_many_arguments)] // The selected call names the existing linkage, ownership, and instance inventories.
 pub(crate) fn declare_source_operands(
     frame: &FrameSelection<'_>,
     call: &NativeCallFacts,
@@ -353,22 +355,41 @@ pub(crate) fn declare_source_operands(
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
+    instances: &mut Vec<CheckedCallableRequest>,
 ) -> Result<bool, String> {
-    let Some(callee) = frame
-        .program
-        .body_indices
-        .unique(&call.target)
-        .and_then(|index| frame.module.bodies.get(index))
-    else {
+    let Some(position) = frame.program.body_indices.unique(&call.target) else {
+        return Ok(false);
+    };
+    let Some(callee) = frame.module.bodies.get(position) else {
         return Ok(false);
     };
     if call.uses_associated_operands() && callee.declaring_receiver_type().is_some() {
         return Ok(false);
     }
     if !callee.type_parameters.is_empty() {
-        crate::frame_generic_arguments::declare_generic_source_operands(
-            frame, callee, call, intrinsics, span, externals, effects,
+        let bound = crate::frame_call_types::close_arguments(frame, &call.arguments)?;
+        crate::frame_generic_arguments::declare_bound_operands(
+            frame,
+            callee,
+            call.ordinary_operands(),
+            &bound,
+            intrinsics,
+            span,
+            externals,
+            effects,
         )?;
+        if call.target.kind == SemanticSourceTargetKind::Function
+            && callee.type_parameters.len() == bound.len()
+            && crate::nominal_frames::closed_arguments(&bound)
+            && !bound.iter().any(|ty| matches!(ty, IncanType::Function { .. }))
+            && crate::nominal_frames::per_instantiation_binding(frame.module, &call.target).is_none()
+        {
+            instances.push(CheckedCallableRequest {
+                position,
+                arguments: bound,
+                owned_callable_slots: Vec::new(),
+            });
+        }
     } else if call.arguments.is_empty() {
         for input in &call.operands {
             let parameter = callee

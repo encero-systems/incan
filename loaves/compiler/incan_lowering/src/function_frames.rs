@@ -81,7 +81,7 @@ pub(crate) struct FrameDeclaration {
     text_loops: Option<Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
     native_effects: Vec<Callee>,
     rust_items: Vec<String>,
-    required_methods: Vec<crate::frame_method_arguments::CheckedMethodRequest>,
+    required_callables: Vec<crate::frame_method_arguments::CheckedCallableRequest>,
     helpers: Vec<LiftedDeclaration>,
 }
 
@@ -330,8 +330,8 @@ impl FrameDeclaration {
     }
 
     /// Transfer the exact closed methods selected by this frame's declarations to the unit roster.
-    pub(crate) fn take_required_methods(&mut self) -> Vec<crate::frame_method_arguments::CheckedMethodRequest> {
-        std::mem::take(&mut self.required_methods)
+    pub(crate) fn take_required_callables(&mut self) -> Vec<crate::frame_method_arguments::CheckedCallableRequest> {
+        std::mem::take(&mut self.required_callables)
     }
 
     /// Lend the checked callable declaration without coupling the consumer to its body.
@@ -524,7 +524,7 @@ pub(crate) fn prepare_frame_declaration(
         text_loops: None,
         native_effects: Vec::new(),
         rust_items: Vec::new(),
-        required_methods: Vec::new(),
+        required_callables: Vec::new(),
         helpers: Vec::new(),
     })
 }
@@ -581,7 +581,7 @@ pub(crate) fn lower_frame_body(
         text_loops,
         native_effects: _,
         rust_items: _,
-        required_methods: _,
+        required_callables: _,
         helpers: _,
     } = declaration;
     // ---- Executable locals and blocks ----

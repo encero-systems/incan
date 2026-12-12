@@ -34,11 +34,11 @@ pub(crate) fn selected_implementation(
     )
 }
 
-/// One retained method instance required by a reached checked call.
-pub(crate) struct CheckedMethodRequest {
-    /// Position of the receiver-specialized declaration in the prepared module.
+/// One source declaration or closed instance required by a reached checked call.
+pub(crate) struct CheckedCallableRequest {
+    /// Position of the selected declaration in the prepared module.
     pub(crate) position: usize,
-    /// Exact arguments of the remaining method binders.
+    /// Exact arguments of the remaining callable binders.
     pub(crate) arguments: Vec<IncanType>,
     /// Generic input slots that own their selected callable values.
     pub(crate) owned_callable_slots: Vec<i64>,
@@ -67,7 +67,7 @@ pub(crate) fn selected_method_request(
     selected: &SelectedImplementation,
     intrinsics: &[EnumDeclaration],
     carriers: Option<&BTreeMap<usize, PlanType>>,
-) -> Result<Option<CheckedMethodRequest>, String> {
+) -> Result<Option<CheckedCallableRequest>, String> {
     let Some(position) = selected_method_body(frame.module, frame.program, selected, owner, intrinsics)? else {
         return Ok(None);
     };
@@ -88,7 +88,7 @@ pub(crate) fn selected_method_request(
             carriers,
         )?
     };
-    Ok(Some(CheckedMethodRequest {
+    Ok(Some(CheckedCallableRequest {
         position,
         arguments,
         owned_callable_slots,
@@ -99,7 +99,7 @@ pub(crate) fn selected_method_request(
 pub(crate) fn declare_method_operands(
     frame: &FrameSelection<'_>,
     call: &NativeCallFacts,
-    (owner, selected): (&PlanType, &CheckedMethodRequest),
+    (owner, selected): (&PlanType, &CheckedCallableRequest),
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,

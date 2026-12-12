@@ -801,7 +801,7 @@ impl PreparedOrdinaryFrames {
             &mut frame_positions,
             &mut pending,
         )?;
-        self.declare_required_methods(
+        self.declare_required_callables(
             owners,
             &locations,
             sources,

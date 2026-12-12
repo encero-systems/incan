@@ -1,4 +1,4 @@
-//! Issue checked declarations for lazy methods selected by retained call sites.
+//! Issue declarations and closed instances selected by retained checked calls.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -13,9 +13,9 @@ use crate::classes::body_module_identity;
 use crate::frame_instances::merge_externals;
 
 impl PreparedOrdinaryFrames {
-    /// Follow ordinary and guarded call declarations in owning frame order, issuing each method instance once.
+    /// Follow checked calls in owning frame order and admit each reached callable application once.
     #[allow(clippy::too_many_arguments)] // Publish into the same provisional frame and linkage inventories.
-    pub(super) fn declare_required_methods(
+    pub(super) fn declare_required_callables(
         &mut self,
         owners: &[String],
         locations: &[SourcePositions<'_>],
@@ -30,8 +30,8 @@ impl PreparedOrdinaryFrames {
         let mut issued = BTreeSet::new();
         while let Some(owner) = pending.get_mut(scanned) {
             let requested = match owner.declaration.as_mut() {
-                Some(OrdinaryRecipe::Checked(_, Ok(declaration))) => declaration.take_required_methods(),
-                Some(OrdinaryRecipe::Instance(instance)) => instance.declaration.take_required_methods(),
+                Some(OrdinaryRecipe::Checked(_, Ok(declaration))) => declaration.take_required_callables(),
+                Some(OrdinaryRecipe::Instance(instance)) => instance.declaration.take_required_callables(),
                 _ => Vec::new(),
             };
             for request in requested {
@@ -40,11 +40,11 @@ impl PreparedOrdinaryFrames {
                     .context
                     .bodies
                     .get(position)
-                    .ok_or("checked call lost its selected method body")?;
+                    .ok_or("checked call lost its selected callable body")?;
                 let owner = body_module_identity(body)?;
                 let &source = provenance
                     .get(owner.as_str())
-                    .ok_or("checked method has no retained source provenance")?;
+                    .ok_or("checked callable has no retained source provenance")?;
                 if !request.arguments.is_empty() {
                     self.declare_instance(
                         position,
