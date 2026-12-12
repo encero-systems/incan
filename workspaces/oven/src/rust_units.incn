@@ -20,6 +20,7 @@ from request_environment import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from view_lock import read_view_lock
+from view_directory import link_dependency_view
 from codegen import macro_link_arguments, remap_arguments, rust_metadata
 from files import json_text, make_directory, read
 from home_paths import installed_native_state
@@ -1154,6 +1155,7 @@ def compile_incan_library(
     mut shapes: Option[FactFile] = None
     if let Some(fact) = completed.library_fact:
         stored = bind_library_fact(bakery()?, fact)?
+        link_dependency_view(directory, stored, fact)?
         shapes = fact_member(fact, PROVIDER_CALL_SHAPES)
     held = read_view_lock(stored)?
     if declared.mixed:

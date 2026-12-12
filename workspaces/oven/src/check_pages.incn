@@ -27,6 +27,7 @@ from compiler_graph_records import family_listing, owner_evaluations
 from files import discard_file, read_bytes
 from observation import trace
 from publication import place, publish_binary
+from record_pages import PageLane, encode_pages, read_page_envelope, write_paged_record, read_page_lanes
 from unit import UnitDescription
 from unit_compiler import write_selected_records
 from pub::incan_platform.error_text import io_result
@@ -39,6 +40,9 @@ const SELECTION_INDEX_FIELD: int = 1
 const SELECTION_OWNERS_FIELD: int = 2
 const SELECTION_PAGES_FIELD: int = 3
 const SELECTION_SOURCE_FIELD: int = 4
+const SELECTION: bytes = b"chksel\x00"
+const SELECTION_PAGE: bytes = b"chkspg\x00"
+const DIGEST_BINDINGS: str = "list<tuple<string,string>>"
 
 
 model KeptPages:
@@ -183,11 +187,13 @@ def read_selection(directory: Path) -> Result[KeptPages, str]:
     if not file.is_file():
         return Ok(KeptPages(source=""))
     encoded = read_bytes(file)?
-    fields = decode_graph_row(encoded, b"chksel\x00", selection_description(), 5)?
+    envelope = read_page_envelope(encoded)?
+    fields = decode_graph_row(encoded[envelope.start:envelope.end], SELECTION, selection_description(), 5)?
     context = text(fields[SELECTION_CONTEXT_FIELD].value)?
     index = text(fields[SELECTION_INDEX_FIELD].value)?
-    owners = named_digests(fields[SELECTION_OWNERS_FIELD].value)?
-    pages = named_digests(fields[SELECTION_PAGES_FIELD].value)?
+    extra = read_page_lanes(encoded, envelope, SELECTION_PAGE, selection_page_description(), [b"owners", b"pages_"])?
+    owners = named_digests(items(fields[SELECTION_OWNERS_FIELD].value)? + extra["owners"])?
+    pages = named_digests(items(fields[SELECTION_PAGES_FIELD].value)? + extra["pages_"])?
     source = text(fields[SELECTION_SOURCE_FIELD].value)?
     parking = parked_directory(directory)
     mut parked: list[str] = []
@@ -201,19 +207,28 @@ def read_selection(directory: Path) -> Result[KeptPages, str]:
 
 def selection_description() -> Description:
     """The context and source revision authenticate sorted owner and page digest mappings."""
-    return model_description(b"chksel\x00", "incan.check-page-selection/3", [
+    return model_description(SELECTION, "incan.check-page-selection/3", [
         ModelField(identity=b"contex", name="context", storage="string"),
         ModelField(identity=b"index_", name="index", storage="string"),
-        ModelField(identity=b"owners", name="owners", storage="list<tuple<string,string>>"),
-        ModelField(identity=b"pages_", name="pages", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"owners", name="owners", storage=DIGEST_BINDINGS),
+        ModelField(identity=b"pages_", name="pages", storage=DIGEST_BINDINGS),
         ModelField(identity=b"source", name="source", storage="string"),
     ])
 
 
-def named_digests(value: Value) -> Result[Dict[str, str], str]:
+def selection_page_description() -> Description:
+    """The owner and page bindings use independent, numbered lanes."""
+    return model_description(SELECTION_PAGE, "incan.check-page-selection.page/1", [
+        ModelField(identity=b"number", name="page_number", storage="i64"),
+        ModelField(identity=b"owners", name="owners", storage=DIGEST_BINDINGS),
+        ModelField(identity=b"pages_", name="pages", storage=DIGEST_BINDINGS),
+    ])
+
+
+def named_digests(rows: list[Value]) -> Result[Dict[str, str], str]:
     """Read unique owner bindings and validate digests before any can become a filesystem name."""
     mut named: Dict[str, str] = {}
-    for entry in items(value)?:
+    for entry in rows:
         pair = tuple_items(entry, 2)?
         owner = text(pair[0])?
         digest = text(pair[1])?
@@ -226,21 +241,27 @@ def named_digests(value: Value) -> Result[Dict[str, str], str]:
     return Ok(named)
 
 
-def digest_bindings(named: Dict[str, str]) -> Value:
+def digest_bindings(named: Dict[str, str]) -> list[Value]:
     """Publish in stable owner order regardless of dictionary insertion history."""
-    return Value.List([Value.Tuple([Value.Text(owner), Value.Text(named[owner])]) for owner in sorted([key for key in named.keys()])])
+    owners = sorted([key for key in named.keys()])
+    return [Value.Tuple([Value.Text(owner), Value.Text(named[owner])]) for owner in owners]
 
 
 def record_selection(directory: Path, state: KeptPages) -> Result[None, str]:
     """Atomically retain the selected context, revision and named page bindings."""
-    encoded = encode_graph_row(b"chksel\x00", selection_description(), [
+    header = encode_graph_row(SELECTION, selection_description(), [
         required_value(b"contex", Value.Text(state.context)),
         required_value(b"index_", Value.Text(state.index)),
-        required_value(b"owners", digest_bindings(state.owners)),
-        required_value(b"pages_", digest_bindings(state.pages)),
+        required_value(b"owners", Value.List([])),
+        required_value(b"pages_", Value.List([])),
         required_value(b"source", Value.Text(state.source)),
     ])?
-    return publish_binary(selection_file(directory), encoded)
+    lanes = [
+        PageLane(identity=b"owners", rows=digest_bindings(state.owners)),
+        PageLane(identity=b"pages_", rows=digest_bindings(state.pages)),
+    ]
+    pages = encode_pages("checked-page selection", SELECTION_PAGE, selection_page_description(), lanes)?
+    return publish_binary(selection_file(directory), write_paged_record(header, pages)?)
 
 
 def checked_context(unit: UnitDescription) -> Result[str, str]:
