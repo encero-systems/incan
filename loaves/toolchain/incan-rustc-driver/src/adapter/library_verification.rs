@@ -169,7 +169,8 @@ pub(super) fn verify_library_layouts(
 /// Check a retained native layout against its crate's metadata at the plan's explicit type arguments, including their
 /// bounds. Fields keep their names in order, and a field marked public must be public in metadata. Return the slots
 /// whose planned type is not the field's instantiated native type, for the caller to make opaque. An opaque carrier
-/// grants no projection; a field-bearing layout requires a native struct after alias instantiation.
+/// grants no projection; a field-bearing layout requires a native struct after alias instantiation. An imported
+/// trait alias is validated with its default static object bound.
 fn verify_library_layout(
     tcx: TyCtxt<'_>,
     model: &crate::plan::ModelDeclaration,
@@ -181,7 +182,7 @@ fn verify_library_layout(
     };
     let def = callees::native_type_item(tcx, &model.library_item)?;
     if tcx.def_kind(def) == rustc_hir::def::DefKind::Trait {
-        types::native_trait_object(tcx, def, &model.library_type_arguments)?;
+        types::native_trait_object(tcx, def, &model.library_type_arguments, tcx.lifetimes.re_static)?;
         return if model.fields.is_empty() {
             Ok(Vec::new())
         } else {
@@ -398,6 +399,7 @@ pub(super) fn instantiate_generic_externals(tcx: TyCtxt<'_>, plan: &Plan) -> Res
 
 /// Check every foreign alias's arity and parameter kinds before any native type query can expand an alias.
 /// Bounds follow argument dependency order, so an invalid child cannot surface as a Rust alias diagnostic first.
+/// Imported trait aliases use their default static object bound.
 pub(super) fn verify_library_argument_profiles(
     tcx: TyCtxt<'_>,
     plan: &Plan,
@@ -406,7 +408,7 @@ pub(super) fn verify_library_argument_profiles(
     for model in plan.models.iter().filter(|model| !model.library_item.is_empty()) {
         let def = callees::native_type_item(tcx, &model.library_item)?;
         if tcx.def_kind(def) == rustc_hir::def::DefKind::Trait {
-            types::native_trait_object(tcx, def, &model.library_type_arguments)?;
+            types::native_trait_object(tcx, def, &model.library_type_arguments, tcx.lifetimes.re_static)?;
             continue;
         }
         let generics = tcx.generics_of(def);
