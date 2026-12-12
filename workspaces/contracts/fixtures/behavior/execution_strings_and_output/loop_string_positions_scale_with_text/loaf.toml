@@ -1,0 +1,9 @@
+[project]
+name = "scalar_indexing_work"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+counting_allocator = { loaf = "counting_allocator", path = "../../../interop/ownership/debug_global_allocator/rust/counting_allocator" }
