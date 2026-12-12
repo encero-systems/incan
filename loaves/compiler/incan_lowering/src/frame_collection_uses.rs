@@ -7,7 +7,7 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{Callee as NativeCallee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     AggregateKind, Body, BuiltinFnId, CallableTarget, Callee, Constant, DictEntry, HelperOp, Operand, OwnershipFact,
-    Place, PlaceElem, Rvalue, Statement, StatementKind,
+    Place, PlaceElem, PlaceOperand, Rvalue, Statement, StatementKind,
 };
 use internal_models_native::namespace_nominal_records::{
     CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead, OwnedCloneKind,
@@ -42,7 +42,7 @@ pub(crate) fn checked_collection_call<'a>(
     statement: &'a Statement,
     taking: &[i64],
     polls: &[i64],
-    cursors: &mut BTreeMap<usize, &'a Place>,
+    cursors: &mut BTreeMap<usize, &'a PlaceOperand>,
 ) -> Option<CollectionCallFacts> {
     if let StatementKind::Assign {
         place,
@@ -52,7 +52,7 @@ pub(crate) fn checked_collection_call<'a>(
         && let Some(cursor) = whole_slot(place)
         && polls.contains(&(plan_index(cursor) + 1))
     {
-        cursors.insert(cursor, &read.place);
+        cursors.insert(cursor, read);
         return None;
     }
     let (local, kind, text_literal) = match &statement.kind {
@@ -264,16 +264,15 @@ pub(crate) fn checked_collection_call<'a>(
             } else if taking.contains(&(plan_index(cursor) + 1)) {
                 (cursor, CollectionCallKind::IteratorNext, None)
             } else {
-                let source = cursors.get(&cursor)?;
+                let read = cursors.get(&cursor)?;
                 let item = whole_slot(destination)?;
-                (
-                    source.local_id()?.index(),
-                    CollectionCallKind::BorrowedCursor {
-                        fields: checked_collection_fields(source)?,
-                        item,
-                    },
-                    None,
-                )
+                let source = &read.place;
+                let kind = if let Some(fields) = checked_collection_fields(source) {
+                    CollectionCallKind::BorrowedCursor { fields, item }
+                } else {
+                    crate::frame_cursor_access::checked_projected_cursor(read, item)?
+                };
+                (source.local_id()?.index(), kind, None)
             }
         }
         _ => return None,
@@ -519,6 +518,21 @@ pub(crate) fn declare_collection_call(
             return crate::frame_indexed_fields::declare_indexed_assignment(
                 frame, call.local, operands, intrinsics, span, externals, effects,
             );
+        }
+        CollectionCallKind::ProjectedCursor { source, item, writable } => {
+            if let Some(storage) = crate::frame_cursor_access::declare_projected_cursor(
+                frame, call.local, source, *writable, intrinsics, span, externals, effects,
+            )? {
+                if *writable && let Some((leaf, depth)) = list_shape(&storage) {
+                    externals.push(CollectionPoll::Length.declare(&storage, span)?);
+                    externals.push(crate::element_borrows::mutable_list_element_declaration(
+                        leaf, depth, span,
+                    )?);
+                } else {
+                    return declare_borrowed_cursor(frame, storage, *item, intrinsics, span, externals, effects);
+                }
+            }
+            return Ok(());
         }
         CollectionCallKind::IndexedCompare { comparison, operands } => {
             return crate::frame_comparisons::declare_indexed_comparison(

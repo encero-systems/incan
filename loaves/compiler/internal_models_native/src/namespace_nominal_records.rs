@@ -301,6 +301,15 @@ pub enum CollectionCallKind {
         /// Checked slot where the loop stores its next item.
         item: usize,
     },
+    /// Poll the list or slice a checked cursor selects through a projection.
+    ProjectedCursor {
+        /// Checked path to the iterable's storage.
+        source: NativeOperandFacts,
+        /// Checked destination of each item.
+        item: usize,
+        /// Whether the iterable's elements stay writable through the cursor.
+        writable: bool,
+    },
     /// A typed method or membership helper that uses native collection storage.
     Method(CollectionMethodFacts),
     /// Read one index or slice from a checked collection place.
@@ -425,6 +434,7 @@ impl CollectionCallKind {
             Self::CarrierWrite { payload, .. }
             | Self::IndexedOperand(payload)
             | Self::IndexedMatch(payload)
+            | Self::ProjectedCursor { source: payload, .. }
             | Self::IndexedFieldValue { source: payload, .. }
             | Self::Enumerate { source: payload }
             | Self::TupleOperand(payload)

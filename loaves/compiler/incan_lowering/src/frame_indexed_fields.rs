@@ -177,7 +177,7 @@ pub(crate) fn declare_indexed_method_receiver(
         }
     } else {
         let usage = if compiled {
-            IndexedUse::Materialized
+            IndexedUse::Value
         } else {
             IndexedUse::Method
         };
@@ -368,7 +368,11 @@ pub(crate) fn declare_indexed_match(
 ) -> Result<(), String> {
     let copies = matches!(operand.value, CheckedTextInput::Local { clone: true, .. })
         && matches!(operand.access, CheckedOperandAccess::IndexedField { borrowed: false });
-    let usage = if copies { IndexedUse::Value } else { IndexedUse::Match };
+    let usage = if copies {
+        IndexedUse::Value
+    } else {
+        IndexedUse::SharedListPath
+    };
     declare_indexed_access(frame, slot, operand, usage, intrinsics, span, externals, effects)?;
     Ok(())
 }
@@ -376,9 +380,8 @@ pub(crate) fn declare_indexed_match(
 /// The native consumer chooses whether an indexed path can keep its source loan.
 enum IndexedUse<'a> {
     Value,
-    Materialized,
     Argument(&'a PlanType),
-    Match,
+    SharedListPath,
     Method,
 }
 
@@ -398,7 +401,7 @@ fn declare_indexed_access(
         return Ok(None);
     };
     let lends = match usage {
-        IndexedUse::Value | IndexedUse::Materialized => false,
+        IndexedUse::Value => false,
         IndexedUse::Argument(expected) => lends_field(&field, expected),
         IndexedUse::Method => steps.iter().all(|step| match step {
             IndexedStep::Index(receiver, _) => {
@@ -410,7 +413,7 @@ fn declare_indexed_access(
             }
             IndexedStep::Field(_) => true,
         }),
-        IndexedUse::Match => steps.iter().all(|step| match step {
+        IndexedUse::SharedListPath => steps.iter().all(|step| match step {
             IndexedStep::Index(receiver, _) => viewed_list_shape(receiver).is_some(),
             IndexedStep::Field(_) => true,
         }),
@@ -419,7 +422,8 @@ fn declare_indexed_access(
         operand.indexed_field.last(),
         Some(CloneReceiverStep::Field(_) | CloneReceiverStep::TupleField(_))
     );
-    let shared = lends || viewed_field && !matches!(usage, IndexedUse::Materialized);
+    // Element reads through a final field borrow intermediate owners even when the final value needs a copy.
+    let shared = lends || viewed_field;
     let mut through_index = false;
     for step in steps {
         match step {
@@ -444,6 +448,33 @@ fn declare_indexed_access(
     Ok(Some(field))
 }
 
+/// Borrow an indexed cursor in place through a list or copy the dictionary's selected iterable.
+#[allow(clippy::too_many_arguments)] // A cursor prepares its exact storage before the ordinary poll.
+pub(crate) fn declare_indexed_cursor(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    source: &NativeOperandFacts,
+    writable: bool,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<Option<PlanType>, String> {
+    if !writable {
+        return declare_indexed_access(
+            frame,
+            slot,
+            source,
+            IndexedUse::SharedListPath,
+            intrinsics,
+            span,
+            externals,
+            effects,
+        );
+    }
+    declare_indexed_list_input(frame, slot, source, true, intrinsics, span, externals, effects)
+}
+
 /// Reborrow a stored vector in place or materialize the value an ordinary vector loan refers to.
 #[allow(clippy::too_many_arguments)] // One retained path yields both its carrier and acquisition effects.
 pub(crate) fn declare_indexed_list_input(
@@ -461,7 +492,7 @@ pub(crate) fn declare_indexed_list_input(
             frame,
             slot,
             source,
-            IndexedUse::Materialized,
+            IndexedUse::Value,
             intrinsics,
             span,
             externals,

@@ -87,6 +87,7 @@ mod frame_clone_uses;
 mod frame_collection_methods;
 mod frame_collection_uses;
 mod frame_comparisons;
+mod frame_cursor_access;
 mod frame_format_uses;
 mod frame_generic_arguments;
 mod frame_indexed_fields;

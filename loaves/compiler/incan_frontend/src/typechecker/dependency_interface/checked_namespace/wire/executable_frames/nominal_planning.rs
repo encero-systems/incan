@@ -567,7 +567,9 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
         })
         || demands.collection_calls.iter().any(|call| {
             invalid(call.local)
-                || matches!(call.kind, CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. } if invalid(item))
+                || matches!(call.kind, CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. }
+                    | CollectionCallKind::ProjectedCursor { item, .. } if invalid(item))
+                || matches!(&call.kind, CollectionCallKind::ProjectedCursor { source, .. } if invalid_operand(source))
                 || call.kind.uses_iterator()
                     && i64::try_from(call.local)
                         .ok()

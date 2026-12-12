@@ -66,6 +66,8 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::IndexedCompare { comparison, .. } => 57 + comparison_tag(comparison),
         CollectionCallKind::IndexedMatch(_) => 63,
         CollectionCallKind::IndexedAssignment(_) => 64,
+        CollectionCallKind::ProjectedCursor { writable: false, .. } => 65,
+        CollectionCallKind::ProjectedCursor { writable: true, .. } => 66,
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
         CollectionCallKind::Method(ref method) if method.receiver_index.is_some() => 54,
@@ -141,7 +143,9 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     }
     if version.has_collection_access() {
         let item = match call.kind {
-            CollectionCallKind::SliceCursor { item } | CollectionCallKind::BorrowedCursor { item, .. } => Some(item),
+            CollectionCallKind::SliceCursor { item }
+            | CollectionCallKind::BorrowedCursor { item, .. }
+            | CollectionCallKind::ProjectedCursor { item, .. } => Some(item),
             CollectionCallKind::Method(ref method) => method.result,
             CollectionCallKind::Compare { right, .. } | CollectionCallKind::ProjectedCompare { right, .. } => {
                 Some(right)
@@ -204,6 +208,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::ProjectedReturn(payload)
             | CollectionCallKind::IndexedOperand(payload)
             | CollectionCallKind::IndexedMatch(payload)
+            | CollectionCallKind::ProjectedCursor { source: payload, .. }
             | CollectionCallKind::IndexedFieldValue { source: payload, .. }
             | CollectionCallKind::Enumerate { source: payload }
             | CollectionCallKind::CarrierWrite { payload, .. } => {
@@ -646,6 +651,25 @@ pub(super) fn restore_collection_call(
                 return Err("invalid namespace indexed assignment place".into());
             }
             CollectionCallKind::IndexedAssignment(operands)
+        }
+        65 | 66 if version.has_projected_cursors() => {
+            let writable = tag == 66;
+            let source = payload.take().ok_or("namespace projected cursor has no source path")?;
+            if source.parameter != 0
+                || !matches!(source.value, CheckedTextInput::Local { slot, clone: false } if slot == local)
+                || !matches!(
+                    source.access,
+                    CheckedOperandAccess::IndexedField { borrowed: true } | CheckedOperandAccess::Slice
+                )
+                || writable && source.access == CheckedOperandAccess::Slice
+            {
+                return Err("invalid namespace projected cursor source".into());
+            }
+            CollectionCallKind::ProjectedCursor {
+                source,
+                item: item.take().ok_or("namespace projected cursor has no item slot")?,
+                writable,
+            }
         }
         40..=41 if version.has_indexed_fields() => {
             let source = payload.take().ok_or("missing namespace indexed field value")?;

@@ -14,6 +14,15 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
             .demands
             .collection_calls
             .iter()
+            .any(|call| matches!(&call.kind, CollectionCallKind::ProjectedCursor { .. }))
+    }) {
+        return Some(NominalFrameVersion::ProjectedCursors);
+    }
+    if frames.iter().any(|frame| {
+        frame
+            .demands
+            .collection_calls
+            .iter()
             .any(|call| matches!(&call.kind, CollectionCallKind::Method(method) if method.receiver_path.is_some()))
     }) {
         return Some(NominalFrameVersion::ProjectedVectorMethods);
