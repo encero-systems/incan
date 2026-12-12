@@ -13,7 +13,7 @@ use incan_mir_plan_native::{
     ADMITTED_MODULE_NOTE, AdmittedDefinition, AdmittedFunction, AdmittedModule, MAX_PLAN_MODULE_SELECTION_BYTES,
     PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleMember, PlanModuleReuse,
     PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE,
-    WholeModuleAdmission, decode_plan_module, decode_plan_module_selection, encode_module_note,
+    WholeModuleAdmission, decode_plan_module, decode_staged_plan_module_selection, encode_module_note,
     encode_whole_module_admission, read_plan_module_directory, read_plan_module_reuse, write_module_placement,
 };
 
@@ -415,7 +415,11 @@ impl PlanModuleSelection {
         }
         Ok(Self {
             digest: expected,
-            record: decode_plan_module_selection(&encoded).map_err(refused)?,
+            record: decode_staged_plan_module_selection(&encoded, |ordinal| {
+                let page = products.join(format!("{PLAN_MODULE_SELECTION_PAGE}.page-{ordinal}"));
+                read_selection_file(&page, MAX_PLAN_MODULE_SELECTION_BYTES)
+            })
+            .map_err(refused)?,
         })
     }
 

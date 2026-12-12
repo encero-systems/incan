@@ -3,10 +3,12 @@
 from std.fs import Path
 from rust::std::mem import take
 from pub::internal_models import CompiledBodyDependencyRead, CompiledBodyOutputs
+from pub::internal_models.records import RecordKey
 from compiler_source_projection import (
     SourceProjection,
     SourceProjectionRecord,
     compiled_owner_source,
+    owner_signature_key,
     project_source_file,
     signature_record,
 )
@@ -75,6 +77,15 @@ pub def cached_editable_dependency_signature_record(
     return Ok(signature_record(compiled_owner_source(projections[key], module, name, identity)?))
 
 
+pub def cached_editable_dependency_interface_keys(
+    projections: Borrowed[Dict[str, SourceProjection]], package: str, module: str, name: str, identity: str,
+) -> Result[list[RecordKey], str]:
+    """Name the already staged signature and module bindings without projecting the declaration body again."""
+    key = editable_dependency_projection_key(package, module)
+    owner = compiled_owner_source(projections[key], module, name, identity)?
+    return Ok([owner_signature_key(owner.key), projections[key].header.key])
+
+
 pub def cached_editable_dependency_span_record(
     projections: Borrowed[Dict[str, SourceProjection]],
     package: str,
@@ -123,6 +134,16 @@ pub def cached_project_signature_record(
     """Bind a checked project callee through its already-projected current source."""
     source = project_dependency_module(project_sources, module)?
     return Ok(signature_record(compiled_owner_source(projections[source], module, name, identity)?))
+
+
+pub def cached_project_signature_key(
+    projections: Borrowed[Dict[str, SourceProjection]], project_sources: Borrowed[Dict[str, str]],
+    module: str, name: str, identity: str,
+) -> Result[RecordKey, str]:
+    """Name the selected project declaration's signature without constructing its source surface."""
+    source = project_dependency_module(project_sources, module)?
+    owner = compiled_owner_source(projections[source], module, name, identity)?
+    return Ok(owner_signature_key(owner.key))
 
 
 pub def project_dependency_module(project_sources: Borrowed[Dict[str, str]], module: str) -> Result[str, str]:
