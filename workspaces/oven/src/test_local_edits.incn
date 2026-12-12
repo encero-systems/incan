@@ -14,6 +14,7 @@ from std.fs import Path
 from std.json import JsonValue
 from files import make_directory, write
 from local_admission import loaf_entries
+from source_archive_codec import archive_digest
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
@@ -121,10 +122,71 @@ pub def test_a_workspace_members_edit_reaches_its_consumer_at_once() -> Result[N
     return stop_example_engine(binary(), store)
 
 
+pub def test_a_rust_facet_path_edge_uses_its_admitted_copy_until_update() -> Result[None, str]:
+    """A pinned Rust path edge builds with its selected include and keeps both source files frozen until update."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    library = root.joinpath("lib_b")
+    chain_rust(library, "40 + OFFSET")?
+    source = library.joinpath("src/lib.rs")
+    included = library.joinpath("src/included.rs")
+    write(source, "include!(\"included.rs\");\n" + chain_native("40 + OFFSET"))?
+    write(included, "const OFFSET: i64 = 2;\n")?
+    app = rust_facet_consumer(root.joinpath("app"))?
+    locked = run(oven(), ["lock"], app, store)?
+    assert "admitted the local Loaf crates-io/lib_b from" in locked.printed, locked.printed
+    assert run(binary(), ["run", "src/main.incn"], app, store)?.printed.strip() == "42"
+    write(source, "include!(\"included.rs\");\n" + chain_native("41 + OFFSET"))?
+    write(included, "const OFFSET: i64 = 3;\n")?
+    assert run(binary(), ["run", "src/main.incn"], app, store)?.printed.strip() == "42"
+    _ = run(oven(), ["update", "crates-io/lib_b"], app, store)?
+    assert run(binary(), ["run", "src/main.incn"], app, store)?.printed.strip() == "44"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_rust_facet_workspace_members_edit_reaches_its_consumer_at_once() -> Result[None, str]:
+    """The same Rust path edge reads the workspace member directly and sees its next edit."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"lib_b\"]\n")?
+    library = root.joinpath("lib_b")
+    chain_rust(library, "7")?
+    app = rust_facet_consumer(root.joinpath("app"))?
+    first = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert first.printed.strip() == "7" and len(admissions(first)) == 0, first.printed + first.errors
+    write(library.joinpath("src/lib.rs"), chain_native("8"))?
+    edited = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert edited.printed.strip() == "8" and len(admissions(edited)) == 0, edited.printed + edited.errors
+    return stop_example_engine(binary(), store)
+
+
+pub def test_oven_update_reports_the_rust_facet_archive_it_readmits() -> Result[None, str]:
+    """With no lock, update finds a Rust path slot in an array and reports the digest of the new archive."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    library = root.joinpath("lib_b")
+    chain_rust(library, "7")?
+    app = rust_facet_consumer(root.joinpath("app"), array_slot=true)?
+    first = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert first.printed.strip() == "7" and len(admissions(first)) == 1, first.printed + first.errors
+    assert not app.joinpath("oven.lock").is_file()
+    write(library.joinpath("src/lib.rs"), chain_native("8"))?
+    digest = archive_digest(loaf_entries(library)?)?
+    updated = run(oven(), ["update", "crates-io/lib_b"], app, store)?
+    assert "crates-io/lib_b: admitted again from ../lib_b" in updated.printed, updated.printed
+    assert "admitted the local Loaf crates-io/lib_b from" in updated.printed, updated.printed
+    assert digest in updated.printed and digest not in first.errors, updated.printed
+    assert run(binary(), ["run", "src/main.incn"], app, store)?.printed.strip() == "8"
+    return stop_example_engine(binary(), store)
+
+
 pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None, str]:
     """
     A Rust part that reads a file outside its `.rs` tree fails its build from the admitted copy, and the failure names
-    that file relative to the Loaf as one the Loaf's facets do not select, not only rustc's path into the Bakery.
+    that file relative to the Loaf. An absolute include outside the copy is also refused when the file exists.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -132,7 +194,7 @@ pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None,
     leaf(root.joinpath("leaf"), "7")?
     make_directory(root.joinpath("leaf/data"))?
     write(root.joinpath("leaf/data/value.txt"), "7\n")?
-    reading = "pub fn native_value() -> i64 {\n    include_str!(\"../../data/value.txt\").trim().parse().unwrap()\n}\n"
+    reading = 'pub fn native_value() -> i64 { if include_str!("../../data/value.txt").is_empty() { 0 } else { 1 } }\n'
     write(root.joinpath("leaf/rust/src/lib.rs"), reading)?
     app = consumer(root.joinpath("app"), "../leaf")?
     match run(binary(), ["run", "src/main.incn"], app, store):
@@ -141,6 +203,14 @@ pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None,
             physical = io_result(root.joinpath("leaf").resolve())?
             named = f"`data/value.txt` is not among the sources the facets of the local Loaf at {physical.0} select"
             assert named in refusal, refusal
+    library = root.joinpath("lib_b")
+    external = io_result(root.joinpath("leaf/data/value.txt").resolve())?
+    chain_rust(library, f"if include_str!(\"{external.0}\").is_empty() {{ 0 }} else {{ 1 }}")?
+    direct = rust_facet_consumer(root.joinpath("direct"))?
+    match run(binary(), ["run", "src/main.incn"], direct, store):
+        Ok(_) => return Err("a Rust facet built with a live source outside its admitted copy")
+        Err(refusal) =>
+            assert f"`{external.0}` is outside the admitted copy of the local Loaf" in refusal, refusal
     return stop_example_engine(binary(), store)
 
 
@@ -341,6 +411,19 @@ def chain_consumer(root: Path) -> Result[Path, str]:
     manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
     write(root.joinpath("loaf.toml"), manifest + "\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n")?
     program = "from pub::lib_a import a_value\n\n\ndef main() -> None:\n    println(a_value())\n"
+    write(root.joinpath("src/main.incn"), program)?
+    return Ok(io_result(root.resolve())?)
+
+
+def rust_facet_consumer(root: Path, array_slot: bool = false) -> Result[Path, str]:
+    """A program that calls its sibling Rust Loaf directly through the declared dependency alias."""
+    make_directory(root.joinpath("src"))?
+    manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    mut edge = '{ loaf = "crates-io/lib_b", path = "../lib_b" }'
+    if array_slot:
+        edge = "[" + edge + "]"
+    write(root.joinpath("loaf.toml"), manifest + f"\n[dependencies]\nlib_b = {edge}\n")?
+    program = "from rust::lib_b import b_value\n\ndef main() -> None:\n    println(b_value())\n"
     write(root.joinpath("src/main.incn"), program)?
     return Ok(io_result(root.resolve())?)
 
