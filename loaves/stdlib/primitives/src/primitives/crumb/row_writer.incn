@@ -5,6 +5,7 @@ from rust::incan_std_primitives::crumb import (
     count_twin_row_write,
     row_envelope as native_row_envelope,
 )
+from rust::std::borrow import ToOwned
 from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.errors import CrumbError
 from crate.primitives.crumb.hashes import start_seal, append_seal
@@ -53,9 +54,8 @@ pub def write_encoded_rows(
         writer.native.description(description[0], description[1])
     for registration in registry.registered():
         writer.native.register(registration.kind, registration.shape == NominalKind.Record)
-    for record in records:
-        writer.native.record(record.key)
-        writer.append_value(record.value)
+    for index in range(len(records)):
+        writer.append_record(records[index])
     bytes_left, elements_left = budget.codec_allowance()
     writer.native.allow(bytes_left, elements_left, budget.depth_allowance())
     result = writer.native.write()
@@ -127,80 +127,93 @@ class RowValueWriter:
 
     pub native: RowWriteRequest
 
-    pub def append_value(mut self, value: Value) -> None:
-        """Append one complete logical value to the native request in pre-order."""
+    pub def append_record(mut self, record: Borrowed[RowRecord]) -> None:
+        """Start the native record and append its borrowed logical value."""
+        self.native.record(record.key)
+        self.append_value(record.value)
+
+    def append_value(mut self, value: Borrowed[Value]) -> None:
+        """Walk the borrowed logical value in pre-order. The native request owns the emitted nodes."""
         match value:
-            Value.NoneValue => self.node(0)
+            Value.NoneValue => self.node(0, b"", b"")
             Value.Some(items) =>
-                self.node(1, count=len(items))
+                self.node(1, b"", b"", count=len(items))
                 self.append_values(items)
-            Value.Boolean(flag) => self.node(2, flag=flag)
-            Value.Integer(IntegerValue.Signed(number)) => self.node(3, signed=number)
-            Value.Integer(IntegerValue.Unsigned(number)) => self.node(4, unsigned=number)
-            Value.Float(width, bits) => self.node(5, number=width, data=bits)
-            Value.Decimal(coefficient, scale) => self.node(6, signed=coefficient, number=scale)
-            Value.Text(text) => self.node(7, text=text)
-            Value.Binary(data) => self.node(8, data=data)
-            Value.Withheld => self.node(9)
+            Value.Boolean(flag) => self.node(2, b"", b"", flag=flag)
+            Value.Integer(IntegerValue.Signed(number)) => self.node(3, b"", b"", signed=number)
+            Value.Integer(IntegerValue.Unsigned(number)) => self.node(4, b"", b"", unsigned=number)
+            Value.Float(width, bits) => self.node(5, bits, b"", number=width)
+            Value.Decimal(coefficient, scale) => self.node(6, b"", b"", signed=coefficient, number=scale)
+            Value.Text(text) => self.node(7, b"", b"", text=text)
+            Value.Binary(data) => self.node(8, data, b"")
+            Value.Withheld => self.node(9, b"", b"")
             Value.List(items) =>
-                self.node(10, count=len(items))
+                self.node(10, b"", b"", count=len(items))
                 self.append_values(items)
             Value.Tuple(items) =>
-                self.node(11, count=len(items))
+                self.node(11, b"", b"", count=len(items))
                 self.append_values(items)
             Value.Set(items) =>
-                self.node(12, count=len(items))
+                self.node(12, b"", b"", count=len(items))
                 self.append_values(items)
             Value.Map(entries) =>
-                self.node(13, count=len(entries))
+                self.node(13, b"", b"", count=len(entries))
                 self.append_entries(entries)
             Value.Record(fields) =>
-                self.node(14, count=len(fields))
+                self.node(14, b"", b"", count=len(fields))
                 self.append_fields(fields)
             Value.Enum(identity, fields) =>
-                self.node(15, count=len(fields), data=identity)
+                self.node(15, identity, b"", count=len(fields))
                 self.append_fields(fields)
             Value.Union(selector, items) =>
-                self.node(16, count=len(items))
+                self.node(16, b"", b"", count=len(items))
                 self.append_selector(selector)
                 self.append_values(items)
-            Value.Reference(target, identity) => self.node(17, data=target, other=identity)
+            Value.Reference(target, identity) => self.node(17, target, identity)
 
-    def append_values(mut self, values: list[Value]) -> None:
+    def append_values(mut self, values: Borrowed[list[Value]]) -> None:
         """Append each value in order, as the items of the container node before them."""
-        for value in values:
-            self.append_value(value)
+        for index in range(len(values)):
+            self.append_value(values[index])
 
-    def append_entries(mut self, entries: list[MapEntry]) -> None:
-        """Append each map entry as its key's value followed by its value's."""
-        for entry in entries:
-            self.append_value(entry.key)
-            self.append_value(entry.value)
+    def append_entries(mut self, entries: Borrowed[list[MapEntry]]) -> None:
+        """Append each borrowed map entry in order."""
+        for index in range(len(entries)):
+            self.append_entry(entries[index])
 
-    def append_fields(mut self, fields: list[ValueField]) -> None:
-        """Append each field as one field node carrying its stored contract, followed by its value."""
-        for field in fields:
-            self.node(18, flag=field.canonical, data=field.identity, text=field.absent.value())
-            self.append_value(field.value)
+    def append_entry(mut self, entry: Borrowed[MapEntry]) -> None:
+        """Append the key before the value from the same borrowed map entry."""
+        self.append_value(entry.key)
+        self.append_value(entry.value)
+
+    def append_fields(mut self, fields: Borrowed[list[ValueField]]) -> None:
+        """Append each borrowed record or enum field in order."""
+        for index in range(len(fields)):
+            self.append_field(fields[index])
+
+    def append_field(mut self, field: Borrowed[ValueField]) -> None:
+        """Append the field's stored contract before its borrowed value."""
+        self.node(18, field.identity, b"", flag=field.canonical, text=field.absent.value())
+        self.append_value(field.value)
 
     def append_selector(mut self, selector: TypeNode) -> None:
         """Append the finite closed selector subset the row value ABI admits."""
         match selector:
-            TypeNode.Scalar(kind) => self.node(19, text=kind.value())
-            TypeNode.Decimal(precision, scale) => self.node(20, number=precision, second=scale)
+            TypeNode.Scalar(kind) => self.node(19, b"", b"", text=kind.value())
+            TypeNode.Decimal(precision, scale) => self.node(20, b"", b"", number=precision, second=scale)
             TypeNode.Container(kind, arguments) =>
-                self.node(21, count=len(arguments), text=kind.value())
+                self.node(21, b"", b"", count=len(arguments), text=kind.value())
                 self.append_selectors(arguments)
             TypeNode.Nominal(kind, _, identity, arguments) =>
                 mut raw: bytes = b""
                 if let Some(known) = identity:
                     raw = known
-                self.node(22, count=len(arguments), data=raw, text=kind.value())
+                self.node(22, raw, b"", count=len(arguments), text=kind.value())
                 self.append_selectors(arguments)
             TypeNode.Reference(arguments) =>
-                self.node(23, count=len(arguments))
+                self.node(23, b"", b"", count=len(arguments))
                 self.append_selectors(arguments)
-            _ => self.node(-1)
+            _ => self.node(-1, b"", b"")
 
     def append_selectors(mut self, selectors: list[TypeNode]) -> None:
         """Append each selector in order, as the arguments of the selector node before them."""
@@ -210,17 +223,17 @@ class RowValueWriter:
     def node(
         mut self,
         code: int,
+        data: Borrowed[bytes],
+        other: Borrowed[bytes],
         count: int = 0,
         flag: bool = false,
         signed: i128 = 0i128,
         unsigned: u128 = 0u128,
         number: int = 0,
         second: int = 0,
-        data: bytes = b"",
-        other: bytes = b"",
         text: str = "",
     ) -> None:
-        """Append one transport node without interpreting it as admission proof."""
+        """Copy the borrowed byte payloads into the transport node owned by the native request."""
         self.native.node(
             code.saturating_resize[i64](),
             count.saturating_resize[i64](),
@@ -229,7 +242,7 @@ class RowValueWriter:
             unsigned,
             number.saturating_resize[i64](),
             second.saturating_resize[i64](),
-            data,
-            other,
+            ToOwned.to_owned(data),
+            ToOwned.to_owned(other),
             text,
         )
