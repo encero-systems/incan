@@ -1,0 +1,205 @@
+"""Name the literal files Rust include macros and path attributes read before a source Loaf is packed."""
+
+const WORD: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+const INCLUDES: FrozenList[str] = ["include_str", "include_bytes", "include"]
+
+
+pub model RustSourceInput:
+    """One named Rust input and the syntax that selects it."""
+
+    pub spelling: str
+    pub syntax: str
+
+
+pub def rust_source_inputs(file: str, data: bytes) -> Result[list[RustSourceInput], str]:
+    """Read direct Rust source references, refusing expressions whose selected files cannot be named here."""
+    source = match data.decode("utf-8", "strict"):
+        Ok(text) => text
+        Err(_) => return Err(f"{file}: a Rust source file must be UTF-8")
+    if "include" not in source and "path" not in source:
+        return Ok([])
+    mut lexer = RustInputLexer.over(source)
+    tokens = lexer.tokens()
+    mut found: list[RustSourceInput] = []
+    mut braces = 0
+    mut attribute = 0
+    for index in range(len(tokens)):
+        token = tokens[index]
+        if token in INCLUDES and token_at(tokens, index + 1) == "!":
+            found.append(include_input(file, tokens, index)?)
+        if attribute > 0 and token == "path" and token_at(tokens, index + 1) == "=":
+            name = literal_path(file, "#[path]", token_at(tokens, index + 2))?
+            if braces > 0:
+                return Err(f"{file}: #[path] names `{name}` in a nested scope whose module directory is not selected")
+            found.append(RustSourceInput(spelling=name, syntax="#[path]"))
+        if token == "{":
+            braces += 1
+        elif token == "}":
+            braces -= 1
+        if token == "[" and (attribute > 0 or token_at(tokens, index - 1) == "#"):
+            attribute += 1
+        elif token == "]" and attribute > 0:
+            attribute -= 1
+    return Ok(found)
+
+
+def include_input(file: str, tokens: list[str], index: int) -> Result[RustSourceInput, str]:
+    """Read a built-in macro invocation whose sole argument is a literal Rust path."""
+    macro = tokens[index] + "!"
+    opening = token_at(tokens, index + 2)
+    close = match opening:
+        "(" => ")"
+        "[" => "]"
+        "{" => "}"
+        _ => return Err(f"{file}: cannot select the source of {macro} without a delimited literal path")
+    name = literal_path(file, macro, token_at(tokens, index + 3))?
+    mut end = index + 4
+    if token_at(tokens, end) == ",":
+        end += 1
+    if token_at(tokens, end) != close:
+        return Err(f"{file}: {macro} cannot select `{name}` with additional macro tokens")
+    return Ok(RustSourceInput(spelling=name, syntax=macro))
+
+
+def literal_path(file: str, syntax: str, token: str) -> Result[str, str]:
+    """Require one plain or raw string as an archive path, with no expansion or host-dependent escapes."""
+    if not token.startswith('"'):
+        return Err(f"{file}: {syntax} requires a literal source path for the Loaf archive, found `{token}`")
+    name = token[1:]
+    if name == "" or "\\" in name or name.startswith("/"):
+        return Err(f"{file}: {syntax} names `{name}`, which is not a portable relative source path")
+    return Ok(name)
+
+
+def token_at(tokens: Borrowed[list[str]], index: int) -> str:
+    """Return the token at an index or an empty sentinel at either boundary."""
+    if index < 0 or index >= len(tokens):
+        return ""
+    return tokens[index]
+
+
+class RustInputLexer:
+    """Skip Rust comments and unrelated literals while retaining tokens that can name a source file."""
+
+    characters: list[str]
+    offset: int = 0
+
+    @staticmethod
+    pub def over(source: str) -> RustInputLexer:
+        """Position the cursor before the first character."""
+        return RustInputLexer(characters=[character for character in source])
+
+    pub def tokens(mut self) -> list[str]:
+        """Collect tokens with comments and whitespace removed and string tokens marked by a leading quote."""
+        mut tokens: list[str] = []
+        while self.offset < len(self.characters):
+            token = self.next()
+            if token != "":
+                tokens.append(token)
+        return tokens
+
+    def next(mut self) -> str:
+        """Read one identifier, punctuation token, or literal, or skip trivia."""
+        char = self.peek(0)
+        if char in " \t\r\n":
+            self.offset += 1
+            return ""
+        if char == "/" and self.peek(1) == "/":
+            while self.peek(0) not in ["", "\n"]:
+                self.offset += 1
+            return ""
+        if char == "/" and self.peek(1) == "*":
+            self.block_comment()
+            return ""
+        if char in WORD:
+            return self.word()
+        if char == '"':
+            return self.string(0, false)
+        if char == "'":
+            self.character()
+            return "'"
+        self.offset += 1
+        return char
+
+    def peek(self, ahead: int) -> str:
+        """Return the character ahead or an empty sentinel at the end of the source."""
+        index = self.offset + ahead
+        if index < len(self.characters):
+            return self.characters[index]
+        return ""
+
+    def word(mut self) -> str:
+        """Read a word, or consume the literal whose Rust prefix the word represents."""
+        mut start = self.offset.clone()
+        while self.peek(0) != "" and self.peek(0) in WORD:
+            self.offset += 1
+        word = "".join(self.characters[start:self.offset])
+        if word in ["r", "br", "cr"]:
+            mut hashes = 0
+            while self.peek(hashes) == "#":
+                hashes += 1
+            if self.peek(hashes) == '"':
+                self.offset += hashes
+                value = self.string(hashes, true)
+                if word == "r":
+                    return value
+                return "prefixed literal"
+            if word == "r" and hashes == 1 and self.peek(1) != "" and self.peek(1) in WORD:
+                self.offset += 1
+                start = self.offset.clone()
+                while self.peek(0) != "" and self.peek(0) in WORD:
+                    self.offset += 1
+                return "".join(self.characters[start:self.offset])
+        if word in ["b", "c"] and self.peek(0) == '"':
+            _ = self.string(0, false)
+            return "prefixed literal"
+        return word
+
+    def string(mut self, hashes: int, raw: bool) -> str:
+        """Consume a string without interpreting its escapes, keeping its spelling for path validation."""
+        self.offset += 1
+        start = self.offset.clone()
+        while self.peek(0) != "":
+            if self.peek(0) == '"' and self.closes_string(hashes):
+                end = self.offset.clone()
+                self.offset += 1 + hashes
+                return '"' + "".join(self.characters[start:end])
+            if not raw and self.peek(0) == "\\" and self.peek(1) != "":
+                self.offset += 1
+            self.offset += 1
+        return "unterminated literal"
+
+    def closes_string(self, hashes: int) -> bool:
+        """Whether the quote at the cursor is followed by all required raw-string hashes."""
+        for ahead in range(1, hashes + 1):
+            if self.peek(ahead) != "#":
+                return false
+        return true
+
+    def character(mut self) -> None:
+        """Skip a character literal without consuming a lifetime or loop label."""
+        if self.peek(1) == "\\":
+            self.offset += 3
+            while self.peek(0) not in ["", "'", "\n"]:
+                self.offset += 1
+            if self.peek(0) == "'":
+                self.offset += 1
+        elif self.peek(2) == "'":
+            self.offset += 3
+        else:
+            self.offset += 1
+
+    def block_comment(mut self) -> None:
+        """Skip a block comment, including nested Rust block comments."""
+        self.offset += 2
+        mut depth = 1
+        while depth > 0 and self.peek(0) != "":
+            pair = self.peek(0) + self.peek(1)
+            if pair == "/*":
+                depth += 1
+                self.offset += 2
+            elif pair == "*/":
+                depth -= 1
+                self.offset += 2
+            else:
+                self.offset += 1

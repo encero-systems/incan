@@ -123,8 +123,8 @@ pub def test_a_workspace_members_edit_reaches_its_consumer_at_once() -> Result[N
 
 pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None, str]:
     """
-    A Rust part that reads a file outside its `.rs` tree fails its build from the admitted copy, and the failure names
-    that file relative to the Loaf as one the Loaf's facets do not select, not only rustc's path into the Bakery.
+    A Rust part selects its literal include outside the `.rs` tree before packing, so the first consumer build
+    reads the admitted file even after the original Loaf directory disappears.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -132,15 +132,15 @@ pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None,
     leaf(root.joinpath("leaf"), "7")?
     make_directory(root.joinpath("leaf/data"))?
     write(root.joinpath("leaf/data/value.txt"), "7\n")?
-    reading = "pub fn native_value() -> i64 {\n    include_str!(\"../../data/value.txt\").trim().parse().unwrap()\n}\n"
+    reading = (
+        'pub fn native_value() -> i64 {\n'
+        + '    i64::from(include_str!("../../data/value.txt").as_bytes()[0]) - i64::from(b\'0\')\n}\n'
+    )
     write(root.joinpath("leaf/rust/src/lib.rs"), reading)?
     app = consumer(root.joinpath("app"), "../leaf")?
-    match run(binary(), ["run", "src/main.incn"], app, store):
-        Ok(_) => return Err("a Rust read outside the selected sources built from the admitted copy")
-        Err(refusal) =>
-            physical = io_result(root.joinpath("leaf").resolve())?
-            named = f"`data/value.txt` is not among the sources the facets of the local Loaf at {physical.0} select"
-            assert named in refusal, refusal
+    _ = run(oven(), ["lock"], app, store)?
+    _ = io_result(root.joinpath("leaf").rename(root.joinpath("gone")))?
+    assert built(app, store)?.value == "7", "the admitted copy did not supply the literal Rust include"
     return stop_example_engine(binary(), store)
 
 

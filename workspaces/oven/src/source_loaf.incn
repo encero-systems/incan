@@ -7,9 +7,11 @@ from std.hash import sha256
 from std.io import BytesIO, Endian, IoError, _BytesIO
 from pub::incan_platform.path_components import names_no_entry
 from files import make_directory
-from intake import read_project
+from intake import read_manifest_snapshot
+from loaf_sources import loaf_sources, selection_of
 from lock_format import OvenLock, lock_text, published_lock, read_lock, read_lock_text
 from publication import publish_binary
+from source_tree_entries import source_entry
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
@@ -38,28 +40,42 @@ pub def create_source_loaf(
     """
     Publish selected source files with the project's own resolved lock inside the archive digest:
 
-    1. Validate and read the caller-selected publish facet inside the project boundary.
+    1. Read the manifest's archive members for publication, or the upstream package's explicit members for adoption.
     2. Carry only the selected member's reachable lock slice, unless the source Loaf is adopted.
     3. Encode and atomically publish canonical archive bytes, then return their checked view.
     """
-    # 1. Read only canonical selected files that remain inside the project.
-    local = intake_result(read_project(project))?
+    # 1. Authored publication and local admission use the same facet selection. Adoption carries the upstream files.
+    root = io_result(project.resolve())?
+    snapshot = intake_result(read_manifest_snapshot(root))?
+    selection = selection_of(root, snapshot)?
     mut contents: Dict[str, bytes] = {}
+    if not adopted:
+        for entry in loaf_sources(selection, snapshot.evidence.raw_bytes)?:
+            contents[entry.path] = entry.data
+    mut manifest_selected = not adopted
+    mut requested: set[str] = set()
     for relative in selected:
         validate_member(relative)?
         if relative == PUBLISHED_LOCK:
             return Err(f"{PUBLISHED_LOCK} is generated from the selected Loaf's resolved closure")
-        if relative in contents:
+        if relative in requested:
             return Err(f"source Loaf selects `{relative}` more than once")
-        source = checked_source(project, relative)?
-        contents[relative] = source.read_bytes().map_err((error) => f"{source.0}: {error.message()}")?
-    if "loaf.toml" not in contents:
+        if adopted:
+            if relative == MANIFEST:
+                contents[relative] = snapshot.evidence.raw_bytes
+                manifest_selected = true
+            else:
+                contents[relative] = adopted_member(root, relative)?
+        elif relative not in contents:
+            return Err(f"{relative}: the Loaf manifest's facets cannot select this requested source archive member")
+        requested.add(relative)
+    if not manifest_selected:
         return Err(f"source Loaf must contain {MANIFEST}")
 
     # 2. Add the selected member's exact resolved closure when publication owns that lock.
     if not adopted:
         complete = read_lock(workspace_lock)?
-        carried = published_lock(complete, local.intent.name, local.intent.version)?
+        carried = published_lock(complete, selection.intent.name, selection.intent.version)?
         contents["oven.lock"] = lock_text(carried)?.encode("utf-8")
 
     # 3. Publish canonical bytes and decode the same bytes returned to the caller.
@@ -70,6 +86,14 @@ pub def create_source_loaf(
     return decode_archive(archive, digest, output.0)
 
 
+def adopted_member(root: Path, relative: str) -> Result[bytes, str]:
+    """Carry an explicit upstream file, including inert manifests and build scripts, inside the package boundary."""
+    path = io_result(root.joinpath(relative).resolve())?
+    if not path.0.startswith(root.0 + "/"):
+        return Err(f"source-Loaf member `{relative}` leaves project {root.0}")
+    return Ok(source_entry(path.0, relative)?.data)
+
+
 pub def read_source_loaf(path: Path, expected_digest: str) -> Result[SourceLoaf, str]:
     """Verify the complete archive digest before exposing its manifest or optional published lock."""
     archive = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
@@ -77,17 +101,6 @@ pub def read_source_loaf(path: Path, expected_digest: str) -> Result[SourceLoaf,
     if actual != expected_digest:
         return Err(f"{path.0}: source-Loaf digest is {actual}, expected {expected_digest}")
     return decode_archive(archive, actual, path.0)
-
-
-def checked_source(project: Path, relative: str) -> Result[Path, str]:
-    """Resolve one selected member and refuse symlink or traversal escapes from the project boundary."""
-    root = project.resolve().map_err((error) => f"{project.0}: {error.message()}")?
-    source = project.joinpath(relative).resolve().map_err((error) => f"{project.0}/{relative}: {error.message()}")?
-    if source.0 != root.0 and not source.0.startswith(root.0 + "/"):
-        return Err(f"source-Loaf member `{relative}` leaves project {root.0}")
-    if not source.is_file():
-        return Err(f"source-Loaf member `{relative}` is not a regular file")
-    return Ok(source)
 
 
 def validate_member(relative: str) -> Result[None, str]:

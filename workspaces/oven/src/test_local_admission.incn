@@ -249,8 +249,12 @@ pub def test_the_archive_holds_what_the_build_routines_name() -> Result[None, st
         "README.md",
         "csrc/m.c",
         "csrc/n.c",
+        "data/bytes.bin",
+        "data/message.txt",
         "include/m.h",
+        "include/readme.txt",
         "include/sub/deep.h",
+        "include/sub/definitions.inc",
         "loaf.toml",
         "src/inner.rs",
         "src/lib.incn",
@@ -270,6 +274,19 @@ pub def test_the_archive_holds_what_the_build_routines_name() -> Result[None, st
     named.extend(expanded("mixed", root.0, "csrc/*.c")?)
     for path in named:
         assert path in selected, f"{path} is named by a build routine but not archived"
+    write(root.joinpath("src/lib.rs"), '#[path = "../extra/path_module.rs"] mod extra;\n')?
+    match loaf_entries(root):
+        Ok(_) => return Err("a Rust path module outside the selected source tree was admitted")
+        Err(reason) => assert "extra/path_module.rs" in reason and "outside the selected source tree" in reason, reason
+    write(root.joinpath("src/lib.rs"), 'const TEXT: &str = include_str!("../../outside.txt");\n')?
+    write(root.parent().joinpath("outside.txt"), "file outside the Loaf")?
+    match loaf_entries(root):
+        Ok(_) => return Err("a Rust include outside the Loaf was admitted")
+        Err(reason) => assert "outside.txt" in reason and "outside the Loaf" in reason, reason
+    write(root.joinpath("src/lib.rs"), 'const TEXT: &str = include_str!(concat!("../data/", "message.txt"));\n')?
+    match loaf_entries(root):
+        Ok(_) => return Err("a computed Rust include was admitted")
+        Err(reason) => assert "src/lib.rs" in reason and "literal" in reason, reason
     return Ok(None)
 
 
@@ -420,7 +437,7 @@ def library_loaf(root: Path, name: str, dependencies: str) -> Result[None, str]:
 
 def mixed(root: Path) -> Result[Path, str]:
     """A Loaf with Incan, Rust and C parts, and files beside them that none of its facets select."""
-    for directory in ["src/node_modules", "csrc", "include/sub", "docs", "target", ".hidden"]:
+    for directory in ["src/node_modules", "csrc", "data", "extra", "include/sub", "docs", "target", ".hidden"]:
         make_directory(root.joinpath(directory))?
     manifest = "[project]\nname = \"mixed\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"mixed_rs\"\ntype = \"lib\"\n"
     clove = "\n[c]\nlibrary = \"m\"\npublic-headers = [\"include/m.h\"]\ninclude = [\"include\"]\n\n"
@@ -428,15 +445,25 @@ def mixed(root: Path) -> Result[Path, str]:
     for path, text in [
         ("src/lib.incn", library("1")),
         ("src/util.incn", library("2")),
-        ("src/lib.rs", "mod inner;\n"),
+        (
+            "src/lib.rs",
+            '#[path = "inner.rs"] mod inner;\n'
+            + 'const TEXT: &str = include_str! /* input */ (\n r#"../data/message.txt"#,\n);\n'
+            + 'const DATA: &[u8] = include_bytes!["../data/bytes.bin"];\n'
+            + '// include_str!("../data/ignored");\n',
+        ),
         ("src/inner.rs", "pub fn inner() {}\n"),
+        ("extra/path_module.rs", "pub fn extra() {}\n"),
+        ("data/message.txt", "included text\n"),
+        ("data/bytes.bin", "included bytes\n"),
         ("csrc/m.c", "int m(void) { return 1; }\n"),
         ("csrc/n.c", "int n(void) { return 2; }\n"),
         ("include/m.h", "int m(void);\n"),
         ("include/sub/deep.h", "int n(void);\n"),
+        ("include/sub/definitions.inc", "#define VALUE 1\n"),
         ("README.md", "# mixed\n"),
         ("csrc/notes.txt", "not a source\n"),
-        ("include/readme.txt", "not a header\n"),
+        ("include/readme.txt", "the compiler can include a file with any suffix\n"),
         ("docs/notes.md", "notes\n"),
         ("src/node_modules/vendored.incn", library("3")),
         ("target/out.txt", "build output\n"),
