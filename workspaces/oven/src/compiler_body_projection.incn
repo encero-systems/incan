@@ -18,12 +18,13 @@ from compiler_source_projection import (
     SourceProjection,
     SourceProjectionRecord,
     compiled_owner_source,
+    declaration_position_records,
     project_source,
 )
 from compiler_projection_cache import (
     cached_editable_dependency_header_record,
     cached_editable_dependency_signature_record,
-    cached_editable_dependency_span_record,
+    cached_editable_dependency_span_records,
     cached_project_signature_record,
     project_dependency_module,
 )
@@ -216,11 +217,11 @@ pub def dependency_read_keys(
         None => return Ok([project_declaration_slot(origin, dependency.module, dependency.name, dependency.identity)])
 
 
-pub def dependency_span_key(
+pub def dependency_span_keys(
     projections: Borrowed[Dict[str, SourceProjection]],
     dependency: CompiledBodyDependencyRead,
     editable_packages: list[str],
-) -> Result[Option[RecordKey], str]:
+) -> Result[list[RecordKey], str]:
     """
     A checked body names an editable dependency's declaration by its span, so it reads that declaration's span record: an
     edit that moves the declaration or changes its length rechecks the body, and any other edit in the Loaf does not.
@@ -228,19 +229,29 @@ pub def dependency_span_key(
     match dependency.package:
         Some(package) =>
             if package in editable_packages:
-                return Ok(
-                    Some(
-                        cached_editable_dependency_span_record(
-                            projections,
-                            package,
-                            dependency.module,
-                            dependency.name,
-                            dependency.identity,
-                        )?.key,
-                    ),
-                )
-            return Ok(None)
-        None => return Ok(None)
+                records = cached_editable_dependency_span_records(
+                    projections, package, dependency.module, dependency.name, dependency.identity,
+                )?
+                return Ok([record.key for record in records])
+            return Ok([])
+        None => return Ok([])
+
+
+pub def project_declaration_span_records(
+    projections: Borrowed[Dict[str, SourceProjection]],
+    project_sources: Borrowed[Dict[str, str]],
+    dependency: CompiledBodyDependencyRead,
+) -> Result[list[SourceProjectionRecord], str]:
+    """Resolve a positioned project use through the same projected owner as its checked dependency."""
+    module = project_dependency_module(project_sources, dependency.module)?
+    return declaration_position_records(projections[module], module, dependency.name, dependency.identity)
+
+
+pub model ProjectDeclarationSpans:
+    """The project declaration locators each executable owner and its namespace retain."""
+
+    pub owners: Dict[str, list[RecordKey]] = {}
+    pub modules: Dict[str, list[RecordKey]] = {}
 
 
 pub def dependency_interface_keys(
@@ -293,6 +304,7 @@ pub def namespace_dependency_reads(
     cutoff: EditCutoff,
     mut local_receipts: BorrowedMut[PublicationLocalReceipts],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
+    mut declaration_spans: Dict[str, list[RecordKey]],
 ) -> Result[NamespaceDependencyReads, str]:
     """
     Gather the imports a namespace's Body IR uses. A rechecked module can include restored owners: their selected
@@ -300,53 +312,69 @@ pub def namespace_dependency_reads(
     Preserve the existing positioned-span projection for the selected bodies. A fallback owner's body is held by its
     namespace alone, so the namespace reads what that body names as it reads what a checked owner's body names.
     """
-    mut modules: Dict[str, list[RecordKey]] = {}
+    mut modules = declaration_spans
     mut prior_values: Dict[str, bytes] = {}
-    if len(editable_packages) == 0 and len(provider_shapes.values) == 0 and len(provider_shapes.uncaptured) == 0:
-        return Ok(NamespaceDependencyReads())
-    mut named: list[tuple[str, list[CompiledBodyDependencyRead]]] = []
-    for value in values:
-        named.append((value.module, value.dependency_reads))
-    for fallback in fallbacks:
-        named.append((fallback.module, fallback.dependency_reads))
-    for module, reads in named:
-        for dependency in reads:
-            if let Some(key) = dependency_span_key(projections, dependency, editable_packages)?:
-                add_namespace_read(modules, module, key)
-            for key in dependency_interface_keys(projections, dependency, editable_packages)?:
-                add_namespace_read(modules, module, key)
-            if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
-                add_namespace_read(modules, module, key)
+    external = len(editable_packages) > 0 or len(provider_shapes.values) > 0 or len(provider_shapes.uncaptured) > 0
+    if external:
+        mut named: list[tuple[str, list[CompiledBodyDependencyRead]]] = []
+        for value in values:
+            named.append((value.module, value.dependency_reads))
+        for fallback in fallbacks:
+            named.append((fallback.module, fallback.dependency_reads))
+        for module, reads in named:
+            for dependency in reads:
+                for key in dependency_span_keys(projections, dependency, editable_packages)?:
+                    add_namespace_read(modules, module, key)
+                for key in dependency_interface_keys(projections, dependency, editable_packages)?:
+                    add_namespace_read(modules, module, key)
+                if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
+                    add_namespace_read(modules, module, key)
     if len(retained) == 0:
         return Ok(NamespaceDependencyReads(modules=modules, retained=prior_values))
     if let Some(prior) = selected:
         reader = prepare_executable_owner_reader()?
         for record in retained:
-            if len(record.body_ir) == 0:
+            if len(record.body_ir) == 0 or (not external and len(record.project_declaration_spans) == 0):
+                continue
+            metadata = typed_owner_metadata(reader, record.body_ir)?
+            if metadata.identity != record.identity:
+                return Err("retained Body IR disagrees with its graph owner")
+            let module: Borrowed[str] = metadata.source
+            for key in record.project_declaration_spans:
+                add_retained_namespace_read(prior, modules, prior_values, module, key)?
+            if not external:
                 continue
             local_key = body_key("local", origin, record.identity, "checked", root(record.local)?)
             local = match local_receipts.for_spans(prior, local_key, cutoff)?:
                 Some(found) => found
                 None => continue
-            metadata = typed_owner_metadata(reader, record.body_ir)?
-            if metadata.identity != record.identity:
-                return Err("retained Body IR disagrees with its graph owner")
-            let module: Borrowed[str] = metadata.source
             for witness in local.as_ref().witnesses:
                 if let ReadWitness.Found(found, _) = witness:
                     key = found.request.key
-                    if key.family == "owner-span" or (key.origin != origin and key.family in interface_families()):
-                        slot = encode_record_key(key)?
-                        match store_result(get(prior, slot))?:
-                            Some(stored) => prior_values[slot] = stored
-                            None => return Err(f"a retained owner's dependency {key.family} is absent")
-                        add_namespace_read(modules, module, key)
+                    if key.family == SourceFamily.OwnerSpan.value() or (
+                        key.origin != origin and key.family in interface_families()
+                    ):
+                        add_retained_namespace_read(prior, modules, prior_values, module, key)?
                     elif key.family == SourceFamily.ProviderCallShape.value() and record.identity in restored_owners:
                         slot = encode_record_key(key)?
                         if slot not in provider_shapes.values:
                             return Err("a retained owner's provider shape is outside the selected request: " + slot)
                         add_namespace_read(modules, module, key)
     return Ok(NamespaceDependencyReads(modules=modules, retained=prior_values))
+
+
+def add_retained_namespace_read(
+    prior: Snapshot, mut modules: Dict[str, list[RecordKey]], mut values: Dict[str, bytes],
+    module: str, key: RecordKey,
+) -> Result[None, str]:
+    """Carry one already-selected dependency value for every retained reader that names it."""
+    slot = encode_record_key(key)?
+    if slot not in values:
+        match store_result(get(prior, slot))?:
+            Some(stored) => values[slot] = stored
+            None => return Err(f"a retained owner's dependency {key.family} is absent")
+    add_namespace_read(modules, module, key)
+    return Ok(None)
 
 
 def interface_families() -> list[str]:
