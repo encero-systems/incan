@@ -1,0 +1,77 @@
+# behavior: Checked restrictions cross an await, are inherited by spawned tasks, never widen, and end with dispatch.
+# cli-commands:
+#   run src/main.incn --mode observe
+#   run src/main.incn --mode permissive
+# expect-stdout:
+#   restrictions held
+# expect-stderr-contains:
+#   host.clock.read
+# expect-exit: 0
+
+from pub::publishers import process, request, invoke_model, invoke_tool
+from std.async import spawn, yield_now
+from std.runtime import CapabilityDenied, Restriction, host
+from std.datetime.runtime import SystemTime
+from std.uuid import UUID
+
+
+async def inspect_children() -> bool:
+    """Suspend, then verify the inherited tool limit at the actual provider operation."""
+    await yield_now()
+    indirect = invoke_tool
+    assert indirect("selected").is_ok()
+    assert indirect("outside").is_err()
+    return invoke_tool("selected").is_ok() and invoke_tool("outside").is_err()
+
+
+async def restricted_tool() -> bool:
+    """Check both ordinary inheritance and an attempted widening at a nested spawn."""
+    inherited = spawn(inspect_children())
+    match await inherited:
+        Ok(true) => pass
+        _ => return false
+    wider = spawn(inspect_children(), caps=Restriction(host.tool.invoke))
+    match await wider:
+        Ok(value) => return value
+        Err(_) => return false
+
+
+async def other_providers() -> bool:
+    """Invoke the selected model and refuse the other checked host fixture operations."""
+    assert invoke_model("selected").is_ok()
+    assert invoke_model("outside").is_err()
+    assert process("fixture").is_err()
+    return request("fixture.invalid", "GET").is_err()
+
+
+async def read_clock() -> int:
+    """Return typed UUID refusals, then let a direct clock denial stop the task."""
+    for result in [UUID.v1(), UUID.v6(), UUID.v7()]:
+        match result:
+            Err(CapabilityDenied(denied)) =>
+                assert denied.capability == "host.clock.read"
+            _ => return 0
+    return SystemTime.now().unix_nanoseconds()
+
+
+async def main() -> Result[None, str]:
+    """Assert that authority is restored when the restricted dispatcher returns."""
+    child = spawn(restricted_tool(), caps=Restriction(host.tool.invoke, name="selected"))
+    match await child:
+        Ok(true) => pass
+        _ => return Err("tool restriction did not follow the task")
+    model_task = spawn(other_providers(), caps=Restriction(host.model.invoke, name="selected"))
+    match await model_task:
+        Ok(true) => pass
+        _ => return Err("the provider restrictions did not apply")
+    assert invoke_tool("outside").is_ok()
+    assert process("fixture").is_ok()
+    assert request("fixture.invalid", "GET").is_ok()
+    clock = spawn(read_clock(), caps=Restriction(host.random))
+    match await clock:
+        Err(error) => assert error.is_panic()
+        Ok(_) => return Err("ungranted clock read did not stop the task")
+    assert SystemTime.now().unix_nanoseconds() > 0
+    assert UUID.v4().is_ok()
+    println("restrictions held")
+    return Ok(None)

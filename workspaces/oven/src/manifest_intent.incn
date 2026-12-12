@@ -23,6 +23,7 @@ from manifest_fields import allowed, flag, required, requirement
 from manifest_dependencies import parse_dependencies, parse_providers
 from manifest_environments import parse_environment_dependencies
 from manifest_features import parse_features
+from manifest_authority import parse_authority
 from manifest_tables import (
     incan_source_root,
     parse_c_headers,
@@ -265,5 +266,6 @@ def intent_from_document(
             toolchain_access=access,
             rust_lints=declared_lints(root, manifest)?,
             providers=parse_providers(root, manifest)?,
+            authority=parse_authority(root, manifest)?,
         ),
     )

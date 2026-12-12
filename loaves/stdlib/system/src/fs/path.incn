@@ -1,4 +1,4 @@
-from rust::std::env import current_dir, var as env_var
+from rust::std::env import var as env_var
 from rust::std::fs import (
     File as RustFile,
     FileTimes,
@@ -22,6 +22,7 @@ from rust::std::fs import (
 from rust::std::os::unix::fs import MetadataExt, symlink
 from rust::std::path import Path as RustPath
 from rust::std::time import SystemTime
+from rust::incan_std_primitives::errors import raise_value_error
 pub from std.fs.file import File
 from std.fs.file import _decode_text, _encode_text, _open_file, _validate_open_options
 pub from crate.fs.glob import matches
@@ -35,7 +36,8 @@ pub from crate.fs.locking import (
 from std.fs.mapping import MappedFile, map_read as map_file_read
 pub from std.fs.metadata import DirEntry, PathStat, DiskUsage
 pub from std.io import IoError
-from std.primitives.fs.path import PrimitivePath, filesystem_capacity
+from std.runtime import CapabilityDenied, host
+from std.primitives.fs.path import PrimitivePath, current_directory, filesystem_capacity
 
 
 @derive(Clone, Eq, Hash, Display)
@@ -218,9 +220,9 @@ pub type Path = newtype str:
 
         Returns:
             The file contents as `bytes`, or `Err(IoError)` if the read fails.
+            A denied read stops the current task. Use `read_file` to handle the denial as a value.
         """
-        file = self.open("rb").map_err((error) => _as_operation(error, "read"))?
-        return file.read_bytes(-1)
+        return _file_result(self.0, read_file(self))
 
     pub def write_bytes(self, data: bytes) -> Result[None, IoError]:
         """
@@ -231,10 +233,9 @@ pub type Path = newtype str:
 
         Returns:
             `Ok(None)` after writing all bytes, or `Err(IoError)` if the host rejects the write.
+            A denied write stops the current task. Use `write_file` to handle the denial as a value.
         """
-        file = self.open("wb").map_err((error) => _as_operation(error, "write"))?
-        _ = file.write_bytes(data)?
-        return Ok(None)
+        return _file_result(self.0, write_file(self, data))
 
     pub def read_text(self, encoding: str, errors: str) -> Result[str, IoError]:
         """
@@ -666,9 +667,10 @@ pub type Path = newtype str:
         Returns:
             The canonical path after resolving symlinks, or `Err(IoError)` if the path does not exist or cannot be read.
         """
-        match RustPath.new(self.0).canonicalize():
-            Ok(path) => return Ok(Path(path.to_string_lossy().into_owned()))
-            Err(err) => return Err(_io_error(self, "resolve", err))
+        if self.0 == "" or RustPath.new(self.0).is_absolute():
+            return _canonicalize_path(self.0, self)
+        absolute = self.absolute()?
+        return _canonicalize_path(absolute.0, self)
 
     pub def absolute(self) -> Result[Path, IoError]:
         """
@@ -679,7 +681,7 @@ pub type Path = newtype str:
         """
         if RustPath.new(self.0).is_absolute():
             return Ok(Path(self.0))
-        match current_dir():
+        match current_directory():
             Ok(cwd) => return Ok(Path(cwd.join(self.0).to_string_lossy().into_owned()))
             Err(err) => return Err(_io_error(self, "resolve", err))
 
@@ -871,7 +873,7 @@ pub type Path = newtype str:
         Returns:
             The process current directory as a `Path`, or `Err(IoError)` if the host cannot provide it.
         """
-        match current_dir():
+        match current_directory():
             Ok(path) => return Ok(Path(path.to_string_lossy().into_owned()))
             Err(err) => return Err(_io_error(Path("."), "current directory", err))
 
@@ -1059,6 +1061,73 @@ pub def _fs_error(path: Path, operation: str, kind: str, detail: str) -> IoError
     return IoError(kind=kind, detail=detail, operation=operation, position=-1, path=Some(path.0))
 
 
-def _as_operation(error: IoError, operation: str) -> IoError:
-    """The same failure, named by the operation the caller attempted rather than the step that refused it."""
+pub def read_file(path: Path) -> Result[bytes, Union[IoError, CapabilityDenied]]:
+    """Read file contents under the scoped grant for the physical path."""
+    selected = _file_operation_path(path).map_err((error) => _as_operation(error, "read"))?
+    return _read_at(selected.0)
+
+
+pub def write_file(path: Path, data: bytes) -> Result[None, Union[IoError, CapabilityDenied]]:
+    """Create or replace file contents under the scoped grant for the physical path."""
+    selected = _file_operation_path(path).map_err((error) => _as_operation(error, "write"))?
+    return _write_at(selected.0, data)
+
+
+def _canonicalize_path(source: str, authored: Path) -> Result[Path, IoError]:
+    """Resolve symlinks in a physical path while reporting failure against the authored path."""
+    match RustPath.new(source).canonicalize():
+        Ok(path) => return Ok(Path(path.to_string_lossy().into_owned()))
+        Err(error) => return Err(_io_error(authored, "resolve", error))
+
+
+def _file_operation_path(path: Path) -> Result[Path, IoError]:
+    """Resolve existing targets and select a missing file only beneath its resolved physical parent."""
+    if path.0 == "":
+        return path.resolve()
+    absolute = path.absolute()?
+    match absolute.resolve():
+        Ok(selected) => return Ok(selected)
+        Err(error) =>
+            if error.kind != "not_found" or absolute.is_symlink() or absolute.name() == "":
+                return Err(error)
+    parent = absolute.parent().resolve()?
+    return Ok(parent.joinpath(absolute.name()))
+
+
+@provider_operation(host.fs.read)
+def _read_at(path: str) -> Result[bytes, Union[IoError, CapabilityDenied]]:
+    """Read the physical path selected by the checked provider call."""
+    file = Path(path).open("rb").map_err((error) => _as_operation(error, "read"))?
+    return file.read_bytes(-1).map_err((error) => _as_operation(error, "read"))
+
+
+@provider_operation(host.fs.write)
+def _write_at(path: str, data: bytes) -> Result[None, Union[IoError, CapabilityDenied]]:
+    """Write bytes to the physical path selected by the checked provider call."""
+    file = Path(path).open("wb").map_err((error) => _as_operation(error, "write"))?
+    _ = file.write_bytes(data).map_err((error) => _as_operation(error, "write"))?
+    return Ok(None)
+
+
+def _file_result[T](path: str, result: Result[T, Union[IoError, CapabilityDenied]]) -> Result[T, IoError]:
+    """Retain ordinary I/O errors at convenience methods and stop a task on provider denial."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) =>
+            match error:
+                IoError(io) =>
+                    return Err(
+                        IoError(
+                            kind=io.kind,
+                            detail=io.detail,
+                            operation=io.operation,
+                            position=io.position,
+                            path=Some(path),
+                        ),
+                    )
+                CapabilityDenied(denied) => return raise_value_error(denied.message())
+
+
+def _as_operation(error: IoError, operation: str) -> Union[IoError, CapabilityDenied]:
+    """Carry an I/O failure in the provider's error type with the operation the caller attempted."""
     return IoError(kind=error.kind, detail=error.detail, operation=operation, position=error.position, path=error.path)

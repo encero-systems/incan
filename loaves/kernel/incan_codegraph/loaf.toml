@@ -23,3 +23,7 @@ inputs = [
     "src/artifact/fixtures/icu_normalizer_data.layout8.incngraph",
     "src/artifact/fixtures/icu_normalizer_data.layout8.jsonl",
 ]
+
+# The origins test writes and reopens graph files in the test temporary directory.
+[tool.incan.authority.environments.test]
+allow = ["host.fs.read", "host.fs.write", "host.env.read"]
