@@ -1,6 +1,7 @@
 # behavior: the public std.uuid surface checks
 # expect-accepted:
 
+from std.runtime import CapabilityDenied
 from std.uuid import (
     MAX,
     NAMESPACE_DNS,
@@ -15,7 +16,7 @@ from std.uuid import (
 )
 
 
-def exercise_uuid() -> Result[None, UuidError]:
+def exercise_uuid() -> Result[None, Union[UuidError, CapabilityDenied]]:
     parsed = UUID.parse("550e8400-e29b-41d4-a716-446655440000")?
     assert parsed.canonical()? == "550e8400-e29b-41d4-a716-446655440000"
     assert parsed.variant()? == UuidVariant.Rfc9562
@@ -119,5 +120,7 @@ def test_std_uuid_surface() -> None:
     match exercise_uuid():
         Ok(_) =>
             assert true
-        Err(err) =>
-            assert false, err.message()
+        Err(UuidError(error)) =>
+            assert false, error.message()
+        Err(CapabilityDenied(denied)) =>
+            assert false, denied.message()

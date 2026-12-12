@@ -10,7 +10,7 @@ use super::GraphArtifactError;
 use crate::CodegraphRecord;
 
 /// Map declarations from compiler-proven span-free identities and make every other local linkage opaque. File and
-/// call occurrence IDs remain export-local; their source anchors live separately in Loaf-relative span fields.
+/// call occurrence IDs remain export-local. An ID containing an absolute producer root is rewritten for portability.
 pub(super) fn identities(
     records: &[CodegraphRecord],
     root: &Path,
@@ -28,6 +28,7 @@ pub(super) fn identities(
             _ => None,
         })
         .unwrap_or_default();
+    let physical_root = root.is_absolute().then(|| root.to_string_lossy());
     let mut result = BTreeMap::new();
     for record in records {
         let value = serde_json::to_value(record)?;
@@ -40,12 +41,12 @@ pub(super) fn identities(
             {
                 serde_json::to_vec(&declaration.stable_identity)?
             }
-            _ if id.contains(root.to_string_lossy().as_ref()) => {
-                id.replace(root.to_string_lossy().as_ref(), "@loaf").into_bytes()
-            }
             _ => {
-                result.insert(id.to_owned(), id.to_owned());
-                continue;
+                let Some(root) = physical_root.as_deref().filter(|root| id.contains(*root)) else {
+                    result.insert(id.to_owned(), id.to_owned());
+                    continue;
+                };
+                id.replace(root, "@loaf").into_bytes()
             }
         };
         let mut digest = Sha256::new();

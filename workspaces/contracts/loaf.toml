@@ -8,3 +8,7 @@ main = "src/main.incn"
 
 [envs.test.dependencies]
 incan_registry_contract = { path = "../../loaves/toolchain/incan_registry_contract" }
+
+# The runner's integration tests start local programs and inspect their files and environment.
+[tool.incan.authority.environments.test]
+mode = "permissive"

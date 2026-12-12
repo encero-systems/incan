@@ -1,0 +1,19 @@
+# behavior: a provider operation must return Result with the standard CapabilityDenied error (#3535)
+# expect-diagnostic: INCAN-T0001
+
+capability read:
+    description = "Read one entry"
+
+
+model CapabilityDenied:
+    message: str
+
+
+@provider_operation(read)
+def missing_result() -> int:
+    return 1
+
+
+@provider_operation(read)
+def same_name_is_not_the_standard_error() -> Result[int, CapabilityDenied]:
+    return Ok(1)

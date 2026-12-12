@@ -36,7 +36,7 @@ from native_build import (
 )
 from oven_tests import default_jobs, host_memory, shared_memory
 from registry_checksums import link_seed_entries, prepare_seed_registry, read_registry_supply
-from release_helpers import SEED_GENERATION_SOURCES, command_text, host_target
+from release_helpers import command_text, host_target
 from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
@@ -261,7 +261,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     if relink.standard:
         helper = Some(build_support_tool(tools, Path(relink.helper_home))?)
     compiler_home = relink.compiler_home()
-    prepared = prepare_relink_build(relink, context, toolchain, seed_version, helper, rebuild_native)?
+    prepared = prepare_relink_build(relink, context, toolchain, seed_version, seed, helper, rebuild_native)?
     outcome = compile_relink(relink, prepared, sysroot, source, started)
     mut candidate_support: Result[Option[Path], str] = Ok(helper)
     if outcome.is_ok() and relink.install and seed != "" and get_or("INCAN_DRIVER_INSTALL", "1") != "0":
@@ -313,7 +313,7 @@ pub def prepare_candidate_support(prepared: NativeContext) -> Result[Path, str]:
 
 def prepare_relink_build(
     relink: Relink, context: NativeContext, toolchain: Path, seed_version: str,
-    helper: Option[Path], rebuild_native: bool,
+    seed: str, helper: Option[Path], rebuild_native: bool,
 ) -> Result[NativeContext, str]:
     """Prepare the current source tree with the refreshed compiler home or its private native generation."""
     if not rebuild_native:
@@ -327,14 +327,16 @@ def prepare_relink_build(
             mut bootstrap = context.clone()
             bootstrap.home = scratch
             bootstrap.seed_driver_home = relink.toolchain_home.0
-            match publish_relink_providers(bootstrap, toolchain, seed_version, support):
+            match publish_relink_providers(bootstrap, toolchain, seed_version, seed, support):
                 Ok(_) => return Ok(bootstrap)
                 Err(reason) =>
                     remove_resident_scratch(Path(context.builder), scratch)?
                     return Err(reason)
 
 
-def publish_relink_providers(context: NativeContext, seed: Path, seed_version: str, support: Path) -> Result[None, str]:
+def publish_relink_providers(
+    context: NativeContext, seed: Path, seed_version: str, seed_source: str, support: Path,
+) -> Result[None, str]:
     """Build the candidate's native support, then qualify the seed compiler's standard Loaf publications."""
     toolchain = context.toolchain_directory()
     seed_candidate_toolchain(seed, toolchain)?
@@ -344,7 +346,32 @@ def publish_relink_providers(context: NativeContext, seed: Path, seed_version: s
     publish_support(context, support)?
     require_unique_runtime_root(context)?
     profiles = standard_profiles(StandardGeneration.SourceClosure)
-    return build_standard_packages(context, support, "relink-bootstrap-", profiles, bootstrap=true)
+    if seed_source == "":
+        return build_standard_packages(context, support, "relink-bootstrap-", profiles, bootstrap=true)
+    standards = seed_standard_context(context, seed_source)?
+    return build_standard_packages(standards, support, "relink-bootstrap-", profiles, bootstrap=true)
+
+
+def seed_standard_context(context: NativeContext, seed: str) -> Result[NativeContext, str]:
+    """Use the seed's standard modules with the candidate's Rust support and complete package catalog."""
+    revision = command_text("git", ["-C", context.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
+    root = context.lane.joinpath("seed-standard-source").joinpath(revision).joinpath(seed)
+    seed_directories = command_text(
+        "git", ["-C", context.repo.0, "ls-tree", "-r", "-d", "--name-only", seed, "--", "loaves/stdlib"],
+    )?
+    directories = seed_directories.split("\n")
+    sources = [directory for directory in directories if directory.endswith("/src") and len(directory.split("/")) == 4]
+    if len(sources) == 0:
+        return Err(f"the seed has no standard module sources at {seed}")
+    if not root.exists():
+        make_directory(root.parent())?
+        clone_relink_source(context.repo, root, revision)?
+        arguments = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--"] + sources
+        _ = command_text("git", arguments)?
+    _ = command_text("git", ["-C", root.0, "diff", "--exit-code", seed, "--"] + sources)?
+    mut standards = context.with_repo(root)
+    standards.stdlib = root.joinpath("loaves/stdlib").0
+    return Ok(standards)
 
 
 def compile_relink(
@@ -567,20 +594,15 @@ pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
 
 def seed_tool_source(relink: Relink, seed: str) -> Result[Path, str]:
     """
-    Check out the candidate's commit with the seed generation's sources for the native crates the seed installs.
+    Check out the helper and its dependencies at the authenticated seed commit.
 
-    The seed refuses a build whose sources for such a crate differ from those it was built from, so the helper takes
-    them from the seed's commit, as a release's seed tool source does. Each relink checks the source out again.
+    The seed's native generation and its consumers must agree on their API. The candidate builds its native support
+    after the helper exists. Each relink checks the helper source out again.
     """
-    candidate = command_text("git", ["-C", relink.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
     root = relink.bootstrap.parent().joinpath("seed-tool-source")
     if root.exists():
         io_result(root.remove_tree())?
-    clone_relink_source(relink.repo, root, candidate)?
-    mut restore = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--"]
-    for path in SEED_GENERATION_SOURCES:
-        restore.append(path)
-    _ = command_text("git", restore)?
+    clone_relink_source(relink.repo, root, seed)?
     return Ok(root)
 
 

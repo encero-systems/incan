@@ -47,7 +47,17 @@ pub def test_rust_test_children_use_the_compiler_that_built_the_harness() -> Res
     decoy = tools.joinpath("rustc")
     io_result(decoy.symlink_to("/usr/bin/false"))?
     make_directory(project.joinpath("src"))?
-    write(project.joinpath("loaf.toml"), "[project]\nname='test_compiler'\nversion='1.0.0'\n[rust]\ntype='lib'\n")?
+    manifest = """[project]
+name = "test_compiler"
+version = "1.0.0"
+
+[rust]
+type = "lib"
+
+[tool.incan.authority.environments.test]
+mode = "permissive"
+"""
+    write(project.joinpath("loaf.toml"), manifest)?
     write(project.joinpath("src/lib.rs"), rust_compiler_test())?
 
     # 2. Only the test child should see the compiler selected by Oven for the build.
