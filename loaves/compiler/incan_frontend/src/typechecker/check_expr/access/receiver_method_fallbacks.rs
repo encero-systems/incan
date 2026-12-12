@@ -8,6 +8,7 @@ use super::{
     trait_bounds,
 };
 use crate::typechecker::check_expr::uncallable_values::callee_spelling;
+use incan_semantics_core::body_ir::TraitImplementation;
 
 impl TypeChecker {
     /// Resolve the receiver's declared methods and carry the selected declaration into missing-method checking.
@@ -270,6 +271,72 @@ impl TypeChecker {
         self.type_info
             .inherit_same_trait_method_module(call.base.span, call.span);
         Some(result)
+    }
+
+    /// Resolve a generated method against the primitive trait's actual checked signature.
+    pub(super) fn resolve_generated_stored_method(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        receiver_ty: &ResolvedType,
+        receiver_surface: MemberBindingSurface,
+    ) -> Option<ResolvedType> {
+        use incan_lang::lang::{magic_methods, stdlib};
+        use magic_methods::MagicMethodId;
+
+        let protocol = match (call.method, receiver_surface) {
+            (stdlib::CRUMBLE_METHOD, MemberBindingSurface::Instance)
+            | (stdlib::FROM_CRUMB_METHOD, MemberBindingSurface::Type) => stdlib::CRUMB_TRAIT,
+            (method, surface) => match (magic_methods::from_str(method)?, surface) {
+                (MagicMethodId::Walk, MemberBindingSurface::Instance) => stdlib::WALK_TRAIT,
+                (MagicMethodId::Reconstruct, MemberBindingSurface::Type) => stdlib::RECONSTRUCT_TRAIT,
+                _ => return None,
+            },
+        };
+        let (receiver, shared_receiver) = match receiver_ty {
+            ResolvedType::Ref(inner) => (inner.as_ref(), true),
+            ResolvedType::RefMut(inner) => (inner.as_ref(), false),
+            _ => (receiver_ty, false),
+        };
+        let owner = self.generated_stored_owner(receiver, protocol)?;
+        let adoption = Self::generated_stored_bound(protocol);
+        let prepass = SourceMethodPrepass {
+            method: call.method,
+            receiver_surface,
+            type_args: call.type_args,
+            args: call.args,
+            span: call.span,
+            receiver_ty: receiver,
+            expected_return_ty: call.expected_return_ty,
+            shared_receiver,
+        };
+        let errors_before = self.errors.len();
+        let result = self.resolve_unambiguous_adopted_trait_method_without_arg_prepass(&[adoption], &prepass)?;
+        if protocol == stdlib::CRUMB_TRAIT && self.errors.len() == errors_before {
+            self.retain_generated_crumb_default(owner, call.span);
+        }
+        Some(result)
+    }
+
+    /// Retain the checked adoption of this exact default so the ordinary trait lowering can instantiate its body.
+    /// Only an accepted automatic Crumb call reaches this path, and the same owner needs each slot at most once.
+    fn retain_generated_crumb_default(&mut self, receiver: &str, span: Span) {
+        let Some(owner) = self.type_info.checked_nominal_identity(receiver).cloned() else {
+            return;
+        };
+        let Some(method) = self.type_info.resolved_identity(span).cloned() else {
+            return;
+        };
+        let implementation = TraitImplementation {
+            owner,
+            implementation: method.clone(),
+            method,
+            slot_arguments: Vec::new(),
+            type_arguments: Vec::new(),
+        };
+        let retained = &mut self.type_info.declarations.checked_standard_implementations;
+        if !retained.contains(&implementation) {
+            retained.push(implementation);
+        }
     }
 
     /// Apply established builtin receiver policies in order after native, trait-Self and enum dispatch declined.

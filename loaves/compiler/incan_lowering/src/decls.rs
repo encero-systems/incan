@@ -25,7 +25,7 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::plan_indices::plan_index;
 use crate::reflection_carriers::is_field_metadata_carrier;
-use crate::stored_types::stored_type;
+use crate::stored_types::{StoredTypeUnavailable, stored_type};
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
 use crate::symbols::model_symbol;
 
@@ -546,7 +546,7 @@ impl ViewLifetimeLayout {
 }
 
 /// Keep the five source-checked labels as ordinary plan data.
-fn planned_lifecycle(value: &Option<LifecycleMetadata>) -> Option<FieldLifecycle> {
+pub(super) fn planned_lifecycle(value: &Option<LifecycleMetadata>) -> Option<FieldLifecycle> {
     value.as_ref().map(|labels| FieldLifecycle {
         since: labels.since.clone(),
         retire_in: labels.retire_in.clone(),
@@ -556,35 +556,57 @@ fn planned_lifecycle(value: &Option<LifecycleMetadata>) -> Option<FieldLifecycle
     })
 }
 
-/// Retain checked visibility and defaults; derive stored selectors from each original typed field slot.
+/// Select the checked reflection-visible records and derive their stored selectors from the original typed slots.
 fn planned_field_metadata(
     module: &BodyIrModule,
     constructors: &ConstructorIndex,
     declaration: &NominalDeclaration,
 ) -> Option<Vec<FieldMetadata>> {
     let fields = declaration.reflection_metadata.as_ref()?;
+    let mut visible_slots = declaration.reflection_fields.as_ref()?.iter().copied().peekable();
+    let fields = fields
+        .iter()
+        .filter(|field| visible_slots.next_if_eq(&field.position).is_some());
     Some(
         fields
-            .iter()
-            .map(|field| FieldMetadata {
-                name: field.name.clone(),
-                record_identity: field.record_identity.iter().map(|byte| i64::from(*byte)).collect(),
-                record_canonical: field.record_canonical,
-                renamed_from: field.renamed_from.clone(),
-                renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
-                position: plan_index(field.position),
-                default_is_empty: field.default_is_empty,
-                stored_type: declaration
-                    .field_types
-                    .get(field.position)
-                    .and_then(|ty| stored_type(module, constructors, ty)),
-                alias: field.alias.clone(),
-                description: field.description.clone(),
-                type_name: field.type_name.clone(),
-                has_default: field.has_default,
+            .map(|field| {
+                planned_field(
+                    field,
+                    declaration
+                        .field_types
+                        .get(field.position)
+                        .map(|ty| stored_type(module, constructors, ty)),
+                )
             })
             .collect(),
     )
+}
+
+/// Carry a checked field into either the public field table or the complete stored shape.
+pub(super) fn planned_field(
+    field: &incan_semantics_core::body_ir::FieldMetadata,
+    selection: Option<Result<String, StoredTypeUnavailable>>,
+) -> FieldMetadata {
+    let (stored_type, stored_identity_absence) = match selection {
+        Some(Ok(selector)) => (Some(selector), None),
+        Some(Err(StoredTypeUnavailable::MissingIdentity(cause))) => (None, Some(cause.detail().to_owned())),
+        _ => (None, None),
+    };
+    FieldMetadata {
+        name: field.name.clone(),
+        record_identity: field.record_identity.iter().map(|byte| i64::from(*byte)).collect(),
+        record_canonical: field.record_canonical,
+        renamed_from: field.renamed_from.clone(),
+        renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
+        position: plan_index(field.position),
+        default_is_empty: field.default_is_empty,
+        stored_type,
+        stored_identity_absence,
+        alias: field.alias.clone(),
+        description: field.description.clone(),
+        type_name: field.type_name.clone(),
+        has_default: field.has_default,
+    }
 }
 
 /// The nominals a serde-deriving declaration's fields hold: those reached under Serialize, then Deserialize.

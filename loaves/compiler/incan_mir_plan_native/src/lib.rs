@@ -19,7 +19,8 @@ pub mod positions;
 mod published_defaults;
 pub mod record_types;
 pub mod records;
-pub mod span_file;
+pub mod shape_metadata;
+mod span_file;
 pub mod types;
 mod wire;
 
@@ -81,6 +82,7 @@ pub use records::plan_module::{
 };
 pub use records::plan_module_reuse::{PlanModuleReference, PlanModuleReuse, PlanModuleReuseMember};
 pub use records::unit_interface::UnitTable;
+pub use shape_metadata::{ShapeDeclaration, ShapeVariant, SharedShape, StoredShape};
 pub use span_file::SpanFile;
 pub use types::{
     ListLeaf, PlanType, SharedPlanValue, SizedNumeric, SourceSpan, TupleElement, ZipElement, list_leaf_type,
