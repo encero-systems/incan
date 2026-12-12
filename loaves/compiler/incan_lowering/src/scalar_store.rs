@@ -519,7 +519,10 @@ pub fn finalized_plan_product(
     let mut nominals = Vec::with_capacity(whole.len());
     let mut order = Vec::with_capacity(whole.len());
     for reference in &whole {
-        match references.iter().rposition(|candidate| candidate == reference) {
+        match references
+            .iter()
+            .rposition(|candidate| reference.is_bound_by(candidate))
+        {
             Some(position) => {
                 nominals.push(identities[position].clone());
                 order.push(position);
@@ -557,9 +560,10 @@ pub fn finalized_plan_product(
         ));
     }
     publish_record(directory, &record.inputs, &last)?;
+    let reordered = order.iter().copied().ne(0..references.len());
     Ok(FinalizedPlanProduct {
         encoded: last,
-        reference_order: (whole != references).then_some(order),
+        reference_order: reordered.then_some(order),
     })
 }
 

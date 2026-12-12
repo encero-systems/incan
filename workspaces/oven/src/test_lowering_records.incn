@@ -35,6 +35,7 @@ from lowering_record_fixtures import (
     stop_example_engine,
     verify_comment_only_publication,
     verify_generic_runtime_batches,
+    verify_keyed_field_metadata_replay,
     verify_module_work,
 )
 from plan_admission_fixtures import verify_compact_module_admission_scope
@@ -414,7 +415,7 @@ pub def test_caller_rebuilds_when_its_callee_starts_consuming_a_model() -> Resul
 
 
 pub def test_admitted_module_keeps_its_external_result_payload_layout() -> Result[None, str]:
-    """An unchanged file.stat() call still needs the standard PathStat layout after a different module is edited."""
+    """Keep the layouts an unchanged native result and a keyed field metadata call need after an edit."""
     scratch = scratch_directory()?
     root = scratch.path()
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
@@ -440,7 +441,8 @@ pub def test_admitted_module_keeps_its_external_result_payload_layout() -> Resul
     cold = lowering_example_run(binary, source, cold_store, "4")?
     assert proof_count(cold, "body_evaluations")? == 3
     assert read_bytes(executable)? == warm
-    return stop_example_engine(binary, cold_store)
+    stop_example_engine(binary, cold_store)?
+    return verify_keyed_field_metadata_replay(binary, root.joinpath("field-metadata"))
 
 
 pub def test_unchanged_import_cycle_is_admitted_as_one_component() -> Result[None, str]:
