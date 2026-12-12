@@ -126,7 +126,7 @@ pub(crate) fn declare_indexed_value(
     )
 }
 
-/// Borrow each indexed owner once, then declare the independent value taken from the final field, if any.
+/// Follow the checked borrow or copy route for an indexed projection used at a typed boundary.
 pub(crate) fn declare_indexed_field(
     frame: &FrameSelection<'_>,
     slot: usize,
@@ -138,13 +138,16 @@ pub(crate) fn declare_indexed_field(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<Option<PlanType>, String> {
-    let Some(field) = declare_indexed_access(frame, slot, operand, intrinsics, span, externals)? else {
-        return Ok(None);
-    };
-    if !borrowed || !lends_field(&field, expected) {
-        crate::frame_clone_receiver::declare_copy(frame, &field, span, externals, effects)?;
-    }
-    Ok(Some(field))
+    declare_indexed_access(
+        frame,
+        slot,
+        operand,
+        borrowed.then_some(expected),
+        intrinsics,
+        span,
+        externals,
+        effects,
+    )
 }
 
 /// Declare an independent indexed value for an operation that needs the field's own storage.
@@ -157,29 +160,76 @@ pub(crate) fn declare_materialized_operand(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<Option<PlanType>, String> {
-    let field = declare_indexed_access(frame, slot, operand, intrinsics, span, externals)?;
-    if let Some(field) = &field {
-        crate::frame_clone_receiver::declare_copy(frame, field, span, externals, effects)?;
-    }
-    Ok(field)
+    declare_indexed_access(frame, slot, operand, None, intrinsics, span, externals, effects)
 }
 
-/// Declare the shared index path once and lend the closed field or element type to its consumer.
+/// Match the emitter's shared field projection, explicit loan, or stepwise owned element read.
+#[allow(clippy::too_many_arguments)] // A single path grants both its ABI and its injected copy requirements.
 fn declare_indexed_access(
     frame: &FrameSelection<'_>,
     slot: usize,
     operand: &NativeOperandFacts,
+    loan: Option<&PlanType>,
     intrinsics: &[EnumDeclaration],
     span: &SourceSpan,
     externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
 ) -> Result<Option<PlanType>, String> {
-    let Some((field, indexes)) = resolve(frame, slot, &operand.indexed_field, intrinsics)? else {
+    let Some((field, steps)) = resolve(frame, slot, &operand.indexed_field, intrinsics)? else {
         return Ok(None);
     };
-    for (receiver, key) in indexes {
-        crate::frame_projected_aliases::declare_shared_index(frame, &receiver, key, intrinsics, span, externals)?;
+    let lends = loan.is_some_and(|expected| lends_field(&field, expected));
+    let viewed_field = matches!(
+        operand.indexed_field.last(),
+        Some(CloneReceiverStep::Field(_) | CloneReceiverStep::TupleField(_))
+    );
+    let shared = lends || viewed_field;
+    for step in steps {
+        match step {
+            IndexedStep::Index(receiver, key) if shared => {
+                crate::frame_projected_aliases::declare_shared_index(
+                    frame, &receiver, key, intrinsics, span, externals,
+                )?;
+            }
+            IndexedStep::Index(receiver, key) => {
+                declare_owned_index(frame, receiver, key, intrinsics, span, externals, effects)?;
+            }
+            IndexedStep::Field(ty) if !shared => {
+                crate::frame_clone_receiver::declare_copy(frame, &ty, span, externals, effects)?;
+            }
+            IndexedStep::Field(_) => {}
+        }
+    }
+    if viewed_field && !lends {
+        crate::frame_clone_receiver::declare_copy(frame, &field, span, externals, effects)?;
     }
     Ok(Some(field))
+}
+
+/// Declare the ordinary value read from a list, a slice, or a dictionary without borrowing an intermediate owner.
+fn declare_owned_index(
+    frame: &FrameSelection<'_>,
+    receiver: PlanType,
+    key: CheckedTextInput,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    if let Some(element) = crate::slice_inputs::slice_element(&receiver) {
+        externals.push(crate::slice_inputs::slice_element_declaration(&element, span)?);
+        if matches!(element, PlanType::Tuple(_)) {
+            crate::frame_carrier_methods::declare_payload_copy(&element, span, externals)?;
+        } else {
+            crate::frame_clone_receiver::declare_copy(frame, &element, span, externals, effects)?;
+        }
+    } else if let Some((leaf, depth)) = crate::lists::list_shape(&receiver) {
+        let element = list_element(&leaf, depth);
+        externals.push(crate::hashed_collections::CollectionPoll::Item(element).declare(&receiver, span)?);
+    } else {
+        crate::frame_sequence_reads::declare_dictionary_read(frame, receiver, key, intrinsics, span, externals)?;
+    }
+    Ok(())
 }
 
 /// Whether the requested carrier can preserve the indexed field's shared loan.
@@ -195,31 +245,44 @@ fn lends_field(field: &PlanType, expected: &PlanType) -> bool {
         .is_ok_and(|(referent, writable)| !writable && referent == *field)
 }
 
-/// Determine the final layout before publishing any lookups, as a value read selects its complete shared path.
+/// Physical storage traversed by an indexed value read.
+enum IndexedStep {
+    /// One container and its written index.
+    Index(PlanType, CheckedTextInput),
+    /// The closed storage reached by a structural field.
+    Field(PlanType),
+}
+
+/// Determine the full layout first so no producer claims an unsupported prefix.
 fn resolve(
     frame: &FrameSelection<'_>,
     slot: usize,
     path: &[CloneReceiverStep],
     intrinsics: &[EnumDeclaration],
-) -> Result<Option<(PlanType, Vec<(PlanType, CheckedTextInput)>)>, String> {
+) -> Result<Option<(PlanType, Vec<IndexedStep>)>, String> {
     let mut storage = selected_field_type(frame, slot, &[], intrinsics)?;
-    let mut indexes = Vec::new();
+    let mut steps = Vec::new();
+    let mut indexed = false;
     for step in path {
-        storage = match step {
-            CloneReceiverStep::Field(field) => {
-                close_field_path(frame, storage, std::slice::from_ref(field), intrinsics)?
-            }
-            CloneReceiverStep::TupleField(slot) => crate::frame_clone_receiver::tuple_field_type(&storage, *slot)?,
+        let selected = match step {
             CloneReceiverStep::Index(key) => {
                 let Some(element) = shared_index_type(&storage) else {
                     return Ok(None);
                 };
-                indexes.push((storage, *key));
-                element
+                steps.push(IndexedStep::Index(storage, *key));
+                storage = element;
+                indexed = true;
+                continue;
             }
+            CloneReceiverStep::Field(field) => {
+                close_field_path(frame, storage, std::slice::from_ref(field), intrinsics)?
+            }
+            CloneReceiverStep::TupleField(slot) => crate::frame_clone_receiver::tuple_field_type(&storage, *slot)?,
         };
+        steps.push(IndexedStep::Field(selected.clone()));
+        storage = selected;
     }
-    Ok((!indexes.is_empty()).then_some((storage, indexes)))
+    Ok(indexed.then_some((storage, steps)))
 }
 
 /// Select the immediate stored element of a supported shared list or dictionary index.
