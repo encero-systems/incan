@@ -12,7 +12,7 @@ def read(item: Mutex[int]) -> bool:
     return not item.is_poisoned()
 
 
-static predicate: (Mutex[int]) -> bool = read
+static predicate: Callable[(Mutex[int]) -> bool] = read
 
 
 pub def main() -> None:

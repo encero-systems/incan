@@ -17,7 +17,7 @@ def counted(value: int) -> Generator[int]:
     yield value
 
 
-def defer(callback: (int) -> Generator[int]) -> None:
+def defer(callback: Callable[(int) -> Generator[int]]) -> None:
     """Call a borrowed captured callback whose result owns its producer."""
     unused = callback(1)
 
@@ -28,7 +28,7 @@ def program_result() -> int:
     saved = snapshot(values)
     values[0] = 99
     offset = 5
-    callback: (int) -> Generator[int] = (value) => counted(value + offset)
+    callback: Callable[(int) -> Generator[int]] = (value) => counted(value + offset)
     defer(callback)
     return 42
 

@@ -66,7 +66,7 @@ def length(message: Owned[str]) -> int:
 pub def from_incan() -> int:
     \"\"\"Call a lifted closure that takes ownership of a local value.\"\"\"
     message = "seventeen"
-    count: () -> int = () => length(message)
+    count: Callable[() -> int] = () => length(message)
     return count() + 8
 
 
@@ -217,9 +217,9 @@ def main() -> None:
     first_offset = 10
     second_offset = 20
     visible = True
-    first: (int) -> int = (value) => first_offset + value
-    second: (int) -> int = (value) => second_offset + value
-    other: (bool) -> bool = (value) => visible and value
+    first: Callable[(int) -> int] = (value) => first_offset + value
+    second: Callable[(int) -> int] = (value) => second_offset + value
+    other: Callable[(bool) -> bool] = (value) => visible and value
     again = first
     println(again(0))
     println(same_signature(first, second))
@@ -246,7 +246,7 @@ pub def test_a_mixed_cyclic_signature_identifies_the_rust_dependency() -> Result
 from rust::round_trip_native import from_rust
 
 
-def from_incan() -> () -> int:
+def from_incan() -> Callable[() -> int]:
     contribution = from_rust()
     return () => contribution
 

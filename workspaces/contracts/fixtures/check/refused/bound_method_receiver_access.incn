@@ -1,0 +1,28 @@
+# behavior: mutable method reads require write access and keep the receiver loan until the final invocation (RFC 128)
+# expect-diagnostic: INCAN-T0001
+# expect-diagnostic: INCAN-T0126
+
+model Gauge:
+    value: int
+
+    def add(mut self, increment: int) -> int:
+        self.value += increment
+        return self.value
+
+
+def readonly() -> None:
+    gauge = Gauge(value=3)
+    mut next = gauge.add
+    println(next(increment=2))
+
+
+def overlapping_access() -> None:
+    mut gauge = Gauge(value=3)
+    mut next = gauge.add
+    println(gauge.value)
+    println(next(increment=2))
+
+
+def escaping_receiver() -> Callable[(increment: int) -> int]:
+    mut gauge = Gauge(value=3)
+    return gauge.add

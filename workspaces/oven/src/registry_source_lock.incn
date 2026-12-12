@@ -23,7 +23,7 @@ pub model IssuedSourceGraph:
 
 pub def lock_issued_project(
     command: LockCommand, toolchain: LockToolchain, configuration: TargetConfiguration,
-    activate: (Path, TargetConfiguration, str, Dict[str, IssuedManifest]) -> Result[IssuedSourceGraph, str],
+    activate: Callable[(Path, TargetConfiguration, str, Dict[str, IssuedManifest]) -> Result[IssuedSourceGraph, str]],
     manifests: Dict[str, IssuedManifest], pins: list[BootstrapUnitPin], installed: BootstrapInstalled,
 ) -> Result[LockResult, str]:
     """Run the same explicit oven lock operands against the staged release's already authenticated source provider."""

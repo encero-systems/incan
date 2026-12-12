@@ -9,7 +9,7 @@ class View:
 
 def pick(
     value: Borrowed[Item],
-    select: (Borrowed[Item]) -> Result[View, str],
+    select: Callable[(Borrowed[Item]) -> Result[View, str]],
     proof: Owned[int] = 0,
 ) -> Result[int, str]:
     view = select(value)?

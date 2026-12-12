@@ -358,9 +358,9 @@ pub model NativeClosureContext:
 pub model ClosureProducer:
     """Bound ordinary native producer operations for one authenticated publisher invocation."""
 
-    pub activate: (ClosureLock, list[LockedUnit], TargetConfiguration) -> Result[list[ActivatedUnit], str]
-    pub fact: (FactContext, ActivatedUnit) -> Result[FactState, str]
-    pub compile: (NativeClosureContext, list[PreparedUnit]) -> Result[list[RealizedUnit], str]
+    pub activate: Callable[(ClosureLock, list[LockedUnit], TargetConfiguration) -> Result[list[ActivatedUnit], str]]
+    pub fact: Callable[(FactContext, ActivatedUnit) -> Result[FactState, str]]
+    pub compile: Callable[(NativeClosureContext, list[PreparedUnit]) -> Result[list[RealizedUnit], str]]
 
 
 pub enum DemandResult:
@@ -496,7 +496,7 @@ def selected_edges_match(expected: list[SelectedEdge], actual: list[SelectedEdge
 
 def classify_facts(
     expected: list[LockedUnit], activated: list[ActivatedUnit], context: FactContext,
-    select: (FactContext, ActivatedUnit) -> Result[FactState, str],
+    select: Callable[(FactContext, ActivatedUnit) -> Result[FactState, str]],
     reused: Dict[str, ReusedRegistryUnit],
 ) -> Result[ClassifiedFacts, str]:
     """Classify only the selected fact policy, then block its transitive dependents in this lock."""

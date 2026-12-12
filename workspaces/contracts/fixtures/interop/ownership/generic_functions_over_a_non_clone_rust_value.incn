@@ -29,7 +29,7 @@ def describe(handle: Stdin) -> str:
     return "handle"
 
 
-def call_both[T, U with Display](transform: (T) -> U, first: T, second: T) -> str:
+def call_both[T, U with Display](transform: Callable[(T) -> U], first: T, second: T) -> str:
     return f"{transform(first)} {transform(second)}"
 
 

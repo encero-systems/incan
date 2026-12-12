@@ -4,7 +4,7 @@ pub class ProbeRegistry:
     pub def new() -> Self:
         return ProbeRegistry()
 
-    pub def add[F](mut self, name: str, value: int) -> (F) -> F:
+    pub def add[F](mut self, name: str, value: int) -> Callable[(F) -> F]:
         return (func) => func
 
 
