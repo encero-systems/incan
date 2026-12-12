@@ -1,6 +1,7 @@
 //! Iterate lists, text, and frozen collections.
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_mir_plan_native::frozen_keys::key_is_indexed;
 use incan_mir_plan_native::{
     BinaryOp, Constant, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     TerminatorKind, UnaryOp, assign as plan_assign, place as plan_place, tuple_element_type,
@@ -34,7 +35,7 @@ use crate::lists::{
     require_list_shape,
 };
 use crate::models::field_step_type;
-use crate::operand_borrows::borrow_text_operand;
+use crate::operand_borrows::{borrow_str_operand, borrow_text_operand};
 use crate::owned_lists::{is_owned_list_iterator, owned_list_next};
 use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
@@ -186,7 +187,9 @@ fn frozen_dictionary_value(
     let ty = place_type(&builder.locals, &receiver);
     let (key, key_type, text) = probe;
     let path = if text {
-        "incan_native_runtime::frozen_dict_text_get"
+        "incan_native_runtime::frozen_dict_str_get"
+    } else if key_is_indexed(&elements[0]) {
+        "incan_native_runtime::frozen_dict_indexed_get"
     } else {
         "incan_native_runtime::frozen_dict_get"
     };
@@ -235,8 +238,8 @@ fn frozen_dictionary_key(
     span: &SourceSpan,
 ) -> Result<(Operand, PlanType, bool), String> {
     if matches!(storage, PlanType::StaticText | PlanType::FrozenStr) {
-        let key = borrow_text_operand(builder, value, span)?;
-        return Ok((key, PlanType::StringRef, true));
+        let key = borrow_str_operand(builder, value, span)?;
+        return Ok((key, PlanType::StrRef, true));
     }
     let key = value_operand(builder, value, span)?;
     if value_type(builder, &key)? != *storage {
@@ -245,7 +248,7 @@ fn frozen_dictionary_key(
     Ok((key, storage.clone(), false))
 }
 
-/// Preserve linear frozen-key membership without reading or cloning values.
+/// Check frozen-key membership without reading or cloning any values.
 pub fn frozen_dictionary_contains(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -283,7 +286,9 @@ pub fn frozen_dictionary_contains(
     }
     let (key, key_type, text) = frozen_dictionary_key(builder, &elements[0], value, span)?;
     let path = if text {
-        "incan_native_runtime::frozen_dict_text_contains"
+        "incan_native_runtime::frozen_dict_str_contains"
+    } else if key_is_indexed(&elements[0]) {
+        "incan_native_runtime::frozen_dict_indexed_contains"
     } else {
         "incan_native_runtime::frozen_dict_contains"
     };

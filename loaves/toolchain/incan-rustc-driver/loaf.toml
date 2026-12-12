@@ -4,6 +4,7 @@ version = "0.6.0-dev.15"
 private = true
 
 [dependencies]
+incan_frozen_index = { loaf = "incan_frozen_index", path = "../../kernel/incan_frozen_index" }
 tempfile = { loaf = "crates-io/tempfile", version = "3" }
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../../kernel/incan_loaf_names" }
 libc = { loaf = "crates-io/libc", version = "0.2" }

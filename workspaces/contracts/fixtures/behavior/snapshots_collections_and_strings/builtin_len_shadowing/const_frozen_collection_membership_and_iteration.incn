@@ -7,6 +7,10 @@ const IDS: FrozenSet[int] = {3}
 const TABLE: FrozenDict[str, int] = {"a": 1, "b": 2}
 const BLOBS: FrozenList[bytes] = [b"ab", b"cde"]
 const BY_NAME: FrozenDict[str, bytes] = {"x": b"xyz"}
+const TEXT_KEYS: FrozenSet[str] = {"alpha", "", "é", "a\0b"}
+const TEXT_ROWS: FrozenDict[str, int] = {"alpha": 1, "é": 2, "alpha": 3, "": 4}
+const POINTS: FrozenDict[tuple[str, int], int] = {("é", -1): 8, ("", 1): 9}
+const EMPTY: FrozenDict[str, int] = {}
 
 
 model Label:
@@ -40,7 +44,24 @@ def nested_frozen_item(values: FrozenList[FrozenList[str]]) -> str:
     return values[1][0]
 
 
+def check_key_probes() -> None:
+    """Keep equality, duplicate ordering, and missing keys across frozen key layouts (#4051)."""
+    key = "a" + "lpha"
+    assert key in TEXT_KEYS
+    assert "a\0b" in TEXT_KEYS
+    assert "a" not in TEXT_KEYS
+    assert TEXT_ROWS[key] == 1
+    assert TEXT_ROWS["é"] == 2
+    assert TEXT_ROWS[""] == 4
+    assert "missing" not in TEXT_ROWS
+    assert "" not in EMPTY
+    assert ("é", -1) in POINTS
+    assert ("é", 1) not in POINTS
+    assert POINTS[("", 1)] == 9
+
+
 pub def main() -> None:
+    check_key_probes()
     probe = "a"
     println(NAMES.len() + NUMS.len() + TABLE.len() - IDS.len())
     println(TAGS.contains(probe))

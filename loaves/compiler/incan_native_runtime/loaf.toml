@@ -12,6 +12,7 @@ edition = "2024"
 # Planned model declarations use serde's derives at the native output boundary (#1337, #1698); the support build
 # keeps serde as an explicit toolchain extern because this crate depends on it.
 [dependencies]
+incan_frozen_index = { loaf = "incan_frozen_index", path = "../../kernel/incan_frozen_index" }
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_std_primitives = { loaf = "incan_stdlib_primitives", path = "../../stdlib/primitives" }
 incan_std_async = { loaf = "incan_stdlib_async", path = "../../stdlib/async" }
