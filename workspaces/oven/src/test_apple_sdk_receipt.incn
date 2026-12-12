@@ -1,0 +1,115 @@
+"""Verify that governed Apple producers can use only the bytes their SDK receipts name."""
+
+from rust::std::env::consts import OS
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from apple_sdk import sdk_root
+from apple_sdk_receipt import SDK_SETTINGS, read_sdk_receipt
+from codegen import DARWIN_UUID_SALT
+from core_process import capture_compiler
+from files import make_directory, read, read_json, write
+from json_fields import required_text
+from macro_policy import MacroAuthority
+from observation import file_digest
+from rust_macro_compiler import capture_selected_macro_compiler
+from rust_macro_files import macro_sdk_receipt
+from rust_macro_inputs import MacroArtifacts
+from rust_target import decoded
+from scratch import scratch_directory
+from toolchain import Toolchain, load_toolchain
+
+
+pub def test_governed_producers_link_with_only_receipted_apple_sdk_members() -> Result[None, str]:
+    """Rebuild the macro provider and a native Incan program with an SDK made only of recorded member bytes."""
+    if OS != "macos":
+        return Ok(None)
+    toolchain = load_toolchain()?
+    sdk = sdk_root(toolchain.sysroot)?
+    if sdk == "":
+        return Ok(None)
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    macro_project = root.joinpath("macro")
+    make_directory(macro_project)?
+    provider = Path("../contracts/fixtures/interop/macro_containment/declared_read/reader/src/lib.rs")
+    source = macro_project.joinpath("lib.rs")
+    _ = io_result(provider.copy(source, true, false))?
+    library = macro_project.joinpath("libreader.dylib")
+    dependencies = macro_project.joinpath("rust.d")
+    rust_arguments = [
+        source.0, "--crate-name", "reader", "--edition", "2024", "--crate-type", "proc-macro",
+        "--extern", "proc_macro", "--emit", f"link,dep-info={dependencies.0}", "-o", library.0,
+    ]
+    rustc = Path(toolchain.sysroot).joinpath("bin/rustc")
+    prove_sdk_view(toolchain, Path(sdk), rustc, rust_arguments, rust_arguments, library, [], false)?
+    return prove_native_unit(toolchain, Path(sdk), root.joinpath("native"), library)
+
+
+def prove_native_unit(toolchain: Toolchain, sdk: Path, project: Path, macro: Path) -> Result[None, str]:
+    """Describe the ordinary native program and select its installed compiler inputs."""
+    make_directory(project)?
+    source = project.joinpath("hello.incn")
+    _ = io_result(Path("../../examples/simple/hello.incn").copy(source, true, false))?
+    descriptor = project.joinpath("unit.json")
+    oven = Path(get_or("INCAN_HOME", "")).joinpath("bin/oven")
+    mut describe = Command.new(oven.0)
+    describe.args(["describe-unit", source.0]).current_dir(project.0)
+    result = capture_compiler(describe).map_err((error) => str(error))?
+    if not result.terminal.succeeded():
+        return Err(decoded(result.stderr))
+    write(descriptor, decoded(result.stdout))?
+    index = required_text(read_json(descriptor)?, "search_index")?
+    binary = project.joinpath("hello")
+    arguments = ["--unit", descriptor.0, "hello", binary.0, toolchain.sysroot]
+    selection = ["--crate-type", "bin", "-o", binary.0, "--extern", f"reader={macro.0}"]
+    installation = Path(toolchain.driver).parent().parent()
+    reads = [source.0, descriptor.0, installation.0, index, macro.0]
+    return prove_sdk_view(toolchain, sdk, Path(toolchain.driver), arguments, selection, binary, reads, true)
+
+
+def prove_sdk_view(
+    toolchain: Toolchain, sdk: Path, compiler: Path, arguments: list[str], selection: list[str],
+    product: Path, reads: list[str], unit_driver: bool,
+) -> Result[None, str]:
+    """Produce the receipt, construct only its named files, then repeat under the same compiler grant."""
+    root = product.parent()
+    receipt = root.joinpath("macro-compiler.json")
+    compile_with_sdk(toolchain, sdk, compiler, arguments, selection, root, receipt, reads, unit_driver)?
+    original = file_digest(product)?
+    observed = read_sdk_receipt(macro_sdk_receipt(receipt))?
+    minimal = root.joinpath(sdk.name())
+    for member in observed.members:
+        destination = minimal.joinpath(member.path)
+        make_directory(destination.parent())?
+        _ = io_result(sdk.joinpath(member.path).copy(destination, true, false))?
+    observed.validate(minimal)?
+    compile_with_sdk(toolchain, minimal, compiler, arguments, selection, root, receipt, reads, unit_driver)?
+    assert file_digest(product)? == original, f"SDK view changed {product.name()}"
+    reproduced = read_sdk_receipt(macro_sdk_receipt(receipt))?
+    assert reproduced.encode()? == observed.encode()?, f"SDK view changed the receipt for {product.name()}"
+    settings = minimal.joinpath(SDK_SETTINGS)
+    write(settings, read(settings)? + "\n")?
+    match observed.validate(minimal):
+        Ok(_) => return Err("the consumer accepted changed SDK settings bytes")
+        Err(reason) => assert SDK_SETTINGS in reason, reason
+    return Ok(None)
+
+
+def compile_with_sdk(
+    toolchain: Toolchain, sdk: Path, compiler: Path, arguments: list[str], selection: list[str],
+    root: Path, receipt: Path, reads: list[str], unit_driver: bool,
+) -> Result[None, str]:
+    """Use the foreground governed compiler entry point and admit only the selected SDK."""
+    mut command = Command.new(compiler.0)
+    command.args(arguments)
+    settings = {"SDKROOT": sdk.0, "CARGO_MANIFEST_DIR": root.0, "RC_UUID_SALT": DARWIN_UUID_SALT}
+    artifacts = MacroArtifacts(paths=[], native_reads=[], digests=[], authority=MacroAuthority())
+    result = capture_selected_macro_compiler(
+        command, compiler.0, selection, settings, root, receipt.name(), toolchain,
+        artifacts, reads, Some(receipt), unit_driver,
+    )?
+    if not result.terminal.succeeded():
+        return Err(f"governed compile against {sdk.0}: {decoded(result.stderr)}")
+    return Ok(None)

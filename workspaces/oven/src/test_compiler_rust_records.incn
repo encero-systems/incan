@@ -4,14 +4,20 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.testing import fixture
-from compiler_rust_records import own_rust_slot
+from compiler_rust_records import bind_request_rust_records, own_rust_slot
 from features import FeatureRequest
-from files import make_directory, parse_json, read, write
+from files import json_text, make_directory, parse_json, read, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
+from native_references import NativeAnchors, rust_native_document
+from rust_build import invoke_rustc
 from rust_library_item_paths import linked_record_path
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from toolchain import load_toolchain, rust_compiler
 from toolchain_types import NativeCrate
+from unit import UnitDescription
+from unit_publication import record_payload
 from unit_rust import describe_native, toolchain_for
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_a_program_description_selects_shipped_rust_imports_from_sibling_modules() -> Result[None, str]:
@@ -63,6 +69,67 @@ pub def test_a_standalone_program_description_binds_installed_rust_support() -> 
     slots = read(Path(described.graph_rust_slots))?
     assert "incan_std_primitives::num::require_finite_f32" in slots, slots
     return Ok(None)
+
+
+pub def test_rust_records_can_load_a_dependency_from_its_selected_view() -> Result[None, str]:
+    """
+    1. Compile a native library against one view of a dependency and publish its native receipt.
+    2. Extract its Rust records with a different view of the same dependency payload in the descriptor's search.
+    3. Require the unchanged request to keep its extraction.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    toolchain = load_toolchain()?
+    rustc = rust_compiler(toolchain)
+    project = root.joinpath("consumer")
+    make_directory(project)?
+    source = project.joinpath("lib.incn")
+    write(source, "from rust::record_middle import value\n\npub def read_value() -> i32:\n    return value()\n")?
+    # 1. A graph refresh can bind an unchanged archive payload through another immutable view.
+    payload = native_record_fixture(root, rustc, "record_leaf", "pub fn value() -> i32 { 42 }\n", [])?
+    original = root.joinpath("original")
+    current = root.joinpath("current")
+    for directory in [original, current]:
+        make_directory(directory)?
+        io_result(directory.joinpath(payload.name()).symlink_to(payload))?
+    upstream = original.joinpath(payload.name())
+    middle = native_record_fixture(
+        root, rustc, "record_middle", "pub use record_leaf::value;\n",
+        ["--extern", f"record_leaf={upstream.0}"],
+    )?
+    macros = [native for native in toolchain.externs if native.name == "incan_derive"]
+    assert len(macros) == 1, "the pinned toolchain must supply the macro that selects governed extraction"
+    externs = [NativeCrate(name="record_leaf", path=upstream.0)] + macros
+    native = rust_native_document(externs, [original.0], NativeAnchors(toolchain="", bakery=""))
+    write(middle.parent().joinpath("native.json"), json_text(native)?)?
+    # 2. The receipt grants the dependency bytes. The descriptor selects the directory rustc must read to find them.
+    unit = UnitDescription(
+        source=source.0, source_root=project.0, project_root=project.0, package="record_consumer", version="0.1.0",
+        kind="library", profile="release", declared_features=[], active_features=[], loaves=[],
+        rust_crates=["record_middle"],
+        contract_models=[], c_headers=[], externs=[NativeCrate(name="record_middle", path=middle.0)],
+        search=[current.0], rust_abi=toolchain.rust_abi,
+    )
+    first = bind_request_rust_records(unit, toolchain)?
+    assert first.graph_rust_cache != "" and Path(first.graph_rust_cache).is_file(), "no Rust extraction was published"
+    # 3. An up-to-date extraction is still selected by the same key.
+    again = bind_request_rust_records(unit, toolchain, produce=false)?
+    assert again.graph_rust_cache == first.graph_rust_cache, "the unchanged request did not keep its extraction"
+    return Ok(None)
+
+
+def native_record_fixture(root: Path, rustc: str, name: str, source: str, externs: list[str]) -> Result[Path, str]:
+    """Publish an actual rlib whose metadata the test can load through a selected search directory."""
+    directory = root.joinpath(name)
+    make_directory(directory)?
+    input = directory.joinpath("lib.rs")
+    artifact = directory.joinpath(f"lib{name}.rlib")
+    write(input, source)?
+    invoke_rustc(rustc, [
+        input.0, "--crate-name", name, "--crate-type", "rlib", "--edition", "2024", "-o", artifact.0,
+    ] + externs, {}, false, name)?
+    record_payload(artifact, name)?
+    return Ok(artifact)
 
 
 pub def test_rust_edits_reach_only_the_owners_that_read_the_items() -> Result[None, str]:

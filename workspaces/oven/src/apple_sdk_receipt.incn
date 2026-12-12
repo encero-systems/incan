@@ -1,0 +1,263 @@
+"""Bind the Apple SDK files selected by a governed producer to a portable Crumb receipt."""
+
+from rust::std::string import String as RustString
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.native_source_evidence import dependency_inputs
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
+from files import parse_json, read, read_bytes
+from json_fields import required_text
+from observation import FileMetadata, FilesystemTime, ObservationClock, observed_metadata, observe
+from retained_readings import installed_digest
+from source_archive_codec import path_problem
+
+
+pub const SDK_SETTINGS: str = "SDKSettings.json"
+const SYSTEM_VERSION: str = "System/Library/CoreServices/SystemVersion.plist"
+const SDK_ROW: bytes = b"sdkrcp\x00"
+
+
+pub model SdkMember:
+    """The bytes associated with one member's SDK-relative name."""
+
+    pub path: str
+    pub digest: str
+
+
+pub model SdkReceipt:
+    """The SDK identity and exact members required by a governed producer."""
+
+    pub name: str
+    pub version: str
+    pub build: str
+    pub members: list[SdkMember]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Store the SDK identity and the sorted member pairs by Crumb field identity."""
+        members = [Value.Tuple([Value.Text(member.path), Value.Text(member.digest)]) for member in self.members]
+        return encode_graph_row(SDK_ROW, receipt_description(), [
+            required_value(b"build_", Value.Text(self.build)),
+            required_value(b"member", Value.List(members)),
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"versio", Value.Text(self.version)),
+        ])
+
+    pub def validate(self, sdk: Path) -> Result[None, str]:
+        """Revalidate the receipt against the consumer's independently resolved SDK."""
+        selected = sdk_identity_receipt(sdk)?
+        if self.name != selected.name or self.version != selected.version or self.build != selected.build:
+            return Err(f"Apple SDK identity differs: expected {self.name} {self.version} ({self.build})")
+        for member in self.members:
+            actual = member_digest(sdk, member.path, selected)?
+            if actual != member.digest:
+                return Err(f"Apple SDK member differs: {member.path}")
+        return Ok(None)
+
+
+pub model SdkCapture:
+    """The SDK generation selected before a governed compiler starts."""
+
+    sdk: Path
+    physical: Path
+    identity: SdkReceipt
+    settings_stamp: str
+    system_stamp: str
+    time: Option[FilesystemTime]
+
+    pub def start(sdk: Path) -> Result[Self, str]:
+        """Bind the settings bytes and take the filesystem witness before the compiler can read members."""
+        physical = io_result(sdk.resolve())?
+        settings = sdk_member(physical, SDK_SETTINGS)?
+        system = sdk_member(physical, SYSTEM_VERSION)?
+        metadata = observed_metadata(settings)?
+        system_stamp = observe(system)?.stamp
+        mut clock = ObservationClock()
+        _ = clock.proves(settings, metadata)
+        return Ok(SdkCapture(
+            sdk=sdk, physical=physical, identity=sdk_identity_receipt(physical)?, settings_stamp=metadata.stamp(),
+            system_stamp=system_stamp, time=clock.witness(metadata),
+        ))
+
+    pub def complete(self, sources: list[str], link_report: Option[Path]) -> Result[SdkReceipt, str]:
+        """Join compiler and linker reports to the identity documents and refuse changed input generations."""
+        physical = io_result(self.sdk.resolve())?
+        if (
+            physical.0 != self.physical.0
+            or observe(sdk_member(physical, SDK_SETTINGS)?)?.stamp != self.settings_stamp
+            or observe(sdk_member(physical, SYSTEM_VERSION)?)?.stamp != self.system_stamp
+        ):
+            return Err("Apple SDK identity changed during the governed compiler invocation")
+        mut names: set[str] = set()
+        names.add(str(SDK_SETTINGS))
+        names.add(str(SYSTEM_VERSION))
+        for path in sources:
+            if let Some(member) = sdk_relative(path, self.sdk.0, physical.0):
+                names.add(str(member))
+        if let Some(report) = link_report:
+            for path in apple_link_inputs(report)?:
+                if let Some(member) = sdk_relative(path, self.sdk.0, physical.0):
+                    names.add(str(member))
+        mut members: list[SdkMember] = []
+        for name in sorted(list(names)):
+            path = sdk_member(physical, name)?
+            before = observed_metadata(path)?
+            if not before.immutable() and not follows_snapshot(self.time, before):
+                return Err(f"Apple SDK member has no unchanged generation since compiler launch: {name}")
+            digest = member_digest(physical, name, self.identity)?
+            if observed_metadata(path)?.stamp() != before.stamp():
+                return Err(f"Apple SDK member changed during admission: {name}")
+            members.append(SdkMember(path=name, digest=digest))
+        return Ok(SdkReceipt(
+            name=self.identity.name, version=self.identity.version, build=self.identity.build, members=members,
+        ))
+
+
+pub def sdk_identity_receipt(sdk: Path) -> Result[SdkReceipt, str]:
+    """Read the identity documents and derive their content digests from the same bytes."""
+    settings, settings_digest = identity_document(sdk, SDK_SETTINGS)?
+    system, system_digest = identity_document(sdk, SYSTEM_VERSION)?
+    value = parse_json(settings)?
+    name = required_text(value, "CanonicalName")?
+    version = required_text(value, "Version")?
+    build = system_build(system)?
+    if name == "" or version == "" or build == "":
+        return Err("Apple SDK identity is incomplete")
+    return Ok(SdkReceipt(name=name, version=version, build=build, members=[
+        SdkMember(path=SDK_SETTINGS, digest=settings_digest),
+        SdkMember(path=SYSTEM_VERSION, digest=system_digest),
+    ]))
+
+
+pub def read_sdk_receipt(path: Path) -> Result[SdkReceipt, str]:
+    """Read one standalone SDK receipt, such as a producer's staged proof."""
+    return decode_sdk_receipt(read_bytes(path)?)
+
+
+pub def decode_sdk_receipt(encoded: bytes) -> Result[SdkReceipt, str]:
+    """Read one canonical SDK receipt and require both identity documents."""
+    fields = decode_graph_row(encoded, SDK_ROW, receipt_description(), 4)?
+    mut members: list[SdkMember] = []
+    mut previous = ""
+    for value in items(fields[1].value)?:
+        pair = tuple_items(value, 2)?
+        name = text(pair[0])?
+        digest = text(pair[1])?
+        if name <= previous or path_problem(name) is not None or len(digest) != 64:
+            return Err(f"invalid Apple SDK receipt member: {name}")
+        members.append(SdkMember(path=name, digest=digest))
+        previous = name
+    names = [member.path for member in members]
+    if SDK_SETTINGS not in names or SYSTEM_VERSION not in names:
+        return Err("the Apple SDK receipt lacks its identity documents")
+    return Ok(SdkReceipt(
+        name=text(fields[2].value)?, version=text(fields[3].value)?, build=text(fields[0].value)?, members=members,
+    ))
+
+
+pub def sdk_relative(path: str, root: str, physical: str) -> Option[str]:
+    """Recognize the SDK spelling passed to the child and the physical spelling it may report."""
+    for prefix in [root, physical]:
+        if path.startswith(prefix + "/"):
+            return Some(path[len(prefix) + 1:])
+    return None
+
+
+pub def compiler_dependency_paths(report: Path) -> Result[list[str], str]:
+    """Read the already produced compiler dependency list, with rustc's escaping rules."""
+    paths, _ = dependency_inputs(read(report)?)?
+    return Ok(paths)
+
+
+def receipt_description() -> Description:
+    """Describe the first typed SDK receipt and its ordered member pairs."""
+    return model_description(SDK_ROW, "incan.oven.macro-sdk/1", [
+        ModelField(identity=b"build_", name="build", storage="string"),
+        ModelField(identity=b"member", name="members", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"name__", name="name", storage="string"),
+        ModelField(identity=b"versio", name="version", storage="string"),
+    ])
+
+
+def follows_snapshot(time: Option[FilesystemTime], member: FileMetadata) -> bool:
+    """Prove a reported member predates the launch without sampling a new clock after compilation."""
+    if let Some(witness) = time:
+        return witness.follows(member)
+    return false
+
+
+def identity_document(sdk: Path, name: str) -> Result[tuple[str, str], str]:
+    """Decode and digest one stable file without a second payload read."""
+    path = sdk_member(sdk, name)?
+    before = observe(path)?.stamp
+    content = read_bytes(path)?
+    digest = hexlify(sha256.digest(content))
+    if observe(path)?.stamp != before:
+        return Err(f"Apple SDK member changed during admission: {name}")
+    document = RustString.from_utf8(content).map_err((error) => f"Apple SDK member {name}: {error}")?
+    return Ok((str(document), digest))
+
+
+def system_build(document: str) -> Result[str, str]:
+    """Read the build string from the SDK's SystemVersion property list."""
+    fields = document.split("<key>ProductBuildVersion</key>")
+    if len(fields) == 2:
+        value = fields[1].strip()
+        if value.startswith("<string>") and "</string>" in value:
+            return Ok(value[8:].split("</string>")[0])
+    return Err(f"Apple SDK member {SYSTEM_VERSION} does not name its product build")
+
+
+def sdk_member(sdk: Path, name: str) -> Result[Path, str]:
+    """Follow a member alias only inside the same physical SDK."""
+    if let Some(reason) = path_problem(name):
+        return Err(f"invalid Apple SDK member {name}: {reason}")
+    root = io_result(sdk.resolve())?
+    path = root.joinpath(name)
+    if not path.is_file():
+        return Err(f"Apple SDK member is missing: {name}")
+    physical = io_result(path.resolve())?
+    if not physical.0.startswith(root.0 + "/"):
+        return Err(f"Apple SDK member resolves outside the selected SDK: {name}")
+    return Ok(physical)
+
+
+def member_digest(sdk: Path, name: str, identity: SdkReceipt) -> Result[str, str]:
+    """Reuse an identity member's digest and admit the stable bytes of each additional input once."""
+    for member in identity.members:
+        if member.path == name:
+            return Ok(member.digest)
+    path = sdk_member(sdk, name)?
+    before = observe(path)?.stamp
+    digest = installed_digest(path)?
+    if observe(path)?.stamp != before:
+        return Err(f"Apple SDK member changed during admission: {name}")
+    return Ok(digest)
+
+
+def apple_link_inputs(path: Path) -> Result[list[str], str]:
+    """Read only successful inputs from ld's opcode and NUL-terminated path records."""
+    data = read_bytes(path)?
+    mut at = 0
+    mut end = 1
+    mut inputs: list[str] = []
+    if len(data) == 0 or data[0] != 0u8:
+        return Err("Apple linker dependency report has no version record")
+    while end < len(data):
+        if data[end] != 0u8:
+            end += 1
+            continue
+        if end == at + 1:
+            return Err("Apple linker dependency report has an empty record")
+        if data[at] == 16u8:
+            name = RustString.from_utf8(data[at + 1:end]).map_err((error) => str(error))?
+            inputs.append(str(name))
+        at = end + 1
+        end = at + 1
+    if at != len(data):
+        return Err("Apple linker dependency report is empty or truncated")
+    return Ok(inputs)

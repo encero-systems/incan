@@ -1,0 +1,14 @@
+# behavior: An import used only in a generic bound still supplies closed native trait evidence (#4177).
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::convert import From as RustFrom
+
+
+def admits_int[T with RustFrom[int]](value: T) -> bool:
+    """Require the Rust conversion without invoking it."""
+    return true
+
+
+def main() -> None:
+    """Exercise the imported bound without an associated trait call."""
+    println(admits_int(true))

@@ -7,6 +7,7 @@ from rust::std::string import String as RustString
 from request_environment import get_or, rust_environment
 from std.fs import Path
 from std.json import JsonValue
+from apple_sdk_receipt import SDK_SETTINGS
 from files import json_text, read_json
 from home_paths import home
 from json_fields import required_text
@@ -66,6 +67,16 @@ pub def configure_sdk(mut command: BorrowedMut[Command], sysroot: str) -> Result
     return Ok(None)
 
 
+pub def sdk_root(sysroot: str) -> Result[str, str]:
+    """Resolve the selected Apple SDK, including an explicit SDKROOT."""
+    if OS != "macos" or not targets_apple():
+        return Ok("")
+    explicit = get_or("SDKROOT", "")
+    if explicit != "":
+        return Ok(explicit)
+    return selected_sdk(sysroot)
+
+
 pub def sdk_paths(sysroot: str) -> Result[list[str], str]:
     """The selection and SDK generations a native link observes before reusing its compiler fingerprint."""
     if OS != "macos" or not targets_apple():
@@ -82,7 +93,7 @@ pub def sdk_paths(sysroot: str) -> Result[list[str], str]:
     if root != "":
         paths.append(root)
         paths.append(Path(root).parent().0)
-        paths.append(Path(root).joinpath("SDKSettings.json").0)
+        paths.append(Path(root).joinpath(SDK_SETTINGS).0)
     return Ok(paths)
 
 
@@ -114,7 +125,7 @@ def sdk_observation(root: str) -> str:
     if root == "":
         return ""
     path = Path(root)
-    return "\n".join([observed(root), observed(path.parent().0), observed(path.joinpath("SDKSettings.json").0)])
+    return "\n".join([observed(root), observed(path.parent().0), observed(path.joinpath(SDK_SETTINGS).0)])
 
 
 def retained_sdk(record: Path, basis: str) -> Result[str, str]:
@@ -130,7 +141,7 @@ def retained_sdk(record: Path, basis: str) -> Result[str, str]:
 
 def valid_sdk(root: str) -> bool:
     """A discovered macOS SDK is an absolute directory with its settings file."""
-    return root.startswith("/") and root != "/" and Path(root).joinpath("SDKSettings.json").is_file()
+    return root.startswith("/") and root != "/" and Path(root).joinpath(SDK_SETTINGS).is_file()
 
 
 def discover() -> Result[str, str]:

@@ -50,6 +50,12 @@ impl PlanRecordProducts {
     }
 }
 
+/// Keep the carrier request and linked archives selected while the executable frames are still available.
+struct MacroCompilerSelection {
+    carrier_request: serde_json::Value,
+    archives: Vec<PathBuf>,
+}
+
 /// Everything native compilation reads and what it publishes after succeeding, owned so a fresh driver process can
 /// decode it. The driver identity is not carried: a fresh process verifies it again from the sysroot.
 #[derive(Serialize, Deserialize)]
@@ -290,14 +296,14 @@ impl RustcHandoff {
         self.captured_texts.clear();
         self.checked_sources = crate::spans::checked_texts()?;
         let path = self.output.with_extension("rustc-handoff");
-        let carrier_request = self.macro_carrier_request(identity)?;
+        let selection = self.macro_compiler_selection(identity)?;
         let mut handoff = self.into_writer();
         let written = if timing.observes_handoff() || handoff.macro_reach.is_some() {
             write_with_proof(&handoff, &path).and_then(|proof| {
                 if timing.observes_handoff() {
                     handoff.record_packet("writer", &path, proof);
                 }
-                handoff.write_macro_selection(&path, proof.1, carrier_request)
+                handoff.write_macro_selection(&path, proof.1, selection)
             })
         } else {
             write(&handoff, &path)
@@ -316,11 +322,11 @@ impl RustcHandoff {
         Ok(path)
     }
 
-    /// Select governed carrier inputs before the native handoff writer consumes the executable frames.
-    fn macro_carrier_request(
+    /// Select the governed link inputs before the native handoff writer consumes the executable frames.
+    fn macro_compiler_selection(
         &self,
         identity: &DriverIdentity,
-    ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<MacroCompilerSelection>, Box<dyn std::error::Error>> {
         if self.macro_reach.is_none() {
             return Ok(None);
         }
@@ -344,7 +350,10 @@ impl RustcHandoff {
                 .as_ref()
                 .is_some_and(crate::native_shared::governed::Selection::needs_producer)
         });
-        Ok(Some(serde_json::json!([carrier_request, carrier_selection])))
+        Ok(Some(MacroCompilerSelection {
+            carrier_request: serde_json::json!([carrier_request, carrier_selection]),
+            archives: crate::foreign::linked_archives(&self.plan, &self.rustc_args),
+        }))
     }
 
     /// Transfer the Plan's executable readers to a consuming writer with the same wire order.
@@ -390,12 +399,13 @@ impl<NativePlan> RustcHandoff<NativePlan> {
         &self,
         packet: &Path,
         digest: [u8; 32],
-        carriers: Option<serde_json::Value>,
+        selection: Option<MacroCompilerSelection>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let Some(reach) = &self.macro_reach else {
             return Ok(());
         };
-        let carriers = carriers.ok_or("native handoff has no governed carrier selection")?;
+        let selection = selection.ok_or("native handoff has no governed link selection")?;
+        let carriers = &selection.carrier_request;
         let carrier_request = &carriers[0];
         let carrier_selection = &carriers[1];
         let records = self.plan_record_products.as_ref().map(|product| &product.root);
@@ -417,6 +427,7 @@ impl<NativePlan> RustcHandoff<NativePlan> {
             "carrier_store": self.installed.store,
             "link_tools": self.installed.tools,
             "rustc_args": self.rustc_args,
+            "linked_archives": selection.archives,
             "library": self.kind == UnitKind::Library,
             "publication_stage": self.publication.as_ref().map(StagedLoafPublication::directory_name),
         });
@@ -534,7 +545,8 @@ fn compile_packet(
                 Ok(Some((mut deferred, identity))) => {
                     let mut digest = PlanDigest::new(std::io::sink());
                     std::io::copy(&mut File::open(path)?, &mut digest)?;
-                    deferred.write_macro_selection(path, digest.finish().1, &identity)?;
+                    let selection = deferred.macro_compiler_selection(&identity)?;
+                    deferred.write_macro_selection(path, digest.finish().1, selection)?;
                     if let Some(publication) = deferred.publication.take() {
                         publication.transfer();
                     }
@@ -611,6 +623,12 @@ impl RustcHandoff {
         }
         if let Some(report) = &mut self.plan_record_report {
             *report = outputs.join("report");
+        }
+        // A foreground request may already have selected a link report. Once the handoff chooses its
+        // owned exchange, the linker must write the replacement report there under the worker's grant.
+        const DARWIN_LINK_REPORT: &str = "-Clink-arg=-Wl,-dependency_info,";
+        if link_options.iter().any(|option| option.starts_with(DARWIN_LINK_REPORT)) {
+            self.rustc_args.retain(|option| !option.starts_with(DARWIN_LINK_REPORT));
         }
         self.rustc_args.extend_from_slice(link_options);
         Ok(())
