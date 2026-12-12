@@ -152,7 +152,9 @@ fn project_frame<'body>(
     let mut visit_statement = |position, statement: &'body Statement, branches: &[ClosureBranch]| {
         if !generator && !body.is_async {
             let previous = callables.closures.len();
-            callables.observe(body, statement, position, branches);
+            callables.observe(body, statement, position, branches, |identity| {
+                declarations.get(identity).copied().flatten()
+            });
             if let Some(site) = callables.closures.get(previous)
                 && let StatementKind::Assign {
                     rvalue: Rvalue::Closure { body: closure, .. },

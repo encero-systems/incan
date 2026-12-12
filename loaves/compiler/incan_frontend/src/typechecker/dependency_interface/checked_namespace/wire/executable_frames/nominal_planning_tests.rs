@@ -118,13 +118,17 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         sync: false,
         formats: Vec::new(),
     });
-    frame.demands.callable_arguments.push(super::CallableArgumentFacts {
-        statement: 4,
-        start: 19,
-        target: canonical,
-        slot: 2,
-        source: super::CallableArgumentSource::Closure(2),
-    });
+    frame.demands.callable_arguments.push(
+        internal_models_native::namespace_nominal_records::CallableArgumentFacts {
+            branches: Vec::new(),
+            fields: Vec::new(),
+            statement: 4,
+            start: 19,
+            target: canonical,
+            slot: 2,
+            source: super::CallableArgumentSource::Closure(2),
+        },
+    );
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(encoded.starts_with(b"NSNT\x07"));
     assert_eq!(

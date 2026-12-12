@@ -1,8 +1,8 @@
 //! Wire rows for checked closure sites and their independently retained capture storage.
 
 use internal_models_native::namespace_nominal_records::{
-    CallableItemFacts, ClosureBranch, ClosureCaptureAccess, ClosureCaptureSource, ClosureFrameFacts, ClosureRegion,
-    NominalFrameVersion,
+    CallableArgumentFacts, CallableArgumentSource, CallableItemFacts, ClosureBranch, ClosureCaptureAccess,
+    ClosureCaptureSource, ClosureFrameFacts, ClosureRegion, NominalFrameVersion,
 };
 
 use super::{Cell, Project, collections};
@@ -257,4 +257,118 @@ fn restore_capture_source(value: Cell) -> Result<ClosureCaptureSource, String> {
         source: usize::restore(source)?,
         access,
     })
+}
+
+/// Retain the checked call's helper address and the source of its callable storage.
+pub(super) fn project_callable_argument(argument: &CallableArgumentFacts, version: NominalFrameVersion) -> Cell {
+    let (tag, position) = match argument.source {
+        CallableArgumentSource::Closure(position) => (0usize, position),
+        CallableArgumentSource::Local(position) => (1, position),
+        CallableArgumentSource::ScopedClosure(position) => (2, position),
+    };
+    let source = if version.has_callable_inputs() {
+        Cell::Tuple(vec![tag.project(), position.project()])
+    } else {
+        position.project()
+    };
+    let mut fields = vec![
+        argument.statement.project(),
+        argument.start.project(),
+        encode_incan_symbol_identity(&argument.target).project(),
+        argument.slot.project(),
+        source,
+    ];
+    if version.has_scoped_callable_arguments() {
+        fields.push(Cell::List(
+            argument
+                .branches
+                .iter()
+                .map(|branch| project_closure_branch(branch, version))
+                .collect(),
+        ));
+        fields.push(collections::project_fields(&argument.fields));
+    }
+    Cell::Tuple(fields)
+}
+
+/// Restore the checked argument site and callable storage path before selecting its native ABI.
+pub(super) fn restore_callable_argument(
+    value: Cell,
+    version: NominalFrameVersion,
+) -> Result<CallableArgumentFacts, String> {
+    let Cell::Tuple(mut row) = value else {
+        return Err("invalid namespace callable argument".into());
+    };
+    let (branches, fields) = if version.has_scoped_callable_arguments() {
+        let fields = collections::restore_fields(row.pop().ok_or("missing namespace callable argument field path")?)?;
+        let Some(Cell::List(branches)) = row.pop() else {
+            return Err("invalid namespace callable argument regions".into());
+        };
+        let branches = branches
+            .into_iter()
+            .map(|branch| restore_closure_branch(branch, version))
+            .collect::<Result<_, _>>()?;
+        (branches, fields)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let [statement, start, target, slot, source] = row
+        .try_into()
+        .map_err(|_| "invalid namespace callable argument fields")?;
+    let source = if version.has_callable_inputs() {
+        let Cell::Tuple(selection) = source else {
+            return Err("invalid namespace callable source".into());
+        };
+        let [tag, position] = selection
+            .try_into()
+            .map_err(|_| "invalid namespace callable source fields")?;
+        let position = usize::restore(position)?;
+        match usize::restore(tag)? {
+            0 => CallableArgumentSource::Closure(position),
+            1 => CallableArgumentSource::Local(position),
+            2 if version.has_scoped_callable_arguments() => CallableArgumentSource::ScopedClosure(position),
+            _ => return Err("invalid namespace callable source kind".into()),
+        }
+    } else {
+        CallableArgumentSource::Closure(usize::restore(source)?)
+    };
+    Ok(CallableArgumentFacts {
+        branches,
+        statement: usize::restore(statement)?,
+        start: usize::restore(start)?,
+        target: super::restore_identity(&String::restore(target)?)?,
+        slot: usize::restore(slot)?,
+        source,
+        fields,
+    })
+}
+
+/// Check that each argument reads an earlier evaluator or an admitted local through its own checked path.
+pub(super) fn invalid_callable_arguments(
+    arguments: &[CallableArgumentFacts],
+    closures: &[ClosureFrameFacts],
+    invalid_slot: impl Fn(usize) -> bool,
+) -> bool {
+    arguments
+        .windows(2)
+        .any(|pair| pair[0].lexical_address().cmp(pair[1].lexical_address()).is_gt())
+        || arguments.iter().any(|argument| match argument.source {
+            CallableArgumentSource::Local(slot) => invalid_slot(slot),
+            CallableArgumentSource::Closure(source) => {
+                !argument.branches.is_empty()
+                    || !argument.fields.is_empty()
+                    || source >= argument.statement
+                    || closures
+                        .binary_search_by_key(&source, ClosureFrameFacts::root_statement)
+                        .ok()
+                        .is_none_or(|position| !closures[position].branches.is_empty())
+            }
+            CallableArgumentSource::ScopedClosure(source) => {
+                argument.branches.is_empty()
+                    || !argument.fields.is_empty()
+                    || closures
+                        .get(source)
+                        .is_none_or(|site| site.branches != argument.branches || site.statement >= argument.statement)
+            }
+        })
 }

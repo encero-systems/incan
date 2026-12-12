@@ -188,7 +188,7 @@ impl FrameSelection<'_> {
                 while arguments.peek().is_some_and(|argument| {
                     sites
                         .get(position + 1)
-                        .is_none_or(|next| argument.statement < next.root_statement())
+                        .is_none_or(|next| argument.lexical_address().cmp(next.lexical_address()).is_lt())
                 }) {
                     let Some(argument) = arguments.next() else { break };
                     self.declare_selected_callable_argument(declaration, argument, sites, &final_carriers, intrinsics)?;
@@ -250,18 +250,17 @@ impl FrameSelection<'_> {
     ) -> Result<(), String> {
         match argument.source {
             CallableArgumentSource::Local(slot) => {
-                let carrier = crate::frame_collection_uses::selected_field_type(self, slot, &[], intrinsics)?;
+                let carrier =
+                    crate::frame_collection_uses::selected_field_type(self, slot, &argument.fields, intrinsics)?;
                 if crate::closures::callable_copy_type(&carrier) {
                     self.declare_callable_argument(declaration, argument, &carrier, intrinsics)?;
                 }
             }
-            CallableArgumentSource::Closure(source) => {
-                let site = sites
-                    .binary_search_by_key(&source, |site| site.root_statement())
-                    .ok()
-                    .and_then(|position| sites.get(position))
-                    .filter(|site| site.branches.is_empty());
-                if let Some(carrier) = site.and_then(|site| carriers.get(&(site.destination + 1))) {
+            CallableArgumentSource::ScopedClosure(_) | CallableArgumentSource::Closure(_) => {
+                if let Some(carrier) = argument
+                    .closure_source(sites)
+                    .and_then(|site| carriers.get(&(site.destination + 1)))
+                {
                     self.declare_callable_argument(declaration, argument, carrier, intrinsics)?;
                 }
             }
@@ -315,7 +314,7 @@ impl FrameSelection<'_> {
         );
         let site = format!(
             "{}{}",
-            HelperSite::Statement(argument.statement).suffix(),
+            HelperSite::closure_suffix(&argument.branches, argument.statement),
             HelperSite::Input(argument.slot).suffix(),
         );
         let view = if pointer {
@@ -354,7 +353,7 @@ impl FrameSelection<'_> {
     ) -> Result<FrameDependencies, String> {
         let mut dependencies = FrameDependencies::default();
         let location = |start| indexed_location(line_starts, &HirSourceSpan::new(start, start), self.file);
-        let mut retain = |effect: FrameNativeUse<'_>, start: usize, dependencies: &mut FrameDependencies| {
+        let retain = |effect: FrameNativeUse<'_>, start: usize, dependencies: &mut FrameDependencies| {
             let span = location(start);
             if let Some(kind) = self.native_use(intrinsics, effect, &span, dependencies, native_owner)? {
                 dependencies.calls.push(Callee { kind, span });
@@ -368,7 +367,12 @@ impl FrameSelection<'_> {
             let mut callables = closure_frames::Projection::default();
             let mut helper_site = |position, statement: &incan_semantics_core::body_ir::Statement, branches: &[_]| {
                 if !generator && !self.body.is_async {
-                    callables.observe(self.body, statement, position, branches);
+                    callables.observe(self.body, statement, position, branches, |identity| {
+                        self.program
+                            .body_indices
+                            .unique(identity)
+                            .and_then(|index| self.module.bodies.get(index))
+                    });
                 }
                 false
             };

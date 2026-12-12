@@ -559,7 +559,9 @@ pub enum ExternalUseOrder {
 /// A checked argument and the earlier closure site that supplies its callable carrier.
 #[derive(Debug, PartialEq)]
 pub struct CallableArgumentFacts {
-    /// Statement position within the enclosing frame.
+    /// Regions enclosing the call, in the checked traversal order.
+    pub branches: Vec<ClosureBranch>,
+    /// Statement position within the enclosing checked block.
     pub statement: usize,
     /// Byte offset of the call, shared by its lending helpers.
     pub start: usize,
@@ -569,6 +571,36 @@ pub struct CallableArgumentFacts {
     pub slot: usize,
     /// Exact checked storage of the provided callable.
     pub source: CallableArgumentSource,
+    /// Canonical field path for a projected pointer input.
+    pub fields: Vec<FrameFieldRead>,
+}
+
+impl CallableArgumentFacts {
+    /// Compare call sites in the same traversal order as their lifted producers.
+    pub fn lexical_address(&self) -> impl Iterator<Item = (usize, Option<ClosureRegion>)> + '_ {
+        closure_records::closure_lexical_address(&self.branches, self.statement)
+    }
+
+    /// Lend the earlier closure declaration addressed by this argument's checked source.
+    pub fn closure_source<'a>(&self, sites: &'a [ClosureFrameFacts]) -> Option<&'a ClosureFrameFacts> {
+        match self.source {
+            CallableArgumentSource::Local(_) => None,
+            CallableArgumentSource::Closure(statement) => {
+                let position = sites
+                    .binary_search_by_key(&statement, ClosureFrameFacts::root_statement)
+                    .ok()?;
+                sites.get(position).filter(|site| site.branches.is_empty())
+            }
+            CallableArgumentSource::ScopedClosure(ordinal) => sites.get(ordinal),
+        }
+    }
+
+    /// Whether this call needs a complete checked path or a projected pointer.
+    pub fn uses_scoped_argument(&self) -> bool {
+        !self.branches.is_empty()
+            || !self.fields.is_empty()
+            || matches!(self.source, CallableArgumentSource::ScopedClosure(_))
+    }
 }
 
 /// A checked argument's declared callable storage.
@@ -576,6 +608,8 @@ pub struct CallableArgumentFacts {
 pub enum CallableArgumentSource {
     /// A preceding literal closure construction in the same frame.
     Closure(usize),
+    /// The ordinal of a preceding evaluator declared in a nested checked block.
+    ScopedClosure(usize),
     /// A checked whole local holding a stateless callable.
     Local(usize),
 }

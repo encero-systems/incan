@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const SCOPED_CALLABLE_ARGUMENT_FRAME_VERSION: &[u8] = b"NSNT\x3b";
 const ELEMENT_COMPARISON_FRAME_VERSION: &[u8] = b"NSNT\x3a";
 const ASSOCIATED_APPLICATION_FRAME_VERSION: &[u8] = b"NSNT\x39";
 const FUTURE_SITE_FRAME_VERSION: &[u8] = b"NSNT\x38";
@@ -182,6 +183,8 @@ pub enum NominalFrameVersion {
     AssociatedApplications,
     /// A comparison can close a plain indexed element as well as an indexed field.
     ElementComparisons,
+    /// A callable input retains its checked regions and projected pointer storage.
+    ScopedCallableArguments,
 }
 
 impl NominalFrameVersion {
@@ -458,6 +461,11 @@ impl NominalFrameVersion {
         self >= Self::ElementComparisons
     }
 
+    /// Whether call argument rows retain lexical regions and canonical fields.
+    pub fn has_scoped_callable_arguments(self) -> bool {
+        self >= Self::ScopedCallableArguments
+    }
+
     /// Whether this row admits the generic dictionary lookup-with-default tag.
     pub fn has_dictionary_defaults(self) -> bool {
         self >= Self::DictionaryDefault
@@ -593,6 +601,10 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::ScopedCallableArguments => prepared_schema!(
+                ScopedCallableArguments,
+                "namespace nominal frames with checked callable argument paths"
+            ),
             Self::ElementComparisons => prepared_schema!(
                 ElementComparisons,
                 "namespace nominal frames with checked element comparisons"
@@ -733,6 +745,7 @@ impl NominalFrameVersion {
             Self::FutureSites => FUTURE_SITE_FRAME_VERSION,
             Self::AssociatedApplications => ASSOCIATED_APPLICATION_FRAME_VERSION,
             Self::ElementComparisons => ELEMENT_COMPARISON_FRAME_VERSION,
+            Self::ScopedCallableArguments => SCOPED_CALLABLE_ARGUMENT_FRAME_VERSION,
         }
     }
 }
@@ -753,7 +766,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(ELEMENT_COMPARISON_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(SCOPED_CALLABLE_ARGUMENT_FRAME_VERSION) {
+        (NominalFrameVersion::ScopedCallableArguments, row)
+    } else if let Some(row) = encoded.strip_prefix(ELEMENT_COMPARISON_FRAME_VERSION) {
         (NominalFrameVersion::ElementComparisons, row)
     } else if let Some(row) = encoded.strip_prefix(ASSOCIATED_APPLICATION_FRAME_VERSION) {
         (NominalFrameVersion::AssociatedApplications, row)

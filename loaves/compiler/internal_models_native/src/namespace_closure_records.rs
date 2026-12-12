@@ -137,10 +137,7 @@ impl ClosureFrameFacts {
 
     /// Compare complete checked positions in the lowering traversal's lexical and arm order.
     pub fn lexical_address(&self) -> impl Iterator<Item = (usize, Option<ClosureRegion>)> + '_ {
-        self.branches
-            .iter()
-            .map(|branch| (branch.statement, Some(branch.region)))
-            .chain(std::iter::once((self.statement, None)))
+        closure_lexical_address(&self.branches, self.statement)
     }
 
     /// Whether the checked callback needs independently owned capture storage.
@@ -156,4 +153,15 @@ impl ClosureFrameFacts {
                 .iter()
                 .any(|branch| !matches!(branch.region, ClosureRegion::Then | ClosureRegion::Else))
     }
+}
+
+/// Compare a site by checked lexical position without allocating a path.
+pub(super) fn closure_lexical_address(
+    branches: &[ClosureBranch],
+    statement: usize,
+) -> impl Iterator<Item = (usize, Option<ClosureRegion>)> + '_ {
+    branches
+        .iter()
+        .map(|branch| (branch.statement, Some(branch.region)))
+        .chain(std::iter::once((statement, None)))
 }

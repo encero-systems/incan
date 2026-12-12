@@ -8,7 +8,16 @@ use internal_models_native::namespace_nominal_records::{
 pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
     use internal_models_native::namespace_nominal_records::{NativeCallFacts, StaticCollectionOperation};
 
-    use internal_models_native::namespace_nominal_records::CheckedOperandAccess;
+    use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, CheckedOperandAccess};
+    if frames.iter().any(|frame| {
+        frame
+            .demands
+            .callable_arguments
+            .iter()
+            .any(CallableArgumentFacts::uses_scoped_argument)
+    }) {
+        return Some(NominalFrameVersion::ScopedCallableArguments);
+    }
     if frames.iter().any(|frame| {
         frame.demands.collection_calls.iter().any(|call| {
             matches!(&call.kind, CollectionCallKind::IndexedCompare { operands, .. }

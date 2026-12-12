@@ -3,10 +3,10 @@
 use incan_semantics_core::body_ir::{CheckedForeignCall, TypeMetadataOperation, TypeMetadataTarget};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, decode_incan_symbol_identity, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CallableArgumentSource, CheckedSequenceRead, CheckedTextInput, CloneCallFacts,
-    CloneReceiverStep, ClosureFrameFacts, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead,
-    FrameMemberReceiver, FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
-    TextLoopFacts, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
+    CallableArgumentSource, CheckedSequenceRead, CheckedTextInput, CloneCallFacts, CloneReceiverStep,
+    ClosureFrameFacts, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver,
+    FrameStorageFacts, GenericCallFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion, TextLoopFacts,
+    decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
@@ -14,7 +14,7 @@ use super::field;
 
 #[path = "nominal_closure_sites.rs"]
 mod closure_sites;
-use closure_sites::{project_closure, restore_closure};
+use closure_sites::{project_callable_argument, project_closure, restore_callable_argument, restore_closure};
 
 #[path = "nominal_collections.rs"]
 mod collections;
@@ -627,16 +627,7 @@ fn validate_demand_slots(demands: &FrameDemandFacts, locals: usize) -> Result<()
                 || pair[0].root_statement() == pair[1].root_statement()
                     && (pair[0].branches.is_empty() || pair[1].branches.is_empty())
         })
-        || demands
-            .callable_arguments
-            .windows(2)
-            .any(|pair| pair[0].statement > pair[1].statement)
-        || demands.callable_arguments.iter().any(|argument| match argument.source {
-            CallableArgumentSource::Local(slot) => invalid(slot),
-            CallableArgumentSource::Closure(source) => source >= argument.statement
-                || demands.closures.binary_search_by_key(&source, ClosureFrameFacts::root_statement)
-                    .ok().is_none_or(|position| !demands.closures[position].branches.is_empty()),
-        })
+        || closure_sites::invalid_callable_arguments(&demands.callable_arguments, &demands.closures, invalid)
         || demands
             .storage
             .polls
@@ -797,61 +788,6 @@ fn project_demands(demands: &FrameDemandFacts, version: NominalFrameVersion) -> 
         ));
     }
     Ok(Cell::Tuple(fields))
-}
-
-/// Bind the resolved argument slot to its earlier literal closure site.
-fn project_callable_argument(argument: &CallableArgumentFacts, version: NominalFrameVersion) -> Cell {
-    let source = if version.has_callable_inputs() {
-        let (tag, position) = match argument.source {
-            CallableArgumentSource::Closure(position) => (0usize, position),
-            CallableArgumentSource::Local(position) => (1, position),
-        };
-        Cell::Tuple(vec![tag.project(), position.project()])
-    } else {
-        match argument.source {
-            CallableArgumentSource::Closure(position) | CallableArgumentSource::Local(position) => position.project(),
-        }
-    };
-    Cell::Tuple(vec![
-        argument.statement.project(),
-        argument.start.project(),
-        encode_incan_symbol_identity(&argument.target).project(),
-        argument.slot.project(),
-        source,
-    ])
-}
-
-/// Restore the exact callable site and checked target used to select its argument ABI.
-fn restore_callable_argument(value: Cell, version: NominalFrameVersion) -> Result<CallableArgumentFacts, String> {
-    let Cell::Tuple(fields) = value else {
-        return Err("invalid namespace callable argument".into());
-    };
-    let [statement, start, target, slot, source] = fields
-        .try_into()
-        .map_err(|_| "invalid namespace callable argument fields")?;
-    let source = if version.has_callable_inputs() {
-        let Cell::Tuple(selection) = source else {
-            return Err("invalid namespace callable source".into());
-        };
-        let [tag, position] = selection
-            .try_into()
-            .map_err(|_| "invalid namespace callable source fields")?;
-        let position = usize::restore(position)?;
-        match usize::restore(tag)? {
-            0 => CallableArgumentSource::Closure(position),
-            1 => CallableArgumentSource::Local(position),
-            _ => return Err("invalid namespace callable source kind".into()),
-        }
-    } else {
-        CallableArgumentSource::Closure(usize::restore(source)?)
-    };
-    Ok(CallableArgumentFacts {
-        statement: usize::restore(statement)?,
-        start: usize::restore(start)?,
-        target: restore_identity(&String::restore(target)?)?,
-        slot: usize::restore(slot)?,
-        source,
-    })
 }
 
 /// Store the selected field-table target. The wire row implies the operation, so other metadata operations

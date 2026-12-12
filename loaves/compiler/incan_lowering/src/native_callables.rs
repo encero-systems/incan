@@ -70,13 +70,9 @@ pub(crate) fn declares_pointer_callbacks(
             return Ok(false);
         };
         let source = match argument.source {
-            CallableArgumentSource::Local(local) => selected_field_type(frame, local, &[], intrinsics)?,
-            CallableArgumentSource::Closure(statement) => {
-                let site = facts
-                    .closures
-                    .iter()
-                    .find(|site| site.branches.is_empty() && site.statement == statement);
-                let Some(site) = site else {
+            CallableArgumentSource::Local(local) => selected_field_type(frame, local, &argument.fields, intrinsics)?,
+            CallableArgumentSource::Closure(_) | CallableArgumentSource::ScopedClosure(_) => {
+                let Some(site) = argument.closure_source(&facts.closures) else {
                     return Ok(false);
                 };
                 if !site.captures.is_empty() || site.requires_owned_environment() {

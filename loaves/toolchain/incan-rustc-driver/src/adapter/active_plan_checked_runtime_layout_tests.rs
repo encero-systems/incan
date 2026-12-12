@@ -160,6 +160,11 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         "pub def named_callback(value: int) -> int:\n    callback = named_source\n    return callback(value)\n",
         "def apply_named(callback: (int) -> int, value: int) -> int:\n    return callback(value)\n",
         "pub def forward_named(value: int) -> int:\n    return apply_named(named_source, value)\n",
+        "pub model CallbackSource:\n    pub transform: (int) -> int\n",
+        "pub def forward_projected(source: CallbackSource, value: int) -> int:\n",
+        "    if value > 0:\n        return apply_named(source.transform, value)\n    return value\n",
+        "pub def forward_scoped(value: int, offset: int) -> int:\n",
+        "    if value > 0:\n        return apply_named((item) => item + offset, value)\n    return value\n",
         "pub def call_snapshot(callback: (Snapshot) -> int, value: Snapshot) -> int:\n",
         "    result = callback(value)\n    assert len(value.values) >= 0\n    return result\n",
         "pub def append_indexed(mut values: Dict[str, List[int]], key: str) -> None:\n    values[key].append(6)\n",
@@ -666,8 +671,8 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         .collect::<Vec<_>>();
     assert_eq!(
         helpers.len(),
-        6,
-        "expected three checked evaluator and constructor pairs"
+        8,
+        "expected four checked evaluator and constructor pairs"
     );
     for helper in helpers {
         assert!(
@@ -675,6 +680,20 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
             "checked declaration omitted a callback helper"
         );
     }
+    let mut scoped_adapters = 0;
+    for helper in &placed.functions {
+        if (helper.name.starts_with("__incan_pointer_closure_")
+            || helper.name.starts_with("__incan_borrowed_callable_"))
+            && helper.name.contains("_then_s")
+        {
+            assert!(checked.owners().any(|owner| owner == helper.name));
+            scoped_adapters += 1;
+        }
+    }
+    assert!(
+        scoped_adapters >= 3,
+        "missing projected pointer or scoped callback adapters"
+    );
     for call in [
         "own_generic(value)",
         "choose_snapshot(value)",

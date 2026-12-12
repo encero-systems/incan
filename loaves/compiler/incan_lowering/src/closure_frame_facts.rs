@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use incan_semantics_core::body_ir::{
-    Body, CallableTarget, Callee, LocalOrigin, Operand, OwnershipFact, Rvalue, Statement, StatementKind,
+    Body, CallableTarget, Callee, LocalOrigin, Operand, OwnershipFact, PlaceElem, Rvalue, Statement, StatementKind,
 };
-use incan_semantics_core::{IncanPrimitiveType, IncanType};
+use incan_semantics_core::{CanonicalSymbolId, IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
     CallableArgumentFacts, CallableArgumentSource, CallableItemFacts, ClosureBranch, ClosureCaptureAccess,
     ClosureCaptureSource, ClosureFrameFacts,
@@ -17,10 +17,11 @@ use crate::partial_callables::default_flags;
 use crate::shared_callables::scalar_capture;
 use crate::types::primitive_type;
 
-/// Literal callable and argument selections at reached top-level statements.
+/// Literal callable and argument selections at reached checked statements.
 #[derive(Default)]
 pub(crate) struct Projection {
-    live: BTreeMap<usize, usize>,
+    live: BTreeMap<usize, CallableArgumentSource>,
+    scope: Vec<ClosureBranch>,
     separate_evaluator_demands: bool,
     pub(crate) closures: Vec<ClosureFrameFacts>,
     pub(crate) arguments: Vec<CallableArgumentFacts>,
@@ -37,16 +38,22 @@ impl Projection {
     }
 
     /// Keep a callable locally available until its checked destination changes or its value is dropped.
-    pub(crate) fn observe(&mut self, owner: &Body, statement: &Statement, position: usize, branches: &[ClosureBranch]) {
+    pub(crate) fn observe<'a>(
+        &mut self,
+        owner: &Body,
+        statement: &Statement,
+        position: usize,
+        branches: &[ClosureBranch],
+        declaration: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+    ) {
         if let Some(item) = crate::callable_item_declarations::checked_named_item(owner, statement, position, branches)
         {
             self.items.push(item);
         }
-        if !branches.is_empty() {
-            if let Some(closure) = project(owner, statement, position, branches, self.separate_evaluator_demands) {
-                self.closures.push(closure);
-            }
-            return;
+        if self.scope != branches {
+            self.live.clear();
+            self.scope.clear();
+            self.scope.extend_from_slice(branches);
         }
         match &statement.kind {
             StatementKind::Assign { place, rvalue } => {
@@ -60,7 +67,12 @@ impl Projection {
                     self.live.remove(&local.index());
                 }
                 if let Some(closure) = project(owner, statement, position, branches, self.separate_evaluator_demands) {
-                    self.live.insert(closure.destination, position);
+                    let source = if branches.is_empty() {
+                        CallableArgumentSource::Closure(position)
+                    } else {
+                        CallableArgumentSource::ScopedClosure(self.closures.len())
+                    };
+                    self.live.insert(closure.destination, source);
                     self.closures.push(closure);
                 } else if let Some((destination, source)) = whole_slot(place).zip(moved) {
                     self.live.insert(destination, source);
@@ -72,33 +84,14 @@ impl Projection {
                 args,
                 ..
             } => {
-                if let Callee::Function(CallableTarget::Named(target)) = callee
-                    && target.builtin.is_none()
-                    && let Some(identity) = &target.canonical
-                    && !has_defaulted_slots(&target.binding)
-                {
-                    let rust = matches!(identity.origin, incan_semantics_core::SymbolOrigin::RustCrate(_));
-                    if rust || target.type_args.is_empty() && target.receiver_type.is_none() {
-                        let binding = target.binding.slot_arguments();
-                        if binding.is_some_and(|slots| args.len() == slots.len()) || rust && binding.is_none() {
-                            for (position_in_call, element) in args.iter().enumerate() {
-                                let slot = binding.map_or(position_in_call, |slots| slots[position_in_call].slot);
-                                if let Some(Operand::Place(read)) = element.as_one()
-                                    && read.place.projection.is_empty()
-                                    && let Some(local) = read.place.local_id()
-                                    && let Some(source) = self.argument_source(owner, local.index(), rust)
-                                {
-                                    self.arguments.push(CallableArgumentFacts {
-                                        statement: position,
-                                        start: statement.span.start,
-                                        target: identity.clone(),
-                                        slot,
-                                        source,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                if let Callee::Function(CallableTarget::Named(target)) = callee {
+                    self.checked_call(
+                        owner,
+                        target,
+                        args,
+                        (position, statement.span.start, branches),
+                        declaration,
+                    );
                 }
                 if let Some(local) = destination.as_ref().and_then(|place| place.local_id()) {
                     self.live.remove(&local.index());
@@ -112,10 +105,77 @@ impl Projection {
         }
     }
 
+    /// Record the written callable argument and the call site's path before either native helper is emitted.
+    fn checked_call<'a>(
+        &mut self,
+        owner: &Body,
+        target: &incan_semantics_core::body_ir::NamedCallableTarget,
+        arguments: &[incan_semantics_core::body_ir::ArgumentElement],
+        (statement, start, branches): (usize, usize, &[ClosureBranch]),
+        declaration: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
+    ) {
+        let Some(identity) = &target.canonical else { return };
+        let rust = matches!(identity.origin, incan_semantics_core::SymbolOrigin::RustCrate(_));
+        if target.builtin.is_some()
+            || has_defaulted_slots(&target.binding)
+            || !rust && (!target.type_args.is_empty() || target.receiver_type.is_some())
+        {
+            return;
+        }
+        let binding = target.binding.slot_arguments();
+        if !(binding.is_some_and(|slots| arguments.len() == slots.len()) || rust && binding.is_none()) {
+            return;
+        }
+        let declared = std::cell::OnceCell::new();
+        for (index, element) in arguments.iter().enumerate() {
+            let slot = binding.map_or(index, |slots| slots[index].slot);
+            let Some(Operand::Place(read)) = element.as_one() else {
+                continue;
+            };
+            let Some(local) = read.place.local_id().map(|local| local.index()) else {
+                continue;
+            };
+            let (source, fields) = if read.place.projection.is_empty() {
+                let Some(source) = self.argument_source(owner, local, rust) else {
+                    continue;
+                };
+                (source, Vec::new())
+            } else {
+                let Some(param) = declared
+                    .get_or_init(|| declaration(identity))
+                    .and_then(|body| body.params.get(slot))
+                else {
+                    continue;
+                };
+                if !matches!(param.ty, IncanType::Function { .. }) {
+                    continue;
+                }
+                let projection = &read.place.projection;
+                let prefix = projection.strip_prefix(&[PlaceElem::Deref]).unwrap_or(projection);
+                let Some(fields) = crate::frame_collection_uses::checked_collection_fields_in(prefix) else {
+                    continue;
+                };
+                if fields.is_empty() {
+                    continue;
+                }
+                (CallableArgumentSource::Local(local), fields)
+            };
+            self.arguments.push(CallableArgumentFacts {
+                branches: branches.to_vec(),
+                statement,
+                start,
+                target: identity.clone(),
+                slot,
+                source,
+                fields,
+            });
+        }
+    }
+
     /// Lend a live closure source or a checked whole local with an independent function-pointer representation.
     fn argument_source(&self, owner: &Body, local: usize, rust: bool) -> Option<CallableArgumentSource> {
         if let Some(&source) = self.live.get(&local) {
-            return Some(CallableArgumentSource::Closure(source));
+            return Some(source);
         }
         let binding = owner.locals.get(local)?;
         if !matches!(binding.ty, IncanType::Function { .. })
