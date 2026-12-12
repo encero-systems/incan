@@ -6,6 +6,7 @@
     feature(fn_traits, ptr_metadata, rustc_attrs, tuple_trait, unboxed_closures)
 )]
 
+pub mod authority;
 // The seed builds the stable primitives closure. The candidate admits this module with its declared Rust features.
 #[cfg(incan_unstable_library)]
 #[doc(hidden)]

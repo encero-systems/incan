@@ -148,8 +148,9 @@ pub(crate) fn write_group(writer: &EntryWriter<'_>, members: &[Member], requeste
         written.push_str(&group);
     }
     written.push_str(&run_function(writer, members, &blocking)?);
+    let (ok, err, _, _) = constructor_spellings();
     written.push_str(&format!(
-        "\n\ndef {PREFIX}_selected(entry: str) -> bool:\n    selected = {PREFIX}_get_or(\"{SELECTED_CASES}\", \"\")\n    return selected == \"\" or entry in selected.split(\",\")\n"
+        "\n\ndef {PREFIX}_selected(entry: str) -> bool:\n    match {PREFIX}_read_selection(\"{SELECTED_CASES}\"):\n        {ok}(value) =>\n            selected = str(value)\n            return selected == \"\" or entry in selected.split(\",\")\n        {err}(_) => return true\n"
     ));
     written.push_str(&blocking.write());
     if blocking.used() {

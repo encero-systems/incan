@@ -47,6 +47,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
         validated_newtype_coercions,
         source_targets,
         local_partial_method_targets,
+        restriction_declarations,
         bound_method_values,
     } = local;
     target.vocabulary_helper_tokens.extend(vocabulary_helper_tokens);
@@ -84,6 +85,7 @@ pub(super) fn append_expressions(target: &mut ExpressionArtifacts, local: Expres
     target.validated_newtype_coercions.extend(validated_newtype_coercions);
     target.source_targets.extend(source_targets);
     target.local_partial_method_targets.extend(local_partial_method_targets);
+    target.restriction_declarations.extend(restriction_declarations);
     target.bound_method_values.extend(bound_method_values);
 }
 
