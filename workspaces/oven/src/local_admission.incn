@@ -17,11 +17,14 @@ name a copied file by its place in that directory, the file a user opens and edi
 from std.fs import Path
 from git_pins import GitPins, LocalPin, lexical
 from git_store import GitStore
-from loaf_sources import LoafSelection, loaf_archive_entries, loaf_sources, named_documents, source_root_for
-from manifest_intent import ManifestSnapshot, decoded_manifest, intent_from_snapshot
+from loaf_sources import LoafSelection, loaf_sources, selection_of
+from lock_format import LOCK_NAME, lock_path, lock_text, published_lock, read_lock
+from manifest_intent import ManifestSnapshot, decoded_manifest
 from observation import ObservationClock, trace
 from source_archive_codec import TarEntry, archive_digest
+from source_tree_entries import source_entry
 from error_text import intake_result
+from workspace_inheritance import root_members
 
 
 pub def admit_local(
@@ -54,7 +57,7 @@ pub def admit_local(
             pins.pin_local(pin, "")
             return Ok(pin)
         # 2. The store lost the copy; the directory may still hold exactly the remembered files.
-        entries = loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)?
+        entries = admission_entries(selection, snapshot.evidence.raw_bytes)?
         digest = archive_digest(entries)?
         if digest != pin.digest:
             return Err(changed_refusal(pin, recorder, digest))
@@ -64,7 +67,7 @@ pub def admit_local(
     # 3. A first admission, or one `oven update` asked for.
     if pins.runs_locked():
         return Err(not_pinned(name, directory))
-    entries = loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)?
+    entries = admission_entries(selection, snapshot.evidence.raw_bytes)?
     trace(f"local Loaf {name} at {directory.0}: {len(entries)} selected files")
     digest = store.admit(directory, name, entries, clock)?
     line = admission_line(name, directory, entries, digest)
@@ -80,33 +83,37 @@ def not_pinned(name: str, directory: Path) -> str:
 
 pub def loaf_entries(directory: Path) -> Result[list[TarEntry], str]:
     """What admitting the Loaf at `directory` copies, selected from its manifest exactly as admission selects it."""
-    manifest = directory.joinpath("loaf.toml")
+    root = directory.resolve().map_err((error) => f"{directory.0}: {error.message()}")?
+    manifest = root.joinpath("loaf.toml")
     raw = manifest.read_bytes().map_err((error) => f"cannot {error.message()}")?
-    return loaf_entries_from_snapshot(directory, intake_result(decoded_manifest(raw, manifest.0))?)
+    return loaf_entries_from_snapshot(root, intake_result(decoded_manifest(raw, manifest.0))?)
 
 
 pub def loaf_entries_from_snapshot(directory: Path, snapshot: ManifestSnapshot) -> Result[list[TarEntry], str]:
     """Use the authenticated manifest already read during selection to produce the admission archive."""
     selection = selection_of(directory, snapshot)?
-    return loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)
+    return admission_entries(selection, snapshot.evidence.raw_bytes)
 
 
-def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[LoafSelection, str]:
-    """What the Loaf's manifest says its sources are: its intent, source roots and named documents."""
-    intent = intake_result(intent_from_snapshot(snapshot))?
-    mut rust_root = ""
-    match snapshot.parsed.get_optional[str]("rust.source.root"):
-        Ok(Some(found)) => rust_root = found
-        _ => pass
-    return Ok(
-        LoafSelection(
-            root=directory,
-            intent=intent,
-            source_root=source_root_for(directory, intent),
-            rust_root=rust_root,
-            documents=named_documents(snapshot.parsed),
-        ),
-    )
+def admission_entries(selection: LoafSelection, manifest: bytes) -> Result[list[TarEntry], str]:
+    """Add the recorded closure when present, slicing a workspace lock to this member as publishing does."""
+    mut entries = loaf_sources(selection, manifest)?
+    own = lock_path(selection.root)
+    if let Some(workspace) = intake_result(root_members(selection.root))?:
+        if workspace.root.0 != selection.root.0:
+            shared = lock_path(workspace.root)
+            if shared.is_file():
+                intent = selection.intent
+                sliced = published_lock(read_lock(shared)?, intent.name, intent.version).map_err(
+                    (reason) => f"{shared.0}: cannot select the source lock of {selection.root.0}: {reason}",
+                )?
+                entries.append(TarEntry(path=LOCK_NAME, executable=false, data=lock_text(sliced)?.encode("utf-8")))
+            elif own.is_file():
+                return Err(f"{own.0}: a workspace member must carry its closure from {shared.0}")
+            return Ok(entries)
+    if own.is_file():
+        entries.append(source_entry(own.0, LOCK_NAME)?)
+    return Ok(entries)
 
 
 def admission_line(name: str, directory: Path, entries: list[TarEntry], digest: str) -> str:
@@ -132,7 +139,7 @@ def changed_refusal(pin: LocalPin, recorder: str, found: str) -> str:
 pub def unselected_reads(diagnostics: str) -> Result[list[str], str]:
     """
     One line for each file a failed compile could not read inside an admitted copy: the file, relative to its Loaf,
-    is not among the sources the Loaf's facets select, so the copy does not hold it. Only a compile names such a read.
+    is absent from the copy. Older copies and reads introduced by macro expansion can still reach this diagnostic.
     """
     mut lines: list[str] = []
     store = match GitStore.existing()?:

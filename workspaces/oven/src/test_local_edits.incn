@@ -400,8 +400,9 @@ pub def test_oven_update_reports_the_rust_facet_archive_it_readmits() -> Result[
 
 pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None, str]:
     """
-    A Rust part that reads a file outside its `.rs` tree fails its build from the admitted copy, and the failure names
-    that file relative to the Loaf. An absolute include outside the copy is also refused when the file exists.
+    A Rust part selects its literal data include before packing, so the first consumer build reads the admitted
+    file after the original Loaf directory disappears. An include outside the declared Rust root or with an
+    absolute path is refused before packing, even when the file exists.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -409,23 +410,32 @@ pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None,
     leaf(root.joinpath("leaf"), "7")?
     make_directory(root.joinpath("leaf/data"))?
     write(root.joinpath("leaf/data/value.txt"), "7\n")?
-    reading = 'pub fn native_value() -> i64 { if include_str!("../../data/value.txt").is_empty() { 0 } else { 1 } }\n'
-    write(root.joinpath("leaf/rust/src/lib.rs"), reading)?
+    reading = (
+        'pub fn native_value() -> i64 {\n'
+        + '    i64::from(include_str!("../../data/value.txt").as_bytes()[0]) - i64::from(b\'0\')\n}\n'
+    )
+    source = root.joinpath("leaf/rust/src/lib.rs")
+    write(source, reading)?
     app = consumer(root.joinpath("app"), "../leaf")?
-    match run(binary(), ["run", "src/main.incn"], app, store):
-        Ok(_) => return Err("a Rust read outside the selected sources built from the admitted copy")
+    match run(oven(), ["lock"], app, store):
+        Ok(_) => return Err("a Rust include outside its declared source root was packed")
         Err(refusal) =>
-            physical = io_result(root.joinpath("leaf").resolve())?
-            named = f"`data/value.txt` is not among the sources the facets of the local Loaf at {physical.0} select"
-            assert named in refusal, refusal
+            assert 'include_str! names `../../data/value.txt`' in refusal, refusal
+            assert "outside the declared Rust source root" in refusal, refusal
+    make_directory(root.joinpath("leaf/rust/data"))?
+    write(root.joinpath("leaf/rust/data/value.txt"), "7\n")?
+    write(source, reading.replace("../../data/value.txt", "../data/value.txt"))?
+    _ = run(oven(), ["lock"], app, store)?
+    _ = io_result(root.joinpath("leaf").rename(root.joinpath("gone")))?
+    assert built(app, store)?.value == "7", "the admitted copy did not supply the literal Rust include"
     library = root.joinpath("lib_b")
-    external = io_result(root.joinpath("leaf/data/value.txt").resolve())?
+    external = io_result(root.joinpath("gone/rust/data/value.txt").resolve())?
     chain_rust(library, f"if include_str!(\"{external.0}\").is_empty() {{ 0 }} else {{ 1 }}")?
     direct = rust_facet_consumer(root.joinpath("direct"))?
     match run(binary(), ["run", "src/main.incn"], direct, store):
         Ok(_) => return Err("a Rust facet built with a live source outside its admitted copy")
         Err(refusal) =>
-            assert f"`{external.0}` is outside the admitted copy of the local Loaf" in refusal, refusal
+            assert f"`{external.0}`, which is not a portable relative source path" in refusal, refusal
     return stop_example_engine(binary(), store)
 
 
