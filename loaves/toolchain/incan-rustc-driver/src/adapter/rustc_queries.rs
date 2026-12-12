@@ -263,7 +263,8 @@ pub(super) fn mir_built<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> &'tcx Steal
         } else if crate::captured_generators::producer(function).is_some() {
             crate::captured_generators::callback(tcx, def, function)
         } else if crate::closures::constructor(function).is_some() {
-            crate::closures::callback(tcx, def, function)
+            let lifted = crate::closures::constructor(function).and_then(|(name, _)| plan.function(name));
+            crate::closures::callback(tcx, def, function, lifted)
         } else {
             return (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def);
         }

@@ -17,6 +17,13 @@ impl TypeChecker {
         let explicit_borrows = self.signature_keeps_explicit_borrows(&func.params, &route.result, route.source);
         let params = self.collected_function_params(func, explicit_borrows);
         let return_type = self.resolve_type_checked(&route.result);
+        let result_dependency = super::callable_results::callable_result_dependency(func, &params, &return_type);
+        if !result_dependency.is_unknown() {
+            self.type_info
+                .declarations
+                .callable_result_dependencies
+                .insert(span, result_dependency);
+        }
         let binding = FunctionBindingInfo {
             is_async: func.is_async(),
             params: params.clone(),
@@ -29,6 +36,7 @@ impl TypeChecker {
         };
         self.record_caller_visible_mut_params(binding.identity.as_ref(), &func.params, &params);
         let mut info = FunctionInfo {
+            result_dependency,
             params,
             return_type,
             is_async: func.is_async(),
@@ -120,6 +128,7 @@ impl TypeChecker {
                 let ty = self.resolve_type_checked(&annotation);
                 let ty = self.canonical_borrow_type(ty, explicit_borrows);
                 let is_mut = self.def_param_shows_changes_to_caller(&p.node, &ty);
+                let ty = self.callable_value_annotation(ty, &annotation.node, p.node.is_mut);
                 CallableParam::named_with_default(p.node.name.clone(), ty, p.node.kind, p.node.default.is_some())
                     .with_mut(is_mut)
                     .with_surface_type_name(surface_type_name)

@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess, IncanType};
 
 use crate::builtin_calls::coerce_numeric_operand;
-use crate::callable_values::callable_argument;
+use crate::callable_values::{CallableArgumentMode, callable_argument};
 use crate::carrier_operands::boundary_operand;
 use crate::checked_values::{scalar_constant, scalar_place};
 use crate::closures::{function_assignment, packed_input, parameter_representation};
@@ -34,6 +34,7 @@ use crate::lists::{is_list, is_mutable_list_reference};
 use crate::mutable_parameters::{exclusive_referent, mutable_argument};
 use crate::numerics::numeric_carrier;
 use crate::operand_borrows::{borrow_scalar_operand, borrow_slice_operand, borrow_str_operand, borrow_text_operand};
+use crate::plan_indices::table_position;
 use crate::slice_inputs::{read_only_list_slot, slice_element, vector_input_item};
 use crate::statements::is_nominal_type;
 use crate::static_storage::computed_static_root;
@@ -217,7 +218,7 @@ pub fn ordered_slot_operands(
         ArgumentBinding::Resolved {
             arguments,
             defaulted_slots,
-        } => resolved_slot_operands(builder, arguments, defaulted_slots.len(), elements, types, span, policy),
+        } => resolved_slot_operands(builder, arguments, defaulted_slots, elements, types, span, policy),
         ArgumentBinding::ResolvedDeclarationOrder {
             arguments,
             defaulted_slots,
@@ -227,7 +228,7 @@ pub fn ordered_slot_operands(
                     return Err("unsupported Body IR binding outside declaration order".into());
                 }
             }
-            resolved_slot_operands(builder, arguments, defaulted_slots.len(), elements, types, span, policy)
+            resolved_slot_operands(builder, arguments, defaulted_slots, elements, types, span, policy)
         }
         ArgumentBinding::UnresolvedPositional => {
             if !policy.positional || elements.len() - policy.offset != count {
@@ -255,18 +256,18 @@ pub fn ordered_slot_operands(
     }
 }
 
-/// Pass already evaluated resolved values by slot, preserving the ownership order their binding variant records.
+/// Pass evaluated values by slot and pack omission only where an erased callable accepts an absent argument.
 fn resolved_slot_operands(
     builder: &mut Builder,
     bindings: &[BoundArgument],
-    default_count: usize,
+    defaulted_slots: &[usize],
     elements: &[ArgumentElement],
     types: &[PlanType],
     span: &SourceSpan,
     policy: &SlotPolicy,
 ) -> Result<Vec<Operand>, String> {
     let count = types.len();
-    if default_count != 0 || bindings.len() != elements.len() - policy.offset || bindings.len() != count {
+    if bindings.len() != elements.len() - policy.offset || bindings.len() + defaulted_slots.len() != count {
         return Err("unsupported Body IR defaulted or incomplete ArgumentBinding".into());
     }
     let mut operands: Vec<Operand> = (0..count).map(|_| literal(Constant::Unit, span)).collect();
@@ -285,10 +286,20 @@ fn resolved_slot_operands(
             None => return Err("unsupported Body IR named or spread ArgumentElement".into()),
         }
     }
+    for &slot in defaulted_slots {
+        if slot >= count || occupied.contains(&slot) {
+            return Err("invalid Body IR default argument slot map".into());
+        }
+        let Some((owner, _)) = crate::callable_optionals::optional_slot(builder, &types[slot]) else {
+            return Err("unsupported Body IR defaulted or incomplete ArgumentBinding".into());
+        };
+        occupied.push(slot);
+        operands[slot] = crate::callable_optionals::pack_optional_slot(builder, &types[slot], owner, None, span);
+    }
     Ok(operands)
 }
 
-/// Honor explicit input authority before ordinary collection borrowing, callable adaptation, or boundary coercion.
+/// Preserve checked input access and pack present inputs at an erased callable's omittable slots.
 pub fn call_argument_operand(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -297,6 +308,23 @@ pub fn call_argument_operand(
     owned: bool,
     input_access: IncanInputAccess,
 ) -> Result<Operand, String> {
+    if let Some((owner, payload)) = crate::callable_optionals::optional_slot(builder, ty) {
+        if let SourceOperand::Place(read) = value
+            && read.place.projection.is_empty()
+            && let Some(local) = read.place.local_id()
+            && builder.locals[table_position(builder.plan_local(local))].ty == *ty
+        {
+            return boundary_operand(builder, value, ty, span);
+        }
+        let value = call_argument_operand(builder, value, &payload, span, owned, input_access)?;
+        return Ok(crate::callable_optionals::pack_optional_slot(
+            builder,
+            ty,
+            owner,
+            Some(value),
+            span,
+        ));
+    }
     let _ = owned;
     if input_access != IncanInputAccess::Inferred {
         return explicit_argument_operand(builder, value, ty, span, input_access);
@@ -305,9 +333,25 @@ pub fn call_argument_operand(
         return mutable_argument(builder, value, ty, span);
     }
     match ty {
-        PlanType::ClosureRef(signature) => return callable_argument(builder, value, signature, span, false),
+        PlanType::FunctionPointer(_)
+            if let SourceOperand::Place(read) = value
+                && read.fact == OwnershipFact::MutBorrow =>
+        {
+            // A mutable binder can hold a Copy function pointer by value. Only a reference argument
+            // may let its callee replace the caller's slot.
+            let place = scalar_place(builder, &read.place, span)?;
+            if crate::closures::callable_copy_type(&place_type(&builder.locals, &place)) {
+                return function_argument(builder, ty, read_place(place, false, span), span);
+            }
+        }
+        PlanType::ClosureRef(signature) => {
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::Shared);
+        }
         PlanType::ExclusiveClosure(signature) => {
-            return callable_argument(builder, value, signature, span, true);
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::Exclusive);
+        }
+        PlanType::LendingClosure(signature) => {
+            return callable_argument(builder, value, signature, span, CallableArgumentMode::Lending);
         }
         PlanType::StringRef => return borrow_text_operand(builder, value, span),
         PlanType::StrRef => return borrow_str_operand(builder, value, span),
@@ -326,6 +370,9 @@ pub fn call_argument_operand(
                 matches!(ty, PlanType::SliceMutRef(_)),
                 span,
             );
+        }
+        PlanType::ScalarMutRef(referent) if matches!(referent.as_slice(), [PlanType::Closure(_)]) => {
+            return mutable_argument(builder, value, ty, span);
         }
         PlanType::ScalarRef(_) | PlanType::ScalarMutRef(_) => {
             return borrow_scalar_operand(
@@ -546,8 +593,9 @@ fn inferred_shared_argument(
             span,
         );
     }
-    // 2. These carriers already lend through the route an ordinary parameter of that carrier takes.
-    if has_ordinary_lending_route(expected) {
+    // 2. An erased callable is only borrowed directly when the owner already exists. A function item still
+    // needs its checked view constructed before it can lend that view.
+    if has_ordinary_lending_route(expected) && !matches!(referent, PlanType::Closure(_)) {
         return call_argument_operand(builder, value, expected, span, false, IncanInputAccess::Inferred);
     }
     // 3. A union member becoming its union, for example, has no storage of the selected type yet.

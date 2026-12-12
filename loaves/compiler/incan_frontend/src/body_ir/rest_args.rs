@@ -113,7 +113,10 @@ impl BodyBuilder<'_, '_> {
             .iter()
             .filter(|parameter| parameter.kind == IncanCallableParamKind::Normal)
             .any(|parameter| {
-                parameter.is_mut || parameter.is_partial_preset || !matches!(parameter.ty, IncanType::Primitive(_))
+                !parameter.accepts_position
+                    || parameter.is_mut
+                    || parameter.is_partial_preset
+                    || !matches!(parameter.ty, IncanType::Primitive(_))
             })
         {
             return self.bind_general_rest_args(callee, parameters, arguments, scope, out);

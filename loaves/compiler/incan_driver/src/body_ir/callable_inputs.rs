@@ -136,7 +136,7 @@ fn inferred_lending_destinations(
     }
     let mut lending = HashSet::new();
     for local in module.bodies.iter().flat_map(|body| &body.locals) {
-        if let IncanType::Function { params, .. } = &local.ty {
+        if let IncanType::Function { params, .. } = local.ty.callable_view_signature() {
             for (slot, parameter) in params.iter().enumerate() {
                 let conversion = (local.span, slot);
                 if parameter.input_access == IncanInputAccess::InferredShared && candidates.contains(&conversion) {

@@ -11,9 +11,8 @@ use super::{
     CanonicalIdentityExport, EnumValueExport, EnumValueTypeExport, ExportIdentityKind, ExportIdentityProjection,
     FieldExport, FunctionExport, ImplementationTraitBoundOriginExport, LibraryExports, LibraryManifest,
     LibraryManifestError, MemberVisibilityExport, MethodExport, NewtypeConstraintExport, ParamDefaultExport,
-    ParamExport, ParamKindExport, PartialTargetKindExport, PresetValueExport, PropertyExport, ReceiverExport,
-    TypeBoundExport, TypeParamExport, TypeRef, VisitTypeRefs, params_from_checked,
-    resolved_type_from_manifest_type_ref,
+    ParamExport, PartialTargetKindExport, PresetValueExport, PropertyExport, ReceiverExport, TypeBoundExport,
+    TypeParamExport, TypeRef, VisitTypeRefs, params_from_checked, resolved_type_from_manifest_type_ref,
 };
 use crate::library_exports::{
     CheckedAliasExport, CheckedClassExport, CheckedConstExport, CheckedEnumExport, CheckedEnumVariant,
@@ -621,11 +620,7 @@ fn params(values: &[ParamExport]) -> Vec<CallableParam> {
             name: Some(value.name.clone()),
             ty: resolved_type_from_manifest_type_ref(&value.ty),
             surface_type_name: value.surface_type_name.clone(),
-            kind: match value.kind {
-                ParamKindExport::Normal => crate::ast::ParamKind::Normal,
-                ParamKindExport::RestPositional => crate::ast::ParamKind::RestPositional,
-                ParamKindExport::RestKeyword => crate::ast::ParamKind::RestKeyword,
-            },
+            kind: value.kind.into(),
             has_default: value.has_default,
             is_partial_preset: false,
             is_mut: value.is_mut,
@@ -636,6 +631,7 @@ fn params(values: &[ParamExport]) -> Vec<CallableParam> {
 /// Recover the exact callable signature and separately materializable defaults.
 fn function(value: &FunctionExport) -> Result<CheckedFunctionExport, LibraryManifestError> {
     Ok(CheckedFunctionExport {
+        result_dependency: value.result_dependency,
         ownership: value.ownership.as_ref().map(super::ownership::hydrate).transpose()?,
         name: value.name.clone(),
         emitted_name: value.emitted_name.clone(),
@@ -760,6 +756,11 @@ fn methods(values: &[MethodExport]) -> Result<Vec<CheckedMethod>, LibraryManifes
         .iter()
         .map(|value| {
             Ok(CheckedMethod {
+                read_decorators: value
+                    .read_decorators
+                    .iter()
+                    .map(super::MethodReadDecoratorExport::hydrate)
+                    .collect(),
                 ownership: value.ownership.as_ref().map(super::ownership::hydrate).transpose()?,
                 name: value.name.clone(),
                 canonical: value.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate),

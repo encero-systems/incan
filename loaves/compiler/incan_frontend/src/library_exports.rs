@@ -295,6 +295,8 @@ pub struct CheckedProperty {
 
 #[derive(Debug, Clone)]
 pub struct CheckedMethod {
+    /// Checked read-time decorator applications for consumers of this declaration.
+    pub(crate) read_decorators: Vec<crate::typechecker::MethodReadDecorator>,
     /// Checked explicit access and result-source metadata; absence leaves the ordinary inferred contract.
     pub ownership: Option<crate::ownership_metadata::CheckedOwnershipContract>,
     pub name: String,
@@ -316,6 +318,8 @@ pub struct CheckedMethod {
 /// facts so a private codec can reject a lossy public-contract projection before publishing a reusable header.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedFunctionExport {
+    /// Checked input dependency of a returned callable.
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Checked explicit access and result-source metadata; absence leaves the ordinary inferred contract.
     pub ownership: Option<crate::ownership_metadata::CheckedOwnershipContract>,
     pub name: String,

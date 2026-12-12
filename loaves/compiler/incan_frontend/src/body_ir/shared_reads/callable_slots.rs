@@ -201,12 +201,16 @@ fn callable_payload(mut ty: &IncanType) -> &IncanType {
     while let Some([payload]) = ty.collection_arguments(CollectionTypeId::Option) {
         ty = payload;
     }
-    ty
+    ty.callable_view_signature()
 }
 
 /// Update the callable type through the same intrinsic Option boundary used when indexing it.
 fn callable_payload_mut(ty: &mut IncanType) -> &mut IncanType {
-    if !matches!(ty.collection_arguments(CollectionTypeId::Option), Some([_])) {
+    let nested = matches!(ty.collection_arguments(CollectionTypeId::Option), Some([_]))
+        || matches!(ty, IncanType::Generic { base, args }
+            if matches!(base.as_str(), incan_semantics_core::OWNED_CALLABLE_STORAGE | incan_semantics_core::MUTABLE_CALLABLE_STORAGE)
+                && args.len() == 1);
+    if !nested {
         return ty;
     }
     match ty {

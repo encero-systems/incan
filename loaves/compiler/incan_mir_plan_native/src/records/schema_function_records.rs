@@ -276,6 +276,8 @@ pub(crate) static SHAPE_FUNCTION_RECORDS_STORED_UNWIND: Shape = Shape {
 };
 
 pub(crate) const CALL_EXCLUSIVE_CLOSURE: &[u8] = b"\xe4\x35\xa8\xda\x10\x51";
+/// Canonical member identity of the call-only native FnMut operation.
+pub(crate) const CALL_LENDING_CLOSURE: &[u8] = b"\x71\x3b\x02\x8e\x99\xac";
 const EXCLUSIVE_TARGET: ShapeVariant = variant(
     CALL_EXCLUSIVE_CLOSURE,
     "CallExclusiveClosure",
@@ -380,4 +382,35 @@ pub(crate) const SHAPE_TARGET_VARIANTS: &[ShapeVariant] = &[
             field(b"\xd4s^:&^", "2", "binary"),
         ],
     ),
+];
+
+/// The independently issued lending-call profile.
+pub(crate) const LENDING_TARGET_VARIANTS: &[ShapeVariant] = &[
+    MODULE_TARGET_VARIANTS[0],
+    MODULE_TARGET_VARIANTS[1],
+    MODULE_TARGET_VARIANTS[2],
+    MODULE_TARGET_VARIANTS[3],
+    MODULE_TARGET_VARIANTS[4],
+    MODULE_TARGET_VARIANTS[5],
+    MODULE_TARGET_VARIANTS[6],
+    MODULE_TARGET_VARIANTS[7],
+    variant(
+        CALL_LENDING_CLOSURE,
+        "CallLendingClosure",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
+    ),
+];
+
+/// The target profile of a body using both typed shapes and lending callbacks.
+pub(crate) const SHAPE_LENDING_TARGET_VARIANTS: &[ShapeVariant] = &[
+    SHAPE_TARGET_VARIANTS[0],
+    SHAPE_TARGET_VARIANTS[1],
+    SHAPE_TARGET_VARIANTS[2],
+    SHAPE_TARGET_VARIANTS[3],
+    SHAPE_TARGET_VARIANTS[4],
+    SHAPE_TARGET_VARIANTS[5],
+    SHAPE_TARGET_VARIANTS[6],
+    SHAPE_TARGET_VARIANTS[7],
+    SHAPE_TARGET_VARIANTS[8],
+    LENDING_TARGET_VARIANTS[8],
 ];

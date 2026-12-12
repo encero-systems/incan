@@ -85,7 +85,7 @@ fn imported_newtype_diagnostics_name_the_declaration() -> Result<(), Box<dyn std
     Ok(())
 }
 
-/// Reading a local newtype's method without a call names both the method and its source declaration.
+/// A newtype's bound method is a function value. Printing it fails, and reading its payload retains the source type.
 #[test]
 fn local_newtype_method_diagnostic_names_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"type Meters = newtype int:
@@ -96,12 +96,8 @@ def main() -> None:
     println(Meters(3).doubled)
 "#;
     let error = one_type_error(source, &[])?;
-    assert_eq!(
-        error.message,
-        "The method 'doubled' of 'Meters' cannot be read as a value without a call"
-    );
-    assert!(error.hints().iter().any(|hint| hint.contains("() => value.doubled()")));
-    assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+    assert_eq!(error.message, "'println' cannot print a function");
+    assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0103");
 
     let source = r#"type Box[T] = newtype T
 

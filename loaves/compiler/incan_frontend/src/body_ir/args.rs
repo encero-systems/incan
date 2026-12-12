@@ -31,6 +31,8 @@ pub(super) struct DirectCallDeclaration {
 pub(super) struct DeclaredSlot {
     /// Declared name, when the slot can be supplied by name. Positional-only slots carry `None`.
     pub(super) name: Option<String>,
+    /// Whether this fixed slot may be filled through the positional cursor.
+    pub(super) accepts_position: bool,
     /// Whether omitting this slot is legal because the declaration supplies a default.
     pub(super) has_default: bool,
     /// Whether this slot holds a partial's construction-time preset, which positional binding skips.
@@ -52,6 +54,7 @@ impl DeclaredSlot {
         };
         Self {
             name: param.name.clone(),
+            accepts_position: param.kind == IncanCallableParamKind::Normal,
             has_default: param.has_default,
             is_partial_preset: param.is_partial_preset,
             kind: param.kind,
@@ -63,7 +66,8 @@ impl DeclaredSlot {
     /// Narrow a typechecker-resolved source callable parameter to its binding-relevant facts.
     pub(super) fn from_checked_param(param: &CallableParam) -> Self {
         Self {
-            name: param.name.clone(),
+            name: param.name.clone().filter(|_| param.kind.accepts_keyword()),
+            accepts_position: param.kind.accepts_position(),
             has_default: param.has_default,
             is_partial_preset: param.is_partial_preset,
             kind: parameter_types::source_parameter_kind(param.kind),
@@ -86,6 +90,31 @@ impl DeclaredSlot {
         slot
     }
 }
+/// Bind source-only slot roles without changing the layout or the ownership recorded for a held value.
+/// Old signatures whose ways to supply arguments already survive in the physical type use that type directly.
+pub(super) fn held_slots(params: &[IncanCallableParam], source: Option<&[CallableParam]>) -> Vec<DeclaredSlot> {
+    let source = source.filter(|source| source.len() == params.len());
+    params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| {
+            let mut slot = DeclaredSlot::from_semantic_param(param);
+            if let Some(checked) = source.map(|source| &source[index])
+                && matches!(
+                    checked.kind,
+                    ast::ParamKind::PositionalOnly | ast::ParamKind::KeywordOnly
+                )
+            {
+                slot.accepts_position = checked.kind.accepts_position();
+                if !checked.kind.accepts_keyword() {
+                    slot.name = None;
+                }
+            }
+            slot
+        })
+        .collect()
+}
+
 /// Expand a statically shaped spread argument into the ordinary arguments it stands for.
 ///
 /// The typechecker proves a spread's shape when its operand is written as a literal whose arity is visible before
@@ -183,7 +212,7 @@ pub(super) fn plan_declared_args<'a>(
     let positional_slots: Vec<usize> = params
         .iter()
         .enumerate()
-        .filter_map(|(index, param)| (!param.is_partial_preset).then_some(index))
+        .filter_map(|(index, param)| (param.accepts_position && !param.is_partial_preset).then_some(index))
         .collect();
     let mut slots: Vec<Option<&ast::Spanned<ast::Expr>>> = vec![None; params.len()];
     let mut positional_index = 0usize;

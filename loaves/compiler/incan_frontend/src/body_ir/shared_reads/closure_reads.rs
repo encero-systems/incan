@@ -274,7 +274,8 @@ pub(super) fn retain(
 
 /// Keep a named function's declared by-value callable shape by lowering its forwarding closure as an adapter when
 /// the selected body acquired inferred shared access. Direct function-item lowering is valid only when both input
-/// contracts agree; the adapter owns its callable argument and lends it only for the internal call.
+/// contracts agree; the adapter owns its callable argument and lends it only for the internal call. When a named
+/// item has defaults, native lowering also retains the declaration that supplies them.
 pub(super) fn retain_function_item_adapter(
     statement: &mut bir::Statement,
     locals: &[bir::LocalDecl],
@@ -300,17 +301,26 @@ pub(super) fn retain_function_item_adapter(
     else {
         return;
     };
-    if let Some(local) = place.local_id().and_then(|local| locals.get(local.index()))
-        && let IncanType::Function { params: inputs, .. } = &local.ty
-        && inputs.iter().any(|slot| {
-            matches!(
-                slot.input_access,
-                incan_semantics_core::IncanInputAccess::Shared
-                    | incan_semantics_core::IncanInputAccess::InferredShared
-                    | incan_semantics_core::IncanInputAccess::Owned
-            )
-        })
-    {
+    let keeps_defaults = params
+        .iter()
+        .any(|parameter| !matches!(parameter.default, bir::CallableParamDefault::Required));
+    let explicit_inputs = place
+        .local_id()
+        .and_then(|local| locals.get(local.index()))
+        .is_some_and(|local| {
+            let IncanType::Function { params: inputs, .. } = &local.ty else {
+                return false;
+            };
+            inputs.iter().any(|slot| {
+                matches!(
+                    slot.input_access,
+                    incan_semantics_core::IncanInputAccess::Shared
+                        | incan_semantics_core::IncanInputAccess::InferredShared
+                        | incan_semantics_core::IncanInputAccess::Owned
+                )
+            })
+        });
+    if keeps_defaults || explicit_inputs {
         // The value retains the destination's contract. Authenticate the item against the settled declaration,
         // so native lowering only makes a forwarding frame when their representations differ.
         for (index, parameter) in params.iter_mut().enumerate() {

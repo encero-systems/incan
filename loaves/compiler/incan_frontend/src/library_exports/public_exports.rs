@@ -422,6 +422,7 @@ pub(super) fn checked_projected_function_export(name: &str, kind: &SymbolKind) -
             ty: ResolvedType::Function(params, return_type),
             ..
         }) => Some(CheckedFunctionExport {
+            result_dependency: Default::default(),
             ownership: None,
             name: name.to_string(),
             emitted_name: None,

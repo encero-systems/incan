@@ -5,7 +5,8 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_lang::lang::types::numerics::{self, NumericTypeId};
 use incan_lang::lang::types::stringlike::{self, StringLikeId};
 
-use super::TypeRef;
+use super::{ParamKindExport, TypeRef};
+use crate::ast::ParamKind;
 use crate::symbols::{CallableParam, ResolvedType, split_module_qualified_nominal_name};
 
 /// Convert a frontend semantic [`ResolvedType`] into the stable manifest-level [`TypeRef`] surface.
@@ -53,17 +54,7 @@ pub fn type_ref_from_resolved(ty: &ResolvedType) -> TypeRef {
             args: args.iter().map(type_ref_from_resolved).collect(),
         },
         ResolvedType::Function(params, return_type) => TypeRef::Function {
-            params: params
-                .iter()
-                .map(|param| {
-                    let ty = type_ref_from_resolved(&param.ty);
-                    if param.is_mut {
-                        TypeRef::MutParam { inner: Box::new(ty) }
-                    } else {
-                        ty
-                    }
-                })
-                .collect(),
+            params: params.iter().map(signature_parameter_ref).collect(),
             return_type: Box::new(type_ref_from_resolved(return_type)),
         },
         ResolvedType::TypeToken(inner) => TypeRef::TypeToken {
@@ -87,6 +78,49 @@ pub fn type_ref_from_resolved(ty: &ResolvedType) -> TypeRef {
         ResolvedType::RustPath(path) => TypeRef::RustPath { path: path.clone() },
         ResolvedType::CallSiteInfer => TypeRef::Unknown,
         ResolvedType::Unknown => TypeRef::Unknown,
+    }
+}
+
+/// Publish the caller-facing arity, roles, and omission permission alongside the checked parameter type.
+fn signature_parameter_ref(parameter: &CallableParam) -> TypeRef {
+    let ty = type_ref_from_resolved(&parameter.ty);
+    if parameter.name.is_some() || parameter.kind != ParamKind::Normal || parameter.has_default {
+        return TypeRef::SignatureParam {
+            name: parameter.name.clone(),
+            kind: ParamKindExport::from(parameter.kind),
+            has_default: parameter.has_default,
+            is_mut: parameter.is_mut,
+            inner: Box::new(ty),
+        };
+    }
+    if parameter.is_mut {
+        TypeRef::MutParam { inner: Box::new(ty) }
+    } else {
+        ty
+    }
+}
+
+/// Recover the exact caller-facing shape, accepting the positional slot emitted by older manifests.
+fn resolved_signature_parameter(ty: &TypeRef) -> CallableParam {
+    match ty {
+        TypeRef::SignatureParam {
+            name,
+            kind,
+            has_default,
+            is_mut,
+            inner,
+        } => {
+            let mut parameter =
+                CallableParam::positional(resolved_type_from_manifest_type_ref(inner)).with_mut(*is_mut);
+            parameter.name = name.clone();
+            parameter.kind = (*kind).into();
+            parameter.has_default = *has_default;
+            parameter
+        }
+        TypeRef::MutParam { inner } => {
+            CallableParam::positional(resolved_type_from_manifest_type_ref(inner)).with_mut(true)
+        }
+        other => CallableParam::positional(resolved_type_from_manifest_type_ref(other)),
     }
 }
 
@@ -122,15 +156,7 @@ pub fn resolved_type_from_manifest_type_ref(ty: &TypeRef) -> ResolvedType {
             }
         }
         TypeRef::Function { params, return_type } => ResolvedType::Function(
-            params
-                .iter()
-                .map(|param| match param {
-                    TypeRef::MutParam { inner } => {
-                        CallableParam::positional(resolved_type_from_manifest_type_ref(inner)).with_mut(true)
-                    }
-                    other => CallableParam::positional(resolved_type_from_manifest_type_ref(other)),
-                })
-                .collect(),
+            params.iter().map(resolved_signature_parameter).collect(),
             Box::new(resolved_type_from_manifest_type_ref(return_type)),
         ),
         TypeRef::TypeToken { inner } => ResolvedType::TypeToken(Box::new(resolved_type_from_manifest_type_ref(inner))),
@@ -145,7 +171,9 @@ pub fn resolved_type_from_manifest_type_ref(ty: &TypeRef) -> ResolvedType {
             inner => ResolvedType::Ref(Box::new(resolved_type_from_manifest_type_ref(inner))),
         },
         // The marker belongs to a function type's parameter, decoded above; anywhere else it names its type.
-        TypeRef::MutParam { inner } => resolved_type_from_manifest_type_ref(inner),
+        TypeRef::MutParam { inner } | TypeRef::SignatureParam { inner, .. } => {
+            resolved_type_from_manifest_type_ref(inner)
+        }
         TypeRef::RustPath { path } => ResolvedType::RustPath(path.clone()),
         TypeRef::Unknown => ResolvedType::Unknown,
         TypeRef::NativeUnion(native) => ResolvedType::Generic(

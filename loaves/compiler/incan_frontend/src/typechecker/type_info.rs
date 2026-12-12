@@ -91,6 +91,7 @@ pub use call_facts::{
     FixedUnpackPlan, IdentKind, IsInstanceTargetInfo, ProtocolArtifacts, ProtocolIterationInfo, ResolvedMethodCall,
     ResolvedMethodDispatch, ResolvedOperatorCall, ResolvedOperatorKind, RustMethodTraitImportUse, RustTraitImportInfo,
 };
+pub(crate) use declaration_artifacts::MethodReadDecorator;
 pub use declaration_artifacts::{
     BodyIrCheckedTraitAdoption, BodyIrClassInheritance, BodyIrDecoratorApplication, BodyIrDecoratorStaticReceiver,
     BodyIrDerivedMethod, CapabilityDeclarationInfo, CheckedSourceBinding, DeclarationArtifacts,
@@ -108,7 +109,7 @@ pub use rust_interop_facts::{
 };
 pub(crate) use semantic_artifacts::{BodyIrEmptyCollectionRequirement, BodyIrOpenCall, BodyIrOpenValue};
 pub use semantic_artifacts::{
-    ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
+    BoundMethodValue, ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
 };
 use semantic_facts::callable_param_needs_boundary_snapshot;
 pub(in crate::typechecker) use semantic_facts::semantic_callable_param_from_resolved;
@@ -263,6 +264,7 @@ pub(crate) struct CallSiteFacts {
     checked_rust_function_value: Option<RustCheckedCall>,
     body_ir_reexport_call: Option<BodyIrReexportCallInfo>,
     body_ir_string_slice_member: Option<CanonicalSymbolId>,
+    body_ir_stored_callable_field: Option<CanonicalSymbolId>,
     inferred_constructor_type: Option<ResolvedType>,
     inferred_call_result_type: Option<ResolvedType>,
     method_call: Option<ResolvedMethodCall>,

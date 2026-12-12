@@ -107,7 +107,20 @@ impl Builder<'_> {
         if self.checker.type_info.resolved_collection_constructor(span).is_some() {
             return self.collection_construction(arguments, incoming);
         }
+        if let Some(closure) = self.bound_method_local(callee) {
+            return self.closure_call(&closure, callee, arguments, span, incoming);
+        }
         if self.selected_callable_bound_input(span) {
+            if let Some(access) = self
+                .checker
+                .type_info
+                .resolved_operator_call(span)
+                .and_then(|call| super::super::callable_receiver_access(call.kind))
+                && let Some(place) = self.optional_place(callee)?
+            {
+                let incoming = self.access_place_expression(callee, place, incoming, access)?;
+                return self.apply_call(None, arguments, span, incoming);
+            }
             let mut operands = Vec::new();
             let mut dependencies = Vec::new();
             let incoming = self.builtin_read_operand(callee, incoming, &mut operands, &mut dependencies)?;
@@ -155,7 +168,10 @@ impl Builder<'_> {
     /// observes its argument under either settled passing mode. Explicit or noncopyable slots need a selected
     /// input contract and cannot use this projection.
     fn checked_copy_callable(&self, callee: &Spanned<Expr>) -> bool {
-        let Some(ResolvedType::Function(parameters, _)) = self.checker.type_info.expr_type(callee.span) else {
+        let Some(ty) = self.checker.type_info.expr_type(callee.span) else {
+            return false;
+        };
+        let ResolvedType::Function(parameters, _) = ty.stored_callable_signature().unwrap_or(ty) else {
             return false;
         };
         parameters.iter().all(|parameter| {
@@ -171,7 +187,7 @@ impl Builder<'_> {
         self.checker
             .type_info
             .resolved_operator_call(span)
-            .is_some_and(|call| call.kind == crate::typechecker::ResolvedOperatorKind::Call)
+            .is_some_and(|call| call.kind.is_callable())
             && self
                 .checker
                 .type_info

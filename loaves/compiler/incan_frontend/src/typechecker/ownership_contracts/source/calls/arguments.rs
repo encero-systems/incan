@@ -52,7 +52,10 @@ impl Builder<'_> {
             // validated its signature against the receiving Callable slot.
             None if ordinary_callee
                 && !parameter.is_mut
-                && matches!(&parameter.ty, ResolvedType::Function(..))
+                && matches!(
+                    parameter.ty.stored_callable_signature().unwrap_or(&parameter.ty),
+                    ResolvedType::Function(..)
+                )
                 && self
                     .checker
                     .type_info

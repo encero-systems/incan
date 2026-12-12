@@ -1068,7 +1068,7 @@ async def overlap(mut cart: Cart) -> int:
     let copied_capture = r#"
 def copy_reject() -> None:
     mut items = ["apple"]
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     add("plum")
 "#;
     let checker = checked(copied_capture)?;
@@ -1087,7 +1087,7 @@ class Cart:
 
 def add_twice(mut cart: Cart) -> None:
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     add("plum")
     add("fig")
     println(cart.items)

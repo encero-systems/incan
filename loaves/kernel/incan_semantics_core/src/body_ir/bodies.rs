@@ -56,8 +56,8 @@ pub struct Body {
     /// of the parameter inventory, so a body whose profile is lost still exposes its explicit-input obligation.
     #[serde(default)]
     pub explicit_input_bindings: Vec<ExplicitInputBinding>,
-    /// The result depends on one source place. Shared or exclusive access returns a view whose callers alias the
-    /// substituted place; owned access retains the parameter loan inside an ordinary owned native result.
+    /// The explicit result depends on one source place. Shared and exclusive access return a view, and owned
+    /// access retains the declared parameter loan in an owned result.
     #[serde(default)]
     pub returned_view: Option<ReturnedView>,
     /// Checked nominal bindings used by this body's retained type positions. Publication prunes unused bindings,
@@ -248,7 +248,7 @@ pub struct CheckedOwnedInitializer {
 pub struct ReturnedView {
     /// Zero-based index in the owning `Body::params` inventory.
     pub slot: usize,
-    /// `Shared` for a `Borrowed[T]` result, `Exclusive` for a `Reference[T]` result.
+    /// The result's declared access.
     pub access: crate::IncanInputAccess,
     /// Structural type-component path to the reference stored in the physical result. Empty means the whole result.
     #[serde(default)]
@@ -287,7 +287,7 @@ impl Body {
     /// ordinary. Consumers must check this relationship after canonical call resolution: a missing persisted caller
     /// profile cannot be detected from its ordinary parameter ABI alone.
     pub fn input_call_profile_gap(&self, callee: &Body) -> Option<&'static str> {
-        if callee.returned_view.is_some()
+        if callee.explicit_result_dependency().is_some()
             || callee
                 .params
                 .iter()
@@ -445,11 +445,18 @@ impl Body {
             .params
             .iter()
             .any(|parameter| !parameter.input_access.is_inferred());
+        if self
+            .callable_result_dependency()
+            .retained_slot()
+            .is_some_and(|slot| self.params.get(slot).is_none_or(|parameter| parameter.mutable))
+        {
+            return Some("callable result dependency must name one immutable input");
+        }
         let Some(profile) = &self.checked_input_profile else {
             if explicit {
                 return Some("explicit input access lacks a checked body profile");
             }
-            if self.returned_view.is_some() {
+            if self.explicit_result_dependency().is_some() {
                 return Some("result dependency lacks a checked body profile");
             }
             return (!self.explicit_input_bindings.is_empty())
@@ -465,7 +472,7 @@ impl Body {
         if matches!(version, 3 | 4) != !profile.result_requirements.is_empty() {
             return Some("generic result profile has missing or unexpected dependency requirements");
         }
-        if let Some(view) = &self.returned_view {
+        if let Some(view) = self.explicit_result_dependency() {
             let source = self.params.get(view.slot);
             if view.access == crate::IncanInputAccess::Owned {
                 if !view.component.is_empty()

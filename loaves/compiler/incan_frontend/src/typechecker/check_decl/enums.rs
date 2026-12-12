@@ -34,7 +34,7 @@ impl TypeChecker {
         self.enter_owner_bound_scope(&en.type_params);
         self.refuse_unsupported_callable_markers(
             &en.type_params,
-            CallableMarkerOwner::Nominal {
+            CallableMarkerOwner {
                 kind: "enum",
                 name: &en.name,
             },
