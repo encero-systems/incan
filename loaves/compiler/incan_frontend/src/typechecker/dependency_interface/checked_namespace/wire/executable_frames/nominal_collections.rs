@@ -580,13 +580,18 @@ pub(super) fn restore_collection_call(
             }
         }
         38 if version.has_aggregate_spread() => {
-            if !entries.iter().any(|entry| {
-                matches!(
-                    entry,
-                    internal_models_native::namespace_nominal_records::CheckedLiteralEntry::Spread(_)
-                )
-            }) {
+            if !version.has_typed_hash_entries()
+                && !entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        internal_models_native::namespace_nominal_records::CheckedLiteralEntry::Spread(_)
+                    )
+                })
+            {
                 return Err("namespace aggregate splice is missing its spread".into());
+            }
+            if entries.is_empty() {
+                return Err("namespace typed literal has no entries".into());
             }
             CollectionCallKind::SpreadLiteral {
                 fields: std::mem::take(&mut selectors),

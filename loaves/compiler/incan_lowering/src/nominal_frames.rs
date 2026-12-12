@@ -371,7 +371,7 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                     }
                 });
             }
-            if let Some(call) = crate::frame_literal_spreads::checked_spread_literal(statement)
+            if let Some(call) = crate::frame_literal_spreads::checked_typed_literal(body, statement)
                 .or_else(|| crate::frame_collection_uses::checked_hash_literal(statement))
             {
                 visit(DeclaredFrameInput::Collection(call), start);

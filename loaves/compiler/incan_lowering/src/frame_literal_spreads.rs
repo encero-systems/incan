@@ -1,7 +1,11 @@
 //! Close an aggregate's checked spread sources before preparing any of its owned entries.
 
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan, tuple_element_type};
-use incan_semantics_core::body_ir::{AggregateKind, ArgumentElement, DictEntry, Rvalue, Statement, StatementKind};
+use incan_semantics_core::IncanType;
+use incan_semantics_core::body_ir::{
+    AggregateKind, ArgumentElement, Body, DictEntry, Operand, OwnershipFact, PlaceElem, Rvalue, Statement,
+    StatementKind,
+};
 use internal_models_native::namespace_nominal_records::{
     CheckedLiteralEntry, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
     NativeOperandFacts,
@@ -18,14 +22,18 @@ use crate::function_frames::FrameSelection;
 use crate::lists::{list_element, list_shape, list_type_for_element};
 use crate::slice_inputs::{slice_element, viewed_list_shape};
 
-/// Retain a literal with an actual spread, keeping one destination and the entries in checked evaluation order.
-pub(crate) fn checked_spread_literal(statement: &Statement) -> Option<CollectionCallFacts> {
+/// Retain a literal with a spread or a checked hash entry that requires its own operand preparation.
+pub(crate) fn checked_typed_literal(body: &Body, statement: &Statement) -> Option<CollectionCallFacts> {
     let StatementKind::Assign { place, rvalue } = &statement.kind else {
         return None;
     };
     let entries = match rvalue {
-        Rvalue::Aggregate(AggregateKind::List | AggregateKind::Set, items)
-            if items.iter().any(|item| matches!(item, ArgumentElement::Spread(_))) =>
+        Rvalue::Aggregate(kind @ (AggregateKind::List | AggregateKind::Set), items)
+            if items.iter().any(|item| {
+                matches!(item, ArgumentElement::Spread(_))
+                    || *kind == AggregateKind::Set
+                        && item.as_one().is_some_and(|operand| owns_prepared_entry(body, operand))
+            }) =>
         {
             items
                 .iter()
@@ -37,15 +45,22 @@ pub(crate) fn checked_spread_literal(statement: &Statement) -> Option<Collection
                 })
                 .collect::<Option<_>>()?
         }
-        Rvalue::Dict(items) if items.iter().any(|item| matches!(item, DictEntry::Spread(_))) => items
-            .iter()
-            .map(|item| match item {
-                DictEntry::Spread(spread) => CheckedLiteralEntry::Spread(checked_operand(0, &spread.source)),
-                DictEntry::Pair(key, value) => {
-                    CheckedLiteralEntry::Pair([checked_operand(0, key), checked_operand(1, value)])
-                }
-            })
-            .collect(),
+        Rvalue::Dict(items)
+            if items.iter().any(|item| match item {
+                DictEntry::Spread(_) => true,
+                DictEntry::Pair(key, value) => owns_prepared_entry(body, key) || owns_prepared_entry(body, value),
+            }) =>
+        {
+            items
+                .iter()
+                .map(|item| match item {
+                    DictEntry::Spread(spread) => CheckedLiteralEntry::Spread(checked_operand(0, &spread.source)),
+                    DictEntry::Pair(key, value) => {
+                        CheckedLiteralEntry::Pair([checked_operand(0, key), checked_operand(1, value)])
+                    }
+                })
+                .collect()
+        }
         _ => return None,
     };
     Some(CollectionCallFacts {
@@ -57,6 +72,36 @@ pub(crate) fn checked_spread_literal(statement: &Statement) -> Option<Collection
         start: statement.span.start,
         text_literal: None,
     })
+}
+
+/// Identify a written hash entry whose checked projection or ownership can require a native copy.
+fn owns_prepared_entry(body: &Body, operand: &Operand) -> bool {
+    let Operand::Place(read) = operand else { return false };
+    let Some(local) = read.place.local_id().and_then(|slot| body.locals.get(slot.index())) else {
+        return false;
+    };
+    if !read.place.projection.is_empty() {
+        return match read.fact {
+            OwnershipFact::Copy => read
+                .place
+                .projection
+                .iter()
+                .any(|step| matches!(step, PlaceElem::Index(_) | PlaceElem::Slice { .. })),
+            OwnershipFact::Borrow | OwnershipFact::Clone | OwnershipFact::Move => true,
+            _ => false,
+        };
+    }
+    matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::Clone)
+        && matches!(
+            &local.ty,
+            IncanType::Named(_)
+                | IncanType::Generic { .. }
+                | IncanType::TypeVar(_)
+                | IncanType::SelfType
+                | IncanType::RustInteropPath(_)
+                | IncanType::Ref(_)
+                | IncanType::RefMut(_)
+        )
 }
 
 /// Declare one allocation and the exact inserts and splices in their checked order.

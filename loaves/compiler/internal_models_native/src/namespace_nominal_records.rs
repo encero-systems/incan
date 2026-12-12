@@ -291,7 +291,7 @@ pub enum CollectionCallKind {
         /// Checked text inputs in literal entry order. A set has only the first input in each entry.
         entries: Vec<(CheckedTextInput, Option<CheckedTextInput>)>,
     },
-    /// One list, set or dictionary literal with a checked spread in its ordered entries.
+    /// Ordered entries of a list, set, or dictionary literal that needs typed preparation.
     SpreadLiteral {
         /// Checked destination projection of the literal.
         fields: Vec<FrameFieldRead>,

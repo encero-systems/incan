@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const TYPED_HASH_ENTRY_FRAME_VERSION: &[u8] = b"NSNT\x45";
 const LITERAL_INDEX_PATH_FRAME_VERSION: &[u8] = b"NSNT\x44";
 const NATIVE_RECORD_CONSTRUCTOR_FRAME_VERSION: &[u8] = b"NSNT\x43";
 const PROJECTED_CURSOR_FRAME_VERSION: &[u8] = b"NSNT\x42";
@@ -212,6 +213,8 @@ pub enum NominalFrameVersion {
     NativeRecordConstructors,
     /// A written literal index can select a positional field after a checked indexed path.
     LiteralIndexPaths,
+    /// Ordered hash entries can require operand preparation without any collection spread.
+    TypedHashEntries,
 }
 
 impl NominalFrameVersion {
@@ -533,6 +536,11 @@ impl NominalFrameVersion {
         self >= Self::LiteralIndexPaths
     }
 
+    /// Whether a checked typed hash literal can hold only written keys and values.
+    pub fn has_typed_hash_entries(self) -> bool {
+        self >= Self::TypedHashEntries
+    }
+
     /// Whether a checked vector method can retain a receiver with a full indexed path.
     pub fn has_projected_vector_methods(self) -> bool {
         self >= Self::ProjectedVectorMethods
@@ -672,6 +680,9 @@ impl NominalFrameVersion {
                     ConstructorDefaults,
                     "namespace nominal frames with constructor defaults"
                 )
+            }
+            Self::TypedHashEntries => {
+                prepared_schema!(TypedHashEntries, "namespace nominal frames with typed hash entries")
             }
             Self::LiteralIndexPaths => prepared_schema!(
                 LiteralIndexPaths,
@@ -859,6 +870,7 @@ impl NominalFrameVersion {
             Self::ProjectedCursors => PROJECTED_CURSOR_FRAME_VERSION,
             Self::NativeRecordConstructors => NATIVE_RECORD_CONSTRUCTOR_FRAME_VERSION,
             Self::LiteralIndexPaths => LITERAL_INDEX_PATH_FRAME_VERSION,
+            Self::TypedHashEntries => TYPED_HASH_ENTRY_FRAME_VERSION,
         }
     }
 }
@@ -879,7 +891,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(LITERAL_INDEX_PATH_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(TYPED_HASH_ENTRY_FRAME_VERSION) {
+        (NominalFrameVersion::TypedHashEntries, row)
+    } else if let Some(row) = encoded.strip_prefix(LITERAL_INDEX_PATH_FRAME_VERSION) {
         (NominalFrameVersion::LiteralIndexPaths, row)
     } else if let Some(row) = encoded.strip_prefix(NATIVE_RECORD_CONSTRUCTOR_FRAME_VERSION) {
         (NominalFrameVersion::NativeRecordConstructors, row)
