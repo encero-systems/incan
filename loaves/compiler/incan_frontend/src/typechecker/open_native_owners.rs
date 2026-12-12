@@ -322,7 +322,7 @@ impl TypeChecker {
         }
         self.record_assignment_binding_type(binding.statement, value_ty.clone());
         self.record_write_target_identity(binding.assignment.name_span, &binding.name);
-        self.retain_rust_value_binding(&binding.name, value);
+        let _ = self.retain_rust_value_binding(&binding.name, value, false);
         let carrier = self
             .body_ir_checked_value_type(value.span)
             .cloned()
