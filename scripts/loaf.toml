@@ -12,3 +12,7 @@ incan_registry_contract = { path = "../loaves/toolchain/incan_registry_contract"
 
 [envs.test.dependencies]
 internal_models = { path = "../loaves/compiler/internal_models" }
+
+# Release and repository checks start the build tools and manage their scratch installations.
+[tool.incan.authority.environments.test]
+mode = "permissive"

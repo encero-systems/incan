@@ -6,7 +6,7 @@ test in its own process, every invocation afresh, under the runner options of on
 from rust::std::cell import RefCell
 from rust::std::env import temp_dir
 from rust::std::fs import File
-from rust::std::process import Child, Command, Stdio, id as process_id
+from rust::std::process import Child, Command, Output, Stdio, id as process_id
 from rust::std::io import Write, stderr, stdout
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
@@ -18,6 +18,7 @@ from std.json import JsonValue
 from files import parse_json, read, read_bytes
 from bakery import bakery, fact_file
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
+from program_authority import ProgramPolicy, rust_harness_catalog
 from pub::incan_platform.children import spawn_unmasked
 from intake import read_project, source_root_of
 from json_fields import array, text_field
@@ -227,11 +228,8 @@ pub model TestCase:
         command.arg("--exact").arg(self.native).arg("--nocapture")
         if self.project != "":
             command.current_dir(self.project)
-        command.stdin(Stdio.null())
-        command.stdout(File.create(output.0).map_err((error) => f"{output.0}: {error}")?)
-        command.stderr(File.create(errors.0).map_err((error) => f"{errors.0}: {error}")?)
         trace_launch(self.binary)
-        child = spawn_unmasked(command).map_err((error) => f"cannot run {self.binary}: {error}")?
+        child = self.start(command, output, errors)?
         return Ok(
             Running(
                 position=position,
@@ -292,6 +290,19 @@ pub model TestCase:
         mut command = Command.new(self.executable())
         command.arg0(self.binary)
         return command
+
+    pub def start(
+        self, mut command: BorrowedMut[Command], output: Path, errors: Path, cases: Option[str] = None,
+    ) -> Result[Child, str]:
+        """Use the selected executable's launch request while retaining the runner's output files."""
+        printed = Stdio.from(File.create(output.0).map_err((error) => f"{output.0}: {error}")?)
+        complained = Stdio.from(File.create(errors.0).map_err((error) => f"{errors.0}: {error}")?)
+        if let Some(selected) = self.selected:
+            return selected.start(command, Stdio.null(), printed, complained, cases)
+        if let Some(group) = cases:
+            command.env("INCAN_TEST_CASES", group)
+        command.stdin(Stdio.null()).stdout(printed).stderr(complained)
+        return spawn_unmasked(command).map_err((error) => f"cannot run {self.binary}: {error}")
 
     pub def executable(self) -> str:
         """Return the exact executable owned by this case, or the file an explicit caller supplied."""
@@ -367,9 +378,12 @@ pub def collected_cases(binary: Path, file: str, label: str, path: str = "") -> 
     return cases_from_report(test_report(binary), binary, file, label, path, None)
 
 
-pub def selected_cases(made: Made, binary: Path, file: str, label: str, path: str = "") -> Result[list[TestCase], str]:
+pub def selected_cases(
+    made: Made, binary: Path, file: str, label: str, path: str = "", policy: ProgramPolicy = ProgramPolicy(),
+) -> Result[list[TestCase], str]:
     """Read the report that belongs to the exact executable owned by every returned test case."""
-    launch = ProgramLaunch.from_compilation(made, binary)?
+    mut launch = ProgramLaunch.from_compilation(made, binary)?
+    launch.select_authority(policy)?
     mut report = test_report(made.launch)
     if let Some(fact) = made.fact:
         name = test_report(Path(binary.name())).0
@@ -455,9 +469,13 @@ pub def rust_cases(binary: Path, project: Path) -> Result[list[TestCase], str]:
     return listed_rust_cases(binary, project, None)
 
 
-pub def selected_rust_cases(built: BuiltBinary, project: Path) -> Result[list[TestCase], str]:
+pub def selected_rust_cases(
+    built: BuiltBinary, project: Path, policy: ProgramPolicy, profile: str,
+) -> Result[list[TestCase], str]:
     """List and later run the same Rust harness, with its ordinary name for reporting."""
-    selected = ProgramLaunch.rust_harness(built.launch, built.view, built.temporary)
+    mut selected = ProgramLaunch.rust_harness(built.launch, built.view, built.temporary)
+    if policy.requested():
+        selected.select_authority(policy, Some(rust_harness_catalog(profile)?))?
     return listed_rust_cases(Path(built.view), project, Some(selected))
 
 
@@ -469,7 +487,7 @@ def listed_rust_cases(binary: Path, project: Path, selected: Option[ProgramLaunc
     mut command = Command.new(program)
     command.arg0(binary.0)
     command.arg("--list").arg("--format").arg("terse").current_dir(project.0)
-    output = command.output().map_err((error) => f"cannot list {binary.0}: {error}")?
+    output = rust_inventory_output(command, selected, binary.0)?
     if not output.status.success():
         return Err(f"cannot list {binary.0}: {decoded(output.stderr)}")
     mut cases: list[TestCase] = []
@@ -484,6 +502,16 @@ def listed_rust_cases(binary: Path, project: Path, selected: Option[ProgramLaunc
             ),
         )
     return Ok(cases)
+
+
+def rust_inventory_output(
+    mut command: BorrowedMut[Command], selected: Option[ProgramLaunch], binary: str,
+) -> Result[Output, str]:
+    """Read the same governed Rust harness's inventory before starting its selected tests."""
+    if let Some(launch) = selected:
+        child = launch.start(command, Stdio.null(), Stdio.piped(), Stdio.piped())?
+        return child.wait_with_output().map_err((error) => f"cannot list {binary}: {error}")
+    return command.output().map_err((error) => f"cannot list {binary}: {error}")
 
 
 def reason(test: JsonValue, marker: str) -> Option[str]:
@@ -790,14 +818,11 @@ def launch_group(selected: list[TestCase], members: list[int], scratch: Path) ->
     errors = scratch.joinpath(f"{members[0]}.err")
     cases = ",".join([selected[member].member for member in members])
     mut command = lead.command()
-    command.arg("--exact").arg(lead.native).arg("--nocapture").env("INCAN_TEST_CASES", cases)
+    command.arg("--exact").arg(lead.native).arg("--nocapture")
     if lead.project != "":
         command.current_dir(lead.project)
-    command.stdin(Stdio.null())
-    command.stdout(File.create(output.0).map_err((error) => f"{output.0}: {error}")?)
-    command.stderr(File.create(errors.0).map_err((error) => f"{errors.0}: {error}")?)
     trace_launch(lead.binary)
-    child = spawn_unmasked(command).map_err((error) => f"cannot run {lead.binary}: {error}")?
+    child = lead.start(command, output, errors, Some(cases))?
     return Ok(
         Running(
             position=members[0],

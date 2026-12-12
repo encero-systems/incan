@@ -77,13 +77,15 @@ Use `std.fs.glob` when you need the same pattern rules for strings that are not 
 
 | API                                                                                                                                      | Returns                  | Description                      |
 | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ | -------------------------------- |
+| `read_file(path: Path)` | `Result[bytes, Union[IoError, CapabilityDenied]]` | Read a file under the grant for its physical path. |
+| `write_file(path: Path, data: bytes)` | `Result[None, Union[IoError, CapabilityDenied]]` | Create or replace a file under the grant for its physical path. |
 | `path.read_bytes()`                                                                                                                      | `Result[bytes, IoError]` | Read an entire file into memory. |
 | `path.write_bytes(data: bytes)`                                                                                                          | `Result[None, IoError]`  | Write a complete byte buffer.    |
 | `path.read_text(encoding: str, errors: str)`                                                                                             | `Result[str, IoError]`   | Read and decode an entire file.  |
 | `path.write_text(data: str, encoding: str, errors: str, newline: Option[str])`                                                           | `Result[None, IoError]`  | Encode and write text.           |
 | `path.open(mode: str = "r", buffering: int = -1, encoding: Option[str] = None, errors: Option[str] = None, newline: Option[str] = None)` | `Result[File, IoError]`  | Open a file handle.              |
 
-Whole-file helpers are for small payloads. Use `open(...)` when memory bounds or streaming matter.
+The byte and text methods on `Path` stop the current task when their content operation is refused. The `read_file` and `write_file` functions return the typed refusal. Whole-file helpers are for small payloads. Use `open(...)` when memory bounds or streaming matter.
 
 `open(...)` supports `r`, `w`, `a`, `x`, their binary forms, and `+` read-write variants. `OpenFileMode` names the text-mode values accepted by `open(...)`; insert `b` before the optional `+` for binary mode strings such as `rb` or `wb+`. Binary modes reject `encoding`, `errors`, and `newline`. Text modes use UTF-8 and strict error handling by default. Encoding labels are resolved with the WHATWG Encoding Standard labels implemented by `encoding_rs`; `errors` accepts `strict` or `replace`. Unknown encodings or unsupported error strategies return `IoError(kind="invalid_input")`.
 

@@ -9,7 +9,7 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from rust::std::ffi import OsString
 from rust::std::os::unix::ffi import OsStringExt
-from std.environ import args, get, get_as, get_optional, get_or
+from std.environ import EnvironError, args, get, get_as, get_optional, get_or
 from std.primitives.environ import read, EnvironErrorKind
 
 
@@ -32,18 +32,18 @@ def main() -> Result[None, str]:
             _ =>
                 assert false
         match get("INCAN_NONUNICODE"):
-            Err(error) =>
+            Err(EnvironError(error)) =>
                 assert error.kind() == EnvironErrorKind.NotUnicode
                 assert not error.message().contains("hidden-value")
                 assert not error.detail.contains("hidden-value")
-            Ok(_) =>
+            _ =>
                 assert false
         assert get_optional("INCAN_NONUNICODE") == None
         assert get_or("INCAN_NONUNICODE", "fallback") == "fallback"
         match get_as[int]("INCAN_NONUNICODE", default=7):
-            Err(error) =>
+            Err(EnvironError(error)) =>
                 assert error.kind() == EnvironErrorKind.NotUnicode
-            Ok(_) =>
+            _ =>
                 assert false
         return Ok(None)
     executable = current_exe().map_err((error) => str(error))?
