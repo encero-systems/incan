@@ -31,6 +31,7 @@ from lock_format import (
     LockToolchain,
     OvenLock,
     graph_identity,
+    graph_identity_for_toolchain,
     lock_text,
     read_lock,
     write_lock,
@@ -169,6 +170,30 @@ pub def test_two_versions_of_one_loaf_remain_distinct() -> Result[None, str]:
     assert len(matches) == 2
     assert sorted([entry.version for entry in matches]) == ["0.2.17", "0.3.4"]
     assert graph_identity(lock)? == lock.graph
+    return Ok(None)
+
+
+pub def test_compiler_stamp_comparison_keeps_exact_producer_entries() -> Result[None, str]:
+    """Comparing under one compiler stamp still distinguishes different compiled producers."""
+    mut lock = example_lock()?
+    previous = lock.toolchain.clone()
+    mut current = lock.toolchain.clone()
+    current.identity = "different-build"
+    compared = graph_identity_for_toolchain(lock, current)?
+    assert compared != lock.graph, "the full closure omitted the compiler stamp"
+    lock.toolchain = current
+    assert graph_identity(lock)? == compared
+    assert graph_identity_for_toolchain(lock, previous)? == lock.graph
+
+    mut root = lock.loaves[0].clone()
+    mut edge = root.dependencies[2].clone()
+    mut producer = lock.loaves[3].clone()
+    edge.entry = "replacement"
+    producer.entry = "replacement"
+    root.dependencies[2] = edge
+    lock.loaves[0] = root
+    lock.loaves[3] = producer
+    assert graph_identity_for_toolchain(lock, previous)? != lock.graph, "the exact producer identity was discarded"
     return Ok(None)
 
 

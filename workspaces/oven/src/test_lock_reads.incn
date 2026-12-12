@@ -120,10 +120,18 @@ pub def test_a_lock_from_another_compiler_build_keeps_its_bytes_and_still_select
     lock.graph = graph_identity(lock)?
     write_lock(path, lock)?
     before = read(path)?
-    reread(root)?
+    reader = ManifestReader()
+    notice = ensure_project_lock(root, "debug", FeatureRequest(), {}, reader, false)?
+    assert notice is None, "compiler identity alone triggered a stale-lock notice"
+    current = read_lock_text(resolved_lock_text(reader, lock_path(physical(root)?).0).unwrap_or(""), path.0)?
+    assert current.toolchain.identity != lock.toolchain.identity, "the old identity entered the in-memory lock"
     assert read(path)? == before, "a command rewrote a lock from another compiler build"
     selected = project_registry(RegistryUnits(units=[], search=[]), physical(root)?.0, ManifestReader())?
     assert len(selected.recorded_bindings) == 0, "a lock from another compiler build pinned producers"
+    result = lock_project(LockCommand(path=root.0))?
+    assert result.compiler_only and result.changed, "explicit lock did not refresh the compiler identity"
+    assert "another-compiler-build" in result.difference, result.difference
+    assert current.toolchain.identity in result.difference, result.difference
     return Ok(None)
 
 

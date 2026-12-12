@@ -1,6 +1,6 @@
 # Lock file (`oven.lock`)
 
-`oven.lock` is generated TOML at a root project's directory. Path dependencies do not contribute another lock. `oven lock`, `oven add`, `oven dependency add` and `remove`, `oven update`, `oven interop stage` and the root project's `oven run`, `oven build` and `oven test` write the file atomically. `oven check`, `oven describe-unit` and `oven inspect dependencies` may read it and do not write it.
+`oven.lock` is generated TOML at a root project's directory. Path dependencies do not contribute another lock. `oven lock`, `oven add`, `oven dependency add` and `remove`, and `oven update` write the file atomically. `oven lock --check` compares the complete lock without writing it. `incan run`, `incan build` and `incan test` select the current resolution in memory and warn when the recorded resolution changes.
 
 ## Root fields
 
@@ -17,7 +17,7 @@ Unknown fields are refused.
 
 ## Toolchain table
 
-`toolchain.version` is required. `toolchain.identity` records the content identity of the compiler, Rust fact caches, linked native units, target and selected SDK facts. `--locked` refuses a different version or identity. An ordinary lock refresh under a different toolchain keeps the recorded mode and retains every exact producer selection that still satisfies the graph.
+`toolchain.version` is required. `toolchain.identity` records the content identity of the compiler, Rust fact caches, linked native units, target and selected SDK facts. `--locked` refuses a different version or identity. A compiler identity change alone produces no notice in ordinary `incan run`, `incan build` or `incan test` when the selected graph, including every exact producer, is unchanged. `oven lock` and `oven lock --check` report both compiler identities for this difference.
 
 ## Loaf entries
 
