@@ -1,17 +1,40 @@
 //! Lowering of `if`, `if let`, `while let`, `loop`, `while` and `for` statements and branch blocks.
 
+use std::collections::HashSet;
+
+use super::super::match_::PatternAccess;
 use super::{
     BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType, ast, bir, hir_span,
     intersect_local_states, match_pattern_is_supported, range_value_element_type, unsupported_for_pattern,
 };
 
+/// The two checked branch shapes, held until their fallthrough statements are available.
+enum LoweredIfTest<'ast> {
+    Boolean(bir::Operand),
+    Pattern {
+        pattern: &'ast ast::Spanned<ast::Pattern>,
+        ty: IncanType,
+        access: PatternAccess,
+        place: bir::Place,
+    },
+}
+
+/// A lowered successful branch, ready to receive its failure path.
+enum LoweredIfBranch {
+    Boolean {
+        cond: bir::Operand,
+        then_block: bir::Block,
+    },
+    Pattern {
+        scrutinee: bir::Operand,
+        arm: bir::MatchArm,
+    },
+}
+
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
-    /// Lower `if`/`elif`/`else` into a [`bir::StatementKind::If`] chain. Evaluate ownership facts in written order,
-    /// then fold the already lowered `elif` branches into nested `else { if ... }` wrappers from the last branch
-    /// inward. Reversing the ownership visit would move an owner in an earlier condition before a later condition
-    /// reads it. Pattern conditions use the dedicated `if let` boundary.
-    /// An elif condition is itself conditional, so its enclosing owners remain live when an earlier arm wins.
-    /// The temporaries a condition made end once it is decided, before the branch it selects runs.
+    /// Lower tests and bodies in source order so each sees the ownership state of its incoming path.
+    /// Assemble the resulting branches from the end, using an `else` block for booleans and a wildcard arm
+    /// for patterns. A later subject is evaluated only from the preceding test's failure path.
     pub(in crate::body_ir) fn lower_if(
         &mut self,
         if_stmt: &ast::IfStmt,
@@ -19,82 +42,174 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
     ) {
-        let cond_expr = match &if_stmt.condition {
-            ast::Condition::Expr(cond_expr) => cond_expr,
-            ast::Condition::Let { pattern, value } => {
-                self.lower_if_let(pattern, value, &if_stmt.then_body, scope, span, out);
-                return;
-            }
-        };
-        let cond = self.lower_decided_condition(cond_expr, scope, span, out);
-
-        let subjects = self.input_subject_locals();
-        let mut pending_moves = self.input_move_state(&subjects);
+        let indexed = if_stmt.branches().enumerate();
+        let mut branches = Vec::with_capacity(1 + if_stmt.elif_branches.len());
         let mut reaching_moves = Vec::new();
-        let range_layouts_before = self.materialized_range_locals.clone();
-        let then_block = self.lower_input_branch_block(&if_stmt.then_body, scope, span);
-        self.retain_reaching_input_moves(&if_stmt.then_body, &subjects, &mut reaching_moves);
-        let mut range_layouts_after_branches = vec![self.materialized_range_locals.clone()];
+        let mut range_layouts_after_branches = Vec::new();
+        let subjects = self.input_subject_locals();
+        let mut range_layouts_before: Option<HashSet<bir::LocalId>> = None;
 
-        let mut lowered_branches = Vec::with_capacity(if_stmt.elif_branches.len());
-        for (elif_cond, elif_body) in &if_stmt.elif_branches {
-            self.restore_input_move_state(&subjects, &pending_moves);
-            self.materialized_range_locals = range_layouts_before.clone();
-            let mut wrapper = Vec::new();
-            let wrapper_scope = self.new_scope(Some(scope), span);
-            self.conditional_scopes.push(wrapper_scope);
-            self.input_if_scopes.push(wrapper_scope);
-            let cond_operand = self.lower_decided_condition(elif_cond, wrapper_scope, span, &mut wrapper);
-            self.input_if_scopes.pop();
-            self.conditional_scopes.pop();
-            pending_moves = self.input_move_state(&subjects);
-            let then_block = self.lower_input_branch_block(elif_body, wrapper_scope, span);
-            self.retain_reaching_input_moves(elif_body, &subjects, &mut reaching_moves);
-            lowered_branches.push((wrapper_scope, wrapper, cond_operand, then_block));
+        // ---- Lower tests and bodies along the paths that can reach them ----
+        for (index, (condition, body)) in indexed {
+            if let Some(layouts) = &range_layouts_before {
+                self.materialized_range_locals = layouts.clone();
+            }
+            let mut test_stmts = Vec::new();
+            let test_scope = if index == 0 {
+                scope
+            } else {
+                self.new_scope(Some(scope), span)
+            };
+            if index != 0 {
+                self.conditional_scopes.push(test_scope);
+                self.input_if_scopes.push(test_scope);
+            }
+            let test = self.lower_if_test(condition, test_scope, span, &mut test_stmts);
+            if index != 0 {
+                self.input_if_scopes.pop();
+                self.conditional_scopes.pop();
+            }
+            let Some(test) = test else {
+                out.extend(test_stmts);
+                return;
+            };
+            range_layouts_before.get_or_insert_with(|| self.materialized_range_locals.clone());
+            let pending_moves = self.input_move_state(&subjects);
+            let branch = self.lower_if_body(body, test, test_scope, span);
+            self.retain_reaching_input_moves(body, &subjects, &mut reaching_moves);
             range_layouts_after_branches.push(self.materialized_range_locals.clone());
+            self.restore_input_move_state(&subjects, &pending_moves);
+            branches.push((test_scope, test_stmts, branch));
         }
 
-        self.restore_input_move_state(&subjects, &pending_moves);
-        self.materialized_range_locals = range_layouts_before;
-        let mut else_block = if_stmt
-            .else_body
-            .as_ref()
-            .map(|else_body| self.lower_input_branch_block(else_body, scope, span));
-        if let Some(body) = &if_stmt.else_body {
+        if let Some(layouts) = range_layouts_before {
+            self.materialized_range_locals = layouts;
+        }
+        let mut fallback = if_stmt.else_body.as_ref().map(|body| {
+            let block = self.lower_input_branch_block(body, scope, span);
             self.retain_reaching_input_moves(body, &subjects, &mut reaching_moves);
-        } else {
+            block
+        });
+        if fallback.is_none() {
             reaching_moves.push(self.input_move_state(&subjects));
         }
         self.restore_input_move_state(&subjects, &intersect_local_states(reaching_moves));
         range_layouts_after_branches.push(self.materialized_range_locals.clone());
 
-        // Only assembly runs backward; every read's ownership fact is already fixed in written order.
-        for (wrapper_scope, mut wrapper, cond_operand, then_block) in lowered_branches.into_iter().rev() {
-            wrapper.push(bir::Statement {
-                kind: bir::StatementKind::If {
-                    cond: cond_operand,
-                    then_block,
-                    else_block,
-                },
-                span,
-            });
-            self.insert_scope_drops(&mut wrapper, wrapper_scope);
-            else_block = Some(bir::Block {
-                scope: wrapper_scope,
-                stmts: wrapper,
+        // ---- Attach the failure paths without repeating any test or body ----
+        for (test_scope, mut stmts, branch) in branches.into_iter().rev() {
+            self.emit_if_branch(branch, fallback, test_scope, span, &mut stmts);
+            if test_scope == scope {
+                out.extend(stmts);
+                break;
+            }
+            self.insert_scope_drops(&mut stmts, test_scope);
+            fallback = Some(bir::Block {
+                scope: test_scope,
+                stmts,
             });
         }
 
         self.materialized_range_locals = intersect_local_states(range_layouts_after_branches);
+    }
 
-        out.push(bir::Statement {
-            kind: bir::StatementKind::If {
-                cond,
-                then_block,
-                else_block,
-            },
-            span,
-        });
+    /// Evaluate the checked condition once. For a pattern, preserve the scrutinee place through both arms and
+    /// end temporaries no arm can read.
+    fn lower_if_test<'ast>(
+        &mut self,
+        condition: &'ast ast::Condition,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<LoweredIfTest<'ast>> {
+        match condition {
+            ast::Condition::Expr(expr) => Some(LoweredIfTest::Boolean(
+                self.lower_decided_condition(expr, scope, span, out),
+            )),
+            ast::Condition::Let { pattern, value } => {
+                if !match_pattern_is_supported(&pattern.node) {
+                    self.push_unsupported_stmt("`if let` with a byte-string literal pattern".to_string(), span, out);
+                    return None;
+                }
+                let ty = self.resolve_ty(value.span);
+                let access = self.match_access(value, &ty);
+                let first_temporary = self.locals.len();
+                let place = self.lower_expr_to_place(value, scope, out);
+                self.end_scrutinee_temporaries(value.span, &place, access, first_temporary, scope, out);
+                Some(LoweredIfTest::Pattern {
+                    pattern,
+                    ty,
+                    access,
+                    place,
+                })
+            }
+        }
+    }
+
+    /// Lower only the successful path of a tested branch, with pattern bindings local to the match arm.
+    fn lower_if_body(
+        &mut self,
+        body: &[ast::Spanned<ast::Statement>],
+        test: LoweredIfTest<'_>,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+    ) -> LoweredIfBranch {
+        match test {
+            LoweredIfTest::Boolean(cond) => {
+                let then_block = self.lower_input_branch_block(body, scope, span);
+                LoweredIfBranch::Boolean { cond, then_block }
+            }
+            LoweredIfTest::Pattern {
+                pattern,
+                ty,
+                access,
+                place,
+            } => {
+                let arm = self.lower_statement_pattern_arm(pattern, &ty, &place, access, scope, body, span);
+                let scrutinee = bir::Operand::place(place, bir::OwnershipFact::Borrow, false);
+                LoweredIfBranch::Pattern { scrutinee, arm }
+            }
+        }
+    }
+
+    /// Attach the lowered failure path to an ordinary branch or to the wildcard arm of a pattern match.
+    fn emit_if_branch(
+        &mut self,
+        branch: LoweredIfBranch,
+        fallback: Option<bir::Block>,
+        scope: bir::ScopeId,
+        span: HirSourceSpan,
+        out: &mut Vec<bir::Statement>,
+    ) {
+        match branch {
+            LoweredIfBranch::Boolean { cond, then_block } => out.push(bir::Statement {
+                kind: bir::StatementKind::If {
+                    cond,
+                    then_block,
+                    else_block: fallback,
+                },
+                span,
+            }),
+            LoweredIfBranch::Pattern { scrutinee, arm } => {
+                let unmatched = bir::MatchArm {
+                    pattern: bir::Pattern::Wildcard,
+                    guard_stmts: Vec::new(),
+                    guard: None,
+                    body_stmts: fallback.map_or_else(Vec::new, |block| block.stmts),
+                    result: bir::Operand::Constant(bir::Constant::Unit),
+                };
+                self.push_assign_temp(
+                    bir::Rvalue::Match {
+                        scrutinee,
+                        arms: vec![arm, unmatched],
+                    },
+                    IncanType::Primitive(IncanPrimitiveType::Unit),
+                    scope,
+                    span,
+                    out,
+                );
+            }
+        }
     }
 
     /// Lower a condition and, once it is decided, end the temporaries it made, before the branch or body it selects.
@@ -318,65 +433,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             },
             span,
         });
-    }
-
-    /// Lower `if let P = subject:` as a two-arm [`bir::Rvalue::Match`].
-    ///
-    /// Desugaring to a match rather than an `If` plus a synthesized pattern test is deliberate, and follows
-    /// [`bir::Rvalue::Match`]'s own rule: match stays one structured node so a target backend's native `match`
-    /// performs the destructuring and dispatch, instead of this stage re-deriving them as a chain of tests.
-    ///
-    /// The parser accepts no `else` or `elif` on an `if let` (see its `test_parse_if_let_rejects_else_branch`), so
-    /// the fallback arm is always empty. That also settles the binding scope for free: the pattern's names exist in
-    /// the matched arm only, and there is no sibling branch that could observe them.
-    ///
-    /// A failed match is ordinary control flow, so no [`bir::PanicFact`] is recorded -- unlike `assert value is P`,
-    /// which panics on the same shape.
-    pub(super) fn lower_if_let(
-        &mut self,
-        pattern: &ast::Spanned<ast::Pattern>,
-        value: &ast::Spanned<ast::Expr>,
-        then_body: &[ast::Spanned<ast::Statement>],
-        scope: bir::ScopeId,
-        span: HirSourceSpan,
-        out: &mut Vec<bir::Statement>,
-    ) {
-        if !match_pattern_is_supported(&pattern.node) {
-            self.push_unsupported_stmt("`if let` with a byte-string literal pattern".to_string(), span, out);
-            return;
-        }
-        let scrutinee_ty = self.resolve_ty(value.span);
-        let access = self.match_access(value, &scrutinee_ty);
-        let first_temporary = self.locals.len();
-        let scrutinee_place = self.lower_expr_to_place(value, scope, out);
-        self.end_scrutinee_temporaries(value.span, &scrutinee_place, access, first_temporary, scope, out);
-        let scrutinee = bir::Operand::place(scrutinee_place.clone(), bir::OwnershipFact::Borrow, false);
-
-        let layouts_before = self.materialized_range_locals.clone();
-        let matched_arm =
-            self.lower_statement_pattern_arm(pattern, &scrutinee_ty, &scrutinee_place, access, scope, then_body, span);
-        let layouts_after_match = self.materialized_range_locals.clone();
-
-        // The unmatched path runs none of the body, so it leaves the entry facts untouched.
-        self.materialized_range_locals = intersect_local_states(vec![layouts_before, layouts_after_match]);
-
-        let unmatched_arm = bir::MatchArm {
-            pattern: bir::Pattern::Wildcard,
-            guard_stmts: Vec::new(),
-            guard: None,
-            body_stmts: Vec::new(),
-            result: bir::Operand::Constant(bir::Constant::Unit),
-        };
-        self.push_assign_temp(
-            bir::Rvalue::Match {
-                scrutinee,
-                arms: vec![matched_arm, unmatched_arm],
-            },
-            IncanType::Primitive(IncanPrimitiveType::Unit),
-            scope,
-            span,
-            out,
-        );
     }
 
     /// Lower `while let P = subject:` as a [`bir::StatementKind::Loop`] whose body matches, then breaks.

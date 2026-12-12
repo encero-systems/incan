@@ -47,21 +47,18 @@ def log_terminal(status: JobStatus) -> None:
         println("done")
 ```
 
-Prefer `if let` when:
-
-- one success branch matters, whether it uses one pattern or a pattern alternation;
-- the non-match path should do nothing;
-- the code reads more naturally as opportunistic extraction than as full branching.
-
-Use `match` instead when the non-match path matters, when you need more than one arm, or when you want exhaustiveness to stay explicit.
+An if chain can mix boolean conditions and pattern tests. A second lookup in an `elif let` runs only if the branches above it fail. Each pattern supplies names to its own body.
 
 ```incan
-match parse_port(raw):
-    case Ok(port): println(f"listening on {port}")
-    case Err(e): println(f"invalid port: {e}")
+if let Ok(port) = parse_port(raw):
+    println(f"listening on {port}")
+elif use_default:
+    println("listening on the default port")
+else:
+    println("invalid port")
 ```
 
-`if let` bindings exist only inside the body. In v1, `if let` is intentionally single-arm only and does not accept `elif` or `else`.
+Use a chain when the branches ask different questions or when the unmatched case has one fallback. Use `match` to enumerate the cases of a single subject and have the compiler check coverage.
 
 ## Pattern matching with `match`
 
@@ -78,9 +75,9 @@ def main() -> None:
 
 Use `match` when:
 
-- both success and failure paths matter;
-- more than one variant needs its own behavior;
-- you want the full branching structure to stay visible.
+- the variants of one value drive the decision;
+- you need to bind the payload of each variant;
+- you want the compiler to check coverage.
 
 Use pattern alternation in a `match` arm when several patterns should run the same body:
 

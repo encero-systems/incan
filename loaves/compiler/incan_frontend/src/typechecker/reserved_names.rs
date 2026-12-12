@@ -359,7 +359,7 @@ impl ReservedNameWalk {
                 self.condition(&if_stmt.condition);
                 self.block(&if_stmt.then_body);
                 for (condition, body) in &if_stmt.elif_branches {
-                    self.expr(condition);
+                    self.condition(condition);
                     self.block(body);
                 }
                 if let Some(else_body) = &if_stmt.else_body {

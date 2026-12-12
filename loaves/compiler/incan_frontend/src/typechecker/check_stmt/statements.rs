@@ -255,7 +255,7 @@ impl TypeChecker {
                     self.errors
                         .push(errors::const_reassignment_suggests_static(&compound.name, stmt.span));
                 } else {
-                    self.errors.push(errors::unknown_symbol(&compound.name, stmt.span));
+                    self.report_unknown_value(&compound.name, stmt.span);
                 }
             }
             Statement::TupleUnpack(unpack) => self.check_tuple_unpack_statement(unpack, stmt.span),
