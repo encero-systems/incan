@@ -1,0 +1,46 @@
+"""Compiler input selection for governed test units."""
+
+from files import make_directory, write
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+from toolchain import load_toolchain
+from unit import UnitDescription
+from unit_compiler_reads import unit_compiler_reads
+
+
+pub def test_a_test_unit_selects_its_parent_conftest_inputs() -> Result[None, str]:
+    """Include the fixtures collected for the entry and batch modules below their nearest tests directories."""
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    for directory in ["src", "tests/sub", "tests/other/tests/deep"]:
+        make_directory(project.joinpath(directory))?
+    entry = project.joinpath("tests/sub/test_entry.incn")
+    member = project.joinpath("tests/other/tests/deep/test_member.incn")
+    shared = project.joinpath("tests/conftest.incn")
+    nested = project.joinpath("tests/other/tests/conftest.incn")
+    unrelated = project.joinpath("tests/other/conftest.incn")
+    for source in [entry, member, shared, nested, unrelated]:
+        write(source, "# fixture input\n")?
+    unit = UnitDescription(
+        kind="test",
+        source=entry.0,
+        project_root=project.0,
+        source_root=project.joinpath("src").0,
+        package="sample",
+        version="1",
+        profile="debug",
+        declared_features=[],
+        active_features=[],
+        loaves=[],
+        rust_crates=[],
+        contract_models=[],
+        c_headers=[],
+        test_batch=[member.0],
+    )
+    descriptor = project.joinpath("unit.json")
+    reads = unit_compiler_reads(unit, load_toolchain()?, descriptor)?
+    assert shared.0 in reads.files
+    assert nested.0 in reads.files
+    assert member.0 in reads.files
+    assert unrelated.0 not in reads.files
+    return Ok(None)

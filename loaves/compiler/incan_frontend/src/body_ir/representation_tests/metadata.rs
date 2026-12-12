@@ -76,7 +76,7 @@ fn assert_metadata_publication(
     Ok(())
 }
 
-/// Admit the real SDK metadata declaration before checking a source helper that obtains it without an import.
+/// Admit the SDK-shaped metadata fixture before checking a source helper that obtains it without an import.
 fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModule), Box<dyn std::error::Error>> {
     use crate::api_metadata::{
         CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
@@ -87,8 +87,8 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
     use crate::loaf_index::LoafIndex;
     use std::sync::Arc;
 
-    let sdk = include_str!("../../../../../stdlib/primitives/src/primitives/reflection.incn");
-    let facade = include_str!("../../../../../stdlib/primitives/src/reflection.incn");
+    let sdk = include_str!("../../../tests/fixtures/field_metadata/field_info.incn");
+    let facade = include_str!("../../../tests/fixtures/field_metadata/reflection_facade.incn");
     let tokens = crate::lexer::lex(sdk).map_err(|errors| format!("{errors:?}"))?;
     let declaration = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let tokens = crate::lexer::lex(facade).map_err(|errors| format!("{errors:?}"))?;

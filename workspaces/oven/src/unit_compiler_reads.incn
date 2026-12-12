@@ -1,0 +1,97 @@
+"""Inputs the compiler may read when a native request starts under a process grant."""
+
+from rust::incan_loaf_names import artifact_stem
+from rust::std::path import Path as RustPath
+from std.fs import Path
+from compiler_facts import rust_fact_files
+from loaf_sources import unit_source_files
+from observation import load_ledger
+from pub::incan_platform.error_text import io_result
+from toolchain import Toolchain
+from unit import UnitDescription
+
+
+pub model UnitCompilerReads:
+    """Files and directory listings the compiler uses to assemble the selected unit."""
+
+    pub files: list[str]
+    pub directories: list[str]
+
+
+pub def unit_compiler_reads(
+    unit: UnitDescription, toolchain: Toolchain, descriptor: Path,
+) -> Result[UnitCompilerReads, str]:
+    """
+    Grant the files and directory listings this compiler request uses.
+
+    1. Select the authored inputs, including the fixture sources that test collection reads.
+    2. Add the unit description and its bound interfaces and records.
+    3. Grant listings of the current native views so rustc can find the artifacts whose payloads are already granted.
+    """
+    # 1. A nested test can inherit fixtures outside its entry directory.
+    mut ledger = load_ledger(Path(""))
+    mut reads = unit_source_files(
+        unit.source, unit.source_root, unit.project_root, unit.contract_models + unit.c_headers, ledger,
+    )?
+    if unit.kind == "test":
+        for file in test_compiler_files(unit)?:
+            if file not in reads:
+                reads.append(file)
+
+    # 2. The unit description selects the compiler's other inputs.
+    reads.append(descriptor.0)
+    mut interfaces = toolchain.rust_abi + unit.rust_abi
+    for loaf in unit.loaves:
+        # A Bakery view can put the interface bytes behind a link out of its own directory.
+        reads.append(loaf.dir)
+        interfaces.append(Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib").0)
+    reads.extend(rust_fact_files(interfaces))
+    if unit.graph_rust_cache != "":
+        reads.append(unit.graph_rust_cache)
+    if unit.graph_rust_slots != "":
+        reads.append(unit.graph_rust_slots)
+    if let Some(index) = unit.search_index:
+        reads.append(index)
+    if toolchain.captured_source_directory != "":
+        reads.append(toolchain.captured_source_directory)
+    if let Some(records) = toolchain.compiler_records:
+        if records.directory != "":
+            reads.append(records.directory)
+    # 3. A retained native receipt can name the same payload through an older Bakery view.
+    # Listing the descriptor's view carries no permission to read additional artifact files.
+    mut directories = ledger.source_directories()
+    directories.extend([path for path in unit.search if Path(path).is_dir()])
+    return Ok(UnitCompilerReads(files=reads, directories=directories))
+
+
+
+def test_compiler_files(unit: Borrowed[UnitDescription]) -> Result[list[str], str]:
+    """Include the selected test modules and their project-owned fixture files."""
+    project = io_result(Path(unit.project_root).resolve())?
+    mut files: list[str] = []
+    mut fixtures: set[str] = set()
+    for entry in [unit.source] + unit.test_batch:
+        source = io_result(project.joinpath(entry).resolve())?
+        if RustPath.new(source.0).starts_with(RustPath.new(project.0)):
+            files.append(source.0)
+            for fixture in conftest_paths(source, project):
+                fixtures.add(fixture)
+    for candidate in sorted(list(fixtures)):
+        path = Path(candidate)
+        if path.is_file():
+            resolved = io_result(path.resolve())?
+            if RustPath.new(resolved.0).starts_with(RustPath.new(project.0)):
+                files.append(resolved.0)
+    return Ok(files)
+
+
+def conftest_paths(source: Path, project: Path) -> list[str]:
+    """Name the candidates from the entry's directory through its nearest tests directory, as collection does."""
+    mut directory = source.parent()
+    mut paths: list[str] = []
+    while RustPath.new(directory.0).starts_with(RustPath.new(project.0)):
+        paths.append(directory.joinpath("conftest.incn").0)
+        if directory.name() == "tests":
+            return paths
+        directory = directory.parent()
+    return []

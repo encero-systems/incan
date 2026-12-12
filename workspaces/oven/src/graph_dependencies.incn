@@ -31,7 +31,7 @@ from publication import publish
 from observation import file_metadata, note_variable, settle_watched_publication, trace
 from rust_activation import DependencyDomain
 from rust_bakery import stored_library
-from rust_units import build_dependencies, compile_rust_library
+from rust_units import build_dependencies, compile_library, compile_rust_library
 from rust_metadata_admission import (
     RustAdmissions, RustMetadataInputs, admitted_rust_libraries, published_local_rust_library,
 )
@@ -40,6 +40,7 @@ from source_security import validate_native_sources
 from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output
 from rust_registry import project_registry, read_registry_units, registry_selection, selected_source_registry
 from rust_manifest import rust_facet
+from rust_library_item_paths import mixed_rust_graph
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from toml_fields import optional_strings, read_manifest
@@ -144,7 +145,10 @@ def complete_native_units(
         key = facet.key()
         if key not in complete:
             return Ok(None)
-        if not Path(complete[key].directory).joinpath(f"{declared.crate_name}.incngraph").is_file():
+        graph = match declared.mixed:
+            true => mixed_rust_graph(Path(complete[key].artifact))
+            false => Path(complete[key].directory).joinpath(f"{declared.crate_name}.incngraph")
+        if not graph.is_file():
             return Ok(None)
     return Ok(Some(complete))
 
@@ -414,7 +418,7 @@ def root_native_publication(
         if facet.project != root.0 or facet.domain != DependencyDomain.Target or facet.key() in built:
             continue
         declared = rust_facet(facet.project, false, request.manifests)?
-        if declared.kind == "" or missing_native_link(facet, built) is not None:
+        if declared.kind == "" or declared.mixed or missing_native_link(facet, built) is not None:
             return Ok(None)
         output = rust_output(root, request.profile)
         if let Some(library) = published_local_rust_library(facet, declared, output, request, built)?:
@@ -459,7 +463,9 @@ def build_native_units(
         # 3. Every Rust producer asks the ordinary bakery route after the libraries it links are ready.
         require_native_links(facet, declared.package, built)?
         output = rust_output(root, request.profile)
-        unit = compile_rust_library(facet, declared, output, request, built, search)?
+        unit = match declared.mixed:
+            true => compile_library(facet, declared, output, request, built, search, dependency=true)?
+            false => compile_rust_library(facet, declared, output, request, built, search)?
         built[facet.key()] = unit
         search.append(unit.directory)
     return Ok(built)
@@ -736,7 +742,7 @@ def checked_units(
                         continue
                 None => pass
         # 2. Any other facet with an Incan library is checked from source, against the interfaces checked before it.
-        if published_only and own:
+        if own and (published_only or declared.mixed and not metadata_only):
             continue
         source = library_source(Path(facet.project), request.manifests)?
         if not source.is_file():

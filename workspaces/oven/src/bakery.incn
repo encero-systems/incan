@@ -926,7 +926,10 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
     if retire_export_views()?:
         trace("bakery: removed the retired export views under cache/codegraph-exports")
     println(
-        f"kept {collected.kept} units, removed {collected.removed}, dropped {collected.roots_dropped} roots, " + f"cleared {collected.staging_cleared} staging directories, reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads ({collected.bytes_reclaimed} bytes)",
+        f"kept {collected.kept} units, removed {collected.removed}, dropped {collected.roots_dropped} roots, "
+        + f"cleared {collected.staging_cleared} staging directories ({collected.staging_bytes} bytes), "
+        + f"reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads "
+        + f"({collected.bytes_reclaimed} bytes)",
     )
     return Ok(0)
 

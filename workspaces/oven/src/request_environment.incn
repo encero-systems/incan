@@ -19,7 +19,7 @@ const EXECUTABLE_SEARCH_PATH: str = "PATH"
 
 # Values Oven itself reads while settling an Incan request. Native Rust preparation additionally gets the byte
 # environment exchange because code and procedural macros can read arbitrary names.
-const OVEN_INPUTS = [
+const OVEN_INPUTS: FrozenList[str] = [
     STEP_SCRATCH, TEST_EXECUTION_ROOT, "TMPDIR", "TMP", "TEMP", EXECUTABLE_SEARCH_PATH, "HOME",
     "INCAN_JOBS", "INCAN_STDLIB",
     "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST",
