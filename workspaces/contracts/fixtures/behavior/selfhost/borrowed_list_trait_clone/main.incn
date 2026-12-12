@@ -72,10 +72,11 @@
 #  3
 #  5
 #  created
-#  impl AsRef<std::path::Path>
-#  impl AsRef<[u8]>
+#  &str
+#  i64
+#  i64
 #  0
-#  2
+#  3
 #  checked
 #  abc
 #  abc

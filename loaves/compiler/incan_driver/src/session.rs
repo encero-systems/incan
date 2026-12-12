@@ -188,6 +188,8 @@ impl CompilationAnalysis {
 pub struct RustFactsSetup {
     /// The installed record sets, in lookup order.
     pub caches: Vec<PathBuf>,
+    /// The local Rust declarations resolved in the same rustc session as the Incan compilation.
+    pub local_headers: Option<Arc<incan_frontend::rust_abi_cache::RustAbiCache>>,
 }
 
 /// Fallback scalar products for a module that enters ordinary checking after namespace selection.
@@ -397,6 +399,9 @@ impl CompilationSession {
 
     /// Admit the selected toolchain's frozen record sets into the same index used for request-selected Rust facts.
     pub fn with_rust_facts(mut self, setup: &RustFactsSetup) -> CliResult<Self> {
+        if let Some(headers) = &setup.local_headers {
+            self.admit_local_rust_headers(Arc::clone(headers));
+        }
         for cache in &setup.caches {
             Arc::make_mut(&mut self.loaves)
                 .admit_rust_abi_cache(cache)
@@ -411,6 +416,11 @@ impl CompilationSession {
                 .map(|native| (native.name.as_str(), native.path.as_path())),
         );
         Ok(self)
+    }
+
+    /// Admit the local Rust projection to an already collected mixed unit before its body check.
+    pub fn admit_local_rust_headers(&mut self, headers: Arc<incan_frontend::rust_abi_cache::RustAbiCache>) {
+        Arc::make_mut(&mut self.loaves).add_rust_abi_cache(headers);
     }
 
     /// Bind the record set selected for checking the Rust paths imported by these modules.

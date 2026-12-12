@@ -120,13 +120,14 @@ impl Callbacks {
         krate: &mut ast::Crate,
         sources: &Sources<'_>,
         plan: &Plan,
-    ) {
+    ) -> std::collections::BTreeSet<&'static str> {
         match native_static_items(plan, sources) {
             Ok(items) => krate.items.extend(items),
             Err(error) => compiler.sess.dcx().fatal(error.to_string()),
         }
         let mut roots = native_roots(plan);
-        roots.extend(crate::native_crates::declaration_roots(krate));
+        let declaration_roots = crate::native_crates::declaration_roots(krate);
+        roots.extend(declaration_roots.iter().copied());
         // A root re-export names its item's own crate, declared here as a callee's crate is (see `library_exports`).
         roots.extend(
             self.library_facades
@@ -142,6 +143,50 @@ impl Callbacks {
             krate
                 .items
                 .push(declarations::external_crate(root, krate.spans.inner_span));
+        }
+        declaration_roots
+    }
+
+    /// Select the native bindings a registered dependency or an emitted procedural macro can resolve.
+    fn select_macro_reach(
+        &mut self,
+        compiler: &interface::Compiler,
+        krate: &ast::Crate,
+        plan: &Plan,
+        declared: std::collections::BTreeSet<&str>,
+    ) {
+        let Some(selection) = self.macro_selection.take() else {
+            return;
+        };
+        let mut roots = native_roots(plan);
+        roots.extend(declared);
+        roots.extend(
+            self.library_facades
+                .iter()
+                .filter_map(crate::library_exports::LibraryFacade::native_root),
+        );
+        // An external macro can emit a path to any exact binding this invocation supplies. Registration alone has
+        // no such authored expansion, so ordinary units keep the narrower declaration roots.
+        let attributes = crate::native_crates::macro_attribute_roots(krate);
+        let expands_macros = selection
+            .externs
+            .iter()
+            .any(|(name, _)| attributes.iter().any(|root| root.as_str() == name));
+        let artifacts = selection
+            .externs
+            .iter()
+            .filter(|(name, _)| expands_macros || roots.contains(name.as_str()))
+            .map(|(_, path)| path.clone());
+        let reach = crate::native_macro_reach::NativeMacroReach::select(
+            artifacts,
+            &selection.externs,
+            &selection.search,
+            &selection.sysroot,
+            &selection.host,
+        )
+        .unwrap_or_else(|error| compiler.sess.dcx().fatal(error));
+        if !reach.macros.is_empty() {
+            self.deferred = Some(reach);
         }
     }
 }
@@ -246,15 +291,47 @@ impl rustc_driver::Callbacks for Callbacks {
         self.declare_bridges_and_exports(compiler, krate, &plan);
 
         // ---- Computed storage and exact native crate roots ----
-        self.declare_storage_and_externs(compiler, krate, &sources, &plan);
+        let declared = self.declare_storage_and_externs(compiler, krate, &sources, &plan);
+        self.select_macro_reach(compiler, krate, &plan, declared);
         drop(std::mem::take(&mut self.library_facades));
         drop(std::mem::take(&mut self.shared));
         self.timing.mark("incan_declarations");
-        rustc_driver::Compilation::Continue
+        if self.deferred.is_some() {
+            rustc_driver::Compilation::Stop
+        } else {
+            rustc_driver::Compilation::Continue
+        }
     }
 
     /// Verify external signatures and synthesized clone bounds against native metadata before building planned MIR.
     fn after_expansion(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
+        self.verify_after_expansion(tcx);
+        rustc_driver::Compilation::Continue
+    }
+
+    /// Snapshot dynamic library generations after analysis, before codegen and linking can publish an executable.
+    fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
+        self.timing.mark("rustc_analysis");
+        let plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
+        if let Err(error) = crate::native_plan_report::write(&plan, tcx) {
+            tcx.dcx().fatal(error);
+        }
+        if self.development {
+            self.loaded = match crate::native_shared::loaded(tcx) {
+                Ok(loaded) => loaded,
+                Err(error) => tcx.dcx().fatal(error.to_string()),
+            };
+        }
+        self.timing.mark("dynamic_library_snapshot");
+        crate::native_timing::record_front_end(self.rustc_started.elapsed());
+        self.codegen_started = Some(std::time::Instant::now());
+        rustc_driver::Compilation::Continue
+    }
+}
+
+impl Callbacks {
+    /// Verify the native plan after all source declarations and compiler-owned helper identities are settled.
+    pub(super) fn verify_after_expansion(&mut self, tcx: TyCtxt<'_>) {
         self.timing.mark("rustc_expansion");
         crate::native_crates::bind_extern_crates(tcx);
         self.external_verification.begin_session();
@@ -300,26 +377,6 @@ impl rustc_driver::Callbacks for Callbacks {
         tracing::trace!(target: "incan::invocation", reused, fresh = plan.externals.len() - reused, "native external verification");
         drop(externals);
         self.timing.mark("incan_native_verification");
-        rustc_driver::Compilation::Continue
-    }
-
-    /// Snapshot dynamic library generations after analysis, before codegen and linking can publish an executable.
-    fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
-        self.timing.mark("rustc_analysis");
-        let plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
-        if let Err(error) = crate::native_plan_report::write(&plan, tcx) {
-            tcx.dcx().fatal(error);
-        }
-        if self.development {
-            self.loaded = match crate::native_shared::loaded(tcx) {
-                Ok(loaded) => loaded,
-                Err(error) => tcx.dcx().fatal(error.to_string()),
-            };
-        }
-        self.timing.mark("dynamic_library_snapshot");
-        crate::native_timing::record_front_end(self.rustc_started.elapsed());
-        self.codegen_started = Some(std::time::Instant::now());
-        rustc_driver::Compilation::Continue
     }
 }
 

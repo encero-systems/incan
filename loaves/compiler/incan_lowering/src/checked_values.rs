@@ -584,7 +584,7 @@ pub fn validate_callback_place(builder: &Builder, value: &SourcePlace) -> Result
     if let Some(local) = value.local_id() {
         let index = builder.plan_local(local);
         if builder.forbidden_reads.contains(&index) {
-            return Err("unsupported Body IR Race callback capture".into());
+            return Err("unsupported Body IR reference to enclosing callback storage without a capture".into());
         }
     }
     Ok(())

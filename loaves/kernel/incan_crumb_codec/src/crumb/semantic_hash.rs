@@ -19,18 +19,14 @@ impl<T: AsRef<[u8]> + Debug + Send + Sync> RowBacking for T {}
 
 /// A bounded view keeps its envelope's backing alive and only copies the shared handle when sliced.
 #[derive(Clone, Debug)]
-pub(super) struct RowView {
+pub struct RowView {
     backing: Arc<dyn RowBacking>,
     range: Range<usize>,
 }
 
 impl RowView {
     /// Share an already-owned immutable input. Platform views carry their own mapping lifetime.
-    #[allow(
-        dead_code,
-        reason = "the shared standalone codegraph codec also accepts borrowed slices"
-    )]
-    pub(super) fn new(backing: impl AsRef<[u8]> + Debug + Send + Sync + 'static) -> Self {
+    pub fn new(backing: impl AsRef<[u8]> + Debug + Send + Sync + 'static) -> Self {
         let size = backing.as_ref().len();
         Self {
             backing: Arc::new(backing),
@@ -39,7 +35,7 @@ impl RowView {
     }
 
     /// Borrow the bytes within this view's checked extent.
-    pub(super) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.backing.as_ref().as_ref()[self.range.clone()]
     }
 
@@ -59,8 +55,10 @@ impl RowView {
 
 /// Binary cells are byte values regardless of whether they own bytes or retain part of an immutable row.
 #[derive(Clone)]
-pub(super) enum Binary {
+pub enum Binary {
+    /// Bytes held by the cell.
     Owned(Vec<u8>),
+    /// A view retaining an immutable row backing.
     Mapped(RowView),
 }
 
@@ -83,61 +81,96 @@ impl AsRef<[u8]> for Binary {
 
 /// One logical value after notation translation, mirroring the Incan `Value` carrier.
 #[derive(Clone)]
-pub(super) enum Value {
+pub enum Value {
+    /// An absent optional field.
     Absent,
+    /// The value carried by a present option.
     Some(Box<Value>),
+    /// A Boolean cell.
     Boolean(bool),
+    /// The sign flag and unsigned magnitude.
     Integer(bool, u128),
+    /// The network-order IEEE representation.
     Float(Vec<u8>),
+    /// The coefficient and scale of a fixed-point value.
     Decimal(i128, i64),
+    /// A Unicode string.
     Text(String),
+    /// An immutable byte value.
     Binary(Binary),
+    /// A stored value whose contents are withheld.
     Withheld,
+    /// A sequence of values of one element type.
     List(Vec<Value>),
+    /// An ordered product of individually typed values.
     Tuple(Vec<Value>),
+    /// A set of logical values.
     Set(Vec<Value>),
+    /// A collection of key and value pairs.
     Map(Vec<(Value, Value)>),
+    /// Fields of one record value.
     Record(Vec<Field>),
+    /// A variant identity and its payload fields.
     Enum(Vec<u8>, Vec<Field>),
+    /// The selected member type and value.
     Union(Node, Box<Value>),
+    /// A selector and object identifier.
     Reference(Vec<u8>, Vec<u8>),
 }
 
 /// One stored field with its identity, canonical participation and declared absence.
 #[derive(Clone)]
-pub(super) struct Field {
-    pub(super) identity: Vec<u8>,
-    pub(super) canonical: bool,
-    pub(super) absent: char,
-    pub(super) value: Value,
+pub struct Field {
+    /// The stored member identity.
+    pub identity: Vec<u8>,
+    /// Whether to include the field in canonical projections.
+    pub canonical: bool,
+    /// The declared absence mode.
+    pub absent: char,
+    /// The stored logical value.
+    pub value: Value,
 }
 
 /// One type node, mirroring the Incan `TypeNode` forms the corpus notation can spell.
 #[derive(Clone)]
-pub(super) enum Node {
+pub enum Node {
+    /// A built-in scalar type name.
     Scalar(String),
+    /// A fixed-point type with a precision and scale.
     Decimal(i64, i64),
+    /// A constructor name and its type arguments.
     Container(String, Vec<Node>),
+    /// A nominal kind, identity, and type arguments.
     Nominal(String, Vec<u8>, Vec<Node>),
+    /// A named record definition and its fields.
     Record(String, Vec<Shape>),
+    /// A named enum definition and its variant layouts.
     Enum(String, Vec<(Vec<u8>, Vec<Shape>)>),
+    /// A reference to a definition on the active stack.
     Recursive(String),
+    /// A reference to a typed object.
     Reference(Box<Node>),
 }
 
 /// One structural field shape used by S spellings.
 #[derive(Clone)]
-pub(super) struct Shape {
-    pub(super) identity: Vec<u8>,
-    pub(super) storage: Node,
-    pub(super) canonical: bool,
-    pub(super) absent: char,
+pub struct Shape {
+    /// The stored member identity.
+    pub identity: Vec<u8>,
+    /// The field's stored type.
+    pub storage: Node,
+    /// Whether to include the field in canonical projections.
+    pub canonical: bool,
+    /// The declared absence mode.
+    pub absent: char,
 }
 
 /// Object keeps every stored field; canonical omits fields excluded by their description.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Projection {
+pub enum Projection {
+    /// Keep all stored fields.
     Object,
+    /// Keep the fields selected by the description.
     Canonical,
 }
 
@@ -163,7 +196,7 @@ pub(super) const SCALARS: [&str; 18] = [
 ];
 
 /// Derive one complete preimage and digest for a hash-preimage corpus document.
-pub(super) fn hash_preimage(document: &Json) -> Option<(Vec<u8>, [u8; 32])> {
+pub fn hash_preimage(document: &Json) -> Option<(Vec<u8>, [u8; 32])> {
     let input = document.get("input")?;
     let preimage = match document.get("projection")?.as_str()? {
         "object" => value_preimage(&logical(input)?, Projection::Object)?,
@@ -179,7 +212,7 @@ pub(super) fn hash_preimage(document: &Json) -> Option<(Vec<u8>, [u8; 32])> {
 }
 
 /// Validate one value and stream its object or canonical V contribution behind its domain prefix.
-pub(super) fn value_preimage(value: &Value, projection: Projection) -> Option<Vec<u8>> {
+pub fn value_preimage(value: &Value, projection: Projection) -> Option<Vec<u8>> {
     validate(value)?;
     let mut output = b"crumb1\x00".to_vec();
     output.push(if projection == Projection::Object { 1 } else { 2 });
@@ -188,7 +221,7 @@ pub(super) fn value_preimage(value: &Value, projection: Projection) -> Option<Ve
 }
 
 /// Frame the structural S spelling behind the model domain prefix.
-pub(super) fn model_preimage(node: &Node) -> Option<Vec<u8>> {
+pub fn model_preimage(node: &Node) -> Option<Vec<u8>> {
     let spelling = spell(node, false, &mut Vec::new())?;
     let mut output = b"crumb1\x00\x03".to_vec();
     frame(&mut output, spelling.as_bytes());
@@ -218,7 +251,7 @@ fn description_preimage(description: &Json) -> Option<Vec<u8>> {
 }
 
 /// Translate one tagged corpus value without sorting or merging its original entries.
-pub(super) fn logical(value: &Json) -> Option<Value> {
+pub fn logical(value: &Json) -> Option<Value> {
     Some(match value.get("kind")?.as_str()? {
         "none" => Value::Absent,
         "some" => Value::Some(Box::new(logical(value.get("value")?)?)),
@@ -365,7 +398,7 @@ pub(super) fn node(value: &Json) -> Option<Node> {
 }
 
 /// Translate declared field shapes without sorting or repairing their identities.
-pub(super) fn shapes(value: &Json) -> Option<Vec<Shape>> {
+pub fn shapes(value: &Json) -> Option<Vec<Shape>> {
     let mut result = Vec::new();
     for item in value.get("fields")?.as_array()? {
         result.push(Shape {
@@ -810,7 +843,7 @@ pub(super) fn selector_key(node: &Node) -> Option<(u8, Vec<u8>, String)> {
 ///
 /// A nominal has a selector when its identity has six bytes and each argument has a selector spelling, so the node
 /// itself is never spelled only to be discarded: a row read closes the selector of every nested record it reads.
-pub(super) fn closed_selector(node: &Node) -> Option<Vec<u8>> {
+pub fn closed_selector(node: &Node) -> Option<Vec<u8>> {
     let Node::Nominal(_, identity, arguments) = node else {
         return None;
     };
@@ -1041,7 +1074,7 @@ fn property_name(value: &str) -> bool {
 }
 
 /// Append one shortest base-128 unsigned count.
-pub(super) fn unsigned(output: &mut Vec<u8>, mut value: u128) {
+pub fn unsigned(output: &mut Vec<u8>, mut value: u128) {
     loop {
         let mut group = value.to_le_bytes()[0] & 0x7f;
         value >>= 7;
@@ -1082,13 +1115,13 @@ pub(super) fn zigzag(output: &mut Vec<u8>, magnitude: u128, negative: bool) {
 }
 
 /// Append one shortest length and the bytes it frames.
-pub(super) fn frame(output: &mut Vec<u8>, data: &[u8]) {
+pub fn frame(output: &mut Vec<u8>, data: &[u8]) {
     unsigned(output, wide_count(data.len()));
     output.extend_from_slice(data);
 }
 
 /// Spell octets as lowercase hexadecimal.
-pub(super) fn hex_string(data: &[u8]) -> String {
+pub fn hex_string(data: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(2 * data.len());
     for byte in data {
@@ -1104,7 +1137,7 @@ pub(super) fn emit_object(value: &Value, output: &mut Vec<u8>) -> Option<()> {
 }
 
 /// Append one object contribution while replaying `append_seal`'s count and hash traversals on the caller's budget.
-pub(super) fn emit_object_charged(
+pub fn emit_object_charged(
     value: &Value,
     output: &mut Vec<u8>,
     budget: &mut super::columns::Budget,
@@ -1120,16 +1153,13 @@ pub(super) fn emit_object_charged(
 }
 
 /// Charge the seal domain and record count written by `start_seal`.
-pub(super) fn charge_seal_start(
-    count: usize,
-    budget: &mut super::columns::Budget,
-) -> Result<(), super::columns::Refused> {
+pub fn charge_seal_start(count: usize, budget: &mut super::columns::Budget) -> Result<(), super::columns::Refused> {
     budget.bytes(8)?;
     charge_unsigned(count, budget)
 }
 
 /// Charge the independent digest returned by `HashOutput.digest`.
-pub(super) fn charge_seal_digest(budget: &mut super::columns::Budget) -> Result<(), super::columns::Refused> {
+pub fn charge_seal_digest(budget: &mut super::columns::Budget) -> Result<(), super::columns::Refused> {
     budget.bytes(32)
 }
 

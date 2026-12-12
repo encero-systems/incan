@@ -37,14 +37,15 @@ pub(super) struct AttemptRequest<'a> {
 pub(super) fn checked_attempt(
     request: &AttemptRequest<'_>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
+    collected: Option<CollectedAttempt>,
 ) -> Result<CheckedAttempt, String> {
     let unit = request.unit;
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::checked_modules", input = %unit.source.display()).entered();
     let library = unit.kind == UnitKind::Library;
     let package_identity = unit.package.as_str();
     let observes_graph = request.graph_body_output.is_some();
-    let collects_codegraph = library && request.collect_codegraph;
-    let mut analyzed = analyzed_attempt(request, graph_body_records, collects_codegraph)?;
+    let collects_codegraph = request.collect_codegraph && (library || request.rust.local_headers.is_some());
+    let mut analyzed = analyzed_attempt(request, graph_body_records, collects_codegraph, collected)?;
     let CheckedBodyInputs {
         manifest,
         mut requested,
@@ -62,7 +63,7 @@ pub(super) fn checked_attempt(
         session,
         modules,
         tests,
-        mut observers,
+        observers,
         mut analysis,
         entry,
     } = analyzed;
@@ -202,7 +203,7 @@ pub(super) fn source_metadata_attempt(request: &AttemptRequest<'_>) -> Result<Ch
         analysis,
         entry,
         ..
-    } = analyzed_attempt(request, &records, true)?;
+    } = analyzed_attempt(request, &records, true, None)?;
     let path = modules[entry].file_path.clone();
     super::source_metadata::finish(&session, &path, &modules, &analysis, observers.publication.take())
 }
@@ -270,6 +271,7 @@ fn analyzed_attempt(
     request: &AttemptRequest<'_>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     collect_codegraph: bool,
+    collected: Option<CollectedAttempt>,
 ) -> Result<AnalyzedAttempt, String> {
     let AttemptRequest {
         unit,
@@ -286,17 +288,20 @@ fn analyzed_attempt(
         modules,
         tests,
         publication,
-    } = collect_attempt_modules(
-        AttemptSession {
-            unit,
-            rust,
-            resident,
-            receipt,
-            inspection,
-            checked_metadata,
-        },
-        graph_body_records,
-    )?;
+    } = match collected {
+        Some(collected) => collected,
+        None => collect_attempt_modules(
+            AttemptSession {
+                unit,
+                rust,
+                resident,
+                receipt,
+                inspection,
+                checked_metadata,
+            },
+            graph_body_records,
+        )?,
+    };
     let library = unit.kind == UnitKind::Library;
     let mut observers = AttemptObservers {
         callable_products: callable_products::CallableProducts::prepare(unit, &mut session),
@@ -369,7 +374,7 @@ struct AttemptSession<'a> {
 }
 
 /// An attempt's resolved entry, open session, collected modules and tests, and its library publication.
-struct CollectedAttempt {
+pub(in crate::frontend) struct CollectedAttempt {
     path: PathBuf,
     session: CompilationSession,
     modules: Vec<incan_frontend::ParsedModule>,
@@ -377,6 +382,38 @@ struct CollectedAttempt {
     publication: Option<PublicationFacts>,
 }
 
+impl CollectedAttempt {
+    /// Lend the same source modules to the declaration projector and subsequent body checking.
+    pub(in crate::frontend) fn modules(&self) -> &[incan_frontend::ParsedModule] {
+        &self.modules
+    }
+
+    /// Admit the local crate's now resolved native declarations before the first body is checked.
+    pub(in crate::frontend) fn bind_local_headers(mut self, rust: &RustFactsSetup) -> Self {
+        if let Some(headers) = &rust.local_headers {
+            self.session.admit_local_rust_headers(std::sync::Arc::clone(headers));
+        }
+        self
+    }
+}
+
+/// Open the ordinary compilation's sources before rustc resolves the crate that will supply its Rust headers.
+pub(super) fn collect_mixed_sources(
+    request: &AttemptRequest<'_>,
+    graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
+) -> Result<CollectedAttempt, String> {
+    collect_attempt_modules(
+        AttemptSession {
+            unit: request.unit,
+            rust: request.rust,
+            resident: request.resident,
+            receipt: request.receipt,
+            inspection: false,
+            checked_metadata: false,
+        },
+        graph_body_records,
+    )
+}
 /// Resolve the source, open the session for its unit, and collect its modules, test entries included.
 fn collect_attempt_modules(
     attempt: AttemptSession<'_>,
@@ -938,7 +975,7 @@ fn lowering_inputs(
     canonical_lowering_inputs(cacheable_bodies)
 }
 
-/// A library's checked codegraph, encoded for the compatibility caller.
+/// Encode the admitted Incan declarations and bodies for a caller requesting a complete unit graph.
 fn checked_codegraph(
     unit: &UnitDescription,
     session: &CompilationSession,
