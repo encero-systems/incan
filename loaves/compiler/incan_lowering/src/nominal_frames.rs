@@ -587,6 +587,7 @@ pub(crate) fn native_call(
                 .into_iter()
                 .collect(),
             defaults: Vec::new(),
+            native_constructor: false,
             start,
         });
     }
@@ -656,6 +657,7 @@ pub(crate) fn native_call(
         result: destination.and_then(whole_slot),
         operands,
         defaults: Vec::new(),
+        native_constructor: false,
         start,
     })
 }

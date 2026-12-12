@@ -33,9 +33,12 @@ pub(crate) fn checked_constructor_inputs(statement: &Statement) -> Option<Native
         return None;
     };
     let identity = target.canonical.as_ref()?;
-    if !constructor_kind(&identity.kind)
+    let native_constructor = matches!(identity.origin, incan_semantics_core::SymbolOrigin::RustCrate(_))
+        && incan_semantics_core::body_ir::native_nominal_item(identity).is_some();
+    if (!constructor_kind(&identity.kind) && !native_constructor)
         || target.direct_declaration_id.is_none()
         || arguments.len() != elements.len()
+        || native_constructor && !defaulted_slots.is_empty()
         || target.canonical_field_layout.as_ref()?.len() != elements.len() + defaulted_slots.len()
         || elements.iter().any(|element| element.as_one().is_none())
     {
@@ -66,6 +69,7 @@ pub(crate) fn checked_constructor_inputs(statement: &Statement) -> Option<Native
         result: Some(whole_slot(place)?),
         operands,
         defaults: defaulted_slots.clone(),
+        native_constructor,
         start: statement.span.start,
     })
 }
@@ -99,6 +103,7 @@ pub(crate) fn checked_variant_inputs(statement: &Statement) -> Option<NativeCall
         result: Some(whole_slot(place)?),
         operands,
         defaults: Vec::new(),
+        native_constructor: false,
         start: statement.span.start,
     })
 }
@@ -291,6 +296,7 @@ pub(crate) fn checked_callable_input(
         result: destination.and_then(whole_slot),
         operands,
         defaults: Vec::new(),
+        native_constructor: false,
         start,
     })
 }
@@ -407,6 +413,9 @@ pub(crate) fn declare_constructor_operands<'a>(
         return Ok(None);
     }
     for input in &call.operands {
+        if input.parameter >= declaration.field_types.len() {
+            return Err("checked constructor operand references a field outside its retained owner".into());
+        }
         let expected = stored_field_type(
             &frame.program.constructors,
             &frame.program.nominals,

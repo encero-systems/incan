@@ -24,6 +24,8 @@ pub struct NativeCallFacts {
     pub operands: Vec<NativeOperandFacts>,
     /// Omitted constructor slots that select declaration-owned computations in order.
     pub defaults: Vec<usize>,
+    /// Written field operands of an authenticated Rust record construction.
+    pub native_constructor: bool,
     /// Source byte offset for the selected native declaration.
     pub start: usize,
 }

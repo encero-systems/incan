@@ -88,6 +88,7 @@ pub(crate) fn checked_frozen_text_probe(
             .into_iter()
             .collect(),
         defaults: Vec::new(),
+        native_constructor: false,
         start,
     })
 }

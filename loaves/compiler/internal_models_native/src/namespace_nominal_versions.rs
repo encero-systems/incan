@@ -11,6 +11,7 @@ use crate::plan_wire_rows::PreparedWireReader;
 mod schema;
 use schema::descriptions;
 
+const NATIVE_RECORD_CONSTRUCTOR_FRAME_VERSION: &[u8] = b"NSNT\x43";
 const PROJECTED_CURSOR_FRAME_VERSION: &[u8] = b"NSNT\x42";
 const PROJECTED_VECTOR_METHOD_FRAME_VERSION: &[u8] = b"NSNT\x41";
 const NESTED_ASSIGNMENT_FRAME_VERSION: &[u8] = b"NSNT\x40";
@@ -206,6 +207,8 @@ pub enum NominalFrameVersion {
     ProjectedVectorMethods,
     /// A cursor retains the checked projected storage it prepares before polling each item.
     ProjectedCursors,
+    /// A native operand row distinguishes a Rust record construction from a Rust function call.
+    NativeRecordConstructors,
 }
 
 impl NominalFrameVersion {
@@ -517,6 +520,11 @@ impl NominalFrameVersion {
         self >= Self::ProjectedCursors
     }
 
+    /// Whether a checked operand row identifies the Rust record's constructor field contract.
+    pub fn has_native_record_constructors(self) -> bool {
+        self >= Self::NativeRecordConstructors
+    }
+
     /// Whether a checked vector method can retain a receiver with a full indexed path.
     pub fn has_projected_vector_methods(self) -> bool {
         self >= Self::ProjectedVectorMethods
@@ -657,6 +665,10 @@ impl NominalFrameVersion {
                     "namespace nominal frames with constructor defaults"
                 )
             }
+            Self::NativeRecordConstructors => prepared_schema!(
+                NativeRecordConstructors,
+                "namespace nominal frames with checked native record constructors"
+            ),
             Self::ProjectedCursors => prepared_schema!(
                 ProjectedCursors,
                 "namespace nominal frames with projected collection cursors"
@@ -833,6 +845,7 @@ impl NominalFrameVersion {
             Self::NestedAssignments => NESTED_ASSIGNMENT_FRAME_VERSION,
             Self::ProjectedVectorMethods => PROJECTED_VECTOR_METHOD_FRAME_VERSION,
             Self::ProjectedCursors => PROJECTED_CURSOR_FRAME_VERSION,
+            Self::NativeRecordConstructors => NATIVE_RECORD_CONSTRUCTOR_FRAME_VERSION,
         }
     }
 }
@@ -853,7 +866,9 @@ pub fn encode_nominal_frame_atoms(value: &NamespaceAtom, version: NominalFrameVe
 
 /// Select the exact description before admitting the row, preserving earlier nominal records.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<(NamespaceAtom, NominalFrameVersion), String> {
-    let (version, row) = if let Some(row) = encoded.strip_prefix(PROJECTED_CURSOR_FRAME_VERSION) {
+    let (version, row) = if let Some(row) = encoded.strip_prefix(NATIVE_RECORD_CONSTRUCTOR_FRAME_VERSION) {
+        (NominalFrameVersion::NativeRecordConstructors, row)
+    } else if let Some(row) = encoded.strip_prefix(PROJECTED_CURSOR_FRAME_VERSION) {
         (NominalFrameVersion::ProjectedCursors, row)
     } else if let Some(row) = encoded.strip_prefix(PROJECTED_VECTOR_METHOD_FRAME_VERSION) {
         (NominalFrameVersion::ProjectedVectorMethods, row)

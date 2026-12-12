@@ -46,6 +46,9 @@ pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameV
             Cell::Some(Box::new(Cell::Tuple(vec![site.statement.project(), Cell::List(path)])))
         }));
     }
+    if version.has_native_record_constructors() {
+        fields.push(call.native_constructor.project());
+    }
     Cell::Tuple(fields)
 }
 
@@ -53,6 +56,15 @@ pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameV
 pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> Result<NativeCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native call".into());
+    };
+    let native_constructor = if version.has_native_record_constructors() {
+        bool::restore(
+            fields
+                .pop()
+                .ok_or("missing namespace native record construction flag")?,
+        )?
+    } else {
+        false
     };
     let future_site = if version.has_future_sites() {
         match fields.pop().ok_or("missing namespace future site")? {
@@ -119,8 +131,28 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         result: Option::<usize>::restore(result)?,
         operands,
         defaults,
+        native_constructor,
         start: usize::restore(start)?,
     };
+    if call.native_constructor {
+        if !matches!(call.target.origin, incan_semantics_core::SymbolOrigin::RustCrate(_))
+            || incan_semantics_core::body_ir::native_nominal_item(&call.target).is_none()
+            || !call.arguments.is_empty()
+            || call.receiver.is_some()
+            || call.trait_arguments.is_some()
+            || call.future_site.is_some()
+            || call.result.is_none()
+            || !call.defaults.is_empty()
+            || call.operands.is_empty()
+            || !call
+                .operands
+                .windows(2)
+                .all(|pair| pair[0].parameter < pair[1].parameter)
+        {
+            return Err("invalid namespace native record constructor".into());
+        }
+        return Ok(call);
+    }
     if call.future_site.is_some()
         && (call.result.is_none()
             || !matches!(

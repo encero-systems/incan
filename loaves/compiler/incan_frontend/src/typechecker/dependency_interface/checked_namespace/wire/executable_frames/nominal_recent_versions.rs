@@ -9,6 +9,12 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<No
     use internal_models_native::namespace_nominal_records::{NativeCallFacts, StaticCollectionOperation};
 
     use internal_models_native::namespace_nominal_records::{CallableArgumentFacts, CheckedOperandAccess};
+    if frames
+        .iter()
+        .any(|frame| frame.demands.native_calls.iter().any(|call| call.native_constructor))
+    {
+        return Some(NominalFrameVersion::NativeRecordConstructors);
+    }
     if frames.iter().any(|frame| {
         frame
             .demands

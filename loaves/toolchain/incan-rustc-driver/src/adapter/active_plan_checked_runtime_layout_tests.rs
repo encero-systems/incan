@@ -402,6 +402,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
         decode_nominal_frames(&encoded).map_err(|why| format!("decode nominal frames: {why}"))?,
         demands
     );
+    compare_record_constructor_facts(demands)?;
 
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
     let file = directory.join("lease.incn");
@@ -955,6 +956,57 @@ fn checked_spool_retains_its_source_on_staging_failure() -> Result<(), Box<dyn s
             .executable_roles()
             .map(|(frame, _)| frame.block.stmts.len())
             .eq(authored)
+    );
+    Ok(())
+}
+/// A native record selects its fields through the checked declaration and has no value receiver.
+fn compare_record_constructor_facts(
+    frames: Vec<internal_models_native::namespace_nominal_records::NominalFrameFacts>,
+) -> Result<(), String> {
+    use incan_frontend::typechecker::executable_frames::nominal_planning::{
+        decode_nominal_frames, encode_nominal_frames,
+    };
+    use internal_models_native::namespace_nominal_records::{
+        CheckedTextInput, ExternalUseOrder, NativeCallFacts, NativeOperandFacts,
+    };
+    let mut frame = frames
+        .into_iter()
+        .find(|frame| frame.local_count != 0)
+        .ok_or("checked fixture has no declared local")?;
+    let target = incan_semantics_core::body_ir::rust_item_identity("fixture::CheckedRecord")
+        .ok_or("checked fixture lacks a Rust record identity")?;
+    let index = frame.demands.native_calls.len();
+    frame.demands.native_calls.push(NativeCallFacts {
+        target,
+        arguments: Vec::new(),
+        receiver: None,
+        trait_arguments: None,
+        future_site: None,
+        result: Some(0),
+        operands: vec![NativeOperandFacts {
+            parameter: 0,
+            value: CheckedTextInput::Local { slot: 0, clone: true },
+            fields: Vec::new(),
+            access: Default::default(),
+            indexed_field: Vec::new(),
+            payload_steps: Vec::new(),
+        }],
+        defaults: Vec::new(),
+        native_constructor: true,
+        start: 0,
+    });
+    frame.demands.external_order.push(ExternalUseOrder::Native);
+    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+    assert!(encoded.starts_with(b"NSNT\x43"));
+    assert_eq!(
+        decode_nominal_frames(&encoded)?.as_slice(),
+        std::slice::from_ref(&frame)
+    );
+    frame.demands.native_calls[index].receiver = Some(0);
+    let encoded = encode_nominal_frames(&[frame])?;
+    assert_eq!(
+        decode_nominal_frames(&encoded).err().as_deref(),
+        Some("invalid namespace native record constructor")
     );
     Ok(())
 }

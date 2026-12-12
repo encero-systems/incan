@@ -824,7 +824,7 @@ impl FrameSelection<'_> {
                 &mut dependencies.calls,
             );
         }
-        if crate::frame_source_operands::constructor_kind(&call.target.kind) {
+        if call.native_constructor || crate::frame_source_operands::constructor_kind(&call.target.kind) {
             let model = crate::frame_source_operands::declare_constructor_operands(
                 self,
                 call,

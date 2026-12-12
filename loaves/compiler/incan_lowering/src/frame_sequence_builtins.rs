@@ -48,6 +48,7 @@ pub(crate) fn checked_frozen_length(
         result: destination.and_then(whole_slot),
         operands: Vec::new(),
         defaults: Vec::new(),
+        native_constructor: false,
         start,
     };
     facts.frozen_length_source()?;

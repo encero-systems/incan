@@ -45,6 +45,7 @@ pub(crate) fn checked_resize(
         result: Some(whole_slot(destination?)?),
         operands: checked_operand(0, receiver).into_iter().collect(),
         defaults: Vec::new(),
+        native_constructor: false,
         start,
     };
     call.numeric_resize()?;

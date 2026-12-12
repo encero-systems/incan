@@ -1,5 +1,6 @@
 use super::{GenericCallFacts, NominalFrameFacts, decode_nominal_frames, encode_nominal_frames};
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, generic};
+use internal_models_native::namespace_nominal_records::{ClosureBranch, ClosureRegion};
 
 /// Preserve checked frame storage and a named member selection without any executable frame.
 #[test]
@@ -37,6 +38,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
             field_tables: Vec::new(),
             closures: Vec::new(),
             callable_arguments: Vec::new(),
+            callable_items: Vec::new(),
             native_calls: Vec::new(),
             collection_calls: Vec::new(),
             clone_calls: Vec::new(),
@@ -149,6 +151,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         result: Some(1),
         operands: Vec::new(),
         defaults: Vec::new(),
+        native_constructor: false,
         start: 20,
     });
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
@@ -175,9 +178,11 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         arguments: Vec::new(),
         receiver: None,
         trait_arguments: None,
+        future_site: None,
         result: Some(0),
         operands: Vec::new(),
         defaults: Vec::new(),
+        native_constructor: false,
         start: 22,
     });
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
@@ -288,9 +293,9 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
     );
     frame.demands.closures[0].shared_text.pop();
     frame.demands.callable_arguments.clear();
-    frame.demands.closures[0].branches.push(super::ClosureBranch {
+    frame.demands.closures[0].branches.push(ClosureBranch {
         statement: 1,
-        is_else: false,
+        region: ClosureRegion::Then,
     });
     let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
     assert!(encoded.starts_with(b"NSNT\x10"));
