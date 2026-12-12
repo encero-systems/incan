@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::crumb_rows::{ModelField, field_value, model_description, operation_budget, required_value};
-use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
+use crate::graph_crumb_fields::{encode_graph_row, graph_read_budget};
 use crate::library_declaration_cells::{read_frame, read_length};
+use crate::plan_wire_rows::PreparedWireReader;
 
 pub mod archive;
 
@@ -126,6 +127,7 @@ impl LibraryDeclarationKind {
 struct DeclarationSchema {
     selector: [u8; 7],
     description: Description,
+    reader: PreparedWireReader,
     hash: Vec<u8>,
 }
 
@@ -153,11 +155,13 @@ static SCHEMAS: LazyLock<Result<BTreeMap<LibraryDeclarationKind, DeclarationSche
             let hash = description_hash(&description.metadata, &mut budget, false)
                 .map_err(|error| internal_models_bindings::crumb_message(&error))?
                 .digest;
+            let reader = PreparedWireReader::create(&selector, std::slice::from_ref(&description), &path)?;
             Ok((
                 kind,
                 DeclarationSchema {
                     selector,
                     description,
+                    reader,
                     hash,
                 },
             ))
@@ -335,7 +339,10 @@ fn declaration_fields(kind: LibraryDeclarationKind, name: &str, encoded: &[u8]) 
         .split_at_checked(expected.len())
         .ok_or_else(|| format!("truncated schema hash for {} {name}", kind.name()))?;
     require_library_declaration_schema(kind, name, actual)?;
-    decode_graph_row(encoded, &schema.selector, &schema.description, 9)
+    match schema.reader.read(encoded, &mut graph_read_budget()?)? {
+        Value::Record(fields) if fields.len() == 9 => Ok(fields),
+        _ => Err("library declaration requires nine fields".into()),
+    }
 }
 
 /// Return the full description hash for a kind's shared logical declaration model.
