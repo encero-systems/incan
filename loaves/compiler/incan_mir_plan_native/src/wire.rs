@@ -139,11 +139,17 @@ impl Schema {
         })
     }
 
-    /// Select the added description by its enum selector, since different enums can share an alternative identity.
-    fn scoped_revision_mask(&self, selector: &[u8]) -> usize {
+    /// Select the earliest description admitting this member of this enum, where member identities can be shared.
+    fn scoped_revision_mask(&self, selector: &[u8], alternative: &[u8]) -> usize {
         self.scoped_revisions
             .iter()
-            .position(|revision| revision.shape.selector == selector)
+            .position(|revision| {
+                revision.shape.selector == selector
+                    && revision
+                        .alternatives
+                        .iter()
+                        .any(|variant| variant.identity == alternative)
+            })
             .map_or(0, |index| 1 << (self.revisions.len() + index))
     }
 
@@ -780,7 +786,7 @@ fn append(request: &mut RowWriteRequest, value: Wire, schema: &Schema, revisions
             append_alternative(request, identity, fields, schema, revisions);
         }
         Wire::RevisedEnum(identity, selector, fields) => {
-            *revisions |= schema.scoped_revision_mask(selector);
+            *revisions |= schema.scoped_revision_mask(selector, identity);
             append_alternative(request, identity.to_vec(), fields, schema, revisions);
         }
         Wire::Shared(value) => append(request, Rc::unwrap_or_clone(value), schema, revisions),

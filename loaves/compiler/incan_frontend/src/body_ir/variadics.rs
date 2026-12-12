@@ -8,7 +8,7 @@ use super::{
 /// Represent a rest annotation by the collection the declaration actually receives.
 pub(super) fn parameter_storage_type(ty: IncanType, kind: ast::ParamKind) -> IncanType {
     match kind {
-        ast::ParamKind::Normal => ty,
+        ast::ParamKind::Normal | ast::ParamKind::PositionalOnly | ast::ParamKind::KeywordOnly => ty,
         ast::ParamKind::RestPositional => IncanType::Generic {
             base: "List".to_string(),
             args: vec![ty],
@@ -31,6 +31,11 @@ pub(super) fn rest_destinations(
         .enumerate()
         .filter_map(|(index, slot)| (slot.kind == IncanCallableParamKind::Normal).then_some(index))
         .collect();
+    let positional_slots: Vec<_> = ordinary
+        .iter()
+        .copied()
+        .filter(|&index| slots[index].accepts_position && !slots[index].is_partial_preset)
+        .collect();
     let positional_rest = slots
         .iter()
         .position(|slot| slot.kind == IncanCallableParamKind::RestPositional);
@@ -42,7 +47,7 @@ pub(super) fn rest_destinations(
         .map(|arg| {
             let destination = match arg {
                 ast::CallArg::Positional(_) => {
-                    let slot = ordinary.get(positional).copied().or(positional_rest);
+                    let slot = positional_slots.get(positional).copied().or(positional_rest);
                     positional += 1;
                     slot
                 }

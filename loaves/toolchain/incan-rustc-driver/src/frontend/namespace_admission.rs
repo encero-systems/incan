@@ -304,6 +304,7 @@ pub(super) fn admit_header(
         package_roots: checked_package_roots(value.package_roots)?,
         lowering_inputs: lowering_inputs.into(),
         planning,
+        stored_callable_evidence: checked_stored_callables(&value.stored_callable_evidence)?,
         interface: Arc::new(FrameInterface {
             source: source.to_owned(),
             name: identity.name,
@@ -332,6 +333,18 @@ pub(super) fn checked_package_roots(encoded: Vec<String>) -> Result<Arc<[Canonic
                 })
         })
         .collect()
+}
+
+/// Decode the evidence witnessed by this exact positioned namespace, leaving old empty records empty.
+pub(super) fn checked_stored_callables(
+    encoded: &[u8],
+) -> Result<Arc<incan_frontend::typechecker::StoredCallableEvidence>, RecordAdapterFault> {
+    if encoded.is_empty() {
+        return Ok(Arc::default());
+    }
+    let evidence =
+        serde_json::from_slice(encoded).map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
+    Ok(Arc::new(evidence))
 }
 
 /// Admit the same positioned warnings whether the request selected the entire namespace or only its header.

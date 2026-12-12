@@ -43,6 +43,7 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
         | CalleeKind::CallClosureOnce(_)
         | CalleeKind::CallBorrowingClosure(_)
         | CalleeKind::CallExclusiveClosure(_)
+        | CalleeKind::CallLendingClosure(_)
         | CalleeKind::CloneClosure(_)
         | CalleeKind::ClosureBody(..)
         | CalleeKind::ClosureBodyOnce(..)
@@ -148,13 +149,15 @@ fn callable_signature(plan: &Plan, function: &Function, callee: &Callee) -> Resu
     match &callee.kind {
         CalleeKind::CallClosure(signature) => closure_call_signature(function, signature, false),
         CalleeKind::CallClosureOnce(signature) => closure_call_signature(function, signature, true),
-        CalleeKind::CallBorrowingClosure(signature) | CalleeKind::CallExclusiveClosure(signature) => {
+        CalleeKind::CallBorrowingClosure(signature)
+        | CalleeKind::CallExclusiveClosure(signature)
+        | CalleeKind::CallLendingClosure(signature) => {
             let (mut inputs, result) = closure_call_signature(function, signature, false)?;
             let receiver = signature.iter().map(scalar).collect();
-            inputs[0] = if matches!(&callee.kind, CalleeKind::CallExclusiveClosure(_)) {
-                Scalar::ExclusiveClosureRef(receiver)
-            } else {
-                Scalar::BorrowingClosureRef(receiver)
+            inputs[0] = match &callee.kind {
+                CalleeKind::CallExclusiveClosure(_) => Scalar::ExclusiveClosureRef(receiver),
+                CalleeKind::CallLendingClosure(_) => Scalar::LendingClosureRef(receiver),
+                _ => Scalar::BorrowingClosureRef(receiver),
             };
             Ok((inputs, result))
         }
@@ -309,8 +312,8 @@ pub(super) fn closure_clone_signature(
     Ok((vec![Scalar::ClosureRef(signature.clone())], Scalar::Closure(signature)))
 }
 
-/// Separate capture inputs from a retained lifted function's callable signature, preserving consuming closure
-/// precedence over a native closure result's Send/Sync facts. Invalid capture counts retain the caller's diagnostic.
+/// Separate capture inputs from a retained lifted function's callable signature. An exclusive environment accepts
+/// the owned receiver at construction and supplies its loan only when invoked.
 pub(super) fn lifted_closure_signature(
     plan: &Plan,
     function: &Function,
@@ -340,16 +343,25 @@ pub(super) fn lifted_closure_signature(
         Scalar::BorrowingClosure(object)
     } else if matches!(&function.return_type, PlanType::ExclusiveClosure(_)) {
         Scalar::ExclusiveClosure(object)
+    } else if matches!(&function.return_type, PlanType::LendingClosure(_)) {
+        Scalar::LendingClosure(object)
     } else {
         Scalar::Closure(object)
     };
-    Ok((
-        lifted.parameters[..count]
-            .iter()
-            .map(|parameter| scalar(&parameter.ty))
-            .collect(),
-        result,
-    ))
+    let inputs = lifted.parameters[..count]
+        .iter()
+        .enumerate()
+        .map(|(slot, parameter)| {
+            let owned_receiver = function.parameters.get(slot).filter(|_| {
+                matches!(
+                    crate::closures::capture_transfer(function, Some(lifted), slot),
+                    crate::closures::CaptureTransfer::BorrowOwned | crate::closures::CaptureTransfer::BorrowSharedOwner
+                )
+            });
+            scalar(owned_receiver.map_or(&parameter.ty, |capture| &capture.ty))
+        })
+        .collect();
+    Ok((inputs, result))
 }
 
 /// Project the exact parameter/result carriers of a retained planned function without copying its declaration.

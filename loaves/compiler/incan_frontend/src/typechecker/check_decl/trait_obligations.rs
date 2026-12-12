@@ -246,6 +246,21 @@ impl TypeChecker {
             return;
         }
         match method_overloads.get(method_name) {
+            None if method_info
+                .identity
+                .as_ref()
+                .is_some_and(|identity| self.derived_callable_slot(identity)) =>
+            {
+                let expected = self.method_sig_string_named(method_name, method_info);
+                self.errors.push(errors::trait_method_signature_mismatch(
+                    via_trait,
+                    type_name,
+                    method_name,
+                    &expected,
+                    "<missing>",
+                    adoption_span,
+                ));
+            }
             None => self
                 .errors
                 .push(errors::missing_trait_method(via_trait, method_name, adoption_span)),
@@ -466,7 +481,7 @@ impl TypeChecker {
             .join(", ")
     }
 
-    /// Reject identical generic trait instantiations adopted more than once by one type.
+    /// Reject an identical generic trait instantiation adopted more than once.
     pub(super) fn validate_duplicate_trait_instantiations(&mut self, adoptions: &[ResolvedTraitAdoption]) {
         let mut seen: HashMap<(String, String), Span> = HashMap::new();
         for adoption in adoptions {
@@ -489,7 +504,7 @@ impl TypeChecker {
         }
     }
 
-    /// Reject competing instance members at adoption and same-name method obligations from unrelated traits.
+    /// Reject competing instance members, unrelated same-name obligations and multiple callable contracts.
     fn validate_cross_trait_method_collisions(
         &mut self,
         owner: &str,
@@ -499,8 +514,22 @@ impl TypeChecker {
         declared: &[Spanned<MethodDecl>],
     ) {
         let mut by_method: HashMap<String, Vec<(String, MethodInfo, Span)>> = HashMap::new();
+        let mut first_callable = None;
         for adoption in adoptions {
             for entry in self.trait_method_entries_for_adoption(adoption) {
+                if entry
+                    .info
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| self.derived_callable_slot(identity))
+                {
+                    if let Some(first) = first_callable {
+                        self.errors
+                            .push(errors::duplicate_callable_adoption(first, adoption.span));
+                    } else {
+                        first_callable = Some(adoption.span);
+                    }
+                }
                 by_method
                     .entry(entry.method_name)
                     .or_default()

@@ -295,7 +295,7 @@ fn static_value_copy_checks_the_read_boundary() -> Result<(), Box<dyn std::error
 #[test]
 fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result<(), Box<dyn std::error::Error>> {
     let registry = program(
-        "@derive(Clone)\npub class ProbeRegistry:\n    @staticmethod\n    pub def new() -> Self:\n        return ProbeRegistry()\n\n    pub def add[F](mut self, name: str, value: int) -> (F) -> F:\n        return (func) => func\n\npub static PROBE_REGISTRY: ProbeRegistry = ProbeRegistry.new()\n",
+        "@derive(Clone)\npub class ProbeRegistry:\n    @staticmethod\n    pub def new() -> Self:\n        return ProbeRegistry()\n\n    pub def add[F](mut self, name: str, value: int) -> Callable[(F) -> F]:\n        return (func) => func\n\npub static PROBE_REGISTRY: ProbeRegistry = ProbeRegistry.new()\n",
     )?;
     let decorated = program(
         "from probe_registry import PROBE_REGISTRY\n\n@PROBE_REGISTRY.add(\"decorated\", 1)\npub def decorated(value: int) -> int:\n    return value\n",
@@ -383,7 +383,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
 #[test]
 fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dyn std::error::Error>> {
     let provider = program(
-        "def register[F]() -> (F) -> F:\n    return (func) => func\n\n@register()\npub def from_csv[T]() -> str:\n    return T.__class_name__()\n",
+        "def register[F]() -> Callable[(F) -> F]:\n    return (func) => func\n\n@register()\npub def from_csv[T]() -> str:\n    return T.__class_name__()\n",
     )?;
     let consumer = program(
         "from provider import from_csv\n\n@derive(Clone)\nmodel Row:\n    value: int\n\ndef main() -> None:\n    println(from_csv[Row]())\n",

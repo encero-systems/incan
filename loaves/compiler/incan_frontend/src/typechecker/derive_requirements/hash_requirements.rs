@@ -140,6 +140,7 @@ impl TypeChecker {
             }
             (Type::Ref(inner) | Type::RefMut(inner), _) => self.refuse_unhashable_collection_keys(inner, None),
             (Type::MutParam(inner), _) => self.refuse_unhashable_collection_keys(inner, resolved),
+            (Type::SignatureParameter(parameter), _) => self.refuse_unhashable_collection_keys(&parameter.ty, resolved),
             _ => {}
         }
     }

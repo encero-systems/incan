@@ -1,8 +1,11 @@
 //! Native foundations required by the Incan-authored primitive standard package.
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
+#![feature(fn_traits, ptr_metadata, rustc_attrs, tuple_trait, unboxed_closures)]
 
 pub mod authority;
+#[doc(hidden)]
+pub mod callable;
 pub mod channel;
 pub mod collections;
 pub mod crumb;

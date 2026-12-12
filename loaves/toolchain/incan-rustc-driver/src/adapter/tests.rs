@@ -148,6 +148,7 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
             registry_package: None,
             library_package: None,
             include_inline_tests: false,
+            stored_callable_contracts: None,
         },
     );
     let inputs = SourceInputs {

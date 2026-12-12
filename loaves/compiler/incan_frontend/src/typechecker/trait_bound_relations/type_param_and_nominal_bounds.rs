@@ -37,7 +37,7 @@ impl TypeChecker {
     }
 
     /// Whether the checker sees every method the bounds of the active type parameter `placeholder_name` give it: each
-    /// bound names a trait whose declaration it has, or a `CallableN` trait (#1561).
+    /// bound names a trait whose declaration it has, or the `Callable` trait (#1561).
     ///
     /// A bound on a Rust trait, or on a trait the checker cannot resolve, may declare methods the checker does not
     /// know, so a method call through such a parameter is left to the Rust compiler.
@@ -45,9 +45,9 @@ impl TypeChecker {
         let Some(bounds) = self.innermost_type_param_bounds(placeholder_name) else {
             return false;
         };
-        bounds.iter().all(|bound| {
-            self.lookup_trait_adoption_info(bound).is_some() || self.callable_trait_for_bound(bound).is_some()
-        })
+        bounds
+            .iter()
+            .all(|bound| self.lookup_trait_adoption_info(bound).is_some() || self.is_callable_bound(bound))
     }
 
     /// Whether a trait a bound of the active type parameter `placeholder_name` names, or one of its supertraits,
@@ -332,6 +332,17 @@ impl TypeChecker {
         active_bindings: &HashMap<String, ResolvedType>,
         required_bindings: &HashMap<String, ResolvedType>,
     ) -> bool {
+        use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
+
+        if let Some(expected) = CallableReceiver::from_requirement(&required.name) {
+            return callable_receiver(&active.name)
+                .or_else(|| CallableReceiver::from_requirement(&active.name))
+                .is_some_and(|supplied| supplied <= expected);
+        }
+        if let (Some(supplied), Some(expected)) = (callable_receiver(&active.name), callable_receiver(&required.name)) {
+            return supplied <= expected
+                && self.type_bound_args_match(active, required, active_bindings, required_bindings);
+        }
         if self.type_bound_names_match(active, required)
             && self.type_bound_args_match(active, required, active_bindings, required_bindings)
         {

@@ -94,6 +94,7 @@ pub fn lower_computed_statics(
                     intrinsics,
                     &[],
                     DecoratorFrame::Normal,
+                    &[],
                 )?;
                 original.name = format!("{}__incan_original", original.name);
                 if !named_functions(&mut names, &inventories.functions, &original.name).is_empty() {
@@ -190,6 +191,7 @@ fn computed_static_cell(
         intrinsics,
         &[],
         DecoratorFrame::Normal,
+        &[],
     )?;
     initializer.name = static_initializer_name(lowered.slot);
     let ty = native_source_type(

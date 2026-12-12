@@ -2,7 +2,7 @@
 //! value, so either passes to an explicit view parameter as the view it already is.
 
 use super::TypeChecker;
-use crate::ast::{CallArg, ParamKind};
+use crate::ast::CallArg;
 use crate::symbols::{CallableParam, ResolvedType};
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::CanonicalSymbolId;
@@ -43,7 +43,7 @@ impl TypeChecker {
         let positional_slots: Vec<usize> = params
             .iter()
             .enumerate()
-            .filter(|(_, param)| param.kind == ParamKind::Normal && !param.is_partial_preset)
+            .filter(|(_, param)| param.kind.accepts_position() && !param.is_partial_preset)
             .map(|(slot, _)| slot)
             .collect();
         let mut positional = positional_slots.iter();
@@ -53,7 +53,7 @@ impl TypeChecker {
                 CallArg::Positional(_) => positional.next().copied(),
                 CallArg::Named(name, _) => params
                     .iter()
-                    .position(|param| param.kind == ParamKind::Normal && param.name() == Some(name.node.as_str())),
+                    .position(|param| param.kind.accepts_keyword() && param.name() == Some(name.node.as_str())),
                 CallArg::PositionalUnpack(_) | CallArg::KeywordUnpack(_) => break,
             };
             let Some(slot) = slot else { continue };

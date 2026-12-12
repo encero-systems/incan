@@ -234,9 +234,12 @@ fn verify_library_layout(
         }
         let native = field.ty(tcx, arguments).skip_normalization();
         let expected = crate::types::native_type(tcx, &planned.ty)?;
-        // An elided lifetime in a published callback has the provider's binder name. Compare the same binder
-        // relationships after anonymization, as for an external function's parameter signature.
-        let matches = if matches!(planned.ty, PlanType::FunctionPointer(_)) {
+        // A published callback's input lifetimes carry the provider's binder names. Compare the same binder
+        // relationships for thin pointers and stored callable views, as for an external function's signature.
+        let matches = if matches!(
+            planned.ty,
+            PlanType::FunctionPointer(_) | PlanType::Closure(_) | PlanType::ExclusiveClosure(_)
+        ) {
             tcx.erase_and_anonymize_regions(native) == tcx.erase_and_anonymize_regions(expected)
         } else {
             native == expected

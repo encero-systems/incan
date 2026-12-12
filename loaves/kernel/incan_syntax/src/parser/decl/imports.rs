@@ -318,10 +318,13 @@ impl<'a> Parser<'a> {
 
         // ---- Parse one item at a time ----
         loop {
+            let name_span = self.current_span();
             let name = if rust_item_names {
                 self.identifier_or_any_keyword()?
             } else {
-                self.identifier_or_reserved_module_keyword()?
+                let name = self.identifier_or_reserved_module_keyword()?;
+                self.refuse_retired_callable_spelling(&name, &[], name_span);
+                name
             };
             let alias = if self.match_keyword(KeywordId::As) {
                 Some(self.identifier()?)

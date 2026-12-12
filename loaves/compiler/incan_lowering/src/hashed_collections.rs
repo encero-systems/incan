@@ -356,7 +356,11 @@ pub fn read_dictionary_element(
         span,
     )?;
     // A cloned value that owns storage is a new owner, like a cloned list element; the final read moves it out.
-    if is_nominal_type(&types[1]) || is_owned_list(&types[1]) || is_owned_collection(&types[1]) {
+    if is_nominal_type(&types[1])
+        || is_owned_list(&types[1])
+        || is_owned_collection(&types[1])
+        || matches!(types[1], PlanType::Closure(_))
+    {
         builder.owned.push(output.local);
     }
     Ok(output)

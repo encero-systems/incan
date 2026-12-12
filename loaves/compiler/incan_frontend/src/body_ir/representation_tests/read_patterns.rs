@@ -280,6 +280,7 @@ pub(super) fn assert_declared_record_namespace() -> Result<(), Box<dyn std::erro
             registry_package: None,
             library_package: Some("example/catalog"),
             include_inline_tests: false,
+            stored_callable_contracts: None,
         };
         let seed = super::build_module_seed(&program, &["records".to_owned()], &facts, &context);
         let model = seed

@@ -175,6 +175,7 @@ impl DocumentFacts {
         state.checked_identities = CheckedIdentitySnapshot {
             occurrences: document.occurrences,
             rust_calls: document.rust_calls,
+            callable_surfaces: document.callable_surfaces,
             declaration_sources: document
                 .sources
                 .into_iter()

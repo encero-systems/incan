@@ -9,6 +9,7 @@ use super::{
 /// Convert a checked API function into manifest-style callable metadata.
 pub fn function_export_from_api(function: &ApiFunction) -> FunctionExport {
     FunctionExport {
+        result_dependency: function.result_dependency,
         ownership: function.ownership.clone(),
         name: function.name.clone(),
         emitted_name: None,
@@ -22,6 +23,7 @@ pub fn function_export_from_api(function: &ApiFunction) -> FunctionExport {
 /// Convert a projected alias callable into manifest-style callable metadata while preserving source callable identity.
 pub fn function_export_from_api_projected(function: &ApiProjectedFunction) -> FunctionExport {
     FunctionExport {
+        result_dependency: function.callable.result_dependency,
         ownership: function.callable.ownership.clone(),
         name: function.callable.name.clone(),
         emitted_name: None,
@@ -49,6 +51,7 @@ pub fn partial_export_from_api(partial: &ApiPartial) -> PartialExport {
 /// Convert a checked API method into manifest-style method metadata.
 pub fn method_export_from_api(method: &ApiMethod) -> MethodExport {
     MethodExport {
+        read_decorators: method.read_decorators.clone(),
         ownership: method.ownership.clone(),
         name: method.name.clone(),
         canonical: method.canonical.clone(),

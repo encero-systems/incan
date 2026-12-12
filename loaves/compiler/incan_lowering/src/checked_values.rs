@@ -612,6 +612,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
             carrier_payload_value(builder, owned, span)
         }
         PlanType::TupleRef(_) | PlanType::FrozenCollectionRef(..) => Ok(read_place(value, false, span)),
+        PlanType::Closure(signature) => cloned_closure(builder, value, &signature, span),
         PlanType::ModelRef(index, name) => Ok(clone_model_reference(
             builder,
             read_place(value, false, span),

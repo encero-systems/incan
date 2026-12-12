@@ -31,7 +31,7 @@ pub fn list_call(
     span: &SourceSpan,
 ) {
     let path = format!("incan_native_runtime::{name}");
-    let owned = matches!(result, PlanType::Model(..) | PlanType::Enum(..))
+    let owned = matches!(result, PlanType::Model(..) | PlanType::Enum(..) | PlanType::Closure(_))
         || result == PlanType::String
         || is_owned_collection(&result)
         || tuple_has_owners(&result);

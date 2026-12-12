@@ -42,11 +42,11 @@ fn shape_api_alias() -> Description {
 
 /// The `checked_namespace.ApiCallableMetadata` record description: a callable's ownership, name, anchor, type
 /// parameters, receiver, parameters, return type and async flag.
-fn shape_api_callable_metadata() -> Description {
-    model_description(
+fn shape_api_callable_metadata(result_dependencies: bool) -> Description {
+    callable_result_description(
         b"\x51\xa0\x86\xd2\x00\x6d\x00",
         "checked_namespace.ApiCallableMetadata",
-        &[
+        vec![
             ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
             ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
             ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
@@ -56,6 +56,7 @@ fn shape_api_callable_metadata() -> Description {
             ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
             ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
         ],
+        result_dependencies,
     )
 }
 
@@ -322,11 +323,11 @@ fn shape_api_enum_variant_alias() -> Description {
 
 /// The `checked_namespace.ApiFunction` record description: a function's ownership, name, anchor, noncanonical docstring
 /// and sections, decorators, type parameters, parameters, return type and async flag.
-fn shape_api_function() -> Description {
-    model_description(
+fn shape_api_function(result_dependencies: bool) -> Description {
+    callable_result_description(
         b"\xe1\xb4\x06\x3d\xa2\xe5\x00",
         "checked_namespace.ApiFunction",
-        &[
+        vec![
             ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
             ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
             ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
@@ -342,41 +343,58 @@ fn shape_api_function() -> Description {
             ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
             ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
         ],
+        result_dependencies,
     )
 }
 
 /// The `checked_namespace.ApiMethod` record description: a method's ownership, name, canonical identity, visibility,
 /// alias target, anchor, docstring, decorators, signature, body flag and made-private lifecycle.
-fn shape_api_method() -> Description {
-    model_description(
+fn shape_api_method(reads: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
+        ModelField::new(b"\x7d\x2f\xb3\xda\x93\xa0", "visibility", "enum@5d5609e25e89"),
+        ModelField::new(b"\x2a\x7e\x64\x03\x5b\x19", "alias_of", "option<string>"),
+        ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
+        ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
+        ModelField::non_canonical(
+            b"\xf7\xea\x2f\x6a\xdd\xd6",
+            "docstring_sections",
+            "option<record@fefefb4a64ba>",
+        ),
+        ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
+        ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
+        ModelField::new(b"\x81\xba\xe8\x76\xb7\x05", "receiver", "option<enum@01e4c4811dd1>"),
+        ModelField::new(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<record@5e91aed5a32f>"),
+        ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
+        ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
+        ModelField::new(b"\x44\xaa\x6c\xc3\x56\x75", "has_body", "boolean"),
+        ModelField::new(
+            b"\x74\x5f\x56\x2a\xc4\x0d",
+            "made_private",
+            "option<record@aeee71bb1d3f>",
+        ),
+    ];
+    if reads {
+        fields.push(ModelField::new(
+            b"\xdd\x45\x5b\x3c\xb6\xfd",
+            "read_decorators",
+            "list<tuple<record@28cdd429f7ec,list<enum@20bf1c617420>,enum@20bf1c617420,list<option<u64>>>>",
+        ));
+    }
+    crate::crumb_rows::model_description_with(
         b"\x24\xce\xdf\xee\xa4\xa7\x00",
         "checked_namespace.ApiMethod",
-        &[
-            ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
-            ModelField::new(b"\x7d\x2f\xb3\xda\x93\xa0", "visibility", "enum@5d5609e25e89"),
-            ModelField::new(b"\x2a\x7e\x64\x03\x5b\x19", "alias_of", "option<string>"),
-            ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
-            ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
-            ModelField::non_canonical(
-                b"\xf7\xea\x2f\x6a\xdd\xd6",
-                "docstring_sections",
-                "option<record@fefefb4a64ba>",
-            ),
-            ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
-            ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
-            ModelField::new(b"\x81\xba\xe8\x76\xb7\x05", "receiver", "option<enum@01e4c4811dd1>"),
-            ModelField::new(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<record@5e91aed5a32f>"),
-            ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
-            ModelField::new(b"\x4e\x13\xcb\x86\xec\x33", "is_async", "boolean"),
-            ModelField::new(b"\x44\xaa\x6c\xc3\x56\x75", "has_body", "boolean"),
-            ModelField::new(
-                b"\x74\x5f\x56\x2a\xc4\x0d",
-                "made_private",
-                "option<record@aeee71bb1d3f>",
-            ),
-        ],
+        &fields,
+        |field| {
+            let absence = if field.identity == METHOD_READ_DECORATORS.to_be_bytes()[2..] {
+                "empty"
+            } else {
+                "required"
+            };
+            crate::crumb_rows::description_field_with_absence(field, absence)
+        },
     )
 }
 

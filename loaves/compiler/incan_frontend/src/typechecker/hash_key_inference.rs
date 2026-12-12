@@ -54,6 +54,7 @@ struct ScanTarget<'a> {
     generic_params: &'a [TypeParam],
     type_params: Vec<String>,
     params: Vec<(String, ParamKind, ResolvedType)>,
+    writable_params: Vec<&'a str>,
     return_type: ResolvedType,
     body: &'a [Spanned<Statement>],
 }
@@ -193,6 +194,12 @@ impl TypeChecker {
                         generic_params: &function.type_params,
                         type_params: self.hash_key_candidate_type_params(&function.type_params),
                         params: self.hash_key_scan_params(&function.params),
+                        writable_params: function
+                            .params
+                            .iter()
+                            .filter(|param| param.node.is_mut)
+                            .map(|param| param.node.name.as_str())
+                            .collect(),
                         return_type: resolve_type(&function.return_type.node, &self.symbols),
                         body: &function.body,
                     });
@@ -233,6 +240,13 @@ impl TypeChecker {
                     self.hash_key_candidate_type_params(&method.node.type_params)
                 },
                 params: self.hash_key_scan_params(&method.node.params),
+                writable_params: method
+                    .node
+                    .params
+                    .iter()
+                    .filter(|param| param.node.is_mut)
+                    .map(|param| param.node.name.as_str())
+                    .collect(),
                 return_type: resolve_type(&method.node.return_type.node, &self.symbols),
                 body,
             });

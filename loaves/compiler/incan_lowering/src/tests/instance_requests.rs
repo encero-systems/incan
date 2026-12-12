@@ -38,6 +38,7 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
         arguments: Vec::new(),
         owned_callable_slots: Vec::new(),
         original_callable: false,
+        callable_defaults: Vec::new(),
     }
 }
 

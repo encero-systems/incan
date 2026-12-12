@@ -19,6 +19,10 @@ mod mutability;
 mod symbols_and_decorators;
 mod trait_errors;
 
+pub use trait_errors::{
+    bare_callable_signature, duplicate_callable_adoption, invalid_callable_signature, removed_callable_trait,
+};
+
 pub use constructors_and_collections::{
     TakenListReuse, UntakeableIterable, collection_annotation_requires_type_arguments,
     collection_literal_has_no_one_member, duplicate_constructor_field, duplicate_field_in_call,
@@ -87,7 +91,8 @@ pub use mutability::{
     reassignment_without_mut, rust_callback_capture_missing_auto_trait, self_mutation_requires_mut_self,
     self_mutation_without_mut, shared_native_field_to_mut_parameter, static_dependency_cycle,
     static_initializer_requires_earlier_static, static_initializer_static_write_not_allowed,
-    uncopyable_argument_to_mut_parameter, writable_binding_of_copied_element, writable_binding_of_read_only_place,
+    stored_callable_capture_not_thread_safe, uncopyable_argument_to_mut_parameter, writable_binding_of_copied_element,
+    writable_binding_of_read_only_place,
 };
 pub use symbols_and_decorators::{
     StoredTypeParamOwner, ambiguous_import_binding, call_unpack_without_rest, decorator_factory_not_callable,
@@ -108,23 +113,22 @@ pub use symbols_and_decorators::{
     value_enum_variant_payload_not_allowed,
 };
 pub use trait_errors::{
-    AmbiguousMethodBound, AmbiguousMethodFixes, CallableMarkerRefusal, GenericBoundTarget, TypeArgumentOrigin,
-    ambiguous_trait_method_call, awaitable_adoption_not_realized, callable_marker_not_supported, cannot_compare,
-    cannot_instantiate_trait, cannot_order, concrete_method_requires_body, conflicting_method_overload,
-    cross_trait_method_collision, duplicate_trait_instantiation, duplicate_trait_requires_field,
-    generic_bound_not_satisfied, kept_dict_lookup_value_cannot_be_copied, missing_rust_associated_type,
-    missing_trait_method, missing_trait_property, no_overload_accepts_call, not_hashable,
-    operator_has_no_type_parameter_bound, pub_modifier_not_allowed_on_language_hook,
-    pub_modifier_not_allowed_on_trait_implementation, rust_derive_conflicts_with_trait_adoption,
-    rust_derive_invalid_arg, rust_derive_rejects_named_args, rust_derive_requires_positional_arg,
-    rust_derive_unresolved, rust_derive_unsupported_attachment, rust_derive_unsupported_rusttype,
-    rust_trait_evidence_missing, static_type_cannot_be_shared, static_value_cannot_be_copied,
-    supertrait_bound_arity_mismatch, supertrait_bound_invalid, supertrait_bound_not_trait, supertrait_cycle,
-    supertrait_method_ambiguity, supertrait_property_ambiguity, supertrait_requires_conflict,
-    trait_adoption_bound_arity_mismatch, trait_conflict, trait_method_signature_mismatch, trait_not_implemented,
-    trait_property_body_not_supported, trait_property_conflict, trait_property_signature_mismatch,
-    trait_required_field_type_mismatch, trait_requires_missing_field, trait_type_nested_in_annotation_unsupported,
-    trait_typed_field_annotation_unsupported, trait_typed_local_annotation_unsupported, type_constructor_unavailable,
-    validate_derive_disallows_raw_construction, validate_derive_invalid_validate_signature,
-    validate_derive_missing_validate_method,
+    AmbiguousMethodBound, AmbiguousMethodFixes, GenericBoundTarget, TypeArgumentOrigin, ambiguous_trait_method_call,
+    awaitable_adoption_not_realized, callable_marker_not_supported, cannot_compare, cannot_instantiate_trait,
+    cannot_order, concrete_method_requires_body, conflicting_method_overload, cross_trait_method_collision,
+    duplicate_trait_instantiation, duplicate_trait_requires_field, generic_bound_not_satisfied,
+    kept_dict_lookup_value_cannot_be_copied, missing_rust_associated_type, missing_trait_method,
+    missing_trait_property, no_overload_accepts_call, not_hashable, operator_has_no_type_parameter_bound,
+    pub_modifier_not_allowed_on_language_hook, pub_modifier_not_allowed_on_trait_implementation,
+    rust_derive_conflicts_with_trait_adoption, rust_derive_invalid_arg, rust_derive_rejects_named_args,
+    rust_derive_requires_positional_arg, rust_derive_unresolved, rust_derive_unsupported_attachment,
+    rust_derive_unsupported_rusttype, rust_trait_evidence_missing, static_type_cannot_be_shared,
+    static_value_cannot_be_copied, supertrait_bound_arity_mismatch, supertrait_bound_invalid,
+    supertrait_bound_not_trait, supertrait_cycle, supertrait_method_ambiguity, supertrait_property_ambiguity,
+    supertrait_requires_conflict, trait_adoption_bound_arity_mismatch, trait_conflict, trait_method_signature_mismatch,
+    trait_not_implemented, trait_property_body_not_supported, trait_property_conflict,
+    trait_property_signature_mismatch, trait_required_field_type_mismatch, trait_requires_missing_field,
+    trait_type_nested_in_annotation_unsupported, trait_typed_field_annotation_unsupported,
+    trait_typed_local_annotation_unsupported, type_constructor_unavailable, validate_derive_disallows_raw_construction,
+    validate_derive_invalid_validate_signature, validate_derive_missing_validate_method,
 };

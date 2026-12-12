@@ -151,6 +151,7 @@ impl BodyBuilder<'_, '_> {
                 name: Some(parameter.name.clone()),
                 has_default: false,
                 is_partial_preset: false,
+                accepts_position: true,
                 kind: IncanCallableParamKind::Normal,
                 ty: ty.clone(),
                 is_mut: false,

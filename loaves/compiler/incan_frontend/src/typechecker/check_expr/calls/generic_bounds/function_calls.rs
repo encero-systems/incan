@@ -213,8 +213,8 @@ impl TypeChecker {
             .unwrap_or(arg_types);
         let mut type_bindings = seeded_type_bindings;
         self.seed_contextual_callable_type_param_bindings(&params_with_explicit, args, &arg_types, &mut type_bindings);
-        self.validate_callable_arg_bindings(
-            func_name,
+        self.validate_declared_callable_arg_bindings(
+            (func_name, callee_identity.as_ref()),
             &contextual_params,
             args,
             &arg_types,
@@ -309,6 +309,7 @@ impl TypeChecker {
         Ok(match (params?, return_type?) {
             (None, None) => None,
             (params, return_type) => Some(FunctionInfo {
+                result_dependency: Default::default(),
                 params: params.unwrap_or_else(|| info.params.clone()),
                 return_type: return_type.unwrap_or_else(|| info.return_type.clone()),
                 ..info.clone()

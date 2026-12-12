@@ -42,10 +42,12 @@ fn statement<'tcx>(
                 }
                 _ => &function.locals[values::index(destination.local)?].ty,
             };
-            mir::StatementKind::Assign(Box::new((
-                values::place(tcx, destination)?,
-                values::rvalue(tcx, sources, &value.kind, ty)?,
-            )))
+            let native = values::place(tcx, destination)?;
+            if let Some((boxed, coercion)) = values::callable_view_box(tcx, sources, &value.kind, ty)? {
+                return initialize_callable_view(tcx, native, ty, boxed, coercion, span, locals);
+            }
+            let rvalue = values::rvalue(tcx, sources, &value.kind, ty)?;
+            mir::StatementKind::Assign(Box::new((native, rvalue)))
         }
         StatementKind::StorageLive(index) => {
             mir::StatementKind::StorageLive(mir::Local::from_usize(values::index(*index)?))
@@ -55,6 +57,42 @@ fn statement<'tcx>(
         }
     };
     Ok(vec![mir::Statement::new(mir::SourceInfo::outermost(span), kind)])
+}
+
+/// Initialize the complete view from a coerced box so native move analysis sees one initialized owner.
+fn initialize_callable_view<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    destination: mir::Place<'tcx>,
+    ty: &PlanType,
+    boxed: rustc_middle::ty::Ty<'tcx>,
+    coercion: mir::Rvalue<'tcx>,
+    span: rustc_span::Span,
+    locals: &mut IndexVec<mir::Local, mir::LocalDecl<'tcx>>,
+) -> Result<Vec<mir::Statement<'tcx>>, PlanError> {
+    let carrier = types::native_type(tcx, ty)?;
+    let rustc_middle::ty::Adt(view, args) = carrier.kind() else {
+        return Err(PlanError::Invalid {
+            function: "stored callable initialization".into(),
+            reason: "the canonical view must resolve to a native struct".into(),
+        });
+    };
+    let temp = locals.push(mir::LocalDecl::new(boxed, span));
+    let temp = mir::Place::from(temp);
+    let aggregate = mir::Rvalue::Aggregate(
+        Box::new(mir::AggregateKind::Adt(
+            view.did(),
+            rustc_abi::VariantIdx::from_u32(0),
+            *args,
+            None,
+            None,
+        )),
+        IndexVec::from_raw(vec![mir::Operand::Move(temp)]),
+    );
+    let info = mir::SourceInfo::outermost(span);
+    Ok(vec![
+        mir::Statement::new(info, mir::StatementKind::Assign(Box::new((temp, coercion)))),
+        mir::Statement::new(info, mir::StatementKind::Assign(Box::new((destination, aggregate)))),
+    ])
 }
 
 /// Compare an enum's discriminant in its own native representation, using rustc's selected variant value. The

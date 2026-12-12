@@ -2,9 +2,8 @@
 
 use super::{
     ArgumentPlace, CallArg, CanonicalSymbolId, DeclaredParamSlot, Expr, HashSet, KeywordId, MutArgumentCallee,
-    MutArgumentPlace, MutParamForward, ParamKind, PendingMutArgument, ResolvedType, SemanticSourceTargetKind, Span,
-    Spanned, SymbolKind, TypeChecker, TypeInfo, callable_param_is_marked, function_type_params, keywords,
-    nominal_type_name,
+    MutArgumentPlace, MutParamForward, PendingMutArgument, ResolvedType, SemanticSourceTargetKind, Span, Spanned,
+    SymbolKind, TypeChecker, TypeInfo, callable_param_is_marked, function_type_params, keywords, nominal_type_name,
 };
 
 impl TypeChecker {
@@ -86,14 +85,14 @@ impl TypeChecker {
             let (index, value) = match arg {
                 CallArg::Positional(value) => {
                     let index = next_positional
-                        .filter(|index| slots.get(*index).is_some_and(|slot| slot.kind == ParamKind::Normal));
+                        .filter(|index| slots.get(*index).is_some_and(|slot| slot.kind.accepts_position()));
                     next_positional = index.map(|index| index + 1);
                     (index, value)
                 }
                 CallArg::Named(name, value) => (
                     slots
                         .iter()
-                        .position(|slot| !slot.name.is_empty() && slot.name == name.node),
+                        .position(|slot| slot.kind.accepts_keyword() && slot.name == name.node),
                     value,
                 ),
                 CallArg::PositionalUnpack(_) | CallArg::KeywordUnpack(_) => {

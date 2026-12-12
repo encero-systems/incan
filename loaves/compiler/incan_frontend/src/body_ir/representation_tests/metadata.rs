@@ -150,6 +150,7 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
         registry_package: None,
         library_package: Some("metadata"),
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = super::build_module_seed(&program, &[], &facts, &context);
     Ok((facts, module))

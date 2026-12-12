@@ -153,7 +153,9 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
         | PlanType::BorrowingClosure(_)
         | PlanType::BorrowingClosureRef(_)
         | PlanType::ExclusiveClosure(_)
-        | PlanType::ExclusiveClosureRef(_) => native_callable_type(tcx, ty)?,
+        | PlanType::ExclusiveClosureRef(_)
+        | PlanType::LendingClosure(_)
+        | PlanType::LendingClosureRef(_) => native_callable_type(tcx, ty)?,
         PlanType::Unit => tcx.types.unit,
         PlanType::Never => tcx.types.never,
         PlanType::UnitFunction => unit_function_type(tcx),
@@ -193,7 +195,9 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
 fn native_callable_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, PlanError> {
     Ok(match ty {
         PlanType::FunctionPointer(signature) => function_pointer_type(tcx, signature)?,
-        PlanType::Closure(signature) => Ty::new_box(tcx, callable_object_type(tcx, signature)?),
+        PlanType::Closure(signature) => {
+            crate::cloneable_closures::native_view(tcx, callable_object_type(tcx, signature)?)?
+        }
         PlanType::NativeClosure(signature, send, sync) => {
             Ty::new_box(tcx, native_callable_object_type(tcx, signature, *send, *sync)?)
         }
@@ -212,12 +216,20 @@ fn native_callable_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tc
         ),
         PlanType::FunctionItem(name, _) => function_item_type(tcx, name)?,
         PlanType::ExclusiveClosure(signature) => {
-            Ty::new_box(tcx, borrowing_callable_object_type(tcx, signature, true)?)
+            crate::cloneable_closures::native_view(tcx, borrowing_callable_object_type(tcx, signature, true)?)?
         }
         PlanType::ExclusiveClosureRef(signature) => Ty::new_mut_ref(
             tcx,
             tcx.lifetimes.re_erased,
             borrowing_callable_object_type(tcx, signature, true)?,
+        ),
+        PlanType::LendingClosure(signature) => {
+            crate::cloneable_closures::native_view(tcx, lending_callable_object_type(tcx, signature)?)?
+        }
+        PlanType::LendingClosureRef(signature) => Ty::new_mut_ref(
+            tcx,
+            tcx.lifetimes.re_erased,
+            lending_callable_object_type(tcx, signature)?,
         ),
         _ => return Err(PlanError::UnknownCallee("native callable representation".into())),
     })
@@ -521,13 +533,19 @@ fn bound_callable_inputs<'tcx>(
     Ok(crate::native_loans::inputs(tcx, &inputs))
 }
 
-/// Recover the exact injected dyn alias, including rustc's Fn supertrait and bound-input lifetime lowering.
+/// Recover the standard callable object through rustc's higher-ranked signature lowering.
 pub fn callable_object_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
-    let name = crate::cloneable_closures::alias_name(signature);
-    if let Some(def) = crate::adapter::mixed_plan_item(&name) {
-        return Ok(tcx.type_of(def).instantiate_identity().skip_normalization());
+    if crate::adapter::mixed_active() {
+        return bounded_callable_object_type(
+            tcx,
+            signature,
+            CallablePrincipal::StoredShared,
+            false,
+            false,
+            tcx.lifetimes.re_static,
+        );
     }
-    model_type(tcx, &name)
+    model_type(tcx, &crate::cloneable_closures::alias_name(signature))
 }
 
 /// Build the exact dyn FnOnce object whose owned box transfers its environment during invocation.
@@ -541,15 +559,12 @@ fn callable_object_type_for_kind<'tcx>(
     signature: &[PlanType],
     consumes_environment: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
-    bounded_callable_object_type(
-        tcx,
-        signature,
-        consumes_environment,
-        false,
-        false,
-        false,
-        tcx.lifetimes.re_static,
-    )
+    let principal = if consumes_environment {
+        CallablePrincipal::Once
+    } else {
+        CallablePrincipal::Shared
+    };
+    bounded_callable_object_type(tcx, signature, principal, false, false, tcx.lifetimes.re_static)
 }
 
 /// Build the shared or exclusive callable object whose environment retains a borrowed reference.
@@ -558,7 +573,36 @@ pub fn borrowing_callable_object_type<'tcx>(
     signature: &[PlanType],
     exclusive: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
-    bounded_callable_object_type(tcx, signature, false, exclusive, false, false, tcx.lifetimes.re_erased)
+    let principal = if exclusive {
+        CallablePrincipal::StoredMutable
+    } else {
+        CallablePrincipal::Shared
+    };
+    bounded_callable_object_type(tcx, signature, principal, false, false, tcx.lifetimes.re_erased)
+}
+
+/// Name the native FnMut trait for a temporary callback with no stored-object auto-trait obligation.
+pub(crate) fn lending_callable_object_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    signature: &[PlanType],
+) -> Result<Ty<'tcx>, PlanError> {
+    bounded_callable_object_type(
+        tcx,
+        signature,
+        CallablePrincipal::Lending,
+        false,
+        false,
+        tcx.lifetimes.re_erased,
+    )
+}
+
+/// The exact native trait principal of a planned callable object's vtable.
+enum CallablePrincipal {
+    Shared,
+    Once,
+    StoredShared,
+    StoredMutable,
+    Lending,
 }
 
 /// Retain the constructor's shared capture lifetime in its boxed callable result.
@@ -567,7 +611,7 @@ pub(crate) fn lent_callable_type<'tcx>(
     signature: &[PlanType],
     region: rustc_middle::ty::Region<'tcx>,
 ) -> Result<Ty<'tcx>, PlanError> {
-    let object = bounded_callable_object_type(tcx, signature, false, false, false, false, region)?;
+    let object = bounded_callable_object_type(tcx, signature, CallablePrincipal::Shared, false, false, region)?;
     Ok(Ty::new_box(tcx, object))
 }
 
@@ -578,15 +622,21 @@ fn native_callable_object_type<'tcx>(
     send: bool,
     sync: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
-    bounded_callable_object_type(tcx, signature, false, false, send, sync, tcx.lifetimes.re_static)
+    bounded_callable_object_type(
+        tcx,
+        signature,
+        CallablePrincipal::Shared,
+        send,
+        sync,
+        tcx.lifetimes.re_static,
+    )
 }
 
 /// Construct one Fn-family object with structural inputs, output, and checked native auto traits, outliving `region`.
 fn bounded_callable_object_type<'tcx>(
     tcx: TyCtxt<'tcx>,
     signature: &[PlanType],
-    consumes_environment: bool,
-    exclusive: bool,
+    principal: CallablePrincipal,
     send: bool,
     sync: bool,
     region: rustc_middle::ty::Region<'tcx>,
@@ -596,12 +646,12 @@ fn bounded_callable_object_type<'tcx>(
         reason: "callable signature has no return type".into(),
     })?;
     let missing = |item: &str| PlanError::UnknownCallee(item.into());
-    let fn_trait = if consumes_environment {
-        tcx.lang_items().fn_once_trait().ok_or_else(|| missing("FnOnce"))?
-    } else if exclusive {
-        tcx.lang_items().fn_mut_trait().ok_or_else(|| missing("FnMut"))?
-    } else {
-        tcx.lang_items().fn_trait().ok_or_else(|| missing("Fn"))?
+    let fn_trait = match principal {
+        CallablePrincipal::Shared => tcx.lang_items().fn_trait().ok_or_else(|| missing("Fn"))?,
+        CallablePrincipal::Once => tcx.lang_items().fn_once_trait().ok_or_else(|| missing("FnOnce"))?,
+        CallablePrincipal::StoredShared => crate::cloneable_closures::shared_trait(tcx)?,
+        CallablePrincipal::StoredMutable => crate::cloneable_closures::mutable_trait(tcx)?,
+        CallablePrincipal::Lending => tcx.lang_items().fn_mut_trait().ok_or_else(|| missing("FnMut"))?,
     };
     let output = tcx
         .lang_items()
