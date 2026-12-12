@@ -1,4 +1,4 @@
-# behavior: A replayable database scan keeps its leased selection and a typed change source resumes or reports a gap
+# behavior: A leased scan replays across Loaves in records or batches, and typed changes resume or report a gap (#4328)
 # fresh-project:
 # cli-commands:
 #   run src/main.incn
@@ -37,6 +37,12 @@ def main() -> Result[None, str]:
     records = selected.scan(pages).map_err(describe_db)?
     selected.close()
     assert_scan(records)?
+    mut batches = records.batches(BatchLimits(records=1, bytes=8192)).map_err((error) => error.message())?
+    mut batched: list[int] = []
+    while let Some(batch) = batches.__next__().map_err((error) => error.message())?:
+        assert batch.record_count == 1 and batch.decoded_bytes <= 8192
+        batched.append(batch.records[0].number)
+    assert sorted(batched) == [1, 2]
 
     table = view.table(pages).map_err(describe_db)?
     mut stream = table.snapshot_then_changes().map_err((error) => error.message())?

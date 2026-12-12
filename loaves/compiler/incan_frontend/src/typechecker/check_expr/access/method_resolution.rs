@@ -100,13 +100,7 @@ impl TypeChecker {
                 if !receiver_surface.accepts_method(&entry.info) {
                     continue;
                 }
-                let dispatch = self.resolved_trait_dispatch(
-                    &entry.origin_trait,
-                    entry.origin_type_args.clone(),
-                    entry.origin_module_path.as_deref(),
-                    entry.implementation_type_params.clone(),
-                    entry.info.receiver == Some(Receiver::Mutable),
-                );
+                let dispatch = self.resolved_trait_dispatch(&entry);
                 // A supertrait's method reached through two adoptions, such as `Eq` adopted and implied by
                 // `Ord`, is one method, not two overloads.
                 if candidates
@@ -166,13 +160,7 @@ impl TypeChecker {
             };
             taken[index] = true;
             let (position, entry) = &entries[index];
-            let dispatch = self.resolved_trait_dispatch(
-                &entry.origin_trait,
-                entry.origin_type_args.clone(),
-                entry.origin_module_path.as_deref(),
-                entry.implementation_type_params.clone(),
-                entry.info.receiver == Some(Receiver::Mutable),
-            );
+            let dispatch = self.resolved_trait_dispatch(entry);
             candidates.push(MethodCandidate {
                 info: info.clone(),
                 dispatch: Some(dispatch),
@@ -535,13 +523,7 @@ impl TypeChecker {
         if call.shared_receiver && candidate.info.receiver == Some(Receiver::Mutable) {
             return None;
         }
-        let dispatch = self.resolved_trait_dispatch(
-            &candidate.origin_trait,
-            candidate.origin_type_args.clone(),
-            candidate.origin_module_path.as_deref(),
-            candidate.implementation_type_params.clone(),
-            candidate.info.receiver == Some(Receiver::Mutable),
-        );
+        let dispatch = self.resolved_trait_dispatch(&candidate);
         let dispatch = self.method_dispatch_substituting_call_site_self(dispatch, call.receiver_ty);
         self.type_info
             .record_resolved_method_call(call.span, call.method, dispatch);
@@ -782,13 +764,7 @@ impl TypeChecker {
                 {
                     entry.info.params = values;
                 }
-                let dispatch = self.resolved_trait_dispatch(
-                    &entry.origin_trait,
-                    entry.origin_type_args.clone(),
-                    entry.origin_module_path.as_deref(),
-                    entry.implementation_type_params.clone(),
-                    entry.info.receiver == Some(Receiver::Mutable),
-                );
+                let dispatch = self.resolved_trait_dispatch(&entry);
                 candidates.push(MethodCandidate {
                     info: entry.info,
                     dispatch: Some(dispatch),

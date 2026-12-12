@@ -7,6 +7,7 @@ from std.json import JsonValue
 from std.environ import get_or
 from features import FeatureRequest
 from files import json_text, read_json, read
+from graph_bindings import read_graph_bindings
 from graph_incan import inspect_prepared, publish_prepared_graph
 from home import home, standard_artifact_dir, standard_packages
 from home_paths import native_support_directory
@@ -143,6 +144,7 @@ def publish_prepared(arguments: list[str]) -> Result[None, str]:
     # 3. Graph publication reuses the checked export producer and binds its independent proof to this native view.
     directory = Path(arguments[DIRECTORY_ARGUMENT])
     if arguments[MODE_ARGUMENT] == "codegraph":
+        graph_reads = read_graph_bindings()?
         graph = inspect_prepared(unit, toolchain)?
         if publish_prepared_graph(unit, toolchain, directory, graph)? is None:
             return Err("native publication changed while exporting its graph")

@@ -12,6 +12,7 @@ from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from files import json_text, make_directory, parse_json, read, read_bytes, remove
 from graph_cache import content_facts, interface_inputs, is_unchecked, publish_unchecked
+from graph_bindings import read_graph_bindings
 from graph_exports import claim_export, exported, pending_export, publish_export as admit_export
 from publication import publish, publish_binary
 from rust_metadata_admission import RustMetadataInputs, write_metadata_unit
@@ -223,6 +224,7 @@ def export_metadata(
 
 pub def published_library_graph(ready: UnitDescription, toolchain: Toolchain, directory: Path) -> Result[i32, str]:
     """Export a built library's checked graph and publish it beside the native library in `directory`."""
+    graph_reads = read_graph_bindings()?
     graph = inspect_prepared(ready, toolchain)?
     if publish_prepared_graph(ready, toolchain, directory, graph)? is None:
         return Err(f"{ready.package}: native publication changed while exporting its graph; retry the build")
