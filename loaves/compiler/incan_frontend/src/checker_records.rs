@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
+use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId, StableDeclarationLocation};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
 mod owner_records;
 
@@ -1081,8 +1082,13 @@ impl crate::typechecker::TypeChecker {
         dependency: &incan_semantics_core::CanonicalSymbolId,
         context: Option<&incan_semantics_core::CanonicalStableDeclarationContext>,
     ) -> Option<StableDeclarationId> {
-        if let Some(identity) = self.type_info().declarations.source_identities.get(dependency).cloned() {
-            return Some(identity);
+        let indexed = self.type_info().declarations.source_identities.get(dependency);
+        let project_member =
+            dependency.namespace == SymbolNamespace::Member && matches!(dependency.origin, SymbolOrigin::Module(_));
+        if let Some(identity) = indexed
+            .filter(|identity| !project_member || matches!(identity.location, StableDeclarationLocation::Nested { .. }))
+        {
+            return Some(identity.clone());
         }
         if let Some(context) = context {
             return stable_member_identity(dependency, &context.owner, context.binding_ordinal);
@@ -1094,6 +1100,11 @@ impl crate::typechecker::TypeChecker {
             .get(dependency)
         {
             return stable_member_identity(dependency, owner, 0);
+        }
+        if project_member && let Some(owner) = self.project_member_owner(dependency) {
+            let mut identity = stable_member_identity(dependency, owner, 0)?;
+            identity.signature = indexed.and_then(|previous| previous.signature.clone());
+            return Some(identity);
         }
         let owner = self
             .symbols
@@ -1111,8 +1122,39 @@ impl crate::typechecker::TypeChecker {
         if let Some(owner) = owner {
             return stable_member_identity(dependency, owner, 0);
         }
+        if let Some(identity) = indexed {
+            return Some(identity.clone());
+        }
         let signature = self.imported_function_source_signature(dependency).ok()?;
         StableDeclarationId::from_canonical(dependency, signature, None)
+    }
+
+    /// Find a project member's source owner in its declaring module when the consumer has no lexical binding for
+    /// the nominal type. An exact module and enclosing checked span identify the owner independently of aliases.
+    fn project_member_owner(
+        &self,
+        member: &incan_semantics_core::CanonicalSymbolId,
+    ) -> Option<&incan_semantics_core::CanonicalSymbolId> {
+        let SymbolOrigin::Module(module) = &member.origin else {
+            return None;
+        };
+        let declarations = self.dependency_direct_member_identities.get(&module.join("_"))?;
+        let mut owners = declarations.values().filter(|owner| {
+            matches!(
+                owner.kind,
+                SemanticSourceTargetKind::Model
+                    | SemanticSourceTargetKind::Class
+                    | SemanticSourceTargetKind::Trait
+                    | SemanticSourceTargetKind::Enum
+                    | SemanticSourceTargetKind::Newtype
+                    | SemanticSourceTargetKind::Rusttype
+            ) && owner.origin == member.origin
+                && owner.declaration_span.expansion == member.declaration_span.expansion
+                && owner.declaration_span.start <= member.declaration_span.start
+                && member.declaration_span.end <= owner.declaration_span.end
+        });
+        let owner = owners.next()?;
+        owners.all(|candidate| candidate == owner).then_some(owner)
     }
 }
 

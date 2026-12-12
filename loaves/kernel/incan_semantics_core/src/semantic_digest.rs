@@ -111,12 +111,14 @@ pub struct DigestSerializer<'hasher, 'body> {
     layout: bool,
 }
 
-/// A span contributes expansion identity but never its diagnostic byte coordinates.
+/// Select which parts of a checked field contribute to its semantic digest.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DigestMode {
     Meaning,
     Span(&'static str),
     Expansion(&'static str),
+    /// An optional executable locator contributes its presence, with coordinates witnessed by the source frame.
+    Presence,
     /// A checked IncanType nominal leaf or generic head, never an arbitrary string.
     Nominal,
 }
@@ -230,12 +232,20 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
 
     /// Tag an absent optional, so absence and a present empty value differ.
     fn serialize_none(mut self) -> Result<(), DigestError> {
+        if self.mode == DigestMode::Presence {
+            self.mode = DigestMode::Meaning;
+        }
         self.tag(0x0f);
         Ok(())
     }
 
-    /// Tag a present optional, then hash the value it wraps.
+    /// Tag a present optional and hash its content when the content carries meaning.
     fn serialize_some<T: ?Sized + Serialize>(mut self, value: &T) -> Result<(), DigestError> {
+        if self.mode == DigestMode::Presence {
+            self.mode = DigestMode::Meaning;
+            self.tag(0x10);
+            return Ok(());
+        }
         if let DigestMode::Expansion(field) = self.mode {
             self.mode = DigestMode::Meaning;
             self.bytes(b"span.expansion");
@@ -457,6 +467,7 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
     type Ok = ();
     type Error = DigestError;
 
+    /// Hash semantic fields and leave executable declaration coordinates to the source frame (#3581).
     fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), DigestError> {
         if let DigestMode::Span(field) = self.mode {
             return if key == "expansion" {
@@ -479,6 +490,26 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
             });
         }
         if is_positional_field(key) {
+            return Ok(());
+        }
+        // These locators duplicate canonical identities already in the same record.
+        if matches!(
+            (self.structure, key),
+            (
+                "NominalPatternTarget"
+                    | "NominalDeclaration"
+                    | "EnumDeclaration"
+                    | "EnumVariantDeclaration"
+                    | "FieldlessEnumDeclaration"
+                    | "FieldlessEnumVariantDeclaration"
+                    | "ValueEnumDeclaration"
+                    | "ValueEnumVariantDeclaration",
+                "direct_declaration_id",
+            ) | (
+                "FieldlessEnumVariantTarget" | "ValueEnumVariantTarget",
+                "enum_declaration_id" | "variant_declaration_id",
+            )
+        ) {
             return Ok(());
         }
         if self.layout
@@ -519,7 +550,9 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
         }
         value.serialize(DigestSerializer {
             hasher: self.hasher,
-            mode: if self.generic_type && key == "base" && self.body.is_some() {
+            mode: if self.structure == "ConstructorTarget" && key == "direct_declaration_id" {
+                DigestMode::Presence
+            } else if self.generic_type && key == "base" && self.body.is_some() {
                 DigestMode::Nominal
             } else {
                 self.mode
@@ -684,6 +717,8 @@ pub fn body_docstring(body: &crate::body_ir::Body) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{Serialize, semantic_digest};
+    use crate::body_ir::{ArgumentBinding, ConstructorTarget};
+    use crate::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, SemanticSourceTargetKind};
 
     /// Adjacent variable-length values must not be able to run together.
     ///
@@ -762,6 +797,23 @@ mod tests {
         assert_eq!(semantic_digest(&authored)?, semantic_digest(&moved)?);
         assert_ne!(semantic_digest(&authored)?, semantic_digest(&generated)?);
         assert_ne!(semantic_digest(&generated)?, semantic_digest(&other)?);
+        let mut constructor = ConstructorTarget {
+            name: "Value".into(),
+            canonical: Some(CanonicalSymbolId::module_declaration(
+                vec!["app".into()],
+                "Value",
+                SemanticSourceTargetKind::Model,
+                HirSourceSpan::new(1, 2),
+            )),
+            direct_declaration_id: Some(CompilerNodeId::declaration_span("app", 1, 2)),
+            canonical_field_layout: Some(Vec::new()),
+            binding: ArgumentBinding::resolved_positional(0),
+        };
+        let before = semantic_digest(&constructor)?;
+        constructor.direct_declaration_id = Some(CompilerNodeId::declaration_span("app", 10, 20));
+        assert_eq!(before, semantic_digest(&constructor)?);
+        constructor.direct_declaration_id = None;
+        assert_ne!(before, semantic_digest(&constructor)?);
         Ok(())
     }
 

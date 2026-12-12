@@ -11,7 +11,9 @@ from std.fs import Path
 from pub::incan_platform.store import Snapshot, begin, commit, put
 from pub::internal_models import CompiledNamespaceValue
 from pub::internal_models.records import RecordKey, encode_record_key
-from semantic_text import StatementContinuation, comment_free, documentation_free, split_documentation
+from semantic_text import (
+    StatementContinuation, comment_free, documentation_free, positioned_source, split_documentation,
+)
 from jec import begin as begin_work, record as record_work, text_size
 from pub::incan_platform.trace import Operation
 
@@ -42,9 +44,11 @@ pub enum SourceFamily(str):
     of another text.
 
     The plans read the compiler generation, a module's header, declaration index, census, scope names and feature
-    selection, every owner's semantic source and signature, and the spans another unit's checked bodies name. They do
-    not read the raw text, comments, documentation, capture marker or a pinned dependency's capture root, which only
-    names the pin its modules were projected from: a pin that moves projects each module again, and a module whose
+    selection, every owner's semantic source and signature, and the spans another unit's checked bodies name. A
+    project declaration's span witnesses its readers' executable frames, and lowering resolves that locator to a slot
+    before the native image is baked. Plans do not read the raw text, comments, documentation, capture marker or a
+    pinned dependency's capture root. That root names the pin the modules were projected from. A pin that moves
+    projects each module again, and a module whose
     records change reaches the plans through those records. Provider call shapes are read, but a hit whose shapes
     reach checked callers rechecks them and republishes what those callers need, so it keeps its hit.
 
@@ -75,7 +79,7 @@ pub enum SourceFamily(str):
     Capture = "source-capture"
     CaptureRoot = "source-capture-root"
 
-    pub def plan_reading(self) -> PlanReading:
+    pub def plan_reading(self, own_project: bool = false) -> PlanReading:
         """What the retained plans make of a change in this family; every family answers here and nowhere else."""
         match self:
             SourceFamily.CompilerGeneration => return PlanReading.Read
@@ -86,7 +90,10 @@ pub enum SourceFamily(str):
             SourceFamily.FeatureSelection => return PlanReading.Read
             SourceFamily.OwnerSource => return PlanReading.Read
             SourceFamily.DeclarationSignature => return PlanReading.Read
-            SourceFamily.OwnerSpan => return PlanReading.Read
+            SourceFamily.OwnerSpan =>
+                if own_project:
+                    return PlanReading.Unread
+                return PlanReading.Read
             SourceFamily.ProviderCallShape => return PlanReading.RecheckedOnHit
             SourceFamily.DeclarationLookup => return PlanReading.Read
             SourceFamily.LibraryDeclaration => return PlanReading.Read
@@ -133,7 +140,7 @@ pub model SourceProjection:
     pub owners: list[SourceProjectionRecord]
     pub documentation: list[tuple[str, str]]
     pub placements: Dict[str, SourceProjectionRecord] = {}
-    # Each owner's absolute UTF-8 span, without its bytes: a checked reader in another unit names it by this span.
+    # Each owner's absolute UTF-8 span, without its bytes, for readers that retain its canonical locator.
     pub spans: Dict[str, SourceProjectionRecord] = {}
     pub bindings: Dict[str, list[str]] = {}
     # Only guarded project modules depend on the resolved package feature environment.
@@ -186,16 +193,37 @@ model OwnerMarks:
             stamp = hexlify(sha256.digest((self.placements[owner.key.facet].text + "|" + stamp).encode("utf-8")))
         self.placements[owner.key.facet] = SourceProjectionRecord(key=key, text=stamp, start=owner.start, end=owner.end)
 
-    def mark_span(mut self, owner: Borrowed[SourceProjectionRecord], offset: int, raw: str) -> None:
+    def mark_span(mut self, key: RecordKey, start: int, end: int, offset: int, length: int) -> None:
         """
         Bind an owner's absolute UTF-8 offset and byte length, the span its canonical identity carries, including
         every same-named overload. A body edit that keeps the length keeps the span.
         """
-        key = owner_span_key(owner.key.origin, owner.key.identity, owner.key.facet)
-        mut text = str(offset) + "+" + str(len(raw.encode("utf-8")))
-        if owner.key.facet in self.spans:
-            text = self.spans[owner.key.facet].text + "|" + text
-        self.spans[owner.key.facet] = SourceProjectionRecord(key=key, text=text, start=owner.start, end=owner.end)
+        mut text = str(offset) + "+" + str(length)
+        if key.facet in self.spans:
+            text = self.spans[key.facet].text + "|" + text
+        self.spans[key.facet] = SourceProjectionRecord(key=key, text=text, start=start, end=end)
+
+    def mark_member_spans(
+        mut self, owner: Borrowed[RecordKey], source: str, start: int, byte_start: int,
+    ) -> None:
+        """Bound the authored members whose positions are independent of their enclosing declaration's span."""
+        starts = direct_member_starts(source)
+        if len(starts) == 0:
+            return
+        mut offset = byte_start + len(source[:starts[0]].encode("utf-8"))
+        for index in range(len(starts)):
+            relative = starts[index]
+            mut end = len(source)
+            if index + 1 < len(starts):
+                end = starts[index + 1]
+            member = source[relative:end]
+            if let Some(facet) = positioned_member_facet(owner.facet, member.split("\n")[0]):
+                key = owner_span_key(owner.origin, owner.identity, facet)
+                length = match facet.startswith("variant:"):
+                    true => token_end(member)
+                    false => len(member.encode("utf-8"))
+                self.mark_span(key, start + relative, start + end, offset, length)
+            offset += len(member.encode("utf-8"))
 
 
 class SourceProjector:
@@ -321,7 +349,13 @@ class SourceProjector:
                         # The parser's dedent span reaches the next declaration or EOF, including separating newlines.
                         raw = text[relative:record.end - boundary.start]
                         marks.mark_placement(record, offset, raw)
-                        marks.mark_span(record, offset, raw)
+                        key = owner_span_key(record.key.origin, record.key.identity, record.key.facet)
+                        length = match record.key.facet.startswith("field:"):
+                            true => token_end(raw)
+                            false => len(raw.encode("utf-8"))
+                        marks.mark_span(key, record.start, record.end, offset, length)
+                    if nominal_kind(boundary.owner.split(":")[0]):
+                        marks.mark_member_spans(owners[first_owner].key, text, boundary.start, byte_start)
                 byte_start += len(text.encode("utf-8"))
         header_semantic, module_docs = split_documentation(header)
         if module_docs != "":
@@ -403,8 +437,20 @@ pub def scope_member(census: Borrowed[SourceProjectionRecord], members: Borrowed
 
 
 pub def owner_span_key(origin: str, path: str, name: str) -> RecordKey:
-    """The span a checked reader in another unit names this source declaration by."""
+    """The span a positioned reader names this declaration by."""
     return source_key(SourceFamily.OwnerSpan, origin, path, name)
+
+
+pub def project_span(key: Borrowed[RecordKey], origin: str) -> bool:
+    """Distinguish a project's executable locator from declaration spans checked across unit boundaries."""
+    return key.family == SourceFamily.OwnerSpan.value() and key.origin == origin
+
+
+pub def position_only_frame_read(key: Borrowed[RecordKey], output: Borrowed[RecordKey]) -> bool:
+    """Whether an input supplies the frame's physical placement or a project declaration locator."""
+    return output.family == "body-ir" and (
+        project_span(key, output.origin) or key.family == SourceFamily.OwnerPlacement.value()
+    )
 
 
 pub def compiler_generation_record(origin: str, compiler: str) -> SourceProjectionRecord:
@@ -517,22 +563,98 @@ def compiled_member_source(
     projection: Borrowed[SourceProjection], module: str, name: str, identity: str,
 ) -> Result[SourceProjectionRecord, str]:
     """Resolve the compiler's enclosing declaration and select its most specific projected source facet."""
+    if let Some(facet) = member_enclosure(identity):
+        mut facets = [facet]
+        if identity.startswith("member/field:"):
+            field = facet + ":" + name
+            facets = ["default:" + field, "field:" + field, facet]
+        for candidate in facets:
+            for owner in projection.owners:
+                if owner.key.facet == candidate:
+                    return Ok(owner)
+    return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
+
+
+def member_enclosure(identity: str) -> Option[str]:
+    """Resolve the nominal source facet carried by the compiler's stable member address."""
     context = identity.split("#in(")
     if len(context) == 2:
         enclosing = context[1].split(")")[0]
         kind = enclosing.split(":")[0]
         path = enclosing.split("::")
         if nominal_kind(kind) and len(path) >= 2:
-            facet = kind + ":" + path[len(path) - 1]
-            mut facets = [facet]
-            if identity.startswith("member/field:"):
-                field = facet + ":" + name
-                facets = ["default:" + field, "field:" + field, facet]
-            for candidate in facets:
-                for owner in projection.owners:
-                    if owner.key.facet == candidate:
-                        return Ok(owner)
-    return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
+            return Some(kind + ":" + path[len(path) - 1])
+    return None
+
+
+pub def declaration_position_records(
+    projection: Borrowed[SourceProjection], module: str, name: str, identity: str, include_default: bool = false,
+) -> Result[list[SourceProjectionRecord], str]:
+    """Select physical declaration locators, including an independently exported default when needed."""
+    owner = compiled_owner_source(projection, module, name, identity)?
+    mut spans: list[SourceProjectionRecord] = []
+    for facet in declaration_span_facets(projection, owner.key.facet, identity, name, include_default):
+        if facet not in projection.spans:
+            return Err(f"positioned declaration has no source span: {module}:{facet}")
+        spans.append(projection.spans[facet])
+    return Ok(spans)
+
+
+def declaration_span_facets(
+    projection: Borrowed[SourceProjection], facet: str, identity: str, name: str, include_default: bool,
+) -> list[str]:
+    """Find the physical locators carried alongside a projected declaration's semantic source."""
+    if facet.startswith("default:"):
+        field = "field:" + facet[len("default:"):]
+        if include_default:
+            return [field, facet]
+        return [field]
+    if let Some(enclosing) = member_enclosure(identity):
+        kind = identity[len("member/"):].split(":")[0]
+        member = kind + ":" + enclosing + ":" + name
+        if member in projection.spans:
+            if kind == "field":
+                return [member]
+            return [enclosing, member]
+        # A compiler-generated member has the declaring nominal's locator.
+        return [enclosing]
+    return [facet]
+
+
+def positioned_member_facet(owner: str, line: str) -> Option[str]:
+    """Identify an authored variant, method or property without adding a semantic owner to the census."""
+    mut member = line.strip()
+    for modifier in ["pub ", "async "]:
+        if member.startswith(modifier):
+            member = member[len(modifier):]
+    mut kind = ""
+    if member.startswith("def "):
+        kind = "method"
+        member = member[len("def "):]
+    elif member.startswith("property "):
+        kind = "property"
+        member = member[len("property "):]
+    elif owner.startswith("enum:"):
+        kind = "variant"
+    elif " = alias " in member or " = partial " in member:
+        kind = "method"
+    if kind == "":
+        return None
+    name = identifier_prefix(member)
+    if name == "":
+        return None
+    return Some(kind + ":" + owner + ":" + name)
+
+
+def token_end(source: str) -> int:
+    """Find the last token's byte end in a leaf declaration without counting its trailing comment or blank lines."""
+    positioned, _ = positioned_source(source)
+    lines = positioned.split("\n")
+    raw = source.split("\n")
+    mut terminal = len(lines[len(lines) - 1].encode("utf-8"))
+    for line in raw[:len(lines) - 1]:
+        terminal += len(line.encode("utf-8")) + 1
+    return terminal
 
 
 def nominal_kind(kind: str) -> bool:

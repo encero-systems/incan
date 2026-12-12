@@ -17,7 +17,9 @@ from compiler_graph_records import (
     reusable_evaluation, select_edit_readers,
 )
 from compiler_plan_values import LOWERING_PROFILE
-from compiler_source_projection import SourceProjection, owner_placement_key, owner_source_key, signature_key
+from compiler_source_projection import (
+    SourceProjection, owner_placement_key, owner_source_key, position_only_frame_read, signature_key,
+)
 from pub::incan_platform.error_text import store_result
 
 # The kinds of declaration whose methods are checked against its source.
@@ -147,6 +149,14 @@ def encloses(path: str, facet: str, identity: str) -> bool:
     return path == module or path.endswith("/" + module)
 
 
+enum SlotWithdrawal:
+    """A slot's disposition in the current publication."""
+
+    Renewed
+    AlreadyRetired
+    Retired
+
+
 model OutputRetirements:
     """The slots this publication supersedes or withdraws, and the Plan functions whose slots leave."""
 
@@ -163,16 +173,18 @@ model OutputRetirements:
 
     def withdraw(
         mut self, mut transaction: Transaction, profile: str, output: Borrowed[RecordKey],
-    ) -> Result[bool, str]:
-        """Retire an exact unrenewed slot once and retain the Plan output for its page's reverse lookup."""
+    ) -> Result[SlotWithdrawal, str]:
+        """Retire an unrenewed slot once while exposing when another changed input already reached it."""
         slot = output_index_key(profile, encode_record_key(output)?)?
-        if slot in self.written or slot in self.retired:
-            return Ok(false)
+        if slot in self.written:
+            return Ok(SlotWithdrawal.Renewed)
+        if slot in self.retired:
+            return Ok(SlotWithdrawal.AlreadyRetired)
         stage_delete(transaction, slot)
         self.retired.add(slot)
         if profile == LOWERING_PROFILE and output.family == "plan-function":
             self.plans.append(output.clone())
-        return Ok(true)
+        return Ok(SlotWithdrawal.Retired)
 
     def retire_plan_pages(mut self, selected: Snapshot, mut transaction: Transaction) -> Result[int, str]:
         """Withdraw only current pages that fold an exact Plan function retired by this publication."""
@@ -180,8 +192,9 @@ model OutputRetirements:
             return Ok(0)
         mut pages = 0
         for output in readers_of(selected, take(self.plans), LOWERING_PROFILE)?:
-            if output.family == PLAN_MODULE_FAMILY and self.withdraw(transaction, LOWERING_PROFILE, output)?:
-                pages += 1
+            if output.family == PLAN_MODULE_FAMILY:
+                if self.withdraw(transaction, LOWERING_PROFILE, output)? == SlotWithdrawal.Retired:
+                    pages += 1
         return Ok(pages)
 
 
@@ -234,6 +247,7 @@ pub def retire_stale_readers(
     1. Find the readers of changed inputs, including source deletions this publication still needs to apply.
     2. Retire direct readers the request neither renewed nor kept. Withdraw each stale owner's later outputs so a
        different request cannot use them before rechecking the owner. A stale lowering reader retires lowering only.
+       A position-only input retires just the executable frame when no semantic input to that frame changed.
     3. Withdraw the pages that fold retired Plan functions. Renewed pages keep their new members.
     """
     # 1. Find the direct readers this publication must account for.
@@ -248,11 +262,12 @@ pub def retire_stale_readers(
     mut owners: Dict[str, list[str]] = {}
     for input in inputs:
         for reader in input.readers:
-            if reader.profile == CHECKER_PROFILE and reader.output.identity in kept:
+            frame_only = position_only_frame_read(input.input, reader.output)
+            if not frame_only and reader.profile == CHECKER_PROFILE and reader.output.identity in kept:
                 continue
-            if not outputs.withdraw(transaction, reader.profile, reader.output)?:
+            if outputs.withdraw(transaction, reader.profile, reader.output)? == SlotWithdrawal.Renewed:
                 continue
-            if reader.output.family in OWNER_FAMILIES:
+            if not frame_only and reader.output.family in OWNER_FAMILIES:
                 scope = f"{reader.profile}\t{reader.output.origin}"
                 if scope not in owners:
                     owners[scope] = []

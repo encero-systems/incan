@@ -386,7 +386,7 @@ def obtain_record_program(
     carried = take(projected.carried)
     invalid = selection.invalid
     provider_shapes = selection.provider_shapes
-    invalid_count = len(invalid)
+    invalid_count = len(invalid.checking)
     mut source_modules: Option[list[str]] = None
     if not request.listing_refusals and not is_editor_view(request.view):
         source_modules = request.compiled_key.source_modules
@@ -413,7 +413,7 @@ def obtain_record_program(
         ask_installed_read_report(plan_report)?
     selected_bodies = take(selected.pages)
     checking = take(selected.ranked)
-    recompile = projected.changes_plan_inputs()?
+    recompile = projected.changes_plan_inputs(source_origin(ready))?
     drop(take(projected.moved))
     drop(take(projected.dependency_modules))
     produced = obtain_executable(
