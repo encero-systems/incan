@@ -238,7 +238,8 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
         | NominalFrameVersion::StaticObservations
         | NominalFrameVersion::CarrierFallbackOperands
         | NominalFrameVersion::CallableItems
-        | NominalFrameVersion::IndexedMatchAndTuple => (
+        | NominalFrameVersion::IndexedMatchAndTuple
+        | NominalFrameVersion::IndexedOperands => (
             match selected {
                 NominalFrameVersion::StaticFieldWrites => "incan.compiler.namespace-nominal-frames/37",
                 NominalFrameVersion::ProjectedComparisons => "incan.compiler.namespace-nominal-frames/38",
@@ -257,6 +258,7 @@ pub(super) fn descriptions(selected: NominalFrameVersion) -> Vec<Description> {
                 NominalFrameVersion::CarrierFallbackOperands => "incan.compiler.namespace-nominal-frames/51",
                 NominalFrameVersion::CallableItems => "incan.compiler.namespace-nominal-frames/52",
                 NominalFrameVersion::IndexedMatchAndTuple => "incan.compiler.namespace-nominal-frames/53",
+                NominalFrameVersion::IndexedOperands => "incan.compiler.namespace-nominal-frames/54",
                 NominalFrameVersion::IndexedFields => "incan.compiler.namespace-nominal-frames/36",
                 NominalFrameVersion::EnumerationAndSnapshot => "incan.compiler.namespace-nominal-frames/35",
                 NominalFrameVersion::AggregateSpread => "incan.compiler.namespace-nominal-frames/34",

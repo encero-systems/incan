@@ -1,10 +1,11 @@
 //! Declare checked model and collection comparisons from their two concrete input carriers.
 
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
+use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{BinOp, Body, Operand, Rvalue, Statement, StatementKind};
 use internal_models_native::namespace_nominal_records::{
-    CheckedComparison, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
+    CheckedComparison, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind, FrameFieldRead,
+    NativeOperandFacts,
 };
 
 use crate::equality::{collection_equality_declaration, equality_shape};
@@ -73,8 +74,92 @@ pub(crate) fn declare_comparison(
     externals: &mut Vec<ExternalFunction>,
 ) -> Result<(), String> {
     let [(left, left_fields), (right, right_fields)] = inputs;
-    let left = comparison_storage(selected_field_type(frame, left, left_fields, intrinsics)?);
-    let right = comparison_storage(selected_field_type(frame, right, right_fields, intrinsics)?);
+    let left = selected_field_type(frame, left, left_fields, intrinsics)?;
+    let right = selected_field_type(frame, right, right_fields, intrinsics)?;
+    declare_closed_comparison(frame, [left, right], operator, intrinsics, span, externals)
+}
+
+/// Retain and compare the concrete values read through a checked indexed path.
+pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<CollectionCallFacts> {
+    let StatementKind::Assign {
+        rvalue: Rvalue::BinaryOp(operator, left, right),
+        ..
+    } = &statement.kind
+    else {
+        return None;
+    };
+    let comparison = CheckedComparison::from_operator(*operator)?;
+    let operands = [
+        crate::frame_native_operands::checked_operand(0, left)?,
+        crate::frame_native_operands::checked_operand(1, right)?,
+    ];
+    let indexed = operands
+        .iter()
+        .find(|input| matches!(input.access, CheckedOperandAccess::IndexedField { .. }))?;
+    let CheckedTextInput::Local { slot, .. } = indexed.value else {
+        return None;
+    };
+    if !operands.iter().all(|input| {
+        matches!(input.value, CheckedTextInput::Local { .. })
+            && matches!(
+                input.access,
+                CheckedOperandAccess::Direct | CheckedOperandAccess::IndexedField { .. }
+            )
+    }) {
+        return None;
+    }
+    Some(CollectionCallFacts {
+        local: slot,
+        start: statement.span.start,
+        text_literal: None,
+        kind: CollectionCallKind::IndexedCompare { comparison, operands },
+    })
+}
+
+/// Declare each indexed read and close the comparison against the same materialized carriers.
+pub(crate) fn declare_indexed_comparison(
+    frame: &FrameSelection<'_>,
+    operands: &[NativeOperandFacts; 2],
+    operator: BinOp,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let mut carriers = Vec::with_capacity(2);
+    for operand in operands {
+        let CheckedTextInput::Local { slot, .. } = operand.value else {
+            return Err("checked indexed comparison lost its operand slot".into());
+        };
+        let ty = if matches!(operand.access, CheckedOperandAccess::IndexedField { .. }) {
+            let Some(ty) = crate::frame_indexed_fields::declare_materialized_operand(
+                frame, slot, operand, intrinsics, span, externals, effects,
+            )?
+            else {
+                return Ok(());
+            };
+            ty
+        } else {
+            selected_field_type(frame, slot, &operand.fields, intrinsics)?
+        };
+        carriers.push(ty);
+    }
+    let inputs = carriers
+        .try_into()
+        .map_err(|_| "checked indexed comparison arity changed")?;
+    declare_closed_comparison(frame, inputs, operator, intrinsics, span, externals)
+}
+
+/// Close the shared structural operator contract after its operand storage is settled.
+fn declare_closed_comparison(
+    frame: &FrameSelection<'_>,
+    inputs: [PlanType; 2],
+    operator: BinOp,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    let [left, right] = inputs.map(comparison_storage);
     if left == right && matches!(left, PlanType::Model(..)) {
         externals.push(crate::model_values::model_comparison_declaration(
             frame.program,

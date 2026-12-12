@@ -986,11 +986,31 @@ impl FrameSelection<'_> {
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
     ) -> Result<Option<ExternalFunction>, String> {
+        let observed = call
+            .receiver
+            .map(|receiver| crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics))
+            .transpose()?;
+        let owner = observed
+            .as_ref()
+            .and_then(|receiver| crate::method_calls::nominal_owner(self.module, receiver));
+        let selected = owner
+            .as_ref()
+            .map(|owner| {
+                crate::owner_implementations::owner_implementation(
+                    self.module,
+                    Some(&call.target),
+                    Some(&call.target.declaration_name),
+                    None,
+                    owner,
+                )
+            })
+            .transpose()?;
+        let identity = selected.as_ref().map_or(&call.target, |selected| &selected.identity);
         let Some(declaration) = self
             .module
             .loaf_callables
             .iter()
-            .find(|callable| callable.canonical == call.target)
+            .find(|callable| callable.canonical == *identity)
         else {
             return Ok(None);
         };
@@ -1016,12 +1036,11 @@ impl FrameSelection<'_> {
             )
         };
         let mut parameters = Vec::with_capacity(frame.params.len());
-        if let Some(receiver) = call.receiver {
+        if let Some(observed) = observed {
             let Some(expected) = frame.declaring_receiver_type() else {
                 return Ok(None);
             };
             let expected = native_type(expected)?;
-            let observed = crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics)?;
             let observed = match observed {
                 PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(owner, name),
                 PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => PlanType::Enum(owner, name),

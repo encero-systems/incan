@@ -201,7 +201,7 @@ pub(crate) fn checked_projected_return(body: &Body, statement: &Statement) -> Op
     let CheckedTextInput::Local { slot, .. } = input.value else {
         return None;
     };
-    if input.fields.is_empty() && input.payload_steps.is_empty() {
+    if input.fields.is_empty() && input.payload_steps.is_empty() && !returns_lent_collection(body, slot) {
         return None;
     }
     Some(CollectionCallFacts {
@@ -210,6 +210,20 @@ pub(crate) fn checked_projected_return(body: &Body, statement: &Statement) -> Op
         start: statement.span.start,
         text_literal: None,
     })
+}
+
+/// Identify an owned return that can materialize the collection lent by its checked parameter.
+fn returns_lent_collection(body: &Body, slot: usize) -> bool {
+    use incan_lang::lang::types::collections::CollectionTypeId;
+
+    [CollectionTypeId::List, CollectionTypeId::Dict, CollectionTypeId::Set]
+        .into_iter()
+        .any(|collection| body.return_type.collection_arguments(collection).is_some())
+        && body.params.iter().any(|parameter| {
+            parameter.local.index() == slot
+                && !parameter.native_owned
+                && parameter.input_access != incan_semantics_core::IncanInputAccess::Owned
+        })
 }
 
 /// Declare the argument effects shared by a projected return and the ordinary owned carrier boundary.

@@ -13,16 +13,21 @@ use crate::function_frames::FrameSelection;
 use crate::lists::list_element;
 use crate::slice_inputs::viewed_list_shape;
 
-/// Retain all storage steps for a field that follows at least one collection index.
+/// Retain the ordered storage steps for a field after an index or a nested index.
 pub(crate) fn checked_indexed_field(operand: &Operand) -> Option<Vec<CloneReceiverStep>> {
     let Operand::Place(read) = operand else { return None };
-    if !matches!(read.place.projection.last(), Some(PlaceElem::Field { .. }))
-        || !read
-            .place
-            .projection
-            .iter()
-            .any(|step| matches!(step, PlaceElem::Index(_)))
-    {
+    let index_depth = read
+        .place
+        .projection
+        .iter()
+        .filter(|step| matches!(step, PlaceElem::Index(_)))
+        .count();
+    let supported = match read.place.projection.last() {
+        Some(PlaceElem::Field { .. }) => index_depth > 0,
+        Some(PlaceElem::Index(_)) => index_depth > 1,
+        _ => false,
+    };
+    if !supported {
         return None;
     }
     crate::frame_clone_receiver::checked_projection(&read.place)
@@ -56,6 +61,34 @@ pub(crate) fn checked_indexed_value(body: &Body, statement: &Statement, polls: &
         start: statement.span.start,
         text_literal: None,
     })
+}
+
+/// Retain indexed fields materialized by a binary computation before its operator receives them.
+pub(crate) fn visit_materialized_operands(statement: &Statement, mut retain: impl FnMut(CollectionCallFacts)) {
+    let StatementKind::Assign {
+        rvalue: Rvalue::BinaryOp(_, left, right),
+        ..
+    } = &statement.kind
+    else {
+        return;
+    };
+    for operand in [left, right] {
+        let Some(input) = crate::frame_native_operands::checked_operand(0, operand) else {
+            continue;
+        };
+        let CheckedTextInput::Local { slot, .. } = input.value else {
+            continue;
+        };
+        if !matches!(input.access, CheckedOperandAccess::IndexedField { .. }) {
+            continue;
+        }
+        retain(CollectionCallFacts {
+            local: slot,
+            kind: CollectionCallKind::IndexedOperand(input),
+            start: statement.span.start,
+            text_literal: None,
+        });
+    }
 }
 
 /// Close an ordinary assignment or return before selecting its shared lookups and final value materialization.
@@ -105,14 +138,46 @@ pub(crate) fn declare_indexed_field(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<Option<PlanType>, String> {
+    let Some(field) = declare_indexed_access(frame, slot, operand, intrinsics, span, externals)? else {
+        return Ok(None);
+    };
+    if !borrowed || !lends_field(&field, expected) {
+        crate::frame_clone_receiver::declare_copy(frame, &field, span, externals, effects)?;
+    }
+    Ok(Some(field))
+}
+
+/// Declare an independent indexed value for an operation that needs the field's own storage.
+pub(crate) fn declare_materialized_operand(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    operand: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<Option<PlanType>, String> {
+    let field = declare_indexed_access(frame, slot, operand, intrinsics, span, externals)?;
+    if let Some(field) = &field {
+        crate::frame_clone_receiver::declare_copy(frame, field, span, externals, effects)?;
+    }
+    Ok(field)
+}
+
+/// Declare the shared index path once and lend the closed field or element type to its consumer.
+fn declare_indexed_access(
+    frame: &FrameSelection<'_>,
+    slot: usize,
+    operand: &NativeOperandFacts,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<Option<PlanType>, String> {
     let Some((field, indexes)) = resolve(frame, slot, &operand.indexed_field, intrinsics)? else {
         return Ok(None);
     };
     for (receiver, key) in indexes {
         crate::frame_projected_aliases::declare_shared_index(frame, &receiver, key, intrinsics, span, externals)?;
-    }
-    if !borrowed || !lends_field(&field, expected) {
-        crate::frame_clone_receiver::declare_copy(frame, &field, span, externals, effects)?;
     }
     Ok(Some(field))
 }

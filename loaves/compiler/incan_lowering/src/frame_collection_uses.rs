@@ -199,7 +199,10 @@ pub(crate) fn checked_collection_call<'a>(
         StatementKind::Assign {
             place,
             rvalue: Rvalue::Use(input),
-        } if !place.projection.is_empty() || copies_whole_collection(body, place, input, polls) => {
+        } if !place.projection.is_empty()
+            || copies_whole_collection(body, place, input, polls)
+            || copies_nominal_loan(body, place, input) =>
+        {
             let value = checked_text_input(input);
             let operand = crate::frame_native_operands::checked_operand(0, input);
             if value == CheckedTextInput::Other && operand.is_none() {
@@ -288,6 +291,33 @@ pub(crate) fn is_text_cursor(body: &Body, slot: usize) -> bool {
         };
         *ty == incan_semantics_core::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str)
     })
+}
+
+/// Retain a whole nominal assignment materialized from an explicit reference slot.
+fn copies_nominal_loan(body: &Body, place: &Place, input: &Operand) -> bool {
+    use incan_semantics_core::IncanType;
+
+    let (Some(destination), Operand::Place(read)) = (whole_slot(place), input) else {
+        return false;
+    };
+    if !matches!(read.place.projection.as_slice(), [] | [PlaceElem::Deref])
+        || !matches!(
+            read.fact,
+            OwnershipFact::Clone | OwnershipFact::Borrow | OwnershipFact::Move
+        )
+    {
+        return false;
+    }
+    let (Some(target), Some(source)) = (
+        body.locals.get(destination),
+        read.place.local_id().and_then(|local| body.locals.get(local.index())),
+    ) else {
+        return false;
+    };
+    matches!(
+        &target.ty,
+        IncanType::Named(_) | IncanType::TypeVar(_) | IncanType::Generic { .. }
+    ) && matches!(&source.ty, IncanType::Ref(inner) | IncanType::RefMut(inner) if inner.as_ref() == &target.ty)
 }
 
 /// Retain a whole collection assignment only when the checked source may require its own storage.
@@ -452,6 +482,23 @@ pub(crate) fn declare_collection_call(
                 intrinsics,
                 span,
                 externals,
+            );
+        }
+        CollectionCallKind::IndexedOperand(operand) => {
+            return crate::frame_indexed_fields::declare_materialized_operand(
+                frame, call.local, operand, intrinsics, span, externals, effects,
+            )
+            .map(|_| ());
+        }
+        CollectionCallKind::IndexedCompare { comparison, operands } => {
+            return crate::frame_comparisons::declare_indexed_comparison(
+                frame,
+                operands,
+                comparison.operator(),
+                intrinsics,
+                span,
+                externals,
+                effects,
             );
         }
         CollectionCallKind::IndexedFieldValue { source, returned } => {

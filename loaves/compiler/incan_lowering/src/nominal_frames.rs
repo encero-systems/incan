@@ -340,6 +340,13 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
             {
                 visit(DeclaredFrameInput::Collection(snapshot), start);
             }
+            if let Some(comparison) = crate::frame_comparisons::checked_indexed_comparison(statement) {
+                visit(DeclaredFrameInput::Collection(comparison), start);
+            } else {
+                crate::frame_indexed_fields::visit_materialized_operands(statement, |value| {
+                    visit(DeclaredFrameInput::Collection(value), start);
+                });
+            }
             if let Some(value) = crate::frame_indexed_fields::checked_indexed_value(body, statement, &storage.polls) {
                 visit(DeclaredFrameInput::Collection(value), start);
             }
@@ -655,8 +662,10 @@ fn source_method_receiver(call: &MethodTarget, args: &[ArgumentElement]) -> Opti
     if !matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
         || call.operation.is_some()
         || call.intrinsic_carrier.is_some()
-        || call.loaf_trait.is_some()
-        || call.native_trait_delegation.is_some()
+        || call
+            .trait_arguments
+            .as_ref()
+            .is_some_and(|arguments| !arguments.is_empty())
         || !call.type_args.is_empty()
     {
         return None;

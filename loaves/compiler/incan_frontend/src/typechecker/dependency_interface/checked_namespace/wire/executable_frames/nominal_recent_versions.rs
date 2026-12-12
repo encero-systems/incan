@@ -8,6 +8,19 @@ use internal_models_native::namespace_nominal_records::{
 pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
     use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
 
+    if frames.iter().any(|frame| {
+        frame.demands.collection_calls.iter().any(|call| {
+            matches!(
+                &call.kind,
+                CollectionCallKind::IndexedOperand(_) | CollectionCallKind::IndexedCompare { .. }
+            )
+        }) || frame
+            .demands
+            .native_operands()
+            .any(|operand| matches!(operand.indexed_field.last(), Some(CloneReceiverStep::Index(_))))
+    }) {
+        return Some(NominalFrameVersion::IndexedOperands);
+    }
     let has_tuple =
         |path: &[CloneReceiverStep]| path.iter().any(|step| matches!(step, CloneReceiverStep::TupleField(_)));
     if frames.iter().any(|frame| {

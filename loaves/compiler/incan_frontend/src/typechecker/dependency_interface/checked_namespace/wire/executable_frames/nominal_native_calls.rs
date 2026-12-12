@@ -222,16 +222,16 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
     }
     if matches!(access, CheckedOperandAccess::IndexedField { .. }) {
         use internal_models_native::namespace_nominal_records::CloneReceiverStep;
-        if !is_local
-            || !fields.is_empty()
-            || !matches!(
-                indexed_field.last(),
-                Some(CloneReceiverStep::Field(_) | CloneReceiverStep::TupleField(_))
-            )
-            || !indexed_field
-                .iter()
-                .any(|step| matches!(step, CloneReceiverStep::Index(_)))
-        {
+        let index_depth = indexed_field
+            .iter()
+            .filter(|step| matches!(step, CloneReceiverStep::Index(_)))
+            .count();
+        let supported = match indexed_field.last() {
+            Some(CloneReceiverStep::Field(_) | CloneReceiverStep::TupleField(_)) => index_depth > 0,
+            Some(CloneReceiverStep::Index(_)) => version.has_indexed_value_operands() && index_depth > 1,
+            None => false,
+        };
+        if !is_local || !fields.is_empty() || !supported {
             return Err("invalid namespace indexed field operand".into());
         }
     } else if !indexed_field.is_empty() {

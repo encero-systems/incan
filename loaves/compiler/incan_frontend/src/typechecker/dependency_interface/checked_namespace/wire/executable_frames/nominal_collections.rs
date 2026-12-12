@@ -62,6 +62,8 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
         CollectionCallKind::Enumerate { .. } => 39,
         CollectionCallKind::IndexedFieldValue { returned: false, .. } => 40,
         CollectionCallKind::IndexedFieldValue { returned: true, .. } => 41,
+        CollectionCallKind::IndexedOperand(_) => 56,
+        CollectionCallKind::IndexedCompare { comparison, .. } => 57 + comparison_tag(comparison),
         CollectionCallKind::StoreField { .. } => 11,
         CollectionCallKind::BorrowedCursor { .. } => 12,
         CollectionCallKind::Method(ref method) if method.receiver_index.is_some() => 54,
@@ -197,6 +199,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
             | CollectionCallKind::TupleOperand(payload)
             | CollectionCallKind::BytesAsSlice(payload)
             | CollectionCallKind::ProjectedReturn(payload)
+            | CollectionCallKind::IndexedOperand(payload)
             | CollectionCallKind::IndexedFieldValue { source: payload, .. }
             | CollectionCallKind::Enumerate { source: payload }
             | CollectionCallKind::CarrierWrite { payload, .. } => {
@@ -234,6 +237,7 @@ pub(super) fn project_collection_call(call: &CollectionCallFacts, version: Nomin
     if version.has_collection_operands() {
         let inputs = match &call.kind {
             CollectionCallKind::Method(method) => method.projected_inputs.as_slice(),
+            CollectionCallKind::IndexedCompare { operands, .. } => operands,
             CollectionCallKind::WriteIndex { operands, .. } if version.has_indexed_write_operands() => operands,
             _ => &[],
         };
@@ -561,6 +565,32 @@ pub(super) fn restore_collection_call(
                 return Err("invalid namespace enumeration operand".into());
             }
             CollectionCallKind::Enumerate { source }
+        }
+        57..=62 if version.has_indexed_value_operands() => {
+            let operands: [NativeOperandFacts; 2] = std::mem::take(&mut projected)
+                .try_into()
+                .map_err(|_| "invalid namespace indexed comparison arity")?;
+            if !operands
+                .iter()
+                .enumerate()
+                .all(|(ordinal, operand)| operand.parameter == ordinal)
+                || !operands
+                    .iter()
+                    .any(|operand| matches!(operand.access, CheckedOperandAccess::IndexedField { .. }))
+            {
+                return Err("invalid namespace indexed comparison".into());
+            }
+            CollectionCallKind::IndexedCompare {
+                comparison: restore_comparison(tag - 57)?,
+                operands,
+            }
+        }
+        56 if version.has_indexed_value_operands() => {
+            let input = payload.take().ok_or("missing namespace indexed value operand")?;
+            if !matches!(input.access, CheckedOperandAccess::IndexedField { .. }) || input.parameter != 0 {
+                return Err("invalid namespace indexed value operand".into());
+            }
+            CollectionCallKind::IndexedOperand(input)
         }
         40..=41 if version.has_indexed_fields() => {
             let source = payload.take().ok_or("missing namespace indexed field value")?;

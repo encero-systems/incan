@@ -349,6 +349,15 @@ pub enum CollectionCallKind {
         /// Whether the frame's return carrier determines the value contract.
         returned: bool,
     },
+    /// An indexed field read before a native operation uses the independent value.
+    IndexedOperand(NativeOperandFacts),
+    /// Compare two operands when at least one uses an indexed projection.
+    IndexedCompare {
+        /// Checked comparison selected before native layouts are closed.
+        comparison: CheckedComparison,
+        /// Operands in their written evaluation order.
+        operands: [NativeOperandFacts; 2],
+    },
     /// The builtin's written enumeration input, including a literal without a local carrier.
     Enumerate {
         /// The supplied sequence, selected before materializing its value.
@@ -403,10 +412,12 @@ impl CollectionCallKind {
     fn native_operands(&self) -> impl Iterator<Item = &NativeOperandFacts> {
         let direct = match self {
             Self::WriteIndex { operands, .. } => operands.as_slice(),
+            Self::IndexedCompare { operands, .. } => operands,
             Self::Method(method) => method.projected_inputs.as_slice(),
             Self::StoreField { operand, .. } | Self::Repeat(operand) => operand.as_slice(),
             Self::CarrierRead(read) => read.fallback_operand.as_slice(),
             Self::CarrierWrite { payload, .. }
+            | Self::IndexedOperand(payload)
             | Self::IndexedFieldValue { source: payload, .. }
             | Self::Enumerate { source: payload }
             | Self::TupleOperand(payload)
