@@ -7,7 +7,7 @@ from std.fs import Path
 from pub::internal_models.unit_document import unit_schema, unit_schema_fields
 from compiler_rust_records import supports_rust_records, supports_rust_witnesses
 from toolchain import Toolchain, require_known_unit_schema
-from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, UnitDescription
+from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, SEED_RUST_WITNESSES, STANDALONE_SCRIPT, UnitDescription
 from unit_reading import selected_rust_cache
 
 
@@ -24,7 +24,7 @@ def test_only_a_compiler_of_this_ovens_unit_schema_reads_crumb() -> Result[None,
     assert supports_rust_witnesses(fixture(true, own))
     assert supports_rust_witnesses(fixture(true, GRAPH_RUST_RECORDS))
     seed = SEED_GRAPH_RUST_RECORDS
-    for older in ["", seed]:
+    for older in ["", seed, SEED_RUST_WITNESSES, STANDALONE_SCRIPT]:
         assert not fixture(true, older).typed_unit_descriptions(), older
         assert not supports_rust_witnesses(fixture(true, older)), older
     assert not supports_rust_records(fixture(true, ""))

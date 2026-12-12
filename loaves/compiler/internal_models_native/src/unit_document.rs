@@ -188,6 +188,14 @@ const UNIT_DESCRIPTOR_FIELDS: &[UnitField] = &[
         false,
         "omitted",
     ),
+    f(
+        "graph_rust_demand",
+        b"f00043",
+        "text",
+        "option<string>",
+        false,
+        "omitted",
+    ),
 ];
 
 /// The `unit_loaf` record's fields in selector order.

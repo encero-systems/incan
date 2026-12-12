@@ -48,7 +48,16 @@ pub def macro_artifacts(project: Path, externs: list[str], toolchain: Toolchain)
     )))
 
 
-def reachable_artifacts(externs: list[str], toolchain: Toolchain) -> Result[list[str], str]:
+pub def additional_metadata_reads(
+    externs: list[str], selected: list[str], toolchain: Toolchain,
+) -> Result[list[str], str]:
+    """Follow admitted native metadata edges outside the procedural macro selection."""
+    known = set(selected)
+    reach = reachable_artifacts(externs, toolchain, selected)?
+    return Ok([path for path in reach if path not in known and not is_dynamic_library(path)])
+
+
+def reachable_artifacts(externs: list[str], toolchain: Toolchain, selected: list[str] = []) -> Result[list[str], str]:
     """
     Walk only the exact native producer bindings reached from the selected externs.
 
@@ -64,7 +73,7 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain) -> Result[list
     mut entries: Dict[str, str] = {}
     mut dependencies: Dict[str, list[str]] = {}
     mut loaded = false
-    mut visited: set[str] = set()
+    mut visited = set(selected)
     mut pending = externs.clone()
     while len(pending) > 0:
         artifact = registry_spelling(pending.pop(), directory, selected_root)
