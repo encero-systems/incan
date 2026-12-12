@@ -107,12 +107,16 @@ pub def test_editing_a_rust_dep_info_file_outside_src_changes_the_executable() -
 
 
 pub def test_editing_a_private_c_header_changes_the_executable() -> Result[None, str]:
-    """A header declared only by the C compiler's depfile invalidates its Clove."""
+    """The settlement starts the caller's host C compiler and observes headers from its depfile."""
     scratch = scratch_directory()?
     root = scratch.path()
     binary = oven_binary()
     store = root.joinpath("bakery")
     setup_clove(root)?
+    foreground = Command.new("cc").args(["-E", "-Iinclude", "csrc/report.c"]).current_dir(root.0).output().map_err(
+        (error) => str(error),
+    )?
+    assert foreground.status.success(), from_utf8(foreground.stderr).map_err((error) => str(error))?
     first = run(binary, root, store, "c-first", "7")?
     write(root.joinpath("csrc/private.h"), "#define REPORTED_VALUE 8\n")?
     edited = run(binary, root, store, "c-edited", "8")

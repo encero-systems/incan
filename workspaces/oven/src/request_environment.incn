@@ -13,10 +13,13 @@ pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
 # Git's configuration selection belongs to the calling invocation.
 pub const GIT_CONFIG_INPUTS = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
 
+# The caller's executable search path, also observed by GCC when looking up its own helpers.
+const EXECUTABLE_SEARCH_PATH: str = "PATH"
+
 # Values Oven itself reads while settling an Incan request. Native Rust preparation additionally gets the byte
 # environment exchange because code and procedural macros can read arbitrary names.
 const OVEN_INPUTS = [
-    STEP_SCRATCH, "TMPDIR", "TMP", "TEMP", "PATH", "HOME", "INCAN_JOBS", "INCAN_STDLIB",
+    STEP_SCRATCH, "TMPDIR", "TMP", "TEMP", EXECUTABLE_SEARCH_PATH, "HOME", "INCAN_JOBS", "INCAN_STDLIB",
     "INCAN_TARGET", "INCAN_TOOLCHAIN_HOST",
     "SDKROOT", "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
     "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET", "XROS_DEPLOYMENT_TARGET",
@@ -59,6 +62,18 @@ model RequestEnvironment:
             for index in range(len(entries) - 1, -1, -1):
                 entry = entries[index]
                 command.env(OsString.from_vec(entry.name), OsString.from_vec(entry.value))
+
+    def apply_search_path(self, mut command: BorrowedMut[Command]) -> None:
+        """Restore the selected executable search path, preserving unset and non-Unicode values."""
+        let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
+        if let Some(entries) = context:
+            name = str(EXECUTABLE_SEARCH_PATH)
+            key = name.encode("utf-8")
+            for entry in entries:
+                if entry.name == key:
+                    command.env(name, OsString.from_vec(entry.value))
+                    return
+            command.env_remove(name)
 
     pub def value(self, name: str) -> Result[Option[str], str]:
         """Read one name from this invocation, distinguishing unset, empty and invalid Unicode."""
@@ -136,6 +151,11 @@ pub def end_environment() -> None:
 pub def rust_environment(mut command: BorrowedMut[Command]) -> None:
     """Start rustc with the caller's environment, including removals since the settlement started."""
     REQUEST.apply(command)
+
+
+pub def c_tool_search_path(mut command: BorrowedMut[Command]) -> None:
+    """Run a host C tool with the invocation's executable search path."""
+    REQUEST.apply_search_path(command)
 
 
 pub def environment_value(name: str) -> Result[Option[str], str]:
