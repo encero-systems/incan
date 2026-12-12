@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, EnumDeclaration, ExternalFunction, ListLeaf, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    Body, Callee, FormatPart, FormatStyle, HelperOp, Operand, OwnershipFact, PlaceElem, Rvalue, Statement,
-    StatementKind,
+    AggregateKind, AssertionKind, Body, Callee, FormatPart, FormatStyle, HelperOp, Operand, OwnershipFact, PlaceElem,
+    Rvalue, Statement, StatementKind,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_nominal_records::{
@@ -45,7 +45,20 @@ pub(crate) fn visit_sequence_reads(body: &Body, statement: &Statement, mut retai
         StatementKind::Assign {
             rvalue: Rvalue::Use(value) | Rvalue::UnaryOp(_, value),
             ..
+        }
+        | StatementKind::If { cond: value, .. }
+        | StatementKind::Assert {
+            kind: AssertionKind::Condition { cond: value },
+            ..
         } => visit(value, false),
+        StatementKind::Assign {
+            rvalue: Rvalue::Aggregate(AggregateKind::List, elements),
+            ..
+        } => {
+            for value in elements.iter().filter_map(|element| element.as_one()) {
+                visit(value, false);
+            }
+        }
         StatementKind::Assign {
             rvalue: Rvalue::BinaryOp(_, left, right),
             ..
