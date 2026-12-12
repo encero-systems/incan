@@ -1,0 +1,19 @@
+pub trait Source[T]:
+    """Provide a value and default adapters for storing it."""
+
+    def make(self) -> T: ...
+
+    def made(self) -> list[T]:
+        """Keep the same result twice."""
+        mut items: list[T] = []
+        value = self.make()
+        items.append(value)
+        items.append(value)
+        return items
+
+    def single(self) -> list[T]:
+        """Transfer an owned result into the list."""
+        mut items: list[T] = []
+        value = self.make()
+        items.append(value)
+        return items
