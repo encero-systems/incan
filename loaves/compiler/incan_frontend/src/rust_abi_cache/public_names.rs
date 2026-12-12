@@ -37,10 +37,10 @@ pub struct RustPublicRoot {
 
 /// Prefer the defining crate's own name when it is bound to the exact crate. Otherwise choose the first binding
 /// of that crate, then the first re-export that reaches the same native identity.
-pub fn select_rust_type<'a>(
+pub fn select_rust_type<'a, 'roots>(
     definition: &'a str,
     identity: RustTypeIdentity,
-    roots: impl Iterator<Item = (&'a str, &'a RustPublicRoot)>,
+    roots: impl Iterator<Item = (&'roots str, &'roots RustPublicRoot)>,
 ) -> Option<Cow<'a, str>> {
     let defining_root = definition.split_once("::").map(|(root, _)| root);
     let (alias, relative) = roots
@@ -116,7 +116,7 @@ pub(crate) fn type_paths(display: &str) -> impl Iterator<Item = (usize, &str)> {
 pub(super) fn project(
     display: &str,
     names: &RustTypeNames,
-    select: &impl Fn(&str, RustTypeIdentity) -> Option<String>,
+    select: &impl for<'a> Fn(&'a str, RustTypeIdentity) -> Option<Cow<'a, str>>,
 ) -> Option<String> {
     let mut output = None::<String>;
     let mut copied = 0;

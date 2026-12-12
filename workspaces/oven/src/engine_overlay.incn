@@ -22,9 +22,8 @@ from error_text import json_result
 from files import json_text
 from git_store import GitStore
 from json_fields import array_value, required_items
+from overlay_location import EDITOR_VIEW_PREFIX, mirrors_entry, origin_record
 
-# The prefix of every editor view, which the producer recognizes to keep the overlay's records in that view.
-pub const EDITOR_VIEW_PREFIX: str = "editor-"
 # The schema of the editor document a check report carries for its root module.
 pub const EDITOR_DOCUMENT_SCHEMA: str = "incan.editor-document/1"
 const MIRROR_FILE_LIMIT: int = 8192
@@ -167,6 +166,13 @@ pub def mirror_into(
     return Ok(written)
 
 
+pub def place_overlay_project(program: Path, overlay: Path) -> Result[None, str]:
+    """Publish the mirrored project's original directory so capture and intake resolve the same path edges."""
+    original = program.resolve().map_err((error) => f"cannot {error.message()}")?
+    _ = write_if_changed(origin_record(overlay), original.0.encode("utf-8"))?
+    return Ok(None)
+
+
 def mirror_directory(
     mut state: OverlayMirror,
     source: Path,
@@ -179,7 +185,7 @@ def mirror_directory(
     mut written = 0
     for entry in source.iterdir().map_err((error) => f"cannot {error.message()}")?:
         name = entry.name()
-        if name.startswith(".") or name == "target":
+        if not mirrors_entry(name):
             continue
         mut path = name.clone()
         if relative != "":
@@ -265,7 +271,7 @@ def remove_absent(
         return Ok(None)
     for entry in destination.iterdir().map_err((error) => f"cannot {error.message()}")?:
         name = entry.name()
-        if name.startswith(".") or name == "target":
+        if not mirrors_entry(name):
             continue
         mut path = name.clone()
         if relative != "":
