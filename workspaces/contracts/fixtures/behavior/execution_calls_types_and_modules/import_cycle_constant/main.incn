@@ -1,0 +1,13 @@
+# behavior: Reading a constant through a module import cycle returns the declared value (#4333).
+# expect-stdout:
+#   macro-compiler.json
+#   macro-compiler.json
+
+from entry import formatted
+from names import additional_entry
+
+
+def main() -> None:
+    """Print the receipt by calling both modules."""
+    println(formatted())
+    println(additional_entry())

@@ -1,4 +1,4 @@
-# behavior: 13 former snapshots functions and projections cases run in order, each program from its own module: basic_function, fixed_call_unpack, function_alias_and_partial, function_calls, function_references, functions, method_alias_and_partial, param_mut_unused, power_operator_receivers, returns, trait_method_and_adopted_default, validated_newtype_hook_and_coercion, variadic_calls
+# behavior: 13 former snapshots functions and projections cases run in order, each program from its own module: basic_function, fixed_call_unpack, function_alias_and_partial, function_calls, function_references, functions, method_alias_and_partial, param_mut_unused, power_operator_receivers, returns, trait_method_and_adopted_default, validated_newtype_hook_and_coercion, variadic_calls. Two calls can spread the same list (#4303).
 # expect-stdout:
 #  3
 #  London

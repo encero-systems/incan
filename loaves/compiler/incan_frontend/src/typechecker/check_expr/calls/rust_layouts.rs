@@ -28,7 +28,9 @@ impl TypeChecker {
             .rust
             .item_public_paths
             .get(path)
-            .map_or_else(|| path.to_owned(), Clone::clone)
+            .cloned()
+            .or_else(|| self.loaves.projected_rust_type_name(path))
+            .unwrap_or_else(|| path.to_owned())
     }
 
     /// Read a complete native enum template for both construction and matching. Exact field displays retain Box and

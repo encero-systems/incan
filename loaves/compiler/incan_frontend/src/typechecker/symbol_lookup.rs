@@ -587,6 +587,11 @@ impl TypeChecker {
                 _ => {}
             }
         }
+        if name.starts_with("pub::")
+            && let Some(info) = self.dependency_module_traits.get(name)
+        {
+            return Some(info);
+        }
         let infos = self.transitive_pub_traits.get(name)?;
         if infos.len() != 1 {
             return None;

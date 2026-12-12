@@ -1,10 +1,12 @@
 //! Checked callable frames that contribute nominal layouts without adding executable bodies.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Body, BodyIrModule, Callee, Constant, LocalOrigin, MethodTarget, Operand, StaticInitializer,
+    ArgumentElement, Body, BodyIrModule, Callee, Constant, LocalOrigin, MethodTarget, Operand, PlaceElem,
+    StaticInitializer,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
@@ -35,6 +37,13 @@ pub enum NominalFrame<'a> {
 }
 
 impl<'a> NominalFrame<'a> {
+    /// Select the authored body or its exact statement-derived planning record for this frame.
+    pub fn checked(body: &'a Body, recorded: &'a RecordedLayouts) -> Result<Self, String> {
+        Ok(recorded
+            .namespace_frame(body)?
+            .map_or(Self::Authored(body), |selection| Self::Projected(body, selection.facts)))
+    }
+
     /// Close a checked generic frame's storage while borrowing the member calls from its original block.
     fn instantiated(body: &'a Body, arguments: &[IncanType], recorded: &'a RecordedLayouts) -> Result<Self, String> {
         let (locals, result) = instantiated_layout_types(body, arguments)?;
@@ -83,24 +92,80 @@ impl<'a> NominalFrame<'a> {
     }
 
     /// Inventory selected member identities without admitting unused protocol defaults.
-    pub fn retain_called_members(&self, selected: &mut Vec<SelectedMember>) {
+    pub fn retain_called_members(&self, types: &MemberReceiverTypes<'_>, selected: &mut Vec<SelectedMember>) {
         match self {
             Self::Projected(_, facts) | Self::Instantiated { facts: Some(facts), .. } => {
                 for member in &facts.demands.members {
                     let receiver = match &member.receiver {
-                        FrameMemberReceiver::Local(index) => self.local_type(*index),
-                        FrameMemberReceiver::Token(ty) => ty,
+                        FrameMemberReceiver::Local(index) => Some(Cow::Borrowed(self.local_type(*index))),
+                        FrameMemberReceiver::Fields { local, path } => {
+                            types.fields(self.local_type(*local), path.iter().map(Some))
+                        }
+                        FrameMemberReceiver::Token(ty) => Some(Cow::Borrowed(ty)),
                     };
-                    retain_member(&member.target, receiver, selected);
+                    if let Some(receiver) = receiver {
+                        retain_member(&member.target, &receiver, selected);
+                    }
                 }
             }
             Self::Authored(body) | Self::Instantiated { template: body, .. } => {
                 let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args| {
-                    retain_member_call(self, callee, args, selected);
+                    retain_member_call(self, callee, args, types, selected);
                     Ok(())
                 });
             }
         }
+    }
+}
+
+/// Resolve checked receiver fields before native storage slots exist, using the same nominal declarations as layout.
+pub struct MemberReceiverTypes<'a> {
+    /// The joined checked declarations, before nominal specialization removes their templates.
+    pub module: &'a BodyIrModule,
+    /// Constructor positions in those declarations.
+    pub constructors: &'a ConstructorIndex,
+}
+
+impl MemberReceiverTypes<'_> {
+    /// Follow canonical source fields through the active frame's closed storage type.
+    fn fields<'a, 'field>(
+        &self,
+        root: &'a IncanType,
+        fields: impl Iterator<Item = Option<&'field CanonicalSymbolId>>,
+    ) -> Option<Cow<'a, IncanType>> {
+        let mut ty = Cow::Borrowed(root);
+        for field in fields {
+            ty = Cow::Owned(self.field_type(&ty, field?)?);
+        }
+        Some(ty)
+    }
+
+    /// Substitute the receiver layout's checked arguments into one authenticated field's declared type.
+    fn field_type(&self, owner: &IncanType, field: &CanonicalSymbolId) -> Option<IncanType> {
+        let mut owner = owner;
+        while let IncanType::Ref(inner) | IncanType::RefMut(inner) = owner {
+            owner = inner;
+        }
+        let (position, arguments) = match owner {
+            IncanType::Named(name) => (self.constructors.owners.get(name)?, &[][..]),
+            IncanType::Generic { base, args } => (self.constructors.generic_owners.get(base)?, args.as_slice()),
+            _ => return None,
+        };
+        let declaration = self.module.nominal_declarations.get(*position)?;
+        let slot = declaration
+            .field_identities
+            .iter()
+            .position(|identity| identity == field)?;
+        let ty = declaration.field_types.get(slot)?;
+        substitute(ty, &declaration.type_parameters, arguments).ok()
+    }
+}
+
+/// A checked stored-field step contributes its declaration identity to the receiver path.
+fn receiver_field(step: &PlaceElem) -> Option<&CanonicalSymbolId> {
+    match step {
+        PlaceElem::Field { canonical, .. } => canonical.as_ref(),
+        _ => None,
     }
 }
 
@@ -154,8 +219,21 @@ fn member_read(callee: &Callee, args: &[ArgumentElement]) -> Option<FrameMemberR
     };
     let receiver = match operand {
         Operand::Constant(Constant::TypeToken(ty)) => FrameMemberReceiver::Token(ty.clone()),
-        Operand::Place(read) if read.place.projection.is_empty() => {
-            FrameMemberReceiver::Local(read.place.local_id()?.index())
+        Operand::Place(read) => {
+            let local = read.place.local_id()?.index();
+            if read.place.projection.is_empty() {
+                FrameMemberReceiver::Local(local)
+            } else {
+                FrameMemberReceiver::Fields {
+                    local,
+                    path: read
+                        .place
+                        .projection
+                        .iter()
+                        .map(|step| receiver_field(step).cloned())
+                        .collect::<Option<_>>()?,
+                }
+            }
         }
         _ => return None,
     };
@@ -192,12 +270,13 @@ fn retain_member_call(
     body: &NominalFrame<'_>,
     callee: &Callee,
     args: &[ArgumentElement],
+    types: &MemberReceiverTypes<'_>,
     selected: &mut Vec<SelectedMember>,
 ) {
     if let Callee::Method(target) = callee
-        && let Some(first) = args.first()
+        && let Some(ArgumentElement::One(first)) = args.first()
     {
-        collect_member_target(body, target, first, selected);
+        collect_member_target(body, target, first, types, selected);
     }
 }
 
@@ -206,38 +285,29 @@ fn retain_member_call(
 fn collect_member_target(
     body: &NominalFrame<'_>,
     target: &MethodTarget,
-    argument: &ArgumentElement,
+    operand: &Operand,
+    types: &MemberReceiverTypes<'_>,
     selected: &mut Vec<SelectedMember>,
 ) {
-    let Some(receiver) = selected_receiver_type(body, argument) else {
-        return;
-    };
-    if let Some(identity) = &target.canonical {
+    if let Some(identity) = &target.canonical
+        && let Some(receiver) = selected_operand_type(body, operand, types)
+    {
         retain_member(identity, &receiver, selected);
     }
 }
 
-/// A checked local receiver or static type token; projected receivers grant no unproven owner.
-fn selected_receiver_type(body: &NominalFrame<'_>, argument: &ArgumentElement) -> Option<IncanType> {
-    match argument {
-        ArgumentElement::One(value) => selected_operand_type(body, value),
-        _ => None,
-    }
-}
-
-/// The type an operand proves: a type token's represented type or an unprojected local's checked type; other constants
-/// and projected places prove none.
-fn selected_operand_type(body: &NominalFrame<'_>, value: &Operand) -> Option<IncanType> {
+/// Read a type token, local or checked stored-field receiver without materializing its executable place.
+fn selected_operand_type<'a>(
+    body: &'a NominalFrame<'_>,
+    value: &'a Operand,
+    types: &MemberReceiverTypes<'_>,
+) -> Option<Cow<'a, IncanType>> {
     match value {
-        Operand::Constant(Constant::TypeToken(ty)) => Some(ty.clone()),
+        Operand::Constant(Constant::TypeToken(ty)) => Some(Cow::Borrowed(ty)),
         Operand::Constant(_) => None,
         Operand::Place(read) => {
-            if !read.place.projection.is_empty() {
-                return None;
-            }
-            read.place
-                .local_id()
-                .map(|local| body.local_type(local.index()).clone())
+            let root = body.local_type(read.place.local_id()?.index());
+            types.fields(root, read.place.projection.iter().map(receiver_field))
         }
     }
 }

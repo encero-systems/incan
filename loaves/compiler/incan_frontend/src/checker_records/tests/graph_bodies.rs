@@ -247,8 +247,16 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
     )?);
     let mut selected = select(record.clone())?;
     let mut retry = super::GraphBodyRecords::default();
-    retry.retain_current(vec![record.clone()]);
-    assert!(retry.checked_here(&owner.identity));
+    retry.retain_current(vec![crate::checker_records::CompletedGraphBody {
+        record: record.clone(),
+        method_reads: Vec::new(),
+    }]);
+    assert!(
+        retry
+            .current_method_reads(&owner.identity)
+            .ok_or("missing current owner")?
+            .is_empty()
+    );
     assert!(
         retry
             .get(&owner.identity)?
