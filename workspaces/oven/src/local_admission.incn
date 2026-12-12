@@ -15,7 +15,7 @@ name a copied file by its place in that directory, the file a user opens and edi
 """
 
 from std.fs import Path
-from git_pins import GitPins, LocalPin
+from git_pins import GitPins, LocalPin, lexical
 from git_store import GitStore
 from loaf_sources import LoafSelection, loaf_archive_entries, loaf_sources, named_documents, source_root_for
 from manifest_intent import ManifestSnapshot, decoded_manifest, intent_from_snapshot
@@ -144,3 +144,24 @@ pub def unselected_reads(diagnostics: str) -> Result[list[str], str]:
             selected = f"is not among the sources the facets of the local Loaf at {origin} select"
             lines.append(f"`{relative}` {selected}, so its admitted copy does not hold it")
     return Ok(lines)
+
+
+pub def require_admitted_reads(project: Path, paths: list[str]) -> Result[None, str]:
+    """
+    Refuse an observed Rust source outside an admitted copy, even when rustc managed to read it. The dependency
+    inventory is already available for freshness, so ordinary in-tree paths need no further filesystem observation.
+    """
+    prefix = project.0 + "/"
+    for path in paths:
+        if path.startswith(prefix) and "/../" not in path:
+            continue
+        if lexical(project, path).startswith(prefix):
+            continue
+        origin = GitStore.authored_path(project.0)?
+        if origin == project.0:
+            return Ok(None)
+        return Err(
+            f"`{path}` is outside the admitted copy of the local Loaf at {origin}. "
+            + "Use a relative path to a file selected by the Loaf's facets.",
+        )
+    return Ok(None)
