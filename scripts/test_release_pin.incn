@@ -12,12 +12,13 @@ from release_pin import (
     manifest_name,
     pinned_reference,
     pinned_revision,
+    pinned_seed_source,
     pinned_source_refusal,
     toolchain_source,
 )
 from release_programs import bundle_programs
 from release_signer import SIGNED_ASSETS
-from release_support import digest
+from release_support import digest, parse_release_options
 
 const TARGET: str = "x86_64-unknown-linux-gnu"
 const REVISION: str = "c6321260d575e1c965a7b5f0d224d421ba9b7a86"
@@ -127,6 +128,26 @@ def test_a_pin_names_its_manifest_by_digest_and_is_fetched_by_it() -> Result[Non
         Ok(_) => return Err("a pin by tag alone was taken")
         Err(reason) =>
             assert reason == f"{PIN_FILE} must pin {TARGET} by its manifest digest: {REPOSITORY}:latest", reason
+    return Ok(None)
+
+
+def test_from_source_options_select_the_pinned_seed_commit() -> Result[None, str]:
+    """Source builds default to the host pin and refuse an explicit commit that disagrees."""
+    reference = f"{REPOSITORY}:{REVISION}-{TARGET}@{DIGEST}"
+    pin = BuildToolchainPin(version="0.6.0-dev.14", references={str(TARGET): reference})
+    defaults = parse_release_options([REVISION, "out", "--prove-fixed-point"])?
+    assert pinned_seed_source(pin, TARGET, defaults.seed_source)? == REVISION
+    matching = parse_release_options([REVISION, "out", "--seed-source", REVISION])?
+    assert pinned_seed_source(pin, TARGET, matching.seed_source)? == REVISION
+    other = "0123456789012345678901234567890123456789"
+    mismatching = parse_release_options([REVISION, "out", "--seed-source", other])?
+    match pinned_seed_source(pin, TARGET, mismatching.seed_source):
+        Ok(_) => return Err("accepted a seed source that disagrees with the host pin")
+        Err(reason) => assert other in reason and REVISION in reason, reason
+    invalid = BuildToolchainPin(version="0.6.0-dev.14", references={str(TARGET): f"{REPOSITORY}:latest@{DIGEST}"})
+    match pinned_seed_source(invalid, TARGET, ""):
+        Ok(_) => return Err("accepted a host pin without a source commit")
+        Err(reason) => assert f"<commit>-{TARGET}" in reason, reason
     return Ok(None)
 
 

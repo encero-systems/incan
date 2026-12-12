@@ -73,8 +73,8 @@ pub model ReleaseOptions:
     """
     Caller-selected release source, output, retention, fixed-point proof, worker count, and per-command timeout.
 
-    `seed_source` names the commit the seed's installed native generation was built from; empty means the qualified
-    source still carries those sources unchanged. `seed_bridge` optionally names one direct child of the qualified
+    `seed_source` names the commit the seed's installed native generation was built from. Source builds resolve it
+    against the release commit's build-toolchain pin. `seed_bridge` optionally names one direct child of the qualified
     source used only while that seed builds release tools. `stamp_signer` selects the release workflow's first
     invocation, which stamps the signer into the shipped `incan`, packs, and leaves installed verification to the
     second; `verified_bundle` selects that second invocation, on the bundle the workflow signed in between. With

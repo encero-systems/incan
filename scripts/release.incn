@@ -109,7 +109,8 @@ from release_run import (
     require_release_step_at,
     timed_release_step_at,
 )
-from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST, adopt_pinned_bundle, require_pinned_source
+from build_toolchain_pin import PIN_FILE, read_pin
+from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST, adopt_pinned_bundle, pinned_seed_source, require_pinned_source
 from release_programs import bundle_programs
 from release_receipts import REFERENCE_ORIGIN, phase, refused, write_receipt
 from release_signer import adopt_signed_bundle, stamp_release_signer
@@ -414,6 +415,10 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
     if not seed_lsp.is_file():
         return Err(f"missing seed language server: {seed_lsp.0}")
     target = host_target()?
+    mut seed_source = ""
+    if options.verified_bundle == "":
+        pin = command_text("git", ["-C", root.0, "show", f"{options.source_sha}:{PIN_FILE}"])?
+        seed_source = pinned_seed_source(read_pin(pin)?, target, options.seed_source)?
     io_result(options.output.mkdir(true, false))?
     output = io_result(options.output.resolve())?
     paths = release_paths(output)
@@ -421,7 +426,7 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
     make_directory(paths.lane.joinpath("out"))?
     write(paths.output.joinpath("timings.tsv"), "")?
     trace = ReleaseTrace.open(paths.output.joinpath("trace"))?
-    run = ReleaseRun(
+    mut run = ReleaseRun(
         root=root,
         options=options,
         paths=paths,
@@ -432,6 +437,8 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
         started=Instant.now(),
         trace=trace,
     )
+    if seed_source != "":
+        run.options.seed_source = seed_source
     phase(run, "initializing")?
     return Ok(run)
 
@@ -600,10 +607,6 @@ def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
     context = native_context(run, run.seed_oven, run.seed_home)
     seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
     writer = archive_writer_plan(run.paths.source, seed_toolchain, run.target)?
-    if run.options.seed_source == "":
-        if writer is not None:
-            return Err("a seed whose registry closure lacks the archive writer's Loaves needs --seed-source")
-        return Ok(context)
     source = seed_tool_source(run)?
     if writer is not None:
         project_writerless_launcher(source)?
