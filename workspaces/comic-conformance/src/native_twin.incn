@@ -53,6 +53,7 @@ from column_read_data import case_budget, category
 from corpus import CorpusCase
 from encoding_test_support import backing
 from fixture_adapter import integer, logical, logical_items, metadata, record
+from row_read_data import row_budget
 from text_cases import case_context, corpus_document
 from error_text import binary_result, column_result, comic_text_result, crumb_result, json_result
 
@@ -571,21 +572,6 @@ def row_require_sealed(document: JsonValue) -> Result[bool, str]:
     if let Some(value) = document.get("require_sealed"):
         return json_result(value.expect_bool())
     return Ok(false)
-
-
-def row_budget(document: JsonValue) -> Result[Budget, str]:
-    """The row decoder's one allowance, tightened by the case's byte, element and depth limits."""
-    mut bytes = 16777216
-    mut elements = 1048576
-    mut depth = 128
-    if let Some(limits) = document.get("limits"):
-        if let Some(value) = limits.get("bytes"):
-            bytes = json_result(value.expect_int())?
-        if let Some(value) = limits.get("elements"):
-            elements = json_result(value.expect_int())?
-        if let Some(value) = limits.get("depth"):
-            depth = json_result(value.expect_int())?
-    return crumb_result(Budget.create(bytes=bytes, elements=elements, depth=depth))
 
 
 def envelope_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
