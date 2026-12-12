@@ -267,6 +267,19 @@ impl TypeChecker {
         }
     }
 
+    /// A shared probe can keep its native shape when the signature requires another type to implement
+    /// Rust's Borrow for that referent. Rustc still checks the substituted implementation and lifetimes.
+    pub(super) fn rust_parameter_is_borrow_probe(signature: &RustFunctionSig, display: &str) -> bool {
+        let Some((false, referent)) = Self::rust_display_borrow_kind(display) else {
+            return false;
+        };
+        signature.bounds.iter().any(|bound| {
+            matches!(bound.path.as_str(), "core::borrow::Borrow" | "std::borrow::Borrow")
+                && bound.type_arguments.len() == 1
+                && bound.type_arguments[0] == referent
+        })
+    }
+
     /// Return whether a lookup-style Rust method should preserve the probe argument's emitted shape.
     pub(super) fn rust_lookup_probe_boundary_match(&self, arg_ty: &ResolvedType, target_ty: &ResolvedType) -> bool {
         let ResolvedType::Ref(inner) = target_ty else {
@@ -376,18 +389,9 @@ impl TypeChecker {
         sig: &RustFunctionSig,
         args: &[CallArg],
         arg_types: &[ResolvedType],
-        preserves_lookup_arg_shape: bool,
         span: Span,
     ) -> ResolvedType {
-        self.validate_rust_method_call_with_expected(
-            callable_display,
-            sig,
-            args,
-            arg_types,
-            preserves_lookup_arg_shape,
-            span,
-            None,
-        )
+        self.validate_rust_method_call_with_expected(callable_display, sig, args, arg_types, span, None)
     }
 
     /// Validate a direct Rust function call (`rust::path::item(...)`) and record boundary coercions.

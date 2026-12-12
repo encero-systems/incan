@@ -23,7 +23,7 @@ use incan_worker_host_native::{
 
 use crate::frontend::UnitCompiled;
 
-mod console;
+pub(crate) mod console;
 
 /// Serve the requests the worker host admits until it retires.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {

@@ -1,21 +1,20 @@
 use super::is_box_carrier_path;
 use super::{ancestral_rust_display, ancestral_rust_path};
 
-/// Every spelling of `Box`, bare, absolute or through a crate's `alloc` re-export, must name the Box carrier, while
-/// other carriers and lookalike names such as `demo::Box` must not.
+/// The standard Box paths are fixed and a suffix alone cannot establish a foreign re-export's definition.
 #[test]
-fn box_carrier_paths_are_recognized_through_every_reexport() {
-    for spelling in [
-        "Box",
-        "std::boxed::Box",
-        "alloc::boxed::Box",
-        "prost::alloc::boxed::Box",
-        "carrier::alloc::boxed::Box",
-        "::std::boxed::Box",
-    ] {
+fn box_carrier_paths_require_the_standard_definition() {
+    for spelling in ["Box", "std::boxed::Box", "alloc::boxed::Box", "::std::boxed::Box"] {
         assert!(is_box_carrier_path(spelling), "{spelling} names the Box carrier");
     }
-    for other in ["Rc", "alloc::rc::Rc", "demo::Box", "std::boxed::BoxLike"] {
+    for other in [
+        "Rc",
+        "alloc::rc::Rc",
+        "demo::Box",
+        "std::boxed::BoxLike",
+        "prost::alloc::boxed::Box",
+        "carrier::std::boxed::Box",
+    ] {
         assert!(!is_box_carrier_path(other), "{other} is not the Box carrier");
     }
 }

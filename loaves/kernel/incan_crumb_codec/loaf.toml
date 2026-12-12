@@ -1,0 +1,17 @@
+[dependencies]
+icu-normalizer = { default-features = false, features = ["compiled_data"], loaf = "crates-io/icu_normalizer", version = "2.3" }
+serde_json = { loaf = "crates-io/serde_json", version = "1.0" }
+sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
+unicode-ident = { default-features = true, features = [], loaf = "crates-io/unicode-ident", version = "1" }
+
+[project]
+description = "Native Crumb encoders, row codec, and Unicode name rules"
+license = "Apache-2.0"
+name = "incan_crumb_codec"
+private = true
+version = "0.6.0-dev.15"
+
+[rust]
+edition = "2024"
+name = "incan_crumb_codec"
+type = "lib"
