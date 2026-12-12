@@ -1,0 +1,28 @@
+[project]
+name = "authority-launch"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[rust]
+type = "lib"
+edition = "2024"
+
+[tool.incan.authority]
+allow = ["host.fs.read:path=allowed"]
+
+[tool.incan.authority.environments.run]
+allow = ["host.fs.write:path=allowed", "host.clock.read", "host.random"]
+
+[tool.incan.authority.targets.aarch64-apple-darwin]
+allow = ["host.env.read:key=INCAN_AUTHORITY_TARGET"]
+
+[tool.incan.authority.targets.x86_64-apple-darwin]
+allow = ["host.env.read:key=INCAN_AUTHORITY_TARGET"]
+
+[tool.incan.authority.targets.aarch64-unknown-linux-gnu]
+allow = ["host.env.read:key=INCAN_AUTHORITY_TARGET"]
+
+[tool.incan.authority.targets.x86_64-unknown-linux-gnu]
+allow = ["host.env.read:key=INCAN_AUTHORITY_TARGET"]

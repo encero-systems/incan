@@ -6,6 +6,10 @@ Reads and writes are separate capabilities so a grant can allow one without the 
 
 pub capability read:
     description = "Read from the host filesystem"
+    scope:
+        path: str
 
 pub capability write:
     description = "Write to the host filesystem"
+    scope:
+        path: str

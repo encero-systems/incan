@@ -4,6 +4,7 @@ from std.io import IoError
 from std.primitives.environ import EnvironErrorKind
 from pub::facades import EnvironmentKind, observe_environment
 from pub::facades import EnvironError, read_value
+from std.runtime import CapabilityDenied
 from pub::facades import BinaryError, RelayedError, square_root, relayed_root
 from pub::facades.standard import RelayedError as NestedError, relayed_root as nested_root
 
@@ -19,7 +20,10 @@ pub def run_standard_reexports() -> None:
     assert nested_root(16.0) == 4.0
     match read_overloads():
         Ok(_) => pass
-        Err(error) =>
+        Err(EnvironError(error)) =>
+            println(error.message())
+            assert false
+        Err(CapabilityDenied(error)) =>
             println(error.message())
             assert false
     invalid: EnvironmentKind = EnvironErrorKind.InvalidKey
@@ -37,7 +41,7 @@ pub def run_standard_reexports() -> None:
     assert describe(BinaryError(kind="other", detail="constructed")) == "constructed"
 
 
-def read_overloads() -> Result[None, EnvironError]:
+def read_overloads() -> Result[None, Union[EnvironError, CapabilityDenied]]:
     """Close both generic arities through aliases without a direct get_as or TryFrom import."""
     key = "INCAN_BEHAVIOR_FIXTURE_UNSET_KEY"
     optional: Option[int] = read_value[int](key)?
