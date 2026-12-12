@@ -1,0 +1,13 @@
+pub def discard[F with Callable[(value: int) -> int]](_callback: F) -> Callable[(value: int) -> int]:
+    return (value) => value * 10
+
+
+pub class PublishedCounter:
+    pub value: int
+
+    @discard
+    pub def read(self, value: int) -> int:
+        return self.value + value
+
+    pub def bump(mut self) -> None:
+        self.value += 1

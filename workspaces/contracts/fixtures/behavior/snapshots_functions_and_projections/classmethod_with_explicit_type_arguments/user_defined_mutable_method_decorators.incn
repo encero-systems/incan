@@ -12,7 +12,7 @@ class Counter:
         return self.value
 
 
-def keep(func: (mut Counter, int) -> int) -> (mut Counter, int) -> int:
+def keep(func: Callable[(mut Counter, int) -> int]) -> Callable[(mut Counter, int) -> int]:
     println("decorating bump")
     return func
 

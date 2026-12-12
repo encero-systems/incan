@@ -1,6 +1,6 @@
 # Former case closure_parameters_from_their_context: closures written without parameter annotations take their parameter types from their context, an iterator adapter's or terminal's element, a fold's accumulator and a generic function's parameter once the other arguments fix it, and a generator's own map and filter call them in place
 
-def apply_twice[T](f: (T) -> T, value: T) -> T:
+def apply_twice[T](f: Callable[(T) -> T], value: T) -> T:
     return f(f(value))
 
 

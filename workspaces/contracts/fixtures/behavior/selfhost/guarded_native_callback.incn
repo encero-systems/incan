@@ -9,7 +9,7 @@ from rust::std::sync import Mutex
 from rust::std::collections import HashMap
 from rust::std::string import String as RustString
 
-type Callback = () -> str
+type Callback = Callable[() -> str]
 
 
 model Counter:
@@ -37,7 +37,7 @@ def borrowed_key(value: Borrowed[RustString]) -> Borrowed[RustString] from value
 
 def lookup() -> Callback:
     """Look up the exact pointer behind the metadata-selected Deref target."""
-    mut entries: HashMap[RustString, () -> str] = HashMap.new()
+    mut entries: HashMap[RustString, Callable[() -> str]] = HashMap.new()
     _ = entries.insert(RustString.from("key"), word)
     cell = Mutex.new(entries)
     mut guard = match cell.lock():

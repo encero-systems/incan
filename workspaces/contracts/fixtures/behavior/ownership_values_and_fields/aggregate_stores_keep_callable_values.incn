@@ -3,7 +3,7 @@
 #   row:8
 
 
-def store(callback: (int) -> int) -> list[tuple[str, (int) -> int]]:
+def store(callback: Callable[(int) -> int]) -> list[tuple[str, Callable[(int) -> int]]]:
     rows = [("row", callback)]
     alias = rows
     return alias

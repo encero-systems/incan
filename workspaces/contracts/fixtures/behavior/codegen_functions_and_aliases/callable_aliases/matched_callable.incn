@@ -4,7 +4,7 @@ from std.fs import Path
 
 
 model Request:
-    compile: Option[(Path) -> bool]
+    compile: Option[Callable[(Path) -> bool]]
 
 
 def evaluate(request: Request) -> bool:

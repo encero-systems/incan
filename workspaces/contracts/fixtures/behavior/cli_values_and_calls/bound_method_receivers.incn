@@ -1,0 +1,32 @@
+# behavior: method reads bind the receiver, keep its access mode, and release it after the last call (#3904, RFC 128)
+# expect-stdout:
+#   true
+#   5
+#   6
+#   6
+
+model Reader:
+    enabled: bool
+
+    def accepts(self, value: int) -> bool:
+        return self.enabled and value == 7
+
+
+def main() -> None:
+    reader = Reader(enabled=true)
+    predicate: Callable[(int) -> bool] = reader.accepts
+    println(predicate(7))
+
+    mut gauge = Gauge(value=3)
+    mut next = gauge.add
+    println(next(increment=2))
+    println(next(increment=1))
+    println(gauge.value)
+
+
+model Gauge:
+    value: int
+
+    def add(mut self, increment: int) -> int:
+        self.value += increment
+        return self.value

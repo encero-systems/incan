@@ -16,7 +16,7 @@ def grow(mut counter: Counter, by: int) -> int:
     return counter.value
 
 
-def apply(step: (mut Counter, int) -> int, mut counter: Counter) -> int:
+def apply(step: Callable[(mut Counter, int) -> int], mut counter: Counter) -> int:
     println(step(counter, 2))
     return step(counter, 3)
 

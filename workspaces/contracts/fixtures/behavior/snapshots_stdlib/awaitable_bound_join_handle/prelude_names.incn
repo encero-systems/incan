@@ -1,9 +1,7 @@
 from std.prelude import (
     Add,
     Bool,
-    Callable0,
-    Callable1,
-    Callable2,
+    Callable,
     Clone,
     Contains,
     Copy,
@@ -75,11 +73,11 @@ def indexed[T with (Index[int, str], IndexMut[int, str])](value: T) -> T:
     return value
 
 
-def called[A with Callable0[int], B with Callable1[int, int], C with Callable2[int, int, int]](a: A, b: B, c: C) -> int:
+def called[A with Callable[() -> int], B with Callable[(int) -> int], C with Callable[(int, int) -> int]](a: A, b: B, c: C) -> int:
     return c(b(a()), 1)
 
 
 pub def prelude_line() -> str:
-    """Adopt Add and Len through std.prelude and name every other trait it published in 0.5.1 as a bound."""
+    """Adopt Add and Len through std.prelude and name the other standard traits, including Callable, as bounds."""
     money = total(Money(cents=2), Money(cents=3))
     return f"prelude {money.cents} {size(Bag(items=[1, 2, 3]))}"

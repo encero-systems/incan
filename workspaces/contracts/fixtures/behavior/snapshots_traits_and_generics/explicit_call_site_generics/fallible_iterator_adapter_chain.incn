@@ -3,7 +3,7 @@
 trait FallibleStream[T with Clone, E]:
     def __next__(mut self) -> Result[Option[T], E]: ...
 
-    def map[U with Clone](self, f: (T) -> U) -> FallibleStream[U, E]:
+    def map[U with Clone](self, f: Callable[(T) -> U]) -> FallibleStream[U, E]:
         return MappedStream[T, E, Self, U](source=self, f=f)
 
     def collect(mut self) -> Result[list[T], E]:
@@ -17,13 +17,13 @@ trait FallibleStream[T with Clone, E]:
     def take(self, count: int) -> FallibleStream[T, E]:
         return self
 
-    def inspect(self, f: (T) -> None) -> FallibleStream[T, E]:
+    def inspect(self, f: Callable[(T) -> None]) -> FallibleStream[T, E]:
         return self
 
-    def inspect_err(self, f: (E) -> None) -> FallibleStream[T, E]:
+    def inspect_err(self, f: Callable[(E) -> None]) -> FallibleStream[T, E]:
         return self
 
-    def map_err[F with Clone](self, f: (E) -> F) -> FallibleStream[T, F]:
+    def map_err[F with Clone](self, f: Callable[(E) -> F]) -> FallibleStream[T, F]:
         return ErrorMappedStream[T, E, Self, F](source=self, f=f, item_marker=None)
 
 
@@ -41,7 +41,7 @@ model NumberStream with FallibleStream[int, str]:
 
 model MappedStream[T with Clone, E, Source with FallibleStream[T, E], Output with Clone] with FallibleStream[Output, E]:
     source: Source
-    f: (T) -> Output
+    f: Callable[(T) -> Output]
     error_marker: Option[E] = None
 
     def __next__(mut self) -> Result[Option[Output], E]:
@@ -55,7 +55,7 @@ model MappedStream[T with Clone, E, Source with FallibleStream[T, E], Output wit
 
 model ErrorMappedStream[T with Clone, E, Source with FallibleStream[T, E], MappedError] with FallibleStream[T, MappedError]:
     source: Source
-    f: (E) -> MappedError
+    f: Callable[(E) -> MappedError]
     item_marker: Option[T] = None
 
     def __next__(mut self) -> Result[Option[T], MappedError]:

@@ -256,7 +256,7 @@ Named functions are first-class values — you can pass them by name to other fu
 def double(x: int) -> int:
     return x * 2
 
-def apply(f: (int) -> int, x: int) -> int:
+def apply(f: Callable[(int) -> int], x: int) -> int:
     return f(x)
 
 result = apply(double, 5)   # → 10

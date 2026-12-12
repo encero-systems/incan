@@ -1,5 +1,5 @@
-# behavior: a closure that captures local values is refused at check time where a function type holds only a function or a closure that captures nothing: a list element, a field, a parameter its function keeps, a parameter of a callable value, and the return of a function with two returns
-# expect-diagnostic: INCAN-T0001
+# behavior: bare callable value annotations are refused in fields, parameters, return types, and containers (RFC 128)
+# expect-diagnostic: INCAN-T0147
 
 model Op:
     step: (int) -> int

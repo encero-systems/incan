@@ -6,7 +6,7 @@
 
 from rust::std::process import exit
 
-def empty[T](witness: () -> T) -> dict[int, T]:
+def empty[T](witness: Callable[() -> T]) -> dict[int, T]:
     """Return an empty collection specialized to the witness return type."""
     return {}
 

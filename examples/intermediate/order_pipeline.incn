@@ -22,7 +22,7 @@ def shout(quantity: int) -> str:
     return f"{quantity} UNITS"
 
 
-def render_all(handler: Callable[int, str]) -> None:
+def render_all(handler: Callable[(int) -> str]) -> None:
     """Render every quantity in the batch with whichever formatter the caller supplied."""
     for quantity in numbers():
         println(f"  {handler(quantity)}")
@@ -36,6 +36,6 @@ def main() -> None:
     println(f"unit price: {price}, opening count: {count}")
 
     # The same pipeline, two renderers, chosen at the call site.
-    handler: Callable[int, str] = label
+    handler: Callable[(int) -> str] = label
     render_all(handler)
     render_all(shout)

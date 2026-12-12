@@ -1,0 +1,8 @@
+# behavior: every Callable bound must name its signature
+# expect-diagnostic: INCAN-T0146
+
+from std.traits.callable import Callable
+
+
+def bad[F with Callable](callback: F) -> None:
+    pass

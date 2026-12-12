@@ -8,42 +8,42 @@ class Counter:
     pub name: str
 
 
-def apply(read: (int) -> int, value: int) -> int:
+def apply(read: Callable[(int) -> int], value: int) -> int:
     return read(value)
 
 
-def twice(read: (int) -> int, value: int) -> int:
+def twice(read: Callable[(int) -> int], value: int) -> int:
     return read(read(value))
 
 
-def apply_zero(read: () -> int) -> int:
+def apply_zero(read: Callable[() -> int]) -> int:
     """Call a closure while borrowing its captured places for this call."""
     return read()
 
 
 def total(amount: Borrowed[int], extra: int) -> int:
-    add: (int) -> int = (step) => amount + step
+    add: Callable[(int) -> int] = (step) => amount + step
     return apply(add, extra)
 
 
 def again(amount: Borrowed[int]) -> int:
-    add: (int) -> int = (step) => amount + step
+    add: Callable[(int) -> int] = (step) => amount + step
     first = apply(add, 3)
     return first + add(3)
 
 
 def nested(amount: Borrowed[int]) -> int:
-    add: (int) -> int = (step) => amount + step
+    add: Callable[(int) -> int] = (step) => amount + step
     return twice(add, 3)
 
 
 def passed_reference(counter: Borrowed[Counter]) -> int:
     """Lend a closure's non-Copy capture to a callee that only calls it."""
-    read: () -> int = () => len(counter.name)
+    read: Callable[() -> int] = () => len(counter.name)
     return apply_zero(read)
 
 
-def indirect(read: (int) -> int, value: Borrowed[int]) -> int:
+def indirect(read: Callable[(int) -> int], value: Borrowed[int]) -> int:
     return read(value)
 
 
@@ -54,5 +54,5 @@ pub def main() -> None:
     println(nested(amount))
     counter = Counter(value=1, name="abc")
     println(passed_reference(counter))
-    double: (int) -> int = (value) => value * 2
+    double: Callable[(int) -> int] = (value) => value * 2
     println(indirect(double, 5))

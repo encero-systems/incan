@@ -2,7 +2,7 @@
 # expect-diagnostic: INCAN-T0001
 
 model FieldFirst:
-    callback: () -> int
+    callback: Callable[() -> int]
 
     def callback(self) -> int:
         return 7
@@ -12,7 +12,7 @@ class MethodFirst:
     def callback(self) -> int:
         return 7
 
-    callback: () -> int
+    callback: Callable[() -> int]
 
 
 trait ProvidesCallback:
@@ -21,7 +21,7 @@ trait ProvidesCallback:
 
 
 model TraitMethod with ProvidesCallback:
-    callback: () -> int
+    callback: Callable[() -> int]
 
 
 model DerivedMethod:

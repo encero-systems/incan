@@ -1,0 +1,8 @@
+# behavior: a callable argument must be a function signature
+# expect-diagnostic: INCAN-T0146
+
+from std.traits.callable import Callable
+
+
+def bad[F with Callable[int]](callback: F) -> None:
+    pass

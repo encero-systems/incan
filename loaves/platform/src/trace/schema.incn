@@ -92,8 +92,8 @@ pub model WorkObserver:
     their destination, compatibility exports and flushing. Callbacks must not change the observed operation's result.
     """
 
-    pub start: Option[() -> Option[Clock]] = None
-    pub finish: Option[(Operation, str, Option[Clock], int) -> None] = None
+    pub start: Option[Callable[() -> Option[Clock]]] = None
+    pub finish: Option[Callable[(Operation, str, Option[Clock], int) -> None]] = None
 
     pub def begin(self) -> Option[Clock]:
         """Start only a fully configured observer; the empty observer allocates no observation state."""

@@ -1,0 +1,8 @@
+# behavior: a nominal binder requires a complete signature in place of a call marker
+# expect-diagnostic: INCAN-T0106
+
+from std.rust import Fn
+
+
+model Holder[F with Fn[int, int, int]]:
+    callback: F

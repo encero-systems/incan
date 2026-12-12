@@ -1,0 +1,37 @@
+# behavior: dictionary insertion and replacement retain mutable callback storage
+# expect-stdout:
+#   3
+#   6
+#   9
+
+from std.traits.callable import Callable
+
+
+model Counter with Callable[(int) -> int]:
+    total: int
+
+    def __call__(mut self, amount: int) -> int:
+        self.total += amount
+        return self.total
+
+
+model Bus:
+    handlers: dict[int, Callable[(int) -> int]]
+
+    def publish(mut self, key: int, amount: int) -> int:
+        return self.handlers[key](amount)
+
+    def add_counter(mut self, key: int) -> None:
+        self.handlers[key] = Counter(total=0)
+
+
+def triple(amount: int) -> int:
+    return amount * 3
+
+
+def main() -> None:
+    mut bus = Bus(handlers={1: triple})
+    bus.add_counter(0)
+    println(bus.publish(0, 3))
+    println(bus.publish(0, 3))
+    println(bus.publish(1, 3))

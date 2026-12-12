@@ -161,7 +161,7 @@ def selected_label(label: str) -> bool:
 
 def unrelated(item: Item) -> bool:
     values = [1, 2]
-    callback: (int) -> int = (value) => value + 1
+    callback: Callable[(int) -> int] = (value) => value + 1
     outcome: Result[int, str] = Ok(callback(values[0]))
     match outcome:
         Ok(_) => pass
@@ -181,12 +181,12 @@ def is_table_callback(item: Item) -> bool:
     return item.is_table()
 
 
-pub def callback() -> (Item) -> bool:
+pub def callback() -> Callable[(Item) -> bool]:
     return is_table_callback
 
 
 pub trait Factory:
-    def callback(self) -> (Item) -> bool:
+    def callback(self) -> Callable[(Item) -> bool]:
         return is_table_callback
 
 

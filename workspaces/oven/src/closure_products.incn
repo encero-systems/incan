@@ -37,7 +37,8 @@ pub def borrowed_products(built: BuiltUnit, unit: str, name: str, hash: str) -> 
 
 
 pub def native_products(
-    built: BuiltUnit, qualified_name: str, store: Path, rustc: str, identify: (str, str) -> Result[Tuple[str, str], str],
+    built: BuiltUnit, qualified_name: str, store: Path, rustc: str,
+    identify: Callable[(str, str) -> Result[Tuple[str, str], str]],
 ) -> Result[NativeProducts, str]:
     """Join the exact bound library view to its finished producer metadata and companion payloads."""
     directory = Path(built.directory)

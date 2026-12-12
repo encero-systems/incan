@@ -9,7 +9,7 @@ class Box:
         return f"{value}"
 
 
-def traced(func: (Box, int) -> str) -> (Box, int) -> str:
+def traced(func: Callable[(Box, int) -> str]) -> Callable[(Box, int) -> str]:
     println(func(Box(value=0), 0))
     return func
 

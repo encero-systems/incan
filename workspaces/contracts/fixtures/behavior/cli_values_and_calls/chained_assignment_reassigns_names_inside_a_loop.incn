@@ -74,7 +74,7 @@ def from_closure() -> None:
     println(f"{len(a)} {len(b.unwrap())}")
 
 
-def from_parameter(dict: () -> dict[str, int]) -> None:
+def from_parameter(dict: Callable[() -> dict[str, int]]) -> None:
     mut a: dict[str, int] = {}
     mut b: Option[dict[str, int]] = None
     a = b = dict()

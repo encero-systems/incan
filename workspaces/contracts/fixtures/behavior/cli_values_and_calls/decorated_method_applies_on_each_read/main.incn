@@ -1,0 +1,33 @@
+# behavior: A generic decorator wraps each bound method read, including reads of a declaring class from another module.
+# expect-stdout:
+#   decorate
+#   8
+#   10
+#   decorate
+#   11
+#   decorate
+#   24
+#   decorate
+#   27
+
+from helpers import PublishedInvoices, timed
+
+
+class Invoices:
+    pub total: int
+
+    @timed
+    pub def send(self, value: int) -> int:
+        return self.total + value
+
+
+def main() -> None:
+    invoices = Invoices(total=4)
+    send = invoices.send
+    println(send(value=3))
+    println(send(value=5))
+    println(invoices.send(value=6))
+    published = PublishedInvoices(total=20)
+    held = published.send
+    println(held(value=3))
+    println(published.send(value=6))

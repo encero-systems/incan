@@ -1,0 +1,27 @@
+# behavior: callable value annotations identify the signature to wrap, including an alias or nested element
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   INCAN-T0147
+#   Callable[(int) -> str]
+#   Callable[() -> float]
+#   Callable[(bool) -> int]
+#   Callable[(str) -> bool]
+#   Callable[(float) -> int]
+#   Callable[async (int) -> bool]
+
+type Mapper = (int) -> str
+
+
+model Callbacks:
+    run: (bool) -> int
+    validators: list[(str) -> bool]
+
+
+def build(callback: (float) -> int) -> () -> float:
+    return () => 1.0
+
+
+def accept_async(callback: async (int) -> bool) -> None:
+    pass
