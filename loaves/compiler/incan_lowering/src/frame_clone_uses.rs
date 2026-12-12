@@ -198,7 +198,7 @@ fn can_own_nominal(body: &Body, slot: usize) -> bool {
     body.locals.get(slot).is_some_and(|local| {
         matches!(
             &local.ty,
-            IncanType::Named(_) | IncanType::TypeVar(_) | IncanType::Generic { .. }
+            IncanType::Named(_) | IncanType::TypeVar(_) | IncanType::Generic { .. } | IncanType::SelfType
         )
     })
 }
