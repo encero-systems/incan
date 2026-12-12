@@ -1,0 +1,11 @@
+"""Use the compiled Data Loaf's integer GCD on varied inputs in a loop."""
+
+import std.math
+
+
+pub def main() -> None:
+    """Print the sum of alternating GCDs of six and twelve."""
+    mut total = 0
+    for value in range(1, 7):
+        total += math.gcd(value * 6, 12)
+    println(total)
