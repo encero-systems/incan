@@ -1,7 +1,7 @@
 """The pin is read and printed only as canonical COMIC, whose host lines are exactly what the install action matches."""
 
 from build_toolchain_pin import PIN_FILE, PIN_TARGETS, BuildToolchainPin, pin_text, read_pin, target_field
-from check_support import compile_pattern, read, repository_root
+from check_support import compile_pattern, read, repository_from_working_directory
 
 const ACTION: str = ".github/actions/install-build-toolchain/action.yml"
 # The install action's bootstrap match, as its step spells it in bash.
@@ -41,7 +41,7 @@ def test_each_host_prints_as_the_one_line_the_install_action_matches() -> Result
     2. For each host, exactly one printed line matches, and its capture is that host's reference.
     """
     # 1. The action and this test share one pattern.
-    action = read(repository_root()?.joinpath(ACTION))?
+    action = read(repository_from_working_directory()?.joinpath(ACTION))?
     assert BOOTSTRAP_PATTERN in action, f"{ACTION} no longer spells the pin pattern this test checks"
     # 2. One line per host.
     pin = sample_pin()
@@ -61,7 +61,7 @@ def test_each_host_prints_as_the_one_line_the_install_action_matches() -> Result
 
 def test_the_checked_in_pin_is_canonical_and_names_every_host() -> Result[None, str]:
     """The repository's pin reads through the standard library, names every host and prints back byte for byte."""
-    text = read(repository_root()?.joinpath(PIN_FILE))?
+    text = read(repository_from_working_directory()?.joinpath(PIN_FILE))?
     pin = read_pin(text)?
     for target in PIN_TARGETS:
         reference = pin.reference(target)?

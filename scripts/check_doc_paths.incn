@@ -4,7 +4,9 @@ from rust::std::env import args
 from rust::std::process import exit
 from rust::std::string import String as RustString
 from std.fs import Path
-from check_support import compile_pattern, filesystem_error, read, repository_root, source_lines, write_stderr
+from check_support import (
+    compile_pattern, filesystem_error, read, repository_from_working_directory, source_lines, write_stderr,
+)
 
 const USAGE: str = "usage: incan run scripts/check_doc_paths.incn -- [-h] [--root ROOT] [--allow ALLOW] [--list]"
 const HELP: str = """
@@ -21,7 +23,7 @@ options:
 
 model Options:
     """The repository, optional exception file and mention-listing flag."""
-    root: Path
+    root: Option[Path] = None
     allow: str = ""
     list: bool = False
 
@@ -64,7 +66,9 @@ def run() -> Result[int, str]:
     # 1. Read options and fail closed on malformed exceptions.
     arguments: list[str] = [argument for argument in args()]
     options = command_options(arguments[1:])
-    root = options.root.resolve().map_err(filesystem_error)?
+    root = match options.root:
+        Some(selected) => selected.resolve().map_err(filesystem_error)?
+        None => repository_from_working_directory()?
     mut allow_path = root.joinpath("scripts/check_doc_paths.allow")
     if options.allow != "":
         allow_path = Path(options.allow)
@@ -113,7 +117,7 @@ def command_options(arguments: list[str]) -> Options:
 
 def parse_options(arguments: list[str]) -> Result[Options, str]:
     """Read the existing --root, --allow and --list options."""
-    mut options = Options(root=repository_root()?)
+    mut options = Options()
     mut index = 0
     while index < len(arguments):
         argument = arguments[index]
@@ -127,11 +131,11 @@ def parse_options(arguments: list[str]) -> Result[Options, str]:
             if index >= len(arguments):
                 return Err(f"argument {argument}: expected one argument")
             if argument == "--root":
-                options.root = Path(arguments[index])
+                options.root = Some(Path(arguments[index]))
             else:
                 options.allow = arguments[index]
         elif argument.startswith("--root="):
-            options.root = Path(argument[len("--root="):])
+            options.root = Some(Path(argument[len("--root="):]))
         elif argument.startswith("--allow="):
             options.allow = argument[len("--allow="):]
         else:

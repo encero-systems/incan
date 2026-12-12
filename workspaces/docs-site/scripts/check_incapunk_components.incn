@@ -109,9 +109,7 @@ def object_key_order(source: str, member: str) -> Result[list[str], str]:
         character = source[index]
         if character == "\"":
             end = string_end(source, index)
-            mut next = end
-            while next < len(source) and source[next].strip() == "":
-                next += 1
+            next = next_nonspace(source, end)
             if next < len(source) and source[next] == ":":
                 key = json_result(parse(source[index:end]))?.as_str().unwrap_or("")
                 if depth == 1 and key == member:
@@ -131,6 +129,14 @@ def object_key_order(source: str, member: str) -> Result[list[str], str]:
             depth -= 1
         index += 1
     return Ok(keys)
+
+
+def next_nonspace(source: str, start: int) -> int:
+    """Find the following non-whitespace character, or the end of the source."""
+    for index in range(start, len(source)):
+        if source[index].strip() != "":
+            return index
+    return len(source)
 
 
 def string_end(source: str, start: int) -> int:

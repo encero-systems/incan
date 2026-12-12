@@ -27,9 +27,10 @@ from verify_installation import (
     verification_phase_names,
     verification_phase_plans,
 )
-from check_support import io_result, make_directory, repository_root, write
+from check_support import io_result, make_directory, repository_from_working_directory, write
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
 from release_helpers import command_text
+from release_script_prerequisites import DISPATCH_FIXTURE_RUST
 from rust_std_dispatch import build_rust_std_dispatch, require_rust_std_dispatch
 
 const BASELINE: str = "behavior/a/a\n"
@@ -45,7 +46,7 @@ def test_relocated_oven_gate_reads_the_assigned_checkout() -> Result[None, str]:
     write(checkout.joinpath("AGENTS.md"), "")?
     write(checkout.joinpath("scripts/check_support.incn"), "")?
 
-    source = repository_root()?.joinpath("scripts/oven_tests.incn")
+    source = repository_from_working_directory()?.joinpath("scripts/oven_tests.incn")
     binaries = scratch.joinpath("bin")
     _ = command_text(get_or("INCAN", "incan"), ["build", source.0, binaries.0])?
     gate = binaries.joinpath("incan_release_scripts")
@@ -66,7 +67,7 @@ def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Resu
         return Ok(None)
     temporary = io_result(TemporaryDirectory.try_new())?
     toolchain = temporary.path()
-    sysroot = Path(command_text("rustup", ["run", "1.98.0", "rustc", "--print", "sysroot"])?.strip())
+    sysroot = Path(command_text("rustup", ["run", DISPATCH_FIXTURE_RUST, "rustc", "--print", "sysroot"])?.strip())
     write(toolchain.joinpath("toolchain.json"), "{\"sysroot\":\"sysroot\"}\n")?
     io_result(toolchain.joinpath("sysroot").symlink_to(sysroot))?
     member = darwin_std_member(sysroot.0)?
@@ -75,7 +76,7 @@ def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Resu
     match require_rust_std_dispatch(toolchain):
         Ok(_) => return Err("installed verification accepted the stock Darwin Rust standard library")
         Err(reason) => assert "missing Mach-O section __incan_alloc" in reason, reason
-    build_rust_std_dispatch(repository_root()?, toolchain)?
+    build_rust_std_dispatch(repository_from_working_directory()?, toolchain)?
     selected = toolchain.joinpath("installed-rust").joinpath(member)
     make_directory(selected.parent())?
     _ = io_result(asset.copy(selected, true, true))?
@@ -106,7 +107,9 @@ def test_the_language_server_contract_runs_once_inside_the_installed_census() ->
     names = verification_phase_names(2)
     assert "lsp" not in names
     assert "census" in names
-    assert names == ["relocation", "oven", "rust-facets", "driver-integration", "census", "memory"]
+    assert names == [
+        "relocation", "oven", "rust-facets", "driver-integration", "census", "memory", "release-script-tests",
+    ]
     return Ok(None)
 
 
@@ -191,6 +194,10 @@ def test_installed_gates_share_the_home_until_memory_measurement() -> Result[Non
     io_result(cause.write_bytes(mixed_endings.encode("utf-8")))?
     assert installed_verification_failure(run, failures) == aggregate + "\n" + mixed_endings
     assert installed_verification_failure(run, ["oven"]) == "installed verification phase failures: oven"
+    script_log = run.joinpath("phase-release-script-tests.log")
+    assert installed_verification_failure(run, ["release-script-tests"]) == (
+        f"installed verification phase failures: release-script-tests\nRelease-script test phase log: {script_log.0}"
+    )
     phase_log = run.joinpath("phase-census.log")
     fallback = aggregate + f"\nCensus phase log: {phase_log.0}"
     io_result(cause.write_bytes(b"\xff"))?

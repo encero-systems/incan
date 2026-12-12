@@ -5,7 +5,7 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_std_reexports import check, defined_functions, reexports
-from check_support import filesystem_error, read, repository_root
+from check_support import filesystem_error, read, repository_from_working_directory
 from check_test_support import write
 
 
@@ -91,7 +91,7 @@ def package() -> Result[TemporaryDirectory, str]:
 
 def require_structural_inventory() -> Result[None, str]:
     """The inventory distinguishes late imports, standalone docstrings and string expressions."""
-    repository = repository_root()?
+    repository = repository_from_working_directory()?
     temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     guide = read(repository.joinpath(".agents/anti-patterns.md"))?
