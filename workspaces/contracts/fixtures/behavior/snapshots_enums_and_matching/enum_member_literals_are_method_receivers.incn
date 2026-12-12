@@ -9,6 +9,9 @@ pub enum Mode(str):
     pub def shown(self) -> str:
         return self.value()
 
+    pub def labeled(self, prefix: str) -> str:
+        return prefix + self.shown()
+
     pub def active() -> Self:
         return Mode.On
 
@@ -42,6 +45,7 @@ enum Message:
 def main() -> None:
     println(Mode.On.shown())
     assert Mode.active().shown() == "on"
+    assert Mode.Off.labeled(prefix=Mode.On.shown()) == "onoff"
     mode = Mode.On
     assert mode.shown() == "on"
 
