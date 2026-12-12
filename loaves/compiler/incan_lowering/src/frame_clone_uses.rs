@@ -346,9 +346,6 @@ pub(crate) fn declare_clone(
     };
     let referent = clone_referent_type(&storage);
     let native = referent.as_ref().unwrap_or(&storage);
-    if call.projection.is_empty() && !matches!(native, PlanType::Model(..)) {
-        return Ok(None);
-    }
     let local_nominal = match native {
         PlanType::Model(..) => true,
         PlanType::Enum(index, _) => {

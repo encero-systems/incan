@@ -274,7 +274,8 @@ fn declare_direct_operand(
     let payload = boundary_payload_type(&source, expected, intrinsics);
     let expected = payload.as_ref().unwrap_or(expected);
     if matches!(expected, PlanType::Model(..) | PlanType::Enum(..))
-        && ((clone && source == *expected)
+        && ((clone
+            && (source == *expected || crate::carrier_operands::converts_carrier(&source, expected, intrinsics)))
             || crate::explicit_arguments::reference_contract(&source).is_ok_and(|(referent, _)| &referent == expected))
     {
         if let Some(kind) =

@@ -2,8 +2,8 @@
 
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{
-    Carrier, Constant, FieldProjection, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind,
-    SourceSpan, TerminatorKind, TupleElement, assign as plan_assign, carrier_position, place as plan_place,
+    Carrier, Constant, EnumDeclaration, FieldProjection, ListLeaf, Operand, OperandKind, Place, PlanType, Projection,
+    RvalueKind, SourceSpan, TerminatorKind, TupleElement, assign as plan_assign, carrier_position, place as plan_place,
     tuple_element_type,
 };
 use incan_semantics_core::body_ir::{Operand as SourceOperand, OwnershipFact, Pattern};
@@ -178,7 +178,7 @@ pub fn boundary_plan_operand(
         }
         _ => {}
     }
-    if converted_carrier(builder, &source, target) {
+    if converts_carrier(&source, target, &builder.intrinsics) {
         return converted_carrier_operand(builder, value, &source, target, span);
     }
     match target {
@@ -311,19 +311,20 @@ fn copied_native_scalar_referent(
 
 /// Whether checked Option/Result payload carriers convert without changing the active variant; exact Option payloads
 /// stay on the wrapping boundary.
-fn converted_carrier(builder: &Builder, source: &PlanType, target: &PlanType) -> bool {
+pub(crate) fn converts_carrier(source: &PlanType, target: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
     if source == target {
         return false;
     }
     let (PlanType::Enum(source_owner, _), PlanType::Enum(target_owner, _)) = (source, target) else {
         return false;
     };
-    let enums = plan_index(builder.enums().len());
-    if *source_owner < enums || *target_owner < enums {
+    let [Some(before), Some(after)] = [source_owner, target_owner].map(|owner| {
+        incan_mir_plan_native::is_carrier_index(*owner)
+            .then(|| table_position(carrier_position(*owner)))
+            .and_then(|position| intrinsics.get(position))
+    }) else {
         return false;
-    }
-    let before = &builder.intrinsics[table_position(carrier_position(*source_owner))];
-    let after = &builder.intrinsics[table_position(carrier_position(*target_owner))];
+    };
     if before.carrier == Carrier::Declared || before.carrier != after.carrier {
         return false;
     }
@@ -332,7 +333,7 @@ fn converted_carrier(builder: &Builder, source: &PlanType, target: &PlanType) ->
 }
 
 /// Convert checked Option/Result payload carriers without changing the active variant or duplicating owners; exact
-/// Option payloads stay on the wrapping boundary. `converted_carrier` has already selected the conversion.
+/// Option payloads stay on the wrapping boundary. `converts_carrier` has already selected the conversion.
 fn converted_carrier_operand(
     builder: &mut Builder,
     value: Operand,
