@@ -9,12 +9,13 @@ from std.environ import get_or
 from std.fs import Path
 from archive_decompression import plain_archive
 from bakery_views import FILE_VIEW_SUFFIX
-from files import make_directory, write as write_file
+from files import make_directory, read, write as write_file
 from freshness_fixtures import make_executable, write
 from home_paths import TOOLCHAIN
+from observation import observe, observed_metadata
 from rust_target import decoded
 from scratch import scratch_directory
-from toolchain_archive import archive, install_toolchain, require_readable_packed_graphs, stage_loaves
+from toolchain_archive import archive, install_toolchain, require_readable_packed_graphs, run_command, stage_loaves
 from toolchain import load_toolchain, load_toolchain_at, prepare_installation
 from unit_publication import record_path, record_payload
 from pub::incan_platform.error_text import io_result
@@ -110,6 +111,7 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     loaves = scratch.path().joinpath("loaves")
     member = loaves.joinpath("fixture/debug/libfixture.rlib")
     write(member, "alpha\n")?
+    record_payload(member, "fixture producer")?
     write(Path(member.0 + FILE_VIEW_SUFFIX), "local receipt")?
     stage_loaves(loaves, stage)?
     staged_member = stage.joinpath("loaves/fixture/debug/libfixture.rlib")
@@ -144,6 +146,60 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     assert not failed.exists()
     assert [entry.name() for entry in io_result(failed.parent().iterdir())?] == []
     return Ok(None)
+
+
+pub def test_a_pack_shares_equal_published_payloads_without_replacing_producer_files() -> Result[None, str]:
+    """Transport one graph payload at both profile paths while preserving the proof and producer of each path."""
+    temporary = scratch_directory()?
+    scratch = temporary.path()
+    loaves = scratch.joinpath("loaves")
+    # A long package name exercises POSIX link targets that do not fit the tar header's link field.
+    package = "fixture_with_a_package_name_that_requires_a_pax_link_path_in_the_archive"
+    name = f"{package}.incngraph"
+    debug = loaves.joinpath(package).joinpath("debug").joinpath(name)
+    release = loaves.joinpath(package).joinpath("release").joinpath(name)
+    for profile, graph in [("debug", debug), ("release", release)]:
+        write(graph, "one shared graph")?
+        record_payload(graph, profile)?
+        different = graph.parent().joinpath("other.incnbody")
+        write(different, profile)?
+        record_payload(different, "one producer identity")?
+    before_debug = observe(debug)?.stamp
+    before_release = observe(release)?.stamp
+    first = pack_fixture(scratch, loaves, "first")?
+    second = pack_fixture(scratch, loaves, "second")?
+    assert io_result(first.read_bytes())? == io_result(second.read_bytes())?, "repacking changed the archive bytes"
+    installed = scratch.joinpath("unpacked")
+    make_directory(installed)?
+    run_command("tar", ["-xf", first.0, "-C", installed.0])?
+    left = installed.joinpath(f"loaves/{package}/debug/{name}")
+    right = installed.joinpath(f"loaves/{package}/release/{name}")
+    assert read(left)? == "one shared graph" and read(right)? == "one shared graph", "the shared graph did not unpack"
+    left_info = observed_metadata(left)?
+    assert left_info.inode == observed_metadata(right)?.inode, "the unpacked profiles did not share the graph inode"
+    assert left_info.mode & 146 == 0, "the shared inode was writable"
+    assert left_info.modified_ns > 0, "the archived graph has no usable modification time"
+    assert observed_metadata(left.parent())?.modified_ns > 0, "the archived directory has no usable modification time"
+    assert read(record_path(left))?.contains("\"debug\""), "the debug producer record was lost"
+    assert read(record_path(right))?.contains("\"release\""), "the release producer record was lost"
+    assert read(left.parent().joinpath("other.incnbody"))? == "debug", "the debug-only bytes changed"
+    assert read(right.parent().joinpath("other.incnbody"))? == "release", "the release-only bytes changed"
+    assert observe(debug)?.stamp == before_debug, "packing changed the debug producer's file generation"
+    assert observe(release)?.stamp == before_release, "packing changed the release producer's file generation"
+    write(release, "replaced after publication")?
+    match stage_loaves(loaves, scratch.joinpath("changed")):
+        Ok(_) => return Err("a changed payload was packed under an obsolete publication")
+        Err(reason) => assert "packing requires a current payload publication" in reason, reason
+    return Ok(None)
+
+
+def pack_fixture(scratch: Path, loaves: Path, name: str) -> Result[Path, str]:
+    """Stage and pack the fixture using a new stage on each pass."""
+    stage = scratch.joinpath(name)
+    output = scratch.joinpath(f"{name}.tar")
+    payloads = stage_loaves(loaves, stage)?
+    archive(stage, output, payloads)?
+    return Ok(output)
 
 
 pub def test_install_checks_rust_prerequisites_before_staging() -> Result[None, str]:
