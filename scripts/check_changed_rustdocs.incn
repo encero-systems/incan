@@ -3,7 +3,7 @@
 from rust::std::env import args, var
 from rust::std::process import exit
 from std.fs import Path
-from check_support import compile_pattern, git, read, repository_root, source_lines, write_stderr
+from check_support import compile_pattern, git, read, repository_from_working_directory, source_lines, write_stderr
 
 const USAGE: str = "usage: incan run scripts/check_changed_rustdocs.incn -- [-h] [--base BASE]"
 const HELP: str = """
@@ -39,8 +39,8 @@ def main() -> Result[None, str]:
     """
     # 1. Read the selected comparison.
     arguments: list[str] = [argument for argument in args()]
-    root = repository_root()?
     base = command_base(arguments[1:])
+    root = repository_from_working_directory()?
     files = changed_files(root, base)?
 
     # 2. Collect documentation findings in Git's file order.
