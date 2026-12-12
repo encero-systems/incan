@@ -50,7 +50,7 @@ impl TypeChecker {
             }
             Expr::Index(base, index) => self.check_index(base, index, expr.span),
             Expr::Slice(base, slice) => self.check_slice(base, slice, expr.span),
-            Expr::Field(base, field) => self.check_field(base, field, expr.span),
+            Expr::Field(base, field) => self.check_field(base, field, expr.span, None),
             Expr::MethodCall(base, method, type_args, args) => {
                 let errors_before = self.errors.len();
                 let ty = self.check_method_call(base, method, type_args, args, expr.span);
@@ -276,6 +276,12 @@ impl TypeChecker {
             (Expr::MethodCall(base, method, type_args, args), Some(expected_ty)) => {
                 let namespace_positions = self.enter_namespace_positions(expr);
                 let ty = self.check_method_call_with_contextual_facts(expr, base, method, type_args, args, expected_ty);
+                self.leave_namespace_positions(namespace_positions);
+                ty
+            }
+            (Expr::Field(base, field), Some(expected_ty @ ResolvedType::Generic(..))) => {
+                let namespace_positions = self.enter_namespace_positions(expr);
+                let ty = self.check_field(base, field, expr.span, Some(expected_ty));
                 self.leave_namespace_positions(namespace_positions);
                 ty
             }

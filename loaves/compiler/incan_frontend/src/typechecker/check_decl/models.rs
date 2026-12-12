@@ -6,11 +6,13 @@ use super::{
     Spanned, Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, UNION_TYPE_NAME, Visibility, collection_type_id,
     derives, errors, substitute_resolved_type, type_param_subst_map,
 };
+use incan_lang::lang::magic_methods::{self, MagicMethodId};
 
 impl TypeChecker {
     /// Validate a model declaration and defaults, returning its exact lexical inputs before member checking begins.
     pub(super) fn prepare_model_declaration(&mut self, model: &ModelDecl) -> (crate::symbols::PreparedScope, bool) {
         self.symbols.enter_scope(ScopeKind::Model);
+        self.require_shape_for_written_walk(model);
 
         // ---- Declared derives ----
         self.validate_decorators_rejecting_user_defined(&model.decorators, "model");
@@ -109,6 +111,21 @@ impl TypeChecker {
 
         self.current_type_param_bound_details.pop();
         (self.symbols.suspend_scope(), has_validate)
+    }
+
+    /// Require an authored model walk to describe the same stored representation through its own shape hook.
+    fn require_shape_for_written_walk(&mut self, model: &ModelDecl) {
+        let walk = magic_methods::as_str(MagicMethodId::Walk);
+        let shape = magic_methods::as_str(MagicMethodId::Shape);
+        let Some(method) = model.methods.iter().find(|method| method.node.name == walk) else {
+            return;
+        };
+        if model.methods.iter().all(|method| method.node.name != shape) {
+            self.errors.push(CompileError::type_error(
+                format!("Model '{}' writes '{walk}' and must also write '{shape}'", model.name),
+                method.span,
+            ));
+        }
     }
 
     /// Check model members only after its declaration producer has returned final field and default inputs. Keep

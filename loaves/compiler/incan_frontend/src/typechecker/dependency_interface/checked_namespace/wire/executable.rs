@@ -30,9 +30,9 @@ use incan_semantics_core::body_ir::{
     GlobalWritePolicy, HelperOp, ImplementedTrait, IsInstanceRvalue, IsInstanceTarget, IterProtocol,
     LinkedStaticAccessors, LinkedStaticGuardAccessors, LoafCallable, LoafTraitCall, LocalCallableTarget, LocalDecl,
     LocalId, LocalOrigin, MatchArm, MethodPartialDefaults, MethodTarget, NamedCallableTarget, NativeCallableParameter,
-    NativeClosureStorage, NativeUnionDeclaration, NewtypeDeserialize, NewtypeStringConversion, NominalDeclaration,
-    NominalPatternTarget, NumericNewtypeConstant, Operand, OwnershipFact, PanicFact, PanicReason, Pattern,
-    PatternBinding, Place, PlaceElem, PlaceOperand, PlaceRoot, PrimitiveTraitAdapter, ProviderActivation,
+    NativeClosureStorage, NativeUnionDeclaration, NewtypeDeserialize, NewtypePredicate, NewtypeStringConversion,
+    NominalDeclaration, NominalPatternTarget, NumericNewtypeConstant, Operand, OwnershipFact, PanicFact, PanicReason,
+    Pattern, PatternBinding, Place, PlaceElem, PlaceOperand, PlaceRoot, PrimitiveTraitAdapter, ProviderActivation,
     ProviderActivationState, ProviderOperationInput, ProviderOperationPlan, RaceArm, ReflectionOperation,
     ResultVariant, ResultVariantKind, ReturnedView, Rvalue, ScopeId, ScopeInfo, SpreadElement, SpreadKind, Statement,
     StatementKind, StaticDeclaration, StaticInitializer, StringConversionContract, StringConversionSelection,
@@ -40,7 +40,7 @@ use incan_semantics_core::body_ir::{
     TypeAliasDeclaration, TypeMetadataOperation, TypeMetadataTarget, TypedNumericConstant, UnOp, UnsafeAcknowledgment,
     ValidatedConstructor, ValueEnumBacking, ValueEnumDeclaration, ValueEnumVariantDeclaration, ValueEnumVariantTarget,
 };
-use incan_semantics_core::record_identity::RecordPackageIdentity;
+use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence, RecordPackageIdentity};
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeKind};
 
 /// Implement [`Project`] for a model that persists only some of its fields: the listed fields travel under their

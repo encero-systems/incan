@@ -315,9 +315,10 @@ pub enum PlanType {
     RawPointer(bool, Vec<PlanType>),
     /// A class field that reaches its own class by value is stored on the heap: exactly one owned referent.
     Boxed(Vec<PlanType>),
-    /// Canonical source-trait identity admitted only as a `TypeToken`'s represented type. This remains last so older
-    /// serialized plan discriminants keep their existing values.
+    /// Canonical source-trait identity admitted only as a `TypeToken`'s represented type.
     Trait(SharedPlanValue<CanonicalSymbolId>),
+    /// A body-local standard hash iterator lending one value or a key and value from its owner.
+    HashedIterator(Vec<PlanType>),
 }
 
 /// Recover one admitted leaf's exact representation for lowering and adapter consumers.
@@ -428,6 +429,17 @@ fn reference_type(mutable: bool, referent: &[PlanType]) -> PlanType {
             PlanType::String => return PlanType::StringRef,
             PlanType::Enum(owner, name) if mutable => return PlanType::EnumMutRef(*owner, name.clone()),
             PlanType::Enum(owner, name) => return PlanType::EnumRef(*owner, name.clone()),
+            PlanType::List(leaf, depth) if mutable => return PlanType::ListMutRef(leaf.clone(), *depth),
+            PlanType::List(leaf, depth) => return PlanType::ListRef(leaf.clone(), *depth),
+            PlanType::Set(leaf) if mutable => return PlanType::SetMutRef(leaf.clone()),
+            PlanType::Set(leaf) => return PlanType::SetRef(leaf.clone()),
+            PlanType::Dict(key, value) if mutable => return PlanType::DictMutRef(key.clone(), value.clone()),
+            PlanType::Dict(key, value) => return PlanType::DictRef(key.clone(), value.clone()),
+            PlanType::Tuple(elements) if mutable => return PlanType::TupleMutRef(elements.clone()),
+            PlanType::Tuple(elements) => return PlanType::TupleRef(elements.clone()),
+            PlanType::FrozenCollection(name, elements) if !mutable => {
+                return PlanType::FrozenCollectionRef(name.clone(), elements.clone());
+            }
             _ => {}
         }
     }
