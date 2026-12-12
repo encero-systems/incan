@@ -14,13 +14,13 @@ from registry_pages import question, recall_catalog, current as catalog_current
 from registry_codec import Catalog, decode as decode_catalog, encode as encode_catalog
 from registry_units import RegistryUnit
 from retained_readings import INSTALLED_DIGEST, file_reading, installed_digest
-from observation import SETTLE_SECONDS, file_digest, now_seconds, observe
+from observation import SETTLE_SECONDS, file_digest, now_seconds, observe, observed_metadata
 from project_lock import toolchain_entry
 from scratch import scratch_directory
 from rust_registry import read_registry_units
 from rust_target import compiler_version, deployment_target
 from toolchain import Toolchain, load_toolchain, rust_compiler
-from toolchain_archive import portable_registry_unit, source_archive_name, stage_driver
+from toolchain_archive import ToolchainStage, run_command, source_archive_name, stage_driver
 from unit_publication import record_path, record_payload
 from unit_freshness import fingerprint, sdk_settings_identity, unit_compiler_identity
 from freshness_fixtures import compiler_fingerprint, fixture, reconcile, unit_key, write
@@ -159,24 +159,16 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
         ), "domain": JsonValue.string("target")},
     )
     unit = RegistryUnit(loaf="crates-io/legacy", version="1.0.0", domain="target", directory="", entry=entry)
-    portable = portable_registry_unit(
-        scratch.joinpath("registry/closure.json"),
-        document,
-        unit,
-        scratch.joinpath("stage"),
-    )?
+    closure = scratch.joinpath("registry/closure.json")
+    mut contents = ToolchainStage(path=scratch.joinpath("stage"))
+    portable = contents.registry_unit(closure, document, unit)?
     assert portable.get("source") is None, "a source-free producer gained an empty source archive"
     assert portable.get("checksum") is None, "a source-free producer gained an empty source checksum"
 
     digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     mut checksum_only = unit.clone()
     checksum_only.source_digest = digest
-    identified = portable_registry_unit(
-        scratch.joinpath("registry/closure.json"),
-        document,
-        checksum_only,
-        scratch.joinpath("stage"),
-    )?
+    identified = contents.registry_unit(closure, document, checksum_only)?
     assert identified.get("source") is None, "a checksum-only producer gained a source archive"
     assert required_text(identified, "checksum")? == digest
 
@@ -192,27 +184,59 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
     io_result(nested.joinpath("previous").symlink_to(scratch.joinpath("missing-previous-generation")))?
     library = artifacts.joinpath("liblegacy.rlib")
     write_file(library, "legacy library")?
+    write_file(artifacts.joinpath("legacy.incngraph"), "shared registry graph")?
     sourced.directory = artifacts.0
     sourced.artifact = library.0
-    staged = portable_registry_unit(
-        scratch.joinpath("registry/closure.json"),
-        document,
-        sourced,
-        scratch.joinpath("stage"),
-    )?
+    staged = contents.registry_unit(closure, document, sourced)?
     assert required_text(staged, "source")? == ("sources/sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.loaf")
     assert required_text(staged, "checksum")? == digest
     assert required_text(staged, "artifact")? == artifact_directory + "/liblegacy.rlib"
     staged_artifacts = scratch.joinpath("stage/registry").joinpath(artifact_directory)
     assert read(staged_artifacts.joinpath("liblegacy.rlib"))? == "legacy library"
     assert not staged_artifacts.joinpath("artifacts").is_dir()
+    verify_shared_registry_graph(contents, closure, document, unit, artifact_directory, scratch)?
 
     mut missing = unit.clone()
     missing.source_archive = archive.0
-    match portable_registry_unit(scratch.joinpath("registry/closure.json"), document, missing, scratch.joinpath("stage")):
+    match contents.registry_unit(closure, document, missing):
         Ok(_) => return Err("a source archive without its checksum reached the portable registry")
         Err(reason) =>
             assert "has no checksum" in reason, reason
+    return Ok(None)
+
+
+def verify_shared_registry_graph(
+    mut contents: BorrowedMut[ToolchainStage], closure: Path, document: JsonValue,
+    unit: RegistryUnit, first: str, scratch: Path,
+) -> Result[None, str]:
+    """Keep distinct registry libraries while writing their equal graph at both archive paths."""
+    alternate_entry = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    second = "entries/sha256-" + alternate_entry[7:] + "/artifacts"
+    directory = closure.parent().joinpath(second)
+    make_directory(directory)?
+    library = directory.joinpath("liblegacy.rlib")
+    write_file(library, "alternate library")?
+    write_file(directory.joinpath("legacy.incngraph"), "shared registry graph")?
+    mut alternate = unit.clone()
+    alternate.entry = alternate_entry
+    alternate.directory = directory.0
+    alternate.artifact = library.0
+    mut fields = json_result(document.expect_object())?
+    fields["entry"] = JsonValue.string(alternate_entry)
+    contents.registry_unit(closure, JsonValue.object(fields), alternate)?
+    archive = scratch.joinpath("registry-pack.tar")
+    contents.write_archive(archive)?
+    unpacked = scratch.joinpath("registry-unpacked")
+    make_directory(unpacked)?
+    run_command("tar", ["-xf", archive.0, "-C", unpacked.0])?
+    registry = unpacked.joinpath("registry")
+    left = registry.joinpath(first)
+    right = registry.joinpath(second)
+    assert read(left.joinpath("liblegacy.rlib"))? == "legacy library"
+    assert read(right.joinpath("liblegacy.rlib"))? == "alternate library"
+    assert observed_metadata(left.joinpath("legacy.incngraph"))?.inode == observed_metadata(
+        right.joinpath("legacy.incngraph"),
+    )?.inode
     return Ok(None)
 
 

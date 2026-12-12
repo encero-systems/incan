@@ -12,13 +12,14 @@ from pub::incan_platform.store import begin, commit, stage_put
 from files import read_bytes, read_json
 from json_fields import required_items, required_text, string_value
 from observation import file_digest
-from sealed_set import Profile, Record, SetSpec, admit, admit_content_revisions, export_set
+from sealed_set import Profile, Record, SetSpec, export_set, verify_content_revisions
 from pub::incan_worker_host.record_directory import directory_member_key, read_directory
 from store_path_conversion import snapshot
 from pub::incan_platform.error_text import store_result
 
 pub const COMPILER_RECORD_PROFILE: str = "incan.compiler-records/2"
 const EXPORT_SCHEMA: str = "incan.compiler-record-export/2"
+const COMPILER_RECORD_ORIGIN: str = "installed-toolchain"
 # The directory, beside the installed Loaves, where a toolchain archive ships their compiler records as exported.
 pub const SHIPPED_RECORDS: str = "compiler-record-export"
 
@@ -46,9 +47,9 @@ pub def convert(
 
     An archive `incan toolchain pack` wrote ships the candidate compiler's record export beside its Loaves; only an
     archive without one has the compiler export the records here. The compiler owns semantic decoding and the record
-    split. Oven owns content admission and records only the resulting installed store root plus sealed-set digest.
-    Scratch exports never become a selectable cache, and a shipped export is removed once its set is admitted.
-    Packing also uses the verified sealed set's digest to name the first publications in its two private stores.
+    split. Oven publishes the sealed transport and the selector the compiler reads. Scratch exports never become
+    a selectable cache, and a shipped export is removed once its records are sealed.
+    Packing also uses the sealed set's digest to name the first publication in its selector store.
     """
     temporary = TemporaryDirectory.try_new().map_err((error) => f"cannot {error.message()}")?
     shipped = installed.joinpath(SHIPPED_RECORDS)
@@ -75,7 +76,7 @@ pub def convert(
     profile = compiler_record_profile()
     spec = SetSpec(
         profile=profile,
-        origin="installed-toolchain",
+        origin=COMPILER_RECORD_ORIGIN,
         producer=file_digest(Path(driver))?,
         receipt=hexlify(sha256.digest("\n".join(receipt).encode("utf-8"))),
         records=records,
@@ -85,9 +86,7 @@ pub def convert(
     relative = "compiler-records"
     transport = installation.joinpath(relative)
     digest = store_result(export_set(view, spec, transport))?
-    store = installation.joinpath("compiler-record-store")
-    _ = store_result(admit(store, transport, digest, profile, portable=portable))?
-    # The admitted set now holds every shipped object; the shipped transport would be a third copy.
+    # The sealed set now holds every shipped object, so the input export can be released.
     if converted.0 == shipped.0:
         remove_dir_all(shipped.0).map_err((error) => f"cannot remove shipped compiler records {shipped.0}: {error}")?
     top = publish_directory(transport, digest, records, portable)?
@@ -155,23 +154,21 @@ pub def installed_records(
     """
     The installation's compiler-record set: the sealed set an archive ships, verified in place, or one converted here.
 
-    An archive `incan toolchain pack` wrote ships the set in the store's own format, its transport and its admitted
-    store, with the pin that names it. Admission checks every object against its content name and the store against
-    the set receipt, and writes neither; only an archive without a sealed set has its records converted.
+    Admission checks every object against its content name and the selector against the sealed membership.
+    The private installation stage already holds the objects the workers will use. Publishing the generation
+    admits those exact objects. An archive without a sealed set has its records converted here.
     """
     if let Some(pin) = shipped:
         transport = installation.joinpath(pin.root)
         if transport.joinpath("manifest.json").is_file():
-            store = installation.joinpath("compiler-record-store")
+            spec = store_result(
+                verify_content_revisions(
+                    transport, pin.digest, compiler_record_profile(), COMPILER_RECORD_ORIGIN,
+                    file_digest(Path(driver))?,
+                ),
+            )?
             if pin.directory != "":
-                _, spec = store_result(
-                    admit_content_revisions(
-                        store, transport, pin.digest, compiler_record_profile(), "installed-toolchain", file_digest(Path(driver))?,
-                    ),
-                )?
                 validate_directory(transport, pin, spec)?
-            else:
-                _ = store_result(admit(store, transport, pin.digest, compiler_record_profile()))?
             return Ok(pin)
         if pin.directory != "":
             return Err(f"missing sealed manifest for the shipped compiler directory {pin.directory}")

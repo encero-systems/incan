@@ -7,7 +7,7 @@ from files import read
 from freshness_fixtures import write
 from home_paths import TOOLCHAIN
 from rust_target import decoded
-from toolchain_archive import admit_archive_member, require_rust_components, stage_loaves
+from toolchain_archive import ToolchainStage, admit_archive_member, require_rust_components
 from unit_publication import record_payload
 from pub::incan_platform.directory_retention import remove_retained_tree
 from pub::incan_platform.error_text import io_result
@@ -91,7 +91,8 @@ def verify_staged_loaf_artifacts(scratch: Path) -> Result[None, str]:
             record_payload(original.joinpath(name), f"{name} in {profile}")?
         write(original.joinpath("build.log"), f"warning INCAN-T0145 at {scratch.0}/private/source.incn:1")?
         write(original.joinpath("example.unit.json"), "builder unit")?
-    stage_loaves(source, stage)?
+    mut contents = ToolchainStage(path=stage)
+    contents.standard_loaves(source)?
     for profile in ["debug", "release"]:
         original = source.joinpath("example").joinpath(profile)
         packed = stage.joinpath("loaves/example").joinpath(profile)
