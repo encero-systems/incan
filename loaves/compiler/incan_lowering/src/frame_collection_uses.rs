@@ -42,6 +42,17 @@ pub(crate) fn checked_collection_call<'a>(
     polls: &[i64],
     cursors: &mut BTreeMap<usize, &'a Place>,
 ) -> Option<CollectionCallFacts> {
+    if let StatementKind::Assign {
+        place,
+        rvalue: Rvalue::Use(Operand::Place(read)),
+    } = &statement.kind
+        && matches!(read.fact, OwnershipFact::Borrow | OwnershipFact::MutBorrow)
+        && let Some(cursor) = whole_slot(place)
+        && polls.contains(&(plan_index(cursor) + 1))
+    {
+        cursors.insert(cursor, &read.place);
+        return None;
+    }
     let (local, kind, text_literal) = match &statement.kind {
         StatementKind::Assign {
             place,
@@ -217,14 +228,6 @@ pub(crate) fn checked_collection_call<'a>(
                 },
                 None,
             )
-        }
-        StatementKind::Assign {
-            place,
-            rvalue: Rvalue::Use(Operand::Place(read)),
-        } if read.fact == OwnershipFact::Borrow => {
-            let cursor = whole_slot(place)?;
-            cursors.insert(cursor, &read.place);
-            return None;
         }
         StatementKind::Assign {
             place,
