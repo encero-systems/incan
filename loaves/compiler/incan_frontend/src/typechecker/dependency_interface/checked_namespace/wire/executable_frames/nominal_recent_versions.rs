@@ -8,6 +8,12 @@ use internal_models_native::namespace_nominal_records::{
 pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> Option<NominalFrameVersion> {
     use internal_models_native::namespace_nominal_records::{NativeCallFacts, StaticCollectionOperation};
 
+    if frames
+        .iter()
+        .any(|frame| frame.demands.native_calls.iter().any(|call| call.future_site.is_some()))
+    {
+        return Some(NominalFrameVersion::FutureSites);
+    }
     if frames.iter().any(|frame| {
         frame
             .demands

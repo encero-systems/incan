@@ -464,7 +464,29 @@ pub(crate) fn visit_declared_inputs<'a, 'visit>(
                 if let Some(clone) = crate::frame_clone_uses::checked_clone(callee, args, start) {
                     visit(DeclaredFrameInput::Clone(clone), start);
                 }
-                visit(DeclaredFrameInput::Call(callee, args, destination.as_ref()), start);
+                let future = site.filter(|_| {
+                    destination
+                        .as_ref()
+                        .and_then(whole_slot)
+                        .is_some_and(|slot| future_result_type(&body.locals[slot].ty))
+                });
+                if let Some(frame_walk::ReachedStatement { position, branches, .. }) = future
+                    && let Some(mut call) = native_call(body, callee, args, destination.as_ref(), start)
+                    && matches!(
+                        call.target.kind,
+                        SemanticSourceTargetKind::Function
+                            | SemanticSourceTargetKind::Method
+                            | SemanticSourceTargetKind::RustItem
+                    )
+                {
+                    call.future_site = Some(internal_models_native::namespace_nominal_records::CheckedFutureSite {
+                        statement: position,
+                        branches: branches.to_vec(),
+                    });
+                    visit(DeclaredFrameInput::SelectedCall(call), start);
+                } else {
+                    visit(DeclaredFrameInput::Call(callee, args, destination.as_ref()), start);
+                }
             } else {
                 use incan_semantics_core::body_ir::{Rvalue, StatementKind};
                 let input = match &statement.kind {
@@ -553,6 +575,7 @@ pub(crate) fn native_call(
             arguments: Vec::new(),
             receiver: None,
             trait_arguments: None,
+            future_site: None,
             result: None,
             operands: crate::frame_native_operands::checked_operand(0, message)
                 .into_iter()
@@ -609,6 +632,7 @@ pub(crate) fn native_call(
         && operands.is_empty()
         && arguments.is_empty()
         && trait_arguments.is_none()
+        && !future_call_result(body, destination)
     {
         return None;
     }
@@ -617,11 +641,26 @@ pub(crate) fn native_call(
         arguments: arguments.to_vec(),
         receiver,
         trait_arguments,
+        future_site: None,
         result: destination.and_then(whole_slot),
         operands,
         defaults: Vec::new(),
         start,
     })
+}
+
+/// Require the checked awaitable carrier at a call's ordinary destination.
+fn future_call_result(body: &Body, destination: Option<&Place>) -> bool {
+    destination
+        .and_then(whole_slot)
+        .and_then(|slot| body.locals.get(slot))
+        .is_some_and(|local| future_result_type(&local.ty))
+}
+
+/// Check whether this result represents deferred native execution, using the language's trait registry.
+fn future_result_type(ty: &IncanType) -> bool {
+    let awaitable = incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Awaitable);
+    matches!(ty, IncanType::Generic { base, args } if base == awaitable && args.len() == 1)
 }
 
 /// Lend a directly selected native declaration and its call-site bindings without copying them during projection.

@@ -2,7 +2,7 @@
 
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
-use super::{CheckedTextInput, CloneReceiverStep, FrameFieldRead};
+use super::{CheckedTextInput, CloneReceiverStep, ClosureBranch, FrameFieldRead};
 
 /// A checked native call's declaration selector, with its source site and plain result slot.
 #[derive(Debug, PartialEq)]
@@ -15,6 +15,8 @@ pub struct NativeCallFacts {
     pub receiver: Option<usize>,
     /// Typechecking's exact trait-slot arguments, distinct from a method's own binders and native SDK arguments.
     pub trait_arguments: Option<Vec<IncanType>>,
+    /// Lexical owner of a checked future constructor, when this call produces an awaitable value.
+    pub future_site: Option<CheckedFutureSite>,
     /// The whole checked destination local, when the call directly initializes one.
     pub result: Option<usize>,
     /// Written operands that can require boundary effects once the selected ABI is available.
@@ -23,6 +25,15 @@ pub struct NativeCallFacts {
     pub defaults: Vec<usize>,
     /// Source byte offset for the selected native declaration.
     pub start: usize,
+}
+
+/// Exact checked statement address used for a boxed future's native name.
+#[derive(Debug, PartialEq)]
+pub struct CheckedFutureSite {
+    /// Position in the final checked statement list.
+    pub statement: usize,
+    /// Enclosing checked regions, from the frame's root.
+    pub branches: Vec<ClosureBranch>,
 }
 
 impl NativeCallFacts {

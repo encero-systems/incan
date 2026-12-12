@@ -141,6 +141,7 @@ fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
         arguments: vec![IncanType::TypeVar("T".into())],
         receiver: None,
         trait_arguments: None,
+        future_site: None,
         result: Some(1),
         operands: Vec::new(),
         defaults: Vec::new(),

@@ -135,7 +135,7 @@ pub fn construct_boxed_future(
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let name = format!("__incan_future_ctor_{}{}", builder.name, builder.helper_site_suffix());
+    let name = future_constructor_name(&builder.name, &builder.helper_site_suffix());
     let constructor = boxed_future_constructor(name.clone(), callee, types, output, span.clone())?;
     builder.synthesized.push(constructor);
     forget_moved_arguments(builder, &arguments);
@@ -143,6 +143,11 @@ pub fn construct_boxed_future(
     terminate_call(builder, CalleeKind::Planned(name), arguments, destination, span);
     builder.owned.push(local);
     Ok(())
+}
+
+/// Identify one boxed future through its executable owner and checked lexical position.
+pub(crate) fn future_constructor_name(owner: &str, site: &str) -> String {
+    format!("__incan_future_ctor_{owner}{site}")
 }
 
 /// Retain one exact boxed-future ABI for both call-site shims and a library's exported async constructor.
@@ -167,7 +172,13 @@ pub(crate) struct BoxedFutureDeclaration {
 
 impl BoxedFutureDeclaration {
     /// Declare the capture ABI and exact boxed evaluator without constructing the placeholder function.
-    fn new(name: String, kind: CalleeKind, types: Vec<PlanType>, output: PlanType, span: SourceSpan) -> Self {
+    pub(crate) fn new(
+        name: String,
+        kind: CalleeKind,
+        types: Vec<PlanType>,
+        output: PlanType,
+        span: SourceSpan,
+    ) -> Self {
         let parameters = types
             .into_iter()
             .enumerate()
@@ -240,31 +251,15 @@ pub(crate) fn construct_future(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let body = frame.signature;
-    if is_program_entry(module, body) {
-        return Err("unsupported Body IR calling async main".into());
-    }
-    let fields = capture_types(
+    let (fields, output) = source_future_storage(
         builder.constructors(),
         module,
         body,
         &builder.intrinsics,
+        &collect_unions(module),
         frame.is_generator(&builder.program.recorded)?,
     )?;
-    let mut output = native_source_type(
-        builder.constructors(),
-        &module.nominal_declarations,
-        &module.enum_declarations,
-        &collect_unions(module),
-        &body.return_type,
-        &builder.intrinsics,
-        "",
-    )?;
-    if let Some(access) = direct_view_access(body) {
-        output = match access {
-            IncanInputAccess::Shared => shared_receiver_type(output)?,
-            IncanInputAccess::Exclusive => mutable_receiver_type(output)?,
-            _ => return Err("invalid Body IR returned view access".into()),
-        };
+    if direct_view_access(body).is_some() {
         if destination.projection != Projection::Whole {
             return Err("unsupported Body IR projected async returned view carrier".into());
         }
@@ -279,6 +274,37 @@ pub(crate) fn construct_future(
         destination,
         span,
     )
+}
+
+/// Close capture and output storage identically for an authored call and its future helper declaration.
+pub(crate) fn source_future_storage(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    body: &Body,
+    intrinsics: &[EnumDeclaration],
+    unions: &[IncanType],
+    generator: bool,
+) -> Result<(Vec<PlanType>, PlanType), String> {
+    if is_program_entry(module, body) {
+        return Err("unsupported Body IR calling async main".into());
+    }
+    let captures = capture_types(constructors, module, body, intrinsics, generator)?;
+    let output = native_source_type(
+        constructors,
+        &module.nominal_declarations,
+        &module.enum_declarations,
+        unions,
+        &body.return_type,
+        intrinsics,
+        "",
+    )?;
+    let output = match direct_view_access(body) {
+        Some(IncanInputAccess::Shared) => shared_receiver_type(output)?,
+        Some(IncanInputAccess::Exclusive) => mutable_receiver_type(output)?,
+        Some(_) => return Err("invalid Body IR returned view access".into()),
+        None => output,
+    };
+    Ok((captures, output))
 }
 
 /// Retain a native suspension and an explicit cancellation edge; the adapter emits only the pinned poll plumbing.

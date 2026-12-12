@@ -47,37 +47,47 @@ pub(crate) struct CheckedMethodRequest {
     pub(crate) arguments: Vec<IncanType>,
 }
 
-/// Settle ordinary argument storage only after the checked receiver selects an exact source method.
-pub(crate) fn declare_method_operands(
+/// Identify the selected retained declaration and close its remaining method arguments in the caller's scope.
+pub(crate) fn selected_method_request(
     frame: &FrameSelection<'_>,
     call: &NativeCallFacts,
-    (owner, selected): (&PlanType, &SelectedImplementation),
+    owner: &PlanType,
+    selected: &SelectedImplementation,
     intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-    effects: &mut Vec<Callee>,
 ) -> Result<Option<CheckedMethodRequest>, String> {
     let Some(position) = selected_method_body(frame.module, frame.program, selected, owner, intrinsics)? else {
         return Ok(None);
     };
-    let method = &frame.module.bodies[position];
     let arguments = close_arguments(frame, &call.arguments)?;
-    if method.type_parameters.len() != arguments.len() {
-        return Ok(None);
-    }
+    let method = &frame.module.bodies[position];
+    Ok((method.type_parameters.len() == arguments.len()).then_some(CheckedMethodRequest { position, arguments }))
+}
+
+/// Settle ordinary argument storage only after the checked receiver selects an exact source method.
+pub(crate) fn declare_method_operands(
+    frame: &FrameSelection<'_>,
+    call: &NativeCallFacts,
+    (owner, selected): (&PlanType, &CheckedMethodRequest),
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+    effects: &mut Vec<Callee>,
+) -> Result<(), String> {
+    let method = &frame.module.bodies[selected.position];
+    let arguments = &selected.arguments;
     declare_indexed_receiver(frame, call, owner, intrinsics, span, externals, effects)?;
     if !arguments.is_empty() {
         crate::frame_generic_arguments::declare_bound_operands(
             frame,
             method,
             call.ordinary_operands(),
-            &arguments,
+            arguments,
             intrinsics,
             span,
             externals,
             effects,
         )?;
-        return Ok(Some(CheckedMethodRequest { position, arguments }));
+        return Ok(());
     }
     for input in call.ordinary_operands() {
         let parameter = method
@@ -94,9 +104,7 @@ pub(crate) fn declare_method_operands(
         )?;
         declare_retained_operand(frame, input, &expected, intrinsics, span, externals, effects)?;
     }
-    let requested = crate::traits::is_lazy_method_body(frame.module, method)
-        .then_some(CheckedMethodRequest { position, arguments });
-    Ok(requested)
+    Ok(())
 }
 
 /// Read the concrete receiver carrier from its retained whole slot or canonical checked projection.

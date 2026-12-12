@@ -82,6 +82,7 @@ pub(crate) fn checked_frozen_text_probe(
         arguments: vec![source.clone()],
         receiver: None,
         trait_arguments: None,
+        future_site: None,
         result: None,
         operands: crate::frame_native_operands::checked_operand(1, needle.as_one()?)
             .into_iter()

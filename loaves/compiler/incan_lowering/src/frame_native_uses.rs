@@ -785,7 +785,23 @@ impl FrameSelection<'_> {
             return Ok(());
         }
         if let Some(receiver) = call.receiver {
-            return self.declare_method_call(call, receiver, intrinsics, span, dependencies);
+            return self
+                .declare_method_call(call, receiver, intrinsics, span, native_owner, dependencies)
+                .map_err(|why| {
+                    format!(
+                        "{why} while declaring {} in {}",
+                        call.target.render_compact(),
+                        self.body.name
+                    )
+                });
+        }
+        if call.future_site.is_some()
+            && let Some(target) = self.program.body_indices.unique(&call.target)
+            && self.module.bodies[target].is_async
+        {
+            let arguments = crate::frame_method_arguments::close_arguments(self, &call.arguments)?;
+            let constructor = self.declare_source_future(call, target, &arguments, intrinsics, native_owner, &span)?;
+            dependencies.guarded_helpers.extend(constructor);
         }
         if !call.operands.is_empty()
             && crate::frame_source_operands::declare_source_operands(
@@ -802,7 +818,7 @@ impl FrameSelection<'_> {
         let Some(declaration) = self.metadata_call(call, intrinsics, span, facts)? else {
             return Ok(());
         };
-        self.declare_external_operands(call, intrinsics, declaration, dependencies)
+        self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies)
     }
 
     /// Resolve the receiver's implementation once before publishing its linked entry or retained executable.
@@ -812,6 +828,7 @@ impl FrameSelection<'_> {
         receiver: usize,
         intrinsics: &[EnumDeclaration],
         span: SourceSpan,
+        native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         let observed = crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics)?;
@@ -831,18 +848,35 @@ impl FrameSelection<'_> {
                 &mut dependencies.externals,
                 &mut dependencies.calls,
             )?;
-            return self.declare_external_operands(call, intrinsics, declaration, dependencies);
+            return self.declare_external_operands(call, intrinsics, declaration, native_owner, dependencies);
         }
-        if let Some(method) = crate::frame_method_arguments::declare_method_operands(
-            self,
-            call,
-            (&owner, &selected),
-            intrinsics,
-            &span,
-            &mut dependencies.externals,
-            &mut dependencies.calls,
-        )? {
-            dependencies.required_methods.push(method);
+        if let Some(method) =
+            crate::frame_method_arguments::selected_method_request(self, call, &owner, &selected, intrinsics)?
+        {
+            crate::frame_method_arguments::declare_method_operands(
+                self,
+                call,
+                (&owner, &method),
+                intrinsics,
+                &span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+            let frame = &self.module.bodies[method.position];
+            if frame.is_async && call.future_site.is_some() {
+                let constructor = self.declare_source_future(
+                    call,
+                    method.position,
+                    &method.arguments,
+                    intrinsics,
+                    native_owner,
+                    &span,
+                )?;
+                dependencies.guarded_helpers.extend(constructor);
+            }
+            if !method.arguments.is_empty() || crate::traits::is_lazy_method_body(self.module, frame) {
+                dependencies.required_methods.push(method);
+            }
         }
         Ok(())
     }
@@ -853,6 +887,7 @@ impl FrameSelection<'_> {
         call: &NativeCallFacts,
         intrinsics: &[EnumDeclaration],
         declaration: ExternalFunction,
+        native_owner: &str,
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         crate::frame_native_operands::declare_native_operands(
@@ -864,7 +899,32 @@ impl FrameSelection<'_> {
             &mut dependencies.externals,
             &mut dependencies.calls,
         )?;
-        dependencies.externals.push(declaration);
+        if let PlanType::Future(outputs) = &declaration.return_type {
+            let Some(site) = &call.future_site else { return Ok(()) };
+            let [output] = outputs.as_slice() else {
+                return Err("checked native future has no exact output".into());
+            };
+            let kind = if call.receiver.is_none() && declaration.type_arguments.is_empty() {
+                CalleeKind::External(declaration.path)
+            } else {
+                CalleeKind::Instantiated(declaration.path, declaration.type_arguments)
+            };
+            let name = crate::async_::future_constructor_name(
+                native_owner,
+                &HelperSite::closure_suffix(&site.branches, site.statement),
+            );
+            dependencies.guarded_helpers.push(LiftedDeclaration::BoxFuture(
+                crate::async_::BoxedFutureDeclaration::new(
+                    name,
+                    kind,
+                    declaration.parameters,
+                    output.clone(),
+                    declaration.span,
+                ),
+            ));
+        } else {
+            dependencies.externals.push(declaration);
+        }
         Ok(())
     }
 
@@ -1000,9 +1060,6 @@ impl FrameSelection<'_> {
         };
         let declared_type = |ty: &IncanType| crate::calls::delegated_type(ty, binders, intrinsics, true, resolve);
         let return_type = declared_type(&declaration.return_type)?;
-        if matches!(return_type, PlanType::Future(_)) {
-            return Ok(None);
-        }
         let parameters = declaration
             .parameters
             .iter()
@@ -1050,7 +1107,7 @@ impl FrameSelection<'_> {
         let Some(frame) = declaration.declaration_frame() else {
             return Ok(None);
         };
-        if !declaration.type_parameters.is_empty() || !declaration.native_type_arguments.is_empty() || frame.is_async {
+        if !declaration.type_parameters.is_empty() || !declaration.native_type_arguments.is_empty() {
             return Ok(None);
         }
         let native_type = |ty: &IncanType| {

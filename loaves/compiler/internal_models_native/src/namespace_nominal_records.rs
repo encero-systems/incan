@@ -14,7 +14,9 @@ pub use closure_records::{
 
 #[path = "namespace_native_call_records.rs"]
 mod native_call_records;
-pub use native_call_records::{CheckedOperandAccess, CheckedPayloadStep, NativeCallFacts, NativeOperandFacts};
+pub use native_call_records::{
+    CheckedFutureSite, CheckedOperandAccess, CheckedPayloadStep, NativeCallFacts, NativeOperandFacts,
+};
 
 #[path = "namespace_sequence_records.rs"]
 mod sequence_records;

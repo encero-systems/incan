@@ -41,6 +41,7 @@ pub(crate) fn checked_resize(
         arguments: vec![IncanType::Primitive(source)],
         receiver: None,
         trait_arguments: None,
+        future_site: None,
         result: Some(whole_slot(destination?)?),
         operands: checked_operand(0, receiver).into_iter().collect(),
         defaults: Vec::new(),

@@ -2,7 +2,7 @@
 
 use incan_semantics_core::{IncanType, encode_incan_symbol_identity};
 use internal_models_native::namespace_nominal_records::{
-    CheckedOperandAccess, CheckedPayloadStep, CheckedTextInput, NativeCallFacts, NativeOperandFacts,
+    CheckedFutureSite, CheckedOperandAccess, CheckedPayloadStep, CheckedTextInput, NativeCallFacts, NativeOperandFacts,
     NominalFrameVersion,
 };
 
@@ -36,6 +36,16 @@ pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameV
             None => Cell::None,
         });
     }
+    if version.has_future_sites() {
+        fields.push(call.future_site.as_ref().map_or(Cell::None, |site| {
+            let path = site
+                .branches
+                .iter()
+                .map(|branch| super::closure_sites::project_closure_branch(branch, version))
+                .collect();
+            Cell::Some(Box::new(Cell::Tuple(vec![site.statement.project(), Cell::List(path)])))
+        }));
+    }
     Cell::Tuple(fields)
 }
 
@@ -43,6 +53,31 @@ pub(super) fn project_native_call(call: &NativeCallFacts, version: NominalFrameV
 pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> Result<NativeCallFacts, String> {
     let Cell::Tuple(mut fields) = value else {
         return Err("invalid namespace native call".into());
+    };
+    let future_site = if version.has_future_sites() {
+        match fields.pop().ok_or("missing namespace future site")? {
+            Cell::None => None,
+            Cell::Some(site) => {
+                let Cell::Tuple(parts) = *site else {
+                    return Err("invalid namespace future site".into());
+                };
+                let [statement, branches]: [Cell; 2] =
+                    parts.try_into().map_err(|_| "invalid namespace future site fields")?;
+                let Cell::List(branches) = branches else {
+                    return Err("invalid namespace future site path".into());
+                };
+                Some(CheckedFutureSite {
+                    statement: usize::restore(statement)?,
+                    branches: branches
+                        .into_iter()
+                        .map(|value| super::closure_sites::restore_closure_branch(value, version))
+                        .collect::<Result<_, _>>()?,
+                })
+            }
+            _ => return Err("invalid namespace future site option".into()),
+        }
+    } else {
+        None
     };
     let trait_arguments = if version.has_selected_methods() {
         match fields.pop().ok_or("missing namespace trait selection")? {
@@ -80,11 +115,23 @@ pub(super) fn restore_native_call(value: Cell, version: NominalFrameVersion) -> 
         arguments: IncanType::restore_list(arguments)?,
         receiver,
         trait_arguments,
+        future_site,
         result: Option::<usize>::restore(result)?,
         operands,
         defaults,
         start: usize::restore(start)?,
     };
+    if call.future_site.is_some()
+        && (call.result.is_none()
+            || !matches!(
+                call.target.kind,
+                incan_semantics_core::SemanticSourceTargetKind::Function
+                    | incan_semantics_core::SemanticSourceTargetKind::Method
+                    | incan_semantics_core::SemanticSourceTargetKind::RustItem
+            ))
+    {
+        return Err("namespace future site has no checked call result".into());
+    }
     if call.trait_arguments.is_some() && !call.uses_method_arguments() {
         return Err("namespace trait selection has no checked instance receiver".into());
     }
